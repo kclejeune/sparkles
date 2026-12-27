@@ -14,12 +14,17 @@
 //! values (`valInteger`, `valDouble`, `valDecimal`) and triple terms. Writers write
 //! full IRIs and literals, as Jena's default `RDF_THRIFT` and `RDF_PROTO` formats do.
 
+use crate::fast_validate::{
+    BorrowedGraphName, BorrowedLiteral, BorrowedQuad, BorrowedSubject, BorrowedTerm,
+    fast_valid_lang_tag, fast_valid_strict_iri,
+};
 use oxrdf::vocab::xsd;
 use oxrdf::{
     BaseDirection, BlankNode, GraphName, GraphNameRef, Literal, NamedNode, NamedOrBlankNode,
     NamedOrBlankNodeRef, Quad, QuadRef, Term, TermRef, Triple, TripleRef,
 };
-use std::collections::{BTreeMap, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 /// A syntax of this module.
@@ -281,146 +286,173 @@ pub fn read_into_with<E: crate::FromIoError>(
 
 // --------------------------------------------------------------- terms ------
 
-/// A term as the wire formats carry it, before prefix names are expanded.
-enum WireTerm {
-    Iri(String),
-    BNode(String),
-    Literal {
-        lex: String,
-        lang: Option<String>,
-        dir: Option<String>,
-        datatype: Option<String>,
-        dt_prefix: Option<(String, String)>,
-    },
-    PrefixName(String, String),
-    Triple(Box<[WireTerm; 3]>),
-    Integer(i64),
-    Double(f64),
-    Decimal(i64, i32),
-    /// variables, ANY, UNDEF, REPEAT: not RDF data
-    NotData(&'static str),
-}
-
 /// Turns wire terms into RDF terms: prefix names expanded with the stream's prefixes,
 /// blank node labels mapped to blank nodes (one per label).
 #[derive(Default)]
 struct Terms {
-    prefixes: HashMap<String, String>,
-    bnodes: HashMap<String, BlankNode>,
+    prefixes: FxHashMap<String, String>,
+    bnodes: FxHashMap<String, BlankNode>,
     stored_labels: bool,
 }
 
 impl Terms {
-    /// An IRI, or a blank node for Jena's `_:label` form (`RiotLib.createIRIorBNode`).
-    fn iri(&mut self, s: String) -> Res<Term> {
-        if let Some(label) = s.strip_prefix("_:") {
-            return Ok(Term::BlankNode(self.bnode(label.to_string())?));
+    #[inline]
+    fn named_node(s: String) -> Res<NamedNode> {
+        if fast_valid_strict_iri(&s) {
+            return Ok(NamedNode::new_unchecked(s));
         }
-        NamedNode::new(s)
-            .map(Term::NamedNode)
-            .map_err(|e| DecodeError(format!("invalid IRI: {e}")))
+        NamedNode::new(s).map_err(|e| DecodeError(format!("invalid IRI: {e}")))
     }
 
+    #[inline]
+    fn named_node_str(s: &str) -> Res<NamedNode> {
+        if fast_valid_strict_iri(s) {
+            return Ok(NamedNode::new_unchecked(s));
+        }
+        NamedNode::new(s).map_err(|e| DecodeError(format!("invalid IRI: {e}")))
+    }
+
+    /// An IRI, or a blank node for Jena's `_:label` form (`RiotLib.createIRIorBNode`).
+    #[inline]
+    fn iri(&mut self, s: String) -> Res<Term> {
+        if let Some(label) = s.strip_prefix("_:") {
+            return Ok(Term::BlankNode(self.bnode_str(label)?));
+        }
+        Self::named_node(s).map(Term::NamedNode)
+    }
+
+    #[inline]
+    fn iri_str(&mut self, s: &str) -> Res<Term> {
+        if let Some(label) = s.strip_prefix("_:") {
+            return Ok(Term::BlankNode(self.bnode_str(label)?));
+        }
+        Self::named_node_str(s).map(Term::NamedNode)
+    }
+
+    #[inline]
     fn bnode(&mut self, label: String) -> Res<BlankNode> {
         if self.stored_labels {
             return BlankNode::new(label).map_err(|e| DecodeError(e.to_string()));
         }
-        Ok(self.bnodes.entry(label).or_default().clone())
+        if let Some(existing) = self.bnodes.get(&label) {
+            return Ok(existing.clone());
+        }
+        let b = BlankNode::default();
+        self.bnodes.insert(label, b.clone());
+        Ok(b)
     }
 
+    #[inline]
+    fn bnode_str(&mut self, label: &str) -> Res<BlankNode> {
+        if self.stored_labels {
+            return BlankNode::new(label).map_err(|e| DecodeError(e.to_string()));
+        }
+        if let Some(existing) = self.bnodes.get(label) {
+            return Ok(existing.clone());
+        }
+        let b = BlankNode::default();
+        self.bnodes.insert(label.to_owned(), b.clone());
+        Ok(b)
+    }
+
+    #[inline]
     fn expand(&self, prefix: &str, local: &str) -> Res<String> {
         match self.prefixes.get(prefix) {
-            Some(ns) => Ok(format!("{ns}{local}")),
+            Some(ns) => {
+                let mut out = String::with_capacity(ns.len() + local.len());
+                out.push_str(ns);
+                out.push_str(local);
+                Ok(out)
+            }
             None => bad(format!("undeclared prefix '{prefix}:'")),
         }
     }
 
-    fn term(&mut self, t: WireTerm) -> Res<Term> {
-        Ok(match t {
-            WireTerm::Iri(s) => self.iri(s)?,
-            WireTerm::BNode(l) => Term::BlankNode(self.bnode(l)?),
-            WireTerm::PrefixName(p, l) => {
-                let iri = self.expand(&p, &l)?;
-                self.iri(iri)?
-            }
-            WireTerm::Literal {
-                lex,
-                lang,
-                dir,
-                datatype,
-                dt_prefix,
-            } => {
-                let lang = lang.filter(|l| !l.is_empty());
-                if let Some(lang) = lang {
-                    let dir = match dir.as_deref().filter(|d| !d.is_empty()) {
-                        None => None,
-                        Some("ltr") => Some(BaseDirection::Ltr),
-                        Some("rtl") => Some(BaseDirection::Rtl),
-                        Some(d) => return bad(format!("invalid base direction '{d}'")),
-                    };
-                    let lit = match dir {
-                        Some(d) => Literal::new_directional_language_tagged_literal(lex, lang, d),
-                        None => Literal::new_language_tagged_literal(lex, lang),
-                    };
-                    Term::Literal(
-                        lit.map_err(|e| DecodeError(format!("invalid language tag: {e}")))?,
-                    )
-                } else {
-                    let dt = match (datatype.filter(|d| !d.is_empty()), dt_prefix) {
-                        (Some(d), _) => Some(d),
-                        (None, Some((p, l))) => Some(self.expand(&p, &l)?),
-                        (None, None) => None,
-                    };
-                    match dt {
-                        None => Term::Literal(Literal::new_simple_literal(lex)),
-                        Some(d) => {
-                            let d = NamedNode::new(d)
-                                .map_err(|e| DecodeError(format!("invalid datatype IRI: {e}")))?;
-                            Term::Literal(Literal::new_typed_literal(lex, d))
-                        }
-                    }
-                }
-            }
-            WireTerm::Integer(i) => {
-                Term::Literal(Literal::new_typed_literal(i.to_string(), xsd::INTEGER))
-            }
-            WireTerm::Double(d) => {
-                Term::Literal(Literal::new_typed_literal(double_lexical(d), xsd::DOUBLE))
-            }
-            WireTerm::Decimal(v, scale) => Term::Literal(Literal::new_typed_literal(
-                decimal_lexical(v, scale)?,
-                xsd::DECIMAL,
-            )),
-            WireTerm::Triple(t) => {
-                let [s, p, o] = *t;
-                Term::Triple(Box::new(self.triple(s, p, o)?))
-            }
-            WireTerm::NotData(what) => return bad(format!("{what} in RDF data")),
-        })
+    #[inline]
+    fn prefix_name(&mut self, prefix: &str, local: &str) -> Res<Term> {
+        let iri = self.expand(prefix, local)?;
+        self.iri(iri)
     }
 
-    fn triple(&mut self, s: WireTerm, p: WireTerm, o: WireTerm) -> Res<Triple> {
-        let subject = match self.term(s)? {
+    #[inline]
+    fn literal(
+        &self,
+        lex: String,
+        lang: Option<String>,
+        dir: Option<&str>,
+        datatype: Option<String>,
+        dt_prefix: Option<(&str, &str)>,
+    ) -> Res<Term> {
+        let lang = lang.filter(|l| !l.is_empty());
+        if let Some(lang) = lang {
+            let dir = match dir.filter(|d| !d.is_empty()) {
+                None => None,
+                Some("ltr") => Some(BaseDirection::Ltr),
+                Some("rtl") => Some(BaseDirection::Rtl),
+                Some(d) => return bad(format!("invalid base direction '{d}'")),
+            };
+            if fast_valid_lang_tag(&lang) {
+                return Ok(Term::Literal(match dir {
+                    Some(d) => {
+                        Literal::new_directional_language_tagged_literal_unchecked(lex, lang, d)
+                    }
+                    None => Literal::new_language_tagged_literal_unchecked(lex, lang),
+                }));
+            }
+            let lit = match dir {
+                Some(d) => Literal::new_directional_language_tagged_literal(lex, lang, d),
+                None => Literal::new_language_tagged_literal(lex, lang),
+            };
+            return Ok(Term::Literal(
+                lit.map_err(|e| DecodeError(format!("invalid language tag: {e}")))?,
+            ));
+        }
+        let dt = match (datatype.filter(|d| !d.is_empty()), dt_prefix) {
+            (Some(d), _) => Some(d),
+            (None, Some((p, l))) => Some(self.expand(p, l)?),
+            (None, None) => None,
+        };
+        match dt {
+            None => Ok(Term::Literal(Literal::new_simple_literal(lex))),
+            Some(d) => {
+                if d == xsd::STRING.as_str() {
+                    return Ok(Term::Literal(Literal::new_simple_literal(lex)));
+                }
+                let d = if fast_valid_strict_iri(&d) {
+                    NamedNode::new_unchecked(d)
+                } else {
+                    NamedNode::new(d)
+                        .map_err(|e| DecodeError(format!("invalid datatype IRI: {e}")))?
+                };
+                Ok(Term::Literal(Literal::new_typed_literal(lex, d)))
+            }
+        }
+    }
+
+    #[inline]
+    fn make_triple(s: Term, p: Term, o: Term) -> Res<Triple> {
+        let subject = match s {
             Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
             Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
             t => return bad(format!("subject {t} is neither an IRI nor a blank node")),
         };
-        let predicate = match self.term(p)? {
+        let predicate = match p {
             Term::NamedNode(n) => n,
             t => return bad(format!("predicate {t} is not an IRI")),
         };
         Ok(Triple {
             subject,
             predicate,
-            object: self.term(o)?,
+            object: o,
         })
     }
 
-    fn quad(&mut self, s: WireTerm, p: WireTerm, o: WireTerm, g: Option<WireTerm>) -> Res<Quad> {
-        let t = self.triple(s, p, o)?;
+    #[inline]
+    fn make_quad(s: Term, p: Term, o: Term, g: Option<Term>) -> Res<Quad> {
+        let t = Self::make_triple(s, p, o)?;
         let graph_name = match g {
             None => GraphName::DefaultGraph,
-            Some(g) => match self.term(g)? {
+            Some(g) => match g {
                 Term::NamedNode(n) if is_default_graph(n.as_str()) => GraphName::DefaultGraph,
                 Term::NamedNode(n) => GraphName::NamedNode(n),
                 Term::BlankNode(b) => GraphName::BlankNode(b),
@@ -612,7 +644,683 @@ const MAX_DEPTH: usize = 64;
 /// independently validates each label and its allocation range.
 #[doc(hidden)]
 pub fn read_archive_block(input: &[u8], sink: &mut dyn FnMut(Quad) -> Res<()>) -> Res<()> {
-    ThriftReader::new(input).read_stream_with_labels(sink, true)
+    ThriftSliceReader::new(input).read_stream_with_labels(sink, true)
+}
+
+/// Read an in-memory RDF Thrift slice directly without `BufReader` buffering overhead.
+pub fn read_thrift_slice(input: &[u8], sink: &mut dyn FnMut(Quad) -> Res<()>) -> Res<()> {
+    let mut n = 0u64;
+    let mut counted = |q: Quad| -> Res<()> {
+        sink(q)?;
+        n += 1;
+        Ok(())
+    };
+    ThriftSliceReader::new(input)
+        .read_stream_with_labels(&mut counted, false)
+        .map_err(|e| DecodeError(format!("{e} (after {n} statements)")))
+}
+
+/// Zero-allocation borrowed RDF Thrift slice reader.
+///
+/// Borrows IRIs, blank node labels, and escape-free literals directly from `input` with
+/// zero per-quad heap allocations. Expands prefixed names and value types (`valInteger`,
+/// `valDouble`, `valDecimal`) into reusable scratch buffers.
+pub fn read_thrift_slice_borrowed(
+    input: &[u8],
+    sink: &mut dyn FnMut(BorrowedQuad<'_>) -> Res<()>,
+) -> Res<()> {
+    let mut n = 0u64;
+    let mut counted = |q: BorrowedQuad<'_>| -> Res<()> {
+        sink(q)?;
+        n += 1;
+        Ok(())
+    };
+    ThriftSliceReader::new(input)
+        .read_stream_borrowed(&mut counted)
+        .map_err(|e| DecodeError(format!("{e} (after {n} statements)")))
+}
+
+/// Direct zero-copy slice decoder for Thrift compact protocol (`&'a [u8]`).
+struct ThriftSliceReader<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ThriftSliceReader<'a> {
+    #[inline]
+    fn new(b: &'a [u8]) -> Self {
+        Self { b, pos: 0 }
+    }
+
+    #[inline]
+    fn at_end(&self) -> bool {
+        self.pos >= self.b.len()
+    }
+
+    #[inline]
+    fn byte(&mut self) -> Res<u8> {
+        if self.pos < self.b.len() {
+            let v = self.b[self.pos];
+            self.pos += 1;
+            Ok(v)
+        } else {
+            bad("truncated RDF Thrift body")
+        }
+    }
+
+    #[inline]
+    fn varint(&mut self) -> Res<u64> {
+        let first = self.byte()?;
+        if first < 0x80 {
+            return Ok(u64::from(first));
+        }
+        let mut v = u64::from(first & 0x7f);
+        for shift in (7..64).step_by(7) {
+            let b = self.byte()?;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        bad("malformed varint in RDF Thrift body")
+    }
+
+    #[inline]
+    fn zigzag(&mut self) -> Res<i64> {
+        let v = self.varint()?;
+        Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
+    }
+
+    #[inline]
+    fn bytes_slice(&mut self) -> Res<&'a [u8]> {
+        let n = self.varint()?;
+        if n > MAX_STRING {
+            return bad("string too long in RDF Thrift body");
+        }
+        let n = n as usize;
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.b.len())
+            .ok_or_else(|| DecodeError("truncated RDF Thrift body".into()))?;
+        let slice = &self.b[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn str_slice(&mut self) -> Res<&'a str> {
+        std::str::from_utf8(self.bytes_slice()?)
+            .map_err(|_| DecodeError("invalid UTF-8 in RDF Thrift body".into()))
+    }
+
+    #[inline]
+    fn field(&mut self, last: &mut i16) -> Res<Option<(i16, u8)>> {
+        let b = self.byte()?;
+        if b == 0 {
+            return Ok(None);
+        }
+        let ty = b & 0x0f;
+        let delta = (b >> 4) as i16;
+        let id = if delta == 0 {
+            i16::try_from(self.zigzag()?).ok()
+        } else {
+            last.checked_add(delta)
+        };
+        let Some(id) = id else {
+            return bad("a field id out of range in RDF Thrift body");
+        };
+        *last = id;
+        Ok(Some((id, ty)))
+    }
+
+    #[inline]
+    fn list_header(&mut self) -> Res<(u64, u8)> {
+        let b = self.byte()?;
+        let n = (b >> 4) as u64;
+        let n = if n == 15 { self.varint()? } else { n };
+        Ok((n, b & 0x0f))
+    }
+
+    #[inline]
+    fn double(&mut self) -> Res<f64> {
+        let end = self
+            .pos
+            .checked_add(8)
+            .filter(|&e| e <= self.b.len())
+            .ok_or_else(|| DecodeError("truncated RDF Thrift body".into()))?;
+        let arr: [u8; 8] = self.b[self.pos..end].try_into().unwrap();
+        self.pos = end;
+        Ok(f64::from_le_bytes(arr))
+    }
+
+    fn skip(&mut self, ty: u8, depth: usize) -> Res<()> {
+        if depth > MAX_DEPTH {
+            return bad("RDF Thrift body nests too deeply");
+        }
+        match ty {
+            ttype::TRUE | ttype::FALSE => {}
+            ttype::BYTE => {
+                self.byte()?;
+            }
+            ttype::I16 | ttype::I32 | ttype::I64 => {
+                self.varint()?;
+            }
+            ttype::DOUBLE => {
+                let _ = self.double()?;
+            }
+            ttype::BINARY => {
+                let _ = self.bytes_slice()?;
+            }
+            ttype::LIST | ttype::SET => {
+                let (n, et) = self.list_header()?;
+                for _ in 0..n {
+                    self.skip_element(et, depth + 1)?;
+                }
+            }
+            ttype::MAP => {
+                let n = self.varint()?;
+                if n > 0 {
+                    let kv = self.byte()?;
+                    for _ in 0..n {
+                        self.skip_element(kv >> 4, depth + 1)?;
+                        self.skip_element(kv & 0x0f, depth + 1)?;
+                    }
+                }
+            }
+            ttype::STRUCT => {
+                let mut last = 0;
+                while let Some((_, t)) = self.field(&mut last)? {
+                    self.skip(t, depth + 1)?;
+                }
+            }
+            t => return bad(format!("unknown Thrift type {t} in RDF Thrift body")),
+        }
+        Ok(())
+    }
+
+    fn skip_element(&mut self, ty: u8, depth: usize) -> Res<()> {
+        if ty == ttype::TRUE || ty == ttype::FALSE {
+            self.byte()?;
+            return Ok(());
+        }
+        self.skip(ty, depth)
+    }
+
+    #[inline]
+    fn read_single_str(&mut self, depth: usize) -> Res<&'a str> {
+        let mut s = "";
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            if id == 1 && ty == ttype::BINARY {
+                s = self.str_slice()?;
+            } else {
+                self.skip(ty, depth + 1)?;
+            }
+        }
+        Ok(s)
+    }
+
+    #[inline]
+    fn read_pair_str(&mut self, depth: usize) -> Res<(&'a str, &'a str)> {
+        let (mut a, mut b) = ("", "");
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            match (id, ty) {
+                (1, ttype::BINARY) => a = self.str_slice()?,
+                (2, ttype::BINARY) => b = self.str_slice()?,
+                _ => self.skip(ty, depth + 1)?,
+            }
+        }
+        Ok((a, b))
+    }
+
+    fn read_term(&mut self, terms: &mut Terms, depth: usize) -> Res<Term> {
+        if depth > MAX_DEPTH {
+            return bad("RDF Thrift body nests too deeply");
+        }
+        let mut last = 0;
+        let mut out: Option<Term> = None;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            let t = match (id, ty) {
+                (1, ttype::STRUCT) => {
+                    let s = self.read_single_str(depth)?;
+                    terms.iri_str(s)?
+                }
+                (2, ttype::STRUCT) => {
+                    let l = self.read_single_str(depth)?;
+                    Term::BlankNode(terms.bnode_str(l)?)
+                }
+                (3, ttype::STRUCT) => self.read_literal(terms, depth)?,
+                (4, ttype::STRUCT) => {
+                    let (p, l) = self.read_pair_str(depth)?;
+                    terms.prefix_name(p, l)?
+                }
+                (5, ttype::STRUCT) => {
+                    self.skip(ty, depth)?;
+                    return bad("a variable in RDF data");
+                }
+                (6, ttype::STRUCT) => {
+                    self.skip(ty, depth)?;
+                    return bad("ANY in RDF data");
+                }
+                (7, ttype::STRUCT) => {
+                    self.skip(ty, depth)?;
+                    return bad("an undefined term in RDF data");
+                }
+                (8, ttype::STRUCT) => {
+                    self.skip(ty, depth)?;
+                    return bad("a repeated term in RDF data");
+                }
+                (9, ttype::STRUCT) => {
+                    let [s, p, o, _] = self.read_statement(terms, depth + 1)?;
+                    let (Some(s), Some(p), Some(o)) = (s, p, o) else {
+                        return bad("a missing term in triple term");
+                    };
+                    Term::Triple(Box::new(Terms::make_triple(s, p, o)?))
+                }
+                (10, ttype::I64) => {
+                    let i = self.zigzag()?;
+                    Term::Literal(Literal::new_typed_literal(i.to_string(), xsd::INTEGER))
+                }
+                (11, ttype::DOUBLE) => {
+                    let d = self.double()?;
+                    Term::Literal(Literal::new_typed_literal(double_lexical(d), xsd::DOUBLE))
+                }
+                (12, ttype::STRUCT) => {
+                    let (mut value, mut scale) = (0i64, 0i32);
+                    let mut l = 0;
+                    while let Some((fid, fty)) = self.field(&mut l)? {
+                        match (fid, fty) {
+                            (1, ttype::I64) => value = self.zigzag()?,
+                            (2, ttype::I32) => scale = self.zigzag()? as i32,
+                            _ => self.skip(fty, depth + 1)?,
+                        }
+                    }
+                    Term::Literal(Literal::new_typed_literal(
+                        decimal_lexical(value, scale)?,
+                        xsd::DECIMAL,
+                    ))
+                }
+                _ => {
+                    self.skip(ty, depth)?;
+                    continue;
+                }
+            };
+            out = Some(t);
+        }
+        out.ok_or_else(|| DecodeError("an empty term in RDF Thrift body".into()))
+    }
+
+    fn read_literal(&mut self, terms: &Terms, depth: usize) -> Res<Term> {
+        let (mut lex, mut lang, mut dir, mut datatype, mut dt_prefix) =
+            ("", None, None, None, None);
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            match (id, ty) {
+                (1, ttype::BINARY) => lex = self.str_slice()?,
+                (2, ttype::BINARY) => lang = Some(self.str_slice()?),
+                (3, ttype::BINARY) => datatype = Some(self.str_slice()?),
+                (5, ttype::BINARY) => dir = Some(self.str_slice()?),
+                (4, ttype::STRUCT) => {
+                    dt_prefix = Some(self.read_pair_str(depth + 1)?);
+                }
+                _ => self.skip(ty, depth + 1)?,
+            }
+        }
+        terms.literal(
+            lex.to_owned(),
+            lang.map(str::to_owned),
+            dir,
+            datatype.map(str::to_owned),
+            dt_prefix,
+        )
+    }
+
+    fn read_statement(&mut self, terms: &mut Terms, depth: usize) -> Res<[Option<Term>; 4]> {
+        let mut out = [None, None, None, None];
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            match (id, ty) {
+                (1..=4, ttype::STRUCT) => {
+                    out[id as usize - 1] = Some(self.read_term(terms, depth + 1)?)
+                }
+                _ => self.skip(ty, depth)?,
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_stream_with_labels(
+        &mut self,
+        sink: &mut dyn FnMut(Quad) -> Res<()>,
+        stored_labels: bool,
+    ) -> Res<()> {
+        let mut terms = Terms {
+            stored_labels,
+            ..Default::default()
+        };
+        while !self.at_end() {
+            let mut last = 0;
+            while let Some((id, ty)) = self.field(&mut last)? {
+                match (id, ty) {
+                    (1, ttype::STRUCT) if stored_labels => {
+                        return bad("prefix declaration in archive data block");
+                    }
+                    (1, ttype::STRUCT) => {
+                        let (p, ns) = self.read_pair_str(0)?;
+                        terms.prefixes.insert(p.to_owned(), ns.to_owned());
+                    }
+                    (2 | 3, ttype::STRUCT) => {
+                        let [s, p, o, g] = self.read_statement(&mut terms, 0)?;
+                        let (Some(s), Some(p), Some(o)) = (s, p, o) else {
+                            return bad("a statement without subject, predicate or object");
+                        };
+                        sink(Terms::make_quad(s, p, o, g)?)?;
+                    }
+                    _ => self.skip(ty, 0)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode one term into reusable scratch buffers, returning a compact slot descriptor
+    /// that borrows from either `self.b` (`'a`) or the caller's scratch buffers.
+    fn decode_slot(
+        &mut self,
+        prefixes: &FxHashMap<&'a str, &'a str>,
+        val_buf: &mut String,
+        dt_buf: &mut String,
+        lang_buf: &mut String,
+    ) -> Res<DecodedSlot<'a>> {
+        let mut last = 0;
+        let mut out: Option<DecodedSlot<'a>> = None;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            let slot = match (id, ty) {
+                (1, ttype::STRUCT) => {
+                    let s = self.read_single_str(0)?;
+                    if let Some(label) = s.strip_prefix("_:") {
+                        DecodedSlot::BlankSlice(label)
+                    } else {
+                        if !fast_valid_strict_iri(s) && oxiri::Iri::parse(s).is_err() {
+                            return bad(format!("invalid IRI: {s}"));
+                        }
+                        DecodedSlot::IriSlice(s)
+                    }
+                }
+                (2, ttype::STRUCT) => DecodedSlot::BlankSlice(self.read_single_str(0)?),
+                (3, ttype::STRUCT) => {
+                    let (mut lex, mut lang, mut dir, mut datatype, mut dt_prefix) =
+                        ("", None, None, None, None);
+                    let mut ll = 0;
+                    while let Some((lid, lty)) = self.field(&mut ll)? {
+                        match (lid, lty) {
+                            (1, ttype::BINARY) => lex = self.str_slice()?,
+                            (2, ttype::BINARY) => lang = Some(self.str_slice()?),
+                            (3, ttype::BINARY) => datatype = Some(self.str_slice()?),
+                            (5, ttype::BINARY) => dir = Some(self.str_slice()?),
+                            (4, ttype::STRUCT) => dt_prefix = Some(self.read_pair_str(1)?),
+                            _ => self.skip(lty, 1)?,
+                        }
+                    }
+                    let lang = lang.filter(|l| !l.is_empty());
+                    if let Some(l) = lang {
+                        let d = match dir.filter(|d| !d.is_empty()) {
+                            None => None,
+                            Some("ltr") => Some(BaseDirection::Ltr),
+                            Some("rtl") => Some(BaseDirection::Rtl),
+                            Some(d) => return bad(format!("invalid base direction '{d}'")),
+                        };
+                        if fast_valid_lang_tag(l) {
+                            DecodedSlot::LitLangSlice(lex, l, d)
+                        } else {
+                            let checked = oxrdf::Literal::new_language_tagged_literal("", l)
+                                .map_err(|e| DecodeError(format!("invalid language tag: {e}")))?;
+                            lang_buf.clear();
+                            lang_buf.push_str(checked.language().unwrap_or(l));
+                            DecodedSlot::LitLangBuf(lex, d)
+                        }
+                    } else if let Some(dt) = datatype.filter(|d| !d.is_empty()) {
+                        if dt == xsd::STRING.as_str() {
+                            DecodedSlot::LitSimpleSlice(lex)
+                        } else {
+                            if !fast_valid_strict_iri(dt) && oxiri::Iri::parse(dt).is_err() {
+                                return bad(format!("invalid datatype IRI: {dt}"));
+                            }
+                            DecodedSlot::LitTypedSlice(lex, dt)
+                        }
+                    } else if let Some((p, loc)) = dt_prefix {
+                        let Some(&ns) = prefixes.get(p) else {
+                            return bad(format!("undeclared prefix '{p}:'"));
+                        };
+                        dt_buf.clear();
+                        dt_buf.push_str(ns);
+                        dt_buf.push_str(loc);
+                        if !fast_valid_strict_iri(dt_buf)
+                            && oxiri::Iri::parse(dt_buf.as_str()).is_err()
+                        {
+                            return bad(format!("invalid datatype IRI: {dt_buf}"));
+                        }
+                        if dt_buf == xsd::STRING.as_str() {
+                            DecodedSlot::LitSimpleSlice(lex)
+                        } else {
+                            DecodedSlot::LitTypedDtBuf(lex)
+                        }
+                    } else {
+                        DecodedSlot::LitSimpleSlice(lex)
+                    }
+                }
+                (4, ttype::STRUCT) => {
+                    let (p, l) = self.read_pair_str(0)?;
+                    let Some(&ns) = prefixes.get(p) else {
+                        return bad(format!("undeclared prefix '{p}:'"));
+                    };
+                    val_buf.clear();
+                    val_buf.push_str(ns);
+                    val_buf.push_str(l);
+                    if val_buf.starts_with("_:") {
+                        DecodedSlot::BlankBuf
+                    } else {
+                        if !fast_valid_strict_iri(val_buf)
+                            && oxiri::Iri::parse(val_buf.as_str()).is_err()
+                        {
+                            return bad(format!("invalid IRI: {val_buf}"));
+                        }
+                        DecodedSlot::IriBuf
+                    }
+                }
+                (9, ttype::STRUCT) => {
+                    return bad("triple terms require owned Thrift reader");
+                }
+                (10, ttype::I64) => {
+                    use std::fmt::Write as _;
+                    let i = self.zigzag()?;
+                    val_buf.clear();
+                    let _ = write!(val_buf, "{i}");
+                    DecodedSlot::LitValBuf(xsd::INTEGER.as_str())
+                }
+                (11, ttype::DOUBLE) => {
+                    let d = self.double()?;
+                    val_buf.clear();
+                    val_buf.push_str(&double_lexical(d));
+                    DecodedSlot::LitValBuf(xsd::DOUBLE.as_str())
+                }
+                (12, ttype::STRUCT) => {
+                    let (mut value, mut scale) = (0i64, 0i32);
+                    let mut l = 0;
+                    while let Some((fid, fty)) = self.field(&mut l)? {
+                        match (fid, fty) {
+                            (1, ttype::I64) => value = self.zigzag()?,
+                            (2, ttype::I32) => scale = self.zigzag()? as i32,
+                            _ => self.skip(fty, 1)?,
+                        }
+                    }
+                    val_buf.clear();
+                    val_buf.push_str(&decimal_lexical(value, scale)?);
+                    DecodedSlot::LitValBuf(xsd::DECIMAL.as_str())
+                }
+                (5..=8, ttype::STRUCT) => {
+                    self.skip(ty, 0)?;
+                    return bad("non-RDF term in RDF data");
+                }
+                _ => {
+                    self.skip(ty, 0)?;
+                    continue;
+                }
+            };
+            out = Some(slot);
+        }
+        out.ok_or_else(|| DecodeError("an empty term in RDF Thrift body".into()))
+    }
+
+    fn read_stream_borrowed(
+        &mut self,
+        sink: &mut dyn FnMut(BorrowedQuad<'_>) -> Res<()>,
+    ) -> Res<()> {
+        let mut prefixes: FxHashMap<&'a str, &'a str> = FxHashMap::default();
+        let (mut sb, mut pb, mut ob, mut dtb, mut lb, mut gb, mut d1, mut d2) = (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        while !self.at_end() {
+            let mut last = 0;
+            while let Some((id, ty)) = self.field(&mut last)? {
+                match (id, ty) {
+                    (1, ttype::STRUCT) => {
+                        let (p, ns) = self.read_pair_str(0)?;
+                        prefixes.insert(p, ns);
+                    }
+                    (2 | 3, ttype::STRUCT) => {
+                        let (mut s_slot, mut p_slot, mut o_slot, mut g_slot) =
+                            (None, None, None, None);
+                        let mut sl = 0;
+                        while let Some((sid, sty)) = self.field(&mut sl)? {
+                            match (sid, sty) {
+                                (1, ttype::STRUCT) => {
+                                    s_slot = Some(
+                                        self.decode_slot(&prefixes, &mut sb, &mut d1, &mut d2)?,
+                                    );
+                                }
+                                (2, ttype::STRUCT) => {
+                                    p_slot = Some(
+                                        self.decode_slot(&prefixes, &mut pb, &mut d1, &mut d2)?,
+                                    );
+                                }
+                                (3, ttype::STRUCT) => {
+                                    o_slot = Some(
+                                        self.decode_slot(&prefixes, &mut ob, &mut dtb, &mut lb)?,
+                                    );
+                                }
+                                (4, ttype::STRUCT) => {
+                                    g_slot = Some(
+                                        self.decode_slot(&prefixes, &mut gb, &mut d1, &mut d2)?,
+                                    );
+                                }
+                                _ => self.skip(sty, 1)?,
+                            }
+                        }
+                        let (Some(s_slot), Some(p_slot), Some(o_slot)) = (s_slot, p_slot, o_slot)
+                        else {
+                            return bad("a statement without subject, predicate or object");
+                        };
+                        let subject = match s_slot.as_term(&sb, &d1, &d2) {
+                            BorrowedTerm::NamedNode(n) => BorrowedSubject::NamedNode(n),
+                            BorrowedTerm::BlankNode(b) => BorrowedSubject::BlankNode(b),
+                            _ => return bad("subject is neither an IRI nor a blank node"),
+                        };
+                        let predicate = match p_slot.as_term(&pb, &d1, &d2) {
+                            BorrowedTerm::NamedNode(n) => n,
+                            _ => return bad("predicate is not an IRI"),
+                        };
+                        let object = o_slot.as_term(&ob, &dtb, &lb);
+                        let graph_name = match g_slot {
+                            None => BorrowedGraphName::DefaultGraph,
+                            Some(gs) => match gs.as_term(&gb, &d1, &d2) {
+                                BorrowedTerm::NamedNode(n) if is_default_graph(n) => {
+                                    BorrowedGraphName::DefaultGraph
+                                }
+                                BorrowedTerm::NamedNode(n) => BorrowedGraphName::NamedNode(n),
+                                BorrowedTerm::BlankNode(b) => BorrowedGraphName::BlankNode(b),
+                                _ => return bad("graph name is neither an IRI nor a blank node"),
+                            },
+                        };
+                        sink(BorrowedQuad {
+                            subject,
+                            predicate,
+                            object,
+                            graph_name,
+                        })?;
+                    }
+                    _ => self.skip(ty, 0)?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+enum DecodedSlot<'a> {
+    IriSlice(&'a str),
+    IriBuf,
+    BlankSlice(&'a str),
+    BlankBuf,
+    LitSimpleSlice(&'a str),
+    LitLangSlice(&'a str, &'a str, Option<BaseDirection>),
+    LitLangBuf(&'a str, Option<BaseDirection>),
+    LitTypedSlice(&'a str, &'a str),
+    LitTypedDtBuf(&'a str),
+    LitValBuf(&'static str),
+}
+
+impl<'a> DecodedSlot<'a> {
+    #[inline]
+    fn as_term<'s>(&self, val_buf: &'s str, dt_buf: &'s str, lang_buf: &'s str) -> BorrowedTerm<'s>
+    where
+        'a: 's,
+    {
+        match *self {
+            DecodedSlot::IriSlice(s) => BorrowedTerm::NamedNode(s),
+            DecodedSlot::IriBuf => BorrowedTerm::NamedNode(val_buf),
+            DecodedSlot::BlankSlice(b) => BorrowedTerm::BlankNode(b),
+            DecodedSlot::BlankBuf => {
+                BorrowedTerm::BlankNode(val_buf.strip_prefix("_:").unwrap_or(val_buf))
+            }
+            DecodedSlot::LitSimpleSlice(v) => BorrowedTerm::Literal(BorrowedLiteral::Simple(v)),
+            DecodedSlot::LitLangSlice(v, l, d) => {
+                BorrowedTerm::Literal(BorrowedLiteral::LanguageTagged {
+                    value: v,
+                    language: l,
+                    direction: d,
+                })
+            }
+            DecodedSlot::LitLangBuf(v, d) => {
+                BorrowedTerm::Literal(BorrowedLiteral::LanguageTagged {
+                    value: v,
+                    language: lang_buf,
+                    direction: d,
+                })
+            }
+            DecodedSlot::LitTypedSlice(v, dt) => BorrowedTerm::Literal(BorrowedLiteral::Typed {
+                value: v,
+                datatype: dt,
+            }),
+            DecodedSlot::LitTypedDtBuf(v) => BorrowedTerm::Literal(BorrowedLiteral::Typed {
+                value: v,
+                datatype: dt_buf,
+            }),
+            DecodedSlot::LitValBuf(dt) => BorrowedTerm::Literal(BorrowedLiteral::Typed {
+                value: val_buf,
+                datatype: dt,
+            }),
+        }
+    }
 }
 
 struct ThriftReader<R> {
@@ -626,22 +1334,44 @@ impl<R: Read> ThriftReader<R> {
         }
     }
 
+    #[inline]
     fn at_end(&mut self) -> Res<bool> {
+        if !self.r.buffer().is_empty() {
+            return Ok(false);
+        }
         Ok(self.r.fill_buf()?.is_empty())
     }
 
+    #[inline]
     fn byte(&mut self) -> Res<u8> {
-        let mut b = [0u8; 1];
-        match self.r.read_exact(&mut b) {
-            Ok(()) => Ok(b[0]),
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => bad("truncated RDF Thrift body"),
-            Err(e) => Err(e.into()),
+        let buf = self.r.buffer();
+        if !buf.is_empty() {
+            let b = buf[0];
+            self.r.consume(1);
+            return Ok(b);
         }
+        self.byte_slow()
     }
 
+    #[cold]
+    fn byte_slow(&mut self) -> Res<u8> {
+        let buf = self.r.fill_buf()?;
+        if buf.is_empty() {
+            return bad("truncated RDF Thrift body");
+        }
+        let b = buf[0];
+        self.r.consume(1);
+        Ok(b)
+    }
+
+    #[inline]
     fn varint(&mut self) -> Res<u64> {
-        let mut v = 0u64;
-        for shift in (0..64).step_by(7) {
+        let first = self.byte()?;
+        if first < 0x80 {
+            return Ok(u64::from(first));
+        }
+        let mut v = u64::from(first & 0x7f);
+        for shift in (7..64).step_by(7) {
             let b = self.byte()?;
             v |= u64::from(b & 0x7f) << shift;
             if b & 0x80 == 0 {
@@ -651,30 +1381,59 @@ impl<R: Read> ThriftReader<R> {
         bad("malformed varint in RDF Thrift body")
     }
 
+    #[inline]
     fn zigzag(&mut self) -> Res<i64> {
         let v = self.varint()?;
         Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
     }
 
-    fn binary(&mut self) -> Res<Vec<u8>> {
+    fn skip_binary(&mut self) -> Res<()> {
+        let mut remaining = self.varint()?;
+        if remaining > MAX_STRING {
+            return bad("string too long in RDF Thrift body");
+        }
+        while remaining > 0 {
+            let buf = self.r.fill_buf()?;
+            if buf.is_empty() {
+                return bad("truncated RDF Thrift body");
+            }
+            let take = (buf.len() as u64).min(remaining) as usize;
+            self.r.consume(take);
+            remaining -= take as u64;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn string(&mut self) -> Res<String> {
         let n = self.varint()?;
         if n > MAX_STRING {
             return bad("string too long in RDF Thrift body");
         }
-        let mut buf = Vec::new();
-        (&mut self.r).take(n).read_to_end(&mut buf)?;
-        if buf.len() as u64 != n {
-            return bad("truncated RDF Thrift body");
+        let n_usize = n as usize;
+        let buf = self.r.buffer();
+        if buf.len() >= n_usize {
+            let s = std::str::from_utf8(&buf[..n_usize])
+                .map_err(|_| DecodeError("invalid UTF-8 in RDF Thrift body".into()))?
+                .to_owned();
+            self.r.consume(n_usize);
+            return Ok(s);
         }
-        Ok(buf)
+        self.string_slow(n)
     }
 
-    fn string(&mut self) -> Res<String> {
-        String::from_utf8(self.binary()?)
-            .map_err(|_| DecodeError("invalid UTF-8 in RDF Thrift body".into()))
+    #[cold]
+    fn string_slow(&mut self, n: u64) -> Res<String> {
+        let mut raw = Vec::with_capacity((n as usize).min(64 << 10));
+        (&mut self.r).take(n).read_to_end(&mut raw)?;
+        if raw.len() as u64 != n {
+            return bad("truncated RDF Thrift body");
+        }
+        String::from_utf8(raw).map_err(|_| DecodeError("invalid UTF-8 in RDF Thrift body".into()))
     }
 
     /// The next field of a struct (`None` at its end): its id and type.
+    #[inline]
     fn field(&mut self, last: &mut i16) -> Res<Option<(i16, u8)>> {
         let b = self.byte()?;
         if b == 0 {
@@ -711,7 +1470,7 @@ impl<R: Read> ThriftReader<R> {
                 self.r.read_exact(&mut b)?;
             }
             ttype::BINARY => {
-                self.binary()?;
+                self.skip_binary()?;
             }
             ttype::LIST | ttype::SET => {
                 let (n, et) = self.list_header()?;
@@ -764,13 +1523,13 @@ impl<R: Read> ThriftReader<R> {
         Ok(f64::from_le_bytes(b))
     }
 
-    /// A struct of string fields: field id → value (other fields skipped).
-    fn strings(&mut self, depth: usize) -> Res<BTreeMap<i16, String>> {
-        let mut out = BTreeMap::new();
+    #[inline]
+    fn single_string(&mut self, depth: usize) -> Res<String> {
+        let mut out = String::new();
         let mut last = 0;
         while let Some((id, ty)) = self.field(&mut last)? {
-            if ty == ttype::BINARY {
-                out.insert(id, self.string()?);
+            if id == 1 && ty == ttype::BINARY {
+                out = self.string()?;
             } else {
                 self.skip(ty, depth + 1)?;
             }
@@ -778,54 +1537,72 @@ impl<R: Read> ThriftReader<R> {
         Ok(out)
     }
 
-    fn term(&mut self, depth: usize) -> Res<WireTerm> {
+    #[inline]
+    fn pair_strings(&mut self, depth: usize) -> Res<(String, String)> {
+        let (mut a, mut b) = (String::new(), String::new());
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            match (id, ty) {
+                (1, ttype::BINARY) => a = self.string()?,
+                (2, ttype::BINARY) => b = self.string()?,
+                _ => self.skip(ty, depth + 1)?,
+            }
+        }
+        Ok((a, b))
+    }
+
+    fn term(&mut self, terms: &mut Terms, depth: usize) -> Res<Term> {
         if depth > MAX_DEPTH {
             return bad("RDF Thrift body nests too deeply");
         }
         let mut last = 0;
-        let mut term = None;
+        let mut term: Option<Term> = None;
         while let Some((id, ty)) = self.field(&mut last)? {
             let t = match (id, ty) {
                 (1, ttype::STRUCT) => {
-                    WireTerm::Iri(self.strings(depth)?.remove(&1).unwrap_or_default())
+                    let s = self.single_string(depth)?;
+                    terms.iri(s)?
                 }
                 (2, ttype::STRUCT) => {
-                    WireTerm::BNode(self.strings(depth)?.remove(&1).unwrap_or_default())
+                    let l = self.single_string(depth)?;
+                    Term::BlankNode(terms.bnode(l)?)
                 }
-                (3, ttype::STRUCT) => self.literal(depth)?,
+                (3, ttype::STRUCT) => self.literal(terms, depth)?,
                 (4, ttype::STRUCT) => {
-                    let mut m = self.strings(depth)?;
-                    WireTerm::PrefixName(
-                        m.remove(&1).unwrap_or_default(),
-                        m.remove(&2).unwrap_or_default(),
-                    )
+                    let (p, l) = self.pair_strings(depth)?;
+                    terms.prefix_name(&p, &l)?
                 }
                 (5, ttype::STRUCT) => {
                     self.skip(ty, depth)?;
-                    WireTerm::NotData("a variable")
+                    return bad("a variable in RDF data");
                 }
                 (6, ttype::STRUCT) => {
                     self.skip(ty, depth)?;
-                    WireTerm::NotData("ANY")
+                    return bad("ANY in RDF data");
                 }
                 (7, ttype::STRUCT) => {
                     self.skip(ty, depth)?;
-                    WireTerm::NotData("an undefined term")
+                    return bad("an undefined term in RDF data");
                 }
                 (8, ttype::STRUCT) => {
                     self.skip(ty, depth)?;
-                    WireTerm::NotData("a repeated term")
+                    return bad("a repeated term in RDF data");
                 }
                 (9, ttype::STRUCT) => {
-                    let [s, p, o, _] = self.statement(depth + 1)?;
-                    WireTerm::Triple(Box::new([
-                        s.unwrap_or(WireTerm::NotData("a missing subject")),
-                        p.unwrap_or(WireTerm::NotData("a missing predicate")),
-                        o.unwrap_or(WireTerm::NotData("a missing object")),
-                    ]))
+                    let [s, p, o, _] = self.statement(terms, depth + 1)?;
+                    let (Some(s), Some(p), Some(o)) = (s, p, o) else {
+                        return bad("a missing term in triple term");
+                    };
+                    Term::Triple(Box::new(Terms::make_triple(s, p, o)?))
                 }
-                (10, ttype::I64) => WireTerm::Integer(self.zigzag()?),
-                (11, ttype::DOUBLE) => WireTerm::Double(self.double()?),
+                (10, ttype::I64) => {
+                    let i = self.zigzag()?;
+                    Term::Literal(Literal::new_typed_literal(i.to_string(), xsd::INTEGER))
+                }
+                (11, ttype::DOUBLE) => {
+                    let d = self.double()?;
+                    Term::Literal(Literal::new_typed_literal(double_lexical(d), xsd::DOUBLE))
+                }
                 (12, ttype::STRUCT) => {
                     let (mut value, mut scale) = (0i64, 0i32);
                     let mut l = 0;
@@ -836,7 +1613,10 @@ impl<R: Read> ThriftReader<R> {
                             _ => self.skip(fty, depth + 1)?,
                         }
                     }
-                    WireTerm::Decimal(value, scale)
+                    Term::Literal(Literal::new_typed_literal(
+                        decimal_lexical(value, scale)?,
+                        xsd::DECIMAL,
+                    ))
                 }
                 _ => {
                     self.skip(ty, depth)?;
@@ -848,7 +1628,7 @@ impl<R: Read> ThriftReader<R> {
         term.ok_or_else(|| DecodeError("an empty term in RDF Thrift body".into()))
     }
 
-    fn literal(&mut self, depth: usize) -> Res<WireTerm> {
+    fn literal(&mut self, terms: &Terms, depth: usize) -> Res<Term> {
         let (mut lex, mut lang, mut dir, mut datatype, mut dt_prefix) =
             (String::new(), None, None, None, None);
         let mut last = 0;
@@ -859,31 +1639,29 @@ impl<R: Read> ThriftReader<R> {
                 (3, ttype::BINARY) => datatype = Some(self.string()?),
                 (5, ttype::BINARY) => dir = Some(self.string()?),
                 (4, ttype::STRUCT) => {
-                    let mut m = self.strings(depth + 1)?;
-                    dt_prefix = Some((
-                        m.remove(&1).unwrap_or_default(),
-                        m.remove(&2).unwrap_or_default(),
-                    ));
+                    dt_prefix = Some(self.pair_strings(depth + 1)?);
                 }
                 _ => self.skip(ty, depth + 1)?,
             }
         }
-        Ok(WireTerm::Literal {
+        terms.literal(
             lex,
             lang,
-            dir,
+            dir.as_deref(),
             datatype,
-            dt_prefix,
-        })
+            dt_prefix.as_ref().map(|(p, l)| (p.as_str(), l.as_str())),
+        )
     }
 
     /// An `RDF_Triple` or `RDF_Quad`: S, P, O and G.
-    fn statement(&mut self, depth: usize) -> Res<[Option<WireTerm>; 4]> {
+    fn statement(&mut self, terms: &mut Terms, depth: usize) -> Res<[Option<Term>; 4]> {
         let mut out = [None, None, None, None];
         let mut last = 0;
         while let Some((id, ty)) = self.field(&mut last)? {
             match (id, ty) {
-                (1..=4, ttype::STRUCT) => out[id as usize - 1] = Some(self.term(depth + 1)?),
+                (1..=4, ttype::STRUCT) => {
+                    out[id as usize - 1] = Some(self.term(terms, depth + 1)?);
+                }
                 _ => self.skip(ty, depth)?,
             }
         }
@@ -913,18 +1691,15 @@ impl<R: Read> ThriftReader<R> {
                         return bad("prefix declaration in archive data block");
                     }
                     (1, ttype::STRUCT) => {
-                        let mut m = self.strings(0)?;
-                        terms.prefixes.insert(
-                            m.remove(&1).unwrap_or_default(),
-                            m.remove(&2).unwrap_or_default(),
-                        );
+                        let (p, ns) = self.pair_strings(0)?;
+                        terms.prefixes.insert(p, ns);
                     }
                     (2 | 3, ttype::STRUCT) => {
-                        let [s, p, o, g] = self.statement(0)?;
+                        let [s, p, o, g] = self.statement(&mut terms, 0)?;
                         let (Some(s), Some(p), Some(o)) = (s, p, o) else {
                             return bad("a statement without subject, predicate or object");
                         };
-                        sink(terms.quad(s, p, o, g)?)?;
+                        sink(Terms::make_quad(s, p, o, g)?)?;
                     }
                     _ => self.skip(ty, 0)?,
                 }
@@ -952,9 +1727,17 @@ enum Field<'a> {
     Fixed32,
 }
 
+#[inline]
 fn proto_varint(b: &mut &[u8]) -> Res<u64> {
-    let mut v = 0u64;
-    for shift in (0..64).step_by(7) {
+    let Some((&first, rest)) = b.split_first() else {
+        return bad("truncated RDF Protobuf message");
+    };
+    *b = rest;
+    if first < 0x80 {
+        return Ok(u64::from(first));
+    }
+    let mut v = u64::from(first & 0x7f);
+    for shift in (7..64).step_by(7) {
         let Some((&x, rest)) = b.split_first() else {
             return bad("truncated RDF Protobuf message");
         };
@@ -967,11 +1750,13 @@ fn proto_varint(b: &mut &[u8]) -> Res<u64> {
     bad("malformed varint in RDF Protobuf body")
 }
 
+#[inline]
 fn unzigzag(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
 impl<'a> Msg<'a> {
+    #[inline]
     fn next(&mut self) -> Res<Option<(u64, Field<'a>)>> {
         if self.b.is_empty() {
             return Ok(None);
@@ -1009,24 +1794,38 @@ impl<'a> Msg<'a> {
     }
 }
 
-fn utf8(b: &[u8]) -> Res<String> {
-    String::from_utf8(b.to_vec())
-        .map_err(|_| DecodeError("invalid UTF-8 in RDF Protobuf body".into()))
+#[inline]
+fn utf8_str(b: &[u8]) -> Res<&str> {
+    std::str::from_utf8(b).map_err(|_| DecodeError("invalid UTF-8 in RDF Protobuf body".into()))
 }
 
-/// A message of string fields: field number → value.
-fn proto_strings(b: &[u8]) -> Res<BTreeMap<u64, String>> {
+#[inline]
+fn proto_single_str(b: &[u8]) -> Res<&str> {
     let mut m = Msg { b };
-    let mut out = BTreeMap::new();
+    let mut s = "";
     while let Some((n, f)) = m.next()? {
-        if let Field::Bytes(x) = f {
-            out.insert(n, utf8(x)?);
+        if let (1, Field::Bytes(x)) = (n, f) {
+            s = utf8_str(x)?;
         }
     }
-    Ok(out)
+    Ok(s)
 }
 
-fn proto_term(b: &[u8], depth: usize) -> Res<WireTerm> {
+#[inline]
+fn proto_pair_str(b: &[u8]) -> Res<(&str, &str)> {
+    let mut m = Msg { b };
+    let (mut a, mut c) = ("", "");
+    while let Some((n, f)) = m.next()? {
+        match (n, f) {
+            (1, Field::Bytes(x)) => a = utf8_str(x)?,
+            (2, Field::Bytes(x)) => c = utf8_str(x)?,
+            _ => {}
+        }
+    }
+    Ok((a, c))
+}
+
+fn proto_term(terms: &mut Terms, b: &[u8], depth: usize) -> Res<Term> {
     if depth > MAX_DEPTH {
         return bad("RDF Protobuf body nests too deeply");
     }
@@ -1034,32 +1833,32 @@ fn proto_term(b: &[u8], depth: usize) -> Res<WireTerm> {
     let mut term = None;
     while let Some((n, f)) = m.next()? {
         let t = match (n, f) {
-            (1, Field::Bytes(x)) => WireTerm::Iri(proto_strings(x)?.remove(&1).unwrap_or_default()),
-            (2, Field::Bytes(x)) => {
-                WireTerm::BNode(proto_strings(x)?.remove(&1).unwrap_or_default())
-            }
-            (3, Field::Bytes(x)) => proto_literal(x)?,
+            (1, Field::Bytes(x)) => terms.iri_str(proto_single_str(x)?)?,
+            (2, Field::Bytes(x)) => Term::BlankNode(terms.bnode_str(proto_single_str(x)?)?),
+            (3, Field::Bytes(x)) => proto_literal(terms, x)?,
             (4, Field::Bytes(x)) => {
-                let mut s = proto_strings(x)?;
-                WireTerm::PrefixName(
-                    s.remove(&1).unwrap_or_default(),
-                    s.remove(&2).unwrap_or_default(),
-                )
+                let (p, l) = proto_pair_str(x)?;
+                terms.prefix_name(p, l)?
             }
-            (5, _) => WireTerm::NotData("a variable"),
+            (5, _) => return bad("a variable in RDF data"),
             (6, Field::Bytes(x)) => {
-                let [s, p, o, _] = proto_statement(x, depth + 1)?;
-                WireTerm::Triple(Box::new([
-                    s.unwrap_or(WireTerm::NotData("a missing subject")),
-                    p.unwrap_or(WireTerm::NotData("a missing predicate")),
-                    o.unwrap_or(WireTerm::NotData("a missing object")),
-                ]))
+                let [s, p, o, _] = proto_statement(terms, x, depth + 1)?;
+                let (Some(s), Some(p), Some(o)) = (s, p, o) else {
+                    return bad("a missing term in triple term");
+                };
+                Term::Triple(Box::new(Terms::make_triple(s, p, o)?))
             }
-            (7, _) => WireTerm::NotData("ANY"),
-            (8, _) => WireTerm::NotData("an undefined term"),
-            (9, _) => WireTerm::NotData("a repeated term"),
-            (20, Field::Varint(v)) => WireTerm::Integer(unzigzag(v)),
-            (21, Field::Fixed64(x)) => WireTerm::Double(f64::from_le_bytes(x)),
+            (7, _) => return bad("ANY in RDF data"),
+            (8, _) => return bad("an undefined term in RDF data"),
+            (9, _) => return bad("a repeated term in RDF data"),
+            (20, Field::Varint(v)) => Term::Literal(Literal::new_typed_literal(
+                unzigzag(v).to_string(),
+                xsd::INTEGER,
+            )),
+            (21, Field::Fixed64(x)) => Term::Literal(Literal::new_typed_literal(
+                double_lexical(f64::from_le_bytes(x)),
+                xsd::DOUBLE,
+            )),
             (22, Field::Bytes(x)) => {
                 let mut d = Msg { b: x };
                 let (mut value, mut scale) = (0i64, 0i32);
@@ -1070,7 +1869,10 @@ fn proto_term(b: &[u8], depth: usize) -> Res<WireTerm> {
                         _ => {}
                     }
                 }
-                WireTerm::Decimal(value, scale)
+                Term::Literal(Literal::new_typed_literal(
+                    decimal_lexical(value, scale)?,
+                    xsd::DECIMAL,
+                ))
             }
             _ => continue,
         };
@@ -1079,50 +1881,45 @@ fn proto_term(b: &[u8], depth: usize) -> Res<WireTerm> {
     term.ok_or_else(|| DecodeError("an empty term in RDF Protobuf body".into()))
 }
 
-fn proto_literal(b: &[u8]) -> Res<WireTerm> {
+fn proto_literal(terms: &Terms, b: &[u8]) -> Res<Term> {
     let mut m = Msg { b };
-    let (mut lex, mut lang, mut dir, mut datatype, mut dt_prefix) =
-        (String::new(), None, None, None, None);
+    let (mut lex, mut lang, mut dir, mut datatype, mut dt_prefix) = ("", None, None, None, None);
     while let Some((n, f)) = m.next()? {
         match (n, f) {
-            (1, Field::Bytes(x)) => lex = utf8(x)?,
-            (2, Field::Bytes(x)) => lang = Some(utf8(x)?),
+            (1, Field::Bytes(x)) => lex = utf8_str(x)?,
+            (2, Field::Bytes(x)) => lang = Some(utf8_str(x)?),
             (5, Field::Bytes(x)) => {
-                let ld = utf8(x)?;
+                let ld = utf8_str(x)?;
                 match ld.split_once("--") {
                     Some((l, d)) => {
-                        lang = Some(l.to_string());
-                        dir = Some(d.to_string());
+                        lang = Some(l);
+                        dir = Some(d);
                     }
                     None => return bad(format!("invalid language and direction '{ld}'")),
                 }
             }
-            (3, Field::Bytes(x)) => datatype = Some(utf8(x)?),
+            (3, Field::Bytes(x)) => datatype = Some(utf8_str(x)?),
             (4, Field::Bytes(x)) => {
-                let mut s = proto_strings(x)?;
-                dt_prefix = Some((
-                    s.remove(&1).unwrap_or_default(),
-                    s.remove(&2).unwrap_or_default(),
-                ));
+                dt_prefix = Some(proto_pair_str(x)?);
             }
             _ => {}
         }
     }
-    Ok(WireTerm::Literal {
-        lex,
-        lang,
+    terms.literal(
+        lex.to_owned(),
+        lang.map(str::to_owned),
         dir,
-        datatype,
+        datatype.map(str::to_owned),
         dt_prefix,
-    })
+    )
 }
 
-fn proto_statement(b: &[u8], depth: usize) -> Res<[Option<WireTerm>; 4]> {
+fn proto_statement(terms: &mut Terms, b: &[u8], depth: usize) -> Res<[Option<Term>; 4]> {
     let mut m = Msg { b };
     let mut out = [None, None, None, None];
     while let Some((n, f)) = m.next()? {
         if let (1..=4, Field::Bytes(x)) = (n, f) {
-            out[n as usize - 1] = Some(proto_term(x, depth + 1)?);
+            out[n as usize - 1] = Some(proto_term(terms, x, depth + 1)?);
         }
     }
     Ok(out)
@@ -1135,26 +1932,54 @@ impl<R: Read> ProtoReader<R> {
         }
     }
 
-    /// The next length-delimited message, `None` at the end.
+    #[inline]
+    fn byte(&mut self) -> Res<u8> {
+        let buf = self.r.buffer();
+        if !buf.is_empty() {
+            let b = buf[0];
+            self.r.consume(1);
+            return Ok(b);
+        }
+        let buf = self.r.fill_buf()?;
+        if buf.is_empty() {
+            return bad("truncated RDF Protobuf body");
+        }
+        let b = buf[0];
+        self.r.consume(1);
+        Ok(b)
+    }
+
+    /// The next length-delimited message, `false` at the end.
     fn message(&mut self, buf: &mut Vec<u8>) -> Res<bool> {
-        if self.r.fill_buf()?.is_empty() {
+        if self.r.buffer().is_empty() && self.r.fill_buf()?.is_empty() {
             return Ok(false);
         }
-        let mut n = 0u64;
-        for shift in (0..64).step_by(7) {
-            let mut b = [0u8; 1];
-            if self.r.read_exact(&mut b).is_err() {
-                return bad("truncated RDF Protobuf body");
+        let first = self.byte()?;
+        let n = if first < 0x80 {
+            u64::from(first)
+        } else {
+            let mut v = u64::from(first & 0x7f);
+            for shift in (7..64).step_by(7) {
+                let b = self.byte()?;
+                v |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
             }
-            n |= u64::from(b[0] & 0x7f) << shift;
-            if b[0] & 0x80 == 0 {
-                break;
-            }
-        }
+            v
+        };
         if n > MAX_STRING {
             return bad("message too long in RDF Protobuf body");
         }
+        let n_usize = n as usize;
         buf.clear();
+        let avail = self.r.buffer();
+        if avail.len() >= n_usize {
+            buf.extend_from_slice(&avail[..n_usize]);
+            self.r.consume(n_usize);
+            return Ok(true);
+        }
+        buf.reserve(n_usize.min(64 << 10));
         (&mut self.r).take(n).read_to_end(buf)?;
         if buf.len() as u64 != n {
             return bad("truncated RDF Protobuf body");
@@ -1164,24 +1989,21 @@ impl<R: Read> ProtoReader<R> {
 
     fn read_stream(&mut self, sink: &mut dyn FnMut(Quad) -> Res<()>) -> Res<()> {
         let mut terms = Terms::default();
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(1024);
         while self.message(&mut buf)? {
             let mut m = Msg { b: &buf };
             while let Some((n, f)) = m.next()? {
                 match (n, f) {
                     (1, Field::Bytes(x)) => {
-                        let mut s = proto_strings(x)?;
-                        terms.prefixes.insert(
-                            s.remove(&1).unwrap_or_default(),
-                            s.remove(&2).unwrap_or_default(),
-                        );
+                        let (p, ns) = proto_pair_str(x)?;
+                        terms.prefixes.insert(p.to_owned(), ns.to_owned());
                     }
                     (2 | 3, Field::Bytes(x)) => {
-                        let [s, p, o, g] = proto_statement(x, 0)?;
+                        let [s, p, o, g] = proto_statement(&mut terms, x, 0)?;
                         let (Some(s), Some(p), Some(o)) = (s, p, o) else {
                             return bad("a statement without subject, predicate or object");
                         };
-                        sink(terms.quad(s, p, o, g)?)?;
+                        sink(Terms::make_quad(s, p, o, g)?)?;
                     }
                     // the base IRI: Jena resolves nothing against it either
                     _ => {}
@@ -1215,21 +2037,69 @@ mod rdf_json {
     }
 
     impl Context<'_> {
-        fn emit<E: de::Error>(&mut self, s: &str, p: &str, object: WireTerm) -> Result<(), E> {
-            let subject = match s.strip_prefix("_:") {
-                Some(label) => WireTerm::BNode(label.to_owned()),
-                None => WireTerm::Iri(s.to_owned()),
+        fn parse_subject<E: de::Error>(&mut self, s: &str) -> Result<NamedOrBlankNode, E> {
+            let res = match s.strip_prefix("_:") {
+                Some(label) => self.terms.bnode_str(label).map(NamedOrBlankNode::BlankNode),
+                None => Terms::named_node_str(s).map(NamedOrBlankNode::NamedNode),
             };
-            let result = self
-                .terms
-                .quad(subject, WireTerm::Iri(p.to_owned()), object, None)
-                .and_then(|q| (self.sink)(q));
+            res.map_err(|error| {
+                let message = error.to_string();
+                self.failure = Some(error);
+                E::custom(message)
+            })
+        }
+
+        fn parse_predicate<E: de::Error>(&mut self, p: &str) -> Result<NamedNode, E> {
+            Terms::named_node_str(p).map_err(|error| {
+                let message = error.to_string();
+                self.failure = Some(error);
+                E::custom(message)
+            })
+        }
+
+        fn emit<E: de::Error>(
+            &mut self,
+            subject: NamedOrBlankNode,
+            predicate: NamedNode,
+            object: JsonObject,
+        ) -> Result<(), E> {
+            let obj_term = match object {
+                JsonObject::Uri(v) => self.terms.iri(v),
+                JsonObject::BNode(l) => self.terms.bnode(l).map(Term::BlankNode),
+                JsonObject::Literal {
+                    lex,
+                    lang,
+                    dir,
+                    datatype,
+                } => self
+                    .terms
+                    .literal(lex, lang, dir.as_deref(), datatype, None),
+            };
+            let result = obj_term.and_then(|object| {
+                (self.sink)(Quad {
+                    subject,
+                    predicate,
+                    object,
+                    graph_name: GraphName::DefaultGraph,
+                })
+            });
             result.map_err(|error| {
                 let message = error.to_string();
                 self.failure = Some(error);
                 E::custom(message)
             })
         }
+    }
+
+    enum JsonObject {
+        Uri(String),
+        BNode(String),
+        Literal {
+            lex: String,
+            lang: Option<String>,
+            dir: Option<String>,
+            datatype: Option<String>,
+        },
     }
 
     struct Subjects<'a, 'sink>(&'a mut Context<'sink>);
@@ -1248,9 +2118,11 @@ mod rdf_json {
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while let Some(subject) = map.next_key::<String>()? {
+                let mut parsed_subject = None;
                 map.next_value_seed(Predicates {
                     context: self.0,
                     subject: &subject,
+                    parsed_subject: &mut parsed_subject,
                 })?;
             }
             Ok(())
@@ -1260,6 +2132,7 @@ mod rdf_json {
     struct Predicates<'a, 'sink> {
         context: &'a mut Context<'sink>,
         subject: &'a str,
+        parsed_subject: &'a mut Option<NamedOrBlankNode>,
     }
 
     impl<'de> DeserializeSeed<'de> for Predicates<'_, '_> {
@@ -1283,6 +2156,7 @@ mod rdf_json {
                 map.next_value_seed(Objects {
                     context: self.context,
                     subject: self.subject,
+                    parsed_subject: self.parsed_subject,
                     predicate: &predicate,
                 })?;
             }
@@ -1293,6 +2167,7 @@ mod rdf_json {
     struct Objects<'a, 'sink> {
         context: &'a mut Context<'sink>,
         subject: &'a str,
+        parsed_subject: &'a mut Option<NamedOrBlankNode>,
         predicate: &'a str,
     }
 
@@ -1313,10 +2188,60 @@ mod rdf_json {
             )
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let mut parsed_pred: Option<NamedNode> = None;
             while let Some(object) = seq.next_element::<Object>()? {
-                self.context.emit(self.subject, self.predicate, object.0)?;
+                let subj = match self.parsed_subject {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = self.context.parse_subject(self.subject)?;
+                        *self.parsed_subject = Some(s.clone());
+                        s
+                    }
+                };
+                let pred = match &parsed_pred {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = self.context.parse_predicate(self.predicate)?;
+                        parsed_pred = Some(p.clone());
+                        p
+                    }
+                };
+                self.context.emit(subj, pred, object.0)?;
             }
             Ok(())
+        }
+    }
+
+    /// Zero-allocation field key recognizer for RDF/JSON object maps.
+    enum FieldKey {
+        Value,
+        Type,
+        Lang,
+        Direction,
+        Datatype,
+        Other,
+    }
+
+    impl<'de> Deserialize<'de> for FieldKey {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl Visitor<'_> for KeyVisitor {
+                type Value = FieldKey;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a string field name")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<FieldKey, E> {
+                    Ok(match v {
+                        "value" => FieldKey::Value,
+                        "type" => FieldKey::Type,
+                        "lang" => FieldKey::Lang,
+                        "direction" => FieldKey::Direction,
+                        "datatype" => FieldKey::Datatype,
+                        _ => FieldKey::Other,
+                    })
+                }
+            }
+            d.deserialize_str(KeyVisitor)
         }
     }
 
@@ -1366,7 +2291,7 @@ mod rdf_json {
         }
     }
 
-    struct Object(WireTerm);
+    struct Object(JsonObject);
 
     impl<'de> Deserialize<'de> for Object {
         fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -1379,14 +2304,14 @@ mod rdf_json {
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Object, A::Error> {
                     let (mut value, mut kind, mut lang, mut dir, mut datatype) =
                         (None, None, None, None, None);
-                    while let Some(key) = map.next_key::<String>()? {
-                        let field = match key.as_str() {
-                            "value" => &mut value,
-                            "type" => &mut kind,
-                            "lang" => &mut lang,
-                            "direction" => &mut dir,
-                            "datatype" => &mut datatype,
-                            _ => {
+                    while let Some(key) = map.next_key::<FieldKey>()? {
+                        let field = match key {
+                            FieldKey::Value => &mut value,
+                            FieldKey::Type => &mut kind,
+                            FieldKey::Lang => &mut lang,
+                            FieldKey::Direction => &mut dir,
+                            FieldKey::Datatype => &mut datatype,
+                            FieldKey::Other => {
                                 map.next_value::<IgnoredAny>()?;
                                 continue;
                             }
@@ -1396,16 +2321,19 @@ mod rdf_json {
                     let value = value
                         .ok_or_else(|| de::Error::custom("RDF/JSON: an object without value"))?;
                     Ok(Object(match kind.as_deref() {
-                        Some("uri") => WireTerm::Iri(value),
+                        Some("uri") => JsonObject::Uri(value),
                         Some("bnode") => {
-                            WireTerm::BNode(value.strip_prefix("_:").unwrap_or(&value).to_owned())
+                            let b = match value.strip_prefix("_:") {
+                                Some(stripped) => stripped.to_owned(),
+                                None => value,
+                            };
+                            JsonObject::BNode(b)
                         }
-                        Some("literal") => WireTerm::Literal {
+                        Some("literal") => JsonObject::Literal {
                             lex: value,
                             lang,
                             dir,
                             datatype,
-                            dt_prefix: None,
                         },
                         kind => {
                             return Err(de::Error::custom(format!(
@@ -1425,7 +2353,8 @@ mod rdf_json {
             sink,
             failure: None,
         };
-        let mut reader = serde_json::Deserializer::from_reader(BufReader::new(input));
+        let mut reader =
+            serde_json::Deserializer::from_reader(BufReader::with_capacity(64 << 10, input));
         Subjects(&mut context)
             .deserialize(&mut reader)
             .and_then(|()| reader.end())

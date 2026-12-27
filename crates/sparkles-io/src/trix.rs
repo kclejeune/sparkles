@@ -19,6 +19,7 @@
 //! one `<graph>` element per run of quads of a graph, the default graph's without a
 //! name, full IRIs in `<uri>` and two-space indentation.
 
+use crate::fast_validate::{fast_valid_lang_tag, fast_valid_strict_iri};
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{
     BaseDirection, BlankNode, GraphName, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Quad,
@@ -28,7 +29,7 @@ use quick_xml::escape::unescape;
 use quick_xml::events::{BytesRef, Event};
 use quick_xml::name::{QName, ResolveResult};
 use quick_xml::reader::NsReader;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::io::{self, BufRead, Write};
 
 /// The TriX namespace, on the root element the writer writes.
@@ -99,16 +100,48 @@ enum State {
 /// The namespace of `xml:lang`.
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
-/// An attribute: its namespace, local name and value.
-struct Attr {
-    ns: Option<String>,
-    local: String,
-    value: String,
+/// The terms of an open `<triple>` stored inline on the stack (no per-triple Vec alloc).
+struct Open {
+    terms: [Option<Term>; 3],
+    len: u8,
 }
 
-/// The terms of an open `<triple>`.
-struct Open {
-    terms: Vec<Term>,
+impl Open {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            terms: [None, None, None],
+            len: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NodeTag {
+    Uri,
+    Id,
+    QName,
+}
+
+impl NodeTag {
+    fn as_str(self) -> &'static str {
+        match self {
+            NodeTag::Uri => "uri",
+            NodeTag::Id => "id",
+            NodeTag::QName => "qname",
+        }
+    }
+}
+
+/// Decoded action from a borrowed `Event::Start` so `self.buf` can be reused immediately
+/// without calling `event.into_owned()` or allocating tag `String`s.
+enum StartAction {
+    Trix,
+    Graph,
+    Triple,
+    Node(NodeTag),
+    PlainLiteral(Option<String>),
+    TypedLiteral(String),
 }
 
 /// A reference as it was written. The reader gives each reference in text as an event of
@@ -143,7 +176,7 @@ struct Reader<R: BufRead> {
     graph_has_triples: bool,
     stack: Vec<Open>,
     /// blank node labels that are not valid N-Triples labels, mapped to fresh nodes
-    bnodes: HashMap<String, BlankNode>,
+    bnodes: FxHashMap<String, BlankNode>,
 }
 
 impl<R: BufRead> Reader<R> {
@@ -163,13 +196,13 @@ impl<R: BufRead> Reader<R> {
         };
         Ok(Reader {
             xml,
-            buf: Vec::new(),
+            buf: Vec::with_capacity(256),
             base,
             state: State::Outer,
             graph: None,
             graph_has_triples: false,
-            stack: Vec::new(),
-            bnodes: HashMap::new(),
+            stack: Vec::with_capacity(4),
+            bnodes: FxHashMap::default(),
         })
     }
 
@@ -191,60 +224,203 @@ impl<R: BufRead> Reader<R> {
     fn next_quad(&mut self) -> Result<Option<Quad>, TrixError> {
         loop {
             self.buf.clear();
-            let event = match self.xml.read_event_into(&mut self.buf) {
-                Ok(e) => e.into_owned(),
-                Err(e) => return self.xml_err(e),
-            };
-            match event {
-                Event::Start(start) => {
-                    let tag = start.local_name().as_ref().to_string();
-                    self.start(&tag, &start)?;
-                }
-                Event::End(end) => {
-                    if let Some(q) = self.end(end.local_name().as_ref())? {
-                        return Ok(Some(q));
+            let action = {
+                let event = match self.xml.read_event_into(&mut self.buf) {
+                    Ok(e) => e,
+                    Err(e) => return self.xml_err(e),
+                };
+                match event {
+                    Event::Start(start) => {
+                        Some(Self::classify_start(&self.xml, self.state, &start)?)
                     }
+                    Event::End(end) => {
+                        let end_kind = match end.local_name().as_ref() {
+                            "triple" => 1u8,
+                            "graph" => 2u8,
+                            "trix" | "TriX" => 3u8,
+                            _ => 0u8,
+                        };
+                        if end_kind != 0
+                            && let Some(q) = self.end(end_kind)?
+                        {
+                            return Ok(Some(q));
+                        }
+                        None
+                    }
+                    Event::Eof => {
+                        return match self.state {
+                            State::Done => Ok(None),
+                            State::Outer => self.err("no TriX element in the document"),
+                            _ => self.err("the document ends inside an element"),
+                        };
+                    }
+                    _ => None,
                 }
-                Event::Eof => {
-                    return match self.state {
-                        State::Done => Ok(None),
-                        State::Outer => self.err("no TriX element in the document"),
-                        _ => self.err("the document ends inside an element"),
-                    };
-                }
-                // character data between the structural elements, comments, processing
-                // instructions, the XML declaration and a DOCTYPE are skipped
-                _ => {}
+            };
+            if let Some(action) = action {
+                self.handle_start(action)?;
             }
         }
     }
 
-    fn start(
-        &mut self,
-        tag: &str,
+    fn classify_start(
+        xml: &NsReader<R>,
+        state: State,
         start: &quick_xml::events::BytesStart<'_>,
-    ) -> Result<(), TrixError> {
-        let misplaced = |r: &Self| r.err(format!("out of place XML element <{tag}>"));
+    ) -> Result<StartAction, TrixError> {
+        let err = |msg: String| {
+            Err(TrixError {
+                message: msg,
+                position: xml.buffer_position(),
+            })
+        };
+        let xml_err = |e: quick_xml::Error| {
+            Err(TrixError {
+                message: format!("XML error: {e}"),
+                position: xml.error_position(),
+            })
+        };
+        let tag = start.local_name();
+        let tag = tag.as_ref();
         match tag {
             "trix" | "TriX" => {
-                if self.state != State::Outer {
-                    return misplaced(self);
+                if state != State::Outer {
+                    return err(format!("out of place XML element <{tag}>"));
                 }
-                self.state = State::Trix;
+                Ok(StartAction::Trix)
             }
             "graph" => {
-                if self.state != State::Trix {
-                    return misplaced(self);
+                if state != State::Trix {
+                    return err(format!("out of place XML element <{tag}>"));
                 }
+                Ok(StartAction::Graph)
+            }
+            "triple" => match state {
+                State::Graph | State::Triple => Ok(StartAction::Triple),
+                _ => err(format!("out of place XML element <{tag}>")),
+            },
+            "uri" => Ok(StartAction::Node(NodeTag::Uri)),
+            "id" => Ok(StartAction::Node(NodeTag::Id)),
+            "qname" => Ok(StartAction::Node(NodeTag::QName)),
+            "plainLiteral" => {
+                if state == State::Graph {
+                    return err("a graph name cannot be a literal".into());
+                }
+                if state != State::Triple {
+                    return err(format!("out of place XML element <{tag}>"));
+                }
+                let mut lang = None;
+                for a in start.attributes() {
+                    let a = match a {
+                        Ok(a) => a,
+                        Err(e) => return xml_err(e.into()),
+                    };
+                    let key = a.key;
+                    if key.as_ref() == "xmlns" || key.as_ref().starts_with("xmlns:") {
+                        continue;
+                    }
+                    let (ns, local) = xml.resolver().resolve_attribute(key);
+                    let is_xml_ns = match ns {
+                        ResolveResult::Bound(n) => n.as_ref() == XML_NS,
+                        ResolveResult::Unbound => false,
+                        ResolveResult::Unknown(p) if p == "xml" => true,
+                        ResolveResult::Unknown(p) => {
+                            return err(format!("undefined namespace prefix '{p}'"));
+                        }
+                    };
+                    if is_xml_ns && local.as_ref() == "lang" {
+                        let v = match unescape(&a.value) {
+                            Ok(v) => v.into_owned(),
+                            Err(e) => {
+                                return Err(TrixError {
+                                    message: format!("XML error: {e}"),
+                                    position: xml.error_position(),
+                                });
+                            }
+                        };
+                        lang = Some(v);
+                    } else {
+                        return err(format!(
+                            "unexpected attribute '{}' on <plainLiteral>",
+                            local.as_ref()
+                        ));
+                    }
+                }
+                Ok(StartAction::PlainLiteral(lang))
+            }
+            "typedLiteral" => {
+                if state == State::Graph {
+                    return err("a graph name cannot be a literal".into());
+                }
+                if state != State::Triple {
+                    return err(format!("out of place XML element <{tag}>"));
+                }
+                let mut datatype: Option<String> = None;
+                let mut count = 0usize;
+                for a in start.attributes() {
+                    let a = match a {
+                        Ok(a) => a,
+                        Err(e) => return xml_err(e.into()),
+                    };
+                    let key = a.key;
+                    if key.as_ref() == "xmlns" || key.as_ref().starts_with("xmlns:") {
+                        continue;
+                    }
+                    count += 1;
+                    if count > 1 {
+                        return err("<typedLiteral> takes one attribute, datatype".into());
+                    }
+                    let (ns, local) = xml.resolver().resolve_attribute(key);
+                    let ns_ok = match ns {
+                        ResolveResult::Unbound => true,
+                        ResolveResult::Bound(n) => n.as_ref() == NAMESPACE,
+                        ResolveResult::Unknown(p) if p == "xml" => false,
+                        ResolveResult::Unknown(p) => {
+                            return err(format!("undefined namespace prefix '{p}'"));
+                        }
+                    };
+                    if local.as_ref() == "datatype" && ns_ok {
+                        let v = match unescape(&a.value) {
+                            Ok(v) => v.into_owned(),
+                            Err(e) => {
+                                return Err(TrixError {
+                                    message: format!("XML error: {e}"),
+                                    position: xml.error_position(),
+                                });
+                            }
+                        };
+                        datatype = Some(v);
+                    } else {
+                        return err(format!(
+                            "unexpected attribute '{}' on <typedLiteral>",
+                            local.as_ref()
+                        ));
+                    }
+                }
+                let Some(datatype) = datatype else {
+                    return err("<typedLiteral> without a datatype attribute".into());
+                };
+                Ok(StartAction::TypedLiteral(datatype))
+            }
+            other => err(format!("unrecognized XML element <{other}>")),
+        }
+    }
+
+    fn handle_start(&mut self, action: StartAction) -> Result<(), TrixError> {
+        match action {
+            StartAction::Trix => {
+                self.state = State::Trix;
+            }
+            StartAction::Graph => {
                 self.state = State::Graph;
                 self.graph = None;
                 self.graph_has_triples = false;
             }
-            "triple" => match self.state {
+            StartAction::Triple => match self.state {
                 State::Graph => {
                     self.state = State::Triple;
                     self.graph_has_triples = true;
-                    self.stack.push(Open { terms: Vec::new() });
+                    self.stack.push(Open::new());
                 }
                 State::Triple => {
                     self.check_room()?;
@@ -254,12 +430,12 @@ impl<R: BufRead> Reader<R> {
                             crate::nesting::MAX_TRIPLE_TERMS
                         ));
                     }
-                    self.stack.push(Open { terms: Vec::new() });
+                    self.stack.push(Open::new());
                 }
-                _ => return misplaced(self),
+                _ => return self.err("out of place XML element <triple>"),
             },
-            "uri" | "id" | "qname" => {
-                let term = self.node(tag)?;
+            StartAction::Node(kind) => {
+                let term = self.node(kind)?;
                 match self.state {
                     State::Graph => {
                         if self.graph.is_some() {
@@ -275,53 +451,83 @@ impl<R: BufRead> Reader<R> {
                         });
                     }
                     State::Triple => self.push(term)?,
-                    _ => return misplaced(self),
+                    _ => {
+                        return self.err(format!("out of place XML element <{}>", kind.as_str()));
+                    }
                 }
             }
-            "plainLiteral" | "typedLiteral" => {
-                if self.state == State::Graph {
-                    return self.err("a graph name cannot be a literal");
-                }
-                if self.state != State::Triple {
-                    return misplaced(self);
-                }
-                let lit = if tag == "plainLiteral" {
-                    self.plain_literal(start)?
-                } else {
-                    self.typed_literal(start)?
+            StartAction::PlainLiteral(lang) => {
+                let lex = self.text("plainLiteral")?;
+                let lit = match lang {
+                    None => Literal::new_simple_literal(lex),
+                    Some(l) if l.is_empty() => Literal::new_simple_literal(lex),
+                    Some(l) => self.lang_literal(lex, &l)?,
                 };
                 self.push(Term::Literal(lit))?;
             }
-            other => return self.err(format!("unrecognized XML element <{other}>")),
+            StartAction::TypedLiteral(datatype) => {
+                let trimmed = datatype.trim();
+                let datatype = if fast_valid_strict_iri(trimmed) {
+                    NamedNode::new_unchecked(trimmed)
+                } else {
+                    match NamedNode::new(trimmed) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return self.err(format!("invalid datatype IRI '{datatype}': {e}"));
+                        }
+                    }
+                };
+                if datatype == rdf::LANG_STRING || datatype == rdf::DIR_LANG_STRING {
+                    return self.err(format!(
+                        "a <typedLiteral> cannot have the datatype {datatype}: use <plainLiteral xml:lang=\"…\">"
+                    ));
+                }
+                let lex = if datatype == rdf::XML_LITERAL {
+                    self.raw_xml()?
+                } else {
+                    self.text("typedLiteral")?
+                };
+                let lit = if datatype == xsd::STRING {
+                    Literal::new_simple_literal(lex)
+                } else {
+                    Literal::new_typed_literal(lex, datatype)
+                };
+                self.push(Term::Literal(lit))?;
+            }
         }
         Ok(())
     }
 
     /// Fail early when the innermost open triple already has its three terms.
+    #[inline]
     fn check_room(&self) -> Result<(), TrixError> {
-        if self.stack.last().is_some_and(|o| o.terms.len() >= 3) {
+        if self.stack.last().is_some_and(|o| o.len >= 3) {
             return self.err("too many terms for a triple");
         }
         Ok(())
     }
 
+    #[inline]
     fn push(&mut self, t: Term) -> Result<(), TrixError> {
         self.check_room()?;
-        self.stack.last_mut().expect("in a triple").terms.push(t);
+        let open = self.stack.last_mut().expect("in a triple");
+        open.terms[open.len as usize] = Some(t);
+        open.len += 1;
         Ok(())
     }
 
-    fn end(&mut self, local: &str) -> Result<Option<Quad>, TrixError> {
-        match local {
-            "triple" => {
-                let open = self.stack.pop().expect("a <triple> is open");
-                let n = open.terms.len();
+    fn end(&mut self, kind: u8) -> Result<Option<Quad>, TrixError> {
+        match kind {
+            1 => {
+                let mut open = self.stack.pop().expect("a <triple> is open");
+                let n = open.len as usize;
                 if n < 3 {
                     let count = ["zero", "one", "two"][n];
                     return self.err(format!("too few terms ({count}) for a triple"));
                 }
-                let mut it = open.terms.into_iter();
-                let (s, p, o) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+                let s = open.terms[0].take().unwrap();
+                let p = open.terms[1].take().unwrap();
+                let o = open.terms[2].take().unwrap();
                 let subject = match s {
                     Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
                     Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
@@ -337,20 +543,20 @@ impl<R: BufRead> Reader<R> {
                 };
                 let t = Triple::new(subject, predicate, o);
                 if let Some(outer) = self.stack.last_mut() {
-                    // a triple term
-                    outer.terms.push(Term::Triple(Box::new(t)));
+                    outer.terms[outer.len as usize] = Some(Term::Triple(Box::new(t)));
+                    outer.len += 1;
                     return Ok(None);
                 }
                 self.state = State::Graph;
                 let g = self.graph.clone().unwrap_or(GraphName::DefaultGraph);
                 Ok(Some(Quad::new(t.subject, t.predicate, t.object, g)))
             }
-            "graph" => {
+            2 => {
                 self.state = State::Trix;
                 self.graph = None;
                 Ok(None)
             }
-            "trix" | "TriX" => {
+            3 => {
                 self.state = State::Done;
                 Ok(None)
             }
@@ -438,12 +644,12 @@ impl<R: BufRead> Reader<R> {
     }
 
     /// An `<uri>`, `<qname>` or `<id>` element just started, read to its end.
-    fn node(&mut self, tag: &str) -> Result<Term, TrixError> {
-        let text = self.text(tag)?;
+    fn node(&mut self, kind: NodeTag) -> Result<Term, TrixError> {
+        let text = self.text(kind.as_str())?;
         let text = text.trim();
-        match tag {
-            "uri" => Ok(Term::NamedNode(self.iri(text)?)),
-            "qname" => {
+        match kind {
+            NodeTag::Uri => Ok(Term::NamedNode(self.iri(text)?)),
+            NodeTag::QName => {
                 // the local part may hold more colons
                 let Some((prefix, local)) = text.split_once(':') else {
                     return self.err(format!("expected ':' in the prefixed name '{text}'"));
@@ -456,7 +662,7 @@ impl<R: BufRead> Reader<R> {
                 };
                 Ok(Term::NamedNode(self.iri(&format!("{ns}{local}"))?))
             }
-            _ => {
+            NodeTag::Id => {
                 if text.is_empty() {
                     return self.err("an empty blank node label");
                 }
@@ -468,9 +674,18 @@ impl<R: BufRead> Reader<R> {
         }
     }
 
+    #[inline]
     fn iri(&self, text: &str) -> Result<NamedNode, TrixError> {
+        if self.base.is_none() && fast_valid_strict_iri(text) {
+            return Ok(NamedNode::new_unchecked(text));
+        }
         let resolved = match &self.base {
-            Some(b) => b.resolve(text).map(oxiri::Iri::into_inner),
+            Some(b) => {
+                if fast_valid_strict_iri(text) && !text.contains("/.") {
+                    return Ok(NamedNode::new_unchecked(text));
+                }
+                b.resolve(text).map(oxiri::Iri::into_inner)
+            }
             None => oxiri::Iri::parse(text.to_string()).map(oxiri::Iri::into_inner),
         };
         match resolved {
@@ -479,69 +694,10 @@ impl<R: BufRead> Reader<R> {
         }
     }
 
-    /// The attributes of an element, leaving out namespace declarations.
-    fn attributes(
-        &self,
-        start: &quick_xml::events::BytesStart<'_>,
-    ) -> Result<Vec<Attr>, TrixError> {
-        let mut out = Vec::new();
-        for a in start.attributes() {
-            let a = match a {
-                Ok(a) => a,
-                Err(e) => return self.xml_err(e),
-            };
-            let key = a.key;
-            if key.as_ref() == "xmlns" || key.as_ref().starts_with("xmlns:") {
-                continue;
-            }
-            let (ns, local) = self.xml.resolver().resolve_attribute(key);
-            let ns = match ns {
-                ResolveResult::Bound(n) => Some(n.as_ref().to_string()),
-                ResolveResult::Unbound => None,
-                // the `xml` prefix is bound by definition
-                ResolveResult::Unknown(p) if p == "xml" => Some(XML_NS.to_string()),
-                ResolveResult::Unknown(p) => {
-                    return self.err(format!("undefined namespace prefix '{p}'"));
-                }
-            };
-            let value = match unescape(&a.value) {
-                Ok(v) => v.into_owned(),
-                Err(e) => return self.xml_err(e),
-            };
-            out.push(Attr {
-                ns,
-                local: local.as_ref().to_string(),
-                value,
-            });
-        }
-        Ok(out)
-    }
-
-    fn plain_literal(
-        &mut self,
-        start: &quick_xml::events::BytesStart<'_>,
-    ) -> Result<Literal, TrixError> {
-        let mut lang = None;
-        for a in self.attributes(start)? {
-            if a.ns.as_deref() == Some(XML_NS) && a.local == "lang" {
-                lang = Some(a.value);
-            } else {
-                return self.err(format!(
-                    "unexpected attribute '{}' on <plainLiteral>",
-                    a.local
-                ));
-            }
-        }
-        let lex = self.text("plainLiteral")?;
-        match lang {
-            // xml:lang="" undoes an inherited language: a simple literal
-            None => Ok(Literal::new_simple_literal(lex)),
-            Some(l) if l.is_empty() => Ok(Literal::new_simple_literal(lex)),
-            Some(l) => self.lang_literal(lex, &l),
-        }
-    }
-
     fn lang_literal(&self, lex: String, tag: &str) -> Result<Literal, TrixError> {
+        if fast_valid_lang_tag(tag) {
+            return Ok(Literal::new_language_tagged_literal_unchecked(lex, tag));
+        }
         let r = match tag.split_once("--") {
             Some((lang, dir)) => {
                 let dir = match dir.to_ascii_lowercase().as_str() {
@@ -549,6 +705,11 @@ impl<R: BufRead> Reader<R> {
                     "rtl" => BaseDirection::Rtl,
                     _ => return self.err(format!("invalid base direction in '{tag}'")),
                 };
+                if fast_valid_lang_tag(lang) {
+                    return Ok(Literal::new_directional_language_tagged_literal_unchecked(
+                        lex, lang, dir,
+                    ));
+                }
                 Literal::new_directional_language_tagged_literal(lex, lang, dir)
             }
             None => Literal::new_language_tagged_literal(lex, tag),
@@ -557,44 +718,6 @@ impl<R: BufRead> Reader<R> {
             Ok(l) => Ok(l),
             Err(e) => self.err(format!("invalid language tag '{tag}': {e}")),
         }
-    }
-
-    fn typed_literal(
-        &mut self,
-        start: &quick_xml::events::BytesStart<'_>,
-    ) -> Result<Literal, TrixError> {
-        let attrs = self.attributes(start)?;
-        if attrs.len() > 1 {
-            return self.err("<typedLiteral> takes one attribute, datatype");
-        }
-        let datatype = match attrs.into_iter().next() {
-            // the attribute is unqualified, or in the TriX namespace
-            Some(a) if a.local == "datatype" && a.ns.as_deref().is_none_or(|n| n == NAMESPACE) => {
-                a.value
-            }
-            Some(a) => {
-                return self.err(format!(
-                    "unexpected attribute '{}' on <typedLiteral>",
-                    a.local
-                ));
-            }
-            None => return self.err("<typedLiteral> without a datatype attribute"),
-        };
-        let datatype = match NamedNode::new(datatype.trim()) {
-            Ok(d) => d,
-            Err(e) => return self.err(format!("invalid datatype IRI '{datatype}': {e}")),
-        };
-        if datatype == rdf::LANG_STRING || datatype == rdf::DIR_LANG_STRING {
-            return self.err(format!(
-                "a <typedLiteral> cannot have the datatype {datatype}: use <plainLiteral xml:lang=\"…\">"
-            ));
-        }
-        let lex = if datatype == rdf::XML_LITERAL {
-            self.raw_xml()?
-        } else {
-            self.text("typedLiteral")?
-        };
-        Ok(Literal::new_typed_literal(lex, datatype))
     }
 }
 
