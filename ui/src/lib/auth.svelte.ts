@@ -3,12 +3,14 @@
 
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
+import { untrack } from 'svelte';
 import { setAuthHooks } from './api';
 import * as authApi from './auth-api';
 import {
   can,
   hasServer,
   loginHref,
+  principalKey,
   signedIn,
   type AuthConfig,
   type Level,
@@ -25,6 +27,18 @@ function publicPath(path: string) {
 type CallerLoad = PromiseWithResolvers<Whoami | null> & {
   refused: boolean;
   repeat: boolean;
+};
+
+/** The failure of an action whose lease ended before its request went out. */
+const NOT_SENT = 'The signed-in account or its access changed, so nothing was sent.';
+
+export type Lease = {
+  /** Whether the access still holds, so that the action may go on. */
+  stands: () => boolean;
+  /** Whether the same caller is confirmed now, so that the outcome may be reported. */
+  mine: () => boolean;
+  /** For `request`: throws once the access ended, so that nothing is sent. */
+  beforeSend: () => void;
 };
 
 class AuthStore {
@@ -73,6 +87,39 @@ class AuthStore {
    */
   confirmed(ds: string, need: Level) {
     return !!this.who && this.error === null && this.can(ds, need);
+  }
+
+  /**
+   * The confirmed caller, as `principalKey` names it. While the caller is read again, or that
+   * read failed, nobody is confirmed.
+   */
+  get caller(): string | null {
+    return !this.rechecking && this.error === null ? principalKey(this.who) : null;
+  }
+
+  /** The confirmed caller who has `need` on `ds`, or for a null `ds` administers the server. */
+  holder(ds: string | null, need: Level): string | null {
+    const allowed = ds === null ? this.hasServer('server-admin') : this.can(ds, need);
+    return allowed ? this.caller : null;
+  }
+
+  /**
+   * The access that an action of the present caller runs under, or null when nobody confirmed
+   * has it. It ends for good once the caller is read again, whatever the answer is, and with
+   * `goesOn`, as when the view that started the action closes.
+   */
+  lease(ds: string | null, need: Level, goesOn = () => true): Lease | null {
+    const by = this.holder(ds, need);
+    if (by === null) return null;
+    const signal = this.tenure;
+    const stands = () => !signal.aborted && this.holder(ds, need) === by && goesOn();
+    return {
+      stands,
+      mine: () => this.caller === by,
+      beforeSend: () => {
+        if (!stands()) throw new Error(NOT_SENT);
+      },
+    };
   }
 
   #first: Promise<void> | null = null;
@@ -208,3 +255,37 @@ class AuthStore {
 }
 
 export const auth = new AuthStore();
+
+/**
+ * Ends a dialog with the caller who opened it. `end` runs when another caller takes over, or
+ * when `may` no longer holds for the last known one. `revoke` runs whenever the confirmed
+ * holder of the access changes, so that no confirmation outlives a new read of the caller.
+ */
+export function endWithCaller(o: {
+  open: () => boolean;
+  /** The access the dialog acts with: a dataset, or null for the server. */
+  access: () => { ds: string | null; need: Level };
+  /** Besides the access: what the page itself allows. */
+  may?: () => boolean;
+  end: () => void;
+  revoke?: () => void;
+}) {
+  let opener: { key: string | null } | null = null;
+  $effect(() => {
+    if (!o.open()) {
+      opener = null;
+      return;
+    }
+    const key = principalKey(auth.who);
+    opener ??= { key };
+    const { ds, need } = o.access();
+    const allowed = ds === null ? auth.hasServer('server-admin') : auth.can(ds, need);
+    if (key !== opener.key || !allowed || o.may?.() === false) untrack(o.end);
+  });
+  $effect(() => {
+    if (!o.open()) return;
+    const { ds, need } = o.access();
+    void auth.holder(ds, need);
+    if (o.revoke) untrack(o.revoke);
+  });
+}
