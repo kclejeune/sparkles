@@ -2452,8 +2452,42 @@ where
     M: Fn() -> W + Sync,
     F: Fn(&mut W, BorrowedQuad<'_>) -> Result<(), E> + Sync,
 {
+    parse_ttl_parallel_borrowed_in_chunks(
+        slice,
+        format,
+        default_graph,
+        base,
+        name,
+        parallelism,
+        256 << 10,
+        make_worker,
+        on_quad,
+    )
+}
+
+/// [`parse_ttl_parallel_borrowed`] with chunks of at least `min_chunk` bytes. Hidden, for
+/// tests that need a small document to be cut.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn parse_ttl_parallel_borrowed_in_chunks<E, W, M, F>(
+    slice: &[u8],
+    format: RdfFormat,
+    default_graph: Option<&NamedNode>,
+    base: Option<&str>,
+    name: &str,
+    parallelism: usize,
+    min_chunk: usize,
+    make_worker: M,
+    on_quad: F,
+) -> Result<(Vec<W>, BTreeMap<String, String>), E>
+where
+    E: FromIoError + Send,
+    W: Send,
+    M: Fn() -> W + Sync,
+    F: Fn(&mut W, BorrowedQuad<'_>) -> Result<(), E> + Sync,
+{
     let trig = format == RdfFormat::TriG;
-    let n = (slice.len() / (256 << 10)).clamp(1, parallelism.max(1));
+    let n = (slice.len() / min_chunk.max(1)).clamp(1, parallelism.max(1));
     if let Some(split) = split_ttl_trig(slice, trig, false, base, n) {
         let on_quad_ref = &on_quad;
         let prefixes_ref = &split.prefixes;

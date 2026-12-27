@@ -1155,6 +1155,7 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
             load_bytes::<E>(src)?.as_ref(),
             codec == Codec::None && !reader,
             parallelism,
+            PARALLEL_MIN_CHUNK,
             make_sink,
         );
     }
@@ -1218,6 +1219,7 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         bytes.as_ref(),
         !from_reader,
         parallelism,
+        PARALLEL_MIN_CHUNK,
         make_sink,
     )
 }
@@ -1929,13 +1931,16 @@ fn parse_rdf_reader_with<E: FromIoError>(
 }
 
 /// Parse a whole document in memory. `meter` says that no reader reported the document's
-/// bytes, so its position is estimated from the quads parsed.
+/// bytes, so its position is estimated from the quads parsed. A document that is cut for
+/// parallel parsing gets pieces of at least `min_chunk` bytes.
+#[allow(clippy::too_many_arguments)]
 fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     src: &SourceRef<'_>,
     parser: RdfParser,
     slice: &[u8],
     meter: bool,
     parallelism: usize,
+    min_chunk: usize,
     make_sink: F,
 ) -> std::result::Result<BTreeMap<String, String>, E> {
     let format = src.rdf_format()?;
@@ -1953,7 +1958,7 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
             RdfFormat::NTriples | RdfFormat::NQuads | RdfFormat::Turtle | RdfFormat::TriG
         );
     let n = if splittable {
-        (slice.len() / PARALLEL_MIN_CHUNK).clamp(1, parallelism.max(1))
+        (slice.len() / min_chunk.max(1)).clamp(1, parallelism.max(1))
     } else {
         1
     };
@@ -3096,6 +3101,7 @@ pub fn parse_line_stream_with_prefix_ref<
             buffer_stream::<E>(src, reader)?.as_ref(),
             false,
             parallelism,
+            PARALLEL_MIN_CHUNK,
             make_sink,
         );
     }
@@ -3593,6 +3599,27 @@ pub fn parse_lines_in_blocks_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
         workers,
         block,
         max_in_flight,
+        make_sink,
+    )
+}
+
+/// Parse `src` from memory as [`parse_source`] does in buffered mode, cutting it into pieces
+/// of at least `min_chunk` bytes. Hidden, for tests that need a small document to be cut.
+#[doc(hidden)]
+pub fn parse_source_in_chunks<S: QuadSink, F: Fn() -> S + Sync>(
+    src: &Source,
+    parallelism: usize,
+    min_chunk: usize,
+    make_sink: F,
+) -> Result<BTreeMap<String, String>> {
+    let src = src.as_source_ref();
+    parse_slice(
+        &src,
+        source_parser(&src)?,
+        load_bytes::<Error>(&src)?.as_ref(),
+        true,
+        parallelism,
+        min_chunk,
         make_sink,
     )
 }

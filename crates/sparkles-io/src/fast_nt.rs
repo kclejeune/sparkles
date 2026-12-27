@@ -735,7 +735,39 @@ where
     M: Fn() -> W + Sync,
     F: Fn(&mut W, BorrowedQuad<'_>) -> Result<(), E> + Sync,
 {
-    let n = (bytes.len() / (256 << 10)).clamp(1, parallelism.max(1));
+    parse_lines_parallel_borrowed_in_chunks(
+        bytes,
+        format,
+        default_graph,
+        name,
+        parallelism,
+        256 << 10,
+        make_worker,
+        on_quad,
+    )
+}
+
+/// [`parse_lines_parallel_borrowed`] with chunks of at least `min_chunk` bytes. Hidden, for
+/// tests that need a small document to be cut.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn parse_lines_parallel_borrowed_in_chunks<E, W, M, F>(
+    bytes: &[u8],
+    format: RdfFormat,
+    default_graph: Option<&NamedNode>,
+    name: &str,
+    parallelism: usize,
+    min_chunk: usize,
+    make_worker: M,
+    on_quad: F,
+) -> Result<Vec<W>, E>
+where
+    E: FromIoError + Send,
+    W: Send,
+    M: Fn() -> W + Sync,
+    F: Fn(&mut W, BorrowedQuad<'_>) -> Result<(), E> + Sync,
+{
+    let n = (bytes.len() / min_chunk.max(1)).clamp(1, parallelism.max(1));
     if n == 1 {
         let mut w = make_worker();
         parse_lines_borrowed(bytes, format, default_graph, false, name, |q| {
