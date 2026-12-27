@@ -18,11 +18,14 @@ import java.util.IdentityHashMap
  * with the number of terms that commits had added by then, which the engine compares too.
  * Membership itself is never remembered.
  *
- * Only IRIs and literals of Jena's own XSD datatypes are kept. A blank node's label depends
- * on the dataset's labels, and Jena may compare language tags without regard to case. A
- * slot holds the text of its term and not the node, because a node can keep a parsed value
- * or an application's datatype of any size reachable. The text has at most [MAX_CHARS]
- * characters, which bounds a thread's table at about 600 KiB.
+ * Only IRIs and literals of Jena's own XSD datatypes without a language are kept. A blank
+ * node's label depends on the dataset's labels, and Jena may compare language tags without
+ * regard to case. A literal can have both a language and an XSD datatype in Jena, and then
+ * it is sent with its language.
+ *
+ * A slot holds the text of its term and not the node, because a node can keep a parsed
+ * value or an application's datatype of any size reachable. The text has at most
+ * [MAX_CHARS] characters, which bounds a thread's table at about 600 KiB.
  *
  * Reading a node can run an application's code, such as the `getURI` of its own datatype,
  * and that code can probe again on this thread. Such an inner probe does not use the table,
@@ -50,7 +53,7 @@ internal class NodeIds private constructor() {
         if (n.isURI) {
             text = n.uri
             type = null
-        } else if (n.isLiteral) {
+        } else if (n.isLiteral && n.literalLanguage.isNullOrEmpty()) {
             text = n.literalLexicalForm
             type = n.literalDatatype ?: return -1
         } else {
@@ -66,7 +69,7 @@ internal class NodeIds private constructor() {
         if (n.isURI) {
             text = n.uri
             type = null
-        } else if (n.isLiteral) {
+        } else if (n.isLiteral && n.literalLanguage.isNullOrEmpty()) {
             text = n.literalLexicalForm
             type = n.literalDatatype
             if (type !in OWN_TYPES) return

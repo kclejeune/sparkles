@@ -227,6 +227,33 @@ class JniCallsTest {
         assertFalse(containsAsFind(dsg, Quad.create(iri("h"), s, p, v)))
     }
 
+    @Test
+    fun keptTermIdsTellATaggedLiteralFromAPlainOne() {
+        val dsg = filled(10)
+        val string = org.apache.jena.datatypes.xsd.XSDDatatype.XSDstring
+        val plain = NodeFactory.createLiteralString("v0")
+        // A literal's label keeps the XSD datatype that is given with a language
+        val tagged = NodeFactory.createLiteral(
+            org.apache.jena.graph.impl.LiteralLabelFactory.createLiteralLabel("v0", "en", null, string),
+        )
+        assertEquals("en", tagged.literalLanguage)
+        assertEquals(string, tagged.literalDatatype)
+        Txn.executeWrite(dsg) { dsg.add(iri("t"), iri("s0"), iri("p0"), tagged) }
+        // graph g has the plain literal and graph t the tagged one
+        val quads = listOf(iri("g") to plain, iri("g") to tagged, iri("t") to plain, iri("t") to tagged)
+            .map { (g, o) -> Quad.create(g, iri("s0"), iri("p0"), o) }
+        for (order in listOf(quads, quads.reversed())) {
+            // a new thread starts with an empty table
+            val other = Executors.newSingleThreadExecutor()
+            try {
+                val found = other.submit(Callable { order.map { it to containsAsFind(dsg, it) } }).get(60, TimeUnit.SECONDS)
+                assertEquals(listOf(true, false, false, true), if (order === quads) found.map { it.second } else found.reversed().map { it.second })
+            } finally {
+                other.shutdownNow()
+            }
+        }
+    }
+
     /** A literal's value, which can be of any size whatever its lexical form is. */
     private class Value(val content: ByteArray) {
         override fun toString() = "v0"
