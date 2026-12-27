@@ -660,31 +660,33 @@ export class Dataset extends Queryable implements QueryAdministration {
   ) {
     const ds = this;
     ds.check();
+    const { after: start = 0, ...page } = options;
     const controller = new AbortController();
     let closed = false;
     let ending: Promise<void> | undefined;
-    const signal = options.signal
-      ? AbortSignal.any([options.signal, controller.signal])
+    const signal = page.signal
+      ? AbortSignal.any([page.signal, controller.signal])
       : controller.signal;
     const owner = { close: () => close() };
     this.results.add(owner);
     const generator: AsyncGenerator<CommitChanges, void, unknown> = (async function* () {
-      let after = BigInt(unsigned(options.after ?? 0));
+      let after = BigInt(unsigned(start));
       try {
         while (true) {
           signal.throwIfAborted();
-          const page = await ds.history.changes(after, { ...options, signal });
-          for (const commit of page.commits) {
+          const changes = await ds.history.changes(after, { ...page, signal });
+          for (const commit of changes.commits) {
             if (!commit.complete)
               throw new BudgetExceededError(
                 'Commit exceeds the change-feed quad limit; increase maxQuads',
-                { commit: commit.commit.seq, after, maxQuads: options.maxQuads ?? 10000 },
+                { commit: commit.commit.seq, after, maxQuads: page.maxQuads ?? 10000 },
               );
             signal.throwIfAborted();
             yield commit;
           }
-          after = page.next;
-          if (page.commits.length === 0) await ds.waitForCommit(after, { ...options, signal });
+          after = changes.next;
+          if (changes.commits.length === 0)
+            await ds.waitForCommit(after, { timeout: page.timeout, signal });
         }
       } finally {
         ds.results.delete(owner);

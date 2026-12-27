@@ -330,6 +330,21 @@ test('repository backup handles round trip independent restored identity', async
     await rm(path, { recursive: true, force: true });
   }
 });
+test('a change feed starts after the given commit', { timeout: 30000 }, async (t) => {
+  const ds = t.resource(Dataset.memory());
+  const { receipt } = await ds.update('INSERT DATA { <urn:s> <urn:p> 1 }');
+  await ds.update('INSERT DATA { <urn:s> <urn:p> 2 }');
+  const options = { after: receipt.commit.seq, maxCommits: 1 };
+  const feed = ds.changes(options);
+  options.after = 0n;
+  const { value } = await feed.next();
+  assert.equal(BigInt(value.commit.seq), BigInt(receipt.commit.seq) + 1n);
+  // the feed then waits for a commit, which takes no `after` of its own
+  const next = feed.next();
+  await ds.update('INSERT DATA { <urn:s> <urn:p> 3 }');
+  assert.equal(BigInt((await next).value.commit.seq), BigInt(receipt.commit.seq) + 2n);
+  await feed.return();
+});
 test(
   'change feed waits for commit notifications, return aborts pending next and dataset close ends waits',
   { timeout: 5000 },
