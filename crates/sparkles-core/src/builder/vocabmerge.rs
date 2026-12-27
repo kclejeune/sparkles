@@ -387,11 +387,29 @@ struct RangeFile {
     file: Arc<Positioned>,
 }
 
+fn descriptor_limit(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(4) // ERROR_TOO_MANY_OPEN_FILES
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 fn range_files(
     parts: &[Partial],
     inputs: usize,
+    workers: usize,
+    map_path: &Path,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Option<Vec<RangeFile>>> {
+) -> Result<Option<(Vec<RangeFile>, File)>> {
     if inputs > MAX_RANGE_INPUTS
         || crate::disk::ensure_open_files(FILE_HEADROOM + inputs as u64).is_err()
     {
@@ -402,9 +420,7 @@ fn range_files(
         check()?;
         let file = match File::open(&p.voc) {
             Ok(file) => file,
-            // Other builds may also have acquired descriptors since admission.
-            // A persistent open error will surface on the sequential path.
-            Err(_) if files.len() >= MAX_INPUTS => return Ok(None),
+            Err(e) if descriptor_limit(&e) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         files.push(RangeFile {
@@ -412,7 +428,26 @@ fn range_files(
             file: Arc::new(Positioned::new(file)),
         });
     }
-    Ok(Some(files))
+    // The process limit includes descriptors already in use. Open the real
+    // map before dispatch, while all inputs are held and fallback is possible.
+    let output = match File::create(map_path) {
+        Ok(file) => file,
+        Err(e) if descriptor_limit(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if inputs > MAX_INPUTS {
+        // Probe for simultaneous range spills, their reader and vocabulary
+        // partition output. Drop the probes before starting the workers.
+        let mut spare = Vec::with_capacity(workers + 8);
+        for _ in 0..workers + 8 {
+            match output.try_clone() {
+                Ok(file) => spare.push(file),
+                Err(e) if descriptor_limit(&e) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(Some((files, output)))
 }
 
 /// Merge the partial vocabularies into the vocabulary of `dir` with `threads` tasks.
@@ -477,22 +512,23 @@ pub(super) fn merge(
             .iter()
             .all(|p| p.keys.div_ceil(SAMPLE_EVERY) == p.samples.len() as u64)
     });
+    let threads = threads.min(cursor_pool / cursor_bytes);
+    let map_path = tmp.join("vocab-map");
     let files = if inputs <= MAX_RANGE_INPUTS
         && cursor_bytes <= cursor_pool
         && max_ranges > 0
         && *sampled
     {
-        range_files(parts, inputs, interrupted)?
+        range_files(parts, inputs, threads, &map_path, interrupted)?
     } else {
         None
     };
-    let Some(files) = files else {
+    let Some((files, output)) = files else {
         crate::disk::ensure_open_files(FILE_HEADROOM + inputs.min(MAX_INPUTS) as u64)?;
         tracing::debug!(target: "sparkles::builder", inputs = parts.len(), sampled = *sampled,
             cursor_bytes, cursor_pool, max_ranges, "bulk multipass merge");
         return multipass::merge(tmp, parts, plan, w, tmp_bytes, disk, interrupted);
     };
-    let threads = threads.min(cursor_pool / cursor_bytes);
     // the range boundaries: quantiles of the sampled keys
     let mut all: Vec<&[u8]> = parts
         .iter()
@@ -514,9 +550,8 @@ pub(super) fn merge(
     tracing::debug!(target: "sparkles::builder", inputs = parts.len(), ranges,
         workers = threads.max(1).min(ranges), cursor_bytes, cursor_pool, "bulk range merge");
     let held = memory::pool(plan.share(RANGE_MEMORY));
-    let map_path = tmp.join("vocab-map");
     let map_file = MapFile {
-        output: Mutex::new((BufWriter::with_capacity(MIB, File::create(&map_path)?), 0)),
+        output: Mutex::new((BufWriter::with_capacity(MIB, output), 0)),
         disk: disk.clone(),
     };
     let mut records: Vec<Vec<MapRecord>> = (0..parts.len()).map(|_| Vec::new()).collect();
@@ -1282,7 +1317,15 @@ mod tests {
             });
         }
         let check = || Ok(());
-        let files = range_files(&parts, parts.len(), &check).unwrap().unwrap();
+        let (files, output) = range_files(
+            &parts,
+            parts.len(),
+            plan.workers,
+            &tmp.path().join("map"),
+            &check,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(files.len(), 109);
         let mut a = seek(&parts, &files[0], None, &check).unwrap().unwrap();
         let b = seek(&parts, &files[0], Some(b"<urn:shared"), &check)
@@ -1292,7 +1335,7 @@ mod tests {
         assert_eq!(a.key, b"<urn:000");
         assert!(a.advance().unwrap());
         assert_eq!(a.key, b.key);
-        drop((a, b, files));
+        drop((a, b, files, output));
 
         let builder = super::super::Builder::new(tmp.path(), Default::default())
             .unwrap()
@@ -1329,6 +1372,94 @@ mod tests {
         assert_eq!(disk.0.as_ref().unwrap().lock().scratch, maps.bytes);
         maps.remove().unwrap();
         assert_eq!(disk.0.as_ref().unwrap().lock().scratch, 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn occupied_descriptors_leave_room_for_multipass_output() {
+        use nix::sys::resource::{Resource, getrlimit, setrlimit};
+
+        // Constrain only the child, never the parallel test harness.
+        const CHILD: &str = "SPARKLES_TEST_VOCAB_FD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "descriptor test child failed: {status}");
+            return;
+        }
+        const INPUTS: usize = 96;
+        let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        let limit = (INPUTS + FILE_HEADROOM as usize) as nix::sys::resource::rlim_t;
+        if hard < limit {
+            // This host cannot admit the range merge even without other users.
+            return;
+        }
+        setrlimit(Resource::RLIMIT_NOFILE, limit, limit).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let voc = tmp.path().join("shared.voc");
+        let metadata = Mutex::new(memory::pool(MIB).reserve(0).unwrap());
+        let (samples, bytes, max_key) = write_partial(
+            &voc,
+            [b"duplicate".as_slice()].into_iter(),
+            &metadata,
+            2 << 20,
+            &Default::default(),
+        )
+        .unwrap();
+        let parts: Vec<_> = (0..INPUTS)
+            .map(|_| Partial {
+                voc: voc.clone(),
+                keys: 1,
+                bytes,
+                max_key,
+                samples: samples.clone(),
+            })
+            .collect();
+        let plan = BuildPlan::for_bytes(&mut Default::default(), 512 * MIB).unwrap();
+        // Exhaust descriptors on the last input, the map, or a spill.
+        for free in [INPUTS - 1, INPUTS, INPUTS + 1] {
+            let dir = tempfile::tempdir().unwrap();
+            // Account for precisely the descriptors the writer will hold.
+            let writer = VocabWriter::create(dir.path()).unwrap();
+            let mut occupied = Vec::new();
+            loop {
+                match File::open("/dev/null") {
+                    Ok(file) => occupied.push(file),
+                    Err(e) if e.raw_os_error() == Some(libc::EMFILE) => break,
+                    Err(e) => panic!("filling descriptor table: {e}"),
+                }
+            }
+            occupied.truncate(occupied.len() - free);
+            drop(writer);
+            let (terms, maps) = merge(
+                dir.path(),
+                tmp.path(),
+                &parts,
+                2,
+                plan,
+                VocabCodec::Front,
+                None,
+                &Default::default(),
+                &Default::default(),
+                &|| Ok(()),
+                &|_| {},
+            )
+            .unwrap();
+            assert_eq!(terms, 1);
+            assert!(matches!(maps.directory, Directory::Linked { .. }));
+            assert_eq!(
+                maps.read_with_room(INPUTS - 1, 1, 0, &|| Ok(())).unwrap().0,
+                [0]
+            );
+            maps.remove().unwrap();
+        }
     }
 
     #[test]
@@ -1552,11 +1683,11 @@ mod tests {
             samples,
         }];
         let check = || Ok(());
-        let files = range_files(&parts, 1, &check).unwrap().unwrap();
-        let mut cursors = [seek(&parts, &files[0], None, &check).unwrap().unwrap()];
         let path = tmp.join("map");
+        let (files, output) = range_files(&parts, 1, 1, &path, &check).unwrap().unwrap();
+        let mut cursors = [seek(&parts, &files[0], None, &check).unwrap().unwrap()];
         let file = MapFile {
-            output: Mutex::new((BufWriter::new(File::create(&path).unwrap()), 0)),
+            output: Mutex::new((BufWriter::new(output), 0)),
             disk: Default::default(),
         };
         let held = memory::pool(4 * MIB);
