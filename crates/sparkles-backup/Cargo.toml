@@ -49,6 +49,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 # The retained-snapshot restore test enables and disables a live text index.
 sparkles-core = { workspace = true, features = ["text"] }
 tempfile.workspace = true
+proptest.workspace = true
 
 [features]
 default = ["fs", "s3"]

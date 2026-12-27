@@ -144,8 +144,12 @@ pub async fn count(store: &dyn ObjectStore, prefix: &str) -> usize {
 
 /// What a [`Faulty`] store does with a put.
 pub type PutHook = dyn Fn(&Key, &PutOptions) -> Option<object_store::Error> + Send + Sync;
-/// What a [`Faulty`] store does with a listing of a prefix.
-pub type ListHook = dyn Fn(&Key) -> Option<object_store::Error> + Send + Sync;
+/// Pause or interrupt a write after its bytes are known, before publication.
+type WriteHook = dyn Fn(&Key, &PutPayload) -> Option<futures::future::BoxFuture<'static, object_store::Result<()>>>
+    + Send
+    + Sync;
+/// Fail a prefix listing or an individual deletion.
+pub type KeyHook = dyn Fn(&Key) -> Option<object_store::Error> + Send + Sync;
 type Backdate = dyn Fn(RequestOp, &Key) -> chrono::Duration + Send + Sync;
 
 #[derive(Clone, Copy)]
@@ -168,8 +172,10 @@ pub struct Faulty {
     pub overwrite_then_conflict: bool,
     pub inner: Arc<dyn ObjectStore>,
     pub hook: Option<Box<PutHook>>,
+    pub before_write: Option<Box<WriteHook>>,
+    pub before_delete: Option<Arc<KeyHook>>,
     /// may fail a listing
-    pub list_hook: Option<Box<ListHook>>,
+    pub list_hook: Option<Box<KeyHook>>,
     pub ignore_create: bool,
     pub no_create: bool,
     pub precondition: bool,
@@ -186,6 +192,8 @@ impl Faulty {
             backdate: Arc::new(|_, _| chrono::Duration::zero()),
             overwrite_then_conflict: false,
             hook: None,
+            before_write: None,
+            before_delete: None,
             list_hook: None,
             ignore_create: false,
             no_create: false,
@@ -226,6 +234,13 @@ impl ObjectStore for Faulty {
             && let Some(e) = h(location, &opts)
         {
             return Err(e);
+        }
+        if let Some(write) = self
+            .before_write
+            .as_ref()
+            .and_then(|f| f(location, &payload))
+        {
+            write.await?;
         }
         if let Some(b) = &self.manifest_barrier
             && location.as_ref().starts_with("backups/")
@@ -310,6 +325,16 @@ impl ObjectStore for Faulty {
         &self,
         locations: BoxStream<'static, object_store::Result<Key>>,
     ) -> BoxStream<'static, object_store::Result<Key>> {
+        if let Some(hook) = self.before_delete.clone() {
+            return self.inner.delete_stream(
+                locations
+                    .map(move |key| {
+                        let key = key?;
+                        hook(&key).map_or(Ok(key), Err)
+                    })
+                    .boxed(),
+            );
+        }
         self.inner.delete_stream(locations)
     }
 
