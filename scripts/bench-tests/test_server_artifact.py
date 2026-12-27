@@ -758,7 +758,18 @@ class ReleasePreflight(unittest.TestCase):
         self.assertEqual(len(caching), 3)
         for stage in caching:
             self.assertRegex(stage, r"id=sparkles-target-[\w-]+-\$\{DEBIAN_RELEASE\},")
-            self.assertIn("\nARG DEBIAN_RELEASE\n", stage)
+            # Server variants inherit the ARG from their common input stage.
+            parent = next(s for s in stages if s.startswith("sources AS server-inputs"))
+            self.assertIn("\nARG DEBIAN_RELEASE\n", parent if stage.startswith("server-inputs AS") else stage)
+
+    def test_default_ocr_image_reuses_the_server(self):
+        docker = (ROOT / "Dockerfile").read_text()
+        features = tomllib.loads((ROOT / "crates/sparkles-server/Cargo.toml").read_text())["features"]
+        self.assertIn("pdf-ocr", features["default"])
+        self.assertIn("FROM server${NO_DEFAULT_FEATURES:+-explicit-ocr} AS server-ocr", docker)
+        explicit = docker.split("AS server-explicit-ocr\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn('--no-default-features --features "pdf-ocr ${FEATURES}"', explicit)
+        self.assertIn("COPY --from=server-ocr /out/sparkles", docker)
 
     def test_candidates_build_daily_and_for_packaging_files_only(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()

@@ -10,7 +10,7 @@
 #   fmt-wasm      the formatter's WebAssembly module (scripts/build-fmt-wasm.sh)
 #   ui            the SvelteKit UI with that module, into ui/build
 #   server        `cargo build --release -p sparkles-server --locked`, which embeds ui/build
-#   server-ocr    the same build with the `pdf-ocr` feature added
+#   server-ocr    server unless defaults are disabled, then a build with explicit `pdf-ocr`
 #   ocr-libs      PDFium and ONNX Runtime at pinned versions, checked against their sha256
 #   base          Debian slim with CA certificates and a non-root user
 #   ocr           base with the server-ocr binary and the OCR libraries (`--target ocr`)
@@ -33,6 +33,7 @@
 
 # Rust is "stable" in rust-toolchain.toml; the image pins the release that was stable when
 # this file was last updated. Node and pnpm are the versions mise.toml pins.
+ARG NO_DEFAULT_FEATURES=
 ARG RUST_VERSION=1.99.1
 ARG NODE_VERSION=24.21.0
 ARG PNPM_VERSION=10.34.5
@@ -105,7 +106,7 @@ RUN pnpm build
 
 # ---------------------------------------------------------------------------- server ----
 
-FROM sources AS server
+FROM sources AS server-inputs
 ARG DEBIAN_RELEASE
 ARG BUILD_JOBS
 # The workspace's release profile keeps line tables (`debug = 1`), which make the
@@ -116,6 +117,8 @@ ARG FEATURES=
 ARG NO_DEFAULT_FEATURES
 # the server embeds ui/build at compile time (crates/sparkles-server/src/ui.rs)
 COPY --from=ui /src/ui/build ui/build
+
+FROM server-inputs AS server
 RUN --mount=type=cache,id=sparkles-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=sparkles-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=sparkles-target-server-${DEBIAN_RELEASE},target=/src/target,sharing=locked \
@@ -124,22 +127,18 @@ RUN --mount=type=cache,id=sparkles-cargo-registry,target=/usr/local/cargo/regist
     && install -D target/release/sparkles /out/sparkles \
     && if [ -z "${KEEP_DEBUGINFO}" ]; then objcopy --strip-debug /out/sparkles; fi
 
-# The OCR variant's binary, the same build with `pdf-ocr`. Its target directory is a cache
-# of its own, so that the two builds do not throw away each other's compiled crates.
-FROM sources AS server-ocr
-ARG DEBIAN_RELEASE
-ARG BUILD_JOBS
-ARG KEEP_DEBUGINFO
-ARG FEATURES=
-ARG NO_DEFAULT_FEATURES
-COPY --from=ui /src/ui/build ui/build
+# BuildKit only visits this stage when NO_DEFAULT_FEATURES is nonempty.
+FROM server-inputs AS server-explicit-ocr
 RUN --mount=type=cache,id=sparkles-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=sparkles-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=sparkles-target-server-ocr-${DEBIAN_RELEASE},target=/src/target,sharing=locked \
     CARGO_BUILD_JOBS="${BUILD_JOBS:-$(nproc)}" cargo build --release --locked -p sparkles-server \
-      ${NO_DEFAULT_FEATURES:+--no-default-features} --features "pdf-ocr ${FEATURES}" \
+      --no-default-features --features "pdf-ocr ${FEATURES}" \
     && install -D target/release/sparkles /out/sparkles \
     && if [ -z "${KEEP_DEBUGINFO}" ]; then objcopy --strip-debug /out/sparkles; fi
+
+# The default server already includes pdf-ocr. Both runtime images use its binary.
+FROM server${NO_DEFAULT_FEATURES:+-explicit-ocr} AS server-ocr
 
 # --------------------------------------------------------------------- OCR libraries ----
 

@@ -15,7 +15,9 @@
 !THIRD_PARTY_LICENSES-UI.md
 
 **/target
-# the Python bindings are their own workspace, outside the root one
+# The three binding workspaces are excluded by the root manifest.
+crates/sparkles-ffi
+crates/sparkles-node
 crates/sparkles-py
 ui/node_modules
 ui/build
@@ -24,6 +26,9 @@ ui/.svelte-kit
 ui/src/lib/wasm
 # the Playwright tests and their output, and the UI's notes, are not part of the build
 ui/tests
+ui/playwright*.config.ts
+ui/src/**/*.test.ts
+ui/scripts/**/*.test.ts
 ui/test-results
 ui/playwright-report
 ui/README.md
