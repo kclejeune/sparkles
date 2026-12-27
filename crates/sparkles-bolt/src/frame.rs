@@ -194,6 +194,30 @@ mod tests {
 
     const LIMIT: usize = 1 << 20;
 
+    proptest::proptest! {
+        #[test]
+        fn protocol_limits_split_message_at_its_byte_ceiling(
+            first in 1u16..=1024, second in 1u16..=1024,
+        ) {
+            let limit = usize::from(first) + usize::from(second);
+            let mut prefix = first.to_be_bytes().to_vec();
+            prefix.resize(prefix.len() + usize::from(first), 7);
+            prefix.extend(second.to_be_bytes());
+            let mut d = Dechunker::default();
+            assert_eq!(d.next(&mut prefix.as_slice(), limit - 1), Err(TooLong));
+            assert_eq!(d.held(), usize::from(first));
+
+            let mut d = Dechunker::default();
+            assert_eq!(d.next(&mut prefix.as_slice(), limit), Ok(None));
+            assert!(d.partial());
+            let mut tail = vec![7; usize::from(second)];
+            tail.extend([0, 0]);
+            assert_eq!(d.next(&mut tail.as_slice(), limit), Ok(Some(Event::Message(vec![7; limit]))));
+            assert!(!d.partial());
+            assert_eq!(d.held(), 0);
+        }
+    }
+
     fn all(bytes: &[u8], step: usize) -> Vec<Event> {
         let mut d = Dechunker::default();
         let mut out = Vec::new();

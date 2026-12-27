@@ -716,6 +716,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn protocol_limits_mixed_containers_and_reserved_markers() {
+        // The outer message does not count. Every nested container shares one budget.
+        let containers = [&[0x91][..], &[0xA1, 0x81, b'k'], &[0xB1, 0x4E]];
+        for start in 0..containers.len() {
+            let mut message = vec![0xB1, 0x01];
+            for header in containers
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(MAX_NESTING as usize)
+            {
+                message.extend_from_slice(header);
+            }
+            let at = message.len();
+            message.push(0xC0);
+            decode_message(&message, &mut |_| true).unwrap();
+            measured_as_decoded(&message);
+            for marker in [0xC4, 0xCF, 0xDF] {
+                message[at] = marker;
+                assert_eq!(
+                    decode_message(&message, &mut |_| true),
+                    Err(DecodeError::Marker(marker))
+                );
+                measured_as_decoded(&message);
+            }
+            message.truncate(at);
+            message.extend_from_slice(containers[start]);
+            message.push(0xC0);
+            assert_eq!(
+                decode_message(&message, &mut |_| true),
+                Err(DecodeError::Depth)
+            );
+            measured_as_decoded(&message);
+        }
+    }
+
     /// Nothing is allocated for a length that the message cannot hold, and what it can
     /// hold is charged at its size in memory.
     #[test]

@@ -669,6 +669,47 @@ async fn versions_are_negotiated() {
     assert_eq!(c.stats.handshakes_failed.load(Ordering::Relaxed), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn protocol_limits_manifest_selection_and_capabilities() {
+    for (version, mask) in [
+        ([0, 0, 7, 5], &[0][..]),
+        (Version::V5_8.bytes(), &[1]),
+        (Version::V5_8.bytes(), &[0x80; 10]),
+    ] {
+        let mut c = Client::raw(config());
+        c.send(&handshake::MAGIC).await;
+        c.send(&handshake::MANIFEST).await;
+        c.send(&[0; 12]).await;
+        let offer = handshake::manifest();
+        assert_eq!(c.bytes(offer.len()).await, offer);
+        c.send(&[&version[..], mask].concat()).await;
+        // The handshake must fail on the last byte, without waiting for another.
+        assert_eq!(
+            timeout(Duration::from_secs(1), c.next()).await.unwrap(),
+            None
+        );
+        assert_eq!(c.stats.handshakes_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(c.stats.handshakes.load(Ordering::Relaxed), 0);
+        c.gone().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn protocol_limits_eof_in_a_chunk_releases_the_transaction() {
+    for partial in [&[0][..], &[0, 2, 0xB0], &[0, 2, 0xB0, 0x0F, 0]] {
+        let mut c = Client::ready(config(), Version::V5_8).await;
+        c.send(&begin(&[])).await;
+        c.success().await;
+        assert!(!c.released());
+        c.send(partial).await;
+        c.io.shutdown().await.unwrap();
+        assert_eq!(c.next().await, None);
+        ended(&c.stats).await;
+        assert!(c.released());
+        assert_eq!(c.fake.input.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[tokio::test]
 async fn a_logon_must_succeed() {
     let mut c = Client::negotiated(config(), Version::V5_8).await;

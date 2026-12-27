@@ -576,6 +576,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protocol_limits_parser_and_expression_depth() {
+        let parse = |text: &str| {
+            depth::with_stack(STACK, || {
+                parser::parse(text, &mut crate::meter::unlimited()).map(drop)
+            })
+        };
+        // Parentheses grow parser recursion, additions grow only the expression tree.
+        let parens = |n: usize| format!("RETURN {}1{}", "(".repeat(n), ")".repeat(n));
+        let sum = |n: usize| format!("RETURN 1{}", " + 1".repeat(n));
+        let max = parser::MAX_NESTING as usize;
+        parse(&parens(max - 1)).unwrap();
+        parse(&sum(max - 1)).unwrap();
+        for (query, detail) in [
+            (parens(max), "NestingTooDeep"),
+            (sum(max), "NestingTooDeep"),
+            ("RETURN (1".into(), "UnexpectedSyntax"),
+        ] {
+            let err = parse(&query).unwrap_err();
+            let CypherError::Query(d) = err else {
+                panic!("{err}")
+            };
+            assert_eq!(d.code, Code::Syntax);
+            assert_eq!(d.detail, detail);
+            let pos = d.pos.unwrap();
+            assert_eq!(pos.line, 1);
+            assert!((1..=query.len() + 1).contains(&(pos.column as usize)));
+        }
+    }
+
+    #[test]
     fn a_language_range_matches_whole_subtags() {
         assert!(in_range("de-AT", "de"));
         assert!(in_range("DE", "de"));
