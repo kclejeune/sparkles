@@ -2374,6 +2374,13 @@ with another `at` than `head`, with `graph`, with `inferences=drop`, with a bran
 source or with an archive transfer gets `400`. The caller needs `admin` on the source,
 since the records hold the payloads and principals of every submitter.
 
+The embedded bindings copy the records on the same terms. Python takes `jobs="copy"`.
+Node.js takes `{ jobs: true }` on `cloneTo`, `cloneToMemory` and a catalog's `clone`, and
+the JVM takes `jobs = true` on `cloneTo`, `cloneToMemory` and a catalog's `cloneDataset`.
+In both, `cloneTo` returns the counts, and a clone returned as a dataset has them in
+`clonedJobs`, which is null when the records were not asked for. The clone dialog of the web
+UI offers **Copy job records** to administrators of the source.
+
 Some records do not carry over. Runs of
 [maintained analyses](USAGE.md#maintained-analyses) belong to their principals and to
 commits that the clone does not hold, so they are left out and counted as `skipped`. The checkpoint of

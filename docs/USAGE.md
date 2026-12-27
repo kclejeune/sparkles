@@ -4102,7 +4102,8 @@ the next slot and skipped count.
 A restored backup holds runs, deliveries and schedules for dataset administrators
 to review before resuming them. A clone accepts new work under the copied registered
 definitions and starts with no scheduled occurrences or deliveries. With `--jobs copy`,
-or `jobs=copy` over HTTP, a clone also receives the runs, deliveries and recurring jobs
+`jobs=copy` over HTTP, the `jobs` option of the language bindings or **Copy job records** in
+the web UI's clone dialog, a clone also receives the runs, deliveries and recurring jobs
 under new identities, and holds the unfinished ones for review as a restore does
 ([job records in a clone](API.md#job-records-in-a-clone)).
 

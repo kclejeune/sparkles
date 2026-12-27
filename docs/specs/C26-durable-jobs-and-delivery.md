@@ -1004,8 +1004,15 @@ HTTP route, `sparkles clone`, `sparkles dataset clone`, the OpenAPI description 
 generated clients, and the Python binding. The library tests cover A10 for persistent and
 in-memory clones, deliveries, recurring jobs, pinned inputs, refusals and cancellation,
 and an HTTP test covers the route and the recovery of its clone. Backups of a clone
-restored under both identities cover the pins. The Node.js and JVM bindings and the web
-UI do not offer the option, which is item 1798.
+restored under both identities cover the pins.
+
+The Node.js and JVM bindings take a boolean `jobs` option, which is off by default, on the
+clone calls of a dataset and of a catalog. A clone into a directory returns the counts of
+the copied records, and a clone returned as a dataset carries them. The web UI's clone
+dialog offers the option to administrators of the source on its main branch, explains that
+unfinished work waits paused, and shows the counts with the finished clone. It disables the
+choice for a partial clone and for one without the inferences. Tests of both bindings cover
+the default, the counts, the paused work of the clone and the refused selections.
 
 The core tests cover each crash row of §7.2 that the store owns. They stop at failpoints
 before and after the control log append, its synchronization, the publication of a
