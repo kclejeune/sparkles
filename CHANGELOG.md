@@ -429,6 +429,8 @@
 - RDF/XML and TriX documents may have at most 1,024 namespace declarations in scope at once.
 - An overlay that has to combine or clip an area with a coordinate past 2^500 is refused,
   with a type error. That is about 3.3e150, which `geo` no longer computes.
+- An overlay keeps the exact vertices of a polygon that it takes over unchanged. Vertices
+  within its relative tolerance were merged before.
 - Text indexes keep their stems. The language analyzers use the same Snowball stemmers as
   before, although Tantivy 0.27 moved to others, so no index needs a rebuild.
 

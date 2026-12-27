@@ -83,15 +83,15 @@ pub fn overlay(a: &Geom, b: &Geom, op: Overlay) -> Result<Geom, OpError> {
     let b = in_crs(b, &a.crs)?;
     // splitting and assembling run area operations too, which can panic on extreme
     // coordinates
-    let out = guarded(op.name(), || {
+    let (computed, out) = guarded(op.name(), || {
         let (pa, pb) = (Parts::of(&a.g), Parts::of(&b.g));
-        match op {
+        let out = match op {
             Overlay::Intersection => pa.intersection(&pb),
             Overlay::Union => pa.union(pb),
             Overlay::Difference => pa.difference(&pb),
             Overlay::SymDifference => pa.difference(&pb).union(pb.difference(&pa)),
-        }
-        .assemble()
+        };
+        (out.areas_computed, out.assemble())
     })?;
     let (da, db) = (a.dim().max(0), b.dim().max(0));
     let empty_dim = match op {
@@ -101,7 +101,7 @@ pub fn overlay(a: &Geom, b: &Geom, op: Overlay) -> Result<Geom, OpError> {
     };
     Ok(match out {
         Some(mut g) => {
-            snap_to_inputs(&mut g, &a.g, &b.g);
+            snap_computed(&mut g, computed, |g| snap_to_inputs(g, &a.g, &b.g));
             made(a, g)
         }
         None => Geom::empty(
@@ -144,16 +144,14 @@ pub fn union_many(gs: &[&Geom]) -> Result<Option<Geom>, OpError> {
         acc.points.extend(p.points);
         inputs.push(g.into_owned().g);
     }
-    acc.areas = guarded("union", || union_all(polys))?;
+    (acc.areas, acc.areas_computed) = guarded("union", || union_all(polys))?;
+    let computed = acc.areas_computed;
     let dim = gs.iter().map(|g| g.dim()).max().unwrap_or(-1);
     Ok(Some(match guarded("union", || acc.assemble())? {
         Some(mut g) => {
             let inputs = Geometry::GeometryCollection(GeometryCollection(inputs));
-            snap_to_inputs(
-                &mut g,
-                &inputs,
-                &Geometry::GeometryCollection(GeometryCollection(vec![])),
-            );
+            let none = Geometry::GeometryCollection(GeometryCollection(vec![]));
+            snap_computed(&mut g, computed, |g| snap_to_inputs(g, &inputs, &none));
             made(first, g)
         }
         None => Geom::empty(
@@ -166,6 +164,32 @@ pub fn union_many(gs: &[&Geom]) -> Result<Option<Geom>, OpError> {
             },
         ),
     }))
+}
+
+/// Runs `snap` on an assembled result, without its areas where no area operation
+/// computed them. Those still have the vertices of their input, and the tolerance is
+/// relative, so snapping them could only merge distinct ones.
+fn snap_computed(
+    g: &mut Geometry<f64>,
+    areas_computed: bool,
+    snap: impl FnOnce(&mut Geometry<f64>),
+) {
+    let is_area = |g: &Geometry<f64>| matches!(g, Geometry::Polygon(_) | Geometry::MultiPolygon(_));
+    if areas_computed {
+        return snap(g);
+    }
+    match g {
+        Geometry::Polygon(_) | Geometry::MultiPolygon(_) => {}
+        // the areas are the first member
+        Geometry::GeometryCollection(c) if c.0.first().is_some_and(is_area) => {
+            let areas = c.0.remove(0);
+            snap(g);
+            if let Geometry::GeometryCollection(c) = g {
+                c.0.insert(0, areas);
+            }
+        }
+        _ => snap(g),
+    }
 }
 
 #[inline]
@@ -1271,6 +1295,8 @@ struct Parts {
     points: Vec<Coord<f64>>,
     lines: Vec<Line<f64>>,
     areas: MultiPolygon<f64>,
+    /// whether an area operation computed `areas`, rather than taking one input polygon
+    areas_computed: bool,
 }
 
 impl Default for Parts {
@@ -1279,6 +1305,7 @@ impl Default for Parts {
             points: Vec::new(),
             lines: Vec::new(),
             areas: MultiPolygon(Vec::new()),
+            areas_computed: false,
         }
     }
 }
@@ -1288,7 +1315,7 @@ impl Parts {
         let mut p = Parts::default();
         let mut polys = Vec::new();
         p.add(g, &mut polys);
-        p.areas = union_all(polys);
+        (p.areas, p.areas_computed) = union_all(polys);
         p
     }
 
@@ -1308,6 +1335,7 @@ impl Parts {
     fn intersection(&self, o: &Parts) -> Parts {
         let mut out = Parts {
             areas: intersect_areas(&self.areas, &o.areas),
+            areas_computed: true,
             ..Parts::default()
         };
         // curves against the other's areas and curves
@@ -1350,7 +1378,9 @@ impl Parts {
     }
 
     fn union(mut self, o: Parts) -> Parts {
-        self.areas = union_all(self.areas.0.into_iter().chain(o.areas.0).collect());
+        let (areas, computed) = union_all(self.areas.0.into_iter().chain(o.areas.0).collect());
+        self.areas = areas;
+        self.areas_computed |= o.areas_computed | computed;
         // shared stretches once
         let more = subtract_lines(&o.lines, &self.lines);
         self.lines.extend(more);
@@ -1361,10 +1391,10 @@ impl Parts {
     /// `self` minus `o`: removing a lower-dimension part changes nothing (the result is
     /// closed), so only parts of the same or a higher dimension subtract.
     fn difference(&self, o: &Parts) -> Parts {
-        let areas = if self.areas.0.is_empty() || o.areas.0.is_empty() {
-            self.areas.clone()
+        let (areas, areas_computed) = if self.areas.0.is_empty() || o.areas.0.is_empty() {
+            (self.areas.clone(), self.areas_computed)
         } else {
-            self.areas.difference(&o.areas)
+            (self.areas.difference(&o.areas), true)
         };
         let clipped = clip(&self.lines, &o.areas, true);
         let o_line_queries = clipped.len().saturating_add(self.points.len());
@@ -1391,6 +1421,7 @@ impl Parts {
             points,
             lines,
             areas,
+            areas_computed,
         }
     }
 
@@ -1491,13 +1522,14 @@ fn intersect_lines(a: &[Line<f64>], b: &[Line<f64>], b_index: &LineIndex, out: &
     }
 }
 
-/// The union of the polygons. An empty polygon has no area and is left out.
-fn union_all(mut polys: Vec<Polygon<f64>>) -> MultiPolygon<f64> {
+/// The union of the polygons, and whether it was computed: a single polygon is itself.
+/// An empty polygon has no area and is left out.
+fn union_all(mut polys: Vec<Polygon<f64>>) -> (MultiPolygon<f64>, bool) {
     polys.retain(|p| !p.exterior().0.is_empty());
     match polys.len() {
-        0 => MultiPolygon(vec![]),
-        1 => MultiPolygon(polys),
-        _ => unary_union(&polys),
+        0 => (MultiPolygon(vec![]), false),
+        1 => (MultiPolygon(polys), false),
+        _ => (unary_union(&polys), true),
     }
 }
 
@@ -1848,6 +1880,7 @@ mod tests {
             } else {
                 a.areas.intersection(&b.areas)
             },
+            areas_computed: true,
             ..Parts::default()
         };
         out.lines.extend(clip(&a.lines, &b.areas, false));
@@ -1877,7 +1910,9 @@ mod tests {
     }
 
     fn oracle_parts_union(mut a: Parts, b: Parts) -> Parts {
-        a.areas = union_all(a.areas.0.into_iter().chain(b.areas.0).collect());
+        let (areas, computed) = union_all(a.areas.0.into_iter().chain(b.areas.0).collect());
+        a.areas = areas;
+        a.areas_computed |= b.areas_computed | computed;
         let more = subtract_lines_brute(&b.lines, &a.lines);
         a.lines.extend(more);
         a.points.extend(b.points);
@@ -1885,10 +1920,10 @@ mod tests {
     }
 
     fn oracle_parts_difference(a: &Parts, b: &Parts) -> Parts {
-        let areas = if a.areas.0.is_empty() || b.areas.0.is_empty() {
-            a.areas.clone()
+        let (areas, areas_computed) = if a.areas.0.is_empty() || b.areas.0.is_empty() {
+            (a.areas.clone(), a.areas_computed)
         } else {
-            a.areas.difference(&b.areas)
+            (a.areas.difference(&b.areas), true)
         };
         let lines = subtract_lines_brute(&clip(&a.lines, &b.areas, true), &b.lines);
         let gb = oracle_parts_geometry(b);
@@ -1901,6 +1936,7 @@ mod tests {
                 .collect(),
             lines,
             areas,
+            areas_computed,
         }
     }
 
@@ -1979,9 +2015,12 @@ mod tests {
             Overlay::Difference => da,
             Overlay::Union | Overlay::SymDifference => da.max(db),
         };
+        let computed = out.areas_computed;
         Ok(match oracle_parts_assemble(out) {
             Some(mut geom) => {
-                oracle_snap_to_inputs(&mut geom, &a.g, &b.g);
+                snap_computed(&mut geom, computed, |g| {
+                    oracle_snap_to_inputs(g, &a.g, &b.g);
+                });
                 made(a, geom)
             }
             None => Geom::empty(
@@ -2011,17 +2050,17 @@ mod tests {
             acc.points.extend(p.points);
             inputs.push(g.into_owned().g);
         }
-        acc.areas = guarded("union", || union_all(polys))?;
+        (acc.areas, acc.areas_computed) = guarded("union", || union_all(polys))?;
+        let computed = acc.areas_computed;
         let dim = gs.iter().map(|g| g.dim()).max().unwrap_or(-1);
         Ok(Some(
             match guarded("union", || oracle_parts_assemble(acc))? {
                 Some(mut geom) => {
                     let inputs = Geometry::GeometryCollection(GeometryCollection(inputs));
-                    oracle_snap_to_inputs(
-                        &mut geom,
-                        &inputs,
-                        &Geometry::GeometryCollection(GeometryCollection(vec![])),
-                    );
+                    let none = Geometry::GeometryCollection(GeometryCollection(vec![]));
+                    snap_computed(&mut geom, computed, |g| {
+                        oracle_snap_to_inputs(g, &inputs, &none);
+                    });
                     made(first, geom)
                 }
                 None => Geom::empty(
@@ -2846,6 +2885,38 @@ mod tests {
         let point = g("POINT(-5 -5)");
         let got = overlay(&point, &mixed, Difference).unwrap();
         assert_geom_bits_eq(&got.g, &point.g, "point outside");
+    }
+
+    /// An area that no area operation computed keeps its vertices. The snap tolerance at
+    /// 1e200 is wider than this rectangle is tall, so snapping would flatten it.
+    #[test]
+    fn untouched_areas_are_not_snapped() {
+        let area = geom_from(Geometry::Polygon(rect_poly(1e200, 0.0, 2e200, 1.0)));
+        let empty = g("POLYGON EMPTY");
+        for (a, b) in [(&empty, &area), (&area, &empty)] {
+            assert_overlay_parity(a, b, "empty and flat");
+            for op in [Union, SymDifference] {
+                let got = overlay(a, b, op).unwrap();
+                assert_geom_bits_eq(&got.g, &area.g, op.name());
+            }
+            let got = union_many(&[a, b]).unwrap().unwrap();
+            assert_geom_bits_eq(&got.g, &area.g, "union_many");
+        }
+        let got = overlay(&area, &empty, Difference).unwrap();
+        assert_geom_bits_eq(&got.g, &area.g, "difference");
+
+        // beside a point, where the areas are one member of a collection
+        let point = g("POINT(-5 -5)");
+        let want =
+            Geometry::GeometryCollection(GeometryCollection(vec![area.g.clone(), point.g.clone()]));
+        for (a, b) in [(&point, &area), (&area, &point)] {
+            for op in [Union, SymDifference] {
+                let got = overlay(a, b, op).unwrap();
+                assert_geom_bits_eq(&got.g, &want, op.name());
+            }
+            let got = union_many(&[a, b]).unwrap().unwrap();
+            assert_geom_bits_eq(&got.g, &want, "union_many with a point");
+        }
     }
 
     #[test]
