@@ -2397,10 +2397,8 @@ mod rdf_json {
 
 // ------------------------------------------------------------------- writers ------
 
-/// Flush threshold for buffered binary writers (`RdfWriter` Thrift & Protobuf).
-const BINARY_FLUSH_THRESHOLD: usize = 64 << 10;
-
-/// Writes Thrift compact-protocol values into an internal byte buffer before flushing to `W`.
+/// Writes Thrift compact-protocol values into a reusable single-statement byte buffer
+/// before flushing to `W`.
 struct TOut<W> {
     w: W,
     buf: Vec<u8>,
@@ -2427,14 +2425,6 @@ impl<W: Write> TOut<W> {
             let r = self.w.write_all(&self.buf);
             self.buf.clear();
             r?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn maybe_flush(&mut self) -> io::Result<()> {
-        if self.buf.len() >= BINARY_FLUSH_THRESHOLD {
-            self.flush_buf()?;
         }
         Ok(())
     }
@@ -2747,14 +2737,6 @@ impl<W: Write> RdfWriter<W> {
         Ok(())
     }
 
-    #[inline]
-    fn maybe_flush_buf(&mut self) -> io::Result<()> {
-        if self.buf.len() >= BINARY_FLUSH_THRESHOLD {
-            self.flush_buf()?;
-        }
-        Ok(())
-    }
-
     pub fn triple(&mut self, t: &Triple) -> io::Result<()> {
         self.triple_ref(t.as_ref())
     }
@@ -2772,7 +2754,7 @@ impl<W: Write> RdfWriter<W> {
                 o.field(2, ttype::STRUCT);
                 o.triple_body(t);
                 o.end();
-                let r = o.maybe_flush();
+                let r = o.flush_buf();
                 self.buf = o.buf;
                 r
             }
@@ -2782,7 +2764,7 @@ impl<W: Write> RdfWriter<W> {
                 pb_write_varint(&mut self.buf, row_len as u64);
                 pb_write_msg_header(&mut self.buf, 2, triple_len);
                 pb_write_triple_body(&mut self.buf, t);
-                self.maybe_flush_buf()
+                self.flush_buf()
             }
             JenaFormat::RdfJson => {
                 let s = match t.subject {
@@ -2840,7 +2822,7 @@ impl<W: Write> RdfWriter<W> {
                 }
                 o.end();
                 o.end();
-                let r = o.maybe_flush();
+                let r = o.flush_buf();
                 self.buf = o.buf;
                 r
             }
@@ -2856,7 +2838,7 @@ impl<W: Write> RdfWriter<W> {
                 if let Some(g) = g {
                     pb_write_term(&mut self.buf, 4, g);
                 }
-                self.maybe_flush_buf()
+                self.flush_buf()
             }
         }
     }
@@ -3085,6 +3067,48 @@ mod tests {
     #[test]
     fn protobuf_roundtrip() {
         roundtrip(JenaFormat::Protobuf);
+    }
+
+    #[test]
+    fn rdf_writer_flushes_each_statement_and_propagates_first_write_error() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let q = &sample()[0];
+        let t = Triple::new(q.subject.clone(), q.predicate.clone(), q.object.clone());
+        for fmt in [JenaFormat::Thrift, JenaFormat::Protobuf] {
+            // Bytes must reach the sink immediately on each statement, before finish().
+            let mut sink = Vec::new();
+            let mut w = RdfWriter::new(fmt, &mut sink);
+            w.quad(q).unwrap();
+            drop(w);
+            assert!(
+                !sink.is_empty(),
+                "{fmt:?} retained bytes across quad() instead of writing to sink"
+            );
+
+            let mut sink = Vec::new();
+            let mut w = RdfWriter::new(fmt, &mut sink);
+            w.triple(&t).unwrap();
+            drop(w);
+            assert!(
+                !sink.is_empty(),
+                "{fmt:?} retained bytes across triple() instead of writing to sink"
+            );
+
+            // BrokenPipe on first write must fail immediately on quad()/triple().
+            let mut bw = RdfWriter::new(fmt, BrokenPipeWriter);
+            assert_eq!(bw.quad(q).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            let mut bw = RdfWriter::new(fmt, BrokenPipeWriter);
+            assert_eq!(bw.triple(&t).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        }
     }
 
     #[test]

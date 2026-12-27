@@ -471,6 +471,7 @@ struct ParGzEncoder<W: Write> {
     pending: Vec<Vec<u8>>,
     cur: Vec<u8>,
     wrote_any: bool,
+    poisoned: bool,
 }
 
 impl<W: Write> ParGzEncoder<W> {
@@ -483,6 +484,18 @@ impl<W: Write> ParGzEncoder<W> {
             pending: Vec::with_capacity(max_batch),
             cur: Vec::new(),
             wrote_any: false,
+            poisoned: false,
+        }
+    }
+
+    #[inline]
+    fn check_poisoned(&self) -> io::Result<()> {
+        if self.poisoned {
+            Err(io::Error::other(
+                "parallel gzip encoder failed on an earlier write",
+            ))
+        } else {
+            Ok(())
         }
     }
 
@@ -496,14 +509,24 @@ impl<W: Write> ParGzEncoder<W> {
     }
 
     fn drain_batch(&mut self) -> io::Result<()> {
+        self.check_poisoned()?;
         if self.pending.is_empty() {
             return Ok(());
         }
         let level = self.level;
         if self.pending.len() == 1 {
             let chunk = self.pending.pop().unwrap();
-            let compressed = Self::compress_one(&chunk, level)?;
-            self.inner.write_all(&compressed)?;
+            let compressed = match Self::compress_one(&chunk, level) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.inner.write_all(&compressed) {
+                self.poisoned = true;
+                return Err(e);
+            }
             self.wrote_any = true;
             return Ok(());
         }
@@ -513,8 +536,18 @@ impl<W: Write> ParGzEncoder<W> {
             .into_par_iter()
             .map(|chunk| Self::compress_one(&chunk, level))
             .collect();
-        for member in compressed? {
-            self.inner.write_all(&member)?;
+        let members = match compressed {
+            Ok(m) => m,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        };
+        for member in members {
+            if let Err(e) = self.inner.write_all(&member) {
+                self.poisoned = true;
+                return Err(e);
+            }
         }
         self.wrote_any = true;
         Ok(())
@@ -523,6 +556,7 @@ impl<W: Write> ParGzEncoder<W> {
 
 impl<W: Write> Write for ParGzEncoder<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        self.check_poisoned()?;
         let total = buf.len();
         while !buf.is_empty() {
             if self.cur.is_empty() && buf.len() >= GZIP_CHUNK_BYTES {
@@ -552,12 +586,23 @@ impl<W: Write> Write for ParGzEncoder<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        self.check_poisoned()?;
+        if !self.cur.is_empty() {
+            let tail = std::mem::take(&mut self.cur);
+            self.pending.push(tail);
+        }
+        self.drain_batch()?;
+        if let Err(e) = self.inner.flush() {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
 impl<W: Write> FinishWrite for ParGzEncoder<W> {
     fn finish(mut self: Box<Self>) -> io::Result<()> {
+        self.check_poisoned()?;
         if !self.cur.is_empty() {
             let tail = std::mem::take(&mut self.cur);
             self.pending.push(tail);
@@ -565,10 +610,23 @@ impl<W: Write> FinishWrite for ParGzEncoder<W> {
         self.drain_batch()?;
         if !self.wrote_any {
             // An empty gzip stream must still emit one valid empty member.
-            let empty = Self::compress_one(&[], self.level)?;
-            self.inner.write_all(&empty)?;
+            let empty = match Self::compress_one(&[], self.level) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.inner.write_all(&empty) {
+                self.poisoned = true;
+                return Err(e);
+            }
         }
-        self.inner.flush()
+        if let Err(e) = self.inner.flush() {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -1077,5 +1135,91 @@ mod tests {
                 .unwrap();
             assert_eq!(decoded, data);
         }
+    }
+
+    #[test]
+    fn par_gzip_flush_makes_buffered_bytes_visible() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct SharedBuf(Rc<RefCell<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let out = Rc::new(RefCell::new(Vec::new()));
+        let mut w = Codec::Gzip.writer(SharedBuf(out.clone()), None, 4).unwrap();
+        let part1 = b"first flushed chunk before finish";
+        w.write_all(part1).unwrap();
+        // Before flush, small input is buffered.
+        assert!(out.borrow().is_empty());
+        w.flush().unwrap();
+        // After flush, a complete gzip member must be visible in the sink.
+        let flushed = out.borrow().clone();
+        assert!(!flushed.is_empty());
+        let mut back = Vec::new();
+        Codec::Gzip
+            .reader(&flushed[..], None)
+            .unwrap()
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, part1);
+
+        // Subsequent writes + finish produce valid concatenated members.
+        let part2 = vec![b'x'; GZIP_CHUNK_BYTES + 123];
+        w.write_all(&part2).unwrap();
+        w.finish().unwrap();
+        let full = out.borrow().clone();
+        let mut decoded = Vec::new();
+        Codec::Gzip
+            .reader(&full[..], None)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        let mut expected = part1.to_vec();
+        expected.extend_from_slice(&part2);
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn par_gzip_poisoned_after_sink_error() {
+        struct ShortThenWouldBlock {
+            writes: usize,
+        }
+        impl Write for ShortThenWouldBlock {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes == 1 {
+                    // Partial short write, then write_all calls write() again.
+                    Ok(buf.len().min(4))
+                } else {
+                    Err(io::Error::new(io::ErrorKind::WouldBlock, "would block"))
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut w = Codec::Gzip
+            .writer(ShortThenWouldBlock { writes: 0 }, None, 4)
+            .unwrap();
+        w.write_all(b"payload that fails on flush").unwrap();
+        assert_eq!(
+            w.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "flush must report the sink error"
+        );
+        // After poisoning, every subsequent write/flush/finish MUST fail rather than
+        // reporting Ok on a damaged stream.
+        assert!(w.write_all(b"more").is_err());
+        assert!(w.flush().is_err());
+        assert!(w.finish().is_err());
     }
 }

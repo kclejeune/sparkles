@@ -4514,4 +4514,163 @@ mod tests {
         );
         assert_eq!(slot.unwrap(), full_one);
     }
+
+    #[test]
+    fn jena_binary_row_accounting_first_batch_flush_and_paused_byte_limit() {
+        let store = Store::in_memory(crate::store::StoreOptions::default());
+        let mut nt = String::new();
+        for i in 0..40u32 {
+            nt.push_str(&format!("<urn:s:{i:02}> <urn:p> \"val{i}\" .\n"));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let q = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
+
+        for jena in [JenaFormat::Thrift, JenaFormat::Protobuf] {
+            let fmt = Format::Jena(jena);
+
+            // 1. BrokenPipe on first write must keep RowCount::get() == 0.
+            struct BrokenPipe;
+            impl Write for BrokenPipe {
+                fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "broken pipe",
+                    ))
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let eager =
+                crate::sparql::query(store.snapshot(), q, &QueryOptions::default()).unwrap();
+            let count = RowCount::new();
+            let mut bp = BrokenPipe;
+            let err = super::super::write(
+                super::super::Source::Result(&eager),
+                super::super::WriteOptions::new(fmt, &count),
+                &mut bp,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+                "{jena:?}: expected BrokenPipe, got {err:?}"
+            );
+            assert_eq!(
+                count.get(),
+                0,
+                "{jena:?}: RowCount must stay 0 when first write fails with BrokenPipe"
+            );
+
+            // 2. Resumable CursorWriter::graph pauses within a small byte limit on small rows.
+            let cursor = match query_execution(
+                store.snapshot(),
+                q,
+                &QueryOptions::default(),
+                &CursorOptions {
+                    batch_rows: 13,
+                    ..Default::default()
+                },
+                ExecutionMode::Streaming,
+            )
+            .unwrap()
+            {
+                QueryExecution::Graph(c) => *c,
+                _ => unreachable!(),
+            };
+            let mut gw = CursorWriter::graph(
+                cursor,
+                CursorWriteOptions {
+                    format: fmt,
+                    send: None,
+                    prefixes: Vec::new(),
+                    metadata: None,
+                    ledger: None,
+                },
+            );
+            let limit = 512u64;
+            let mut slot = Some(Vec::<u8>::new());
+            let step = gw.write_until(&mut slot, limit).unwrap();
+            assert!(
+                matches!(step, WriteStep::Paused),
+                "{jena:?}: expected WriteStep::Paused at {limit} bytes"
+            );
+            let paused_len = slot.as_ref().unwrap().len();
+            assert!(
+                paused_len <= limit as usize,
+                "{jena:?}: paused slot must be <= {limit}, got {paused_len}"
+            );
+            if let CursorWriter::Graph(g) = &gw {
+                let progress = sink_progress(&g.state);
+                assert!(
+                    progress > 0 && progress <= limit,
+                    "{jena:?}: sink_progress must be in 1..={limit}, got {progress}"
+                );
+                assert!(
+                    g.sent > 0 && g.sent < 40,
+                    "{jena:?}: expected partial row emission before pause, got {}",
+                    g.sent
+                );
+            }
+            gw.finish(&mut slot).unwrap();
+            let full = slot.unwrap();
+            let mut decoded = Vec::new();
+            let decoded_count =
+                crate::jena_formats::transcode(jena, &full[..], true, &mut decoded).unwrap();
+            assert_eq!(decoded_count, 40, "{jena:?}: roundtrip count mismatch");
+
+            // 3. 13-row first-batch flush must emit non-zero bytes immediately on first flush.
+            struct FlushObserver {
+                bytes: Vec<u8>,
+                first_flush_bytes: Option<usize>,
+            }
+            impl Write for FlushObserver {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.bytes.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    if self.first_flush_bytes.is_none() {
+                        self.first_flush_bytes = Some(self.bytes.len());
+                    }
+                    Ok(())
+                }
+            }
+            let mut cursor = crate::sparql::graph_cursor(
+                store.snapshot(),
+                q,
+                &QueryOptions::default(),
+                &CursorOptions {
+                    batch_rows: 13,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut obs = FlushObserver {
+                bytes: Vec::new(),
+                first_flush_bytes: None,
+            };
+            let count = RowCount::new();
+            super::super::write(
+                super::super::Source::Graph(&mut cursor),
+                super::super::WriteOptions::new(fmt, &count),
+                &mut obs,
+            )
+            .unwrap();
+            assert_eq!(count.get(), 40);
+            let first = obs
+                .first_flush_bytes
+                .expect("first-batch flush must be called");
+            assert!(
+                first > 0 && first < obs.bytes.len(),
+                "{jena:?}: first-batch flush emitted {first} of {} bytes (expected non-zero partial)",
+                obs.bytes.len()
+            );
+        }
+    }
 }
