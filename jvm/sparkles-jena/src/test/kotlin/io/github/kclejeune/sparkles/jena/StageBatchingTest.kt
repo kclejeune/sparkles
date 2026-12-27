@@ -61,7 +61,7 @@ class StageBatchingTest {
         }
     }
 
-    private val queries = listOf(
+    private val batched = listOf(
         // the whole pattern, and a pattern after a filter only Java can run
         "{ ?p :age ?a ; :knows ?q . ?q :name ?n FILTER(<$java>(?a) && ?a < 3) }",
         "{ ?p :age ?a FILTER(<$java>(?a) && ?a < 5) ?p :knows ?q . ?q :age ?b FILTER(?b > ?a) }",
@@ -71,25 +71,31 @@ class StageBatchingTest {
         // an unbound variable of the input
         "{ VALUES (?p ?a) { (:p1 UNDEF) (:p2 2) (UNDEF 3) (:p4 5) (UNDEF UNDEF) } BIND(<$java>(?z) AS ?t) ?p :age ?a ; :name ?n }",
         "{ ?p :age ?a OPTIONAL { ?p :knows ?q . ?q :age 6 } ?q :name ?n FILTER(<$java>(?a)) }",
-        // blank nodes of the data, and those of the query, which join on both sides of a path
-        "{ ?p :home ?h FILTER(<$java>(?p)) ?h :city ?c ; :rooms ?r }",
+        // Blank nodes in the query become variables and can join on both sides of a path.
         "{ ?p :home _:b . _:b :city ?c FILTER(<$java>(?c)) }",
         "{ ?p :home _:b . _:b :city ?c . _:b :rooms|:city ?r FILTER(<$java>(?c)) }",
         // named graphs
         "{ GRAPH :g1 { ?p :likes ?q ; :score ?s . ?q :score ?t } FILTER(<$java>(?s)) }",
         "{ GRAPH ?g { ?p :likes ?q ; :at ?x . ?x :room ?r } FILTER(<$java>(?r)) }",
-        "{ ?p :age ?a FILTER(<$java>(?a)) GRAPH :g2 { ?p :likes ?q FILTER(<$java>(?q)) ?q :score ?s } }",
         "{ GRAPH :g1 { ?p :likes ?q FILTER(<$java>(?q)) ?q :score ?s ; :at ?x } }",
-        "{ GRAPH :none { ?p :likes ?q ; :score ?s } FILTER(<$java>(?s)) }",
         "{ GRAPH <urn:x-arq:UnionGraph> { ?p :shared ?v ; :score ?s } FILTER(<$java>(?v)) }",
-        // the input of an outer solution
-        "{ ?p :age 1 FILTER EXISTS { ?p :knows ?q . ?q :age 2 FILTER(<$java>(?q)) } }",
+        // MINUS and a grouped subquery
         "{ ?p :age ?a MINUS { ?p :knows ?q . ?q :age 2 FILTER(<$java>(?q)) } }",
         "{ { SELECT ?a (COUNT(*) AS ?n) { ?p :age ?a ; :name ?m FILTER(<$java>(?m)) } GROUP BY ?a } ?p :age ?a ; :rooms? ?r }",
         // patterns with nothing to join, no variable, and a variable in every place
         "{ :p1 :age 1 ; :knows :p2 . ?p :age 0 FILTER(<$java>(?p)) }",
         "{ :p1 :age 1 ; :knows :p2 FILTER(<$java>(1)) }",
         "{ VALUES ?p { :p1 :p2 :p3 :p4 :p5 } FILTER(<$java>(?p)) ?p ?k ?v . ?v ?l ?w }",
+    )
+
+    private val findOnly = listOf(
+        // The second stage would have to put the data's blank nodes in VALUES.
+        "{ ?p :home ?h FILTER(<$java>(?p)) ?h :city ?c ; :rooms ?r }",
+        // ARQ evaluates GRAPH and EXISTS once per outer binding, below the batch threshold.
+        "{ ?p :age ?a FILTER(<$java>(?a)) GRAPH :g2 { ?p :likes ?q FILTER(<$java>(?q)) ?q :score ?s } }",
+        "{ ?p :age 1 FILTER EXISTS { ?p :knows ?q . ?q :age 2 FILTER(<$java>(?q)) } }",
+        // ARQ skips the pattern in a missing graph.
+        "{ GRAPH :none { ?p :likes ?q ; :score ?s } FILTER(<$java>(?s)) }",
     )
 
     private fun load(dsg: DatasetGraph) {
@@ -118,6 +124,7 @@ class StageBatchingTest {
 
     @Test fun stages_answer_as_the_reference_dataset_does() {
         val reference = DatasetGraphFactory.createTxnMem().also(::load)
+        val queries = batched + findOnly
         val fallbacks = batches { ds ->
             for (q in queries) {
                 val query = parse(q)
@@ -126,7 +133,7 @@ class StageBatchingTest {
                 val before = ds.handle.queryTimeNanos.get()
                 assertEquals(expected, rows(ds, query, context()), q)
                 val native = ds.handle.queryTimeNanos.get() > before
-                assertEquals("EXISTS" !in q && ":none" !in q, native, "ran natively: $q")
+                assertEquals(q in batched, native, "ran natively: $q")
             }
         }
         assertEquals(queries.size.toLong(), fallbacks)
