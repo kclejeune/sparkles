@@ -42,19 +42,22 @@ fn damaged(trig: &str, indexes: &[&str]) -> (tempfile::TempDir, Arc<Snapshot>) {
 fn damaged_store(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Store) {
     let (dir, root) = built(trig);
     for index in damaged {
-        damage(&root, index, 0, 4);
+        // A single-graph store can supply GSPO's first column from metadata.
+        // Damage every column so a lookup must read a broken frame.
+        damage(&root, index, None);
     }
     let s = Store::open(&root, StoreOptions::default()).unwrap();
     (dir, s)
 }
 
-/// Overwrite `len` bytes at `at` of an index of the closed dataset at `root`.
-fn damage(root: &Path, index: &str, at: u64, len: usize) {
+/// Overwrite one block (offset and length) or the whole index of the closed dataset.
+fn damage(root: &Path, index: &str, block: Option<(u64, usize)>) {
     let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
     let path = root.join(current.trim()).join(format!("{index}.dat"));
     let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    let end = at + len as u64;
-    assert!(f.metadata().unwrap().len() >= end, "{index} holds no block");
+    let size = f.metadata().unwrap().len();
+    let (at, len) = block.unwrap_or((0, size as usize));
+    assert!(len > 0 && at + len as u64 <= size, "{index} holds no block");
     f.write_all_at(&vec![255; len], at).unwrap();
 }
 
@@ -149,7 +152,7 @@ fn an_imported_graph_with_an_unreadable_last_block_fails_the_run() {
     assert_ne!(last.last[0], import, "the last block has no other graph");
     let (at, len) = (last.offset, last.col_len.iter().sum::<u32>() as usize);
     drop((snap, store));
-    damage(&root, "gspo", at, len);
+    damage(&root, "gspo", Some((at, len)));
 
     let store = Store::open(&root, StoreOptions::default()).unwrap();
     let found = resolved(&store).unwrap();
