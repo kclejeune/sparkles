@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Select ordinary Rust jobs against the trusted push base or the PR merge's base."""
+"""Only pull requests narrow the ordinary Rust jobs against the merge's base."""
 import importlib.util
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -62,7 +63,7 @@ def selection(base):
         return ALL
     try:
         # Compare endpoints directly. HEAD is the merge tested on a pull request.
-        # Shallow checkouts need only the two trees, even after a force push.
+        # Shallow checkouts need only the two trees.
         if subprocess.run(["git", "cat-file", "-e", base + "^{commit}"], capture_output=True).returncode:
             subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", base], check=True)
         diff = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD"])
@@ -76,6 +77,6 @@ def selection(base):
 
 
 if __name__ == "__main__":
-    chosen = selection(sys.argv[1])
+    chosen = selection(sys.argv[1]) if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" else ALL
     for group in sorted(ALL):
         print(f"{group}={'true' if group in chosen else 'false'}")

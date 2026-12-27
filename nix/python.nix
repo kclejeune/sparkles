@@ -59,8 +59,10 @@ let
     fileset = lib.fileset.unions [
       ../crates/sparkles/bindings.toml
       ../crates/sparkles-core/tests/patch
+      ../crates/sparkles-py/generate_http.py
       ../crates/sparkles-py/python
       ../crates/sparkles-py/tests
+      ../docs/openapi.json
       ../testsuite/consolidation/results.json
       ../testsuite/formats
       ../testsuite/memory/demo21-core.json

@@ -1,6 +1,7 @@
 """Check hosted CI selection against a dependency graph and real Git diffs."""
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -75,9 +76,10 @@ class Selection(unittest.TestCase):
             def git(*args):
                 return subprocess.check_output(["git", *args], text=True, cwd=root).strip()
 
-            def outputs(base):
+            def outputs(base, event="pull_request", ref="refs/pull/1/merge"):
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
                 result = subprocess.check_output([sys.executable, SCRIPTS / "ci-select.py", base],
-                                                 text=True, cwd=root)
+                                                 text=True, cwd=root, env=env)
                 return dict(line.split("=") for line in result.splitlines())
 
             git("init", "-q")
@@ -95,3 +97,13 @@ class Selection(unittest.TestCase):
             git("add", ".")
             git("commit", "-qm", "docs")
             self.assertEqual(outputs(base), dict.fromkeys(ci.ALL, "false"))
+            # A valid docs-only diff must never narrow any other event.
+            for event, ref in (
+                ("push", "refs/heads/main"),
+                ("push", "refs/tags/v1.0.0"),
+                ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1"),
+                ("workflow_dispatch", "refs/heads/main"),
+                ("", ""),
+            ):
+                with self.subTest(event=event, ref=ref):
+                    self.assertEqual(outputs(base, event, ref), dict.fromkeys(ci.ALL, "true"))

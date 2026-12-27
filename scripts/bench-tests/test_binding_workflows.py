@@ -13,10 +13,23 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 JVM = (WORKFLOWS / "jvm-bindings.yml").read_text()
 NODE = (WORKFLOWS / "node-packages.yml").read_text()
+PYTHON = (WORKFLOWS / "python-wheels.yml").read_text()
 
 
 class BindingWorkflows(unittest.TestCase):
-    def test_both_workflows_cover_the_shared_binding_closure(self):
+    def test_each_workflow_covers_its_locked_workspace_crates(self):
+        for binding, workflow in (("sparkles-ffi", JVM), ("sparkles-node", NODE), ("sparkles-py", PYTHON)):
+            lock = tomllib.loads((ROOT / "crates" / binding / "Cargo.lock").read_text())
+            push, pull_request = workflow.split("  pull_request:", 1)
+            self.assertIn("paths: &paths", push)
+            self.assertIn("paths: *paths", pull_request)
+            for package in lock["package"]:
+                crate = package["name"]
+                if "source" not in package and (ROOT / "crates" / crate).is_dir():
+                    with self.subTest(binding=binding, crate=crate):
+                        self.assertIn(f"crates/{crate}/**", push)
+
+    def test_jvm_and_node_cover_the_shared_binding_closure(self):
         config = tomllib.loads((ROOT / "mise.toml").read_text())
         deps = config["task_config"]["input_groups"]["binding-deps"]
         for crate in {path.split("/")[1] for path in deps if path.startswith("crates/")}:

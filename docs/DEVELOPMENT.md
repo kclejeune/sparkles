@@ -1497,7 +1497,8 @@ rather than to save runner minutes. Two repository variables can move the Linux 
 jobs of same-repository events to larger paid runners, as
 [Larger runners](#larger-runners) describes. `actionlint` checks the workflow files.
 
-`ci.yml` runs on every push to `main` and every pull request. Linux is the production
+`ci.yml` runs on pushes to `main`, tags matching `v*`, merge groups, pull requests
+and manual dispatches. Only pull requests can skip ordinary Rust jobs. Linux is the production
 server platform. Ordinary runs validate the default server and keep binding feature
 contracts unchanged. The stripped-server compatibility matrix is opt-in through the
 manual **compatibility-features** input.
@@ -1550,21 +1551,20 @@ vendors and Oxigraph's JSON-LD documents with `scripts/fetch-test-suites.sh`, so
 conformance tests run in CI as they do on a machine with the sibling checkouts. Raising
 the pinned commits in that script may need updates to the known-failure lists.
 
-The Changes job compares both trees with rename detection disabled. For workspace
-sources, `scripts/ci-select.py` uses the reverse dependencies from
+On pull requests the Changes job compares the base and merge trees with rename
+detection disabled. For workspace sources, `scripts/ci-select.py` uses the reverse dependencies from
 `scripts/changed-crates.py` to select the affected test archives, Clippy and doctests.
 The timing, PKCS#11 and Jena client jobs follow the `rest` archive. Rust tests also read
 UI JSON fixtures and the JVM and Node sources named by the binding parity check.
-Changes confined to ordinary documentation, website, deployment or Nix files run
+Pull requests confined to ordinary documentation, website, deployment or Nix files run
 Checks and CI result alone. Shared inputs, manifests, workflows, unknown paths and
-selection errors run all ordinary jobs. Manual runs and pushes that compare against an
-accepted base do the same.
+selection errors run all ordinary jobs.
 
 On `main` a running CI check finishes and a newer push replaces the one queued
 behind it, while the binding workflows keep both running and queued checks. The run of that
-push compares with the last push whose run passed the API inventory check, which
-`scripts/ci-main-base.py` finds, so the Rust jobs and the inventory check also cover the
-replaced pushes. The run fails when no such push exists. The repository variable
+push compares the API inventory against the last push whose run passed that check.
+`scripts/ci-main-base.py` finds this base so the comparison covers replaced pushes.
+The run fails when no such push exists. The repository variable
 `CI_MAIN_ACCEPTED_BASE` names a reviewed commit to compare with instead, for a repository
 without a passing run or after a release baseline update, which the check rejects by design.
 That commit must be on `main` and needs no run of its own. Later pushes ignore the variable

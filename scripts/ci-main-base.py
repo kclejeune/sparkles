@@ -5,11 +5,10 @@
         [--accepted SHA]
 
 A newer push to main replaces the CI run queued behind the running one, so the commit
-before a push may have had no run. Comparing with it would skip the Rust jobs, and the
-comparison of the API inventory, for the changes of every replaced push. The base is
-instead the head of the newest earlier push run that ended without being cancelled, chose
-its Rust jobs and passed the API inventory step, so each run covers everything pushed since
-that one. An inventory that a run rejected is never a base. A run whose Rust jobs or other
+before a push may have had no run. Comparing with it would miss the API inventory
+changes of every replaced push. The base is the head of the newest earlier push run
+that finished without cancellation and passed Changes and the API inventory step.
+An inventory that a run rejected is never a base. A run whose Rust jobs or other
 checks failed still counts, as the commit before a push always has.
 
 The search reads the run history page by page. GitHub lists at most the newest 1,000 runs of
@@ -24,8 +23,7 @@ commit needs no run of its own, since a push can carry several commits. It is th
 is HEAD or an ancestor of it, and newer than the commit that the search found, so a newer
 passing run takes over from it. A commit of main that HEAD does not contain yet, as in a
 rerun of an older push, is ignored, and one that main does not contain is an error. The output then also
-holds `accepted=true`, and the workflow runs the Rust jobs whatever changed, since nothing
-shows that they ran for that commit.
+holds `accepted=true`. Every push to main runs all ordinary Rust jobs.
 """
 import argparse
 import json

@@ -159,15 +159,21 @@ class Workflow(unittest.TestCase):
     def setUp(self):
         self.text = (ROOT / ".github/workflows/ci.yml").read_text()
 
-    def test_the_rust_filter_and_the_api_check_use_the_base(self):
+    def test_ci_runs_for_main_release_tags_pull_requests_merge_groups_and_manual_runs(self):
+        triggers = self.text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertIn("  push:\n    branches: [main]\n    tags: ['v*']\n", triggers)
+        for event in ("pull_request", "merge_group", "workflow_dispatch"):
+            self.assertIn(f"  {event}:\n", triggers)
+
+    def test_only_main_pushes_discover_the_api_base_and_only_prs_supply_a_filter_base(self):
         changes, checks = self.text.split("\n  changes:\n", 1)[1].split("\n  checks:\n", 1)
         checks = checks.split("\n  clippy:\n", 1)[0]
         self.assertIn("scripts/ci-main-base.py", changes)
         self.assertIn("actions: read", changes)
         self.assertIn('--head "$GITHUB_SHA"', changes)
-        self.assertIn("BASE: ${{ github.event.pull_request.base.sha || steps.base.outputs.base }}", changes)
-        self.assertIn("github.event_name == 'workflow_dispatch' || steps.base.outputs.accepted == 'true'", changes)
-        self.assertIn('if [[ "$FULL" == true ]]; then BASE=; fi', changes)
+        self.assertIn("id: base\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main'", changes)
+        self.assertIn("base: ${{ steps.base.outputs.base }}", changes)
+        self.assertIn("BASE: ${{ github.event.pull_request.base.sha }}", changes)
         self.assertIn('python3 scripts/ci-select.py "$BASE"', changes)
         self.assertIn("ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}", changes)
         self.assertIn("needs: changes", checks)

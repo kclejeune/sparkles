@@ -109,7 +109,9 @@ class Selection(unittest.TestCase):
         self.assertFalse(gs.workflow_selects("crates/sparkles-core/tests/w3c.rs", py))
         self.assertTrue(gs.workflow_selects("crates/sparkles-core/tests/patch/a.rdfp", py))
         self.assertTrue(gs.workflow_selects("crates/sparkles-py/tests/test_x.py", py))
-        self.assertFalse(gs.workflow_selects("crates/sparkles-owl/src/lib.rs", py))
+        self.assertTrue(gs.workflow_selects("crates/sparkles-owl/src/lib.rs", py))
+        self.assertTrue(gs.workflow_selects("crates/sparkles-shaclc/src/lib.rs", py))
+        self.assertFalse(gs.workflow_selects("crates/sparkles-fmt/src/lib.rs", py))
         # `*` stays within one directory, unlike fnmatch's.
         self.assertFalse(gs.workflow_selects("crates/sparkles-core/src/a/tests/b.rs", ["!crates/sparkles*/tests/**"]))
         self.assertTrue(gs.workflow_selects("crates/sparkles-core/src/a/tests/b.rs",
