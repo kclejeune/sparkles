@@ -10,6 +10,7 @@ import * as backups from './backups';
 import type { Whoami } from './auth';
 import { sourceCatalog } from './source-catalog.svelte';
 import { list } from './sources-fixture';
+import { LatestRun } from './supersede';
 
 // Run the page's mount hook separately from the DOM hooks of its children.
 vi.mock('svelte', async (original) => ({
@@ -92,3 +93,58 @@ it('does not fetch policies after a cached ensure while whoami is pending', asyn
   reply.resolve(Response.json(admin));
   await checking;
 });
+
+// A response may already be queued when the view is retired. Deliberately let it
+// arrive even when the transport was cancelled.
+for (const { name, path, firstPage, start } of [
+  {
+    name: 'policy runs',
+    path: '/$/backup-policies',
+    firstPage: { policies: [{ name: 'nightly' }] },
+    start: (read: backups.AdminRead) => backups.allPolicyRuns(read),
+  },
+  {
+    name: 'the next repository page',
+    path: '/$/repositories/local/backups',
+    firstPage: { backups: [], next: 'older' },
+    start: (read: backups.AdminRead) => backups.allRepositoryBackups('local', read),
+  },
+]) {
+  it.each(['recheck', 'revocation', 'reload', 'unmount'])(
+    'does not fetch ' + name + ' after %s',
+    async (reason) => {
+      auth.who = admin;
+      const { reply, fetch } = pendingCaller();
+      const first = Promise.withResolvers<Response>();
+      fetch.mockReturnValueOnce(first.promise);
+      const requests = new LatestRun();
+      requests.claim('read');
+      const signal = requests.signal('read')!;
+      const pending = start({ signal, active: () => auth.serverAdmin });
+      await vi.waitFor(() =>
+        expect(fetch).toHaveBeenCalledWith(path, expect.objectContaining({ signal })),
+      );
+
+      // Check the live grant even before the effect cleanup has aborted the signal.
+      const checking = reason === 'recheck' || reason === 'revocation' ? auth.recheck() : null;
+      const revoked = Response.json({ ...admin, server: [] });
+      if (reason === 'revocation') {
+        reply.resolve(revoked);
+        await checking;
+      }
+      if (reason === 'reload') requests.claim('read');
+      if (reason === 'unmount') requests.abortAll();
+      first.resolve(Response.json(firstPage));
+      try {
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      } finally {
+        reply.resolve(revoked);
+        await checking;
+      }
+      const reads = fetch.mock.calls
+        .map(([url]) => url)
+        .filter((url) => !['/$/whoami', '/$/auth/config'].includes(url));
+      expect(reads).toEqual([path]);
+    },
+  );
+}

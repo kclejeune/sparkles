@@ -44,16 +44,19 @@
   const runs = new LatestRun();
 
   async function load() {
-    const owns = runs.claim('backups');
+    const latest = runs.claim('backups');
+    const repositoryView = admin && !fallback;
+    const owns = () => latest() && repositoryView === (admin && !fallback);
     loading = true;
     const errors: string[] = [];
     const all = new Map<string, b.BackupSummary>();
     const sources: { name: string; read: () => Promise<b.BackupSummary[]> }[] = [];
-    if (admin && !fallback) {
+    if (repositoryView) {
+      const view = { signal: runs.signal('backups')!, active: owns };
       for (const r of repositories.filter(b.isFull)) {
         if (!r.status.reachable)
           errors.push(`${r.name} is unreachable${r.status.error ? ': ' + r.status.error : ''}`);
-        else sources.push({ name: r.name, read: () => b.allRepositoryBackups(r.name) });
+        else sources.push({ name: r.name, read: () => b.allRepositoryBackups(r.name, view) });
       }
     } else {
       for (const name of mine)

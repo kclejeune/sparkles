@@ -347,25 +347,36 @@ export type BackupFilter = {
   before?: string;
 };
 
-export function repositoryBackups(repo: string, f: BackupFilter = {}) {
+export function repositoryBackups(repo: string, f: BackupFilter = {}, signal?: AbortSignal) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(f)) if (v != null && v !== '') q.set(k, String(v));
   const qs = q.size ? `?${q}` : '';
   return json<{ backups: BackupSummary[]; next: string | null }>(
     `/$/repositories/${enc(repo)}/backups${qs}`,
+    { signal },
   );
+}
+
+/** The view cancels on reload or unmount. Access can change before its cleanup runs. */
+export type AdminRead = { signal: AbortSignal; active: () => boolean };
+
+function checkAdmin(read: AdminRead) {
+  read.signal.throwIfAborted();
+  if (!read.active()) throw new DOMException('Backup administrator view closed', 'AbortError');
 }
 
 /** Every backup of a repository, following `next` for up to `maxPages` pages. */
 export async function allRepositoryBackups(
   repo: string,
+  read: AdminRead,
   f: Omit<BackupFilter, 'before'> = {},
   maxPages = 20,
 ): Promise<BackupSummary[]> {
   const out: BackupSummary[] = [];
   let before: string | undefined;
   for (let i = 0; i < maxPages; i++) {
-    const page = await repositoryBackups(repo, { ...f, before });
+    checkAdmin(read);
+    const page = await repositoryBackups(repo, { ...f, before }, read.signal);
     out.push(...(page?.backups ?? []));
     if (!page?.next) break;
     before = page.next;
@@ -418,8 +429,8 @@ export const pathOf = (b: BackupSummary) => [b.dataset.name, b.repository, b.nam
 
 // --- policies --------------------------------------------------------------------------
 
-export async function listPolicies(): Promise<Policy[]> {
-  const body = await json<{ policies: Policy[] }>('/$/backup-policies');
+export async function listPolicies(signal?: AbortSignal): Promise<Policy[]> {
+  const body = await json<{ policies: Policy[] }>('/$/backup-policies', { signal });
   return body?.policies ?? [];
 }
 
@@ -443,11 +454,29 @@ export const applyRetention = (name: string, dryRun: boolean) =>
     send('POST'),
   );
 
-export async function policyRuns(name: string, limit = 50): Promise<PolicyRun[]> {
+export async function policyRuns(
+  name: string,
+  limit = 50,
+  signal?: AbortSignal,
+): Promise<PolicyRun[]> {
   const body = await json<{ runs: PolicyRun[] }>(
     `/$/backup-policies/${enc(name)}/runs?limit=${limit}`,
+    { signal },
   );
   return body?.runs ?? [];
+}
+
+/** The activity tab shows the latest 50 runs of each policy. */
+export async function allPolicyRuns(read: AdminRead): Promise<PolicyRun[]> {
+  checkAdmin(read);
+  const policies = await listPolicies(read.signal);
+  const lists = await Promise.all(
+    policies.map((p) => {
+      checkAdmin(read);
+      return policyRuns(p.name, 50, read.signal);
+    }),
+  );
+  return lists.flat().sort((x, y) => y.started.localeCompare(x.started));
 }
 
 export type PreviewRequest = {

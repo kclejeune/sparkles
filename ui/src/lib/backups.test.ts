@@ -42,9 +42,30 @@ describe('backup requests', () => {
         ? jsonResponse({ backups: [{ name: 'old' }], next: null })
         : jsonResponse({ backups: [{ name: 'new' }], next: '2026-09-01T00:00:00Z' }),
     );
-    const all = await b.allRepositoryBackups('local');
+    const signal = new AbortController().signal;
+    const all = await b.allRepositoryBackups('local', { signal, active: () => true });
+    expect(calls.every((c) => c.init.signal === signal)).toBe(true);
     expect(all.map((x) => x.name)).toEqual(['new', 'old']);
     expect(calls[1].url).toContain('before=2026-09-01T00%3A00%3A00Z');
+  });
+
+  it('reads the recent runs of each policy with the same signal', async () => {
+    const calls = stubFetch((url) =>
+      url === '/$/backup-policies'
+        ? jsonResponse({ policies: [{ name: 'daily' }, { name: 'weekly' }] })
+        : jsonResponse({
+            runs: [{ started: url.includes('daily') ? '2026-01-01' : '2026-01-02' }],
+          }),
+    );
+    const signal = new AbortController().signal;
+    const runs = await b.allPolicyRuns({ signal, active: () => true });
+    expect(calls.map((c) => c.url)).toEqual([
+      '/$/backup-policies',
+      '/$/backup-policies/daily/runs?limit=50',
+      '/$/backup-policies/weekly/runs?limit=50',
+    ]);
+    expect(calls.every((c) => c.init.signal === signal)).toBe(true);
+    expect(runs.map((r) => r.started)).toEqual(['2026-01-02', '2026-01-01']);
   });
 
   it('sends restores and cancellations with the right method and body', async () => {

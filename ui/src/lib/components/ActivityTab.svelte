@@ -2,6 +2,7 @@
   import * as api from '$lib/api';
   import * as b from '$lib/backups';
   import { fmtBytes, fmtInt, fmtMs, fmtRelative, fmtTime } from '$lib/format';
+  import { LatestRun } from '$lib/supersede';
   import Icon from './Icon.svelte';
   import TaskList from './TaskList.svelte';
 
@@ -25,26 +26,31 @@
   let expanded = $state<Record<string, boolean>>({});
   let shown = $state(30);
 
-  let request = 0;
+  const requests = new LatestRun();
   async function loadRuns() {
-    const id = ++request;
     if (!admin) return;
+    const owns = requests.claim('runs');
     try {
-      const policies = await b.listPolicies();
-      const lists = await Promise.all(policies.map((p) => b.policyRuns(p.name, 50)));
-      if (id !== request || !admin) return;
-      runs = lists.flat().sort((x, y) => y.started.localeCompare(x.started));
+      const next = await b.allPolicyRuns({ signal: requests.signal('runs')!, active: () => admin });
+      if (!owns() || !admin) return;
+      runs = next;
       runsError = null;
     } catch (e) {
-      if (id === request) runsError = api.errorMessage(e);
+      if (owns() && admin) runsError = api.errorMessage(e);
     } finally {
-      if (id === request) runsLoaded = true;
+      if (owns() && admin) runsLoaded = true;
     }
   }
 
   $effect(() => {
     void refreshKey;
-    void loadRuns();
+    if (admin) void loadRuns();
+    else {
+      runs = [];
+      runsError = null;
+      runsLoaded = false;
+    }
+    return () => requests.abortAll();
   });
 
   const gcs = $derived(
