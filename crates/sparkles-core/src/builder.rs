@@ -906,6 +906,42 @@ impl ParseDisk {
     }
 }
 
+/// Consecutive batches of `sizes` rows that are sorted together: as many as fit in
+/// `budget` rows, and at least one.
+fn pack(sizes: &[u64], budget: u64) -> Vec<std::ops::Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut rows = 0u64;
+    for (i, &n) in sizes.iter().enumerate() {
+        if i > start && rows.saturating_add(n) > budget {
+            chunks.push(start..i);
+            start = i;
+            rows = 0;
+        }
+        rows = rows.saturating_add(n);
+    }
+    if start < sizes.len() {
+        chunks.push(start..sizes.len());
+    }
+    chunks
+}
+
+/// The fewest rows per sort, from `quads` up to `plan`, whose runs of the batches `sizes`
+/// one merge reads. It is `plan` when no choice gives at most `fan_in` runs.
+fn one_pass_quads(sizes: &[u64], quads: usize, plan: usize, fan_in: usize) -> usize {
+    // More room never packs the batches into more runs.
+    let (mut low, mut high) = (quads.min(plan), plan);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if pack(sizes, mid as u64).len() <= fan_in {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low.max(1)
+}
+
 pub(crate) fn preview_too_large(limit: u64) -> Error {
     Error::Component(Box::new(crate::error::ComponentError::new(
         "preview",
@@ -1022,24 +1058,39 @@ impl Builder {
         })
     }
 
-    /// Hold about `quads` rows in the sorts instead of the share of the memory plan, and
+    /// Hold at most `quads` rows in a sort instead of the share of the memory plan, and
     /// spill the rest. The sorts take more where smaller runs would need a second merge
-    /// pass, and never more than the plan allows. The index is the same either way.
+    /// pass, and never more than the plan allows. The index is the same either way. Call
+    /// it before the first encoder, since a batch is sorted whole and is bounded as well.
     pub(crate) fn with_run_quads(mut self, quads: usize) -> Self {
+        let quads = quads.max(1);
         self.run_quads = Some(quads);
+        self.memory.batch_quads = self.memory.batch_quads.min(quads);
         self
     }
 
-    /// The most rows one sort holds.
-    fn sort_quads(&self) -> usize {
+    /// The most rows one sort of `batches` holds.
+    fn sort_quads(&self, batches: &[BatchInfo]) -> usize {
         let plan = self.memory.sort_mem_quads;
+        match self.run_quads {
+            Some(quads) => {
+                let sizes: Vec<u64> = batches.iter().map(|b| b.quads).collect();
+                one_pass_quads(&sizes, quads.min(plan), plan, self.memory.fan_in)
+            }
+            None => plan,
+        }
+    }
+
+    /// The most rows a regrouped permutation buffers, at most `plan`. Several of these
+    /// buffers fill beside each other, and each holds two copies while it grows, so they
+    /// take half the rows of a sort, or more where one leading key with every row would
+    /// spill more runs than one merge reads.
+    fn regroup_quads(&self, plan: usize) -> usize {
         let Some(quads) = self.run_quads else {
             return plan;
         };
-        let one_pass = self
-            .input_quads()
-            .div_ceil(self.memory.fan_in.saturating_sub(1).max(1) as u64);
-        plan.min(quads.max(usize::try_from(one_pass).unwrap_or(usize::MAX)))
+        let one_pass = self.input_quads().div_ceil(self.memory.fan_in as u64);
+        plan.min((quads / 2).max(usize::try_from(one_pass).unwrap_or(usize::MAX)))
             .max(1)
     }
 
@@ -1746,7 +1797,7 @@ impl Builder {
         let mut resident = None;
         let mut built = if total_in
             <= self
-                .sort_quads()
+                .sort_quads(&batches)
                 .min(self.memory.share(768) / size_of::<Key>()) as u64
         {
             let built = if narrow {
@@ -2059,21 +2110,11 @@ impl Builder {
         hot: &[u64],
         plan: &Plan,
     ) -> Result<Vec<Vec<tempfile::TempPath>>> {
-        let budget = self.sort_quads() as u64;
-        let mut chunks: Vec<&[BatchInfo]> = Vec::new();
-        let mut start = 0;
-        let mut size = 0;
-        for (i, b) in batches.iter().enumerate() {
-            if i > start && size + b.quads > budget {
-                chunks.push(&batches[start..i]);
-                start = i;
-                size = 0;
-            }
-            size += b.quads;
-        }
-        if start < batches.len() {
-            chunks.push(&batches[start..]);
-        }
+        let sizes: Vec<u64> = batches.iter().map(|b| b.quads).collect();
+        let chunks: Vec<&[BatchInfo]> = pack(&sizes, self.sort_quads(batches) as u64)
+            .into_iter()
+            .map(|range| &batches[range])
+            .collect();
         let mut runs: Vec<Vec<tempfile::TempPath>> =
             (0..plan.orders.len()).map(|_| Vec::new()).collect();
         // Reserve once. A slightly larger second chunk must not double the array.
@@ -2407,13 +2448,9 @@ impl Builder {
                     };
                     if regroup {
                         let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
-                        let mut rows =
-                            (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>());
-                        if self.run_quads.is_some() {
-                            // Several of these buffers fill beside each other, and each
-                            // holds two copies while it grows.
-                            rows = rows.min(self.sort_quads() / 2);
-                        }
+                        let rows = self.regroup_quads(
+                            (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>()),
+                        );
                         if self.named_graphs.load(Ordering::Relaxed) {
                             self.regroup::<3>(rows, first, perm, rx, put)?;
                         } else {
@@ -3995,24 +4032,52 @@ mod tests {
         assert_eq!(hot_spent, big);
     }
 
+    /// The target follows the runs that whole batches pack into, not the number of rows.
+    #[test]
+    fn sort_targets_pack_whole_batches_into_one_merge() {
+        const M: u64 = 1 << 20;
+        let plan = 1 << 30;
+        // Two batches in a sort give 17 runs, so a sort takes three.
+        let sizes = [4 * M; 33];
+        assert_eq!(pack(&sizes, 8 * M).len(), 17);
+        let quads = one_pass_quads(&sizes, 8 << 20, plan, 16);
+        assert_eq!(quads, 12 << 20);
+        assert_eq!(pack(&sizes, quads as u64).len(), 11);
+        // A target that fits already stays.
+        assert_eq!(one_pass_quads(&sizes[..32], 8 << 20, plan, 16), 8 << 20);
+        assert_eq!(one_pass_quads(&sizes, 8 << 20, plan, 2), 68 << 20);
+        // The plan stays the limit, and uneven batches keep their order.
+        assert_eq!(one_pass_quads(&sizes, 8 << 20, 10 << 20, 16), 10 << 20);
+        assert_eq!(one_pass_quads(&sizes, 8 << 20, 4 << 20, 16), 4 << 20);
+        assert_eq!(pack(&[5, 1, 9, 2, 2], 6), [0..2, 2..3, 3..5]);
+        assert_eq!(one_pass_quads(&[5, 1, 9, 2, 2], 1, 100, 2), 13);
+        assert!(pack(&[], 1).is_empty());
+        assert_eq!(one_pass_quads(&[], 0, 100, 2), 1);
+    }
+
     /// Smaller sorts write more runs and spill the regrouped rows, and the index has the
     /// same files.
     #[test]
     fn bounded_runs_build_the_same_index() {
-        let build = |run_quads: Option<usize>| {
+        const ROWS: usize = 3_000;
+        // Budgets of their own keep the fan-in apart from the memory of the host.
+        let build = |budget_mib: u64, fan_in: usize, batch: usize, run_quads: Option<usize>| {
             let dir = tempfile::tempdir().unwrap();
-            let mut opts = BuildOptions::new().with_threads(2);
-            opts.batch_quads = Some(100);
+            let mut opts = BuildOptions::new()
+                .with_threads(1)
+                .with_memory_budget(budget_mib << 20);
+            opts.batch_quads = Some(batch);
             let messages = Arc::new(Mutex::new(Vec::new()));
             let log = messages.clone();
             let mut b = Builder::new(dir.path(), opts)
                 .unwrap()
                 .with_progress(Arc::new(move |s| log.lock().push(s.to_owned())));
+            assert_eq!(b.memory.fan_in, fan_in);
             if let Some(n) = run_quads {
                 b = b.with_run_quads(n);
             }
             let mut data = String::new();
-            for i in 0..3_000 {
+            for i in 0..ROWS {
                 let (s, o) = (i % 700, i * 7 % 1_000);
                 data += &format!(
                     "<urn:s{s}> <urn:p{}> <urn:o{o}> <urn:g{}> .\n",
@@ -4027,24 +4092,69 @@ mod tests {
             ))
             .unwrap();
             let meta = b.finish_partitioned(uuid::Uuid::new_v4(), 1, true).unwrap();
-            let chunks = messages
+            // "sorting chunk 1 of 6 (500 quads)"
+            let chunks: Vec<usize> = messages
                 .lock()
                 .iter()
                 .filter(|s| s.starts_with("sorting chunk"))
-                .count();
+                .map(|s| {
+                    let (_, rows) = s.split_once('(').unwrap();
+                    rows.strip_suffix(" quads)").unwrap().parse().unwrap()
+                })
+                .collect();
             let d = meta.directory.unwrap();
             d.verify(dir.path(), true, || Ok(())).unwrap();
             let files: Vec<_> = d.files().into_iter().map(|(_, f)| f.clone()).collect();
             (chunks, files)
         };
-        let (chunks, whole) = build(None);
-        assert_eq!(chunks, 0, "the plan keeps the rows in memory");
-        for n in [500, 1] {
-            let (chunks, files) = build(Some(n));
-            assert!(chunks > 1, "{chunks} chunks at {n} rows");
-            assert_eq!(files, whole, "{n} rows");
+        let (chunks, whole) = build(2816, 16, 100, None);
+        assert!(chunks.is_empty(), "the plan keeps the rows in memory");
+        assert_eq!(
+            build(2816, 16, 100, Some(1 << 20)),
+            (Vec::new(), whole.clone())
+        );
+        // The second build would write batches of six times its bound.
+        for batch in [100, ROWS] {
+            let (chunks, files) = build(2816, 16, batch, Some(500));
+            assert_eq!(chunks, [500; 6], "batches of {batch}");
+            assert_eq!(files, whole, "batches of {batch}");
         }
-        assert_eq!(build(Some(1 << 20)), (0, whole));
+        // Thirty runs exceed one merge, so the sorts take two batches each.
+        let (chunks, files) = build(2816, 16, 100, Some(100));
+        assert_eq!(chunks, [200; 15]);
+        assert_eq!(files, whole);
+        // The smallest fan-in needs two runs of half the rows.
+        let (chunks, whole) = build(312, 2, 100, None);
+        assert!(chunks.is_empty(), "the smaller plan keeps them too");
+        let (chunks, files) = build(312, 2, 100, Some(500));
+        assert_eq!(chunks, [1_500; 2]);
+        assert_eq!(files, whole);
+    }
+
+    /// One predicate with every row spills no more runs than one merge reads.
+    #[test]
+    fn regrouped_rows_spill_into_one_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = BuildOptions::new()
+            .with_threads(1)
+            .with_memory_budget(2816 << 20);
+        opts.batch_quads = Some(100);
+        let b = Builder::new(dir.path(), opts).unwrap().with_run_quads(200);
+        let mut e = b.encoder(b.new_scope());
+        for i in 0..3_200 {
+            e.push_slots([
+                Slot::Id(Id::from_i64(i).unwrap()),
+                Slot::Key(b"<urn:p"),
+                Slot::Id(Id::from_i64(i).unwrap()),
+                Slot::Id(Id::DEFAULT_GRAPH),
+            ])
+            .unwrap();
+        }
+        e.finish().unwrap();
+        assert_eq!(b.input_quads(), 3_200);
+        // Half of a sort is 100 rows, which would spill 32 runs.
+        assert_eq!(b.regroup_quads(1 << 20), 200);
+        assert_eq!(b.regroup_quads(150), 150, "the plan stays the limit");
     }
 
     #[test]
