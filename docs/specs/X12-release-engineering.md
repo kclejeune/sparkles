@@ -724,7 +724,9 @@ Debian 12, and the
 
 PDFium release 7988 needs glibc 2.16 and ONNX Runtime 1.30.0 needs glibc 2.28 and
 GLIBCXX 3.4.22, so both releases satisfy the pinned libraries, and both libraries load with
-all symbols bound on each. The released server binary keeps its own glibc 2.28 floor, which
+all symbols bound on each. The `Dockerfile`'s OCR image compiled on both releases, and one
+binary built on Debian 12 passed `scripts/server_image.py` in the standard and OCR variants
+of each. The released server binary keeps its own glibc 2.28 floor, which
 the images do not affect. A binary that the `Dockerfile` compiles on Debian 13 needs at most
 that release's glibc, so the builder and runtime stages share one release argument, and
 cargo's target caches are separate for each release.

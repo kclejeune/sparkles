@@ -108,8 +108,8 @@ RUN pnpm build
 FROM sources AS server
 ARG DEBIAN_RELEASE
 ARG BUILD_JOBS
-# The workspace's release profile keeps line tables (`debug = 1`), which make up most of
-# the binary's 450 MB. The image drops them and keeps the symbol table, so backtraces
+# The workspace's release profile keeps line tables (`debug = 1`), which make the
+# binary much larger. The image drops them and keeps the symbol table, so backtraces
 # still name functions; `--build-arg KEEP_DEBUGINFO=1` keeps the line tables too.
 ARG KEEP_DEBUGINFO
 ARG FEATURES=

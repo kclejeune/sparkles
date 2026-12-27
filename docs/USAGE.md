@@ -10040,9 +10040,9 @@ as `mise run ui:wasm` and `mise run ui:build` do. Then
 default features. Node, pnpm, Rust and wasm-bindgen match the repository pins.
 The runtime image uses Debian 13 (trixie) slim with CA certificates for outbound
 HTTPS to SERVICE endpoints, OIDC providers, S3 and embedding providers. The server runs
-in it as the unprivileged user `sparkles` (uid and gid 10001). The image is about 185 MB,
-or 64 MB compressed, of which the binary takes 89 MB. The workspace's release profile
-keeps line tables for profiling, which would make the binary 450 MB, so the image strips
+in it as the unprivileged user `sparkles` (uid and gid 10001). The image is about 430 MB,
+or 153 MB compressed, of which the binary takes 341 MB. The workspace's release profile
+keeps line tables for profiling, which would make the binary larger still, so the image strips
 them and keeps the symbol table that names functions in backtraces.
 `--build-arg KEEP_DEBUGINFO=1` keeps the line tables.
 
@@ -10089,7 +10089,7 @@ their license notices in `/usr/share/doc/pdfium` and `/usr/share/doc/onnxruntime
 `--onnxruntime-lib` are not needed. OCR still needs the PP-OCR models, which the server
 never downloads. Mount their directory and pass `--pdf-ocr-models DIR`, as described in
 [Ingesting documents in the server](#ingesting-documents-in-the-server). The OCR image is
-about 55 MB larger than the default one.
+about 37 MB larger than the default one.
 
 Both targets build on Debian 13 (trixie) by default. `DEBIAN_RELEASE=bookworm` selects
 Debian 12 for the builders and the runtime image together, so the binary always runs on the

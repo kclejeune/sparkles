@@ -91,7 +91,7 @@ CAs running as unprivileged uid/gid `10001` (`sparkles`).
 
 | Target or builder | Command | Contents and notes |
 |---|---|---|
-| Default Docker image | `docker build -t sparkles .` | Release `sparkles-server` (~185 MB); keeps backtrace symbols. |
+| Default Docker image | `docker build -t sparkles .` | Release `sparkles-server` (~430 MB); keeps backtrace symbols. |
 | OCR Docker image | `docker build --target ocr -t sparkles:ocr .` | Adds `pdf-ocr` plus SHA-256-verified PDFium and ONNX Runtime (`PDFIUM_LIB_PATH`, `ORT_DYLIB_PATH`). |
 | Debian 12 image | `docker build --build-arg DEBIAN_RELEASE=bookworm -t sparkles:bookworm .` | Builds either target on Debian 12 in place of Debian 13. |
 | Nix OCI images | `nix build .#image` / `nix build .#image-ocr` | `./result` streams the image to `docker load` or `skopeo`; health checks call `sparkles ping`. |
