@@ -362,28 +362,31 @@ fn protocol_limits_document_bytes_and_validation() {
     }
 }
 
+fn run_with_limits(c: &Compiled, s: &Store, query: &str, limits: plan::Limits) -> Response {
+    execute_on(
+        c,
+        s.snapshot(),
+        &Request {
+            query: query.into(),
+            ..Default::default()
+        },
+        &Options {
+            limits,
+            ..Default::default()
+        },
+    )
+}
+
 #[test]
 fn protocol_limits_selection_depth_and_aliased_groups() {
     let c = compiled(SDL);
     let s = store();
-    let execute = |query: &str| {
-        execute_on(
-            &c,
-            s.snapshot(),
-            &Request {
-                query: query.into(),
-                ..Default::default()
-            },
-            &Options {
-                limits: plan::Limits {
-                    max_depth: 2,
-                    max_groups: 2,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
+    let limits = plan::Limits {
+        max_depth: 2,
+        max_groups: 2,
+        ..Default::default()
     };
+    let execute = |query: &str| run_with_limits(&c, &s, query, limits);
     let ok = execute(r#"{ a: person(id: "ex:p1") { name } b: person(id: "ex:p2") { name } }"#);
     assert_eq!(
         data(&ok.body),
@@ -410,6 +413,73 @@ fn protocol_limits_selection_depth_and_aliased_groups() {
         assert_eq!(details["depth"], depth);
         assert!(r.body.get("data").is_none());
         assert_eq!(r.groups, 0);
+    }
+}
+
+#[test]
+fn protocol_limits_count_each_alias_of_the_same_node() {
+    let c = compiled(SDL);
+    let s = store();
+    let limits = plan::Limits {
+        max_nodes: 2,
+        max_groups: 4,
+        ..Default::default()
+    };
+    let two = r#"a: person(id: "ex:p1") { name } b: person(id: "ex:p1") { name }"#;
+    let ok = run_with_limits(&c, &s, &format!("{{ {two} }}"), limits);
+    assert_eq!(
+        data(&ok.body),
+        &json!({"a":{"name":"Ann"}, "b":{"name":"Ann"}})
+    );
+
+    let three = format!(r#"{{ {two} c: person(id: "ex:p1") {{ name }} }}"#);
+    let refused = run_with_limits(&c, &s, &three, limits);
+    assert_eq!(
+        codes(&refused.body),
+        ["QUERY_TOO_COMPLEX"],
+        "{}",
+        refused.body
+    );
+    let details = &refused.body["errors"][0]["extensions"];
+    assert_eq!(details["estimate"], 3);
+    assert_eq!(details["limit"], limits.max_nodes);
+    assert!(refused.body.get("data").is_none());
+    assert_eq!(refused.groups, 0);
+    assert_eq!(refused.commit, None);
+}
+
+#[test]
+fn protocol_limits_first_and_last_share_the_page_ceiling() {
+    let c = compiled(SDL);
+    let s = store();
+    let limits = plan::Limits {
+        max_first: 2,
+        ..Default::default()
+    };
+    for (arg, names) in [("first", ["Ann", "Bob"]), ("last", ["Bob", "Cy"])] {
+        let page = |size: u32| {
+            let query = format!("{{ allPerson({arg}: {size}) {{ nodes {{ name }} }} }}");
+            run_with_limits(&c, &s, &query, limits)
+        };
+        let ok = page(limits.max_first);
+        assert_eq!(
+            data(&ok.body)["allPerson"]["nodes"],
+            json!([{"name":names[0]}, {"name":names[1]}]),
+            "{arg}"
+        );
+        let refused = page(limits.max_first + 1);
+        assert_eq!(
+            codes(&refused.body),
+            ["BAD_USER_INPUT"],
+            "{arg}: {}",
+            refused.body
+        );
+        assert_eq!(
+            refused.body["errors"][0]["extensions"]["limit"],
+            limits.max_first
+        );
+        assert!(refused.body.get("data").is_none());
+        assert_eq!(refused.groups, 0);
     }
 }
 
