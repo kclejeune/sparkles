@@ -1202,6 +1202,12 @@ fn partial_reads_do_not_split_dotted_or_exponent_tokens() {
             "PREFIX ex: <http://example.org/> <s> <p> ex:a...b . ex:c..d <p> ex:e...f .",
             56,
         ),
+        // An apparent keyword can grow into a prefix and dots can precede
+        // either form of local name escape.
+        (
+            "PREFIX a...b: <http://e/> a...b:s a...b:p a...b:x...%2F, a...b:y...\\~ .",
+            96,
+        ),
         // Exact read-boundary cuts right after `1.e+`, `_:a...`, and `ex:a...`.
         ("<s> <p> 1 . <s> <p> 1.e+2 .", 23),
         ("<s> <p> 1 . <s> <p> _:a...b .", 25),
@@ -1407,7 +1413,36 @@ fn truncated_dotted_labels_report_too_large() {
 
 #[test]
 fn a_single_line_emits_a_window_before_the_next_read() {
-    let text = "<s> <p> 1 . ".repeat(12_000);
+    assert_writes_before_eof(&"<s> <p> 1 . ".repeat(12_000), 128 << 10);
+}
+
+#[test]
+fn adjacent_labels_and_signed_numbers_respect_max_bytes() {
+    let text = format!("PREFIX : <e>\n[]a[].\n{}", "_:a:p+1.".repeat(5));
+    let opts = Options::default();
+    let expected = format(&text, Language::Turtle, &opts).unwrap();
+    for read_bytes in (1..=24).chain([128 << 10]) {
+        let config = StreamConfig {
+            max_statement_bytes: 24,
+            read_bytes,
+            ..StreamConfig::default()
+        };
+        assert_eq!(
+            stream(&text, false, &opts, &config).unwrap(),
+            expected.text,
+            "read_bytes={read_bytes}"
+        );
+    }
+}
+
+#[test]
+fn adjacent_labels_and_signed_numbers_emit_before_eof() {
+    let text = format!("PREFIX : <e>\n[]a[].\n{}", "_:a:p+1.".repeat(5));
+    // The first statement alone is below the window size.
+    assert_writes_before_eof(&text, 32);
+}
+
+fn assert_writes_before_eof(text: &str, window_bytes: usize) {
     // The writer must be reached while the reader still has no newline or EOF.
     let err = format_stream_with_options(
         || {
@@ -1421,6 +1456,7 @@ fn a_single_line_emits_a_window_before_the_next_read() {
         Language::Turtle,
         &Options::default(),
         &TurtleStreamOptions::new(StreamConfig {
+            window_bytes,
             max_statement_bytes: u64::MAX,
             ..StreamConfig::default()
         })

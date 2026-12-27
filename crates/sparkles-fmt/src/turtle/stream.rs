@@ -858,11 +858,16 @@ impl Scanner {
 
     /// Index of the first token to re-lex on the next read. A run of apparent
     /// tokens can still become one name or number (`_:a...`, `ex:a...`, `1.e+`).
-    /// Only advance past a delimiter that cannot be part of such a run.
+    /// Keep only the suffix that more bytes could change. Adjacent tokens
+    /// need no whitespace or punctuation between them to be stable.
     fn stable_prefix(text: &str, tokens: &[Token]) -> usize {
         use TokenKind as T;
         let complete = text.rfind(['\r', '\n']).map_or(0, |i| i + 1);
-        let mut limit = 0;
+        // A keyword followed by dots and name characters can still become a
+        // prefix when a colon arrives. Locate that suffix once for all words.
+        let prefix_start = text
+            .trim_end_matches(|c| c == '.' || lex::is_pn_chars(c))
+            .len();
         for (i, t) in tokens.iter().enumerate() {
             let rest = &text[t.end()..];
             match t.kind {
@@ -884,43 +889,40 @@ impl Scanner {
                 {
                     return i;
                 }
-                _ if t.end() <= complete => limit = i + 1,
+                _ if t.end() <= complete => continue,
                 // These delimit a preceding name or number, but need more input
                 // themselves (a comment, IRI, or multi-character punctuation).
                 T::Comment | T::Lt | T::Le => return i,
-                T::LBrace | T::LtLt if rest.is_empty() => return i,
+                T::LBrace | T::LtLt | T::Dot if rest.is_empty() => return i,
                 T::RParen if matches!(rest, "" | ">") => return i,
-                T::Whitespace
-                | T::IriRef
-                | T::String1
-                | T::String2
-                | T::StringLong1
-                | T::StringLong2
-                | T::Anon
-                | T::Nil
-                | T::LBracket
-                | T::RBracket
-                | T::LParen
-                | T::RParen
-                | T::LBrace
-                | T::RBrace
-                | T::Comma
-                | T::Semicolon
-                | T::HatHat
-                | T::LtLt
-                | T::GtGt
-                | T::LtLtParen
-                | T::ParenGtGt
-                | T::LBracePipe
-                | T::PipeRBrace
-                | T::Tilde => limit = i + 1,
-                // A fragment such as the "e" in 1.e+ or an unfinished escape
-                // may look invalid until the next read.
-                k if !turtle_token(k, t.text(text)) => break,
+                T::Word if t.end() >= prefix_start => return i,
+                T::LangDir if matches!(rest, "" | "-" | "--") => return i,
+                T::BlankNodeLabel if rest.trim_start_matches('.').is_empty() => return i,
+                T::PnameLn | T::PnameNs => {
+                    // A local name may continue through dots and an unfinished
+                    // backslash or percent escape.
+                    let tail = rest.trim_start_matches('.').as_bytes();
+                    if matches!(tail, b"" | b"\\" | b"%")
+                        || matches!(tail, [b'%', h] if h.is_ascii_hexdigit())
+                    {
+                        return i;
+                    }
+                }
+                k if k.is_number() => {
+                    // A decimal point or exponent marker needs a following digit.
+                    // In `+1._:a` the underscore already rules out both.
+                    let tail = rest.strip_prefix('.').unwrap_or(rest);
+                    if matches!(tail, "" | "e" | "E" | "e+" | "e-" | "E+" | "E-") {
+                        return i;
+                    }
+                }
+                // An incomplete token such as the start of a blank node label
+                // can look invalid until the next read.
+                k if !turtle_token(k, t.text(text)) => return i,
                 _ => {}
             }
         }
-        limit
+        tokens.len() - 1 // exclude EOF
     }
 
     fn comment(&mut self, text: &str) {
