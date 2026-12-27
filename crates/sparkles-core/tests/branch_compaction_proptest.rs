@@ -149,7 +149,16 @@ fn misplaced_log(root: &std::path::Path, self_parent: bool) {
         .create_branch("donor", &BranchOptions::default())
         .unwrap();
     if self_parent {
-        store.create_branch("a", &BranchOptions::default()).unwrap();
+        // The damaged member also needs its upstream's files and history.
+        store
+            .create_branch(
+                "a",
+                &BranchOptions {
+                    from: "donor".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
     }
     let source = if self_parent { "a" } else { MAIN };
     update(
@@ -211,20 +220,60 @@ fn startup_keeps_an_unreferenced_retired_branch_with_invalid_history() {
     let mut table = sparkles_core::store::read_branch_table(&root)
         .unwrap()
         .unwrap();
-    let retired = table["branches"].as_array_mut().unwrap().pop().unwrap();
-    assert_eq!(retired["name"], "a");
-    let member = root.join("branches").join(retired["id"].as_str().unwrap());
-    table["retired"] = serde_json::json!([retired]);
+    let retired = table["branches"].take();
+    assert_eq!(retired[0]["name"], "donor");
+    assert_eq!(retired[1]["name"], "a");
+    let branches = root.join("branches");
+    let upstream = branches.join(retired[0]["id"].as_str().unwrap());
+    let member = branches.join(retired[1]["id"].as_str().unwrap());
+    let log = std::fs::read(member.join("merges.bin")).unwrap();
+    table["branches"] = serde_json::json!([]);
+    table["retired"] = retired.clone();
     table["format"] = 2.into();
     std::fs::write(path, serde_json::to_vec_pretty(&table).unwrap()).unwrap();
-    for _ in 0..2 {
-        let store = Store::open(&root, Default::default()).unwrap();
-        assert!(member.join("merges.bin").is_file());
+    let check_retired = |store: &Store| {
+        assert_eq!(std::fs::read(member.join("merges.bin")).unwrap(), log);
+        assert!(upstream.is_dir());
         assert!(store.branch_id_of("a").is_err());
+        assert!(store.branch_id_of("donor").is_err());
         let table = sparkles_core::store::read_branch_table(&root)
             .unwrap()
             .unwrap();
-        assert_eq!(table["retired"][0]["name"], "a");
+        assert_eq!(table["retired"], retired);
+    };
+    let store = Store::open(&root, Default::default()).unwrap();
+    check_retired(&store);
+    let parent = store
+        .create_branch("other", &BranchOptions::default())
+        .unwrap();
+    let healthy = store
+        .create_branch(
+            "healthy",
+            &BranchOptions {
+                from: "other".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .delete_branch_with(
+            "other",
+            &DeleteOptions {
+                force: true,
+                reparent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Both retired leaves are now candidates, but only "other" can be pruned.
+    store.delete_branch("healthy", false).unwrap();
+    check_retired(&store);
+    drop(store);
+    let store = Store::open(&root, Default::default()).unwrap();
+    check_retired(&store);
+    for entry in [parent, healthy] {
+        assert!(store.branch_id_of(&entry.name).is_err());
+        assert!(!branches.join(entry.id.to_string()).exists());
     }
 }
 

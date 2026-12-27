@@ -183,6 +183,12 @@ pub(crate) struct Entry {
     pub change_requests: bool,
 }
 
+impl Entry {
+    fn depends_on(&self, id: uuid::Uuid) -> bool {
+        self.id != id && (self.from.branch_id == id || self.holds.iter().any(|h| h.branch_id == id))
+    }
+}
+
 /// A deleted branch: kept so that the commits other branches merged from it still have
 /// a known starting point.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -215,9 +221,16 @@ impl Tombstone {
         Ok(())
     }
 
-    fn archive(&mut self, records: Vec<MergeRec>) -> Result<()> {
-        self.merges = records.into();
-        self.validate_merges()
+    fn archive(entry: &Entry, records: Vec<MergeRec>) -> Result<Self> {
+        let tombstone = Self {
+            name: entry.name.clone(),
+            id: entry.id,
+            ordinal: entry.ordinal,
+            from: entry.from,
+            merges: records.into(),
+        };
+        tombstone.validate_merges()?;
+        Ok(tombstone)
     }
 }
 
@@ -366,27 +379,49 @@ impl TableFile {
         self.branches.iter().chain(self.retired.iter())
     }
 
-    /// Whether a listed or retired branch starts from branch `id` or reads its files.
-    fn has_dependents(&self, id: uuid::Uuid) -> bool {
-        self.all().any(|c| {
-            c.id != id && (c.from.branch_id == id || c.holds.iter().any(|h| h.branch_id == id))
-        })
+    /// Plan leaf-first so deletion can check gates and fence every possible
+    /// removal before it reads any merge logs.
+    fn prune_candidates(&self) -> Vec<uuid::Uuid> {
+        let mut remaining: Vec<_> = self.retired.iter().collect();
+        let mut candidates = Vec::new();
+        while let Some(i) = remaining.iter().position(|r| {
+            !self
+                .branches
+                .iter()
+                .chain(remaining.iter().copied())
+                .any(|c| c.depends_on(r.id))
+        }) {
+            candidates.push(remaining.remove(i).id);
+        }
+        candidates
     }
 
-    /// Retired branches that nothing depends on any more, moved to the tombstones:
-    /// their ids, whose directories can go.
-    fn prune_retired(&mut self) -> Vec<uuid::Uuid> {
+    /// Pruning is opportunistic. Leave a failed member in the table so the
+    /// dependency check also keeps every upstream whose files it needs.
+    fn prune_retired(
+        &mut self,
+        candidates: Vec<uuid::Uuid>,
+        load: impl Fn(uuid::Uuid) -> Result<Vec<MergeRec>>,
+    ) -> Vec<uuid::Uuid> {
         let mut gone = Vec::new();
-        while let Some(i) = self.retired.iter().position(|r| !self.has_dependents(r.id)) {
-            let r = self.retired.remove(i);
-            self.deleted.push(Tombstone {
-                name: r.name.clone(),
-                id: r.id,
-                ordinal: r.ordinal,
-                from: r.from,
-                merges: Arc::default(),
-            });
-            gone.push(r.id);
+        for id in candidates {
+            if self.all().any(|c| c.depends_on(id)) {
+                continue;
+            }
+            let i = self
+                .retired
+                .iter()
+                .position(|r| r.id == id)
+                .expect("retired candidate");
+            match load(id).and_then(|records| Tombstone::archive(&self.retired[i], records)) {
+                Ok(tombstone) => {
+                    self.deleted.push(tombstone);
+                    self.retired.remove(i);
+                    gone.push(id);
+                }
+                Err(error) => tracing::warn!(target: "sparkles::store::branching",
+                    %id, %error, "keeping retired branch whose merge history could not be archived"),
+            }
         }
         gone
     }
@@ -1214,23 +1249,10 @@ impl BranchSet {
         let mut table = table;
         // Finish pruning retired branches whose last dependent disappeared
         // before a crash. The directory sweep below removes unlisted members.
-        if !table.retired.is_empty() {
-            // Stage pruning so a damaged member log leaves the original
-            // table, directories and holds available for recovery.
-            let mut next = table.clone();
-            if !next.prune_retired().is_empty() {
-                let archived = next.deleted[table.deleted.len()..]
-                    .iter_mut()
-                    .try_for_each(|d| d.archive(MergeLog::archived(root, d.id)?));
-                match archived {
-                    Ok(()) => {
-                        write_table(root, &next)?;
-                        table = next;
-                    }
-                    Err(error) => tracing::warn!(target: "sparkles::store::branching",
-                        %error, "keeping retired branches whose merge history could not be archived"),
-                }
-            }
+        let candidates = table.prune_candidates();
+        let pruned = table.prune_retired(candidates, |id| MergeLog::archived(root, id));
+        if !pruned.is_empty() {
+            write_table(root, &table)?;
         }
         let mut broken = HashSet::new();
         let dir = root.join(BRANCHES_DIR);
@@ -5028,10 +5050,7 @@ impl Store {
             let t = set.table.lock();
             let children: Vec<String> = t
                 .all()
-                .filter(|c| {
-                    c.id != e.id
-                        && (c.from.branch_id == e.id || c.holds.iter().any(|h| h.branch_id == e.id))
-                })
+                .filter(|c| c.depends_on(e.id))
                 .map(|c| c.name.clone())
                 .collect();
             // the newest of its commits a child's history keeps
@@ -5141,10 +5160,7 @@ impl Store {
         // tombstoning and removing this branch's directory.
         let live_children: Vec<String> = t
             .all()
-            .filter(|c| {
-                c.id != e.id
-                    && (c.from.branch_id == e.id || c.holds.iter().any(|h| h.branch_id == e.id))
-            })
+            .filter(|c| c.depends_on(e.id))
             .map(|c| c.name.clone())
             .collect();
         if !live_children.is_empty() && !o.reparent {
@@ -5183,17 +5199,9 @@ impl Store {
             let mut retired_entry = e.clone();
             retired_entry.scratch = None;
             next.retired.push(retired_entry);
-        } else {
-            next.deleted.push(Tombstone {
-                name: e.name.clone(),
-                id: e.id,
-                ordinal: e.ordinal,
-                from: e.from,
-                merges: Arc::default(),
-            });
         }
-        let pruned = next.prune_retired();
-        for id in &pruned {
+        let candidates = next.prune_candidates();
+        for id in &candidates {
             check_delete(*id)?;
         }
         let records = match &*holds {
@@ -5235,9 +5243,9 @@ impl Store {
         // compaction CURRENT switch can interleave with the `branches.json` commit
         // point. No user callback ever runs under `publish_fence`, so acquiring it
         // under `holds.state` cannot invert lock order.
-        let mut fence_ids: Vec<uuid::Uuid> = Vec::with_capacity(1 + pruned.len());
+        let mut fence_ids: Vec<uuid::Uuid> = Vec::with_capacity(1 + candidates.len());
         fence_ids.push(e.id);
-        fence_ids.extend_from_slice(&pruned);
+        fence_ids.extend_from_slice(&candidates);
         fence_ids.sort_unstable();
         fence_ids.dedup();
         let stores_to_fence: Vec<Arc<Store>> = {
@@ -5254,15 +5262,20 @@ impl Store {
             .map(|s| s.branching.publish_fence.write())
             .collect();
         // Under the same fences as the deletion, preserve second parents
-        // before releasing any directories. This includes pruned ancestors.
-        for tombstone in &mut next.deleted[t.deleted.len()..] {
-            let cached = set.merges.read().get(&tombstone.id).cloned();
-            tombstone.archive(match cached {
-                Some(recs) => recs,
-                None if set.memory => Vec::new(),
-                None => MergeLog::archived(&root, tombstone.id)?,
-            })?;
+        // before releasing any directories. Only the requested deletion
+        // requires successful archival for the table to be published.
+        let load = |id| {
+            let cached = set.merges.read().get(&id).cloned();
+            match cached {
+                Some(recs) => Ok(recs),
+                None if set.memory => Ok(Vec::new()),
+                None => MergeLog::archived(&root, id),
+            }
+        };
+        if !retire {
+            next.deleted.push(Tombstone::archive(&e, load(e.id)?)?);
         }
+        let pruned = next.prune_retired(candidates, load);
         set.save(&next)?;
         *t = next;
         {
