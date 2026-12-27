@@ -362,14 +362,17 @@
   // --- actions -----------------------------------------------------------
   let acting = $state<string | null>(null);
 
-  async function startTask(label: string, fn: () => Promise<api.Task>) {
+  async function startTask(label: string, fn: (beforeSend: () => void) => Promise<api.Task>) {
+    const visit = branchVisit;
+    const lease = auth.lease(name, 'admin', () => visit === branchVisit);
+    if (!lease) return;
     acting = label;
     try {
-      const t = await fn();
-      toasts.push('info', `${label} started`, t?.id ? `Task ${t.id}` : undefined);
+      const t = await fn(lease.beforeSend);
+      if (lease.mine()) toasts.push('info', `${label} started`, t?.id ? `Task ${t.id}` : undefined);
       taskKick++;
     } catch (e) {
-      toasts.error(`${label} failed`, e);
+      if (lease.mine()) toasts.error(`${label} failed`, e);
     } finally {
       acting = null;
     }
@@ -1176,7 +1179,8 @@ ex:PersonShape a sh:NodeShape ;
               {#if auth.can(name, 'admin')}
                 <button
                   class="btn sm"
-                  onclick={() => startTask('Compaction', () => api.compact(target))}
+                  onclick={() =>
+                    startTask('Compaction', (beforeSend) => api.compact(target, beforeSend))}
                   disabled={acting != null || !delta?.dirty}
                   title={delta?.dirty
                     ? 'Merge pending updates into a freshly sorted base index'

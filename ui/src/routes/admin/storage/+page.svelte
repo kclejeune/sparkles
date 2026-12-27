@@ -6,7 +6,7 @@
   import { page } from '$app/state';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
-  import { auth } from '$lib/auth.svelte';
+  import { auth, endWithCaller } from '$lib/auth.svelte';
   import { aheadBehind } from '$lib/branches';
   import { compactionSummary, lastCompaction } from '$lib/compaction';
   import {
@@ -151,15 +151,25 @@
   let task = $state.raw<api.Task | null>(null);
   const canCompact = $derived(auth.serverAdmin && !readOnly);
 
+  // the confirmation and the task belong to the caller who asked for them
+  endWithCaller({
+    open: () => asking,
+    access: () => ({ ds: null, need: 'admin' }),
+    end: () => (asking = false),
+  });
+
   async function compact() {
     const name = ds;
     if (!name || starting || !canCompact) return;
     const shown = view.current;
     const current = () => view.isCurrent(shown) && name === ds;
+    const lease = auth.lease(null, 'admin', () => current() && asking && !readOnly);
+    if (!lease) return;
     starting = true;
     startError = null;
     try {
-      const started = await api.compact(name);
+      const started = await api.compact(name, lease.beforeSend);
+      if (!lease.mine()) return;
       if (!current()) {
         toasts.push('info', `Compaction of ${name} started`, `Task ${started.id}`);
         return;
@@ -169,7 +179,7 @@
       void compaction.load(name);
     } catch (e) {
       if (current() && asking && canCompact) startError = api.errorMessage(e);
-      else toasts.error(`Could not compact ${name}`, e);
+      else if (lease.mine()) toasts.error(`Could not compact ${name}`, e);
     } finally {
       if (current()) starting = false;
     }

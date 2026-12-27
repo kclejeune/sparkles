@@ -38,7 +38,8 @@
     untrack(() => onfinish?.(task));
   }
 
-  // Only the caller who was shown the task follows it, and not while the caller is read again.
+  // Only the caller who was shown the task sees it, and nobody follows it while the caller is
+  // read again.
   const shownTo = untrack(() => principalKey(auth.who));
   const follows = $derived(auth.caller === shownTo);
   let retry = $state(0);
@@ -74,44 +75,46 @@
   }
 </script>
 
-<div class="task {t.state}" aria-live="polite">
-  <div class="row">
-    <span class="state">
-      {#if isActive(t)}<span class="spinner"></span>{/if}
-      {t.state === 'queued'
-        ? 'Queued'
-        : t.state === 'running'
-          ? 'Running'
-          : t.state === 'done'
-            ? 'Done'
-            : t.state === 'cancelled'
-              ? 'Cancelled'
-              : 'Failed'}
-    </span>
-    <span class="faint mono small">task {t.id}</span>
-    <span class="spacer"></span>
-    {#if isActive(t) && t.cancellable}
-      <button class="btn sm" onclick={cancel} disabled={cancelling || !follows}>Cancel</button>
-    {/if}
-  </div>
-  {#if t.state === 'running'}
-    <div
-      class="bar"
-      role="progressbar"
-      aria-label="Progress"
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={pct ?? undefined}
-      aria-valuetext={timing || undefined}
-    >
-      <span style:width="{pct ?? 0}%"></span>
+{#if principalKey(auth.who) === shownTo}
+  <div class="task {t.state}" aria-live="polite">
+    <div class="row">
+      <span class="state">
+        {#if isActive(t)}<span class="spinner"></span>{/if}
+        {t.state === 'queued'
+          ? 'Queued'
+          : t.state === 'running'
+            ? 'Running'
+            : t.state === 'done'
+              ? 'Done'
+              : t.state === 'cancelled'
+                ? 'Cancelled'
+                : 'Failed'}
+      </span>
+      <span class="faint mono small">task {t.id}</span>
+      <span class="spacer"></span>
+      {#if isActive(t) && t.cancellable}
+        <button class="btn sm" onclick={cancel} disabled={cancelling || !follows}>Cancel</button>
+      {/if}
     </div>
-    {#if timing}<p class="msg" aria-hidden="true">{timing}</p>{/if}
-  {/if}
-  {#if t.message ?? t.phase}<p class="msg">{t.message ?? t.phase}</p>{/if}
-  {#if error}<p class="msg bad">Could not follow the task. {error}</p>
-    <button class="btn sm" onclick={() => retry++}>Retry status</button>{/if}
-</div>
+    {#if t.state === 'running'}
+      <div
+        class="bar"
+        role="progressbar"
+        aria-label="Progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct ?? undefined}
+        aria-valuetext={timing || undefined}
+      >
+        <span style:width="{pct ?? 0}%"></span>
+      </div>
+      {#if timing}<p class="msg" aria-hidden="true">{timing}</p>{/if}
+    {/if}
+    {#if t.message ?? t.phase}<p class="msg">{t.message ?? t.phase}</p>{/if}
+    {#if error}<p class="msg bad">Could not follow the task. {error}</p>
+      <button class="btn sm" onclick={() => retry++}>Retry status</button>{/if}
+  </div>
+{/if}
 
 <style>
   .task {

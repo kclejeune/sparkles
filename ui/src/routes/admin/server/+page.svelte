@@ -121,13 +121,16 @@
   });
 
   async function compactNow(ds: string) {
+    const lease = auth.lease(ds, 'admin');
+    if (!lease) return;
     busy[ds] = true;
     try {
-      const t = await api.compact(ds);
-      toasts.push('info', `Compaction of ${ds} started`, t?.id ? `Task ${t.id}` : undefined);
+      const t = await api.compact(ds, lease.beforeSend);
+      if (lease.mine())
+        toasts.push('info', `Compaction of ${ds} started`, t?.id ? `Task ${t.id}` : undefined);
       taskRefresh++;
     } catch (e) {
-      toasts.error(`Could not compact ${ds}`, e);
+      if (lease.mine()) toasts.error(`Could not compact ${ds}`, e);
     } finally {
       busy[ds] = false;
     }
@@ -332,7 +335,7 @@
                 {#if needsCompaction(d)}
                   <button
                     class="btn sm"
-                    disabled={busy[d.name]}
+                    disabled={busy[d.name] || auth.holder(d.name, 'admin') === null}
                     title="Merge pending updates into a new index generation"
                     onclick={() => compactNow(d.name)}
                     ><Icon name="layers" size={13} /> Compact</button
