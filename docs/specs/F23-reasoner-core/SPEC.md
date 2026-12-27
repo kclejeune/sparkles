@@ -178,13 +178,14 @@ the whole dataset through the bulk builder, which held the 53 million rows in on
 * Rows with a named graph sort in 16 bytes, as default-graph rows already did, when the
   vocabulary has at most 2^28 terms and the values fit. The inferred graph is a named
   graph, so no materialization had used the short rows before.
-* A graph replaced from sorted runs is rebuilt with sorts of about 8 million rows, and with
-  half of that in each buffer that regroups a permutation. A sort takes more rows when
-  smaller runs would need a second merge pass. Other bulk loads keep the share of their
-  memory plan. The files of the index are the same for every sort size.
-* `sparkles infer` returns freed memory to the system at once instead of after a second,
-  so a phase does not run on top of the memory of the one before it. The next phase faults
-  its pages in again. `MIMALLOC_PURGE_DELAY` sets another delay.
+* A graph replaced from sorted runs is rebuilt with sorts of at most about 8 million rows,
+  and with half of that in each buffer that regroups a permutation. The batches that a sort
+  reads have the same bound. Both take more rows when smaller runs would need a second
+  merge pass. Other bulk loads keep the share of their memory plan. The files of the index
+  are the same for every sort size.
+* `sparkles infer` and `sparkles reason run` return freed memory to the system at once
+  instead of after a second, so a phase does not run on top of the memory of the one before
+  it. The next phase faults its pages in again. `MIMALLOC_PURGE_DELAY` sets another delay.
 * The copy of the old rows and the inferred rows checks for cancellation and free disk
   space once in 32 steps. It had checked at every step of a key's decoding, each time with
   two system calls, which took most of the time of a materialization.
