@@ -165,6 +165,11 @@ unsafe fn run() -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
     } else {
+        if matches!(cli.cmd, Cmd::Infer(_)) {
+            // SAFETY: as for `serve`, only the command line has been parsed. The pools of
+            // the reasoner and the bulk build start later.
+            unsafe { alloc::release_promptly() };
+        }
         // Serve applies its resolved value before previewing declared settings.
         settings::prefixes::set_max(cli.store.max_prefixes);
     }

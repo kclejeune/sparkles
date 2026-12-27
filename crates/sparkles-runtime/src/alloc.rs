@@ -65,6 +65,23 @@ pub unsafe fn limit_retention() {
     }
 }
 
+/// Return freed memory to the system at once, for a command that runs one job of
+/// successive phases: a materialization reasons, exports and rebuilds the index, and each
+/// phase would otherwise run on top of what the one before it freed. The next phase
+/// faults its pages back in. An operator's `MIMALLOC_PURGE_DELAY` stays in force. Does
+/// nothing with the system allocator.
+///
+/// # Safety
+///
+/// As for [`limit_retention`].
+pub unsafe fn release_promptly() {
+    #[cfg(feature = "mimalloc")]
+    // SAFETY: the caller guarantees that no other thread exists.
+    unsafe {
+        sparkles_alloc::set_purge_delay(0);
+    }
+}
+
 /// Requests in flight, each until its response body has ended.
 pub fn active() -> usize {
     ACTIVE.load(Ordering::Relaxed)

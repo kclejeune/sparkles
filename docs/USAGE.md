@@ -66,8 +66,8 @@ through the default `mimalloc` Cargo feature of `sparkles-server`. A build with
 `malloc_trim` instead. `sparkles serve` returns free heap memory to the operating system
 once no request has been active for one second. While requests run, mimalloc returns pages
 about 250 ms after they are freed instead of its default of one second, which holds less
-memory resident and faults more pages back in. `MIMALLOC_PURGE_DELAY` sets another delay in
-milliseconds.
+memory resident and faults more pages back in. `sparkles infer` returns them at once.
+`MIMALLOC_PURGE_DELAY` sets another delay in milliseconds.
 
 The `sparkles` library leaves the allocator to the application that embeds it. The Python
 extension, the JVM library and the Node.js addon use mimalloc for their own allocations by
