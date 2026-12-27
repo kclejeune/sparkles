@@ -7,8 +7,9 @@
 # docker://REGISTRY/sparkles:TAG` pushes it without Docker. The layout follows the
 # Dockerfile's image: the server as uid 10001, the data in /data, port 3030, and the same
 # default command. With `ocr`, the image also holds PDFium and ONNX Runtime from nixpkgs,
-# found through PDFIUM_LIB_PATH and ORT_DYLIB_PATH, and the server is built with
-# `pdf-ocr`; `--pdf-ocr-models DIR` turns OCR on.
+# found through PDFIUM_LIB_PATH and ORT_DYLIB_PATH. The server is the same build in both
+# images, since `pdf-ocr` is a default feature, and `--pdf-ocr-models DIR` turns OCR on.
+# scripts/server_image.py checks a loaded image as it checks the Dockerfile's.
 {
   lib,
   dockerTools,
@@ -86,10 +87,13 @@ dockerTools.streamLayeredImage {
       Interval = 30000000000;
       Timeout = 5000000000;
       StartPeriod = 300000000000;
+      StartInterval = 2000000000;
       Retries = 3;
     };
     Labels = {
       "org.opencontainers.image.title" = if ocr then "Sparkles (OCR)" else "Sparkles";
+      "org.opencontainers.image.description" =
+        "RDF database with a Jena/Fuseki-compatible SPARQL server and web UI";
       "org.opencontainers.image.source" = "https://github.com/kclejeune/sparkles";
       "org.opencontainers.image.licenses" = "Apache-2.0";
       "org.opencontainers.image.version" = version;

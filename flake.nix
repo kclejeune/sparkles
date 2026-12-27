@@ -178,17 +178,10 @@
                 inherit craneLib;
                 ui = null;
               };
-              # the server built with PDF OCR (`pdf-ocr`) and local embeddings; PDFium and ONNX Runtime come from
-              # the image or the host at run time
-              sparkles-ocr = pkgs.callPackage ./nix/package.nix {
-                inherit craneLib;
-                ui = self'.packages.sparkles-ui;
-                features = [
-                  "embed-local"
-                  "pdf-ocr"
-                ]
-                ++ lib.optional pkgs.stdenv.hostPlatform.isLinux "backup-encryption";
-              };
+              # the standard features already include `pdf-ocr` and `embed-local`, so the OCR
+              # image holds the same binary; PDFium and ONNX Runtime come from the image or
+              # the host at run time
+              sparkles-ocr = self'.packages.sparkles;
               # the Python bindings (crates/sparkles-py) for nixpkgs' python3
               sparkles-py = pkgs.callPackage ./nix/python.nix { inherit rustPlatform; };
               # the JVM bindings' native library (lib/) with its generated Kotlin (share/uniffi)
@@ -205,7 +198,7 @@
               # OCI images of the server (nix/image.nix): `nix build .#image && ./result | docker load`
               image = pkgs.callPackage ./nix/image.nix { sparkles = self'.packages.sparkles; };
               image-ocr = pkgs.callPackage ./nix/image.nix {
-                sparkles = self'.packages.sparkles-ocr;
+                sparkles = self'.packages.sparkles;
                 ocr = true;
               };
             };
