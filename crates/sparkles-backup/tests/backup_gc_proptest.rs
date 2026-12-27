@@ -2,8 +2,8 @@
 //! PROPTEST_CASES for longer runs. All interleavings use explicit suspension points.
 mod common;
 
-use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
+use common::{InterruptedPut, WriteStep};
 use futures::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path as Key};
 use proptest::prelude::*;
@@ -18,7 +18,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
@@ -398,37 +398,47 @@ impl Simulation {
         let temp = layout::probe_key(uuid::Uuid::new_v4());
         let (pause, mut paused) = mpsc::unbounded_channel();
         let mut backend = common::Faulty::new(self.storage.clone());
-        backend.before_write = Some(Box::new(move |key, payload| {
-            if key != &target {
-                return None;
-            }
-            let (resume, result) = oneshot::channel();
-            pause
-                .send((key.clone(), Bytes::from(payload.clone()), resume))
-                .unwrap();
-            Some(Box::pin(async move { result.await.unwrap() }))
-        }));
+        backend.interrupted_put = Some(InterruptedPut {
+            target: target.clone(),
+            step: match fault {
+                Fault::ShortBlob | Fault::ShortManifest => WriteStep::ShortWrite(temp.clone()),
+                Fault::Rename => WriteStep::BeforeRename(temp.clone()),
+                Fault::ExpireWriter => WriteStep::BeforeWrite,
+            },
+            paused: pause,
+            renames: AtomicUsize::new(0),
+        });
+        let backend = Arc::new(backend);
         // Give the two extra files of an interrupted upload a definite write order.
-        let writer = open(Arc::new(backend), Some(1)).await;
+        let writer = open(backend.clone(), Some(1)).await;
         let src = Source::from(self.db[d].backup_capture(name).unwrap());
         let mut create = Box::pin(writer.create(src, &opts));
-        let (key, bytes, resume) = tokio::select! {
+        let (bytes, resume) = tokio::select! {
             result = &mut create => panic!("missed {fault:?}: {result:?}"),
             write = paused.recv() => write.unwrap(),
         };
-        drop(paused); // A second attempt at this non-retryable write must fail the test.
-        // ObjectStore puts are atomic. Model a backend staging a prefix (or all
-        // bytes before a failed rename) under a temporary key that GC manages.
-        if !matches!(fault, Fault::ExpireWriter) {
-            let len = if matches!(fault, Fault::Rename) {
-                bytes.len()
-            } else {
-                bytes.len() / 2
-            };
+        drop(paused);
+        let renames = &backend.interrupted_put.as_ref().unwrap().renames;
+        assert_eq!(renames.load(Ordering::Relaxed), 0);
+        let staged = || async {
             self.storage
-                .put(&temp, bytes.slice(..len).into())
+                .get(&temp)
                 .await
-                .unwrap();
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+        };
+        let expected = match fault {
+            Fault::ShortBlob | Fault::ShortManifest => {
+                assert!(bytes.len() > 1);
+                Some(&bytes[..bytes.len() / 2])
+            }
+            Fault::Rename => Some(&bytes[..]),
+            Fault::ExpireWriter => None,
+        };
+        if let Some(expected) = expected {
+            assert_eq!(staged().await, expected);
         }
         let locks = self.repo.locks().await.unwrap();
         assert_eq!(locks.len(), 1);
@@ -460,29 +470,28 @@ impl Simulation {
             collector.gc(&immediate()).await.unwrap();
             assert_eq!(self.stored().await, self.live());
             assert!(self.repo.locks().await.unwrap().is_empty());
-            resume.send(Ok(())).unwrap();
-            assert_eq!(create.await.unwrap_err().code(), Code::RepositoryLocked);
-        } else {
+        }
+        resume.send(()).unwrap();
+        let error = create.await.unwrap_err();
+        assert_eq!(
+            renames.load(Ordering::Relaxed),
+            usize::from(matches!(fault, Fault::Rename))
+        );
+        if let Some(expected) = expected {
+            assert_eq!(error.code(), Code::RepositoryUnavailable);
             let message = if matches!(fault, Fault::Rename) {
                 "rename denied"
             } else {
                 "short write"
             };
-            resume
-                .send(Err(object_store::Error::PermissionDenied {
-                    path: key.to_string(),
-                    source: std::io::Error::other(message).into(),
-                }))
-                .unwrap();
-            assert_eq!(
-                create.await.unwrap_err().code(),
-                Code::RepositoryUnavailable
-            );
-            assert!(self.storage.head(&temp).await.unwrap().size > 0);
+            assert!(error.message().contains(message), "{error}");
+            assert_eq!(staged().await, expected);
             assert!(matches!(
-                self.storage.head(&key).await,
+                self.storage.head(&target).await,
                 Err(object_store::Error::NotFound { .. })
             ));
+        } else {
+            assert_eq!(error.code(), Code::RepositoryLocked);
         }
         assert_eq!(
             self.repo.manifest(name).await.unwrap_err().code(),

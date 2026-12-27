@@ -5,13 +5,15 @@
 #![allow(dead_code)]
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path as Key;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    RenameTargetMode,
 };
 use sparkles_backup::repo::RequestOp;
 use sparkles_backup::{CreateOptions, OpenEnv, RepoConfig, Repository, Source};
@@ -20,7 +22,9 @@ use sparkles_core::sparql::update::update;
 use sparkles_core::store::{CapturedFile, FileKind, FileSource, LeaseGuard, Store, StoreOptions};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 
 pub fn upd(s: &Store, u: &str) {
     update(s, u, &QueryOptions::default()).unwrap();
@@ -144,10 +148,32 @@ pub async fn count(store: &dyn ObjectStore, prefix: &str) -> usize {
 
 /// What a [`Faulty`] store does with a put.
 pub type PutHook = dyn Fn(&Key, &PutOptions) -> Option<object_store::Error> + Send + Sync;
-/// Pause or interrupt a write after its bytes are known, before publication.
-type WriteHook = dyn Fn(&Key, &PutPayload) -> Option<futures::future::BoxFuture<'static, object_store::Result<()>>>
-    + Send
-    + Sync;
+
+/// Where to suspend a targeted PUT while the test exercises lease contention.
+pub enum WriteStep {
+    BeforeWrite,
+    ShortWrite(Key),
+    BeforeRename(Key),
+}
+
+pub struct InterruptedPut {
+    pub target: Key,
+    pub step: WriteStep,
+    pub paused: mpsc::UnboundedSender<(Bytes, oneshot::Sender<()>)>,
+    pub renames: AtomicUsize,
+}
+
+impl InterruptedPut {
+    // The test closes the receiver after the first pause. A retried short
+    // write still fails at the same offset without pausing again.
+    async fn pause(&self, bytes: Bytes) {
+        let (resume, wait) = oneshot::channel();
+        if self.paused.send((bytes, resume)).is_ok() {
+            wait.await.unwrap();
+        }
+    }
+}
+
 /// Fail a prefix listing or an individual deletion.
 pub type KeyHook = dyn Fn(&Key) -> Option<object_store::Error> + Send + Sync;
 type Backdate = dyn Fn(RequestOp, &Key) -> chrono::Duration + Send + Sync;
@@ -172,7 +198,7 @@ pub struct Faulty {
     pub overwrite_then_conflict: bool,
     pub inner: Arc<dyn ObjectStore>,
     pub hook: Option<Box<PutHook>>,
-    pub before_write: Option<Box<WriteHook>>,
+    pub interrupted_put: Option<InterruptedPut>,
     pub before_delete: Option<Arc<KeyHook>>,
     /// may fail a listing
     pub list_hook: Option<Box<KeyHook>>,
@@ -192,7 +218,7 @@ impl Faulty {
             backdate: Arc::new(|_, _| chrono::Duration::zero()),
             overwrite_then_conflict: false,
             hook: None,
-            before_write: None,
+            interrupted_put: None,
             before_delete: None,
             list_hook: None,
             ignore_create: false,
@@ -235,12 +261,30 @@ impl ObjectStore for Faulty {
         {
             return Err(e);
         }
-        if let Some(write) = self
-            .before_write
-            .as_ref()
-            .and_then(|f| f(location, &payload))
+        if let Some(write) = &self.interrupted_put
+            && location == &write.target
         {
-            write.await?;
+            let bytes = Bytes::from(payload.clone());
+            match &write.step {
+                WriteStep::BeforeWrite => write.pause(bytes).await,
+                WriteStep::ShortWrite(temp) => {
+                    let prefix = bytes.slice(..bytes.len() / 2);
+                    self.inner.put(temp, prefix.into()).await?;
+                    write.pause(bytes).await;
+                    return Err(object_store::Error::Generic {
+                        store: "faulty",
+                        source: std::io::Error::new(std::io::ErrorKind::WriteZero, "short write")
+                            .into(),
+                    });
+                }
+                WriteStep::BeforeRename(temp) => {
+                    assert_eq!(opts.mode, PutMode::Create);
+                    let staged = self.inner.put(temp, bytes.clone().into()).await?;
+                    write.pause(bytes).await;
+                    self.rename_if_not_exists(temp, location).await?;
+                    return Ok(staged);
+                }
+            }
         }
         if let Some(b) = &self.manifest_barrier
             && location.as_ref().starts_with("backups/")
@@ -359,6 +403,26 @@ impl ObjectStore for Faulty {
             meta.last_modified -= (self.backdate)(RequestOp::List, &meta.location);
         }
         Ok(result)
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Key,
+        to: &Key,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        if let Some(write) = &self.interrupted_put {
+            write.renames.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(to, &write.target);
+            assert!(matches!(&write.step, WriteStep::BeforeRename(temp) if temp == from));
+            assert_eq!(options.target_mode, RenameTargetMode::Create);
+            return Err(object_store::Error::PermissionDenied {
+                path: to.to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename denied")
+                    .into(),
+            });
+        }
+        self.inner.rename_opts(from, to, options).await
     }
 
     async fn copy_opts(
