@@ -1071,13 +1071,44 @@ async fn replay_cancel_inspect_and_publish_agree_on_one_durable_result() {
         "operation": uuid::Uuid::new_v4(),
         "insert": ["<urn:s> <urn:p> <urn:o> <urn:g> ."]
     });
-    // Each handler dispatches to the blocking pool. The order of the writers is free.
-    let (replay, first, second, read, write) = tokio::join!(
-        call(&app, "POST", "/$/jobs/d", None, Some(submission)),
-        call(&app, "POST", &cancel, None, None),
-        call(&app, "POST", &cancel, None, None),
-        call(&app, "GET", &path, None, None),
-        call(&app, "POST", &publish, Some(token), Some(output)),
+    // Hold each handler on its own blocking thread until all five have arrived.
+    // The read may see either side of the one winning terminal transition.
+    use sparkles_runtime::http::probe::{CURRENT, Gate, Probe};
+    let gates: [Arc<Gate>; 5] = std::array::from_fn(|_| Arc::default());
+    let probe = |i: usize| Probe {
+        blocking: Some(gates[i].clone()),
+        ..Default::default()
+    };
+    let rendezvous = async {
+        for gate in &gates {
+            gate.entered.notified().await;
+        }
+        for gate in &gates {
+            gate.release();
+        }
+    };
+    let (replay, first, second, read, write, ()) = tokio::join!(
+        CURRENT.scope(
+            probe(0),
+            call(&app, "POST", "/$/jobs/d", None, Some(submission))
+        ),
+        CURRENT.scope(probe(1), call(&app, "POST", &cancel, None, None)),
+        CURRENT.scope(probe(2), call(&app, "POST", &cancel, None, None)),
+        CURRENT.scope(probe(3), call(&app, "GET", &path, None, None)),
+        CURRENT.scope(
+            probe(4),
+            call(&app, "POST", &publish, Some(token), Some(output))
+        ),
+        async {
+            tokio::time::timeout(Duration::from_secs(10), rendezvous)
+                .await
+                .expect("not all job requests reached the blocking pool")
+        },
+    );
+    assert!(
+        gates
+            .iter()
+            .all(|gate| !gate.timed_out.load(std::sync::atomic::Ordering::Relaxed))
     );
     assert_eq!(replay.0, StatusCode::OK, "{replay:?}");
     assert_eq!(replay.1["run"], run);

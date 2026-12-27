@@ -123,18 +123,6 @@ async fn restart_removes_an_interrupted_backup() {
         std::fs::write(dir.join(name), b"keep").unwrap();
     }
 
-    // A second catalog may use the same backup mount.
-    #[cfg(unix)]
-    {
-        let other = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(&dir, other.path().join("backups")).unwrap();
-        drop(open_app_state(
-            other.path(),
-            StoreOptions::default(),
-            |_| {},
-        ));
-        assert!(staged[0].is_file());
-    }
     let st = open_app_state(root.path(), StoreOptions::default(), |_| {});
     let app = router(st.clone());
     assert!(!staged[0].exists(), "abandoned backup {staged:?}");
@@ -148,6 +136,86 @@ async fn restart_removes_an_interrupted_backup() {
         oxrdfio::RdfFormat::Turtle,
     );
     terminal(&app, &start(&app, BACKUP).await, "done").await;
+}
+
+#[test]
+fn unknown_backup_owner_format_preserves_staging_and_refuses_new_dumps() {
+    use sparkles_runtime::http::tasks_ctx::stage_backup;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("backups")).unwrap();
+    let (_, stage) = stage_backup(root.path()).unwrap().keep().unwrap();
+    let path = root.path().join("nq-backup-owner.json");
+    let mut owner: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(owner["format"], 1);
+    owner["format"] = 2.into();
+    let newer = serde_json::to_vec(&owner).unwrap();
+    std::fs::write(&path, &newer).unwrap();
+
+    let st = open_app_state(root.path(), StoreOptions::default(), |_| {});
+    assert!(stage.is_file());
+    let error = stage_backup(&st.data_dir).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(std::fs::read(path).unwrap(), newer);
+}
+
+/// Reuse the same absolute path for two catalogs, as two containers mounting
+/// independent data directories at /data would. Both see the same backup volume.
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_recovery_follows_the_catalog_across_mount_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let volume = root.path().join("volume");
+    let mount = root.path().join("data");
+    let moved = root.path().join("moved");
+    std::fs::create_dir(&volume).unwrap();
+    let open = || {
+        std::fs::create_dir(&mount).unwrap();
+        std::os::unix::fs::symlink(&volume, mount.join("backups")).unwrap();
+        open_app_state(&mount, StoreOptions::default(), |_| {})
+    };
+
+    let first = open();
+    let tmp = sparkles_runtime::http::tasks_ctx::stage_backup(&first.data_dir).unwrap();
+    let abandoned = volume.join(tmp.path().file_name().unwrap());
+    drop(tmp.keep().unwrap());
+    drop(first);
+    std::fs::rename(&mount, &moved).unwrap();
+
+    let second = open();
+    assert!(
+        abandoned.is_file(),
+        "another catalog reclaimed the first dump"
+    );
+    second.create("ds", DbType::Persistent).unwrap();
+    let app = router(second.clone());
+    let (ready, release) = pause(&second, "http-backup-publish");
+    let path = start(&app, BACKUP).await;
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let live = files(&volume)
+        .into_iter()
+        .find(|p| p != &abandoned)
+        .unwrap();
+    let owner = |dir: &Path| {
+        let bytes = std::fs::read(dir.join("nq-backup-owner.json")).unwrap();
+        let record: J = serde_json::from_slice(&bytes).unwrap();
+        uuid::Uuid::parse_str(record["id"].as_str().unwrap()).unwrap()
+    };
+    assert_ne!(owner(&mount), owner(&moved));
+    drop(open_app_state(&moved, StoreOptions::default(), |_| {}));
+    assert!(
+        !abandoned.exists(),
+        "the original catalog lost its staging identity"
+    );
+    assert!(
+        live.is_file(),
+        "recovery removed the other catalog's live dump"
+    );
+    drop(release);
+    terminal(&app, &path, "done").await;
+    let published = files(&volume);
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].extension().unwrap(), "nq");
 }
 
 const CLONE: &str = "/$/datasets/ds/clone?name=copy";
@@ -258,19 +326,33 @@ async fn disconnect_cancels_a_listed_upload_and_releases_the_writer() {
             "<urn:new> <urn:p> <urn:o> .\n",
         )
     };
+    // Let the worker enter the store. The probe only joins the blocking request
+    // after disconnect, while the store failpoint stops it holding the writer.
     let gate = Arc::new(Gate::default());
+    gate.release();
     let probe = Probe {
         blocking: Some(gate.clone()),
         ..Default::default()
     };
+    let done = Release(gate);
+    let (ready, release) = pause(&s.state, "before-publish-gate");
     let mut request = Box::pin(CURRENT.scope(probe, send(&s.app, upload())));
     tokio::select! {
-        _ = gate.entered.notified() => {}
+        reached = ready => reached.unwrap(),
         r = &mut request => panic!("upload returned early: {}", r.text()),
-        _ = tokio::time::sleep(WAIT) => panic!("upload did not reach the worker"),
+        _ = tokio::time::sleep(WAIT) => panic!("upload did not reach publication"),
     }
-    let release = Release(gate.clone());
-    // Only the listing timer needs to elapse. The spooled upload cannot commit yet.
+    let try_writer = || {
+        ds.store.try_write_with(
+            sparkles::commit::CommitKind::Upload,
+            sparkles::guard::WriteOptions {
+                no_wait: true,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(try_writer(), Err(sparkles::Error::WriterBusy)));
+    // Advance only the timer that lists long-running loads.
     tokio::time::pause();
     let start = std::time::Instant::now();
     while s.state.tasks.lock().is_empty() {
@@ -286,7 +368,8 @@ async fn disconnect_cancels_a_listed_upload_and_releases_the_writer() {
     // Uploads are cancelled by dropping the request, not by DELETE.
     drop(request);
     drop(release);
-    assert!(!gate.timed_out.load(std::sync::atomic::Ordering::Relaxed));
+    drop(done);
+    drop(try_writer().expect("cancelled upload kept the writer lock"));
     terminal(&s.app, &path, "cancelled").await;
     assert_eq!(ds.store.head_commit().seq, head);
     let r = send(&s.app, upload()).await;

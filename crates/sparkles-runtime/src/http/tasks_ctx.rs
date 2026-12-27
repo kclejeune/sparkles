@@ -1,6 +1,8 @@
 //! Shared task admission and path-redaction helpers used by runtime and HTTP handlers.
 
 use super::*;
+use std::io;
+use std::path::Path;
 
 /// Refuse to start a task: `503` when [`MAX_QUEUED_TASKS`](crate::state::MAX_QUEUED_TASKS)
 /// tasks already wait for a slot, `409` when a task of `kind` is queued or running for
@@ -64,33 +66,89 @@ pub fn redact_paths(msg: &str) -> String {
 
 const RANDOM_CHARS: usize = 12;
 
-/// Two catalogs may write to the same backup mount. Only the holder of the
-/// originating catalog lock may discard a server's interrupted dumps.
-fn staging_prefix(data_dir: &std::path::Path) -> std::io::Result<String> {
-    use base64::Engine;
-    use sha2::{Digest, Sha256};
-    let root = data_dir.canonicalize()?;
-    let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
-    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
-    Ok(format!(".sparkles-nq-{key}-"))
+const OWNER_FILE: &str = "nq-backup-owner.json";
+
+/// The owner lives in the locked catalog, outside the possibly shared backup
+/// volume. Independent catalogs can have identical paths in different containers.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BackupOwner {
+    format: u32,
+    id: uuid::Uuid,
+}
+
+impl BackupOwner {
+    fn read(data_dir: &Path) -> io::Result<Option<Self>> {
+        let path = data_dir.join(OWNER_FILE);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "N-Quads backup owner must be a regular file",
+                ));
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        let owner: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        if owner.format != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported {OWNER_FILE} format {}", owner.format),
+            ));
+        }
+        if owner.id.is_nil() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "nil N-Quads backup owner",
+            ));
+        }
+        Ok(Some(owner))
+    }
+
+    fn load_or_create(data_dir: &Path) -> io::Result<Self> {
+        if let Some(owner) = Self::read(data_dir)? {
+            return Ok(owner);
+        }
+        // The catalog lock excludes other processes, but the first backups of
+        // different datasets can start together in this process.
+        static CREATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = CREATE.lock();
+        if let Some(owner) = Self::read(data_dir)? {
+            return Ok(owner);
+        }
+        let owner = Self {
+            format: 1,
+            id: uuid::Uuid::new_v4(),
+        };
+        sparkles::fsutil::write_atomic(&data_dir.join(OWNER_FILE), &serde_json::to_vec(&owner)?)?;
+        Ok(owner)
+    }
+
+    fn prefix(&self) -> String {
+        format!(".sparkles-nq-{}-", self.id)
+    }
 }
 
 /// Stage a dump beside its destination so publication is a single rename.
-pub fn stage_backup(data_dir: &std::path::Path) -> std::io::Result<tempfile::NamedTempFile> {
+pub fn stage_backup(data_dir: &Path) -> io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()
-        .prefix(&staging_prefix(data_dir)?)
+        .prefix(&BackupOwner::load_or_create(data_dir)?.prefix())
         .rand_bytes(RANDOM_CHARS)
         .tempfile_in(data_dir.join("backups"))
 }
 
 /// Called once after catalog lock acquisition, before admitting any backup workers.
 /// Other backup writers use the unscoped `.backup-` prefix, which we cannot reclaim.
-pub(crate) fn recover_backups(data_dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn recover_backups(data_dir: &Path) -> io::Result<()> {
+    let Some(owner) = BackupOwner::read(data_dir)? else {
+        return Ok(());
+    };
     let entries = match std::fs::read_dir(data_dir.join("backups")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
-    let prefix = staging_prefix(data_dir)?;
+    let prefix = owner.prefix();
     for entry in entries {
         let entry = entry?;
         if entry
