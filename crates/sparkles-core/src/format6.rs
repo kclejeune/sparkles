@@ -761,6 +761,13 @@ impl Directory {
     }
 }
 impl File {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            bytes: bytes.len() as u64,
+            sha256: key_hex(&Sha256::digest(bytes)),
+        }
+    }
+
     pub fn read(path: &Path, mut check: impl FnMut() -> Result<()>) -> Result<Self> {
         let mut input = fs::File::open(path)?;
         let mut sha = Sha256::new();
@@ -779,5 +786,55 @@ impl File {
             bytes,
             sha256: key_hex(&sha.finalize()),
         })
+    }
+}
+
+/// Streaming SHA-256 + byte-length tee around an append-only output writer,
+/// avoiding a second pass over the written file on disk in [`writer::Build::install_hashed`].
+pub(crate) struct HashingWriter<W> {
+    inner: W,
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl<W> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hash: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn finish(self) -> (W, File) {
+        (
+            self.inner,
+            File {
+                bytes: self.bytes,
+                sha256: key_hex(&self.hash.finalize()),
+            },
+        )
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(buf)?;
+        self.hash.update(buf);
+        self.bytes += buf.len() as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }

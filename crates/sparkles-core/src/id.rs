@@ -239,51 +239,69 @@ fn canonical(lex: &str, value: impl std::fmt::Display) -> bool {
     write!(remaining, "{value}").is_ok() && remaining.0.is_empty()
 }
 
+#[inline]
+fn is_canonical_i64(lex: &str) -> bool {
+    match lex.as_bytes() {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        [b'-', b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
 pub fn inline_literal(lex: &str, datatype: &str) -> Option<Id> {
-    if datatype == xsd::INTEGER.as_str() {
-        let i: i64 = lex.parse().ok()?;
-        canonical(lex, i).then_some(())?;
-        Id::from_i64(i)
-    } else if datatype == xsd::DOUBLE.as_str() {
-        let d = crate::sparql::value::parse_double(lex)?;
-        canonical(lex, d).then_some(())?;
-        Id::from_f64(d.into())
-    } else if datatype == xsd::BOOLEAN.as_str() {
-        match lex {
+    const XSD_PREFIX: &str = "http://www.w3.org/2001/XMLSchema#";
+    let suffix = datatype.strip_prefix(XSD_PREFIX)?;
+    match suffix {
+        "integer" => {
+            if !is_canonical_i64(lex) {
+                return None;
+            }
+            let i: i64 = lex.parse().ok()?;
+            Id::from_i64(i)
+        }
+        "double" => {
+            let d = crate::sparql::value::parse_double(lex)?;
+            canonical(lex, d).then_some(())?;
+            Id::from_f64(d.into())
+        }
+        "boolean" => match lex {
             "true" => Some(Id::from_bool(true)),
             "false" => Some(Id::from_bool(false)),
             _ => None,
+        },
+        "decimal" => {
+            let d: oxsdatatypes::Decimal = lex.parse().ok()?;
+            canonical(lex, d).then_some(())?;
+            pack_decimal(d).map(|p| Id::new(Tag::Decimal, p))
         }
-    } else if datatype == xsd::DECIMAL.as_str() {
-        let d: oxsdatatypes::Decimal = lex.parse().ok()?;
-        canonical(lex, d).then_some(())?;
-        pack_decimal(d).map(|p| Id::new(Tag::Decimal, p))
-    } else if datatype == xsd::DATE_TIME.as_str() {
-        let d: oxsdatatypes::DateTime = lex.parse().ok()?;
-        let p = pack_date_time(
-            d.year(),
-            d.month(),
-            d.day(),
-            d.hour(),
-            d.minute(),
-            d.second(),
-            tz_minutes(d.timezone_offset()),
-        )?;
-        canonical(lex, PackedDate(p, false)).then(|| Id::new(Tag::DateTime, p))
-    } else if datatype == xsd::DATE.as_str() {
-        let d: oxsdatatypes::Date = lex.parse().ok()?;
-        let p = pack_date_time(
-            d.year(),
-            d.month(),
-            d.day(),
-            0,
-            0,
-            0.into(),
-            tz_minutes(d.timezone_offset()),
-        )?;
-        canonical(lex, PackedDate(p, true)).then(|| Id::new(Tag::Date, p))
-    } else {
-        None
+        "dateTime" => {
+            let d: oxsdatatypes::DateTime = lex.parse().ok()?;
+            let p = pack_date_time(
+                d.year(),
+                d.month(),
+                d.day(),
+                d.hour(),
+                d.minute(),
+                d.second(),
+                tz_minutes(d.timezone_offset()),
+            )?;
+            canonical(lex, PackedDate(p, false)).then(|| Id::new(Tag::DateTime, p))
+        }
+        "date" => {
+            let d: oxsdatatypes::Date = lex.parse().ok()?;
+            let p = pack_date_time(
+                d.year(),
+                d.month(),
+                d.day(),
+                0,
+                0,
+                0.into(),
+                tz_minutes(d.timezone_offset()),
+            )?;
+            canonical(lex, PackedDate(p, true)).then(|| Id::new(Tag::Date, p))
+        }
+        _ => None,
     }
 }
 
@@ -1048,6 +1066,52 @@ mod tests {
                 assert_eq!(lit_buf, expected);
                 assert_eq!(lit_buf.capacity(), lit_buf.len());
             }
+        }
+    }
+
+    #[test]
+    fn inline_literal_integer_fast_path_edge_cases() {
+        let int_dt = xsd::INTEGER.as_str();
+        let min_in = -(1i64 << 59);
+        let max_in = (1i64 << 59) - 1;
+        let canonical_cases = [
+            "0".to_string(),
+            "-1".to_string(),
+            "1".to_string(),
+            "42".to_string(),
+            "-9876543210".to_string(),
+            min_in.to_string(),
+            max_in.to_string(),
+        ];
+        for lex in &canonical_cases {
+            let id =
+                inline_literal(lex, int_dt).unwrap_or_else(|| panic!("expected inline: {lex}"));
+            let round = inline_to_literal(id).unwrap();
+            assert_eq!(round.value(), lex.as_str());
+            assert_eq!(round.datatype(), xsd::INTEGER);
+        }
+        let non_canonical_or_oob = [
+            "".to_string(),
+            "-0".to_string(),
+            "+0".to_string(),
+            "+1".to_string(),
+            "00".to_string(),
+            "01".to_string(),
+            "-01".to_string(),
+            " 1".to_string(),
+            "1 ".to_string(),
+            "abc".to_string(),
+            (min_in - 1).to_string(),
+            (max_in + 1).to_string(),
+            i64::MIN.to_string(),
+            i64::MAX.to_string(),
+            "99999999999999999999999".to_string(),
+        ];
+        for lex in &non_canonical_or_oob {
+            assert!(
+                inline_literal(lex, int_dt).is_none(),
+                "must not inline non-canonical or out-of-range integer {lex:?}"
+            );
         }
     }
 }

@@ -207,7 +207,7 @@ impl<'a> Vocabulary<'a> {
         writer: VocabWriter,
     ) -> Result<(u64, Option<fsst::Encoder>)> {
         interrupt()?;
-        let (terms, last, encoder) = writer.finish_part()?;
+        let (terms, last, encoder, digests) = writer.finish_part_with_digests()?;
         let codec = if encoder.is_some() {
             VocabCodec::Fsst
         } else {
@@ -227,7 +227,6 @@ impl<'a> Vocabulary<'a> {
         let owner = build.origin(full.build, full.partitions.len())?;
         let stem = owner.stem("v");
         let from = full.scratch.join("vocab");
-        let file = |ext| build.install(&from, &stem, ext);
         let partition = Partition {
             owner,
             first: key_hex(&first),
@@ -239,16 +238,16 @@ impl<'a> Vocabulary<'a> {
             grid_count: terms,
             exceptions: 0,
             codec,
-            dat: file("dat")?,
-            off: file("off")?,
-            idx: file("idx")?,
+            dat: build.install_hashed(&from, &stem, "dat", Some(digests.dat))?,
+            off: build.install_hashed(&from, &stem, "off", Some(digests.off))?,
+            idx: build.install(&from, &stem, "idx")?,
             fsst: (codec == VocabCodec::Fsst)
-                .then(|| file("fsst"))
+                .then(|| build.install_hashed(&from, &stem, "fsst", digests.fsst))
                 .transpose()?,
             num: from
                 .with_extension("num")
                 .try_exists()?
-                .then(|| file("num"))
+                .then(|| build.install(&from, &stem, "num"))
                 .transpose()?,
             ids: None,
         };

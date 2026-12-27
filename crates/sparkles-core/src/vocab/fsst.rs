@@ -824,11 +824,20 @@ impl Encoder {
         if s.is_empty() || self.tables[which].n == 0 {
             return false;
         }
-        let c = self.comp[which].compress(s);
-        if c.len() >= s.len() {
+        let needed = s.len().saturating_mul(2);
+        out.reserve(needed);
+        // SAFETY: FSST encodes each input byte as at most an escape byte plus itself
+        // (2 * s.len() bytes), and `out.reserve(needed)` guarantees at least `needed`
+        // bytes of spare capacity. `compress_into` initializes the returned `len` bytes.
+        let len = unsafe {
+            let n = self.comp[which].compress_into(s, out.spare_capacity_mut());
+            out.set_len(n);
+            n
+        };
+        if len >= s.len() {
+            out.clear();
             return false;
         }
-        out.extend_from_slice(&c);
         true
     }
 }

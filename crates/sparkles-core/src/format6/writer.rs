@@ -77,14 +77,14 @@ impl Build<'_> {
         expected: u64,
     ) -> Result<Range> {
         let codec = writer.codec();
-        let (rows, blocks) = writer.finish_with_blocks(self.scratch, perm)?;
+        let (rows, blocks, digests) = writer.finish_with_digests(self.scratch, perm)?;
         if rows != expected {
             return Err(bad("range count"));
         }
         let blocks = u32::try_from(blocks).map_err(|_| bad("block count"))?;
         let owner = self.origin(build, slot)?;
         let stem = owner.stem(perm.name());
-        let install = |ext| self.install(&self.scratch.join(perm.name()), &stem, ext);
+        let from = self.scratch.join(perm.name());
         Ok(Range {
             codec,
             owner,
@@ -92,16 +92,29 @@ impl Build<'_> {
             last: bounds.1,
             rows,
             blocks,
-            dat: install("dat")?,
-            meta: install("meta")?,
-            seg: install("seg")?,
+            dat: self.install_hashed(&from, &stem, "dat", Some(digests.dat))?,
+            meta: self.install_hashed(&from, &stem, "meta", Some(digests.meta))?,
+            seg: self.install_hashed(&from, &stem, "seg", digests.seg)?,
         })
     }
 
     pub(crate) fn install(&self, from: &Path, stem: &str, ext: &str) -> Result<File> {
+        self.install_hashed(from, stem, ext, None)
+    }
+
+    pub(crate) fn install_hashed(
+        &self,
+        from: &Path,
+        stem: &str,
+        ext: &str,
+        precomputed: Option<File>,
+    ) -> Result<File> {
         let path = self.dir.join(stem).with_extension(ext);
         fs::rename(from.with_extension(ext), &path)?;
-        File::read(&path, self.interrupt)
+        match precomputed {
+            Some(file) => Ok(file),
+            None => File::read(&path, self.interrupt),
+        }
     }
     pub(crate) fn vocab_writer(
         &self,

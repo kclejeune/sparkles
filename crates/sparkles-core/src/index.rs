@@ -856,10 +856,26 @@ pub(crate) fn encode_deltas(values: impl IntoIterator<Item = u64>, out: &mut Vec
     }
 }
 
+/// Encode `raw` varints as a size-prefixed LZ4 frame directly into `out`,
+/// avoiding a fresh `Vec<u8>` allocation per segment.
+#[inline]
+pub(crate) fn append_lz4_column(raw: &[u8], out: &mut Vec<u8>) {
+    let raw_len = u32::try_from(raw.len()).expect("column segment exceeds u32 length");
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    let max = lz4_flex::block::get_maximum_output_size(raw.len());
+    let start = out.len();
+    out.resize(start + max, 0);
+    let n = lz4_flex::block::compress_into(raw, &mut out[start..])
+        .expect("lz4 max compressed size covers input");
+    out.truncate(start + n);
+}
+
 pub(crate) fn encode_column(col: &[u64], scratch: &mut Vec<u8>) -> Vec<u8> {
     scratch.clear();
     encode_deltas(col.iter().copied(), scratch);
-    lz4_flex::compress_prepend_size(scratch)
+    let mut out = Vec::with_capacity(4 + lz4_flex::block::get_maximum_output_size(scratch.len()));
+    append_lz4_column(scratch, &mut out);
+    out
 }
 
 /// Encode `col` as one frame per `seg_rows` rows, each with its deltas restarting at 0,
@@ -872,9 +888,11 @@ pub(crate) fn encode_segmented(
     lens: &mut Vec<u32>,
 ) {
     for part in col.chunks(seg_rows) {
-        let frame = encode_column(part, scratch);
-        lens.push(frame.len() as u32);
-        out.extend_from_slice(&frame);
+        let from = out.len();
+        scratch.clear();
+        encode_deltas(part.iter().copied(), scratch);
+        append_lz4_column(scratch, out);
+        lens.push((out.len() - from) as u32);
     }
 }
 
@@ -1116,13 +1134,20 @@ pub(crate) fn read_varint_checked(buf: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
+/// Precomputed streaming digests of a finished [`PermWriter`].
+pub(crate) struct PermDigests {
+    pub dat: crate::format6::File,
+    pub meta: crate::format6::File,
+    pub seg: Option<crate::format6::File>,
+}
+
 /// Streaming writer for one permutation. Keys must arrive sorted and deduplicated.
 pub struct PermWriter {
     pub(crate) shift: u8,
     packed: bool,
-    data: BufWriter<crate::disk::WritebackFile>,
+    data: BufWriter<crate::format6::HashingWriter<crate::disk::WritebackFile>>,
     /// the segment directory (`<perm>.seg`), `None` for an unsegmented (format 2) index
-    seg: Option<BufWriter<File>>,
+    seg: Option<BufWriter<crate::format6::HashingWriter<File>>>,
     meta: Vec<u8>,
     pos: u64,
     rows: u64,
@@ -1155,7 +1180,9 @@ impl PermWriter {
         let seg = if segmented {
             let mut w = BufWriter::with_capacity(
                 64 << 10,
-                File::create(dir.join(format!("{}.seg", perm.name())))?,
+                crate::format6::HashingWriter::new(File::create(
+                    dir.join(format!("{}.seg", perm.name())),
+                )?),
             );
             w.write_all(SEG_MAGIC)?;
             w.write_all(&(SEG_ROWS as u32).to_le_bytes())?;
@@ -1169,10 +1196,10 @@ impl PermWriter {
             packed: *bp128::WRITE,
             data: BufWriter::with_capacity(
                 1 << 20,
-                crate::disk::WritebackFile::output(
+                crate::format6::HashingWriter::new(crate::disk::WritebackFile::output(
                     dir,
                     File::create(dir.join(format!("{}.dat", perm.name())))?,
-                ),
+                )),
             ),
             seg,
             meta: Vec::new(),
@@ -1260,11 +1287,11 @@ impl PermWriter {
                                 frame.iter().map(|&v| ranges::rotate(v, self.shift)),
                                 &mut self.scratch,
                             );
-                            self.enc
-                                .extend_from_slice(&lz4_flex::compress_prepend_size(&self.scratch));
+                            append_lz4_column(&self.scratch, &mut self.enc);
                         } else {
-                            self.enc
-                                .extend_from_slice(&encode_column(frame, &mut self.scratch));
+                            self.scratch.clear();
+                            encode_deltas(frame.iter().copied(), &mut self.scratch);
+                            append_lz4_column(&self.scratch, &mut self.enc);
                         }
                         lens.push((self.enc.len() - from) as u32);
                     }
@@ -1371,28 +1398,47 @@ impl PermWriter {
     }
 
     pub fn finish(self, dir: &Path, perm: Perm) -> Result<u64> {
-        Ok(self.finish_with_blocks(dir, perm)?.0)
+        Ok(self.finish_with_digests(dir, perm)?.0)
     }
 
-    pub(crate) fn finish_with_blocks(mut self, dir: &Path, perm: Perm) -> Result<(u64, usize)> {
+    pub(crate) fn finish_with_digests(
+        mut self,
+        dir: &Path,
+        perm: Perm,
+    ) -> Result<(u64, usize, PermDigests)> {
         self.flush_block()?;
+        let patched = self.codec() == crate::format6::Codec::Bp01;
         self.data.flush()?;
-        self.data.get_ref().get_ref().sync_all()?;
+        let (data_wb, dat_digest) = self.data.into_inner().map_err(|e| e.into_error())?.finish();
+        data_wb.get_ref().sync_all()?;
+        let mut seg_digest = None;
         if let Some(mut seg) = self.seg.take() {
-            if self.codec() == crate::format6::Codec::Bp01 {
+            seg.flush()?;
+            let (mut file, digest) = seg.into_inner().map_err(|e| e.into_error())?.finish();
+            if patched {
                 // Legacy `partitioned` readers require zero here and refuse the
                 // range before any query or compaction can use its frames.
                 use std::io::{Seek, SeekFrom};
-                seg.seek(SeekFrom::Start(12))?;
-                seg.write_all(&bp128::VERSION)?;
+                file.seek(SeekFrom::Start(12))?;
+                file.write_all(&bp128::VERSION)?;
+            } else {
+                seg_digest = Some(digest);
             }
-            seg.flush()?;
-            seg.get_ref().sync_all()?;
+            file.sync_all()?;
         }
+        let meta_digest = crate::format6::File::from_bytes(&self.meta);
         let mut m = File::create(dir.join(format!("{}.meta", perm.name())))?;
         m.write_all(&self.meta)?;
         m.sync_all()?;
-        Ok((self.rows, self.meta.len() / META_BYTES))
+        Ok((
+            self.rows,
+            self.meta.len() / META_BYTES,
+            PermDigests {
+                dat: dat_digest,
+                meta: meta_digest,
+                seg: seg_digest,
+            },
+        ))
     }
 }
 
@@ -6695,5 +6741,29 @@ mod retained_tests {
         assert_eq!(pool.domain_stats().retained_reserved, 8);
         drop(cache);
         assert_eq!(pool.domain_stats().retained_reserved, 0);
+    }
+
+    #[test]
+    fn append_lz4_column_matches_compress_prepend_size() {
+        let mut raw = Vec::new();
+        let mut out = Vec::new();
+        for values in [
+            vec![],
+            vec![42u64],
+            vec![7u64; 512],
+            (0..4096u64).collect::<Vec<_>>(),
+            (0..32_768u64)
+                .map(|i| i.wrapping_mul(0x9e37_79b9) & 0xFFFF_FFFF)
+                .collect::<Vec<_>>(),
+        ] {
+            raw.clear();
+            encode_deltas(values.iter().copied(), &mut raw);
+            let expected = lz4_flex::compress_prepend_size(&raw);
+
+            out.clear();
+            out.extend_from_slice(b"hdr");
+            append_lz4_column(&raw, &mut out);
+            assert_eq!(&out[3..], expected.as_slice());
+        }
     }
 }

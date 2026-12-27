@@ -3543,10 +3543,17 @@ impl Vocab {
     }
 }
 
+/// Precomputed streaming digests of a finished [`VocabWriter`].
+pub(crate) struct VocabDigests {
+    pub dat: crate::format6::File,
+    pub off: crate::format6::File,
+    pub fsst: Option<crate::format6::File>,
+}
+
 /// Streaming writer for a sorted vocabulary.
 pub struct VocabWriter {
-    data: BufWriter<crate::disk::WritebackFile>,
-    offsets: BufWriter<crate::disk::WritebackFile>,
+    data: BufWriter<crate::format6::HashingWriter<crate::disk::WritebackFile>>,
+    offsets: BufWriter<crate::format6::HashingWriter<crate::disk::WritebackFile>>,
     pos: u64,
     count: u64,
     prev: Vec<u8>,
@@ -3655,12 +3662,15 @@ impl VocabWriter {
         Ok(VocabWriter {
             data: BufWriter::with_capacity(
                 1 << 20,
-                WritebackFile::output(dir, File::create(dir.join("vocab.dat"))?),
+                crate::format6::HashingWriter::new(WritebackFile::output(
+                    dir,
+                    File::create(dir.join("vocab.dat"))?,
+                )),
             ),
-            offsets: BufWriter::new(WritebackFile::output(
+            offsets: BufWriter::new(crate::format6::HashingWriter::new(WritebackFile::output(
                 dir,
                 File::create(dir.join("vocab.off"))?,
-            )),
+            ))),
             pos: 0,
             count: 0,
             prev: Vec::new(),
@@ -3830,23 +3840,47 @@ impl VocabWriter {
 
     /// Hand the fence key and trained tables to the next partition without
     /// decoding a finished vocabulary or training another encoder.
-    pub(crate) fn finish_part(mut self) -> Result<(u64, Vec<u8>, Option<fsst::Encoder>)> {
+    pub(crate) fn finish_part(self) -> Result<(u64, Vec<u8>, Option<fsst::Encoder>)> {
+        let (count, prev, enc, _) = self.finish_part_with_digests()?;
+        Ok((count, prev, enc))
+    }
+
+    pub(crate) fn finish_part_with_digests(
+        mut self,
+    ) -> Result<(u64, Vec<u8>, Option<fsst::Encoder>, VocabDigests)> {
         if self.fsst.is_some() {
             self.flush_fsst()?;
         }
         self.offsets.write_all(&self.count.to_le_bytes())?;
         self.data.flush()?;
         self.offsets.flush()?;
-        self.data.get_ref().get_ref().sync_all()?;
-        self.offsets.get_ref().get_ref().sync_all()?;
+        let (data_wb, dat_digest) = self.data.into_inner().map_err(|e| e.into_error())?.finish();
+        let (off_wb, off_digest) = self
+            .offsets
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .finish();
+        data_wb.get_ref().sync_all()?;
+        off_wb.get_ref().sync_all()?;
         self.sparse.finish(&self.dir)?;
         self.num.finish(&self.dir, self.count)?;
-        if let Some(f) = &self.fsst {
-            f.enc
-                .tables(f.split.unwrap_or(self.count))
-                .write(&self.dir)?;
-        }
-        Ok((self.count, self.prev, self.fsst.map(|f| f.enc)))
+        let fsst_digest = if let Some(f) = &self.fsst {
+            let bytes = f.enc.tables(f.split.unwrap_or(self.count)).encode();
+            crate::store::write_synced(&self.dir.join(fsst::FILE), &bytes)?;
+            Some(crate::format6::File::from_bytes(&bytes))
+        } else {
+            None
+        };
+        Ok((
+            self.count,
+            self.prev,
+            self.fsst.map(|f| f.enc),
+            VocabDigests {
+                dat: dat_digest,
+                off: off_digest,
+                fsst: fsst_digest,
+            },
+        ))
     }
 }
 
