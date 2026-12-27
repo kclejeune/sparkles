@@ -4,25 +4,26 @@ description: Build semantic graphs from scratch with RDF 1.2 triples, global IRI
 
 # RDF graphs
 
-Operational data rarely lives in one system. A service catalog tracks owners, an
-architecture record tracks database access, and telemetry streams aliases and incidents.
-Merging those feeds in SQL or JSON means reconciling local numeric IDs and migrating
-schemas whenever new attributes arrive.
+A service catalog names the owner of a service. A telemetry feed names the service
+in an incident report. The Resource Description Framework (RDF) connects these records
+when both publishers use the same identifier.
 
-**RDF** (Resource Description Framework) breaks knowledge into uniform three-part
-statements that connect automatically whenever they name the same global entity.
+[Serialization and syntax](rdf/serialization-and-syntax.md) compares file formats for
+the catalog. [Statement provenance](rdf/rdf-12-and-provenance.md) separates a claim
+from its source. [Identity and vocabularies](rdf/modeling-and-vocabularies.md) explains
+which names need to survive a change of publisher.
 
 ## Triples and graph edges
 
 An RDF graph is a set of directed, labeled edges. Each edge is a **triple** with three
-positions in fixed order:
+positions in fixed order.
 
 ```mermaid
 flowchart TD
     subj["Subject (Source Node)"] -->|"Predicate (Directed Edge Label)"| obj["Object (Target Node or Literal)"]
 ```
 
-Written without shorthand, three operations facts take three period-ended lines:
+Written without shorthand, three operations facts take three period-ended lines.
 
 ```turtle
 <https://ops.example/checkout> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ops.example/Service> .
@@ -31,31 +32,24 @@ Written without shorthand, three operations facts take three period-ended lines:
 ```
 
 Because `<https://ops.example/billing-api>` appears verbatim as object and subject, the
-two edges join into one path with no foreign keys or join table.
+two edges join into one path through the shared identifier.
 
 ### Global identifiers (IRIs)
 
 Each angle-bracketed name is an **IRI** (Internationalized Resource Identifier), a Unicode
-generalization of a URL. Anchoring names to a domain or URN gives independent teams
-collision-free identity without a central registry.
-
-- **No HTTP fetch required:** Sparkles treats `<https://ops.example/billing-api>` as an
-  opaque identifier, not a web page to download.
-- **First-class predicates:** edge labels like `<https://ops.example/dependsOn>` are IRIs
-  too, so labels, documentation, and logical axioms attach directly to relationships.
+generalization of a URL. A domain or URN namespace gives a publisher control over the names it assigns.
+Sparkles compares IRIs directly without fetching a page. Predicates also have IRIs, so
+the same graph can describe a relationship with labels and logical axioms.
 
 ### Turtle and prefix shorthand
 
-**Turtle** is the standard human-readable RDF syntax. `PREFIX` binds a short alias to a
+Turtle writes RDF in a form suited to editing by hand. `PREFIX` binds a short alias to a
 base IRI so `ops:checkout` expands to `<https://ops.example/checkout>`. Older files write
 `@prefix ops: <https://ops.example/> .` with the same meaning.
 
-Four punctuation shortcuts remove repetition without changing the triples:
-
-- **`a`:** shorthand for `rdf:type`.
-- **Semicolon (`;`):** separates predicates sharing one subject.
-- **Comma (`,`):** separates objects sharing one subject and predicate.
-- **Period (`.`):** ends a subject block.
+The keyword `a` abbreviates `rdf:type`. A semicolon introduces another predicate for
+the subject and a comma introduces another object for the predicate. A period ends
+the block.
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -71,8 +65,7 @@ ops:billing-api a ops:Service ;
 ops:ledger-db a ops:PiiStore .
 ```
 
-Repeating `ops:billing-api` and `ops:ledger-db` links those blocks into one graph (labels
-omitted):
+Repeating `ops:billing-api` and `ops:ledger-db` links those blocks into one graph. The diagram omits labels.
 
 ```mermaid
 flowchart TD
@@ -83,17 +76,16 @@ flowchart TD
     ledger -->|"rdf:type"| pii["ops:PiiStore"]
 ```
 
-## RDF 1.2 term kinds
+### RDF 1.2 term kinds
 
 Subjects must be IRIs or blank nodes, predicates must be IRIs, and objects may be any of
-four disjoint term kinds:
+four disjoint term kinds.
 
 - **IRIs:** global names (`ops:checkout`) for entities, classes, and predicates that cross
   datasets.
 - **Literals:** scalar values paired with a datatype IRI, such as `"Checkout API"@en`
   for language-tagged text, `"2026-09-15"^^xsd:date` for dates, or bare numbers and
-  booleans. Typed literals compare by value where the datatype defines equality, so `99.9`
-  equals `99.90`.
+  booleans. Numeric equality compares values.
 - **Blank nodes:** unnamed local entities written inline with `[ ... ]` or `_:name`, for
   small composite values that external datasets never reference by name. Labels like
   `_:b0` are scoped to one file, though one dataset can share a blank node across named
@@ -102,14 +94,14 @@ four disjoint term kinds:
   so a graph can describe its own statements.
 
 ```turtle
+PREFIX ops: <https://ops.example/>
 ops:checkout ops:maintenanceWindow [ ops:weekday "Sunday" ; ops:durationMinutes 30 ] .
 ```
 
 ## Statements about statements
 
-Operational facts go stale without a source and verification date. Moving every edge
-attribute into a separate join table obscures the link and spreads provenance across
-tables. RDF 1.2 attaches per-statement metadata directly after the object using `{| ... |}`:
+A dependency review records a source and a verification date for one edge. RDF 1.2
+places both properties in an annotation after the object.
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -121,8 +113,8 @@ ops:billing-api ops:dependsOn ops:ledger-db
        ops:verifiedOn "2026-09-15"^^xsd:date |} .
 ```
 
-That annotation expands to four ordinary triples anchored on a **reifier** node `_:r` and
-`rdf:reifies` (older docs refer to this model as RDF-star):
+That annotation expands to the dependency and three triples about a reifier. The
+reifier links the source and date to the same triple term.
 
 ```mermaid
 flowchart TD
@@ -145,22 +137,14 @@ _:r rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>> ;
     ops:verifiedOn "2026-09-15"^^xsd:date .
 ```
 
-Two rules make reifiers safe for provenance and agent memory:
-
-- **Multiple reifiers per triple:** independent auditors attach separate metadata blocks
-  to the same edge without overwriting each other.
-- **Reification does not assert truth:** writing only the `rdf:reifies` triples records
-  metadata about a disputed or retired claim without asserting the claim itself.
+Independent reviews can use distinct reifiers for the same triple. A reifier alone
+leaves the claim unasserted, so a review can also describe a retired dependency.
 
 ## Named graphs and the operations dataset
 
-Reifiers annotate individual edges. When an entire feed, ticket, or review batch arrives
-together, RDF isolates it in a **named graph**, turning each triple into a four-tuple
-`(graph, subject, predicate, object)` called a **quad**. Every dataset has one unnamed
-**default graph** plus zero or more named graphs identified by an IRI or blank node.
-
-Keeping the curated catalog separate from live telemetry splits an alias link across a
-graph boundary:
+A dataset holds one default graph and zero or more named graphs. A graph name is an
+IRI or a blank node. Pairing a triple with its graph gives a quad. The operations
+dataset keeps the catalog in the default graph and the telemetry feed in a named graph.
 
 ```mermaid
 flowchart LR
@@ -179,8 +163,7 @@ In the default graph, the refund worker stops at the payments gateway and has no
 runbook. The `owl:sameAs` link to `ops:billing-api` lives only inside
 `ops:telemetry-feed`. Both facts drive the queries and policy checks that follow.
 
-**TriG** extends Turtle with `GRAPH` blocks so one document carries default and named
-graphs (39 quads total):
+TriG extends Turtle with `GRAPH` blocks. The following dataset contains 39 quads.
 
 ```trig
 PREFIX ops:  <https://ops.example/>
@@ -232,7 +215,7 @@ GRAPH ops:telemetry-feed {
 }
 ```
 
-To explore a live dataset in the browser, start the server:
+The browser workbench runs on the Sparkles server.
 
 ```sh
 sparkles serve
@@ -246,11 +229,12 @@ shares the `https://ops.example/` namespace (reusing names such as `ops:checkout
 examples below in `/ui/query`, save the TriG block above as `ops-memory.trig`, create a
 separate dataset on `/ui/datasets`, and load it through **Upload data**.
 
-## Standard vocabularies
+## Graph models
 
-Shared W3C vocabularies let tools, search indexes, and reasoners interpret common terms
-without custom glue. Every layer sits in the same triple model, so a workload adopts only
-what it needs.
+### Standard vocabularies
+
+A shared vocabulary gives publishers common names for relationships. The choice
+determines which facts a reasoner can infer.
 
 | Layer | Key terms | Purpose |
 |---|---|---|
@@ -265,20 +249,12 @@ organizations align models. **BFO** (Basic Formal Ontology), common in biomedici
 engineering, separates enduring entities such as servers (*continuants*) from time-bounded
 processes such as deployments (*occurrents*).
 
-## Comparison with tables and property graphs
+### Comparison with tables and property graphs
 
-- **Global identity:** relational rows and property-graph nodes rely on database-local
-  keys, while RDF IRIs merge across independent stores without key rewriting.
-- **Schema evolution:** new relationship kinds require SQL migrations or new graph labels,
-  while RDF adds triples directly.
-- **Edge metadata:** SQL uses join tables and property graphs attach flat key-value pairs,
-  while RDF 1.2 attaches arbitrary provenance graphs via reifiers.
-- **Co-located definitions:** RDF stores schemas and axioms as triples beside the data, so
-  the same query inspects them and the same commit versions them.
-
-Relational tables stay well suited to uniform records under one stable schema, and
-property graphs fit single-application models. RDF fits knowledge that crosses system
-boundaries, tracks provenance, or relies on checked definitions.
+A relational catalog can enforce a foreign key from each service to its owning team.
+A property graph can store a review date directly on the dependency edge. In RDF, a
+shared IRI connects the records across feeds and a reifier identifies each review.
+The cost of that choice is an extra join from a review to its triple term.
 
 ## Further reading
 
@@ -292,5 +268,4 @@ boundaries, tracks provenance, or relies on checked definitions.
   terms into compact sorted 64-bit IDs on disk.
 - [Explore](../visualization/explore-and-query.md#explore) visualizes a resource and its
   neighborhood in the browser.
-
-Next, [query and update the graph with SPARQL](sparql.md).
+- [SPARQL](sparql.md) queries the catalog and updates its dependencies.
