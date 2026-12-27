@@ -993,3 +993,124 @@ name = "carol""#,
         denied_at_claim_and_publish(true).await;
     }
 }
+
+fn reopen(dir: &tempfile::TempDir) -> (Arc<AppState>, Router) {
+    let st = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+    );
+    let app = router(st.clone());
+    (st, app)
+}
+
+async fn leased_run(dir: &tempfile::TempDir, submission: &J) -> (Arc<AppState>, Router, J) {
+    let (st, app) = reopen(dir);
+    st.create("d", DbType::Persistent).unwrap();
+    let (s, j, _) = call(&app, "PUT", "/$/jobs/d/settings", None, Some(settings())).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let (s, j, _) = call(&app, "POST", "/$/jobs/d", None, Some(submission.clone())).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    let (s, lease, _) = call(&app, "POST", "/$/jobs/d/claim", None, None).await;
+    assert_eq!(s, StatusCode::OK, "{lease}");
+    assert_eq!(lease["run"], j["run"]);
+    (st, app, lease)
+}
+
+#[tokio::test]
+async fn restart_interrupts_a_live_lease_once_and_fences_the_old_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let submission = json!({"definition":"collect", "idempotencyKey":"first", "payload":{}});
+    let lease = {
+        let (_st, _app, lease) = leased_run(&dir, &submission).await;
+        lease
+    };
+    let path = format!("/$/jobs/d/{}", lease["run"].as_str().unwrap());
+    let (st, app) = reopen(&dir);
+    // The first lease operation installs the new boot epoch. No expiry timer is needed.
+    let token = lease["token"].as_str().unwrap();
+    let (s, j, _) = call(&app, "POST", &format!("{path}/renew"), Some(token), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "lease-lost");
+    let (_, interrupted, _) = call(&app, "GET", &path, None, None).await;
+    assert_eq!(interrupted["state"], "retry-wait", "{interrupted}");
+    assert_eq!(interrupted["attempt"]["state"], "interrupted");
+    assert_eq!(
+        interrupted["version"],
+        lease["version"].as_u64().unwrap() + 1
+    );
+    let (s, cancelled, _) = call(&app, "POST", &format!("{path}/cancel"), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["state"], "cancelled");
+    drop((app, st));
+
+    let (_st, app) = reopen(&dir);
+    let next = json!({"definition":"collect", "idempotencyKey":"next", "payload":{}});
+    let (s, receipt, _) = call(&app, "POST", "/$/jobs/d", None, Some(next)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{receipt}");
+    let (s, claim, _) = call(&app, "POST", "/$/jobs/d/claim", None, None).await;
+    assert_eq!(s, StatusCode::OK, "{claim}");
+    assert_eq!(claim["run"], receipt["run"]);
+    let next = format!("/$/jobs/d/{}/cancel", claim["run"].as_str().unwrap());
+    assert_eq!(
+        call(&app, "POST", &next, None, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(call(&app, "GET", &path, None, None).await.1, cancelled);
+}
+
+#[tokio::test]
+async fn replay_cancel_inspect_and_publish_agree_on_one_durable_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let submission = json!({"definition":"collect", "idempotencyKey":"race", "payload":{}});
+    let (st, app, lease) = leased_run(&dir, &submission).await;
+    let run = lease["run"].as_str().unwrap();
+    let path = format!("/$/jobs/d/{run}");
+    let cancel = format!("{path}/cancel");
+    let publish = format!("{path}/publish");
+    let token = lease["token"].as_str().unwrap();
+    let output = json!({
+        "operation": uuid::Uuid::new_v4(),
+        "insert": ["<urn:s> <urn:p> <urn:o> <urn:g> ."]
+    });
+    // Each handler dispatches to the blocking pool. The order of the writers is free.
+    let (replay, first, second, read, write) = tokio::join!(
+        call(&app, "POST", "/$/jobs/d", None, Some(submission)),
+        call(&app, "POST", &cancel, None, None),
+        call(&app, "POST", &cancel, None, None),
+        call(&app, "GET", &path, None, None),
+        call(&app, "POST", &publish, Some(token), Some(output)),
+    );
+    assert_eq!(replay.0, StatusCode::OK, "{replay:?}");
+    assert_eq!(replay.1["run"], run);
+    assert_eq!(replay.1["replayed"], true);
+    let mut results = [first.0, second.0, write.0];
+    results.sort();
+    assert_eq!(
+        results,
+        [StatusCode::OK, StatusCode::CONFLICT, StatusCode::CONFLICT]
+    );
+    let published = write.0 == StatusCode::OK;
+    let (s, result, _) = call(&app, "GET", &path, None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        result["state"],
+        if published { "succeeded" } else { "cancelled" }
+    );
+    assert_eq!(result["version"], lease["version"].as_u64().unwrap() + 1);
+    assert_eq!(read.0, StatusCode::OK);
+    assert!(
+        read.1 == result || (read.1["state"] == "leased" && read.1["version"] == lease["version"])
+    );
+    drop((app, st));
+
+    let (st, app) = reopen(&dir);
+    let (_, list, _) = call(&app, "GET", "/$/jobs/d", None, None).await;
+    assert_eq!(list["runs"], json!([result]));
+    assert_eq!(
+        st.get("d")
+            .unwrap()
+            .dataset
+            .ask("ASK { GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> } }")
+            .unwrap(),
+        published
+    );
+}

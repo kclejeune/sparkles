@@ -149,3 +149,188 @@ async fn restart_removes_an_interrupted_backup() {
     );
     terminal(&app, &start(&app, BACKUP).await, "done").await;
 }
+
+const CLONE: &str = "/$/datasets/ds/clone?name=copy";
+const COMPACT: &str = "/$/compact/ds";
+
+#[tokio::test]
+async fn cancel_a_built_compaction_and_withdraw_a_queued_clone() {
+    let s = server_with_type(DbType::Persistent);
+    s.state.task_queue.set_max(1);
+    let ds = s.state.get("ds").unwrap();
+    let (ready, release) = pause(&s.state, "compact-built");
+    let compact = start(&s.app, COMPACT).await;
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let staged = files(ds.store.root().unwrap())
+        .into_iter()
+        .find(|dir| dir.join("compacting").is_file())
+        .expect("unpublished generation");
+    assert_eq!(get_json(&s.app, &compact).await["state"], "running");
+    let queued = start(&s.app, CLONE).await;
+    assert_eq!(get_json(&s.app, &queued).await["state"], "queued");
+    assert_eq!(s.state.task_queue.counts(), (1, 1));
+    assert_eq!(
+        send(&s.app, empty_req("POST", CLONE)).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send(&s.app, empty_req("DELETE", &queued)).await.status,
+        StatusCode::ACCEPTED
+    );
+    let withdrawn = terminal(&s.app, &queued, "cancelled").await;
+    assert_eq!(s.state.task_queue.counts(), (1, 0));
+    assert!(s.state.get("copy").is_none());
+
+    // Reusing the reservation must work even while the only worker is occupied.
+    let retry = start(&s.app, CLONE).await;
+    assert_ne!(retry, queued);
+    let cancel = send(&s.app, empty_req("DELETE", &compact)).await;
+    drop(release);
+    assert_eq!(cancel.status, StatusCode::ACCEPTED);
+    terminal(&s.app, &compact, "cancelled").await;
+    assert!(!staged.exists());
+    terminal(&s.app, &retry, "done").await;
+    assert_eq!(get_json(&s.app, &queued).await, withdrawn);
+    assert_eq!(
+        s.state.get("copy").unwrap().store.snapshot().len(),
+        ds.store.snapshot().len()
+    );
+    load_rdf(
+        &ds.store,
+        "<urn:new> <urn:p> 1 .",
+        oxrdfio::RdfFormat::Turtle,
+    );
+    terminal(&s.app, &start(&s.app, COMPACT).await, "done").await;
+    assert_eq!(s.state.task_queue.counts(), (0, 0));
+}
+
+#[tokio::test]
+async fn cancelled_clone_discards_staging_and_releases_the_catalog() {
+    let s = server_with_type(DbType::Persistent);
+    // Copy a real control keyspace so the hook runs after the generation is written.
+    let settings = r#"{"format":1,"profile":1,"enabled":true,"definitions":{}}"#;
+    let result = send(&s.app, json_req("PUT", "/$/jobs/ds/settings", settings)).await;
+    assert_eq!(result.status, StatusCode::OK, "{}", result.text());
+    let (ready, release) = pause(&s.state, "clone-control-copied");
+    let clone = start(&s.app, &format!("{CLONE}&jobs=copy")).await;
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let db = s.state.data_dir.join("databases");
+    let staged = files(&db)
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".clone-")
+        })
+        .unwrap();
+    assert!(staged.join("gen-0001").is_dir());
+    assert_eq!(get_json(&s.app, &clone).await["state"], "running");
+    let cancel = send(&s.app, empty_req("DELETE", &clone)).await;
+    drop(release);
+    assert_eq!(cancel.status, StatusCode::ACCEPTED);
+    terminal(&s.app, &clone, "cancelled").await;
+    assert!(!staged.exists() && !db.join("copy").exists());
+    assert!(s.state.get("copy").is_none());
+    terminal(&s.app, &start(&s.app, CLONE).await, "done").await;
+    drop((s.app, s.state));
+    let reopened = open_app_state(s._dir.path(), StoreOptions::default(), |_| {});
+    let copy = reopened.get("copy").unwrap();
+    load_rdf(
+        &copy.store,
+        "<urn:new> <urn:p> 1 .",
+        oxrdfio::RdfFormat::Turtle,
+    );
+}
+
+#[tokio::test]
+async fn disconnect_cancels_a_listed_upload_and_releases_the_writer() {
+    use sparkles_runtime::http::probe::{CURRENT, Gate, Probe, Release};
+
+    let s = server_with_type(DbType::Persistent);
+    let ds = s.state.get("ds").unwrap();
+    let head = ds.store.head_commit().seq;
+    let upload = || {
+        req(
+            "POST",
+            "/ds/upload",
+            Some("application/n-triples"),
+            "<urn:new> <urn:p> <urn:o> .\n",
+        )
+    };
+    let gate = Arc::new(Gate::default());
+    let probe = Probe {
+        blocking: Some(gate.clone()),
+        ..Default::default()
+    };
+    let mut request = Box::pin(CURRENT.scope(probe, send(&s.app, upload())));
+    tokio::select! {
+        _ = gate.entered.notified() => {}
+        r = &mut request => panic!("upload returned early: {}", r.text()),
+        _ = tokio::time::sleep(WAIT) => panic!("upload did not reach the worker"),
+    }
+    let release = Release(gate.clone());
+    // Only the listing timer needs to elapse. The spooled upload cannot commit yet.
+    tokio::time::pause();
+    let start = std::time::Instant::now();
+    while s.state.tasks.lock().is_empty() {
+        assert!(start.elapsed() < WAIT, "upload was never listed");
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    tokio::time::resume();
+    let list = get_json(&s.app, "/$/tasks").await;
+    assert_eq!(list[0]["kind"], "load");
+    assert_eq!(list[0]["state"], "running");
+    assert_eq!(list[0]["cancellable"], false);
+    let path = format!("/$/tasks/{}", list[0]["id"].as_str().unwrap());
+    // Uploads are cancelled by dropping the request, not by DELETE.
+    drop(request);
+    drop(release);
+    assert!(!gate.timed_out.load(std::sync::atomic::Ordering::Relaxed));
+    terminal(&s.app, &path, "cancelled").await;
+    assert_eq!(ds.store.head_commit().seq, head);
+    let r = send(&s.app, upload()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(ds.store.head_commit().seq, head + 1);
+}
+
+#[tokio::test]
+async fn withdrawing_an_unread_export_returns_its_only_slot() {
+    let s = server_with_type(DbType::Persistent);
+    s.state.exports.set_max(1);
+    let export = || empty_req("GET", "/$/export/ds");
+    let response = s.app.clone().oneshot(export()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let tasks = get_json(&s.app, "/$/tasks").await;
+    assert_eq!(tasks[0]["kind"], "export");
+    assert_eq!(tasks[0]["state"], "running");
+    let path = format!("/$/tasks/{}", tasks[0]["id"].as_str().unwrap());
+    assert_eq!(
+        send(&s.app, export()).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        send(&s.app, empty_req("DELETE", &path)).await.status,
+        StatusCode::ACCEPTED
+    );
+    terminal(&s.app, &path, "cancelled").await;
+    assert!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .is_err()
+    );
+    let free = || async {
+        tokio::time::timeout(WAIT, async {
+            while s.state.exports.running() != 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("export slot was not returned");
+    };
+    free().await;
+    let retry = send(&s.app, export()).await;
+    assert_eq!(retry.status, StatusCode::OK);
+    assert!(!retry.body.is_empty());
+    free().await;
+}
