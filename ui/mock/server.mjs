@@ -3117,10 +3117,19 @@ const server = http.createServer(async (req, res) => {
             const mode = String(p.get('mode') ?? 'auto');
             if (!['auto', 'link', 'rebuild'].includes(mode))
               return fail(res, 400, `mode must be auto, link or rebuild, not '${mode}'`);
+            const jobs = String(p.get('jobs') ?? 'drop');
+            if (!['copy', 'drop'].includes(jobs))
+              return fail(res, 400, `jobs must be copy or drop, not '${jobs}'`);
             // `graphs` from a JSON body, `graph` (repeatable) from the query string
             const graphs = Array.isArray(p.get('graphs'))
               ? p.get('graphs').map(String)
               : url.searchParams.getAll('graph');
+            if (jobs === 'copy' && (graphs.length || inferences === 'drop'))
+              return fail(
+                res,
+                400,
+                'a clone copies the job records only with every graph of the head of the main branch, the inferred one included',
+              );
             const keep = cloneGraphFilter(graphs);
             const task = startTask('clone', ds, () => {
               const started = Date.now();
@@ -3177,6 +3186,9 @@ const server = http.createServer(async (req, res) => {
                 graphs: names.size,
                 bytes: c.store.size * 48,
                 millis: Date.now() - started,
+                ...(jobs === 'copy'
+                  ? { jobs: { runs: 3, paused: 2, deliveries: 1, schedules: 1, skipped: 0 } }
+                  : {}),
               };
               return `cloned /${ds.name} at commit ${headCommit(ds).seq} (${c.store.size} quads) into /${target}`;
             });

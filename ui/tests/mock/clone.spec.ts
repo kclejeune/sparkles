@@ -80,3 +80,31 @@ test('a partial clone with no graphs says so while its group is closed', async (
   await expect(dialog.locator('summary')).not.toContainText('choose at least one graph');
   await expect(dialog.getByRole('button', { name: 'Clone', exact: true })).toBeEnabled();
 });
+
+test('a clone copies the job records on request and counts them', async ({ page }) => {
+  const dialog = await openClone(page, 'foaf');
+  await dialog.getByLabel('New name').fill('foaf-jobs');
+  const jobs = dialog.getByLabel('Copy job records');
+  await expect(jobs).not.toBeChecked();
+  await expect(dialog).toContainText('Unfinished work waits paused in the clone');
+  await jobs.check();
+  // the records match only a whole copy, and the choice comes back with it
+  await dialog.getByText('Graphs and index files').click();
+  await dialog.getByLabel('Only some').check();
+  await expect(jobs).toBeDisabled();
+  await expect(jobs).not.toBeChecked();
+  await dialog.getByLabel('All graphs').check();
+  await expect(jobs).toBeChecked();
+
+  const request = page.waitForRequest((r) => r.url().endsWith('/$/datasets/foaf/clone'));
+  await dialog.getByRole('button', { name: 'Clone', exact: true }).click();
+  expect((await request).postDataJSON()).toEqual({
+    name: 'foaf-jobs',
+    inferences: 'copy',
+    jobs: 'copy',
+  });
+  await expect(page.locator('.cloned')).toContainText(
+    'copied 3 job runs (2 paused), 1 delivery and 1 recurring job',
+    { timeout: 15_000 },
+  );
+});

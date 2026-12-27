@@ -48,7 +48,7 @@
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { useCommands, useProvider } from '$lib/launcher.svelte';
   import { branchProvider } from '$lib/palette.svelte';
-  import { cloneDetail, cloneMethodText, originSummary } from '$lib/clone';
+  import { cloneDetail, cloneResultText, originSummary } from '$lib/clone';
   import {
     batchProblem,
     patchProblem,
@@ -297,7 +297,7 @@
   let cloneOpen = $state(false);
   /** The last clone of this dataset that finished, for an "Open" link. */
   let cloned = $state<string | null>(null);
-  /** How that clone was made (from its task's detail), when the server says. */
+  /** How that clone was made and the job records it took (from its task's detail), when the server says. */
   let clonedHow = $state<string | null>(null);
   $effect(() => {
     void name;
@@ -2151,7 +2151,7 @@ ex:PersonShape a sh:NodeShape ;
                     toasts.push('info', `${t.kind} cancelled`, t.message);
                   else if (t.kind === 'clone' && t.target) {
                     const d = cloneDetail(t);
-                    clonedHow = d ? cloneMethodText(d) : null;
+                    clonedHow = d ? cloneResultText(d) : null;
                     toasts.push(
                       'success',
                       `Cloned into /${t.target}`,

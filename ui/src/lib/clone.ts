@@ -2,6 +2,8 @@
 // and how a finished clone task says the copy was made.
 
 import type { DatasetOrigin, Task } from './api';
+import { MAIN } from './branches';
+import { fmtCount } from './format';
 
 /** The graph reasoning writes its inferences to. */
 export const INFERRED_GRAPH = 'urn:x-sparkles:inferred';
@@ -19,6 +21,21 @@ export type CloneOptions = {
   mode?: CloneMode;
   /** Only these graphs: `default`, graph IRIs or IRI patterns with `*`. All when empty. */
   graphs?: string[];
+  /** Copy the job records, with their unfinished work paused. Only for administrators of the
+   *  source, and only with every graph of the head of the main branch. */
+  jobs?: boolean;
+};
+
+/** What a clone took of its source's job records. */
+export type ClonedJobs = {
+  /** Every run copied, and those of them that had not ended. */
+  runs: number;
+  paused: number;
+  deliveries: number;
+  /** Recurring jobs. */
+  schedules: number;
+  /** Runs of maintained analyses, which are not copied. */
+  skipped: number;
 };
 
 /** A finished clone task's `detail`. */
@@ -30,6 +47,8 @@ export type CloneDetail = {
   graphs: number;
   bytes: number;
   millis: number;
+  /** Present when the job records were asked for. */
+  jobs?: ClonedJobs;
 };
 
 /** The JSON body of a clone request. Defaults are left out, and `mode` is sent only for a
@@ -40,7 +59,47 @@ export function cloneBody(name: string, opts: CloneOptions = {}): Record<string,
   if (type !== 'persistent') body.type = type;
   if (type === 'persistent' && opts.mode && opts.mode !== 'auto') body.mode = opts.mode;
   if (opts.graphs?.length) body.graphs = opts.graphs;
+  if (opts.jobs) body.jobs = 'copy';
   return body;
+}
+
+/** Whether the dialog offers to copy the job records. They hold the payloads and principals
+ *  of every submitter, so only an administrator of the source may, and only main has them. */
+export function offersJobs(admin: boolean, branch?: string | null): boolean {
+  return admin && (!branch || branch === MAIN);
+}
+
+/** The choices of the Clone dialog. */
+export type CloneForm = {
+  type: CloneType;
+  mode: CloneMode;
+  /** The dialog shows the inferences choice, and it is on. */
+  hasInferences: boolean;
+  inferences: boolean;
+  partial: boolean;
+  chosen: string[];
+  typed: string;
+  /** The dialog shows the job records choice, and it is on. */
+  jobsOffered: boolean;
+  jobs: boolean;
+};
+
+/** Whether the form copies every graph, which the job records need to match the data. */
+export function copiesEverything(
+  f: Pick<CloneForm, 'hasInferences' | 'inferences' | 'partial'>,
+): boolean {
+  return !f.partial && (!f.hasInferences || f.inferences);
+}
+
+/** The options that the dialog's choices ask for. */
+export function formOptions(f: CloneForm): CloneOptions {
+  return {
+    type: f.type,
+    inferences: f.hasInferences && !f.inferences ? 'drop' : 'copy',
+    mode: f.mode,
+    graphs: f.partial ? selectedGraphs(f.chosen, f.typed, f.hasInferences && f.inferences) : [],
+    jobs: f.jobsOffered && f.jobs && copiesEverything(f),
+  };
 }
 
 /** Graph names typed one per line or separated by spaces, without blanks and repeats. */
@@ -85,4 +144,18 @@ export function cloneMethodText(d: Pick<CloneDetail, 'method' | 'rebuildReason'>
     default:
       return d.rebuildReason ? `rebuilt the index: ${d.rebuildReason}` : 'rebuilt the index';
   }
+}
+
+/** The job records a clone copied, in a few words. */
+export function clonedJobsText(j: ClonedJobs): string {
+  const runs =
+    fmtCount(j.runs, 'job run') + (j.paused ? ` (${fmtCount(j.paused, 'paused', 'paused')})` : '');
+  const text = `copied ${runs}, ${fmtCount(j.deliveries, 'delivery', 'deliveries')} and ${fmtCount(j.schedules, 'recurring job')}`;
+  return j.skipped ? `${text}, and left out ${fmtCount(j.skipped, 'analysis run')}` : text;
+}
+
+/** What a finished clone did: how the copy was made, and the job records it took. */
+export function cloneResultText(d: Pick<CloneDetail, 'method' | 'rebuildReason' | 'jobs'>): string {
+  const how = cloneMethodText(d);
+  return d.jobs ? `${how}; ${clonedJobsText(d.jobs)}` : how;
 }

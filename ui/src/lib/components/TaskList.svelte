@@ -5,7 +5,7 @@
   import { toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { cancelTask } from '$lib/backups';
-  import { cloneDetail, cloneMethodText } from '$lib/clone';
+  import { cloneDetail, cloneResultText } from '$lib/clone';
   import { fmtRelative, fmtRemaining } from '$lib/format';
   import { mayCancelSource } from '$lib/source-tasks.svelte';
   import { isSourceTask } from '$lib/sources';
@@ -182,7 +182,7 @@
           {:else}
             {@const how = t.state === 'done' ? cloneDetail(t) : null}
             {t.message ?? t.state}
-            {#if how}<span class="faint">({cloneMethodText(how)})</span>{/if}
+            {#if how}<span class="faint">({cloneResultText(how)})</span>{/if}
           {/if}
         </span>
         {#if mayCancel(t)}

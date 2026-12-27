@@ -2,7 +2,15 @@
   import * as api from '$lib/api';
   import { onBranch } from '$lib/branches';
   import { app, toasts } from '$lib/app.svelte';
-  import { INFERRED_GRAPH, selectedGraphs, type CloneMode, type CloneType } from '$lib/clone';
+  import { auth } from '$lib/auth.svelte';
+  import {
+    INFERRED_GRAPH,
+    copiesEverything,
+    formOptions,
+    offersJobs,
+    type CloneMode,
+    type CloneType,
+  } from '$lib/clone';
   import { fmtInt } from '$lib/format';
   import Modal from './Modal.svelte';
 
@@ -25,6 +33,7 @@
     onstarted?: (t: api.Task) => void;
   } = $props();
 
+  const uid = $props.id();
   let name = $state('');
   let inferences = $state(true);
   let type = $state<CloneType>('persistent');
@@ -33,6 +42,7 @@
   let advanced = $state(false);
   let chosen = $state<string[]>([]);
   let typed = $state('');
+  let jobs = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
 
@@ -46,6 +56,7 @@
       advanced = false;
       chosen = [];
       typed = '';
+      jobs = false;
       error = null;
     }
   });
@@ -59,10 +70,22 @@
       .map((g) => ({ name: g.name ?? 'default', quads: g.quads }))
       .filter((g) => g.name !== INFERRED_GRAPH),
   );
-  const picked = $derived(
-    partial ? selectedGraphs(chosen, typed, hasInferences && inferences) : [],
+  const jobsOffered = $derived(offersJobs(auth.can(source, 'admin'), branch));
+  const everything = $derived(copiesEverything({ hasInferences, inferences, partial }));
+  const options = $derived(
+    formOptions({
+      type,
+      mode,
+      hasInferences,
+      inferences,
+      partial,
+      chosen,
+      typed,
+      jobsOffered,
+      jobs,
+    }),
   );
-  const noGraphs = $derived(partial && picked.length === 0);
+  const noGraphs = $derived(partial && !options.graphs?.length);
 
   async function submit(e: Event) {
     e.preventDefault();
@@ -70,12 +93,7 @@
     busy = true;
     error = null;
     try {
-      const t = await api.cloneDataset(onBranch(source, branch), name, {
-        type,
-        inferences: hasInferences && !inferences ? 'drop' : 'copy',
-        mode,
-        graphs: picked,
-      });
+      const t = await api.cloneDataset(onBranch(source, branch), name, options);
       toasts.push('info', `Cloning into ${name}`, t?.id ? `Task ${t.id}` : undefined);
       onstarted?.(t);
       open = false;
@@ -128,6 +146,23 @@
         <input type="checkbox" bind:checked={inferences} /> Include inferences
         <span class="faint">(the inferred graph and the reasoning status)</span>
       </label>
+    {/if}
+    {#if jobsOffered}
+      <div class="jobs">
+        <label class="check">
+          <input
+            type="checkbox"
+            bind:checked={() => jobs && everything, (on) => (jobs = on)}
+            disabled={!everything}
+            aria-describedby="{uid}-jobs"
+          /> Copy job records
+        </label>
+        <span class="hint" id="{uid}-jobs"
+          >{everything
+            ? 'Copies the runs, deliveries and recurring jobs under new ids. Unfinished work waits paused in the clone until an administrator resumes it, and the source keeps its own work. Resumed work can repeat requests that the source also makes.'
+            : 'Job records can be copied only with every graph, inferences included.'}</span
+        >
+      </div>
     {/if}
     <details class="disclosure" bind:open={advanced}>
       <summary
@@ -223,6 +258,10 @@
     align-items: center;
     gap: 6px;
     font-size: var(--fs-sm);
+  }
+  .jobs {
+    display: grid;
+    gap: 4px;
   }
   .check input {
     margin: 0;
