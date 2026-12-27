@@ -630,6 +630,9 @@ impl PatternCollector {
             let mut o: Vec<u32> = (0..sets.len() as u32)
                 .filter(|&i| counts[i as usize] > 0)
                 .collect();
+            if o.is_empty() {
+                continue;
+            }
             o.sort_unstable_by(|&a, &b| {
                 counts[b as usize]
                     .cmp(&counts[a as usize])
@@ -667,6 +670,11 @@ impl PatternCollector {
                         Ok(())
                     }),
                     subjects: Box::new(move |f| {
+                        // Keep the empty table in the file, but skip a second
+                        // traversal of every subject in a single-scope load.
+                        if order.is_empty() {
+                            return Ok(());
+                        }
                         read_run(run_path, entries, |s, codes| match codes[t] {
                             0 => Ok(()),
                             c => f(s, renumber[(c - 1) as usize]),
@@ -2043,6 +2051,23 @@ mod tests {
         let mut out = Vec::new();
         current_predicates(&snap, Scope::Default, s, &mut out).unwrap();
         assert_eq!(out.len(), 100);
+    }
+
+    #[test]
+    fn single_scope_patterns_keep_the_empty_table() {
+        for graph in [dg(), 77] {
+            let (dir, info) = build(&[[1, 10, 1, graph], [2, 10, 1, graph]], DEFAULT_BUDGET);
+            let file = PatternFile::open(dir.path()).unwrap().unwrap();
+            file.verify_checksum().unwrap();
+            for scope in Scope::ALL {
+                let table = file.table(scope).unwrap();
+                let present = u64::from(scope.accepts(graph));
+                assert_eq!(table.patterns(), present);
+                assert_eq!(table.subjects(), 2 * present);
+                assert_eq!(info.subjects[scope.index()], table.subjects());
+                assert_eq!(table.cursor().seek(1).unwrap(), (present == 1).then_some(0));
+            }
+        }
     }
 
     #[test]
