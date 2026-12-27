@@ -1932,18 +1932,16 @@ impl Builder {
         let mut rest = buf.as_mut_slice();
         for b in chunk {
             let (part, r) = rest.split_at_mut(b.quads as usize);
-            parts.push(part);
+            parts.push((b.quads, (b, part)));
             rest = r;
         }
-        let group_len = chunk.len().div_ceil(self.memory.remappers).max(1);
-        chunk
-            .par_chunks(group_len)
-            .zip(parts.par_chunks_mut(group_len))
-            .try_for_each(|(group, parts)| -> Result<()> {
+        remap_groups(parts, self.memory.remappers)
+            .into_par_iter()
+            .try_for_each(|(_, group)| -> Result<()> {
                 let mut block = Vec::new();
                 let mut decoder = codec::BlockDecoder::new()?;
                 let mut since_check = 0;
-                for (b, out) in group.iter().zip(parts) {
+                for (b, out) in group {
                     let qp = self.tmp.path().join(format!("b{}.q", b.id));
                     let bad = || Error::Corrupt(format!("batch file {}", qp.display()));
                     let (mut map, _lease) =
@@ -2447,6 +2445,23 @@ type Built = (
     u64,
     Vec<crate::format6::Range>,
 );
+
+/// Adjacent batches often end at the same document boundary, leaving
+/// groups of full batches alongside groups of tiny tails. Assign larger
+/// batches first to the lightest remapper. Each still owns one decoder
+/// and one rank map at a time, and its output slices stay in input order.
+fn remap_groups<T>(mut batches: Vec<(u64, T)>, workers: usize) -> Vec<(u64, Vec<T>)> {
+    let mut groups: Vec<_> = (0..workers.min(batches.len()))
+        .map(|_| (0u64, Vec::new()))
+        .collect();
+    batches.sort_unstable_by_key(|(rows, _)| Reverse(*rows));
+    for (rows, batch) in batches {
+        let (load, group) = groups.iter_mut().min_by_key(|(n, _)| *n).unwrap();
+        *load += rows;
+        group.push(batch);
+    }
+    groups
+}
 
 fn debug_start() -> Option<Instant> {
     tracing::enabled!(target: "sparkles::builder", tracing::Level::DEBUG).then(Instant::now)
@@ -3247,6 +3262,26 @@ mod tests {
     use super::*;
     use crate::index::{BlockCache, PermIndex};
     use crate::io::{RdfFormat, Source};
+
+    #[test]
+    fn document_tails_are_balanced_across_bounded_remappers() {
+        let parts = vec![
+            (10, 'a'),
+            (11, 'b'),
+            (12, 'c'),
+            (1, 'd'),
+            (2, 'e'),
+            (3, 'f'),
+        ];
+        let groups = remap_groups(parts, 3);
+        assert_eq!(groups.len(), 3);
+        assert!(groups.iter().all(|(n, _)| *n == 13));
+        let mut ids = groups.into_iter().flat_map(|(_, g)| g).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, ['a', 'b', 'c', 'd', 'e', 'f']);
+        assert!(remap_groups::<()>(vec![], 3).is_empty());
+        assert_eq!(remap_groups(vec![(1, ())], 3).len(), 1);
+    }
 
     #[test]
     fn metadata_is_admitted_at_its_exact_encoded_length() {
