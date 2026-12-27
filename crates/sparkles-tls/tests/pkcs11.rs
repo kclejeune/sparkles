@@ -257,16 +257,19 @@ fn provision(dir: &Path, module: &Path) -> String {
         c.arg("--module").arg(module);
         c
     };
-    run(Command::new("softhsm2-util").args([
-        "--init-token",
-        "--free",
-        "--label",
-        "cards",
-        "--so-pin",
-        "12345678",
-        "--pin",
-        PIN,
-    ]));
+    let init = |label: &str| {
+        run(Command::new("softhsm2-util").args([
+            "--init-token",
+            "--free",
+            "--label",
+            label,
+            "--so-pin",
+            "12345678",
+            "--pin",
+            PIN,
+        ]))
+    };
+    init("cards");
     let slots = Command::new("softhsm2-util")
         .arg("--show-slots")
         .output()
@@ -278,18 +281,21 @@ fn provision(dir: &Path, module: &Path) -> String {
         .map(str::trim)
         .find(|s| !s.is_empty())
         .expect("initialized token serial");
+    init("solo");
     p384(dir);
-    for (id, name, pem) in [
-        ("01", "card", data("card.pem")),
-        ("02", "rsa3072", data("rsa3072.pem")),
-        ("03", "p384", dir.join("p384.pem")),
-        ("04", "orphan", data("software.pem")),
+    for (token, id, name, pem) in [
+        ("cards", "01", "card", data("card.pem")),
+        ("cards", "02", "rsa3072", data("rsa3072.pem")),
+        ("cards", "03", "p384", dir.join("p384.pem")),
+        ("cards", "04", "orphan", data("software.pem")),
+        ("solo", "01", "card", data("card.pem")),
+        ("solo", "04", "orphan", data("software.pem")),
     ] {
         let write = |kind: &str, label: &str, bytes: &[u8]| {
             let der = dir.join("object.der");
             std::fs::write(&der, bytes).unwrap();
             run(tool()
-                .args(["--token-label", "cards", "--login", "--pin", PIN])
+                .args(["--token-label", token, "--login", "--pin", PIN])
                 .args([
                     "--id",
                     id,
@@ -334,7 +340,7 @@ fn handshakes(dir: &Path, module: &Path, serial: &str) {
         &issuer,
         &data("card.pem"),
     );
-    let mut rsa = options("pkcs11:object=rsa3072;type=cert", PIN);
+    let mut rsa = options("pkcs11:token=cards;object=rsa3072;type=cert", PIN);
     for scheme in [
         SignatureScheme::RSA_PSS_SHA256,
         SignatureScheme::RSA_PSS_SHA384,
@@ -369,7 +375,7 @@ fn handshakes(dir: &Path, module: &Path, serial: &str) {
         &dir.join("p384.pem"),
     );
     ec.pkcs11_module = Some(module.to_owned());
-    ec.pkcs11_uri = Some("pkcs11:id=%01?pin-value=12345%36".into());
+    ec.pkcs11_uri = Some("pkcs11:token=cards;id=%01?pin-value=12345%36".into());
     connect(
         &ec,
         SignatureScheme::ECDSA_NISTP256_SHA256,
@@ -378,11 +384,15 @@ fn handshakes(dir: &Path, module: &Path, serial: &str) {
     );
     for (uri, expected) in [
         ("pkcs11:token=cards", "rsa3072"),
+        ("pkcs11:token=cards;type=private", "several private keys"),
         ("pkcs11:token=other", "no token matches"),
         ("pkcs11:serial=wrong", "no token matches"),
-        ("pkcs11:object=card;id=%02", "no certificate"),
-        ("pkcs11:id=%04", "no private key"),
-        ("pkcs11:object=card;type=private", "no private key"),
+        ("pkcs11:token=cards;object=card;id=%02", "no certificate"),
+        ("pkcs11:token=cards;id=%04", "no private key"),
+        (
+            "pkcs11:token=cards;object=card;type=private",
+            "no private key",
+        ),
         ("pkcs11:?module-path=/other", "conflicts"),
     ] {
         let e = options(uri, PIN).load().unwrap_err();
@@ -393,7 +403,24 @@ fn handshakes(dir: &Path, module: &Path, serial: &str) {
         .unwrap_err();
     assert!(wrong.to_string().contains("PIN is wrong"), "{wrong}");
     assert!(!wrong.to_string().contains("000000"));
-    println!("verified token, object and PIN errors");
+    let second = options("pkcs11:token=cards;id=%02", "000000")
+        .load()
+        .unwrap_err();
+    assert!(
+        second.to_string().contains("previous PIN failure"),
+        "{second}"
+    );
+    println!("verified token, object and PIN errors across independent clients");
+
+    // A different token has one key but two certificates. Only the key's
+    // certificate should be considered, even without an object label or id.
+    connect(
+        &options("pkcs11:token=solo;type=private", PIN),
+        SignatureScheme::ECDSA_NISTP256_SHA256,
+        &issuer,
+        &data("card.pem"),
+    );
+    println!("verified private key selection without an object label");
 }
 
 #[test]

@@ -52,6 +52,7 @@ pub const CKR_DEVICE_REMOVED: Rv = 0x32;
 pub const CKR_MECHANISM_INVALID: Rv = 0x70;
 pub const CKR_MECHANISM_PARAM_INVALID: Rv = 0x71;
 pub const CKR_PIN_INCORRECT: Rv = 0xa0;
+pub const CKR_PIN_INVALID: Rv = 0xa1;
 pub const CKR_PIN_LEN_RANGE: Rv = 0xa2;
 pub const CKR_PIN_LOCKED: Rv = 0xa4;
 pub const CKR_SESSION_HANDLE_INVALID: Rv = 0xb3;

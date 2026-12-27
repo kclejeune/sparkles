@@ -8,6 +8,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::io;
@@ -70,10 +71,11 @@ pub fn open(
             )));
         }
     };
-    let session = module.session(slot)?;
+    let session = module.session(slot, &info)?;
     // A private key and its certificate can have different labels. Only their
-    // CKA_ID is shared. Look up a private label after login.
-    let (cert, key, pin) = if uri.private && uri.object.is_some() {
+    // CKA_ID is shared. Even without a label, type=private selects a key
+    // first so unrelated certificates cannot make the choice ambiguous.
+    let (cert, key, pin) = if uri.private {
         let pin = session.login(&info, pin, prompt)?;
         let key = session.private_key(uri.id.as_deref(), uri.object.as_deref())?;
         let id = session.object_id(key)?;
@@ -227,7 +229,7 @@ impl Module {
         Ok(info)
     }
 
-    fn session(self, slot: Slot) -> io::Result<OpenSession> {
+    fn session(self, slot: Slot, info: &TokenInfo) -> io::Result<OpenSession> {
         function(self.0.close_session)?;
         let mut handle = 0;
         check(
@@ -246,13 +248,52 @@ impl Module {
         Ok(OpenSession {
             module: self,
             handle,
+            token: TokenId::new(self, slot, info),
         })
+    }
+}
+
+/// A slot can hold different cards over the life of a process. Match the
+/// token selected at discovery before sending a PIN to the slot again.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TokenId {
+    module: usize,
+    slot: Slot,
+    manufacturer: [u8; 32],
+    model: [u8; 16],
+    serial: [u8; 16],
+    label: [u8; 32],
+}
+
+impl TokenId {
+    fn new(module: Module, slot: Slot, info: &TokenInfo) -> Self {
+        Self {
+            module: std::ptr::from_ref(module.0).addr(),
+            slot,
+            manufacturer: info.manufacturer,
+            model: info.model,
+            serial: info.serial,
+            label: info.label,
+        }
+    }
+
+    /// Keep the rejection across session closes without retaining the failed
+    /// PIN or its hash. Never hold the registry lock across a module call.
+    fn pin_failed(self) -> Arc<Mutex<bool>> {
+        static FAILURES: Mutex<BTreeMap<TokenId, Arc<Mutex<bool>>>> = Mutex::new(BTreeMap::new());
+        FAILURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(self)
+            .or_default()
+            .clone()
     }
 }
 
 struct OpenSession {
     module: Module,
     handle: Session,
+    token: TokenId,
 }
 
 impl Drop for OpenSession {
@@ -322,10 +363,10 @@ impl OpenSession {
         template.extend(label.as_mut().map(|l| bytes(CKA_LABEL, l)));
         template.extend(id.as_mut().map(|i| bytes(CKA_ID, i)));
         match self.find(&mut template)?[..] {
-            [] => Err(error("the token has no private key for the certificate")),
+            [] => Err(error("the token has no private key matching the selection")),
             [one] => Ok(one),
             _ => Err(error(
-                "the token has several private keys for the certificate",
+                "the token has several private keys matching the selection, so the URI must name one by its id or object",
             )),
         }
     }
@@ -422,7 +463,7 @@ impl OpenSession {
         if info.flags & CKF_PROTECTED_AUTHENTICATION_PATH != 0 {
             // The reader has its own keypad, including for per-signature logins.
             if required {
-                self.authenticate(CKU_USER, None)?;
+                self.authenticate(CKU_USER, None, false)?;
             }
             return Ok(None);
         }
@@ -452,15 +493,48 @@ impl OpenSession {
             return Err(error("the PIN is empty"));
         }
         if required {
-            self.authenticate(CKU_USER, Some(&pin))?;
+            // Only a prompt with the explicit last-try warning may use that try.
+            self.authenticate(CKU_USER, Some(&pin), last)?;
         }
         Ok(Some(pin))
     }
 
-    fn authenticate(&self, user: Ulong, pin: Option<&str>) -> io::Result<()> {
+    fn authenticate(&self, user: Ulong, pin: Option<&str>, warned: bool) -> io::Result<()> {
+        // Independent clients and context-specific logins share the token's
+        // retry counter. Serialize the flag refresh, login and failure record.
+        let failed = self.token.pin_failed();
+        let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+        if *failed {
+            return Err(error(
+                "a previous PIN failure disabled logins to this token in this process",
+            ));
+        }
+        let info = self.module.token(self.token.slot)?;
+        if TokenId::new(self.module, self.token.slot, &info) != self.token
+            || info.flags & CKF_TOKEN_INITIALIZED == 0
+            || (info.flags & CKF_PROTECTED_AUTHENTICATION_PATH != 0) != pin.is_none()
+        {
+            return Err(error(
+                "the token or its authentication path changed before login",
+            ));
+        }
+        if info.flags & CKF_USER_PIN_LOCKED != 0 {
+            return Err(error("the PIN is locked"));
+        }
+        if pin.is_some() && !warned && info.flags & CKF_USER_PIN_FINAL_TRY != 0 {
+            return Err(error(
+                "one wrong PIN would lock the token, so automatic login stopped",
+            ));
+        }
         let (p, len) = pin.map_or((null(), 0), |p| (p.as_ptr(), p.len() as Ulong));
         // SAFETY: `p` is valid for `len` bytes, or null for a token with its own keypad.
         let rv = unsafe { function(self.module.0.login)?(self.handle, user, p, len) };
+        if matches!(
+            rv,
+            CKR_PIN_INCORRECT | CKR_PIN_INVALID | CKR_PIN_LEN_RANGE | CKR_PIN_LOCKED
+        ) {
+            *failed = true;
+        }
         if user == CKU_USER && rv == CKR_USER_ALREADY_LOGGED_IN {
             return Ok(());
         }
@@ -469,7 +543,11 @@ impl OpenSession {
 
     fn sign(&self, key: &Token, data: &[u8]) -> io::Result<Vec<u8>> {
         if key.always_authenticate {
-            self.authenticate(CKU_CONTEXT_SPECIFIC, key.pin.as_deref().map(String::as_str))?;
+            self.authenticate(
+                CKU_CONTEXT_SPECIFIC,
+                key.pin.as_deref().map(String::as_str),
+                false,
+            )?;
         }
         // enough for RSA keys of 8192 bits
         let mut signature = vec![0u8; 1024];
@@ -715,7 +793,7 @@ fn size(n: Ulong, max: usize) -> io::Result<usize> {
 fn check(rv: Rv, call: &str) -> io::Result<()> {
     let known = match rv {
         CKR_OK => return Ok(()),
-        CKR_PIN_INCORRECT | CKR_PIN_LEN_RANGE => "the PIN is wrong",
+        CKR_PIN_INCORRECT | CKR_PIN_INVALID | CKR_PIN_LEN_RANGE => "the PIN is wrong",
         CKR_PIN_LOCKED => "the PIN is locked",
         CKR_CANT_LOCK => "the PKCS#11 module cannot be used from several threads",
         CKR_CRYPTOKI_ALREADY_INITIALIZED => {
@@ -778,6 +856,14 @@ mod tests {
         Box::leak(Box::new(unsafe { std::mem::zeroed() }))
     }
 
+    fn session(module: Module, handle: Session) -> OpenSession {
+        OpenSession {
+            module,
+            handle,
+            token: TokenId::new(module, 0, &TokenInfo::default()),
+        }
+    }
+
     fn module(initialize: unsafe extern "C" fn(*mut c_void) -> Rv) -> Module {
         let list = functions();
         list.initialize = Some(initialize);
@@ -786,10 +872,7 @@ mod tests {
 
     #[test]
     fn a_configured_pin_never_uses_the_last_try() {
-        let session = OpenSession {
-            module: Module(functions()),
-            handle: 1,
-        };
+        let session = session(Module(functions()), 1);
         for (flags, reason) in [
             (CKF_USER_PIN_LOCKED, "locked"),
             (CKF_USER_PIN_FINAL_TRY, "one wrong PIN"),
@@ -813,6 +896,37 @@ mod tests {
     }
 
     #[test]
+    fn automatic_logins_refresh_retry_flags_even_for_a_cached_pin() {
+        unsafe extern "C" fn final_try(_: Slot, info: *mut TokenInfo) -> Rv {
+            // SAFETY: C_GetTokenInfo receives one writable token info structure.
+            unsafe {
+                (*info).flags = CKF_TOKEN_INITIALIZED | CKF_LOGIN_REQUIRED | CKF_USER_PIN_FINAL_TRY
+            };
+            CKR_OK
+        }
+        let list = functions();
+        list.get_token_info = Some(final_try);
+        let session = session(Module(list), 1);
+        // Discovery reported no retry warning. Another login consumed a try.
+        let initial = TokenInfo {
+            flags: CKF_TOKEN_INITIALIZED | CKF_LOGIN_REQUIRED,
+            ..TokenInfo::default()
+        };
+        let e = session
+            .login(&initial, Some(Zeroizing::new("123456".into())), None)
+            .unwrap_err();
+        assert!(e.to_string().contains("one wrong PIN"), "{e}");
+        let key = Token {
+            session,
+            key: 2,
+            pin: Some(Zeroizing::new("123456".into())),
+            always_authenticate: true,
+        };
+        let e = key.session.sign(&key, b"message").unwrap_err();
+        assert!(e.to_string().contains("one wrong PIN"), "{e}");
+    }
+
+    #[test]
     fn a_module_cannot_increase_the_attribute_length_on_success() {
         unsafe extern "C" fn grow(_: Session, _: Object, a: *mut sys::Attribute, _: Ulong) -> Rv {
             // SAFETY: attribute supplies a single initialized attribute on each call.
@@ -821,10 +935,7 @@ mod tests {
         }
         let list = functions();
         list.get_attribute_value = Some(grow);
-        let session = OpenSession {
-            module: Module(list),
-            handle: 1,
-        };
+        let session = session(Module(list), 1);
         assert!(session.attribute(1, CKA_ID).is_err());
         assert!(session.always_authenticate(1).is_err());
         assert!(size(Ulong::MAX, MAX_VALUE).is_err());
@@ -850,13 +961,17 @@ mod tests {
         }
         let incomplete = functions();
         incomplete.open_session = Some(open);
-        assert!(Module(incomplete).session(0).is_err());
+        assert!(
+            Module(incomplete)
+                .session(0, &TokenInfo::default())
+                .is_err()
+        );
         let list = functions();
         list.open_session = Some(open);
         list.close_session = Some(close);
         assert!(
             Module(list)
-                .session(0)
+                .session(0, &TokenInfo::default())
                 .unwrap()
                 .certificate(None, None)
                 .is_err()
@@ -865,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_per_signature_login_disables_the_session() {
+    fn a_failed_per_signature_login_blocks_other_sessions_on_the_same_token() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn init(_: Session, _: *mut Mechanism, _: Object) -> Rv {
             CKR_OK
@@ -876,21 +991,26 @@ mod tests {
             }
             CKR_PIN_INCORRECT
         }
+        unsafe extern "C" fn token(_: Slot, info: *mut TokenInfo) -> Rv {
+            // SAFETY: C_GetTokenInfo receives a writable token info structure.
+            unsafe { (*info).flags = CKF_TOKEN_INITIALIZED | CKF_LOGIN_REQUIRED };
+            CKR_OK
+        }
         let list = functions();
+        list.get_token_info = Some(token);
         list.sign_init = Some(init);
         list.login = Some(login);
-        let signer = TokenSigner {
+        let signer = |handle| TokenSigner {
             scheme: SignatureScheme::ECDSA_NISTP256_SHA256,
             token: Arc::new(Mutex::new(Some(Token {
-                session: OpenSession {
-                    module: Module(list),
-                    handle: 1,
-                },
+                session: session(Module(list), handle),
                 key: 2,
                 pin: Some(Zeroizing::new("123456".into())),
                 always_authenticate: true,
             }))),
         };
+        let other = signer(2);
+        let signer = signer(1);
         assert!(
             signer
                 .sign(b"first")
@@ -905,6 +1025,8 @@ mod tests {
                 .to_string()
                 .contains("closed")
         );
+        let e = other.sign(b"independent session").unwrap_err();
+        assert!(e.to_string().contains("previous PIN failure"), "{e}");
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 

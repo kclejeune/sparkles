@@ -307,9 +307,10 @@ be left out when one token is present with one certificate. Otherwise the error
 lists the candidates. The attributes `token`, `manufacturer`, `model`, `serial`,
 `slot-id`, `object`, `id` and `type` select, and the query takes `module-path`,
 `pin-source` and `pin-value`. Any other attribute is an error. The `object` label
-names the certificate by default or with `type=cert`. With `type=private` it names
-the key. The two objects must share an `id`. A `module-path` must agree with an
-explicit module path.
+names the certificate by default or with `type=cert`. With `type=private`, the client
+selects the key first and finds the certificate with the same `id`. The `object`
+label then names the key and can be omitted when only one key matches. A
+`module-path` must agree with an explicit module path.
 
 | Flag | Environment variable |
 |---|---|
@@ -321,8 +322,14 @@ explicit module path.
 
 The command asks for the PIN on the terminal. Without a terminal, the PIN comes from
 `SPARKLES_TLS_PKCS11_PIN` or from the file that `pin-source` names. A `pin-value` in the
-URI works but is visible in the process list. A wrong PIN is not tried again, because a
-card locks after a few failures.
+URI works but is visible in the process list.
+
+When a token rejects a PIN, Sparkles stops further PIN logins to that token in the
+same process, including from other clients. Before each automatic login, Sparkles
+checks the token's retry flags and stops if the token reports a locked PIN or a
+single attempt left. [PKCS#11](https://docs.oasis-open.org/pkcs11/pkcs11-base/v2.40/os/pkcs11-base-v2.40-os.html)
+allows tokens to withhold the last-attempt warning in `CK_TOKEN_INFO`. Check the PIN
+before starting another process because a card can lock after a few failures.
 
 Only the holder's own certificate is sent from a card, without the CA that issued it. The
 server's `--tls-client-ca` bundle therefore has to contain the issuing CAs, and not just
