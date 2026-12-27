@@ -155,7 +155,7 @@ main() {
       node:fmt:check | node:client:check) prep+=(node:install) ;;
       node:test:common) prep+=(node:build:common) ;;
       node:test:client) prep+=(node:build:client ui:build) ;;
-      node:test:engine) prep+=(node:build:engine) ;;
+      node:test:engine) prep+=(node:build:engine node:native) ;;
     esac
   done
   mapfile -t prep < <(printf '%s\n' "${prep[@]}" | sort -u | sed '/^$/d')

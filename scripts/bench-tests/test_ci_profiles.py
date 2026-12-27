@@ -128,6 +128,12 @@ class CiProfiles(unittest.TestCase):
                 self.assertEqual(len(tasks), len(FAST_TASKS))
                 self.assertIn("exit 29", result.stdout)
 
+    def test_failed_native_staging_blocks_engine_tests(self):
+        result, tasks, lines = self.run_profile("node:test:engine", failing="node:native")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(tasks, [])
+        self.assertIn("node:build:engine ::: node:native", lines[0])
+
     def test_explicit_feature_task_still_runs_and_failure_propagates(self):
         result, tasks, _ = self.run_profile("test:features", failing="test:features")
         self.assertEqual(result.returncode, 1, result.stderr)

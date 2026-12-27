@@ -16,6 +16,8 @@ spec.loader.exec_module(cc)
 # name: (directory, workspace dependencies)
 PACKAGES = {
     "sparkles-core": ("crates/sparkles-core", set()),
+    "sparkles-runtime": ("crates/sparkles-runtime", set()),
+    "sparkles-openapi": ("crates/sparkles-openapi", set()),
     "sparkles-fmt": ("crates/sparkles-fmt", set()),
     "sparkles-shacl": ("crates/sparkles-shacl", {"sparkles-core"}),
     "sparkles-client": ("crates/sparkles-client", set()),
@@ -167,7 +169,14 @@ class ChangedCrates(unittest.TestCase):
         self.assertEqual(self.choose("website/src/lib/docs-source.ts", "website/package.json"), "none")
 
     def test_files_read_from_outside_the_crates(self):
-        self.assertEqual(self.choose("docs/openapi.json"), ["sparkles", "sparkles-client", "sparkles-server"])
+        self.assertEqual(
+            self.choose("docs/openapi.json"),
+            ["sparkles", "sparkles-client", "sparkles-openapi", "sparkles-server"],
+        )
+        self.assertEqual(
+            self.choose("ui/src/lib/provider-presets.json"),
+            ["sparkles-fmt-wasm", "sparkles-runtime", "sparkles-server"],
+        )
         self.assertEqual(self.choose("ui/src/lib/x.svelte"), ["sparkles-fmt-wasm", "sparkles-server"])
 
     def test_binding_sources_that_the_parity_test_reads(self):

@@ -259,18 +259,14 @@ tools = { "github:wasm-bindgen/wasm-bindgen" = "0.2.130" }
 run = "mbx sparkles-task -- scripts/build-fmt-wasm.sh"
 cache = { enabled = false }
 
-[tasks."ui:wasm:refresh"]
-description = "Rebuild the browser formatter if it was built before (`mise run ui:wasm`)"
-hide = true
-run = "if [ -e ui/src/lib/wasm/sparkles_fmt_wasm_bg.wasm ]; then mise run ui:wasm; fi"
-# after ui:wasm when one task graph, such as ui:e2e's, runs both, so that the graph builds the
-# module before the UI build (separate mise runs are not serialized)
-wait_for = ["ui:wasm"]
-
 [tasks."ui:build"]
 description = "Build the SvelteKit UI (embedded into the server binary)"
-depends = ["ui:install", "ui:wasm:refresh"]
-# in a task graph that also runs ui:wasm, this build has the module
+# Select the refresh when planning the graph. An explicit ui:wasm (e.g. ui:e2e)
+# shares that task, and must finish before bundling even on a cold checkout.
+depends = [
+  "ui:install",
+  "{% if (config_root ~ '/ui/src/lib/wasm/sparkles_fmt_wasm_bg.wasm') is file %}ui:wasm{% endif %}",
+]
 wait_for = ["ui:wasm"]
 dir = "ui"
 run = "pnpm build"
@@ -1021,6 +1017,8 @@ run = "pnpm install --frozen-lockfile"
 cache = { enabled = false }
 
 [tasks."node:native"]
+sources = ["@group:binding-deps", "@group:node-addon", "scripts/node-native.sh"]
+outputs = []
 tools = { node = "24" }
 description = "Build and stage the host's Node-API addon (NODE_PROFILE=dev for a debug build)"
 run = "mbx sparkles-task -- scripts/node-native.sh"
@@ -1067,15 +1065,16 @@ mbx sparkles-task -- bash -ec 'mbx build --locked -p sparkles-server --bin spark
 
 [tasks."node:test:engine"]
 description = "Test the engine against a freshly staged native addon"
-depends = ["node:build:engine"]
+depends = ["node:build:engine", "node:native"]
 sources = [
   "@group:binding-deps", "@group:node-addon", "@group:js",
   "scripts/node-native.sh", "testsuite/memory/demo21-core.json",
 ]
 outputs = []
-# A failed build must never leave a test running against an older staged addon.
+# node:native stages outside target. Keep a lease while running the suite
+# since SPARKLES_NODE_NATIVE can also name an artifact inside target.
 run = '''
-mbx sparkles-task -- bash -ec 'scripts/node-native.sh && cd js && exec node --test engine/test/*.test.mjs "$@"' node-engine-test
+mbx sparkles-task -- bash -ec 'cd js && exec node --test engine/test/*.test.mjs "$@"' node-engine-test
 '''
 
 [tasks."node:lint"]

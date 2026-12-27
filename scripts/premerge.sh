@@ -31,6 +31,48 @@
 #   check   run only these checks
 set -euo pipefail
 
+# Keep each command and nested mise task in one private process group. Bash
+# handles a trapped signal immediately during wait, unlike a foreground command.
+run_group() {
+  local pid status=0 cancel=0
+  trap 'cancel=130' INT
+  trap 'cancel=143' TERM
+  set -m
+  MISE_TASK_PGID_MANAGED=1 "$@" &
+  pid=$!
+  set +m
+  trap 'stop_group "$pid"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # A signal might have arrived between starting the group and saving its pid.
+  [ "$cancel" -eq 0 ] || exit "$cancel"
+  wait "$pid" || status=$?
+  trap - EXIT INT TERM
+  return "$status"
+}
+
+stop_group() {
+  trap '' INT TERM
+  # The leader can exit before the checks. Drain the whole group under the
+  # checkout lock, including tasks which ignore TERM, then reap the leader.
+  kill -TERM -- "-$1" 2> /dev/null || true
+  python3 - "$1" << 'PY'
+import os, signal, sys, time
+
+group = int(sys.argv[1])
+try:
+    for delay in (2, 3):
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            os.killpg(group, 0)
+            time.sleep(0.025)
+        os.killpg(group, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+PY
+  wait "$1" 2> /dev/null || true
+}
+
 main() {
   cd "$(dirname "$0")/.."
   all=(client-ts client-rust lock-py lock-node lock-ffi nix-pins py-parity doc-paths licenses bench-scripts)
@@ -107,7 +149,7 @@ main() {
     before=$(git status --porcelain)
     for t in node:client:gen client:types py:lock node:lock jvm:lock licenses; do
       echo "fix: mise run $t"
-      if ! mise run "$t" > "$out/fix-${t//:/_}.log" 2>&1; then
+      if ! run_group mise run "$t" > "$out/fix-${t//:/_}.log" 2>&1; then
         echo "fix: $t failed, see $out/fix-${t//:/_}.log"
         fix_failed=1
       fi
@@ -124,7 +166,7 @@ main() {
   fi
 
   local status=0
-  PATH="$PWD/scripts:$PATH" mbx sparkles-task -- mise run --output interleave --continue-on-error \
+  PATH="$PWD/scripts:$PATH" run_group mbx sparkles-task -- mise run --output interleave --continue-on-error \
     --jobs "$jobs" "${graph[@]}" || status=$?
   failed=()
   for c in "${checks[@]}"; do
@@ -156,7 +198,7 @@ main() {
 repair_target() {
   [ -L target ] && [ ! -e target ] || return 0
   echo "premerge: target links to a collected directory, placing a fresh one with mbx sparkles-task"
-  if PATH="$PWD/scripts:$PATH" mbx sparkles-task -- true > "$out/repair-target.log" 2>&1 && [ -e target ]; then
+  if PATH="$PWD/scripts:$PATH" run_group mbx sparkles-task -- true > "$out/repair-target.log" 2>&1 && [ -e target ]; then
     return 0
   fi
   echo "premerge: could not repair the dangling target link, see $out/repair-target.log" >&2

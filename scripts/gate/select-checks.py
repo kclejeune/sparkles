@@ -296,7 +296,7 @@ PREP_TASKS = {
     "test:quickstart": ["ui:build"], "ui:check": ["ui:build"], "ui:test": ["ui:build"],
     "licenses:check": ["ui:build"], "ui:fmt:check": ["ui:install"], "node:fmt:check": ["node:install"],
     "node:client:check": ["node:install"], "node:test:common": ["node:build:common"],
-    "node:test:client": ["node:build:client", "ui:build"], "node:test:engine": ["node:build:engine"],
+    "node:test:client": ["node:build:client", "ui:build"], "node:test:engine": ["node:build:engine", "node:native"],
 }
 # The packages whose code the conformance suites check.
 CONFORMANCE_PACKAGES = {"sparkles-core", "sparkles-geometry", "sparkles-io", "sparkles-shacl", "sparkles-shaclc", "sparkles-shex"}

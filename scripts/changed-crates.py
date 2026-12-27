@@ -63,9 +63,10 @@ RUST_TASKS = ["lint", "test", "ui:build"]
 
 # Files outside the crates that known packages read in their builds or tests.
 READ_BY = [
-    ("docs/openapi.json", ["sparkles", "sparkles-client", "sparkles-server"]),
+    ("docs/openapi.json", ["sparkles", "sparkles-client", "sparkles-openapi", "sparkles-server"]),
     ("docs/API.md", ["sparkles-server"]),
     ("ui/*", ["sparkles-server", "sparkles-fmt-wasm"]),
+    ("ui/src/lib/provider-presets.json", ["sparkles-runtime"]),
     ("scripts/client-types.py", ["sparkles-client"]),
     ("scripts/api-compat.py", ["sparkles-server"]),
     ("scripts/api-compat-tests/*", ["sparkles-server"]),

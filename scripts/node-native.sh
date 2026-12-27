@@ -34,4 +34,8 @@ case $(uname -m) in
     ;;
 esac
 mkdir -p js/engine/native
-cp "target/$artifact_dir/$library" "js/engine/native/sparkles.$platform-$arch$suffix.node"
+# Another invocation may have the previous addon mapped. Never truncate its inode.
+staged=$(mktemp js/engine/native/.sparkles.XXXXXXXX)
+trap 'rm -f "$staged"' EXIT
+cp -p "target/$artifact_dir/$library" "$staged"
+mv -f "$staged" "js/engine/native/sparkles.$platform-$arch$suffix.node"
