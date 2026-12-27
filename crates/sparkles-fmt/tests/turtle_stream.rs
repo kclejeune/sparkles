@@ -1190,3 +1190,150 @@ fn short_statements_on_one_long_line_respect_max_bytes() {
     .unwrap_err();
     assert_eq!(err, FormatError::TooLarge);
 }
+
+/// Astra r2 Finding 1 regression: partial reads ending inside `1.e+2`, `_:a...b`, or
+/// `ex:a...b` must never prematurely commit `.` as a statement terminator.
+#[test]
+fn partial_reads_do_not_split_dotted_or_exponent_tokens() {
+    let cases = [
+        ("<s> <p> 1.e+2 . <s> <p> 1.e-3 . <s> <p> 2.5e+10 .", 32),
+        ("<s> <p> _:a...b . _:c..d <p> _:e...f .", 32),
+        (
+            "PREFIX ex: <http://example.org/> <s> <p> ex:a...b . ex:c..d <p> ex:e...f .",
+            56,
+        ),
+        // Exact read-boundary cuts right after `1.e+`, `_:a...`, and `ex:a...`.
+        ("<s> <p> 1 . <s> <p> 1.e+2 .", 23),
+        ("<s> <p> 1 . <s> <p> _:a...b .", 25),
+        (
+            "PREFIX ex: <http://e/>\n<s> <p> 1 . <s> <p> 1 . <s> <p> 1 . <s> <p> ex:a...b .",
+            39,
+        ),
+    ];
+    for (text, max_statement_bytes) in cases {
+        let expected = format(text, Language::Turtle, &Options::default()).unwrap();
+        // Force read boundaries at every possible small stride and exact mid-token cuts
+        // so partial-line scanning triggers right inside `1.e+`, `_:a...`, and `ex:a...`.
+        for read_bytes in (1..=12).chain([24, 26, 48]) {
+            let mut out = Vec::new();
+            let cfg = StreamConfig {
+                window_bytes: 1,
+                max_statement_bytes,
+                read_bytes,
+            };
+            format_stream(
+                || Ok(text.as_bytes()),
+                &mut out,
+                Language::Turtle,
+                &Options::default(),
+                &cfg,
+            )
+            .unwrap_or_else(|e| panic!("read_bytes={read_bytes} on {text:?}: {e}"));
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expected.text,
+                "read_bytes={read_bytes} on {text:?}"
+            );
+        }
+    }
+}
+
+/// Astra r2 Finding 2 regression: short statements on a trailing partial line (after an
+/// earlier `\n` and with no final `\n`) must still be scanned and accepted under `--max-bytes`.
+#[test]
+fn short_statements_on_trailing_partial_line_respect_max_bytes() {
+    let text = format!("# h\n{}", "<s> <p> 1 . ".repeat(3));
+    let expected = format(&text, Language::Turtle, &Options::default()).unwrap();
+
+    for read_bytes in [8, 24, 64, 128 << 10] {
+        let mut out = Vec::new();
+        let cfg = StreamConfig {
+            window_bytes: 128 << 10,
+            max_statement_bytes: 24,
+            read_bytes,
+        };
+        let stats = format_stream(
+            || Ok(text.as_bytes()),
+            &mut out,
+            Language::Turtle,
+            &Options::default(),
+            &cfg,
+        )
+        .unwrap_or_else(|e| panic!("read_bytes={read_bytes}: unexpected error {e}"));
+        assert_eq!(String::from_utf8(out).unwrap(), expected.text);
+        assert_eq!(stats.statements, 3);
+    }
+}
+
+/// Astra r2 Finding 3 regression: when an earlier statement has a syntax error and a later
+/// statement in the same window exceeds the 256-level nesting limit, every thread count
+/// reports the same earliest error (`2:5`).
+#[test]
+fn syntax_before_deep_nesting_reports_earliest_error_for_all_threads() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"<s> <p> 1 . # c\n");
+    bytes.extend_from_slice(b"<s> 2 .\n");
+    bytes.extend_from_slice(b"<x> <p> ");
+    bytes.extend(std::iter::repeat_n(b'(', 257));
+    bytes.extend_from_slice(b"1");
+    bytes.extend(std::iter::repeat_n(b')', 257));
+    bytes.extend_from_slice(b" .\n\xff\n");
+
+    let mut errors = Vec::new();
+    for threads in [1, 2, 4] {
+        let so = TurtleStreamOptions::new(StreamConfig {
+            window_bytes: 1024,
+            read_bytes: 1024,
+            ..StreamConfig::default()
+        })
+        .with_threads(threads);
+        let err = format_stream_with_options(
+            || Ok(bytes.as_slice()),
+            io::sink(),
+            Language::Turtle,
+            &Options::default(),
+            &so,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FormatError::Syntax {
+                    line: 2,
+                    column: 5,
+                    ..
+                }
+            ),
+            "threads={threads}: expected syntax error at 2:5, got {err:?}"
+        );
+        errors.push(err);
+    }
+    assert_eq!(errors[0], errors[1]);
+    assert_eq!(errors[1], errors[2]);
+}
+
+/// Astra r2 Finding 4 regression: brackets inside a huge unclosed triple-quoted literal
+/// must NOT trigger the nesting-depth error in `too_large`; they must report `TooLarge`.
+#[test]
+fn too_large_ignores_brackets_inside_unclosed_triple_quoted_literal() {
+    let text = format!(
+        "<s> <p> \"\"\"{}{}\"\"\" .\n",
+        "(".repeat(300),
+        "a".repeat(8300)
+    );
+    for read_bytes in [1024, 4096, 8192] {
+        let err = format_stream(
+            || Ok(text.as_bytes()),
+            io::sink(),
+            Language::Turtle,
+            &Options::default(),
+            &StreamConfig {
+                window_bytes: 1024,
+                max_statement_bytes: 1024,
+                read_bytes,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, FormatError::TooLarge, "read_bytes={read_bytes}");
+    }
+}
