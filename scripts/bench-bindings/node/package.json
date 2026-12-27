@@ -7,5 +7,8 @@
     "@comunica/query-sparql-rdfjs": "5.4.1",
     "n3": "2.13.11",
     "oxigraph": "0.5.11"
+  },
+  "overrides": {
+    "htmlparser2": "^12.0.0"
   }
 }
