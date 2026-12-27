@@ -707,6 +707,15 @@ documentation entry pages) and `scripts/check-doc-style.py` (checking the pages 
 `python3 scripts/check-doc-style.py --changed` to check the lines a branch adds or edits on
 any other public page.
 
+### PKCS#11 client tests
+
+The Unix fixture creates a temporary SoftHSM token. It needs `softhsm2-util`,
+OpenSC's `pkcs11-tool` and OpenSSL on the search path. Set `SPARKLES_TEST_SOFTHSM`
+to the absolute path of SoftHSM's module and run
+`mbx test -p sparkles-tls --all-features --test pkcs11 -- --nocapture`.
+Setting `SPARKLES_BIN` to the absolute path of a built CLI adds a loopback
+`sparkles ping` with mandatory client authentication. CI requires both checks.
+
 ### Jena client tests
 
 `mise run test:jena-clients` (`scripts/test-jena-clients.sh`) builds a debug server, starts
@@ -1468,6 +1477,7 @@ manual **compatibility-features** input.
 | Build tests | Three jobs build disjoint parts of the workspace's tests with `scripts/ci-test-archive.sh` and upload a nextest archive each. `core` is `sparkles-core`, `owl` is `sparkles-owl`, and `rest` is every other package, the debug server binary and a small archive for the timing job. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
 | Test | Each part has its own shards, which start as soon as that part's archive is ready and split its tests by count. The `timing` job runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. |
+| PKCS#11 mutual TLS | SoftHSM signs client handshakes for `sparkles-tls` and the debug CLI. The job checks the peer certificate and requires the CLI handshake to complete. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
 | CI result | Fails the run when an ordinary job that had to run was skipped, failed or was cancelled, since GitHub counts a skipped job as a success. When a change cannot affect the Rust jobs, it expects them to be skipped. The jobs that only a manual run can add, which are Features and the other platforms, report their own results. |
 | Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, compiling and testing the split server crates (`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-server` and, when MCP features are selected, `sparkles-mcp` and `sparkles-assist`) with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |

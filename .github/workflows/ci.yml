@@ -22,6 +22,7 @@
 #   doctests     the workspace's doctests, which nextest does not run
 #   test-*       each part's tests in shards, with the W3C SPARQL and RDF, SHACL,
 #                ShEx and JSON-LD suites fetched at pinned commits
+#   pkcs11       mutual TLS with SoftHSM and the debug CLI
 #   jena-clients Apache Jena's own HTTP clients against the debug server binary
 #   features     an opt-in manual compatibility matrix with the server defaults off
 #                and one optional feature set on, built apart from the archive
@@ -765,6 +766,38 @@ jobs:
         if: ${{ always() }}
         run: *free-disk-report
 
+  pkcs11:
+    name: PKCS#11 mutual TLS
+    needs: build-rest
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-debug
+          path: ${{ runner.temp }}
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with: { cache: false, rustflags: "" }
+      - uses: jdx/mr-boxington-action@v1.7.3
+        with:
+          backend: local
+          version: 2.5.1
+          cache-links: false
+      - name: Run the software token and CLI handshakes
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y softhsm2 opensc openssl
+          tar -xf "$RUNNER_TEMP/sparkles.tar.zst" -C "$RUNNER_TEMP" --zstd target/debug/sparkles
+          export SPARKLES_BIN="$RUNNER_TEMP/target/debug/sparkles"
+          SPARKLES_TEST_SOFTHSM=$(find /usr/lib -name libsofthsm2.so -print -quit)
+          export SPARKLES_TEST_SOFTHSM
+          test -r "$SPARKLES_TEST_SOFTHSM"
+          mbx test --locked -p sparkles-tls --all-features --test pkcs11 -- --nocapture | tee "$RUNNER_TEMP/pkcs11.log"
+          # A filtered, ignored or empty test binary must fail the job too.
+          grep -F 'verified SoftHSM CLI handshake and identity conflict' "$RUNNER_TEMP/pkcs11.log"
+
   # Apache Jena's own HTTP clients (RDFConnectionRemote, RDFConnectionFuseki, GSP, DSP,
   # QueryExecHTTP, UpdateExecHTTP) and Fuseki admin calls against the debug server binary
   # that the build job uploads (mise run test:jena-clients). The job is short, so it stays
@@ -860,7 +893,7 @@ jobs:
   # run was skipped, failed or was cancelled.
   result:
     name: CI result
-    needs: [changes, checks, clippy, build-core, build-owl, build-rest, doctests, test-core, test-owl, test-rest, test-timing, jena-clients]
+    needs: [changes, checks, clippy, build-core, build-owl, build-rest, doctests, test-core, test-owl, test-rest, test-timing, pkcs11, jena-clients]
     if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04

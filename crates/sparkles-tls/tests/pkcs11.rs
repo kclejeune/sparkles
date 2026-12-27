@@ -1,19 +1,21 @@
-//! Handshakes with a key on a software token. They need SoftHSM and OpenSC's
-//! `pkcs11-tool`, so they are ignored unless asked for:
+//! Software-token handshakes need SoftHSM, OpenSC's `pkcs11-tool` and OpenSSL.
+//! Set SPARKLES_BIN to the built CLI to exercise `sparkles ping` too.
 //!
 //! ```sh
 //! SPARKLES_TEST_SOFTHSM=/path/to/libsofthsm2.so \
-//!   mbx test -p sparkles-tls --features pkcs11 --test pkcs11 -- --ignored
+//!   mbx test -p sparkles-tls --features pkcs11 --test pkcs11 -- --nocapture
 //! ```
 #![cfg(all(unix, feature = "pkcs11"))]
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConnection, ServerConfig, ServerConnection};
-use sparkles_tls::client_auth::{ClientAuth, ClientAuthOptions, VerifiedCert};
+use rustls::{ClientConnection, ServerConfig, ServerConnection, SignatureScheme, StreamOwned};
+use sparkles_tls::client_auth::{ClientAuth, ClientAuthOptions};
 use sparkles_tls::{ClientOptions, Profile};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -36,15 +38,28 @@ fn run(cmd: &mut Command) {
     );
 }
 
-/// Connect to a server that requires a certificate, and return the one it verified.
-fn connect(options: &ClientOptions) -> Arc<VerifiedCert> {
+/// Advertise just one client signature scheme so a fallback cannot mask a
+/// broken mechanism. The server's own certificate still uses its normal provider.
+fn server(issuer: &Path, scheme: SignatureScheme, legacy: bool) -> ServerConnection {
+    let profile = if legacy {
+        Profile::Legacy
+    } else {
+        Profile::default()
+    };
+    let mut provider = profile.provider();
+    let algorithms = &mut Arc::make_mut(&mut provider).signature_verification_algorithms;
+    let index = algorithms
+        .mapping
+        .iter()
+        .position(|(s, _)| *s == scheme)
+        .unwrap();
+    algorithms.mapping = &algorithms.mapping[index..=index];
     let auth = ClientAuth::open(
         ClientAuthOptions {
             required: true,
-            // a token sends its certificate alone, so the issuer must be trusted
-            ..ClientAuthOptions::new(data("issuing.pem"))
+            ..ClientAuthOptions::new(issuer)
         },
-        Profile::default().provider(),
+        provider,
     )
     .unwrap();
     let chain = CertificateDer::pem_file_iter(data("server.pem"))
@@ -52,15 +67,20 @@ fn connect(options: &ClientOptions) -> Arc<VerifiedCert> {
         .collect::<Result<_, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_file(data("server-key.pem")).unwrap();
-    let server = ServerConfig::builder_with_provider(Profile::default().provider())
-        .with_protocol_versions(Profile::default().versions())
+    let tls12 = [&rustls::version::TLS12];
+    let server = ServerConfig::builder_with_provider(profile.provider())
+        .with_protocol_versions(if legacy { &tls12 } else { profile.versions() })
         .unwrap()
-        .with_client_cert_verifier(auth.clone())
+        .with_client_cert_verifier(auth)
         .with_single_cert(chain, key)
         .unwrap();
+    ServerConnection::new(Arc::new(server)).unwrap()
+}
+
+fn connect(options: &ClientOptions, scheme: SignatureScheme, issuer: &Path, expected: &Path) {
+    let mut s = server(issuer, scheme, options.profile == Profile::Legacy);
     let name = ServerName::try_from("localhost").unwrap();
     let mut c = ClientConnection::new(Arc::new(options.load().unwrap().config()), name).unwrap();
-    let mut s = ServerConnection::new(Arc::new(server)).unwrap();
     while c.is_handshaking() || s.is_handshaking() {
         let mut buf = Vec::new();
         while c.wants_write() {
@@ -81,12 +101,107 @@ fn connect(options: &ClientOptions) -> Arc<VerifiedCert> {
             c.process_new_packets().unwrap();
         }
     }
-    VerifiedCert::new(s.peer_certificates().unwrap(), auth).unwrap()
+    assert_eq!(
+        s.peer_certificates().unwrap(),
+        &[CertificateDer::from_pem_file(expected).unwrap()]
+    );
+    println!("verified {scheme:?}");
+}
+
+fn cli(binary: &Path, module: &Path, dir: &Path) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let ping = || {
+        let mut c = Command::new(binary);
+        c.env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .env("NO_PROXY", "127.0.0.1")
+            .env_remove("SPARKLES_TLS_IDENTITY")
+            .env_remove("SPARKLES_TLS_PROFILE")
+            .env("SPARKLES_TLS_PKCS11_PIN", PIN)
+            .env_remove("SPARKLES_TLS_PKCS11_URI")
+            .args(["ping", &url, "--tls-pkcs11-module"])
+            .arg(module);
+        c
+    };
+    let conflict = ping()
+        .arg("--tls-identity")
+        .arg(data("card.pem"))
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        err.contains("--tls-identity") && err.contains("--tls-pkcs11-module"),
+        "{err}"
+    );
+
+    let peer = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let server = server(
+            &data("issuing.pem"),
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            false,
+        );
+        let mut stream = StreamOwned::new(server, socket);
+        let mut request = [0; 13];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"GET /$/ready ");
+        assert_eq!(
+            stream.conn.peer_certificates().unwrap(),
+            &[CertificateDer::from_pem_file(data("card.pem")).unwrap()]
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        stream.flush().unwrap();
+    });
+    run(ping().args(["--tls-pkcs11-uri", "pkcs11:token=cards;id=%01"]));
+    peer.join().unwrap();
+    println!("verified SoftHSM CLI handshake and identity conflict");
+}
+
+// The existing P-256 and RSA fixtures share an issuer whose key was discarded.
+fn p384(dir: &Path) {
+    let request = || {
+        let mut c = Command::new("openssl");
+        c.current_dir(dir)
+            .args(["req", "-new", "-nodes", "-newkey", "ec"])
+            .args(["-pkeyopt", "ec_paramgen_curve:P-384"]);
+        c
+    };
+    run(request()
+        .args(["-x509", "-subj", "/CN=fixture CA", "-keyout", "ca.key"])
+        .args([
+            "-out",
+            "issuer.pem",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+        ]));
+    run(request()
+        .args(["-subj", "/CN=P384", "-keyout", "p384.key"])
+        .args(["-out", "client.csr"]));
+    std::fs::write(dir.join("client.ext"), "extendedKeyUsage=clientAuth\n").unwrap();
+    run(Command::new("openssl")
+        .current_dir(dir)
+        .args(["x509", "-req", "-in", "client.csr", "-set_serial", "2"])
+        .args(["-CA", "issuer.pem", "-CAkey", "ca.key"])
+        .args(["-extfile", "client.ext", "-out", "p384.pem"]));
 }
 
 #[test]
-#[ignore = "needs SoftHSM and pkcs11-tool"]
 fn keys_on_a_token_sign_handshakes() {
+    let Some(module) = std::env::var_os("SPARKLES_TEST_SOFTHSM").map(PathBuf::from) else {
+        eprintln!("Set SPARKLES_TEST_SOFTHSM to run the software-token handshakes");
+        return;
+    };
+    assert!(
+        module.is_absolute() && module.is_file(),
+        "missing SoftHSM module {module:?}"
+    );
     // SoftHSM finds its configuration through the environment, so the test runs again in a
     // child process that starts with the variable set.
     const CHILD: &str = "SPARKLES_TEST_PKCS11_DIR";
@@ -103,12 +218,7 @@ fn keys_on_a_token_sign_handshakes() {
         let nonce = format!("{:016x}", RandomState::new().build_hasher().finish());
         std::fs::write(dir.path().join(MARKER), &nonce).unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "keys_on_a_token_sign_handshakes",
-                "--nocapture",
-            ])
+            .args(["--exact", "keys_on_a_token_sign_handshakes", "--nocapture"])
             .env(CHILD, dir.path())
             .env(OWNER, &nonce)
             .env("SOFTHSM2_CONF", &conf)
@@ -120,6 +230,9 @@ fn keys_on_a_token_sign_handshakes() {
             "{stdout}{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        for line in stdout.lines().filter(|l| l.starts_with("verified ")) {
+            println!("{line}");
+        }
         return;
     };
     let nonce = std::env::var(OWNER).expect("the parent test names its fixture");
@@ -131,76 +244,179 @@ fn keys_on_a_token_sign_handshakes() {
         Some(conf.as_os_str())
     );
     assert_eq!(std::fs::read_to_string(&conf).unwrap(), config(&dir));
-    let module = PathBuf::from(
-        std::env::var_os("SPARKLES_TEST_SOFTHSM").expect("SPARKLES_TEST_SOFTHSM is not set"),
-    );
+    let serial = provision(&dir, &module);
+    handshakes(&dir, &module, &serial);
+    if let Some(bin) = std::env::var_os("SPARKLES_BIN") {
+        cli(Path::new(&bin), &module, &dir);
+    }
+}
+
+fn provision(dir: &Path, module: &Path) -> String {
     let tool = || {
         let mut c = Command::new("pkcs11-tool");
-        c.arg("--module").arg(&module);
+        c.arg("--module").arg(module);
         c
     };
-    run(tool().args([
+    run(Command::new("softhsm2-util").args([
         "--init-token",
-        "--slot-index",
-        "0",
+        "--free",
         "--label",
-        "cards",
-        "--so-pin",
-        "12345678",
-    ]));
-    run(tool().args([
-        "--init-pin",
-        "--token-label",
         "cards",
         "--so-pin",
         "12345678",
         "--pin",
         PIN,
     ]));
-    for (id, name) in [("01", "card"), ("02", "rsa3072")] {
-        let pem = data(&format!("{name}.pem"));
-        let cert = dir.join("cert.der");
-        std::fs::write(&cert, CertificateDer::from_pem_file(&pem).unwrap()).unwrap();
-        let key = dir.join("key.der");
-        std::fs::write(
-            &key,
-            PrivateKeyDer::from_pem_file(&pem).unwrap().secret_der(),
-        )
+    let slots = Command::new("softhsm2-util")
+        .arg("--show-slots")
+        .output()
         .unwrap();
-        for (kind, file) in [("cert", &cert), ("privkey", &key)] {
+    let slots = String::from_utf8(slots.stdout).unwrap();
+    let serial = slots
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Serial number:"))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .expect("initialized token serial");
+    p384(dir);
+    for (id, name, pem) in [
+        ("01", "card", data("card.pem")),
+        ("02", "rsa3072", data("rsa3072.pem")),
+        ("03", "p384", dir.join("p384.pem")),
+        ("04", "orphan", data("software.pem")),
+    ] {
+        let write = |kind: &str, label: &str, bytes: &[u8]| {
+            let der = dir.join("object.der");
+            std::fs::write(&der, bytes).unwrap();
             run(tool()
                 .args(["--token-label", "cards", "--login", "--pin", PIN])
                 .args([
                     "--id",
                     id,
                     "--label",
-                    name,
+                    label,
                     "--type",
                     kind,
                     "--write-object",
                 ])
-                .arg(file));
+                .arg(der));
+        };
+        write("cert", name, &CertificateDer::from_pem_file(&pem).unwrap());
+        if name != "orphan" {
+            let key = if name == "p384" {
+                dir.join("p384.key")
+            } else {
+                pem
+            };
+            write(
+                "privkey",
+                &format!("{name}-key"),
+                PrivateKeyDer::from_pem_file(key).unwrap().secret_der(),
+            );
         }
     }
+    serial.to_owned()
+}
+
+fn handshakes(dir: &Path, module: &Path, serial: &str) {
     let options = |uri: &str, pin: &str| ClientOptions {
         ca: Some(data("ca.pem")),
-        pkcs11_module: Some(module.clone()),
+        pkcs11_module: Some(module.to_owned()),
         pkcs11_uri: Some(uri.into()),
         pin: Some(Zeroizing::new(pin.into())),
         ..Default::default()
     };
-    let card = connect(&options("pkcs11:token=cards;id=%01", PIN));
-    assert!(card.cert.subject().contains("DOE.JANE.Q.1234567890"));
-    assert_eq!(card.cert.rsa_bits, None);
-    let rsa = connect(&options("pkcs11:token=cards;object=rsa3072", PIN));
-    assert_eq!(rsa.cert.rsa_bits, Some(3072));
-    // both certificates match, so the error names them
-    let e = options("pkcs11:token=cards", PIN).load().unwrap_err();
-    assert!(e.to_string().contains("rsa3072"), "{e}");
-    assert!(options("pkcs11:token=other", PIN).load().is_err());
+    let issuer = data("issuing.pem");
+    let card = options("pkcs11:token=cards;id=%01", PIN);
+    connect(
+        &card,
+        SignatureScheme::ECDSA_NISTP256_SHA256,
+        &issuer,
+        &data("card.pem"),
+    );
+    let mut rsa = options("pkcs11:object=rsa3072;type=cert", PIN);
+    for scheme in [
+        SignatureScheme::RSA_PSS_SHA256,
+        SignatureScheme::RSA_PSS_SHA384,
+        SignatureScheme::RSA_PSS_SHA512,
+    ] {
+        connect(&rsa, scheme, &issuer, &data("rsa3072.pem"));
+    }
+    rsa.profile = Profile::Legacy;
+    for scheme in [
+        SignatureScheme::RSA_PKCS1_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA384,
+        SignatureScheme::RSA_PKCS1_SHA512,
+    ] {
+        connect(&rsa, scheme, &issuer, &data("rsa3072.pem"));
+    }
+    let path = dir.join("pin");
+    std::fs::write(&path, format!("{PIN}\r\n")).unwrap();
+    let mut ec = ClientOptions {
+        pkcs11_module: None,
+        pin: None,
+        pkcs11_uri: Some(format!(
+            "pkcs11:serial={serial};object=p384-key;type=private?module-path={}&pin-source=file://{}",
+            module.display(),
+            path.display()
+        )),
+        ..card.clone()
+    };
+    connect(
+        &ec,
+        SignatureScheme::ECDSA_NISTP384_SHA384,
+        &dir.join("issuer.pem"),
+        &dir.join("p384.pem"),
+    );
+    ec.pkcs11_module = Some(module.to_owned());
+    ec.pkcs11_uri = Some("pkcs11:id=%01?pin-value=12345%36".into());
+    connect(
+        &ec,
+        SignatureScheme::ECDSA_NISTP256_SHA256,
+        &issuer,
+        &data("card.pem"),
+    );
+    for (uri, expected) in [
+        ("pkcs11:token=cards", "rsa3072"),
+        ("pkcs11:token=other", "no token matches"),
+        ("pkcs11:serial=wrong", "no token matches"),
+        ("pkcs11:object=card;id=%02", "no certificate"),
+        ("pkcs11:id=%04", "no private key"),
+        ("pkcs11:object=card;type=private", "no private key"),
+        ("pkcs11:?module-path=/other", "conflicts"),
+    ] {
+        let e = options(uri, PIN).load().unwrap_err();
+        assert!(e.to_string().contains(expected), "{uri}: {e}");
+    }
+    let wrong = options("pkcs11:token=cards;id=%01", "000000")
+        .load()
+        .unwrap_err();
+    assert!(wrong.to_string().contains("PIN is wrong"), "{wrong}");
+    assert!(!wrong.to_string().contains("000000"));
+    println!("verified token, object and PIN errors");
+}
+
+#[test]
+fn invalid_identity_configuration() {
+    let mut options = ClientOptions {
+        pkcs11_uri: Some("pkcs11:token=cards".into()),
+        ..Default::default()
+    };
     assert!(
-        options("pkcs11:token=cards;id=%01", "000000")
+        options
             .load()
-            .is_err()
+            .unwrap_err()
+            .to_string()
+            .contains("needs its module")
+    );
+    options.pkcs11_module = Some(data("missing.so"));
+    assert!(options.load().unwrap_err().to_string().contains("loading"));
+    options.identity = Some(data("card.pem"));
+    assert!(
+        options
+            .load()
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be used together")
     );
 }

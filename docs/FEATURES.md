@@ -151,7 +151,7 @@ dataset beyond loopback.
 | Task | What Sparkles provides |
 |---|---|
 | Restrict access | [Grants](server/README.md#access-control-and-security) apply per dataset, graph, branch, endpoint or triple. |
-| Sign in with a smart card | [Client certificates](API.md#client-certificates) from CAC, PIV and YubiKey hardware name principals, with key usage, policy and CRL checks. |
+| Sign in with a smart card | The client uses [PKCS#11](USAGE.md#connecting-with-a-client-certificate) for keys on CAC, PIV and YubiKey devices. The server checks [client certificates](API.md#client-certificates) for key usage, policy and revocation. |
 | Protect traffic | [TLS profiles](USAGE.md#tls-profiles) default to TLS 1.3 with hybrid post-quantum key exchange and include a CNSA 2.0 profile. |
 | Offer fixed operations | [Stored queries and updates](USAGE.md#stored-queries) take typed parameters, and updates can require [preconditions and review](API.md#guarded-stored-updates). [GraphQL](USAGE.md#graphql) adds mutations, [nested connections](API.md#nested-connections), [stored documents](API.md#stored-graphql-queries) and a [web playground and schema editor](visualization/explore-and-query.md#graphql-page). |
 | Query as a property graph | [Read-only openCypher](USAGE.md#cypher) runs over RDF without a mapping or a copy, over HTTP and in the CLI. |

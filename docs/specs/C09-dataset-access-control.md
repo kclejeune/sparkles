@@ -2379,6 +2379,10 @@ reporting a corrupt file.
 
 A PKCS#11 module has to support calls from several threads (`CKF_OS_LOCKING_OK`). A module
 that does not, or that other code of the process has already initialized, is refused.
+CI uses SoftHSM to verify the certificate presented by the CLI and Rust client. The
+handshakes cover ECDSA with P-256 and P-384, RSA-PSS and legacy TLS 1.2 with RSA
+PKCS#1 v1.5. The fixture also checks URI selection, missing objects, conflicting
+identities and PIN errors.
 
 ### Scope changes
 
@@ -2391,6 +2395,9 @@ Item 62's [dataset administration audit](#dataset-administration-audit) is avail
 **OCSP, opaque-token introspection and Cloudflare group lookup** (item 63, Tier 6,
 [ROADMAP](../ROADMAP.md)). Mutual TLS and front-channel logout from the same item are
 [available](#client-certificates-tls-profiles-and-front-channel-logout).
+
+The optional additions below require a deployment need and separate interoperability
+and failure fixtures.
 
 * **What is missing today.** The server does not staple OCSP responses. An access token on
   the API must be a JWT: the OIDC provider's tokens are checked for signature, issuer,
@@ -2423,9 +2430,9 @@ Item 62's [dataset administration audit](#dataset-administration-audit) is avail
 * **Algorithms the TLS library lacks.** rustls with aws-lc-rs has no SecP384r1MLKEM1024
   group and no SLH-DSA signatures. SecP384r1MLKEM1024 would become the first choice of
   `hybrid`, since it alone pairs a hybrid with ML-KEM-1024.
-* **PKCS#11 acceptance.** The URI parser, the signature encoding and the errors of a
-  missing module have unit tests. A handshake through a software token such as SoftHSM
-  needs a CI fixture, and CAC, PIV and YubiKey hardware needs a recorded manual run.
+* **PKCS#11 acceptance.** Record manual mutual TLS runs on CAC, PIV and YubiKey
+  hardware before `0.1.0`. Include the module and version, the selected certificate,
+  the PIN prompt or reader and the principal the server verified.
 
 #### Security and audit workstream
 
