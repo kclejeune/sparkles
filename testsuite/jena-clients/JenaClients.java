@@ -86,7 +86,7 @@ public class JenaClients {
         @prefix ex: <http://example.org/> .
         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
         """;
-    // canonical lexical forms: Sparkles stores numbers by value
+    // The numeric lexical forms match those of the Sparkles RDF Thrift value reader.
     static final String TRIPLES = PREFIXES + """
         ex:alice a ex:Person ; ex:name "Alice" ; ex:age 42 ; ex:height 1.68 ;
             ex:score "3.5E0"^^xsd:double ; ex:born "1984-02-01"^^xsd:date ; ex:label "Alicia"@es ;
@@ -111,7 +111,7 @@ public class JenaClients {
 
         adminFuseki();
         String ds = server + "/jc";
-        protocols(ds);
+        protocols(ds, Server.SPARKLES);
         directNaming(ds);
         shacl(ds);
         patches();
@@ -126,17 +126,19 @@ public class JenaClients {
         System.exit(Math.min(failures.size(), 100));
     }
 
+    enum Server { SPARKLES, FUSEKI }
+
     /**
      * The checks of the SPARQL and Graph Store protocols, which need nothing of Sparkles'
      * own server. JenaClientsTest of the JVM binding runs them against Jena's Fuseki.
      */
-    static void protocols(String ds) {
+    static void protocols(String ds, Server target) {
         queries(ds);
         updates(ds);
-        gsp(ds);
+        gsp(ds, target);
         datasetProtocol(ds);
         connections(ds);
-        compression(ds);
+        compression(ds, target);
     }
 
     /** Starts over against another server whose dataset is {@code /jc}. */
@@ -703,28 +705,42 @@ public class JenaClients {
         RDFFormat.TRIG, RDFFormat.NQUADS, RDFFormat.TRIX,
     };
 
-    static void gsp(String ds) {
+    // RDF_THRIFT_VALUES carries a binary double. Fuseki's Jena reader reconstructs
+    // "3.5" where the Sparkles server reconstructs "3.5E0". Compare exact RDF terms
+    // against the graph that reaches the dataset.
+    static Graph expectedPut(RDFFormat fmt, Server target) {
+        Graph input = graph(TRIPLES);
+        if ( target != Server.FUSEKI || fmt != RDFFormat.RDF_THRIFT_VALUES )
+            return input;
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        RDFDataMgr.write(bytes, input, fmt);
+        Graph decoded = GraphFactory.createDefaultGraph();
+        RDFDataMgr.read(decoded, new ByteArrayInputStream(bytes.toByteArray()), fmt.getLang());
+        return decoded;
+    }
+
+    static void gsp(String ds, Server target) {
         String gsp = ds + "/data";
         for ( RDFFormat fmt : TRIPLE_FORMATS ) {
             String f = fmt.toString();
             check("gsp: default graph PUT/GET/POST/DELETE as " + f, () -> {
                 GSP.service(gsp).defaultGraph().contentType(fmt).PUT(graph(TRIPLES));
-                expectIso(graph(TRIPLES), GSP.service(gsp).defaultGraph().accept(fmt.getLang()).GET(), "GET after PUT");
+                Graph expected = expectedPut(fmt, target);
+                expectIso(expected, GSP.service(gsp).defaultGraph().accept(fmt.getLang()).GET(), "GET after PUT");
                 GSP.service(gsp).defaultGraph().contentType(fmt).POST(graph(OTHER));
-                Graph both = graph(TRIPLES);
-                graph(OTHER).find().forEach(both::add);
-                expectIso(both, GSP.service(gsp).defaultGraph().GET(), "GET after POST");
+                graph(OTHER).find().forEach(expected::add);
+                expectIso(expected, GSP.service(gsp).defaultGraph().GET(), "GET after POST");
                 GSP.service(gsp).defaultGraph().DELETE();
                 expectEq(0, GSP.service(gsp).defaultGraph().GET().size(), "empty after DELETE");
             });
             check("gsp: named graph PUT/GET/POST/DELETE as " + f, () -> {
                 String g = "http://example.org/graph/" + fmt.getLang().getLabel().replaceAll("\\W", "");
                 GSP.service(gsp).graphName(g).contentType(fmt).PUT(graph(TRIPLES));
-                expectIso(graph(TRIPLES), GSP.service(gsp).graphName(g).accept(fmt.getLang()).GET(), "GET after PUT");
+                Graph expected = expectedPut(fmt, target);
+                expectIso(expected, GSP.service(gsp).graphName(g).accept(fmt.getLang()).GET(), "GET after PUT");
                 GSP.service(gsp).graphName(g).contentType(fmt).POST(graph(OTHER));
-                Graph both = graph(TRIPLES);
-                graph(OTHER).find().forEach(both::add);
-                expectIso(both, GSP.service(gsp).graphName(g).GET(), "GET after POST");
+                graph(OTHER).find().forEach(expected::add);
+                expectIso(expected, GSP.service(gsp).graphName(g).GET(), "GET after POST");
                 GSP.service(gsp).graphName(g).DELETE();
                 try {
                     GSP.service(gsp).graphName(g).GET();
@@ -752,9 +768,10 @@ public class JenaClients {
             Resp r = send("HEAD", "/jc/data?default", null, null, "Accept", "text/turtle");
             expectStatus(200, r, "HEAD");
         });
-        check("gsp: an unsupported content type is 415", () -> {
+        int unsupported = target == Server.FUSEKI ? 400 : 415;
+        check("gsp: an unsupported content type is " + unsupported, () -> {
             Resp r = send("PUT", "/jc/data?default", "application/x-unknown", utf8("x"));
-            expectStatus(415, r, "unknown content type");
+            expectStatus(unsupported, r, "unknown content type");
         });
         check("gsp: a parse error is 400", () -> {
             Resp r = send("PUT", "/jc/data?graph=" + enc("http://example.org/bad"), "text/turtle", utf8("<a> <b> ."));
@@ -898,7 +915,7 @@ public class JenaClients {
         return out.toByteArray();
     }
 
-    static void compression(String ds) {
+    static void compression(String ds, Server target) {
         check("gzip: responses to Jena clients that accept gzip", () -> {
             GSP.service(ds + "/data").defaultGraph().PUT(graph(TRIPLES));
             Graph g = GSP.service(ds + "/data").defaultGraph().httpHeader("Accept-Encoding", "gzip").GET();
@@ -908,7 +925,9 @@ public class JenaClients {
                 expectEq(2, count(qe.select()), "gzip SELECT");
             }
             Resp r = get("/jc/data?default", "Accept-Encoding", "gzip", "Accept", "text/turtle");
-            expectEq("gzip", r.header("Content-Encoding"), "Content-Encoding");
+            expectStatus(200, r, "GET with Accept-Encoding: gzip");
+            // Embedded Fuseki leaves response compression to the container.
+            expectEq(target == Server.FUSEKI ? null : "gzip", r.header("Content-Encoding"), "Content-Encoding");
         });
         check("gzip: compressed request bodies (GSP PUT and an update)", () -> {
             Resp r = send("PUT", "/jc/data?graph=" + enc("http://example.org/gz"), "text/turtle", gzip(OTHER),
@@ -925,12 +944,18 @@ public class JenaClients {
             String body = "--" + boundary + "\r\n"
                 + "Content-Disposition: form-data; name=\"files[]\"; filename=\"data.ttl\"\r\n"
                 + "Content-Type: text/turtle\r\n\r\n" + OTHER + "\r\n--" + boundary + "--\r\n";
-            Resp r = send("POST", "/jc/upload?graph=" + enc("http://example.org/up"),
+            // Fuseki loads a Turtle file into the default graph. The Sparkles server
+            // also supports selecting a named graph with the graph parameter.
+            String graphName = "http://example.org/up";
+            GSP.service(ds + "/data").defaultGraph().DELETE();
+            String path = target == Server.FUSEKI ? "/jc/upload" : "/jc/upload?graph=" + enc(graphName);
+            Resp r = send("POST", path,
                           "multipart/form-data; boundary=" + boundary, utf8(body));
             expect2xx(r, "upload");
-            expectIso(graph(OTHER), GSP.service(ds + "/data").graphName("http://example.org/up").GET(), "uploaded");
-            GSP.service(ds + "/data").graphName("http://example.org/up").DELETE();
-            GSP.service(ds + "/data").defaultGraph().DELETE();
+            GSP gsp = GSP.service(ds + "/data");
+            GSP uploaded = target == Server.FUSEKI ? gsp.defaultGraph() : gsp.graphName(graphName);
+            expectIso(graph(OTHER), uploaded.GET(), "uploaded");
+            uploaded.DELETE();
         });
     }
 

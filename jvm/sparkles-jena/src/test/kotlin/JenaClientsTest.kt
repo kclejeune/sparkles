@@ -30,10 +30,7 @@ class JenaClientsTest {
         fuseki:endpoint [ fuseki:operation fuseki:upload ; fuseki:name "upload" ]
     """
 
-    private class Outcome(val passed: Int, val failures: Map<String, String>)
-
-    /** The outcome of the checks on a Fuseki service over a dataset. */
-    private fun fuseki(dataset: String): Outcome {
+    private fun fuseki(dataset: String): Int {
         val model = ModelFactory.createDefaultModel()
         RDFParser.fromString(
             """
@@ -50,8 +47,9 @@ class JenaClientsTest {
             server.start()
             val base = "http://localhost:${server.port}"
             JenaClients.reset(base)
-            JenaClients.protocols("$base/jc")
-            return Outcome(JenaClients.passed, JenaClients.failures.associate { it.substringBefore(" -- ") to it })
+            JenaClients.protocols("$base/jc", JenaClients.Server.FUSEKI)
+            assertTrue(JenaClients.failures.isEmpty(), "$dataset\n" + JenaClients.failures.joinToString("\n"))
+            return JenaClients.passed
         } finally {
             server.stop()
         }
@@ -60,11 +58,7 @@ class JenaClientsTest {
     @Test fun fuseki_over_sparkles_answers_the_clients_as_fuseki_over_jena_does() {
         val jena = fuseki("a ja:DatasetTxnMem")
         val sparkles = fuseki("a s:DatasetSparkles ; s:memory true")
-        // a check that Fuseki itself does not pass describes the Sparkles server
-        val own = sparkles.failures.filterKeys { it !in jena.failures }
-        assertTrue(own.isEmpty(), own.values.joinToString("\n"))
-        assertEquals(jena.passed + jena.failures.size, sparkles.passed + sparkles.failures.size)
-        assertTrue(jena.failures.size <= FUSEKI_DIFFERS, jena.failures.values.joinToString("\n"))
+        assertEquals(jena, sparkles)
     }
 
     @Test fun an_embedded_connection_does_what_the_remote_ones_do() {
@@ -77,10 +71,5 @@ class JenaClientsTest {
                 dataset.close()
             }
         }
-    }
-
-    private companion object {
-        /** The checks that Fuseki does not pass. */
-        const val FUSEKI_DIFFERS = 0
     }
 }
