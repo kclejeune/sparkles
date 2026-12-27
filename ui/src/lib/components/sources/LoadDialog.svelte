@@ -19,7 +19,7 @@
     sourceError,
     type LoadInput,
   } from '$lib/sources';
-  import { loadRecipe, planLoad, type SourceLoadPlan } from '$lib/sources-api';
+  import { loadRecipe, planLoad, type SourceLoadPlan, type SourceRecipe } from '$lib/sources-api';
   import Modal from '$components/Modal.svelte';
 
   let {
@@ -52,7 +52,15 @@
     return (r && findVersion(r, i.version)?.distributions?.length) ?? 0;
   };
 
+  /** What the review describes and the load sends, whatever the form says by then. */
+  type Request = {
+    recipe: SourceRecipe;
+    resources: string[];
+    dataset: string;
+    create: boolean;
+  };
   type Review = {
+    request: Request;
     plan: SourceLoadPlan;
     /** The quads that each target graph holds now, for the graphs that exist. */
     replaced: { graph: string; quads: number }[];
@@ -67,6 +75,8 @@
   const problem = $derived.by(() => {
     for (const i of inputs) {
       if (!i.resource || !i.version) return 'Choose a source and a version for every graph.';
+      if (!sourceCatalog.permits([i.resource], 'load'))
+        return `Your access does not allow loading ${i.resource}.`;
       const g = graphProblem(i.graph);
       if (g) return g;
     }
@@ -77,20 +87,27 @@
     error = problem;
     if (error) return;
     busy = true;
+    const request: Request = {
+      recipe: loadRecipeOf($state.snapshot(inputs)),
+      resources: [...new Set(inputs.map((i) => i.resource))],
+      dataset: create ? name : target,
+      create,
+    };
     try {
-      const plan = await planLoad(loadRecipeOf(inputs));
-      if (create) {
-        review = { plan, replaced: [] };
+      const plan = await planLoad(request.recipe);
+      if (request.create) {
+        review = { request, plan, replaced: [] };
       } else {
         // the head first: a write in between then fails the condition instead of being lost
-        const branches = await api.branches(target);
+        const branches = await api.branches(request.dataset);
         const main = branches.branches.find((b) => b.name === 'main');
-        const stats = await api.datasetStats(target);
+        const stats = await api.datasetStats(request.dataset);
         const graphs = new Set(plan.files.map((f) => f.graph));
         const replaced = stats.graphs.flatMap((g) =>
           g.name && g.quads > 0 && graphs.has(g.name) ? [{ graph: g.name, quads: g.quads }] : [],
         );
         review = {
+          request,
           plan,
           replaced,
           // Only a replacement was confirmed against a head. A load into empty graphs does
@@ -116,22 +133,21 @@
 
   async function load() {
     if (!review) return;
+    const { request, ifMatch } = review;
+    const { recipe, resources, dataset: ds } = request;
     busy = true;
     error = null;
     try {
-      if (create) {
-        await api.createDataset(name, 'persistent');
+      sourceCatalog.demand(resources, 'load');
+      if (request.create) {
+        await api.createDataset(ds, 'persistent');
         // a refusal from here on leaves the new dataset, which the form then names
-        target = name;
+        target = ds;
         create = false;
+        review = { ...review, request: { ...request, create: false } };
         await app.refreshDatasets();
       }
-      const recipe = loadRecipeOf(inputs);
-      const [ds, ifMatch] = [target, review.ifMatch];
-      await startSourceTask(
-        inputs.map((i) => i.resource),
-        () => loadRecipe(ds, recipe, ifMatch),
-      );
+      await startSourceTask(resources, 'load', () => loadRecipe(ds, recipe, ifMatch));
       onclose();
     } catch (e) {
       error = sourceError(e);
@@ -141,6 +157,13 @@
       busy = false;
     }
   }
+
+  // the dialog can outlive the grant on one of several sources
+  $effect(() => {
+    if (!review || sourceCatalog.permits(review.request.resources, 'load')) return;
+    review = null;
+    error = 'Your access to a source of this load changed, so nothing was sent.';
+  });
 
   const bytes = $derived(review?.plan.files.reduce((n, f) => n + (f.byteSize ?? 0), 0) ?? 0);
   const unsized = $derived(review?.plan.files.some((f) => f.byteSize == null) ?? false);
@@ -159,6 +182,7 @@
   {#if !review}
     <form
       id="load-source"
+      inert={busy}
       onsubmit={(e) => {
         e.preventDefault();
         void preview();
@@ -245,8 +269,8 @@
     <p>
       {fmtCount(review.plan.files.length, 'file')}{bytes
         ? ` with ${unsized ? 'at least ' : ''}${fmtBytes(bytes)}`
-        : ''} into {create ? 'the new dataset' : 'the dataset'}
-      <strong class="mono">{create ? name : target}</strong>, in one commit.
+        : ''} into {review.request.create ? 'the new dataset' : 'the dataset'}
+      <strong class="mono">{review.request.dataset}</strong>, in one commit.
     </p>
     <ul>
       {#each review.plan.files as f, i (i)}
@@ -284,7 +308,7 @@
         class="btn primary"
         onclick={load}
         disabled={busy || (review.replaced.length > 0 && !confirmed)}
-        >{create ? 'Create and load' : 'Start load'}</button
+        >{review.request.create ? 'Create and load' : 'Start load'}</button
       >
     {:else}
       <button class="btn" onclick={onclose} disabled={busy}>Cancel</button>

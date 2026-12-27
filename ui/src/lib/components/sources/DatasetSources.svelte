@@ -2,7 +2,7 @@
   // The Sources tab of a dataset: the graphs that were loaded from catalog resources, what
   // their files cost, and the manifest of each load. The contract reports usage by resource,
   // so the tab reads the usage of every resource the caller sees.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import type { PrefixMap } from '$lib/rdf';
   import { auth } from '$lib/auth.svelte';
   import { fmtBytes, fmtInt } from '$lib/format';
@@ -51,6 +51,17 @@
     Number.POSITIVE_INFINITY,
   );
   onMount(() => () => manifest.stop());
+  // The server leaves out of a manifest what the caller's grants hide, so an answer or a
+  // read from before a change of the grants says too much. Read it again under the new ones.
+  $effect(() => {
+    void sourceCatalog.grants;
+    untrack(() => {
+      const read = manifest.ds;
+      if (read === null) return;
+      manifest.clear();
+      void manifest.load(read);
+    });
+  });
   function show(n: number | null) {
     if (n == null || !Number.isSafeInteger(n) || n < 1) return;
     commit = n;
@@ -63,7 +74,25 @@
       auth.can(ds, 'write') &&
       shown.plan.files.every((f) => allows(sourceCatalog.find(f.source.resource), 'load')),
   );
+  /**
+   * Whether the caller may withdraw `t` here. The tab belongs to the catalog, so it takes a
+   * grant to load every known source of what is withdrawn beside write access to the dataset.
+   * A source or a claim can reach any graph, so it takes the grant on all of them.
+   */
+  function mayWithdraw(t: WithdrawalTarget): boolean {
+    const known = [
+      ...graphs.map((g) => [g.graph, g.resource] as const),
+      ...(shown?.plan.files ?? []).map((f) => [f.graph, f.source.resource] as const),
+    ];
+    const ids = known.flatMap(([g, id]) => (t.kind !== 'graph' || g === t.iri ? [id] : []));
+    return auth.can(ds, 'write') && sourceCatalog.permits(ids, 'load');
+  }
+
   let asking = $state(false);
+  $effect(() => {
+    if (!mayLoad) loading = false;
+    if (!mayReload) asking = false;
+  });
   let busy = $state(false);
   let error = $state<string | null>(null);
   async function reload() {
@@ -73,7 +102,7 @@
     try {
       const [name, n] = [ds, Number(manifest.ds)];
       const resources = [...new Set(shown.plan.files.map((f) => f.source.resource))];
-      await startSourceTask(resources, () => reloadManifest(name, n));
+      await startSourceTask(resources, 'load', () => reloadManifest(name, n));
       asking = false;
     } catch (e) {
       error = sourceError(e);
@@ -132,7 +161,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each graphs as g (`${g.graph} ${g.resource} ${g.version} ${g.sha256}`)}
+            {#each graphs as g, i (i)}
               <tr>
                 <td class="mono wrap"
                   >{g.graph}
@@ -237,7 +266,7 @@
   </section>
 </div>
 
-{#if loading}<LoadDialog dataset={ds} onclose={() => (loading = false)} />{/if}
+{#if loading && mayLoad}<LoadDialog dataset={ds} onclose={() => (loading = false)} />{/if}
 <ConfirmDangerModal
   open={asking && mayReload}
   title="Reload from commit {manifest.ds}?"
@@ -257,7 +286,8 @@
     {ds}
     target={withdrawal}
     {prefixes}
-    canWrite={auth.can(ds, 'write')}
+    canWrite={mayWithdraw}
+    needs="write access to this dataset and to its sources in the catalog"
     suggestions={{
       graph: [
         ...new Set([

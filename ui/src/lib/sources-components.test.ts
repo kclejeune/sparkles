@@ -9,8 +9,9 @@ import SourceTaskCard from './components/sources/SourceTaskCard.svelte';
 import VersionDetail from './components/sources/VersionDetail.svelte';
 import { sourceCatalog } from './source-catalog.svelte';
 import { navItems } from './shell';
+import { removeVersion, retireVersion } from './sources-api';
 import { list, readOnly, resource, sourceTask } from './sources-fixture';
-import { routes } from './routes';
+import { routes, versionOfSegment } from './routes';
 
 vi.mock('$app/state', () => ({
   page: { url: new URL('http://localhost/ui/sources'), params: {} },
@@ -76,9 +77,8 @@ describe('a reader', () => {
     expect(buttons(version).filter((b) => CHANGES.test(b))).toEqual([]);
   });
 
-  it('cannot cancel or retry a task', () => {
-    const task = sourceTask();
-    const html = render(SourceTaskCard, { props: { task, retry: async () => task } }).body;
+  it('sees the progress of a task without a control', () => {
+    const html = render(SourceTaskCard, { props: { task: sourceTask() } }).body;
     expect(html).toContain('1.0 KiB of 4.0 KiB received');
     expect(buttons(html)).toEqual([]);
   });
@@ -107,13 +107,13 @@ describe('a writer', () => {
 
   it('may cancel a running transfer, which shows its bytes and resumed offset', () => {
     const task = sourceTask({ progress: { resumedFrom: 512 } });
-    const html = render(SourceTaskCard, { props: { task, manage: true } }).body;
+    const html = render(SourceTaskCard, { props: { task, cancellable: true } }).body;
     expect(buttons(html)).toEqual(['Cancel']);
     expect(html).toContain('aria-valuenow="25"');
     expect(html).toContain('Resumed at 512 B');
     const done = sourceTask({ state: 'cancelled', cancellable: false });
     const again = render(SourceTaskCard, {
-      props: { task: done, manage: true, retry: async () => done },
+      props: { task: done, retry: async () => done },
     }).body;
     expect(buttons(again)).toEqual(['Retry']);
     expect(again).toContain('without a commit');
@@ -122,5 +122,24 @@ describe('a writer', () => {
 
 it('escapes the ids and versions of an address', () => {
   expect(routes.sourceVersion('obo-go', '1.0+a')).toMatch(/\/sources\/obo-go\/versions\/1\.0%2Ba$/);
+  // a browser would resolve these, escaped or not
+  for (const v of ['.', '..']) {
+    const { pathname } = new URL(routes.sourceVersion('obo-go', v), 'http://localhost');
+    const segment = pathname.split('/versions/')[1];
+    expect(versionOfSegment(decodeURIComponent(segment))).toBe(v);
+  }
   expect(routes.sources({ view: null })).toMatch(/\/sources$/);
+});
+
+it('sends no request about a version that a path cannot name', async () => {
+  const fetched = vi.fn();
+  vi.stubGlobal('fetch', fetched);
+  expect(() => removeVersion('obo-go', '..')).toThrow('cannot name');
+  expect(() => retireVersion('obo-go', '.')).toThrow('cannot name');
+  expect(fetched).not.toHaveBeenCalled();
+  const version = { ...go.versions[0], version: '..' };
+  const r = { ...go, versions: [version] };
+  await see(200, list([r]));
+  const shown = buttons(render(VersionDetail, { props: { resource: r, version } }).body);
+  expect(shown.filter((b) => CHANGES.test(b))).toEqual(['Load…']);
 });

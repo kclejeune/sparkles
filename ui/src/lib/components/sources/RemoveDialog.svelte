@@ -23,9 +23,14 @@
 
   const usage = $derived(sourceCatalog.usage(resource.id));
   onMount(() => sourceCatalog.readUsage([resource.id], true));
-  const graphs = $derived(
-    (usage.data?.bindings ?? []).filter((b) => !removal.version || b.version === removal.version),
-  );
+  /** Each graph once, though several files of a version can be loaded into it. */
+  const graphs = $derived([
+    ...new Map(
+      (usage.data?.bindings ?? [])
+        .filter((b) => !removal.version || b.version === removal.version)
+        .map((b) => [JSON.stringify([b.dataset, b.graph, b.mirror]), b] as const),
+    ),
+  ]);
   const pins = $derived(
     (removal.version ? [removal.version] : resource.versions.map((v) => v.version)).flatMap((v) =>
       pinnedBy(sourceCatalog.resources, resource.id, v),
@@ -46,6 +51,7 @@
     busy = true;
     error = null;
     try {
+      sourceCatalog.demand([resource.id], removal.action);
       if (removal.action === 'delete') await deleteResource(resource.id);
       else if (removal.action === 'retire') await retireVersion(resource.id, removal.version!);
       else await removeVersion(resource.id, removal.version!);
@@ -87,7 +93,7 @@
   {#if usage.data}
     {#if graphs.length || pins.length}
       <ul data-testid="consumers">
-        {#each graphs as b (`${b.dataset} ${b.graph} ${b.sha256}`)}
+        {#each graphs as [key, b] (key)}
           <li>
             <a class="mono" href={routes.dataset(b.dataset, { tab: 'sources' })}>{b.dataset}</a>,
             graph <span class="mono">{b.graph}</span>

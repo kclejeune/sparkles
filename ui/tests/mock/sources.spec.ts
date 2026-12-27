@@ -28,13 +28,19 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
     tier,
     records: [resource('obo-go'), resource('obo-chebi')] as Resource[],
     bindings: { 'obo-go': [{ dataset: 'org', graph: GRAPH }] } as Record<string, Binding[]>,
+    /** Sources that a writer of the others may only read. */
+    readers: [] as string[],
     tasks: [] as SourceTask[],
+    admin: false,
+    /** Holds the answer to a load plan until it resolves. */
+    plan: Promise.resolve() as Promise<unknown>,
     proposal: true,
     /** Every request about the catalog, as `METHOD path`. */
     asked: [] as string[],
     bodies: [] as { path: string; body: unknown; ifMatch?: string }[],
   };
-  const seen = () => (s.tier === 'read-only' ? s.records.map(readOnly) : s.records);
+  const seen = () =>
+    s.records.map((r) => (s.tier === 'read-only' || s.readers.includes(r.id) ? readOnly(r) : r));
   const gone = { status: 404, json: { error: 'no such resource', code: 'no-such-resource' } };
   const start = (over: Parameters<typeof sourceTask>[0]) => {
     const task = sourceTask({
@@ -82,7 +88,9 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
       if (method !== 'GET') s.bodies.push({ path, body, ifMatch: request.headers()['if-match'] });
       if (s.tier === 'hidden') return route.fulfill(gone);
       if (path === '/$/resources' && method === 'GET')
-        return route.fulfill({ json: list(seen(), s.tier === 'read-only' ? [] : ['obo-*']) });
+        return route.fulfill({
+          json: list(seen(), s.tier === 'read-only' ? [] : [s.admin ? '*' : 'obo-*']),
+        });
       if (method !== 'GET' && s.tier === 'read-only')
         return route.fulfill({ status: 403, json: { error: 'forbidden', code: 'forbidden' } });
       if (path === '/$/resources') {
@@ -96,7 +104,25 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
         s.records.push(made);
         return route.fulfill({ status: 201, json: made });
       }
+      const manifest = /\/manifests\/\d+$/.exec(path);
+      if (manifest)
+        return route.fulfill({
+          json: {
+            by: seen().length > 1 ? 'user:loader' : null,
+            reloadedFrom: null,
+            plan: {
+              files: ['obo-go', 'obo-chebi'].map((id) => ({
+                graph: `urn:${id}`,
+                source: { resource: id, version: '1' },
+                ...(seen().some((r) => r.id === id)
+                  ? { url: `https://example.org/secret-${id}.nt` }
+                  : { sha256: digest('1') }),
+              })),
+            },
+          },
+        });
       if (path === '/$/sources/plan') {
+        await s.plan;
         const files = body.inputs.map(
           (i: { source: { resource: string; version: string }; graph: string }) => ({
             ...i,
@@ -342,6 +368,165 @@ test('a writer accepts a proposal, promotes it and retires a version', async ({ 
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Retire version 1' })).toHaveCount(0);
   await expect(page.getByRole('row', { name: /^1 retired/ })).toBeVisible();
+});
+
+test('a load sends what was reviewed, though the form changed during the review', async ({
+  page,
+}) => {
+  const s = await serve(page, 'read-write');
+  let answer = () => {};
+  s.plan = new Promise<void>((resolve) => (answer = resolve));
+  await page.goto('/ui/sources/obo-go');
+  await page.getByRole('button', { name: 'Load…' }).click();
+  await page.getByLabel('Target graph').fill('urn:reviewed');
+  await page.getByRole('combobox', { name: /^Dataset/ }).selectOption('lab');
+  await page.getByRole('button', { name: 'Review load' }).click();
+  await expect.poll(() => s.asked).toContain('POST /$/sources/plan');
+  // the form refuses a person's input, and a change that arrives anyway is not sent
+  await expect(page.locator('#load-source')).toHaveAttribute('inert', '');
+  await page.locator('#load-source').evaluate((form, graph) => {
+    const input = form.querySelector<HTMLInputElement>('input[placeholder$="graph"]')!;
+    input.value = graph;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const dataset = [...form.querySelectorAll('select')].at(-1)!;
+    dataset.value = 'org';
+    dataset.dispatchEvent(new Event('change', { bubbles: true }));
+  }, GRAPH);
+  answer();
+  const review = page.getByRole('dialog', { name: 'Review the load' });
+  await expect(review).toContainText('urn:reviewed');
+  await expect(review.locator('strong')).toHaveText('lab');
+  await review.getByRole('button', { name: 'Start load' }).click();
+  await expect(review).toHaveCount(0);
+  const sent = s.bodies.at(-1)!;
+  expect(sent.path).toBe('/$/sources/lab/load');
+  expect(JSON.stringify(sent.body)).toContain('urn:reviewed');
+  expect(JSON.stringify(sent.body)).not.toContain(GRAPH);
+});
+
+test('a downgrade to read-only closes every open dialog', async ({ page }) => {
+  test.setTimeout(150_000);
+  const s = await serve(page, 'read-write');
+  await page.clock.install();
+  const cases: [string, string][] = [
+    ['/ui/sources/obo-go', 'Edit'],
+    ['/ui/sources/obo-go', 'Delete'],
+    ['/ui/sources/obo-go', 'Add version'],
+    ['/ui/sources/obo-go', 'Load…'],
+    ['/ui/sources/obo-go', 'Create mirror'],
+    ['/ui/sources/obo-go', 'Edit schedule'],
+    ['/ui/sources/obo-go', 'Retire version 1'],
+    ['/ui/sources/obo-go/versions/1', 'Mirror…'],
+    ['/ui/sources/obo-go/versions/1', 'Remove version…'],
+    ['/ui/sources', 'Register source'],
+    ['/ui/datasets/org?tab=sources', 'Load a source'],
+  ];
+  for (const [link, button] of cases) {
+    const control = page
+      .getByRole('button', { name: button, exact: true })
+      .or(page.getByRole('menuitem', { name: button, exact: true }));
+    // a narrow header folds its last actions into a menu
+    const more = page.getByRole('button', { name: 'More actions', exact: true });
+    s.tier = 'read-write';
+    await page.goto(link);
+    await control.or(more).first().waitFor();
+    if (!(await control.isVisible())) await more.click();
+    await control.click();
+    await expect(page.getByRole('dialog'), button).toBeVisible();
+    s.tier = 'read-only';
+    await page.clock.runFor(61_000);
+    await expect(page.getByRole('dialog'), button).toHaveCount(0);
+    // a later grant does not bring the dialog back
+    s.tier = 'read-write';
+    await page.clock.runFor(61_000);
+    await expect(control.or(more).first()).toBeVisible();
+    await expect(page.getByRole('dialog'), button).toHaveCount(0);
+  }
+  expect(s.bodies).toEqual([]);
+});
+
+test('with mixed grants each task follows its own source', async ({ page }) => {
+  const s = await serve(page, 'read-write');
+  s.readers = ['obo-chebi'];
+  const at = new Date().toISOString();
+  s.tasks = [
+    sourceTask({ id: '1', startedAt: at, progress: { resource: 'obo-go' } }),
+    sourceTask({ id: '2', startedAt: at, progress: { resource: 'obo-chebi' } }),
+    sourceTask({
+      id: '3',
+      startedAt: at,
+      kind: 'source-fetch',
+      state: 'failed',
+      progress: { resource: 'obo-go' },
+    }),
+    sourceTask({
+      id: '4',
+      startedAt: at,
+      kind: 'source-fetch',
+      state: 'failed',
+      progress: { resource: 'obo-chebi' },
+    }),
+  ];
+  await page.goto('/ui/sources?view=tasks');
+  const task = (id: string) => page.getByRole('article', { name: new RegExp(`task ${id}$`) });
+  await expect(task('1').getByRole('button')).toHaveText(['Cancel']);
+  await expect(task('3').getByRole('button')).toHaveText(['Retry']);
+  await expect(task('2')).toBeVisible();
+  await expect(task('2').getByRole('button')).toHaveCount(0);
+  await expect(task('4').getByRole('button')).toHaveCount(0);
+
+  await page.goto('/ui/admin/server');
+  await expect(page.getByRole('button', { name: /^Cancel task 1 / })).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Cancel task 2 / })).toHaveCount(0);
+});
+
+test('a manifest is read again when one of its sources is revoked', async ({ page }) => {
+  const s = await serve(page, 'read-write');
+  await page.clock.install();
+  await page.goto('/ui/datasets/org?tab=sources');
+  await page.getByRole('spinbutton', { name: 'Commit' }).fill('7');
+  await page.getByRole('button', { name: 'Read manifest' }).click();
+  const main = page.locator('main');
+  await expect(main).toContainText('secret-obo-chebi');
+  await expect(main).toContainText('user:loader');
+  s.records = s.records.filter((r) => r.id !== 'obo-chebi');
+  await page.clock.runFor(61_000);
+  await expect(main).not.toContainText('secret-obo-chebi');
+  await expect(main).not.toContainText('user:loader');
+  await expect(main).toContainText('secret-obo-go');
+  await expect(page.getByRole('button', { name: 'Reload graphs…' })).toHaveCount(0);
+});
+
+test('the source store shows only with administration of a visible catalog', async ({ page }) => {
+  const s = await serve(page, 'hidden');
+  const store = page.getByRole('heading', { name: 'Source store' });
+  for (const tier of ['hidden', 'read-write'] as const) {
+    s.tier = tier;
+    s.asked = [];
+    await page.goto('/ui/admin/storage?ds=org');
+    await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+    await expect.poll(() => s.asked).toContain('GET /$/resources');
+    await page.waitForLoadState('networkidle');
+    await expect(store).toHaveCount(0);
+    expect(s.asked).not.toContain('GET /$/sources/storage');
+  }
+  s.admin = true;
+  await page.reload();
+  await expect(store).toBeVisible();
+  await expect.poll(() => s.asked).toContain('GET /$/sources/storage');
+});
+
+test('files with the same content list a consumer once', async ({ page }) => {
+  const s = await serve(page, 'read-write');
+  s.bindings['obo-go'].push({ dataset: 'org', graph: GRAPH });
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/ui/datasets/org?tab=sources');
+  await expect(page.getByRole('row', { name: new RegExp(GRAPH) })).toHaveCount(2);
+  await page.goto('/ui/sources/obo-go');
+  await page.getByRole('button', { name: 'Retire version 1' }).click();
+  await expect(page.getByTestId('consumers').getByRole('listitem')).toHaveCount(1);
+  expect(errors).toEqual([]);
 });
 
 test('two datasets share one stored file', async ({ page }) => {

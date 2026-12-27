@@ -22,6 +22,7 @@
   import { useCommands } from '$lib/launcher.svelte';
   import { poll, type PollRetry } from '$lib/poll';
   import { DatasetRead } from '$lib/read-state.svelte';
+  import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { Generation } from '$lib/supersede';
   import { lastTransfer, tieringSummary } from '$lib/tiering';
   import ConfirmDangerModal from '$components/ConfirmDangerModal.svelte';
@@ -530,7 +531,7 @@
       {/if}
     </section>
   {/if}
-  {#if auth.serverAdmin}<SourceStorePanel />{/if}
+  {#if sourceCatalog.visible && sourceCatalog.admin}<SourceStorePanel />{/if}
 </div>
 
 <ConfirmDangerModal

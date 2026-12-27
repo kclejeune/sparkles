@@ -1,8 +1,7 @@
 <script lang="ts">
   // The source tasks that `filter` accepts, from the one poller of `/$/tasks`.
   import { onMount } from 'svelte';
-  import { sourceCatalog } from '$lib/source-catalog.svelte';
-  import { retryOf } from '$lib/source-tasks.svelte';
+  import { mayCancelSource, retryOf } from '$lib/source-tasks.svelte';
   import { isSourceTask } from '$lib/sources';
   import type { SourceTask } from '$lib/sources-api';
   import { taskFeed } from '$lib/tasks.svelte';
@@ -35,7 +34,7 @@
       </div>
     {/if}
     {#each shown as t (`${t.id} ${t.startedAt}`)}
-      <SourceTaskCard task={t} manage={sourceCatalog.manages} retry={retryOf(t)} />
+      <SourceTaskCard task={t} cancellable={mayCancelSource(t)} retry={retryOf(t)} />
     {:else}
       <p class="panel-body faint">
         {taskFeed.loaded

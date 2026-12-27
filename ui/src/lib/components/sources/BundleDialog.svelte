@@ -20,7 +20,7 @@
     error = null;
     try {
       const [r, v, ds] = [id, version, dataset];
-      await startSourceTask([r], () => installBundle(r, v, ds));
+      await startSourceTask([r], 'load', () => installBundle(r, v, ds));
       onclose();
     } catch (e) {
       error = sourceError(e);

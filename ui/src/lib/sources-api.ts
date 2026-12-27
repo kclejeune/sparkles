@@ -32,7 +32,12 @@ export type SourceTask = Task & { detail?: Schemas['SourceTask']['detail'] };
 
 const enc = encodeURIComponent;
 const resource = (id: string) => `/$/resources/${enc(id)}`;
-const versionOf = (id: string, version: string) => `${resource(id)}/versions/${enc(version)}`;
+function versionOf(id: string, version: string): string {
+  // the browser would resolve the segment and send the request to another route
+  if (version === '.' || version === '..')
+    throw new Error(`A request cannot name the version ${version}.`);
+  return `${resource(id)}/versions/${enc(version)}`;
+}
 
 function send(method: string, body?: unknown, headers: Record<string, string> = {}): RequestInit {
   return body === undefined

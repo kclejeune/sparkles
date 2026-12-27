@@ -33,6 +33,7 @@
     busy = true;
     error = null;
     try {
+      sourceCatalog.demand([id], 'edit');
       await api.updateResource(id, resourceUpdate(read.resource, draft), read.etag);
       await sourceCatalog.changed();
       onclose();

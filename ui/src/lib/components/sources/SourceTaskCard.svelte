@@ -19,12 +19,13 @@
 
   let {
     task,
-    manage = false,
+    cancellable = false,
     retry = null,
   }: {
     task: SourceTask;
-    /** Whether to offer Cancel and Retry. */
-    manage?: boolean;
+    /** Whether the caller may stop the task. */
+    cancellable?: boolean;
+    /** Runs it again, when the caller may. */
     retry?: (() => Promise<SourceTask>) | null;
   } = $props();
 
@@ -74,11 +75,11 @@
     >
     <span class="spacer"></span>
     <span class="faint small">{fmtRelative(task.startedAt)}</span>
-    {#if manage && active && task.cancellable}
+    {#if cancellable && active}
       <button class="btn sm" disabled={busy} onclick={() => act(() => cancelTask(task.id))}
         >Cancel</button
       >
-    {:else if manage && retry}
+    {:else if retry && !active}
       <button class="btn sm" disabled={busy} onclick={() => act(retry)}>Retry</button>
     {/if}
   </div>

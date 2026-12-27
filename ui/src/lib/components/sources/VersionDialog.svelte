@@ -34,6 +34,7 @@
     if (error) return;
     busy = true;
     try {
+      sourceCatalog.demand([resource.id], 'add-version');
       await addVersion(resource.id, versionInput(draft));
       await sourceCatalog.changed();
       onclose();

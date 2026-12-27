@@ -36,7 +36,7 @@
     busy = true;
     try {
       const [id, v, to] = [resource.id, chosen, { dataset, graph }];
-      await startSourceTask([id], () => promoteVersion(id, v, to));
+      await startSourceTask([id], 'mirror', () => promoteVersion(id, v, to));
       onclose();
     } catch (e) {
       sourceCatalog.noteFailure(e);

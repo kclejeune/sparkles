@@ -55,6 +55,15 @@ export function editorOf(kinds: readonly string[]): Editor {
     : 'ontology';
 }
 
+/**
+ * A version as a path segment. A browser resolves `.` and `..` away even when they are
+ * escaped, so they get a `~`, which no version contains.
+ */
+const segment = (version: string) =>
+  version === '.' || version === '..' ? `~${version}` : encodeURIComponent(version);
+/** The version that a segment of {@link routes.sourceVersion} names. */
+export const versionOfSegment = (value: string) => value.replace(/^~/, '');
+
 export const routes = {
   /** The app's base path, such as `/ui`. */
   get base() {
@@ -66,7 +75,7 @@ export const routes = {
   sources: (params: Params = {}) => `${base}/sources${q(params)}`,
   source: (id: string) => `${base}/sources/${encodeURIComponent(id)}`,
   sourceVersion: (id: string, version: string) =>
-    `${base}/sources/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`,
+    `${base}/sources/${encodeURIComponent(id)}/versions/${segment(version)}`,
   /** A dataset's own page, such as its Sources tab. */
   dataset: (name: string, params: Params = {}) =>
     `${base}/datasets/${encodeURIComponent(name)}${q(params)}`,

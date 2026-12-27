@@ -10,7 +10,8 @@ import { ApiError, errorMessage } from './api';
 import type { PollRetry } from './poll';
 import { DatasetRead } from './read-state.svelte';
 import * as sources from './sources-api';
-import type { Resource, ResourceList, ResourceUsage } from './sources-api';
+import { allows } from './sources';
+import type { Resource, ResourceList, ResourceUsage, SourceAction } from './sources-api';
 import { LatestRun } from './supersede';
 
 export type CatalogPhase =
@@ -47,6 +48,14 @@ class SourceCatalog {
   /** Bumped when a source operation may have changed schedules, usage or stored bytes. */
   epoch = $state(0);
 
+  /**
+   * What the caller may see and do, as text. It changes with a grant and not with a record,
+   * so an answer that the server redacted for the caller is good while it stays the same.
+   */
+  readonly grants = $derived(
+    JSON.stringify([this.phase, this.access, this.resources.map((r) => [r.id, r.access])]),
+  );
+
   /** The caller that the state belongs to. */
   #session: string | null = null;
   #json = '';
@@ -66,16 +75,22 @@ class SourceCatalog {
     return this.access?.admin === true;
   }
 
-  /** Whether some record offers a change, or the caller may create one. */
-  get manages(): boolean {
-    return (
-      (this.access?.create?.length ?? 0) > 0 ||
-      this.resources.some((r) => (r.access?.actions?.length ?? 0) > 0)
-    );
-  }
-
   find(id: string): Resource | undefined {
     return this.resources.find((r) => r.id === id);
+  }
+
+  /** Whether the caller may do `action` on each of `ids` now. */
+  permits(ids: readonly string[], action: SourceAction): boolean {
+    return ids.length > 0 && ids.every((id) => allows(this.find(id), action));
+  }
+
+  /**
+   * Refuse a change that the newest grants no longer cover. A dialog calls this as it submits,
+   * since a grant can change between its opening and the request.
+   */
+  demand(ids: readonly string[], action: SourceAction): void {
+    if (!this.permits(ids, action))
+      throw new Error('Your access to the source changed, so nothing was sent.');
   }
 
   /** Forget everything when another caller signs in. True when the caller changed. */

@@ -5,12 +5,12 @@
 import { app, toasts } from './app.svelte';
 import { sourceCatalog } from './source-catalog.svelte';
 import * as api from './sources-api';
-import type { SourceTask } from './sources-api';
+import type { SourceAction, SourceTask } from './sources-api';
 import { isSourceTask, sourceTaskLabel, taskOf, taskOutcome } from './sources';
 import { followTasks, taskActive, taskFeed } from './tasks.svelte';
 
 type Start = () => Promise<SourceTask>;
-type Started = { resources: string[]; start: Start };
+type Started = { resources: string[]; action: SourceAction; start: Start };
 
 /** A restarted server gives out the same ids again. */
 const keyOf = (t: SourceTask) => `${t.id} ${t.startedAt}`;
@@ -18,14 +18,27 @@ const keyOf = (t: SourceTask) => `${t.id} ${t.startedAt}`;
 const started = new Map<string, Started>();
 const MAX_STARTED = 200;
 
-/** Start an operation on `resources` and follow its task. A refusal rejects. */
+/** The action that starting, cancelling and retrying a task of each kind needs. */
+const ACTIONS: Record<string, SourceAction> = {
+  'source-load': 'load',
+  'source-check': 'check',
+  'source-fetch': 'fetch',
+  'source-mirror': 'mirror',
+};
+
+/**
+ * Start an operation that needs `action` on each of `resources`, and follow its task. A
+ * refusal rejects, and so does a grant that no longer covers the operation.
+ */
 export async function startSourceTask(
   resources: readonly string[],
+  action: SourceAction,
   start: Start,
 ): Promise<SourceTask> {
   try {
+    sourceCatalog.demand(resources, action);
     const task = await start();
-    started.set(keyOf(task), { resources: [...resources], start });
+    started.set(keyOf(task), { resources: [...resources], action, start });
     if (started.size > MAX_STARTED) started.delete(started.keys().next().value!);
     void taskFeed.refresh();
     return task;
@@ -40,6 +53,21 @@ export const taskConcerns = (t: SourceTask, id: string): boolean =>
   taskOf(t, id) || (started.get(keyOf(t))?.resources.includes(id) ?? false);
 
 /**
+ * Whether the caller may stop `t`, which takes the task's action on every resource that it is
+ * known to work on. Administrators also stop a task whose resource is unknown or gone.
+ */
+export function mayCancelSource(t: SourceTask): boolean {
+  const action = ACTIONS[t.kind];
+  if (!action || !t.cancellable || !taskActive(t)) return false;
+  const named = t.detail?.progress?.resource;
+  const ids = new Set(started.get(keyOf(t))?.resources);
+  if (named) ids.add(named);
+  if (sourceCatalog.admin)
+    return [...ids].every((id) => !sourceCatalog.find(id) || sourceCatalog.permits([id], action));
+  return sourceCatalog.permits([...ids], action);
+}
+
+/**
  * How to run a failed or cancelled task again, or null when its request is unknown. A check
  * and a fetch follow from the resource that the task names. The recipe of a load and the
  * target of a promotion are known only to the tab that started them.
@@ -47,15 +75,18 @@ export const taskConcerns = (t: SourceTask, id: string): boolean =>
 export function retryOf(t: SourceTask): (() => Promise<SourceTask>) | null {
   if (taskActive(t) || t.state === 'done') return null;
   const mine = started.get(keyOf(t));
-  if (mine) return () => startSourceTask(mine.resources, mine.start);
+  if (mine)
+    return sourceCatalog.permits(mine.resources, mine.action)
+      ? () => startSourceTask(mine.resources, mine.action, mine.start)
+      : null;
   const p = t.detail?.progress;
-  const record = p?.resource ? sourceCatalog.find(p.resource) : undefined;
-  if (!p || !record) return null;
-  const actions = record.access?.actions ?? [];
-  if (t.kind === 'source-check' && actions.includes('check'))
-    return () => startSourceTask([p.resource], () => api.checkSource(p.resource));
-  if (t.kind === 'source-fetch' && actions.includes('fetch'))
-    return () => startSourceTask([p.resource], () => api.fetchVersion(p.resource, p.version));
+  const action = ACTIONS[t.kind];
+  if (!p || !sourceCatalog.permits([p.resource], action)) return null;
+  if (action === 'check')
+    return () => startSourceTask([p.resource], action, () => api.checkSource(p.resource));
+  if (action === 'fetch')
+    return () =>
+      startSourceTask([p.resource], action, () => api.fetchVersion(p.resource, p.version));
   return null;
 }
 

@@ -462,7 +462,7 @@ test('a reader is refused the preview, because a dry run needs write permission'
   await expect(bucket(page, 'survives')).toHaveCount(0);
   await expect(page.getByRole('checkbox', { name: /I want to withdraw/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Compare answers/ })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toHaveCount(0);
 });
 
 test('the graphs of a dataset and of a source load offer the preview', async ({ page }) => {
@@ -501,7 +501,11 @@ test('the graphs of a dataset and of a source load offer the preview', async ({ 
   await page.getByRole('button', { name: 'Read manifest' }).click();
   await page.getByRole('button', { name: `Preview withdrawal of ${EX}loaded` }).click();
   await settled(page, 'ready');
-  await expect(page.getByRole('checkbox', { name: /example\.org\/loaded/ })).toBeVisible();
+  // the caller reads the catalog, so the tab offers the inspection and no write
+  await expect(page.getByTestId('withdrawal-explorer')).toContainText('its sources in the catalog');
+  await expect(page.getByRole('checkbox', { name: /I want to withdraw/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Compare answers/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toHaveCount(0);
 });
 
 test.describe('on a phone', () => {

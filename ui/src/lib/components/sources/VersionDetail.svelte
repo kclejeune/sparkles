@@ -8,7 +8,14 @@
   import { routes } from '$lib/routes';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { startSourceTask, taskConcerns } from '$lib/source-tasks.svelte';
-  import { allowsVersion, currentVersion, pinnedBy, sourceError } from '$lib/sources';
+  import {
+    addressable,
+    allows,
+    allowsVersion,
+    currentVersion,
+    pinnedBy,
+    sourceError,
+  } from '$lib/sources';
   import {
     fetchVersion,
     licenseReport,
@@ -56,6 +63,16 @@
   type Dialog = { is: 'load' | 'mirror' | 'bundle' } | { is: 'remove'; removal: Removal };
   let dialog = $state.raw<Dialog | null>(null);
   const close = () => (dialog = null);
+  const NEEDS = { load: 'load', mirror: 'mirror', bundle: 'load' } as const;
+  /** The open dialog while the caller still has its action. A lost action closes it for good. */
+  const shown = $derived(
+    dialog && allows(resource, dialog.is === 'remove' ? dialog.removal.action : NEEDS[dialog.is])
+      ? dialog
+      : null,
+  );
+  $effect(() => {
+    if (dialog && !shown) dialog = null;
+  });
   let busy = $state(false);
   let error = $state<string | null>(null);
   async function fetchFiles() {
@@ -63,7 +80,7 @@
     error = null;
     try {
       const [r, n] = [id, v];
-      await startSourceTask([r], () => fetchVersion(r, n));
+      await startSourceTask([r], 'fetch', () => fetchVersion(r, n));
     } catch (e) {
       error = sourceError(e);
     } finally {
@@ -105,7 +122,7 @@
       {#if allowsVersion(resource, version, 'mirror')}
         <button class="btn" onclick={() => (dialog = { is: 'mirror' })}>Mirror…</button>
       {/if}
-      {#if resource.kind === 'vocabulary' && allowsVersion(resource, version, 'load')}
+      {#if resource.kind === 'vocabulary' && addressable(v) && allowsVersion(resource, version, 'load')}
         <button class="btn" onclick={() => (dialog = { is: 'bundle' })}>Install bundle…</button>
       {/if}
       {#if allowsVersion(resource, version, 'retire')}
@@ -279,16 +296,16 @@
   </section>
 </div>
 
-{#if dialog?.is === 'load'}
+{#if shown?.is === 'load'}
   <LoadDialog resource={id} version={v} onclose={close} />
-{:else if dialog?.is === 'mirror'}
+{:else if shown?.is === 'mirror'}
   <MirrorDialog {resource} version={v} onclose={close} />
-{:else if dialog?.is === 'bundle'}
+{:else if shown?.is === 'bundle'}
   <BundleDialog {id} version={v} onclose={close} />
-{:else if dialog?.is === 'remove'}
+{:else if shown?.is === 'remove'}
   <RemoveDialog
     {resource}
-    removal={dialog.removal}
+    removal={shown.removal}
     onclose={close}
     ondone={() => {
       const removed = dialog?.is === 'remove' && dialog.removal.action === 'remove-version';

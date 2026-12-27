@@ -46,15 +46,20 @@ it('asks nothing about a source of a hidden catalog beyond the probe', async () 
   expect(new Set(asked)).toEqual(new Set(['/$/resources']));
 });
 
-it('shows a visible catalog, and whether the caller manages any of it', async () => {
+it('shows a visible catalog, and what the caller may change in it', async () => {
   show([readOnly(go)], []);
   expect(await sourceCatalog.refresh()).toBe(true);
   expect(sourceCatalog.visible).toBe(true);
-  expect(sourceCatalog.manages).toBe(false);
+  expect(sourceCatalog.permits(['obo-go'], 'load')).toBe(false);
+  expect(() => sourceCatalog.demand(['obo-go'], 'load')).toThrow('Your access');
+  const before = sourceCatalog.grants;
   expect(await sourceCatalog.refresh()).toBe(false);
   show([go], ['obo-*']);
   await sourceCatalog.refresh();
-  expect(sourceCatalog.manages).toBe(true);
+  expect(sourceCatalog.permits(['obo-go'], 'load')).toBe(true);
+  expect(sourceCatalog.permits(['obo-go', 'obo-chebi'], 'load')).toBe(false);
+  expect(sourceCatalog.permits([], 'load')).toBe(false);
+  expect(sourceCatalog.grants).not.toBe(before);
   expect(sourceCatalog.admin).toBe(false);
 });
 

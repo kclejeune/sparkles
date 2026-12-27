@@ -51,6 +51,16 @@
     | { is: 'remove'; removal: Removal };
   let dialog = $state.raw<Dialog | null>(null);
   const close = () => (dialog = null);
+  const NEEDS = { edit: 'edit', version: 'add-version', load: 'load', mirror: 'mirror' } as const;
+  /** The open dialog while the caller still has its action. A lost action closes it for good. */
+  const shown = $derived(
+    dialog && allows(resource, dialog.is === 'remove' ? dialog.removal.action : NEEDS[dialog.is])
+      ? dialog
+      : null,
+  );
+  $effect(() => {
+    if (dialog && !shown) dialog = null;
+  });
 
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -68,6 +78,7 @@
   }
   const terms = (accept: boolean) =>
     act(async () => {
+      sourceCatalog.demand([id], accept ? 'accept-terms' : 'withdraw-terms');
       await (accept ? acceptTerms(id) : withdrawTerms(id));
       await sourceCatalog.changed();
     });
@@ -248,8 +259,9 @@
                         aria-label="Fetch {v.version}"
                         disabled={busy}
                         onclick={() =>
-                          act(() => startSourceTask([id], () => fetchVersion(id, v.version)))}
-                        >Fetch</button
+                          act(() =>
+                            startSourceTask([id], 'fetch', () => fetchVersion(id, v.version)),
+                          )}>Fetch</button
                       >
                     {/if}
                     {#if allowsVersion(resource, v, 'retire')}
@@ -398,23 +410,23 @@
   {/if}
 </div>
 
-{#if dialog?.is === 'edit'}
+{#if shown?.is === 'edit'}
   <EditDialog {id} onclose={close} />
-{:else if dialog?.is === 'version'}
+{:else if shown?.is === 'version'}
   <VersionDialog {resource} onclose={close} />
-{:else if dialog?.is === 'load'}
-  <LoadDialog resource={id} version={dialog.version} onclose={close} />
-{:else if dialog?.is === 'mirror'}
+{:else if shown?.is === 'load'}
+  <LoadDialog resource={id} version={shown.version} onclose={close} />
+{:else if shown?.is === 'mirror'}
   <MirrorDialog
     {resource}
-    version={dialog.version ?? ''}
-    target={dialog.target ?? null}
+    version={shown.version ?? ''}
+    target={shown.target ?? null}
     onclose={close}
   />
-{:else if dialog?.is === 'remove'}
+{:else if shown?.is === 'remove'}
   <RemoveDialog
     {resource}
-    removal={dialog.removal}
+    removal={shown.removal}
     onclose={close}
     ondone={() => {
       const deleted = dialog?.is === 'remove' && dialog.removal.action === 'delete';

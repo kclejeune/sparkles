@@ -36,6 +36,7 @@
     suggestions = {},
     prefixes = {},
     canWrite = false,
+    needs = 'write access to this dataset',
     onapplied,
     onclose,
   }: {
@@ -46,7 +47,10 @@
     /** Known IRIs to offer for each kind of target. */
     suggestions?: Partial<Record<TargetKind, string[]>>;
     prefixes?: PrefixMap;
-    canWrite?: boolean;
+    /** Whether the caller may change the dataset, or may for the target in the form. */
+    canWrite?: boolean | ((target: WithdrawalTarget) => boolean);
+    /** What a caller who may only preview lacks. */
+    needs?: string;
     onapplied?: (commit: number) => void;
     onclose: () => void;
   } = $props();
@@ -111,8 +115,12 @@
       : (failure?.state ?? (preview ? (incomplete ? 'incomplete' : 'ready') : 'idle')),
   );
   const branch = $derived(splitTarget(ds));
+  /** Without this the dialog only previews, and offers neither a draft branch nor a write. */
+  const writable = $derived(
+    typeof canWrite === 'function' ? canWrite({ kind, iri: iri.trim() }) : canWrite,
+  );
   const canConfirm = $derived(
-    canWrite && !!preview?.canApply && !preview.blocked && !failure && !busy && applied === null,
+    writable && !!preview?.canApply && !preview.blocked && !failure && !busy && applied === null,
   );
 
   /** Drop what describes the previous target or state, and stop the reads behind it. */
@@ -156,7 +164,7 @@
   }
 
   async function answers() {
-    if (!preview || busy || failure) return;
+    if (!writable || !preview || busy || failure) return;
     const from = preview;
     const owns = runs.claim('work');
     busy = 'answers';
@@ -429,7 +437,7 @@
           </section>
         {/each}
 
-        {#if preview.queries.length && preview.canApply && canWrite && !failure}
+        {#if preview.queries.length && preview.canApply && writable && !failure}
           <section class="answers" aria-label="Registered answers">
             <p>
               Comparing registered answers creates a draft branch, withdraws the target there and
@@ -460,8 +468,8 @@
                   : 's are'} unknown.{/if}
             </span>
           </label>
-        {:else if !canWrite}
-          <p class="faint">Confirming a withdrawal needs write access to this dataset.</p>
+        {:else if !writable}
+          <p class="faint">Confirming a withdrawal needs {needs}.</p>
         {/if}
       </div>
     {/if}
@@ -477,7 +485,7 @@
     <button class="btn ghost" disabled={busy === 'confirm'} onclick={close}
       >{applied === null ? 'Cancel' : 'Close'}</button
     >
-    {#if applied === null}
+    {#if applied === null && writable}
       <button
         class="btn danger solid"
         disabled={!canConfirm || !consent}

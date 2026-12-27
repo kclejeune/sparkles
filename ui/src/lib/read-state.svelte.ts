@@ -103,6 +103,12 @@ export class DatasetRead<T> {
     this.loading = false;
   }
 
+  /** Forget the answer and the read in progress, since the caller may no longer see them. */
+  clear(): void {
+    this.loading = false;
+    this.#reset(null);
+  }
+
   phase(now: number): ReadPhase {
     if (this.data === null)
       return this.error === null ? 'loading' : readFailure(this.error, this.ds ?? '');
@@ -110,7 +116,7 @@ export class DatasetRead<T> {
     return this.error !== null || this.#outdated || old ? 'stale' : 'ready';
   }
 
-  #reset(ds: string) {
+  #reset(ds: string | null) {
     this.#runs.abortAll();
     this.ds = ds;
     this.data = null;

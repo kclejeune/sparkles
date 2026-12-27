@@ -2,7 +2,6 @@
   // The resource catalog: its records, the datasets that use them and the running operations.
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { auth } from '$lib/auth.svelte';
   import { fmtBytes, fmtCount, fmtInt } from '$lib/format';
   import { useCommands } from '$lib/launcher.svelte';
   import { routes } from '$lib/routes';
@@ -62,6 +61,11 @@
   const canLoad = $derived(sourceCatalog.resources.some((r) => allows(r, 'load')));
   let registering = $state(false);
   let loading = $state(false);
+  // a lost grant closes the dialog for good, so that a later grant does not bring it back
+  $effect(() => {
+    if (!canRegister) registering = false;
+    if (!canLoad) loading = false;
+  });
   let refreshing = $state(false);
   async function refresh() {
     refreshing = true;
@@ -121,7 +125,7 @@
       <button class="btn" onclick={refresh} disabled={refreshing}>
         <Icon name="refresh" size={14} /> Refresh
       </button>
-      {#if auth.serverAdmin}
+      {#if sourceCatalog.admin}
         <a class="btn" href="{routes.base}/admin/storage#source-store">Store totals</a>
       {/if}
       {#if canLoad}

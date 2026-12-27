@@ -23,12 +23,24 @@ import type {
 export const allows = (r: Resource | null | undefined, action: SourceAction): boolean =>
   r?.access?.actions?.includes(action) ?? false;
 
-/** Whether `action` applies to this version: a retired one refuses loads and promotions. */
+/**
+ * Whether a URL path can name `version`. A browser resolves the segments `.` and `..` away,
+ * and their escapes `%2E` too, so the request would reach another route.
+ */
+export const addressable = (version: string): boolean => version !== '.' && version !== '..';
+
+/**
+ * Whether `action` applies to this version: a retired one refuses loads and promotions, and
+ * only a load, which names its version in the body, reaches one that a path cannot name.
+ */
 export const allowsVersion = (
   r: Resource,
   v: ResourceVersion,
   action: Extract<SourceAction, 'retire' | 'fetch' | 'load' | 'mirror' | 'remove-version'>,
-): boolean => allows(r, action) && (action === 'remove-version' || !v.retired);
+): boolean =>
+  allows(r, action) &&
+  (action === 'load' || addressable(v.version)) &&
+  (action === 'remove-version' || !v.retired);
 
 /** The current version: the one added last that is not retired. */
 export const currentVersion = (r: Resource): ResourceVersion | undefined =>

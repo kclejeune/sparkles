@@ -81,16 +81,21 @@
       busy = false;
     }
   }
-  const check = () => act(() => startSourceTask([id], () => checkSource(id)));
+  const check = () => act(() => startSourceTask([id], 'check', () => checkSource(id)));
   const accept = () =>
     act(async () => {
       if (!proposal) return;
+      sourceCatalog.demand([id], 'add-version');
       await addVersion(id, proposal.version);
       await sourceCatalog.changed();
     });
 
   let editing = $state(false);
   let draft = $state(scheduleDraft(null));
+  const maySchedule = $derived(allows(resource, 'schedule'));
+  $effect(() => {
+    if (!maySchedule) editing = false;
+  });
   function edit() {
     draft = scheduleDraft(s);
     error = null;
@@ -108,7 +113,10 @@
       const problem = urlProblem(draft.url, sourceCatalog.admin);
       if (problem) return void (error = problem);
     }
-    const saved = await act(() => writeSchedule(id, scheduleInput(draft)));
+    const saved = await act(async () => {
+      sourceCatalog.demand([id], 'schedule');
+      await writeSchedule(id, scheduleInput(draft));
+    });
     if (!saved) return;
     editing = false;
     await read.load(id);
@@ -122,7 +130,7 @@
         >{CHECK_RESULTS[last.result].label}</span
       >{/if}
     <span class="spacer"></span>
-    {#if s && allows(resource, 'schedule')}
+    {#if s && maySchedule}
       <button class="btn sm" onclick={edit}>Edit schedule</button>
     {/if}
     {#if allows(resource, 'check')}
@@ -191,7 +199,7 @@
         <div class="proposal" data-testid="proposal">
           <h3>Proposed version <span class="mono">{proposal.version.version}</span></h3>
           <ul>
-            {#each proposal.version.distributions ?? [] as d (d.url)}
+            {#each proposal.version.distributions ?? [] as d, i (i)}
               <li>
                 <span class="mono">{d.url}</span>
                 {#if d.byteSize != null}({fmtBytes(d.byteSize)}){/if}
@@ -225,7 +233,7 @@
   </div>
 </section>
 
-{#if editing}
+{#if editing && maySchedule}
   <Modal
     open
     title="Check schedule of {id}"
