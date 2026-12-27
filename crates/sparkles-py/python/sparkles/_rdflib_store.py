@@ -23,7 +23,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from collections.abc import Generator, Iterable, Iterator, Mapping
+from functools import partial
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -35,7 +37,7 @@ from rdflib.term import BNode, Identifier, Node, URIRef
 from rdflib.term import Literal as RLiteral
 from rdflib.term import Variable as RVariable
 
-from sparkles._errors import UnsupportedError
+from sparkles._errors import SparqlSyntaxError, UnsupportedError
 from sparkles._sparkles import (
     BlankNode,
     Dataset,
@@ -63,7 +65,10 @@ _STORED_LABEL = re.compile(r"b[0-9a-f]+")
 _FROM = re.compile(r"(?i)\bFROM\s+(NAMED\s+)?(<|[A-Za-z_][\w.-]*:|:)")
 # the bindings rdflib makes in every graph's namespace manager, which are not written
 # to the dataset's prefixes
-_RDFLIB_BINDINGS = {(p, str(ns)) for p, ns in {**_NAMESPACE_PREFIXES_RDFLIB, **_NAMESPACE_PREFIXES_CORE}.items()}
+_DEFAULT_PREFIXES = {p: str(ns) for p, ns in {**_NAMESPACE_PREFIXES_RDFLIB, **_NAMESPACE_PREFIXES_CORE}.items()}
+_RDFLIB_BINDINGS = set(_DEFAULT_PREFIXES.items())
+# a function call in a query: the IRI, or the local part of a prefixed name
+_CALL = re.compile(r"""(?:<([^<>"{}|^`\\\s]*)>|[\w.-]*:((?:[\w:.-]|%[0-9A-Fa-f]{2}|\\.)*))\s*\(""")
 
 
 class _NoMatch(Exception):
@@ -126,8 +131,12 @@ class SparklesStore(Store):
         self._iris: dict[URIRef, NamedNode] = {}
         # the Sparkles graph of each plain Graph context read through
         self._graph_names: dict[Identifier, DefaultGraph | NamedNode] = {}
-        # converts whole batches of quads and solutions to rdflib nodes natively
-        self._conv = _RdflibNodes(URIRef, self._node, PREFIX, RLiteral)
+        # Convert whole batches of quads and of solutions to rdflib nodes natively. A
+        # literal of a quad keeps its stored lexical form, so that it finds that quad
+        # again. rdflib normalizes the literals it makes, and a query result is
+        # normalized as those are, since the engine writes computed values its own way.
+        self._conv = _RdflibNodes(URIRef, self._node, PREFIX, partial(RLiteral, normalize=False))
+        self._solution_conv = _RdflibNodes(URIRef, self._node, PREFIX, RLiteral)
         self._ns: dict[str, URIRef] = {}
         self._pfx: dict[URIRef, str] = {}
         self._ns_loaded = False
@@ -202,6 +211,7 @@ class SparklesStore(Store):
         self._iris.clear()
         self._graph_names.clear()
         self._conv.clear()
+        self._solution_conv.clear()
 
     def gc(self) -> None:
         pass
@@ -663,25 +673,42 @@ class SparklesStore(Store):
         queryGraph: Any,  # noqa: N803
         **kwargs: Any,
     ) -> Result:
-        """Run a SPARQL query in Sparkles' engine. A prepared query, or one on a graph
-        SPARQL cannot name, raises NotImplementedError, and rdflib then evaluates it
-        itself."""
+        """Run a SPARQL query in Sparkles' engine. A prepared query, one on a graph
+        SPARQL cannot name, one with a binding that no stored term equals, or one that
+        uses functions registered with rdflib raises NotImplementedError, and rdflib then
+        evaluates it itself. So does one that Sparkles cannot parse, so that a syntax error
+        is the ParseException that rdflib's callers expect."""
         if not isinstance(query, str):
             raise NotImplementedError("prepared queries run in rdflib's evaluator")
+        if _extends_rdflib(query):
+            raise NotImplementedError("rdflib's custom functions run in rdflib's evaluator")
         reader = self._reader()
-        options: dict[str, Any] = {
-            "prefixes": {str(k): str(v) for k, v in (initNs or {}).items()},
-            "bindings": {str(k): self._term(v) for k, v in (initBindings or {}).items()},
-        }
+        try:
+            bindings = {str(k): self._term(v) for k, v in (initBindings or {}).items()}
+        except (TypeError, ValueError) as e:
+            raise NotImplementedError("a binding that is no RDF term runs in rdflib's evaluator") from e
+        options: dict[str, Any] = {"prefixes": self._query_prefixes(initNs), "bindings": bindings}
         if kwargs.get("base") is not None:
             options["base_iri"] = str(kwargs["base"])
         if not _FROM.search(query):
             options.update(self._query_dataset(reader, queryGraph))
         try:
             r = reader.query(query, **options)
-        except UnsupportedError as e:
+        except (SparqlSyntaxError, UnsupportedError) as e:
             raise NotImplementedError(str(e)) from e
         return self._result(r)
+
+    def _query_prefixes(self, init_ns: Mapping[str, Any] | None) -> dict[str, str]:
+        """The prefixes of a request: `initNs`, then the bound ones, then those that
+        rdflib gives every query, which `initNs` adds to and does not replace. rdflib
+        also binds prefixes to relative IRIs, which only a query that uses them needs."""
+        self._load_namespaces()
+        prefixes = {str(k): str(v) for k, v in (init_ns or {}).items()}
+        for prefix, ns in self._ns.items():
+            prefixes.setdefault(prefix, str(ns))
+        for prefix, iri in _DEFAULT_PREFIXES.items():
+            prefixes.setdefault(prefix, iri)
+        return {prefix: iri for prefix, iri in prefixes.items() if _is_iri(iri)}
 
     def _query_dataset(self, reader: Dataset | Transaction, query_graph: Any) -> dict[str, Any]:
         """The default and named graphs of a query on `query_graph`."""
@@ -713,7 +740,7 @@ class SparklesStore(Store):
             names = [v.value for v in r.variables]
             rvars = [RVariable(n) for n in names]
             res.vars = rvars
-            convert = self._conv.solutions
+            convert = self._solution_conv.solutions
 
             def rows() -> Generator[dict[RVariable, Node], None, None]:
                 while (batch := convert(r)) is not None:
@@ -739,20 +766,23 @@ class SparklesStore(Store):
         **kwargs: Any,
     ) -> None:
         """Run a SPARQL Update request in Sparkles' engine when it targets the default
-        graph. Otherwise this raises NotImplementedError, and rdflib runs it itself."""
+        graph. Otherwise, and for a request that Sparkles cannot parse, this raises
+        NotImplementedError, and rdflib runs it itself."""
         if not isinstance(update, str):
             raise NotImplementedError("prepared updates run in rdflib's evaluator")
         if initBindings:
             raise NotImplementedError("updates with initBindings run in rdflib's evaluator")
         if queryGraph is not None and (queryGraph == "__UNION__" or not _is_default(queryGraph)):
             raise NotImplementedError("updates of a graph other than the default graph run in rdflib's evaluator")
+        if _extends_rdflib(update):
+            raise NotImplementedError("rdflib's custom functions run in rdflib's evaluator")
         self._flush()
-        options: dict[str, Any] = {"prefixes": {str(k): str(v) for k, v in (initNs or {}).items()}}
+        options: dict[str, Any] = {"prefixes": self._query_prefixes(initNs)}
         if kwargs.get("base") is not None:
             options["base_iri"] = str(kwargs["base"])
         try:
             self._writer().update(update, **options)
-        except UnsupportedError as e:
+        except (SparqlSyntaxError, UnsupportedError) as e:
             raise NotImplementedError(str(e)) from e
 
     def __repr__(self) -> str:
@@ -774,6 +804,33 @@ def _formula_id(iri: str) -> Identifier:
     if rest.startswith("_:"):
         return BNode(rest[2:])
     return URIRef(unquote(rest))
+
+
+def _is_iri(text: str) -> bool:
+    try:
+        NamedNode(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _extends_rdflib(request: str) -> bool:
+    """Whether a query or update may use an extension that was registered with rdflib's
+    evaluator: any `CUSTOM_EVALS` entry, or a function of `register_custom_function`. The
+    engine knows neither, and an unknown function is an error that drops a row or leaves
+    a variable unbound, so running the request there would lose results without a word."""
+    sparql = sys.modules.get("rdflib.plugins.sparql")
+    if getattr(sparql, "CUSTOM_EVALS", None):
+        return True
+    operators = sys.modules.get("rdflib.plugins.sparql.operators")
+    casts = getattr(operators, "default_cast", None)
+    registered = getattr(operators, "_CUSTOM_FUNCTIONS", {})
+    custom = [str(iri) for iri, (function, _raw) in registered.items() if function is not casts]
+    if not custom:
+        return False
+    # A prefixed name is some ending of the IRI, and so is an IRI relative to a base.
+    called = {(iri or local).replace("\\", "") for iri, local in _CALL.findall(request)}
+    return any(iri.endswith(name) for iri in custom for name in called)
 
 
 def _is_formula(g: Any) -> bool:

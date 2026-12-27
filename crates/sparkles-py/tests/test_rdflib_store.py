@@ -16,10 +16,29 @@ from conftest import optional_dependency
 
 rdflib = optional_dependency("rdflib")
 
-from rdflib import RDF, RDFS, BNode, ConjunctiveGraph, Graph, Literal, Namespace, URIRef, Variable  # noqa: E402
+from pyparsing import ParseException  # noqa: E402
+from rdflib import (  # noqa: E402
+    FOAF,
+    RDF,
+    RDFS,
+    XSD,
+    BNode,
+    ConjunctiveGraph,
+    Graph,
+    Literal,
+    Namespace,
+    URIRef,
+    Variable,
+)
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID, QuotedGraph  # noqa: E402
+from rdflib.plugins import sparql  # noqa: E402
 from rdflib.plugins.sparql import prepareQuery  # noqa: E402
+from rdflib.plugins.sparql.operators import (  # noqa: E402
+    register_custom_function,
+    unregister_custom_function,
+)
 from rdflib.store import NO_STORE, VALID_STORE, Store  # noqa: E402
+from rdflib.term import Identifier  # noqa: E402
 
 import sparkles  # noqa: E402
 from sparkles import UnsupportedError  # noqa: E402
@@ -429,6 +448,81 @@ def test_update(store: SparklesStore) -> None:
 
 
 # ------------------------------------------------------------- transactions ----
+
+
+def test_read_literals_keep_their_lexical_form(store: SparklesStore) -> None:
+    """rdflib normalizes a literal it makes, so a triple read as "1"^^xsd:integer would not
+    find the stored "01"^^xsd:integer again."""
+    g = Graph(store)
+    one = Literal("01", datatype=XSD.integer, normalize=False)
+    g.add((BOB, LIKES, one))
+    g.commit()
+    [triple] = g
+    assert str(triple[2]) == "01"
+    assert triple in g
+    g.remove(triple)
+    assert len(g) == 0
+
+
+def test_query_uses_custom_functions_of_rdflib(store: SparklesStore) -> None:
+    g = Graph(store)
+    g.add((BOB, LIKES, PIZZA))
+
+    def shout(x: Identifier) -> Literal:
+        return Literal(str(x).upper())
+
+    register_custom_function(EX.shout, shout)
+    try:
+        query = "PREFIX ex: <urn:example:> SELECT (ex:shout(?o) AS ?v) { ?s ?p ?o }"
+        assert list(g.query(query)) == [(Literal("URN:EXAMPLE:PIZZA"),)]
+        update = "PREFIX ex: <urn:example:> INSERT { ?s ex:hates ?v } WHERE { ?s ?p ?o BIND(ex:shout(?o) AS ?v) }"
+        g.update(update)
+        assert g.value(BOB, HATES) == Literal("URN:EXAMPLE:PIZZA")
+    finally:
+        unregister_custom_function(EX.shout, shout)
+
+
+def test_query_uses_custom_evals_of_rdflib(store: SparklesStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = []
+
+    def custom_eval(_ctx: object, part: object) -> None:
+        seen.append(part)
+        raise NotImplementedError
+
+    g = Graph(store)
+    g.add((BOB, LIKES, PIZZA))
+    monkeypatch.setitem(sparql.CUSTOM_EVALS, "test", custom_eval)
+    assert list(g.query("SELECT ?o { ?s ?p ?o }")) == [(PIZZA,)]
+    assert seen
+
+
+def test_bindings_that_cannot_be_stored_match_nothing(store: SparklesStore) -> None:
+    g = Graph(store)
+    g.add((BOB, LIKES, PIZZA))
+    query = "SELECT ?p { ?s ?p ?o }"
+    assert list(g.query(query, initBindings={"s": URIRef("relative")})) == []
+    assert list(g.query(query, initBindings={"s": BOB})) == [(LIKES,)]
+
+
+def test_query_prefixes(store: SparklesStore) -> None:
+    """`initNs` adds to the bound prefixes and to rdflib's own. A prefix that is bound to a
+    relative IRI fails only the queries that use it."""
+    g = rdflib.Dataset(store)
+    g.bind("ex", EX)
+    g.bind("rel", URIRef("relative"))
+    g.add((BOB, RDF.type, FOAF.Person))
+    query = "SELECT ?s { ?s rdf:type foaf:Person FILTER(?s = ex:bob && ?s != my:x) }"
+    assert list(g.query(query, initNs={"my": "urn:my:"})) == [(BOB,)]
+    g.update("INSERT { ex:bob ex:likes my:x } WHERE { ?s a foaf:Person }", initNs={"my": "urn:my:"})
+    assert (BOB, LIKES, URIRef("urn:my:x")) in g
+
+
+def test_syntax_errors_are_those_of_rdflib(store: SparklesStore) -> None:
+    g = Graph(store)
+    with pytest.raises(ParseException):
+        g.query("SELECT ?s WHERE { ?s ?p }")
+    with pytest.raises(ParseException):
+        g.update("INSERT DATA { <urn:a> <urn:b> }")
 
 
 def test_transactions() -> None:

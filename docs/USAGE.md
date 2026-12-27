@@ -9205,12 +9205,29 @@ as a `Graph` made without an identifier, is the named graph
 graphs under `urn:x-sparkles:rdflib:formula:`, and their triples are left out of the
 union of the contexts. Blank nodes keep their rdflib labels for the life of the store
 object. Graphs added empty are listed until the store is closed, because Sparkles keeps
-no empty graphs. IRIs must be absolute, while rdflib also takes relative ones.
+no empty graphs. IRIs must be absolute, while rdflib also takes relative ones. A triple
+keeps the lexical form of its literal, so `"01"^^xsd:integer` is read back as it was
+written. RDF 1.1 makes `"a"` and `"a"^^xsd:string` one term, which is read as `"a"`, and
+language tags are read in lower case. A dataset on disk is open in one store at a time,
+and a store cannot be pickled.
 
 SPARQL queries and updates run in Sparkles' engine, with `initNs` and `initBindings`,
-and not in rdflib's evaluator. A prepared query, an update with `initBindings`, and an
-update of a graph other than the default graph fall back to rdflib's evaluator over the
-store. With `autocommit=True`, the default, every write is committed. Writes are
+and not in rdflib's evaluator. The literals of a query result are normalized, as rdflib
+normalizes them. These requests fall back to rdflib's evaluator over the store:
+
+- a prepared query, an update with `initBindings`, and an update of a graph other than the
+  default graph,
+- a request that calls a function of rdflib's `register_custom_function`, and every request
+  while rdflib's `CUSTOM_EVALS` has an entry,
+- a query with a binding that Sparkles cannot store, such as a relative IRI,
+- a request that Sparkles cannot parse, so that a syntax error is the `ParseException` that
+  rdflib raises.
+
+Sparkles' engine reads `FROM` and `FROM NAMED` from the dataset, where rdflib loads them
+from the web, and it refuses `SERVICE`. Aggregates treat
+unbound values as [the dataset's setting](#aggregate-errors) says.
+
+With `autocommit=True`, the default, every write is committed. Writes are
 gathered and committed together before the next read or query through the store,
 `commit()` or `close()`, so a parse is one commit. Another handle on the same dataset
 sees them after that. With `autocommit=False`, writes go into a transaction that reads

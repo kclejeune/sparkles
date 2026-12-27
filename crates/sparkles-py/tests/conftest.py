@@ -8,6 +8,9 @@ import pytest
 
 from sparkles import Dataset, NamedNode
 
+# test_rdflib_conformance.py runs these in a process of their own
+collect_ignore = ["rdflib_upstream"]
+
 EX = "http://ex.org/"
 
 TURTLE = """
