@@ -2398,8 +2398,14 @@ impl<'a> Planner<'a> {
                         let _stage = crate::test_alloc::Stage::within(6);
                         // the test's list of two and its two boxes, and the FILTER's list
                         let built = self.planning_scratch(|layout| layout.slots::<Expr>(5))?;
+                        // NaN is not equal to itself, and here it is the same value
+                        let same = if super::expr::is_nan(c, self.ctx)? {
+                            Expr::SameTerm
+                        } else {
+                            Expr::Eq
+                        };
                         let keep = Expr::Coalesce(vec![
-                            Expr::Eq(Box::new(e), Box::new(Expr::Const(c))),
+                            same(Box::new(e), Box::new(Expr::Const(c))),
                             Expr::Const(Id::from_bool(true)),
                         ]);
                         let filters = vec![keep];

@@ -1898,10 +1898,48 @@ pub fn ebv(e: &Expr, row: &Row<'_>, ctx: &Ctx) -> EvalResult<bool> {
     }
 }
 
+/// Whether `id` is the `NaN` of `xsd:double` or `xsd:float`, the only term that `=` does
+/// not find equal to itself.
+pub(super) fn is_nan(id: Id, ctx: &Ctx) -> Result<bool> {
+    use crate::id::Tag;
+    use crate::vocab::numeric::Numeric;
+    match id.tag() {
+        Tag::Double => return Ok(id.as_f64().is_nan()),
+        Tag::Vocab | Tag::Delta | Tag::Local if ctx.kind(id) == TermKind::Literal => {}
+        _ => return Ok(false),
+    }
+    let vocab = &ctx.snap.generation.vocab;
+    if id.tag() == Tag::Vocab
+        && let Some(column) = vocab.numeric()
+    {
+        match column.get(vocab.rank_or_end(id).0) {
+            Numeric::Unknown => {}
+            Numeric::Float(f) => return Ok(f.is_nan()),
+            Numeric::Double(d) => return Ok(d.is_nan()),
+            _ => return Ok(false),
+        }
+    }
+    let nan = ctx.with_controlled_key(id, |key| {
+        Ok(key
+            .strip_prefix(b"\"NaN")
+            .and_then(|k| k.strip_prefix(&[crate::id::KEY_SEP, b'^']))
+            .is_some_and(|dt| {
+                dt == xsd::DOUBLE.as_str().as_bytes() || dt == xsd::FLOAT.as_str().as_bytes()
+            }))
+    })?;
+    Ok(nan.unwrap_or(false))
+}
+
 fn val_eq(x: Val, y: Val, ctx: &Ctx) -> EvalResult<bool> {
     if let (Some(a), Some(c)) = (x.id(), y.id()) {
         if a == c {
-            return Ok(true);
+            return match is_nan(a, ctx) {
+                Ok(nan) => Ok(!nan),
+                Err(error) => {
+                    ctx.fail_memory(&error);
+                    Err(TypeError)
+                }
+            };
         }
         // IRIs / bnodes with different ids are different terms
         let (ka, kc) = (ctx.kind(a), ctx.kind(c));

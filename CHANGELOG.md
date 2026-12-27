@@ -8419,6 +8419,10 @@ longer replaced by the outer variable of the same name when the rest of the `EXI
 reads the outer one. `?x :p ?y FILTER EXISTS { { SELECT ?z { ?z :p ?x } } BIND(?x AS ?w) }`
 now keeps each `?x` for which the sub-select has any solution.
 
+`=`, `!=`, `IN` and `NOT IN` no longer find the `NaN` of `xsd:double` or `xsd:float` equal
+to itself, as XPath's `op:numeric-equal` defines it. `sameTerm`, joins, `DISTINCT` and
+`GROUP BY` compare terms and keep one `NaN` equal to the same `NaN`.
+
 A dataset can set how long its scratch branches may sit idle before they expire, with
 `memory.scratchBranches.ttl`. The value is a duration from `1m` to `3650d`, such as
 `24h`, or `off`. It overrides `--mcp-scratch-branch-ttl` for that dataset, so the flag

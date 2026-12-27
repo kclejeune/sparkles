@@ -2645,6 +2645,56 @@ mod generator_divergences {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    #[test]
+    fn nan_is_not_equal_to_itself() {
+        for dt in ["double", "float"] {
+            let nan = format!("\"NaN\"^^<http://www.w3.org/2001/XMLSchema#{dt}>");
+            let s = store_with(&format!(":a :p {nan} . :b :p {nan} ."));
+            let all = vec!["a", "b"];
+            let cases: Vec<(String, Vec<&str>)> = [
+                ("?v = ?v".to_string(), false),
+                ("?v != ?v".into(), true),
+                (format!("?v = {nan}"), false),
+                (format!("{nan} != ?v"), true),
+                (format!("?v IN ({nan})"), false),
+                (format!("?v NOT IN ({nan}, 1)"), true),
+                (format!("{nan} = {nan}"), false),
+                (format!("?v >= {nan} || ?v <= {nan}"), false),
+                ("sameTerm(?v, ?v)".into(), true),
+                (format!("sameTerm(?v, {nan})"), true),
+            ]
+            .into_iter()
+            .map(|(f, holds)| {
+                (
+                    format!("SELECT (STRAFTER(STR(?s), 'ex/') AS ?n) {{ ?s :p ?v FILTER({f}) }} ORDER BY ?n"),
+                    if holds { all.clone() } else { vec![] },
+                )
+            })
+            .chain([
+                // two inputs linked by the equality alone
+                (
+                    "SELECT ?s { ?s :p ?v . ?t :p ?w FILTER(?v = ?w) }".to_string(),
+                    vec![],
+                ),
+                (
+                    "SELECT (COUNT(*) AS ?n) { ?s :p ?v . ?t :p ?w FILTER(?v != ?w) }".into(),
+                    vec!["4"],
+                ),
+                // a join and DISTINCT compare terms
+                (
+                    "SELECT (COUNT(*) AS ?n) { ?s :p ?v . ?t :p ?v }".into(),
+                    vec!["4"],
+                ),
+                (
+                    "SELECT (COUNT(DISTINCT ?v) AS ?n) { ?s :p ?v }".into(),
+                    vec!["1"],
+                ),
+            ])
+            .collect();
+            check(&s, &cases);
+        }
+    }
+
     // Item 433. With `:a :p 1 . :a :q 1 . :c :r :a`, the UNION yields {x=a} and {y=a}.
     // Joined with `?z :r ?x` ({z=c, x=a}) these give {x=a, z=c} and {x=a, y=a, z=c}, since
     // the second branch shares no variable with the pattern. The filter is an error on

@@ -4229,26 +4229,20 @@ fn range_scan<'ctx>(
 }
 
 /// A pushed range conjunct `?v op c` (see [`super::plan::RangeSpec`]) in the form the
-/// numeric test reads: the constant prepared for comparisons, and its term id when the
-/// expression evaluates to that term (then `=` holds on the identical term, as in
-/// `val_eq`).
+/// numeric test reads, with the constant prepared for comparisons.
 struct NumAtom {
     op: super::plan::RangeOp,
     c: super::value::NumConst,
-    id: Option<Id>,
 }
 
 impl NumAtom {
-    /// Whether the conjunct holds for the term `x` whose value is the number `v`, as the
+    /// Whether the conjunct holds for a term whose value is the number `v`, as the
     /// generic evaluator answers it. For two numbers, `compare` and `equals` are
     /// `num_cmp`, and an incomparable pair (NaN) is false.
     #[inline]
-    fn holds(&self, x: Id, v: super::value::Num<'_>) -> bool {
+    fn holds(&self, v: super::value::Num<'_>) -> bool {
         use super::plan::RangeOp;
         use Ordering::*;
-        if self.op == RangeOp::Eq && self.id == Some(x) {
-            return true;
-        }
         let o = self.c.order(v);
         match self.op {
             RangeOp::Lt => o == Some(Less),
@@ -4268,14 +4262,7 @@ fn num_atoms(ctx: &Ctx, var: VarId, exprs: &[Expr]) -> Option<Vec<NumAtom>> {
         .map(|e| {
             let (op, c) = super::plan::range_atom(e, var, ctx)?;
             let c = super::value::NumConst::new(super::value::Num::of(&c).ok()?);
-            let id = match e {
-                Expr::Cmp(a, b, _) | Expr::Eq(a, b) => match (&**a, &**b) {
-                    (Expr::Var(_), k) | (k, Expr::Var(_)) => k.const_id(),
-                    _ => None,
-                },
-                _ => None,
-            };
-            Some(NumAtom { op, c, id })
+            Some(NumAtom { op, c })
         })
         .collect()
 }
@@ -4313,21 +4300,21 @@ pub(super) fn apply_range_filter(
         .saturating_mul((size_of::<u64>() + size_of::<(u8, u64)>() + size_of::<Numeric>()) as u64);
     let scratch = ctx.charge(decided_bytes.saturating_add(vocab_bytes))?;
     use super::value::Num;
-    let test = |x: Id, v: Num| atoms.iter().all(|a| a.holds(x, v));
+    let test = |v: Num| atoms.iter().all(|a| a.holds(v));
     // `Some(passes)`, or `None` for the generic filter
     let decide = |x: Id, n: Option<Numeric>| -> Option<bool> {
         match (x.tag(), n) {
             (Tag::Vocab, Some(n)) => match n {
                 Numeric::NotNumeric => Some(false),
                 Numeric::Unknown => None,
-                Numeric::Integer(i) => Some(test(x, Num::Integer(i.into()))),
-                Numeric::Decimal(d) => Some(test(x, Num::Decimal(d))),
-                Numeric::Float(f) => Some(test(x, Num::Float(f.into()))),
-                Numeric::Double(d) => Some(test(x, Num::Double(d.into()))),
+                Numeric::Integer(i) => Some(test(Num::Integer(i.into()))),
+                Numeric::Decimal(d) => Some(test(Num::Decimal(d))),
+                Numeric::Float(f) => Some(test(Num::Float(f.into()))),
+                Numeric::Double(d) => Some(test(Num::Double(d.into()))),
             },
-            (Tag::Int | Tag::Double | Tag::Decimal, _) => ctx
-                .value(x)
-                .and_then(|v| Num::of(&v).ok().map(|n| test(x, n))),
+            (Tag::Int | Tag::Double | Tag::Decimal, _) => {
+                ctx.value(x).and_then(|v| Num::of(&v).ok().map(test))
+            }
             _ => None,
         }
     };
