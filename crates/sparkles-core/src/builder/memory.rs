@@ -119,24 +119,25 @@ impl BuildPlan {
         } else {
             (entries.min(max_sort_quads), bytes.saturating_sub(non_hot))
         };
-        let mut max_hot_bytes = if hot_budget_limit <= base_hot_total {
-            base_hot
+        let cap = share(512);
+        let mut max_hot_bytes = if hot_budget_limit >= 5 * super::hotkeys::SEEN_BYTES {
+            hot_budget_limit.saturating_sub(super::hotkeys::SEEN_BYTES)
         } else {
-            let cap = share(512);
-            let fit = if hot_budget_limit >= 5 * super::hotkeys::SEEN_BYTES {
-                hot_budget_limit.saturating_sub(super::hotkeys::SEEN_BYTES)
-            } else {
-                hot_budget_limit / 5 * 4
-            };
-            fit.clamp(base_hot, cap)
-        };
-        if max_hot_bytes > base_hot
+            hot_budget_limit / 5 * 4
+        }
+        .min(cap);
+        if max_hot_bytes > 0
             && max_hot_bytes.saturating_add(super::hotkeys::bloom_bytes(max_hot_bytes))
                 > hot_budget_limit
         {
-            max_hot_bytes = hot_budget_limit
-                .saturating_sub(super::hotkeys::bloom_bytes(max_hot_bytes))
-                .max(base_hot);
+            max_hot_bytes =
+                hot_budget_limit.saturating_sub(super::hotkeys::bloom_bytes(max_hot_bytes));
+            if max_hot_bytes > 0
+                && max_hot_bytes.saturating_add(super::hotkeys::bloom_bytes(max_hot_bytes))
+                    > hot_budget_limit
+            {
+                max_hot_bytes = 0;
+            }
         }
         #[cfg(test)]
         let sort_mem_quads = opts
@@ -764,7 +765,15 @@ mod tests {
 
     #[test]
     fn tight_explicit_budgets_account_for_full_metadata_and_actual_bloom() {
-        for (mib, expected_workers) in [(512usize, 2), (1024, 4), (2048, 8), (2816, 11)] {
+        for (mib, expected_workers) in [
+            (470usize, 2),
+            (512, 2),
+            (705, 3),
+            (1024, 4),
+            (2048, 8),
+            (2816, 11),
+            (2820, 12),
+        ] {
             let mut opts = BuildOptions {
                 threads: 20,
                 memory_budget: Some((mib * MIB) as u64),
