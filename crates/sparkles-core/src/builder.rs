@@ -1248,14 +1248,16 @@ impl Builder {
             }
         }
         impl lines::LineSink for TrackedSink<'_, Encoder<'_>> {
-            fn iris(&mut self, spo: [&str; 3], graph: Option<&str>) -> Result<()> {
-                if graph == Some(crate::guard::RUNS_GRAPH)
+            fn record(&mut self, row: lines::Record<'_>) -> Result<()> {
+                if row.graph == Some(crate::guard::RUNS_GRAPH)
                     && self.src.graph.is_none()
                     && !self.src.triples_only
                 {
                     return Ok(());
                 }
-                let graph = graph.or_else(|| self.src.graph.as_ref().map(|g| g.as_str()));
+                let graph = row
+                    .graph
+                    .or_else(|| self.src.graph.as_ref().map(|g| g.as_str()));
                 if let Some((limit, rows)) = self.preview_rows
                     && rows.fetch_add(1, Ordering::Relaxed) >= *limit
                 {
@@ -1264,7 +1266,7 @@ impl Builder {
                         .get_or_insert_with(|| preview_too_large(*limit));
                     return Err(Error::Cancelled);
                 }
-                self.inner.encode_iris(spo, graph).map_err(|e| {
+                self.inner.encode_record(row, graph).map_err(|e| {
                     self.inner.b.record_failure(&e);
                     self.sink_err.lock().get_or_insert(e);
                     Error::Cancelled
@@ -3016,14 +3018,39 @@ impl Encoder<'_> {
         }
     }
 
-    fn encode_iris(&mut self, [s, p, o]: [&str; 3], graph: Option<&str>) -> Result<()> {
+    fn encode_record(&mut self, row: lines::Record<'_>, graph: Option<&str>) -> Result<()> {
         if let Some(g) = graph {
             self.check_graph(g)?;
         }
-        self.prepare(s.len() + p.len() + o.len() + 3 + graph.map_or(0, |g| g.len() + 1))?;
-        let s = self.iri_cached(s, 0);
-        let p = self.iri_cached(p, 1);
-        let o = self.iri(o);
+        let bytes = row.subject.len() + row.predicate.len() + 2 + graph.map_or(0, |g| g.len() + 1);
+        let (size, inline) = match &row.object {
+            lines::Object::Iri(iri) => (iri.len() + 1, None),
+            lines::Object::Literal(l) => match id::inline_literal(l.value(), l.datatype().as_str())
+            {
+                Some(id) => (0, Some(id)),
+                None => (id::literal_key_len(*l), None),
+            },
+        };
+        self.prepare(bytes + size)?;
+        let s = self.iri_cached(row.subject, 0);
+        let p = self.iri_cached(row.predicate, 1);
+        let o = match (row.object, inline) {
+            (_, Some(id)) => id.0,
+            (lines::Object::Iri(iri), _) => self.iri(iri),
+            (lines::Object::Literal(l), _) => {
+                self.keybuf.clear();
+                self.keybuf.reserve_exact(size);
+                id::write_literal_ref_key(l, &mut self.keybuf);
+                let id = Id::local(self.keys.id(&self.keybuf) as u64).0;
+                if self.keybuf.capacity() > 1 << 20 {
+                    self.keybuf = Vec::new();
+                }
+                id
+            }
+        };
+        if self.iri_buf.capacity() > 1 << 20 {
+            self.iri_buf = Vec::new();
+        }
         let g = graph.map_or(Id::DEFAULT_GRAPH.0, |g| self.iri(g));
         self.quads.push([s, p, o, g]);
         if self.b.tap.is_some() {

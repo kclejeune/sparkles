@@ -2573,6 +2573,9 @@ thread_local! {
     static SPLIT_SEARCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+type LinePrefix<S, E> = fn(&mut S, &[u8], Option<&AtomicBool>) -> std::result::Result<usize, E>;
+
+#[allow(clippy::too_many_arguments)]
 fn parse_line_chunk<E: FromIoError, S: QuadSink<E>>(
     src: &SourceRef<'_>,
     format: RdfFormat,
@@ -2581,8 +2584,20 @@ fn parse_line_chunk<E: FromIoError, S: QuadSink<E>>(
     bytes: &[u8],
     sink: &mut S,
     cancelled: Option<&AtomicBool>,
+    prefix: Option<LinePrefix<S, E>>,
 ) -> std::result::Result<(), E> {
     crate::nesting::check(format, bytes, src.name)?;
+    let used = match prefix {
+        Some(consume) => consume(sink, bytes, cancelled)?,
+        None => 0,
+    };
+    if used == bytes.len() {
+        return Ok(());
+    }
+    let bytes = bytes
+        .get(used..)
+        .ok_or_else(|| Error::invalid("invalid line prefix length"))?;
+    let start = start + used as u64;
     let err = |e: &dyn std::fmt::Display| {
         E::from(Error::RdfParse(format!(
             "{} (in the decompressed bytes from offset {start}): {e}",
@@ -2627,13 +2642,23 @@ fn parse_stream_inline<E: FromIoError, S: QuadSink<E>>(
     mut filled: usize,
     chunk_bytes: usize,
     record_limit: Option<RecordLimit<E>>,
+    prefix: Option<LinePrefix<S, E>>,
     mut sink: S,
 ) -> std::result::Result<(), E> {
     let mut offset = 0u64;
     let mut eof = false;
     loop {
         if cut > 0 {
-            parse_line_chunk(src, format, parser, offset, &buf[..cut], &mut sink, None)?;
+            parse_line_chunk(
+                src,
+                format,
+                parser,
+                offset,
+                &buf[..cut],
+                &mut sink,
+                None,
+                prefix,
+            )?;
             offset += cut as u64;
         }
         if eof {
@@ -2715,6 +2740,7 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         chunk_bytes,
         max_in_flight_bytes,
         None,
+        None,
         make_sink,
     )
 }
@@ -2789,6 +2815,7 @@ pub fn parse_mapped_lines<E: FromIoError, S: QuadSink<E>>(
                 rest,
                 &mut sink,
                 None,
+                None,
             )?;
             sink.meter.finish();
         }
@@ -2831,6 +2858,7 @@ pub fn parse_line_stream_ref<'a, E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
         STREAM_CHUNK_BYTES,
         stream_in_flight_limit(parallelism.max(1), STREAM_CHUNK_BYTES),
         None,
+        None,
         make_sink,
     )?;
     Ok(BTreeMap::new())
@@ -2844,6 +2872,20 @@ pub fn parse_lenient_lines_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sy
     parallelism: usize,
     limit: usize,
     exceeded: fn(usize, usize) -> E,
+    make_sink: F,
+) -> std::result::Result<(), E> {
+    parse_lenient_lines_with_prefix(src, parallelism, limit, exceeded, None, make_sink)
+}
+
+/// Consume complete records at the start of each admitted chunk directly.
+/// The ordinary RDF parser receives the untouched suffix on the same sink.
+#[doc(hidden)]
+pub fn parse_lenient_lines_with_prefix<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
+    src: &SourceRef<'_>,
+    parallelism: usize,
+    limit: usize,
+    exceeded: fn(usize, usize) -> E,
+    prefix: Option<LinePrefix<S, E>>,
     make_sink: F,
 ) -> std::result::Result<(), E> {
     if !src.lenient
@@ -2860,6 +2902,7 @@ pub fn parse_lenient_lines_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sy
         STREAM_CHUNK_BYTES,
         stream_in_flight_limit(parallelism, STREAM_CHUNK_BYTES),
         Some((limit, exceeded)),
+        prefix,
         make_sink,
     )
 }
@@ -2873,6 +2916,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     chunk_bytes: usize,
     max_in_flight_bytes: usize,
     record_limit: Option<RecordLimit<E>>,
+    prefix: Option<LinePrefix<S, E>>,
     make_sink: F,
 ) -> std::result::Result<(), E> {
     let format = src.rdf_format()?;
@@ -2924,7 +2968,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
             return Ok(());
         }
         let mut sink = make_sink();
-        parse_line_chunk(src, format, &parser, 0, &buf, &mut sink, None)?;
+        parse_line_chunk(src, format, &parser, 0, &buf, &mut sink, None, prefix)?;
         return sink.finish();
     }
 
@@ -2942,6 +2986,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
             filled,
             chunk_bytes,
             record_limit,
+            prefix,
             sink,
         );
     }
@@ -3027,6 +3072,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                         &c.bytes,
                         &mut sink,
                         Some(&coord_ref.cancelled),
+                        prefix,
                     )
                 };
                 let c = lease.chunk.take().unwrap();

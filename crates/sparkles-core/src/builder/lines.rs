@@ -67,26 +67,115 @@ pub(super) fn document_window(sources: &[Source], plan: BuildPlan) -> usize {
 }
 
 pub(super) trait LineSink: QuadSink {
-    fn iris(&mut self, spo: [&str; 3], graph: Option<&str>) -> Result<()>;
+    fn record(&mut self, record: Record<'_>) -> Result<()>;
 }
 
-// This subset deliberately requires ordinary spaces and an unescaped,
-// absolute IRI in each position. All other records retain the RDF parser.
-fn iris(line: &[u8], nq: bool) -> Option<([&str; 3], Option<&str>)> {
-    let mut rest = std::str::from_utf8(line).ok()?;
-    fn take<'a>(rest: &mut &'a str) -> Option<&'a str> {
-        let (iri, tail) = rest.strip_prefix('<')?.split_once("> ")?;
-        oxrdf::NamedNodeRef::new(iri).ok()?;
-        *rest = tail;
+#[derive(Debug, PartialEq)]
+pub(super) struct Record<'a> {
+    pub subject: &'a str,
+    pub predicate: &'a str,
+    pub object: Object<'a>,
+    pub graph: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Object<'a> {
+    Iri(&'a str),
+    Literal(oxrdf::LiteralRef<'a>),
+}
+
+// Borrow only unescaped records with ordinary spaces. Restrict datatypes
+// to simple XSD values so a CDT or nested term always uses the RDF parser.
+fn record(line: &[u8], nq: bool, lenient: bool) -> Option<Record<'_>> {
+    use oxrdf::{LiteralRef, vocab::xsd};
+    fn take<'a>(rest: &mut &'a str, lenient: bool) -> Option<&'a str> {
+        let text = rest.strip_prefix('<')?;
+        let end = memchr::memchr3(b'>', b'\\', b'<', text.as_bytes())?;
+        let (iri, tail) = text.split_at(end);
+        *rest = tail.strip_prefix("> ")?;
+        if !lenient {
+            oxrdf::NamedNodeRef::new(iri).ok()?;
+        }
         Some(iri)
     }
-    let spo = [take(&mut rest)?, take(&mut rest)?, take(&mut rest)?];
+    let mut rest = std::str::from_utf8(line).ok()?;
+    let subject = take(&mut rest, lenient)?;
+    let predicate = take(&mut rest, lenient)?;
+    let object = if let Some(text) = rest.strip_prefix('"') {
+        let end = memchr::memchr2(b'"', b'\\', text.as_bytes())?;
+        let (value, tail) = text.split_at(end);
+        let tail = tail.strip_prefix('"')?;
+        let literal = if let Some(after) = tail.strip_prefix(' ') {
+            rest = after;
+            LiteralRef::new_simple_literal(value)
+        } else if let Some(tag) = tail.strip_prefix('@') {
+            let (language, after) = tag.split_once(' ')?;
+            if language.len() != 2 || !language.bytes().all(|b| b.is_ascii_lowercase()) {
+                return None;
+            }
+            rest = after;
+            LiteralRef::new_language_tagged_literal_unchecked(value, language)
+        } else {
+            let kind = tail.strip_prefix("^^<http://www.w3.org/2001/XMLSchema#")?;
+            let (name, after) = kind.split_once("> ")?;
+            let datatype = match name {
+                "integer" => xsd::INTEGER,
+                "decimal" => xsd::DECIMAL,
+                "double" => xsd::DOUBLE,
+                "date" => xsd::DATE,
+                "dateTime" => xsd::DATE_TIME,
+                "boolean" => xsd::BOOLEAN,
+                "string" => xsd::STRING,
+                _ => return None,
+            };
+            rest = after;
+            LiteralRef::new_typed_literal(value, datatype)
+        };
+        Object::Literal(literal)
+    } else {
+        Object::Iri(take(&mut rest, lenient)?)
+    };
     let graph = if nq && rest.starts_with('<') {
-        Some(take(&mut rest)?)
+        Some(take(&mut rest, lenient)?)
     } else {
         None
     };
-    (rest == ".").then_some((spo, graph))
+    (rest == ".").then_some(Record {
+        subject,
+        predicate,
+        object,
+        graph,
+    })
+}
+
+// The splitter already checked the decoded record budget. Stop on the
+// first unsupported line, including a fragment of a multiline term. The
+// parser then sees the entire remaining suffix, never a continuation.
+fn lenient_prefix<S: LineSink>(
+    sink: &mut SinkAdapter<S>,
+    bytes: &[u8],
+    cancelled: Option<&AtomicBool>,
+) -> Result<usize> {
+    let mut start = 0;
+    for (i, end) in memchr::memchr2_iter(b'\r', b'\n', bytes)
+        .chain([bytes.len()])
+        .enumerate()
+    {
+        if i.is_multiple_of(1024) && cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(bytes.len());
+        }
+        let line = &bytes[start..end];
+        if !line.is_empty() {
+            let Some(row) = record(line, false, true) else {
+                // Keep a preceding separator so a BOM inside a document
+                // cannot become an initial BOM in the suffix parser.
+                return Ok(start.saturating_sub(1));
+            };
+            sink.0.record(row)?;
+        }
+        start = end + 1;
+    }
+    Ok(bytes.len())
 }
 
 pub(super) fn parse<S: LineSink>(
@@ -128,9 +217,20 @@ pub(super) fn parse<S: LineSink>(
         && src.parse_mode == crate::io::ParseMode::Auto
         && !matches!(src.data, SourceData::Reader(_))
     {
-        sparkles_io::io::parse_lenient_lines_ref(&input, workers, limit, exceeded, || {
-            SinkAdapter(make_sink())
-        })?;
+        // File sources carry a base URL, which the N-Triples parser ignores.
+        let borrow = src.format.rdf() == Some(RdfFormat::NTriples);
+        sparkles_io::io::parse_lenient_lines_with_prefix(
+            &input,
+            workers,
+            limit,
+            exceeded,
+            if borrow {
+                Some(lenient_prefix::<S>)
+            } else {
+                None
+            },
+            || SinkAdapter(make_sink()),
+        )?;
         return Ok(BTreeMap::new());
     }
     if workers > 1
@@ -158,8 +258,8 @@ pub(super) fn parse<S: LineSink>(
                         let line = &bytes[start..end];
                         if line.is_empty() {
                             consumed = end + 1;
-                        } else if let Some((spo, graph)) = iris(line, nq) {
-                            sink.0.iris(spo, graph)?;
+                        } else if let Some(row) = record(line, nq, false) {
+                            sink.0.record(row)?;
                             consumed = end + 1;
                         }
                         if consumed - reported >= REPORT
@@ -509,8 +609,13 @@ mod tests {
     #[test]
     fn borrowed_iris_require_strict_unescaped_terms() {
         assert_eq!(
-            iris(b"<urn:s> <urn:p> <urn:o> <urn:g> .", true),
-            Some((["urn:s", "urn:p", "urn:o"], Some("urn:g")))
+            record(b"<urn:s> <urn:p> <urn:o> <urn:g> .", true, false),
+            Some(Record {
+                subject: "urn:s",
+                predicate: "urn:p",
+                object: Object::Iri("urn:o"),
+                graph: Some("urn:g")
+            })
         );
         for line in [
             "<urn:s> <urn:p> <urn:o> <urn:g> .",
@@ -519,7 +624,7 @@ mod tests {
             "<urn:s> <urn:p> <urn:o> . trailing",
             "<urn:s> <urn:p> <urn:o>",
         ] {
-            assert!(iris(line.as_bytes(), false).is_none());
+            assert!(record(line.as_bytes(), false, false).is_none());
         }
     }
 
@@ -626,7 +731,7 @@ mod tests {
             }
         }
         impl LineSink for Sink<'_> {
-            fn iris(&mut self, _: [&str; 3], _: Option<&str>) -> Result<()> {
+            fn record(&mut self, _: Record<'_>) -> Result<()> {
                 unreachable!()
             }
         }
@@ -750,12 +855,12 @@ mod tests {
         );
     }
 
-    fn fixture(path: &Path, nq: bool) {
+    fn fixture(path: &Path, nq: bool, prefix: &str) {
         let mut f = BufWriter::new(File::create(path).unwrap());
         let graph = if nq { " _:b" } else { "" };
         // Split a UTF-8 scalar across the first 2 MiB read boundary and
         // exercise CR, LF, CRLF, comments, escapes and an unterminated last line.
-        let first = format!("_:b <urn:p> \"first\"{graph} .\r\n#");
+        let first = format!("{prefix}_:b <urn:p> \"first\"{graph} .\r\n#");
         f.write_all(first.as_bytes()).unwrap();
         f.write_all(&vec![b'x'; 2 * MIB - first.len() - 1]).unwrap();
         write!(f, "雪\r_:b <urn:p> \"\\u2603\\n雪\"{graph} . # comment\r\n").unwrap();
@@ -772,7 +877,11 @@ mod tests {
         for extension in ["nt", "nq"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(format!("source.{extension}"));
-            fixture(&path, extension == "nq");
+            let prefix = concat!(
+                "<urn:a> <urn:p> \"first\"@en .\n",
+                "<urn:a> <urn:p> \"12.25\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\r\n",
+            );
+            fixture(&path, extension == "nq", prefix);
             let mut f = BufWriter::new(
                 std::fs::OpenOptions::new()
                     .append(true)
@@ -803,7 +912,7 @@ mod tests {
                 let meta = builder.finish().unwrap();
                 assert_eq!(meta.format_version, FORMAT_VERSION);
                 assert_eq!(meta.next_bnode, 2);
-                assert_eq!(meta.quads, 8192 + 6);
+                assert_eq!(meta.quads, 8192 + 6 + 2);
             }
             let compare = |name: &str| {
                 let read = |mode: &str| std::fs::read(dir.path().join(mode).join(name)).unwrap();
@@ -920,6 +1029,76 @@ mod tests {
         let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         writer.write_all(data).unwrap();
         writer.finish().unwrap()
+    }
+
+    #[test]
+    fn borrowed_literal_prefix_matches_buffered_terms_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.nt.gz");
+        let mut data = String::new();
+        for object in [
+            "<urn:o>",
+            r#""雪"@en"#,
+            r#""plain""#,
+            r#""02"^^<http://www.w3.org/2001/XMLSchema#integer>"#,
+            r#""-1"^^<http://www.w3.org/2001/XMLSchema#integer>"#,
+            r#""12.25"^^<http://www.w3.org/2001/XMLSchema#decimal>"#,
+            r#""2003-08-22"^^<http://www.w3.org/2001/XMLSchema#date>"#,
+        ] {
+            let line = format!("<urn:s> <urn:p> {object} .");
+            assert!(record(line.as_bytes(), false, false).is_some());
+            data.push_str(&line);
+            data.push_str("\r\n");
+        }
+        // Force more than one decoded chunk and a fallback in the last one.
+        let prefix = data.clone();
+        while data.len() < 2 * MIB + 1024 {
+            data.push_str(&prefix);
+        }
+        let repeats = data.len() / prefix.len();
+        for object in [
+            r#""a\nquote\"""#,
+            "\"first\n<urn:a> <urn:b> <urn:c> .\nlast\"",
+            r#""text"@en-US"#,
+            r#""text"^^<urn:custom>"#,
+            "_:b",
+        ] {
+            let line = format!("<urn:s> <urn:p> {object} .");
+            let first_line = line.lines().next().unwrap();
+            assert!(record(first_line.as_bytes(), false, true).is_none());
+            data.push_str(&line);
+            data.push('\n');
+        }
+        std::fs::write(&path, gzip(data.as_bytes())).unwrap();
+        for mode in [ParseMode::Auto, ParseMode::Buffered] {
+            let mut src =
+                Source::from_path(&path, Some(oxrdf::NamedNode::new("urn:g").unwrap())).unwrap();
+            src.lenient = true;
+            src.parse_mode = mode;
+            let out = dir.path().join(format!("{mode:?}"));
+            let b = Builder::new(&out, BuildOptions::new().with_threads(2)).unwrap();
+            b.add_source(&src).unwrap();
+            assert_eq!(b.input_quads(), (7 * repeats + 5) as u64);
+            assert_eq!(b.finish().unwrap().quads, 12);
+        }
+        for name in ["vocab.dat", "vocab.off", "spo.dat", "gspo.dat", "stats.bin"] {
+            let read = |mode: &str| std::fs::read(dir.path().join(mode).join(name)).unwrap();
+            assert!(read("Auto") == read("Buffered"), "{name} differs");
+        }
+    }
+
+    #[test]
+    fn lenient_prefix_preserves_late_parse_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Builder::new(dir.path(), BuildOptions::default()).unwrap();
+        let mut src = Source::from_bytes(
+            gzip(b"<urn:s> <urn:p> \"ok\" .\n<urn:s> broken\n"),
+            RdfFormat::NTriples,
+            None,
+        );
+        src.lenient = true;
+        assert!(matches!(b.add_source(&src), Err(Error::RdfParse(_))));
+        assert!(b.finish().is_err());
     }
 
     #[test]
@@ -1056,7 +1235,7 @@ mod tests {
         use crate::store::{Store, StoreOptions};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.nq");
-        fixture(&path, true);
+        fixture(&path, true, "");
         let db = dir.path().join("db");
         let src = Source::from_path(&path, None).unwrap();
         let file = std::fs::OpenOptions::new()
