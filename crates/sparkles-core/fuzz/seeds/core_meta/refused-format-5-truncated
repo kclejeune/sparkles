@@ -1,0 +1,12 @@
+{
+  "format_version": 5,
+  "quads": 301,
+  "terms": 460,
+  "next_bnode": 75,
+  "prefixes": {
+    "ex": "http://ex.org/"
+  },
+  "created": "2026-12-27T19:57:17Z",
+  "patterns": {
+    "format": 1,
+    "patterns":

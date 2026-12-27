@@ -20,6 +20,9 @@ pub mod explain;
 mod format6;
 pub mod formats;
 pub mod fsutil;
+#[cfg(feature = "failpoints")]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod geo;
 pub mod guard;
 pub mod history;

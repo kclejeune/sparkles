@@ -1,0 +1,68 @@
+# The cargo-fuzz targets of the on-disk decoders of `sparkles-core`. A workspace of its own, with its
+# own lockfile, so libfuzzer-sys and the nightly toolchain stay out of the repository's
+# workspace, its lockfile and its third-party license notices. See README.md.
+[package]
+name = "sparkles-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sparkles-core = { path = "..", features = ["failpoints"] }
+tempfile = "3"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+# less to compile in the largest crate (see run.sh for its memory use)
+[profile.release.package.sparkles-core]
+opt-level = 1
+debug = 0
+
+# the root workspace's patches
+[patch.crates-io]
+spargebra = { path = "../../../vendor/spargebra" }
+oxrdfxml = { path = "../../../vendor/oxrdfxml" }
+
+[[bin]]
+name = "core_index"
+path = "fuzz_targets/core_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_meta"
+path = "fuzz_targets/core_meta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_wal"
+path = "fuzz_targets/core_wal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_records"
+path = "fuzz_targets/core_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_database"
+path = "fuzz_targets/core_database.rs"
+test = false
+doc = false
+bench = false

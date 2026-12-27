@@ -500,6 +500,15 @@ flag "--jobs <n>" help="fuzzing processes per target" default="2"
 '''
 run = 'python3 scripts/mise-args.py usage_target "" crates/sparkles-io/fuzz/run.sh --time "$usage_time" --jobs "$usage_jobs"'
 
+[tasks."core:fuzz"]
+description = "Fuzz the index, vocabulary, log and record decoders with cargo-fuzz (needs a nightly toolchain and cargo-fuzz; see crates/sparkles-core/fuzz/README.md); not part of ci"
+usage = '''
+arg "[target]..." help="core_index, core_meta, core_wal, core_records or core_database (default: all five)" var=#true
+flag "--time <seconds>" help="seconds per target" default="1800"
+flag "--jobs <n>" help="fuzzing processes per target" default="2"
+'''
+run = 'python3 scripts/mise-args.py usage_target "" crates/sparkles-core/fuzz/run.sh --time "$usage_time" --jobs "$usage_jobs"'
+
 [tasks."fmt:wasm"]
 sources = ["@group:rust"]
 outputs = []

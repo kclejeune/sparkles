@@ -3975,6 +3975,13 @@ fn missing_index(path: &Path, error: &std::io::Error) -> crate::Error {
     ))
 }
 
+/// For the fuzz targets: how many groups the sparse index `bytes` holds, when it reads as
+/// the index of a vocabulary of `blocks` blocks and `data_len` bytes.
+#[cfg(feature = "failpoints")]
+pub(crate) fn sparse_index_groups(bytes: &[u8], blocks: usize, data_len: u64) -> Option<usize> {
+    Sparse::decode(bytes, blocks, data_len).map(|s| s.len())
+}
+
 /// The refusal of a generation whose `vocab.idx` does not describe its vocabulary.
 fn mismatched_index(path: &Path) -> crate::Error {
     crate::Error::Corrupt(format!(
