@@ -13,9 +13,12 @@
   read can be found and removed. It ran queries that call functions registered with rdflib in
   Sparkles' engine, which lost their results, and now leaves them to rdflib. `initNs` adds to
   the bound and default prefixes, a binding that cannot be stored matches nothing, and a
-  syntax error is rdflib's `ParseException`.
+  syntax error is rdflib's `ParseException`. An update that Sparkles cannot parse never
+  runs. A request that is left to rdflib is refused when it would reach a remote endpoint
+  or load a graph from the web.
 - In `@sparkles-rdf/common`, `equals` accepts a quad without `termType`, `fromTerm(null)` and
-  `fromQuad(null)` return null, and `literal()` is the empty string.
+  `fromQuad(null)` return null, and `literal()` is the empty string. The exported
+  `DataFactory` type declares these calls.
 - The RDF/JS `store()` of `@sparkles-rdf/engine` emits an `error` event for a graph name that
   is no IRI, where it threw an uncaught exception, and `import` and `remove` accept streams
   that have only `read()` and events.

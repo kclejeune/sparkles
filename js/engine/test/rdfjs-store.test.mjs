@@ -7,6 +7,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import rdf from '@rdfjs/data-model';
 import { Dataset, InvalidInputError } from '../dist/index.js';
+import { streamQuads } from '../dist/terms.js';
 
 const ex = (name) => rdf.namedNode(`http://example.org/${name}`);
 const quads = [
@@ -168,5 +169,82 @@ describe('RDF/JS Sink and Store', () => {
     const [error] = await once(store.deleteGraph('not an IRI').once('end', assert.fail), 'error');
     assert(error instanceof InvalidInputError);
     assert.equal(await ds.count(), 4n);
+  });
+});
+
+describe('the listeners on an input stream', () => {
+  const listeners = (stream) =>
+    ['readable', 'end', 'error'].map((event) => stream.listenerCount(event));
+  /** A stream that stays silent until the test makes it emit. */
+  class SilentStream extends EventEmitter {
+    reads = 0;
+    read() {
+      this.reads += 1;
+      return null;
+    }
+  }
+  const done = { done: true, value: undefined };
+
+  for (const how of ['return', 'close']) {
+    const cancel = (input) =>
+      how === 'close' ? input.close() : input.quads[Symbol.asyncIterator]().return();
+    it(`${how}() before the first read removes them`, async () => {
+      const stream = new SilentStream();
+      const input = streamQuads(stream);
+      assert.deepEqual(listeners(stream), [1, 1, 1]);
+      await cancel(input);
+      assert.deepEqual(listeners(stream), [0, 0, 0]);
+      assert.deepEqual(await input.quads.next(), done);
+      assert.equal(stream.reads, 0);
+      await cancel(input);
+    });
+    it(`${how}() during a read removes them and ends the read`, { timeout: 10_000 }, async () => {
+      const stream = new SilentStream();
+      const input = streamQuads(stream);
+      const pending = [input.quads.next(), input.quads.next()];
+      await new Promise(setImmediate);
+      assert.equal(stream.reads, 2);
+      await cancel(input);
+      assert.deepEqual(listeners(stream), [0, 0, 0]);
+      assert.deepEqual(await Promise.all(pending), [done, done]);
+      assert.equal(stream.reads, 2);
+    });
+  }
+  it('the end, an error and leaving a loop remove them', async () => {
+    const ended = new MinimalStream(quads);
+    const found = [];
+    for await (const quad of streamQuads(ended).quads) found.push(quad);
+    same(found, quads);
+    assert.deepEqual(listeners(ended), [0, 0, 0]);
+
+    const failure = new Error('the producer failed');
+    const failing = new MinimalStream([], failure);
+    await assert.rejects(streamQuads(failing).quads.next(), failure);
+    assert.deepEqual(listeners(failing), [0, 0, 0]);
+
+    const left = new MinimalStream(quads);
+    for await (const _ of streamQuads(left).quads) break;
+    assert.deepEqual(listeners(left), [0, 0, 0]);
+  });
+  it('a write that is refused before its first read removes them', async () => {
+    const ds = Dataset.memory();
+    const store = ds.store();
+    ds.close();
+    for (const write of [store.import, store.remove]) {
+      const stream = new SilentStream();
+      await once(write.call(store, stream).once('end', assert.fail), 'error');
+      assert.deepEqual(listeners(stream), [0, 0, 0]);
+    }
+  });
+  it('a write that fails on a quad removes them', async (t) => {
+    const ds = Dataset.memory();
+    t.after(() => ds.close());
+    const store = ds.store();
+    for (const write of [store.import, store.remove]) {
+      const stream = new MinimalStream([{ subject: ex('s') }, ...quads]);
+      await once(write.call(store, stream).once('end', assert.fail), 'error');
+      assert.deepEqual(listeners(stream), [0, 0, 0]);
+    }
+    assert.equal(await ds.count(), 0n);
   });
 });

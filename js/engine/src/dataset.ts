@@ -666,16 +666,22 @@ export class Dataset extends Queryable implements QueryAdministration {
         );
       return events;
     };
+    const written = (stream: RDF.Stream, write: (quads: QuadInput) => Promise<unknown>) => {
+      const { quads, close } = streamQuads(stream);
+      // a write that is refused before its first read leaves the stream to this
+      return completed(async () => {
+        try {
+          await write(quads);
+        } finally {
+          close();
+        }
+      });
+    };
     return {
       ...this.source(),
-      import: (stream: RDF.Stream) => {
-        const quads = streamQuads(stream);
-        return completed(() => ds.addAll(quads));
-      },
-      remove: (stream: RDF.Stream) => {
-        const quads = streamQuads(stream);
-        return completed(() => ds.transaction((tx) => tx.deleteAll(quads)));
-      },
+      import: (stream: RDF.Stream) => written(stream, (quads) => ds.addAll(quads)),
+      remove: (stream: RDF.Stream) =>
+        written(stream, (quads) => ds.transaction((tx) => tx.deleteAll(quads))),
       removeMatches: (s, p, o, g) =>
         completed(() => ds.transaction((tx) => tx.removeMatching(s, p, o, g))),
       deleteGraph: (graph) =>

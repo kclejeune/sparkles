@@ -282,8 +282,9 @@ class TestPrefixMappingXSparkles : AbstractTestPrefixMappingX() {
     // Jena adapts a dataset's PrefixMap to a PrefixMapping, as it does for TDB2, and its own
     // suite of that adapter (TestPrefixMappingPrefixMap) replaces these two tests in the
     // same way. The adapter keeps no reverse map, so any of the prefixes of a namespace is
-    // right, and it cannot be locked.
+    // right, and it cannot be locked. JUnit runs an override only with its own annotation.
 
+    @Test
     override fun testSecondPrefixReplacesReverseMap() {
         val mapping = getMapping()
         mapping.setNsPrefix("a", "http://example/test")
@@ -291,6 +292,8 @@ class TestPrefixMappingXSparkles : AbstractTestPrefixMappingX() {
         assertTrue(mapping.getNsURIPrefix("http://example/test") in setOf("a", "b"))
     }
 
+    @Test
+    @Disabled("Jena's adapter of a PrefixMap cannot be locked, and its own suite omits this test")
     override fun testLock() {}
 
     @AfterEach

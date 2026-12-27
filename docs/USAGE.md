@@ -9217,15 +9217,32 @@ normalizes them. These requests fall back to rdflib's evaluator over the store:
 
 - a prepared query, an update with `initBindings`, and an update of a graph other than the
   default graph,
-- a request that calls a function of rdflib's `register_custom_function`, and every request
-  while rdflib's `CUSTOM_EVALS` has an entry,
+- a request that calls a function of rdflib's `register_custom_function`, by the IRI that
+  the request resolves to, and every request while rdflib's `CUSTOM_EVALS` has an entry,
 - a query with a binding that Sparkles cannot store, such as a relative IRI,
-- a request that Sparkles cannot parse, so that a syntax error is the `ParseException` that
+- a query that Sparkles cannot parse, so that a syntax error is the `ParseException` that
   rdflib raises.
 
-Sparkles' engine reads `FROM` and `FROM NAMED` from the dataset, where rdflib loads them
-from the web, and it refuses `SERVICE`. Aggregates treat
-unbound values as [the dataset's setting](#aggregate-errors) says.
+An update that Sparkles cannot parse raises `ParseException` and never runs, also when it
+is prepared. rdflib's own parser accepts some updates that are not SPARQL, such as
+`INSERT DATA` with a variable, which its evaluator would store.
+
+Sparkles' engine refuses `SERVICE` and reads the graphs of `FROM`, `FROM NAMED` and `USING`
+from the dataset. rdflib's evaluator would call remote endpoints and load missing graphs
+from the web, so a request that falls back to it is checked first and refused as follows:
+
+- `SERVICE` raises `ServiceError`, also with `SILENT`.
+- `LOAD` of anything but a `file:` IRI raises `PermissionDeniedError`. The engine's own
+  `LOAD` also reads public web addresses, which rdflib's evaluator does not check.
+- `USING`, and `FROM` or `FROM NAMED` with a graph that the dataset lacks, raise
+  `PermissionDeniedError`. They are allowed when `rdflib.plugins.sparql.SPARQL_LOAD_GRAPHS`
+  is `False`, since rdflib then takes the graphs from the dataset.
+
+These checks belong to the store. A call to `Graph.query` or `Graph.update` with
+`use_store_provided=False` bypasses it and runs in rdflib's evaluator with the network
+access that rdflib allows. The same holds for the code of a custom function.
+
+Aggregates treat unbound values as [the dataset's setting](#aggregate-errors) says.
 
 With `autocommit=True`, the default, every write is committed. Writes are
 gathered and committed together before the next read or query through the store,

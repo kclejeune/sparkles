@@ -24,7 +24,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any
 from urllib.parse import quote, unquote
@@ -37,7 +37,7 @@ from rdflib.term import BNode, Identifier, Node, URIRef
 from rdflib.term import Literal as RLiteral
 from rdflib.term import Variable as RVariable
 
-from sparkles._errors import SparqlSyntaxError, UnsupportedError
+from sparkles._errors import PermissionDeniedError, ServiceError, SparqlSyntaxError, UnsupportedError
 from sparkles._sparkles import (
     BlankNode,
     Dataset,
@@ -50,6 +50,8 @@ from sparkles._sparkles import (
     Transaction,
     Triple,
     _RdflibNodes,
+    parse_query,
+    parse_update,
 )
 
 __all__ = ["SparklesStore"]
@@ -67,8 +69,9 @@ _FROM = re.compile(r"(?i)\bFROM\s+(NAMED\s+)?(<|[A-Za-z_][\w.-]*:|:)")
 # to the dataset's prefixes
 _DEFAULT_PREFIXES = {p: str(ns) for p, ns in {**_NAMESPACE_PREFIXES_RDFLIB, **_NAMESPACE_PREFIXES_CORE}.items()}
 _RDFLIB_BINDINGS = set(_DEFAULT_PREFIXES.items())
-# a function call in a query: the IRI, or the local part of a prefixed name
-_CALL = re.compile(r"""(?:<([^<>"{}|^`\\\s]*)>|[\w.-]*:((?:[\w:.-]|%[0-9A-Fa-f]{2}|\\.)*))\s*\(""")
+# A string, or the IRI of a function call, in a request that the engine has written out:
+# comments are gone, IRIs are absolute, and only a call has its parenthesis after an IRI
+_STRING_OR_CALL = re.compile(r'''"(?:[^"\\]|\\.)*"|<([^<>"\s]*)>\(''')
 
 
 class _NoMatch(Exception):
@@ -677,26 +680,68 @@ class SparklesStore(Store):
         SPARQL cannot name, one with a binding that no stored term equals, or one that
         uses functions registered with rdflib raises NotImplementedError, and rdflib then
         evaluates it itself. So does one that Sparkles cannot parse, so that a syntax error
-        is the ParseException that rdflib's callers expect."""
+        is the ParseException that rdflib's callers expect. A query that would then reach
+        the network is refused."""
+        base = kwargs.get("base")
+        try:
+            return self._engine_query(query, initNs, initBindings, queryGraph, base)
+        except (SparqlSyntaxError, NotImplementedError) as e:
+            # UnsupportedError is a NotImplementedError
+            self._refuse_external_access(_algebra(query, initNs, base), queryGraph)
+            raise NotImplementedError(str(e)) from e
+
+    def _engine_query(
+        self,
+        query: Any,
+        init_ns: Mapping[str, Any],
+        init_bindings: Mapping[str, Identifier],
+        query_graph: Any,
+        base: Any,
+    ) -> Result:
         if not isinstance(query, str):
             raise NotImplementedError("prepared queries run in rdflib's evaluator")
-        if _extends_rdflib(query):
+        options: dict[str, Any] = {"prefixes": self._query_prefixes(init_ns)}
+        if base is not None:
+            options["base_iri"] = str(base)
+        if _extends_rdflib(lambda: parse_query(query, **options)):
             raise NotImplementedError("rdflib's custom functions run in rdflib's evaluator")
         reader = self._reader()
         try:
-            bindings = {str(k): self._term(v) for k, v in (initBindings or {}).items()}
+            options["bindings"] = {str(k): self._term(v) for k, v in (init_bindings or {}).items()}
         except (TypeError, ValueError) as e:
             raise NotImplementedError("a binding that is no RDF term runs in rdflib's evaluator") from e
-        options: dict[str, Any] = {"prefixes": self._query_prefixes(initNs), "bindings": bindings}
-        if kwargs.get("base") is not None:
-            options["base_iri"] = str(kwargs["base"])
         if not _FROM.search(query):
-            options.update(self._query_dataset(reader, queryGraph))
-        try:
-            r = reader.query(query, **options)
-        except (SparqlSyntaxError, UnsupportedError) as e:
-            raise NotImplementedError(str(e)) from e
-        return self._result(r)
+            options.update(self._query_dataset(reader, query_graph))
+        return self._result(reader.query(query, **options))
+
+    def _refuse_external_access(self, algebra: Any, query_graph: Any) -> None:
+        """Raise when rdflib's evaluator would read what the engine does not. The engine
+        refuses SERVICE, and takes the graphs of FROM and USING from the dataset, where
+        rdflib fetches a graph that the dataset lacks. The engine's LOAD keeps to public
+        addresses, which rdflib does not check, so only a local file is loaded there."""
+        from rdflib.plugins import sparql
+
+        dataset = query_graph == "__UNION__" or _is_default(query_graph)
+        for part in _parts(algebra):
+            if part.name == "ServiceGraphPattern":
+                raise ServiceError("SERVICE is disabled")
+            if part.name == "Load" and not str(part.iri).lower().startswith("file:"):
+                raise PermissionDeniedError(
+                    f"LOAD <{part.iri}>: a request that runs in rdflib's evaluator loads local files only"
+                )
+            if not sparql.SPARQL_LOAD_GRAPHS:
+                continue
+            for clause in part.using or ():
+                raise PermissionDeniedError(
+                    f"USING <{clause.default or clause.named}>: rdflib's evaluator would load the graph from its IRI"
+                )
+            # rdflib reads the clause only for a whole dataset
+            for clause in (part.datasetClause or ()) if dataset else ():
+                name = clause.default or clause.named
+                if len(Graph(store=self, identifier=name)) == 0:
+                    raise PermissionDeniedError(
+                        f"FROM <{name}>: the dataset has no such graph, and rdflib's evaluator would load it"
+                    )
 
     def _query_prefixes(self, init_ns: Mapping[str, Any] | None) -> dict[str, str]:
         """The prefixes of a request: `initNs`, then the bound ones, then those that
@@ -766,24 +811,53 @@ class SparklesStore(Store):
         **kwargs: Any,
     ) -> None:
         """Run a SPARQL Update request in Sparkles' engine when it targets the default
-        graph. Otherwise, and for a request that Sparkles cannot parse, this raises
-        NotImplementedError, and rdflib runs it itself."""
-        if not isinstance(update, str):
-            raise NotImplementedError("prepared updates run in rdflib's evaluator")
-        if initBindings:
-            raise NotImplementedError("updates with initBindings run in rdflib's evaluator")
-        if queryGraph is not None and (queryGraph == "__UNION__" or not _is_default(queryGraph)):
-            raise NotImplementedError("updates of a graph other than the default graph run in rdflib's evaluator")
-        if _extends_rdflib(update):
-            raise NotImplementedError("rdflib's custom functions run in rdflib's evaluator")
-        self._flush()
+        graph. Otherwise this raises NotImplementedError, and rdflib runs it itself. A
+        request that Sparkles cannot parse is a ParseException and never runs, since
+        rdflib's parser also takes some that are no SPARQL, such as INSERT DATA with a
+        variable. One that would reach the network from rdflib's evaluator is refused."""
+        base = kwargs.get("base")
         options: dict[str, Any] = {"prefixes": self._query_prefixes(initNs)}
-        if kwargs.get("base") is not None:
-            options["base_iri"] = str(kwargs["base"])
+        if base is not None:
+            options["base_iri"] = str(base)
         try:
-            self._writer().update(update, **options)
-        except (SparqlSyntaxError, UnsupportedError) as e:
-            raise NotImplementedError(str(e)) from e
+            reason = self._delegated_update(update, initBindings, queryGraph, options)
+            if reason is None:
+                self._flush()
+                self._writer().update(update, **options)
+                return
+        except SparqlSyntaxError as e:
+            from pyparsing import ParseException
+
+            # rdflib's own error, when it refuses the request as well
+            _algebra(update, initNs, base, update=True)
+            raise ParseException(str(update), msg=str(e)) from e
+        except NotImplementedError as e:
+            reason = str(e)
+        self._refuse_external_access(_algebra(update, initNs, base, update=True), queryGraph)
+        raise NotImplementedError(reason)
+
+    def _delegated_update(
+        self, update: Any, init_bindings: Mapping[str, Identifier], query_graph: Any, options: dict[str, Any]
+    ) -> str | None:
+        """Why rdflib's evaluator has to run an update, or None for the engine. Raises
+        SparqlSyntaxError for one that rdflib would run and Sparkles cannot parse."""
+        if not isinstance(update, str):
+            # what prepareUpdate parsed
+            if original := getattr(update, "_original_args", None):
+                text, init_ns, base = original
+                prefixes = self._query_prefixes(init_ns)
+                parse_update(text, base_iri=None if base is None else str(base), prefixes=prefixes)
+            return "prepared updates run in rdflib's evaluator"
+        if _extends_rdflib(lambda: parse_update(update, **options)):
+            reason = "rdflib's custom functions run in rdflib's evaluator"
+        elif init_bindings:
+            reason = "updates with initBindings run in rdflib's evaluator"
+        elif query_graph is not None and (query_graph == "__UNION__" or not _is_default(query_graph)):
+            reason = "updates of a graph other than the default graph run in rdflib's evaluator"
+        else:
+            return None
+        parse_update(update, **options)
+        return reason
 
     def __repr__(self) -> str:
         where = "closed" if self._ds is None else (self._ds.path or "in memory")
@@ -814,23 +888,49 @@ def _is_iri(text: str) -> bool:
     return True
 
 
-def _extends_rdflib(request: str) -> bool:
+def _extends_rdflib(parse: Callable[[], str]) -> bool:
     """Whether a query or update may use an extension that was registered with rdflib's
     evaluator: any `CUSTOM_EVALS` entry, or a function of `register_custom_function`. The
     engine knows neither, and an unknown function is an error that drops a row or leaves
-    a variable unbound, so running the request there would lose results without a word."""
+    a variable unbound, so running the request there would lose results without a word.
+    `parse` gives the request as the engine reads it, with every IRI resolved."""
     sparql = sys.modules.get("rdflib.plugins.sparql")
     if getattr(sparql, "CUSTOM_EVALS", None):
         return True
     operators = sys.modules.get("rdflib.plugins.sparql.operators")
     casts = getattr(operators, "default_cast", None)
     registered = getattr(operators, "_CUSTOM_FUNCTIONS", {})
-    custom = [str(iri) for iri, (function, _raw) in registered.items() if function is not casts]
-    if not custom:
-        return False
-    # A prefixed name is some ending of the IRI, and so is an IRI relative to a base.
-    called = {(iri or local).replace("\\", "") for iri, local in _CALL.findall(request)}
-    return any(iri.endswith(name) for iri in custom for name in called)
+    custom = {str(iri) for iri, (function, _raw) in registered.items() if function is not casts}
+    return bool(custom) and not custom.isdisjoint(_STRING_OR_CALL.findall(parse()))
+
+
+def _algebra(request: Any, init_ns: Mapping[str, Any], base: Any, *, update: bool = False) -> Any:
+    """The algebra that rdflib's evaluator runs for a query or update. Raises rdflib's own
+    error for one that it cannot parse."""
+    if not isinstance(request, str):
+        return getattr(request, "algebra", None)
+    from rdflib.plugins.sparql.algebra import translateQuery, translateUpdate
+    from rdflib.plugins.sparql.parser import parseQuery, parseUpdate
+
+    if update:
+        # an empty request gives a list and no Update
+        return getattr(translateUpdate(parseUpdate(request), base, init_ns), "algebra", None)
+    return translateQuery(parseQuery(request), base, init_ns).algebra
+
+
+def _parts(algebra: Any) -> Iterator[Any]:
+    """Every operator of an algebra, in patterns, expressions and lists of them."""
+    from pyparsing import ParseResults
+    from rdflib.plugins.sparql.parserutils import CompValue
+
+    pending = [algebra]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, CompValue):
+            yield part
+            pending.extend(dict.values(part))
+        elif isinstance(part, (list, tuple, ParseResults)):
+            pending.extend(part)
 
 
 def _is_formula(g: Any) -> bool:

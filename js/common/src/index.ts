@@ -330,7 +330,21 @@ const blankLabel = new RegExp(
 let blankCounter = 0;
 const blankSeed =
   globalThis.crypto?.randomUUID?.().replaceAll('-', '') ?? Math.random().toString(36).slice(2);
-export const factory: RDF.DataFactory & { fromJs(value: unknown): Literal } = {
+/** The RDF/JS factory, with the calls that RDF/JS implementations take beyond its types. */
+export type DataFactory = RDF.DataFactory & {
+  /** The empty string. */
+  literal(): RDF.Literal;
+  /** A missing term is copied as null. */
+  fromTerm(original: null | undefined): null;
+  fromTerm(original: RDF.Term): RDF.Term;
+  fromTerm(original: RDF.Term | null | undefined): RDF.Term | null;
+  /** A missing quad is copied as null. */
+  fromQuad(original: null | undefined): null;
+  fromQuad(original: RDF.Quad | null | undefined): RDF.Quad | null;
+  /** The literal of a JavaScript string, boolean, number, bigint, Date or bytes. */
+  fromJs(value: unknown): Literal;
+};
+export const factory: DataFactory = {
   namedNode: <Iri extends string>(v: Iri) => new NamedNode(v),
   blankNode: (v?: string) => {
     const label = v ?? `js${blankSeed}_${blankCounter++}`;

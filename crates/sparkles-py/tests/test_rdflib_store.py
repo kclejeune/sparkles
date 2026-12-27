@@ -8,8 +8,12 @@ in the rdflib repository), which rdflib runs for every context-aware store plugi
 from __future__ import annotations
 
 import importlib.metadata
+import threading
 from collections.abc import Callable, Iterator
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import optional_dependency
@@ -32,7 +36,7 @@ from rdflib import (  # noqa: E402
 )
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID, QuotedGraph  # noqa: E402
 from rdflib.plugins import sparql  # noqa: E402
-from rdflib.plugins.sparql import prepareQuery  # noqa: E402
+from rdflib.plugins.sparql import prepareQuery, prepareUpdate  # noqa: E402
 from rdflib.plugins.sparql.operators import (  # noqa: E402
     register_custom_function,
     unregister_custom_function,
@@ -41,7 +45,7 @@ from rdflib.store import NO_STORE, VALID_STORE, Store  # noqa: E402
 from rdflib.term import Identifier  # noqa: E402
 
 import sparkles  # noqa: E402
-from sparkles import UnsupportedError  # noqa: E402
+from sparkles import PermissionDeniedError, ServiceError, UnsupportedError  # noqa: E402
 from sparkles.rdflib import SparklesStore  # noqa: E402
 
 # the wheel registers the plugin with an entry point; the test build is not installed
@@ -523,6 +527,186 @@ def test_syntax_errors_are_those_of_rdflib(store: SparklesStore) -> None:
         g.query("SELECT ?s WHERE { ?s ?p }")
     with pytest.raises(ParseException):
         g.update("INSERT DATA { <urn:a> <urn:b> }")
+
+
+# rdflib's parser takes these, and its evaluator would store the variable
+VARIABLE_DATA = "INSERT DATA { <urn:s> <urn:p> ?v }"
+
+
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        VARIABLE_DATA,
+        "INSERT DATA { <urn:s> <urn:p> 1 } ; " + VARIABLE_DATA,
+        "INSERT DATA { GRAPH <urn:example:context-1> { <urn:s> <urn:p> ?v } }",
+        "INSERT DATA { <urn:s> <urn:p> }",
+    ],
+)
+@pytest.mark.parametrize("target", ["graph", "named graph", "dataset", "conjunctive graph"])
+def test_a_rejected_update_writes_nothing(store: SparklesStore, target: str, request_text: str) -> None:
+    ds = rdflib.Dataset(store, default_union=True)
+    ds.add((BOB, LIKES, PIZZA))
+    ds.graph(C1).add((BOB, HATES, CHEESE))
+    before = set(ds.quads())
+    g = {
+        "graph": Graph(store),
+        "named graph": ds.graph(C1),
+        "dataset": rdflib.Dataset(store),
+        "conjunctive graph": ConjunctiveGraph(store),
+    }[target]
+
+    def triple(_x: Identifier) -> Literal:
+        return Literal(3)
+
+    def rejected(update: Any, **options: Any) -> None:
+        with pytest.raises(ParseException):
+            g.update(update, **options)
+        assert set(ds.quads()) == before
+
+    rejected(request_text)
+    rejected(request_text, initBindings={"v": PIZZA})
+    if "?v" in request_text:
+        rejected(prepareUpdate(request_text))
+    register_custom_function(EX.triple, triple)
+    try:
+        rejected(request_text)
+        rejected("INSERT { ?s ?p ?v } WHERE { ?s ?p ?o BIND(<urn:example:triple>(?o) AS ?v) } ; " + request_text)
+    finally:
+        unregister_custom_function(EX.triple, triple)
+
+
+def test_custom_functions_are_found_by_their_resolved_iri(store: SparklesStore) -> None:
+    def shout(x: Identifier) -> Literal:
+        return Literal(str(x).upper())
+
+    g = Graph(store)
+    g.bind("ex", EX)
+    g.add((BOB, LIKES, PIZZA))
+    shouted = [(Literal("URN:EXAMPLE:PIZZA"),)]
+    calls = [
+        "SELECT (<urn:example:shout> # a comment (\n (?o) AS ?v) { ?s ?p ?o }",
+        "SELECT (ex:shout # a comment\n\t(?o) AS ?v) { ?s ?p ?o }",
+        "PREFIX : <urn:example:shou> SELECT (:t(?o) AS ?v) { ?s ?p ?o }",
+        "SELECT (<urn:example:sh\\u006Fut>(?o) AS ?v) { ?s ?p ?o }",
+        "SELECT ?v { ?s ?p ?o { SELECT ?o (ex:shout(?o) AS ?v) { ?s ?p ?o } } }",
+        "SELECT ?v { ?s ?p ?o BIND(STR(CONCAT(STR(ex:shout(?o)), '')) AS ?v) }",
+    ]
+    others = [
+        "SELECT ?o { ?s ?p ?o FILTER(STR(?o) != \"<urn:example:shout>(1)\") }",
+        "SELECT ?o { ?s ?p ?o FILTER(STR(?o) != '\\'ex:shout(1)') } # ex:shout(?o)",
+        "SELECT ?o { ?s ?p ?o FILTER(!BOUND(?x) || <http://other.example/shout>(?o)) }",
+        "PREFIX ex: <http://other.example/> SELECT ?o { ?s ?p ?o FILTER(!BOUND(?x) || ex:shout(?o)) }",
+        "SELECT ?o { ?s ?p ?o OPTIONAL { ?s ex:shout (1 2) } }",
+    ]
+    register_custom_function(EX.shout, shout)
+    try:
+        for query in calls:
+            assert list(g.query(query)) == shouted, query
+            with pytest.raises(NotImplementedError, match="custom functions"):
+                store.query(query, dict(g.namespaces()), {}, g.identifier)
+        for query in others:
+            # the store answers itself, where it would raise NotImplementedError
+            assert list(store.query(query, dict(g.namespaces()), {}, g.identifier)) == [(PIZZA,)], query
+        ds = rdflib.Dataset(store)
+        ds.add((BOB, LIKES, CHEESE))
+        ds.update("INSERT { ?s <urn:example:hates> ?v } WHERE { ?s ?p ?o BIND(<urn:example:shout> #\n (?o) AS ?v) }")
+        assert (BOB, HATES, Literal("URN:EXAMPLE:CHEESE")) in ds
+    finally:
+        unregister_custom_function(EX.shout, shout)
+
+
+@pytest.fixture
+def remote() -> Iterator[tuple[str, list[str]]]:
+    """The URL of a server with a Turtle document, and the requests it got."""
+    requests: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(self.path)
+            body = b"<urn:remote> <urn:remote> <urn:remote> ."
+            self.send_response(200)
+            self.send_header("Content-Type", "text/turtle")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        yield f"http://127.0.0.1:{server.server_port}/data.ttl", requests
+        server.shutdown()
+        thread.join()
+
+
+def test_requests_in_rdflib_do_not_reach_the_network(
+    store: SparklesStore, remote: tuple[str, list[str]], tmp_path: Path
+) -> None:
+    url, requests = remote
+    ds = rdflib.Dataset(store)
+    g = ds.graph(C1)
+    ds.add((BOB, LIKES, PIZZA))
+    g.add((BOB, HATES, CHEESE))
+    before = set(ds.quads())
+
+    def identity(x: Identifier) -> Identifier:
+        return x
+
+    call = "FILTER(<urn:example:identity>(?p) = ?p)"
+    unstorable = {"unused": URIRef("relative")}
+    refused: list[tuple[type[Exception], Callable[[], object]]] = []
+    for silent in ("", "SILENT "):
+        service = f"SERVICE {silent}<{url}> {{ ?s ?p ?o }}"
+        nested = f"{{ ?a ?b ?c FILTER NOT EXISTS {{ {{ SELECT * {{ {service} }} }} }} }}"
+        for where in (f"{{ {service} }}", nested):
+            query = f"SELECT * {where}"
+            calling = query.replace("{", f"{{ ?s ?p ?o {call}", 1)
+            for graph in (ds, g):
+                refused += [
+                    (ServiceError, partial(graph.query, prepareQuery(query))),
+                    (ServiceError, partial(graph.query, query, initBindings=unstorable)),
+                    (ServiceError, partial(graph.query, calling)),
+                    (ServiceError, partial(graph.update, prepareUpdate(f"INSERT {{ ?a ?b 1 }} WHERE {where}"))),
+                ]
+            refused.append((ServiceError, partial(g.update, f"INSERT {{ ?a ?b 1 }} WHERE {where}")))
+        load = f"LOAD {silent}<{url}>"
+        refused += [
+            (PermissionDeniedError, partial(g.update, load)),
+            (PermissionDeniedError, partial(ds.update, prepareUpdate(load))),
+            (PermissionDeniedError, partial(ds.update, f"{load} INTO GRAPH <{C2}>", initBindings={"x": BOB})),
+        ]
+    for named in ("", "NAMED "):
+        query = f"SELECT * FROM {named}<{url}> {{ ?s ?p ?o {call} }}"
+        refused += [
+            (PermissionDeniedError, partial(ds.query, query)),
+            (PermissionDeniedError, partial(ds.query, prepareQuery(query))),
+        ]
+        update = f"INSERT {{ ?s ?p 1 }} USING {named}<{url}> WHERE {{ ?s ?p ?o }}"
+        refused += [
+            (PermissionDeniedError, partial(g.update, update)),
+            (PermissionDeniedError, partial(ds.update, prepareUpdate(update))),
+        ]
+    register_custom_function(EX.identity, identity)
+    try:
+        for error, run in refused:
+            with pytest.raises(error):
+                result = run()
+                list(result)  # type: ignore[call-overload]
+        # a graph of the dataset is no external access
+        assert len(ds.query(f"SELECT * FROM <{C1}> {{ ?s ?p ?o {call} }}")) == 1
+    finally:
+        unregister_custom_function(EX.identity, identity)
+    assert requests == []
+    assert set(ds.quads()) == before
+    # the engine loads local files too
+    local = tmp_path / "data.ttl"
+    local.write_text("<urn:local> <urn:local> <urn:local> .")
+    g.update(f"LOAD <{local.as_uri()}>")
+    assert len(g) == 2
 
 
 def test_transactions() -> None:

@@ -322,12 +322,14 @@ function termBytes(t: RDF.Term): number {
 export type QuadInput = Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>;
 
 /**
- * The quads of an RDF/JS stream. A Node.js Readable and most stream libraries are async
- * iterables already. The RDF/JS interface promises only `read()` and the `readable`, `end`
- * and `error` events, so any other stream is read through those. It is listened to from
- * this call on, since it may end before the first quad is asked for.
+ * The quads of an RDF/JS stream, and `close` to stop listening to it. A Node.js Readable and
+ * most stream libraries are async iterables already. The RDF/JS interface promises only
+ * `read()` and the `readable`, `end` and `error` events, so any other stream is read through
+ * those. It is listened to from this call on, since it may end before the first quad is asked
+ * for. The listeners go with the end, a failure, `return()` or `close()`, whichever is first,
+ * and the last two also end a read that waits for the stream.
  */
-export function streamQuads(stream: RDF.Stream): QuadInput {
+export function streamQuads(stream: RDF.Stream): { quads: QuadInput; close(): void } {
   const input = stream as RDF.Stream & Partial<AsyncIterable<RDF.Quad> & Iterable<RDF.Quad>>;
   if (
     !input ||
@@ -336,48 +338,64 @@ export function streamQuads(stream: RDF.Stream): QuadInput {
     typeof input.read !== 'function' ||
     typeof input.on !== 'function'
   )
-    return input as unknown as QuadInput;
+    return { quads: input as unknown as QuadInput, close: () => {} };
   let ended = false;
+  let closed = false;
   let failure: { error: unknown } | undefined;
   let signalled = false;
-  let wake: (() => void) | undefined;
+  const waiting: (() => void)[] = [];
   const signal = () => {
     signalled = true;
-    wake?.();
+    for (const wake of waiting.splice(0)) wake();
   };
   const end = () => {
     ended = true;
     signal();
   };
   const fail = (error: unknown) => {
-    failure = { error };
+    failure ??= { error };
+    signal();
+  };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    input.removeListener('readable', signal);
+    input.removeListener('end', end);
+    input.removeListener('error', fail);
     signal();
   };
   input.on('readable', signal);
   input.on('end', end);
   input.on('error', fail);
-  return (async function* () {
-    try {
-      while (true) {
-        if (failure) throw failure.error;
-        signalled = false;
-        const quad = input.read();
-        if (quad) {
-          yield quad;
-          continue;
+  // An async generator would not do: its `return()` skips the cleanup before the first
+  // `next()`, and waits for a pending one.
+  const quads: AsyncIterableIterator<RDF.Quad, undefined> = {
+    [Symbol.asyncIterator]: () => quads,
+    async next() {
+      try {
+        while (!closed) {
+          if (failure) throw failure.error;
+          signalled = false;
+          const value = input.read();
+          if (value) return { done: false, value };
+          // an event during `read()` itself is not waited for again
+          if (signalled) continue;
+          if (ended) break;
+          await new Promise<void>((resolve) => waiting.push(resolve));
         }
-        // an event during `read()` itself is not waited for again
-        if (signalled) continue;
-        if (ended) return;
-        await new Promise<void>((resolve) => (wake = resolve));
-        wake = undefined;
+      } catch (error) {
+        close();
+        throw error;
       }
-    } finally {
-      input.removeListener('readable', signal);
-      input.removeListener('end', end);
-      input.removeListener('error', fail);
-    }
-  })();
+      close();
+      return { done: true, value: undefined };
+    },
+    async return() {
+      close();
+      return { done: true, value: undefined };
+    },
+  };
+  return { quads, close };
 }
 
 export async function* quadBatches(

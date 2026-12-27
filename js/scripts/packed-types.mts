@@ -25,6 +25,10 @@ import { SparklesClient, type UpdatePreview } from '@sparkles-rdf/client';
 const local = Dataset.memory();
 const ds: SparqlDataset = local;
 const term: RDF.NamedNode = factory.namedNode('urn:typed');
+const emptyLiteral: RDF.Literal = factory.literal();
+const missing: null = factory.fromTerm(null) ?? factory.fromQuad(undefined);
+void emptyLiteral;
+void missing;
 const rows = await ds.select('SELECT * {?s ?p ?o}');
 for await (const row of rows) {
   const value: RDF.Term | undefined = row.get('x');
