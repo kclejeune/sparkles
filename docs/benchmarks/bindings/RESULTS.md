@@ -84,7 +84,7 @@ four small lookups use the six-process Forge assessment):
 | `two-hop-count` | **0.606** | 37.5 | 278.1 |
 | `group-avg` | **1.161** | 10.8 | 210.8 |
 | `order-by-full` | **91.6** | 599.5 | 192.6 |
-| `export-500k` | **82.4** | 3,900 | 390.9 |
+| `export-500k` | 586.8 | 3,900 | **406.8** |
 | `knows-reach` | 0.340 | **0.308** | 2.932 |
 | `star-lookup` | 1.033 | **0.757** | 28.0 |
 | `values-star` | 0.564 | **0.488** | 8.004 |
@@ -92,9 +92,8 @@ four small lookups use the six-process Forge assessment):
 | Peak RSS, load process (MiB) | **94** | 143 | 341 |
 | Peak RSS, read process (MiB) | **238** | 739 | 459 |
 
-`export-500k` returns every one of the 105,300 rows of this dataset. Its figures for
-`@sparkles-rdf/engine` and N3.js come from the [paired run](#paired-run-of-the-per-call-paths),
-where an export of 500,000 rows from a larger dataset takes 386 ms against 1,853 ms.
+`export-500k` stops at 500,000 rows. This dataset has 105,300 distinct triples, so the case
+returns that many rows here.
 
 ### Per-call costs
 
@@ -127,28 +126,6 @@ binding 10 vs 12 µs, `DESCRIBE` 52 vs 36 µs, `DELETE/INSERT WHERE` 4.2 vs 3.9 
 | `(? p o)` over 2,983 matches | 2.5 ms | **2.4 ms** |
 | Iterate every quad | **59 ms** | 123 ms |
 
-### Paired run of the per-call paths
-
-This run on `atlas` compares the bindings before and after the Node.js export decoder, the
-kept term ids of the JVM and the copied pattern IRIs of Python. JVM figures are for calls
-in a loop of five seconds, and the other calls are passes over 1,000 probes or subjects.
-The host was not fully quiet, so the ratios are firmer than the times
-([record](runs/2026-12-27-per-call-paths-atlas/README.md)).
-
-| Case | Before | After | Other engine |
-|---|---:|---:|---:|
-| Node.js, export of 105,300 rows | 89.9 ms | **82.4 ms** | 390.9 ms (N3.js and Comunica) |
-| Node.js, export of 500,000 rows | 407.3 ms | **386.4 ms** | 1,853 ms (N3.js and Comunica) |
-| Node.js, iterate every quad | 39.7 ms | **32.3 ms** | 71.2 ms (N3.js) |
-| Node.js, `(s ? ?)`, per subject | 14.2 µs | 12.1 µs | **11.1 µs** (N3.js) |
-| Node.js, first object of `(s p ?)` | 6.03 µs | 5.67 µs | **3.95 µs** (N3.js) |
-| JVM, `Graph.contains` | 1.041 µs | 0.725 µs | **0.522 µs** (TIM) |
-| JVM, `getProperty` | 2.474 µs | 2.510 µs | **0.615 µs** (TIM) |
-| JVM, `find` on a subject | 5.475 µs | 5.578 µs | **1.758 µs** (TIM) |
-| Python, first object of `(s p ?)` | 2.541 µs | 2.348 µs | **1.775 µs** (pyoxigraph) |
-| Python, `(s ? ?)`, per subject | 17.9 µs | 17.1 µs | **13.2 µs** (pyoxigraph) |
-| Python, `in` | 0.875 µs | **0.869 µs** | 1.993 µs (pyoxigraph) |
-
 ## Run environment
 
 | Run | Host | Commit / Build | Record |
@@ -156,4 +133,3 @@ The host was not fully quiet, so the ratios are firmer than the times
 | Full 28-query binding comparison (JVM, Python, Node.js) | `atlas` (CPUs 0–11 pinned) | `mise run bench:bindings` | Summary tables above |
 | Python native small-query and per-call assessment | `forge` (6 distinct P-cores pinned) | CPython 3.14.7, pyoxigraph 0.5.11, 2026-10-25 | [2026-10-25-python33-current-source-forge.json](../2026-10-25-python33-current-source-forge.json) |
 | rdflib, Node.js and Jena per-call figures | 8-vCPU AMD EPYC cloud instances | Matched binding builds | [JVM bindings outcome](../../specs/P04-jvm-bindings/OUTCOME.md) |
-| Paired run of the per-call paths and the Node.js `export-500k` row | `atlas` (CPUs 0–11 pinned) | `cb8a0acb5` and `7633cdda3` | [2026-12-27-per-call-paths-atlas](runs/2026-12-27-per-call-paths-atlas/README.md) |

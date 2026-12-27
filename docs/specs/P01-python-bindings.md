@@ -1265,11 +1265,7 @@ measurement.
 
 `quads_for_pattern` on a dataset in memory passes the IRIs of its pattern along with their
 ids. Each quad gets a copy of them, where the engine used to read the same terms from the
-vocabulary for every quad. In a
-[paired run on atlas](../benchmarks/bindings/RESULTS.md#paired-run-of-the-per-call-paths),
-the first object of a subject and predicate takes 2.35 µs against 2.54 before and 1.78 for
-pyoxigraph, and a pattern of a predicate and object takes 0.90 times its earlier time.
-Item 33 keeps the remaining difference.
+vocabulary for every quad. Item 33 keeps the timing on a quiet Intel host.
 
 ### Graph overview
 

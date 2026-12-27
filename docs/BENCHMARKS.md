@@ -142,8 +142,9 @@ ELK 0.6.0, Konclude 0.7.0-1138, HermiT 1.4.5.519, Nemo 0.10.1 and Ontop 5.5.0 fo
 
 ## Known tradeoffs
 
-- Small embedded lookups: Jena TIM leads tiny JVM calls (`Graph.contains` 0.52 vs 0.73 µs
-  on Atlas), and `pyoxigraph`, Oxigraph JS and N3.js lead tiny point lookups
+- Small embedded lookups: Jena TIM leads tiny JVM calls (`Graph.contains` 0.53 vs 1.68 µs
+  on Atlas); `pyoxigraph` and Oxigraph JS lead tiny point lookups, and N3.js with Comunica
+  exports 105,300 rows faster in Node.js (406.8 vs 586.8 ms)
   ([bindings results](benchmarks/bindings/RESULTS.md)).
 - Resident memory: QLever uses less peak RSS under 16 concurrent readers at 10.5M (939 vs
   1,339 MiB on Forge); disabling the block cache drops Sparkles RSS to 304 MiB at 3.4×

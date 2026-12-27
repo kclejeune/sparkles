@@ -282,9 +282,11 @@
 ### Lookups and exports in the bindings
 
 - `Graph.contains` in the JVM keeps the engine's ids of the terms a thread probed last and
-  sends them in place of the terms. It uses up to about 1 MiB for each thread.
+  sends them in place of the terms. It uses up to about 600 KiB for each thread.
 - Node.js results and quads make the terms of a batch at once without a caller's data
-  factory. A kept term can keep up to 256 UTF-16 units of other text alive.
+  factory. Short texts are slices of copied pieces of at most 256 UTF-16 units. Each piece
+  stays in memory while a term cut from it is kept, so terms kept from many pieces can each
+  hold one.
 - Python pattern lookups on a dataset in memory copy the pattern's IRIs into the quads.
 
 ### Small transaction writes in the bindings
