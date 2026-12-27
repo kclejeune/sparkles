@@ -226,10 +226,12 @@ impl FmtArgs {
             options::set(&mut o, k, v)?;
         }
         o.canonicalize = self.canonicalize;
-        if let Some(style) = self.style {
-            o.style = style;
-        }
         Ok(o)
+    }
+
+    /// Output density (`pretty` by default, or `minified`).
+    pub fn output_style(&self) -> OutputStyle {
+        self.style.unwrap_or(OutputStyle::Pretty)
     }
 
     /// What the line formats' streaming needs: the sort budget, the canonicalization
@@ -584,7 +586,7 @@ fn process(job: &Job, args: &FmtArgs, mode: Mode) -> Outcome {
     if let Some(o) = over_limit(text.len() as u64, Some(lang)) {
         return o;
     }
-    let f = match sparkles_fmt::format(text, lang, opts) {
+    let f = match sparkles_fmt::format_with_style(text, lang, opts, args.output_style()) {
         Ok(f) => f,
         Err(e) => return Outcome::error(Some(report::error_line(name, lang, &e))),
     };
@@ -838,12 +840,16 @@ fn turtle_stream<'a>(
     output: &mut impl Write,
 ) -> Result<sparkles_fmt::LineStats, FormatError> {
     use sparkles_fmt::lines::assemble::io_error as io;
-    use sparkles_fmt::turtle::stream::{StreamConfig, format_stream, reads_twice};
+    use sparkles_fmt::turtle::stream::{
+        StreamConfig, TurtleStreamOptions, format_stream_with_options, reads_twice,
+    };
     let cfg = StreamConfig {
         max_statement_bytes: args.max_bytes,
-        threads: args.threads.unwrap_or(0),
         ..StreamConfig::default()
     };
+    let stream_opts = TurtleStreamOptions::new(cfg)
+        .with_style(args.output_style())
+        .with_threads(args.threads.unwrap_or(0));
     let spooled = match (&job.file, reads_twice(opts)) {
         (None, true) => {
             let mut t = tempfile::NamedTempFile::new().map_err(io)?;
@@ -867,7 +873,7 @@ fn turtle_stream<'a>(
         };
         Ok(Box::new(std::io::BufReader::with_capacity(256 << 10, f)))
     };
-    format_stream(open, output, lang, opts, &cfg)
+    format_stream_with_options(open, output, lang, opts, &stream_opts)
 }
 
 /// A temporary file next to `path` (through symbolic links), to write the formatted text
@@ -1047,8 +1053,8 @@ mod tests {
             options::set(&mut expected, k, v).unwrap();
         }
         expected.canonicalize = true;
-        expected.style = OutputStyle::Minified;
         assert_eq!(o, expected);
+        assert_eq!(a.output_style(), OutputStyle::Minified);
         // flags override a config file's options, and only the ones given
         let base = Options {
             line_width: 120,

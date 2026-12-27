@@ -19,7 +19,7 @@ use crate::doc::Printed;
 use crate::lex::{LexMode, Token};
 use crate::tree::Tree;
 use crate::trivia::{CommentRules, Comments};
-use crate::{FormatError, Language, Options, Warning};
+use crate::{FormatError, Language, Options, OutputStyle, Warning};
 
 /// Whether Turtle and TriG format.
 pub const IMPLEMENTED: bool = true;
@@ -27,6 +27,68 @@ pub const IMPLEMENTED: bool = true;
 /// Turtle (`trig: false`) or TriG in the formatting pipeline.
 pub struct Turtle {
     pub trig: bool,
+}
+
+/// Turtle or TriG in the formatting pipeline with an explicit [`OutputStyle`].
+pub struct StyledTurtle {
+    pub trig: bool,
+    pub style: OutputStyle,
+}
+
+impl StyledTurtle {
+    pub fn new(trig: bool, style: OutputStyle) -> StyledTurtle {
+        StyledTurtle { trig, style }
+    }
+}
+
+impl LangImpl for StyledTurtle {
+    type Reference = RdfReference;
+
+    fn language(&self) -> Language {
+        match self.trig {
+            false => Language::Turtle,
+            true => Language::TriG,
+        }
+    }
+
+    fn lex_mode(&self) -> LexMode {
+        LexMode::Turtle
+    }
+
+    fn reference(&self, text: &str, tokens: &[Token]) -> Result<RdfReference, FormatError> {
+        crate::sparql::nesting(text, tokens)?;
+        rdf_reference(text, self.language())
+    }
+
+    fn warnings(&self, _r: &RdfReference) -> Vec<Warning> {
+        Vec::new()
+    }
+
+    fn cst<'s>(
+        &self,
+        text: &'s str,
+        tokens: Vec<Token>,
+        _r: &RdfReference,
+    ) -> Result<Tree<'s>, FormatError> {
+        parse::parse(text, tokens, self.trig)
+    }
+
+    fn rules(&self) -> &dyn CommentRules {
+        &print::RULES
+    }
+
+    fn print(
+        &self,
+        tree: &Tree<'_>,
+        comments: &Comments,
+        opts: &Options,
+    ) -> Result<Printed, FormatError> {
+        print::print_with_style(tree, comments, opts, self.trig, self.style)
+    }
+
+    fn equivalent(&self, r: &RdfReference, output: &str) -> Result<(), FormatError> {
+        rdf_equivalent(r, output)
+    }
 }
 
 impl LangImpl for Turtle {

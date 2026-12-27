@@ -379,7 +379,7 @@ impl OutputStyle {
 }
 
 /// The style options (the twelve `.sparklesfmt.toml` keys, see [`options::KEYS`]) and the
-/// per-call inputs (`style`, `canonicalize`, `cursor`, `deadline`). Set them through
+/// per-call inputs (`canonicalize`, `cursor`, `deadline`). Set them through
 /// [`options::set`], or check a built value with [`options::validate`]: [`format`] clamps
 /// out-of-range widths rather than failing.
 #[derive(Clone, Debug, PartialEq)]
@@ -394,8 +394,6 @@ pub struct Options {
     pub prune_prefixes: bool,
     /// N-Triples/N-Quads: canonical form (RDFC-1.0 labels, sorted, no comments)
     pub canonicalize: bool,
-    /// output density (`pretty` or `minified`)
-    pub style: OutputStyle,
     pub directive_style: DirectiveStyle,
     /// groups of prefix labels (`""` is the empty label), in order
     pub prefix_groups: Vec<Vec<String>>,
@@ -414,22 +412,6 @@ pub struct Options {
     pub deadline: Option<Instant>,
 }
 
-impl Options {
-    /// Standard pretty-printing options (identical to [`Options::default`]).
-    pub fn pretty() -> Options {
-        Options::default()
-    }
-
-    /// Compact single-line-per-statement options (`OutputStyle::Minified`), preserving
-    /// comments, RDF equivalence and idempotence.
-    pub fn minified() -> Options {
-        Options {
-            style: OutputStyle::Minified,
-            ..Options::default()
-        }
-    }
-}
-
 impl Default for Options {
     fn default() -> Options {
         Options {
@@ -438,7 +420,6 @@ impl Default for Options {
             sort: false,
             prune_prefixes: false,
             canonicalize: false,
-            style: OutputStyle::Pretty,
             directive_style: DirectiveStyle::Sparql,
             prefix_groups: Vec::new(),
             type_shorthand: true,
@@ -616,9 +597,22 @@ impl Default for LinesConfig {
 /// streaming pipeline when streaming is supported and no cursor mapping is requested.
 const TURTLE_STREAM_THRESHOLD: usize = 256 << 10;
 
-/// Format `text` as `lang`, in memory. A leading UTF-8 BOM is dropped;
-/// `# sparkles-fmt: ignore-file` in the file header returns the input unchanged.
+/// Format `text` as `lang`, in memory, using [`OutputStyle::Pretty`]. A leading UTF-8
+/// BOM is dropped; `# sparkles-fmt: ignore-file` in the file header returns the input
+/// unchanged.
 pub fn format(text: &str, lang: Language, opts: &Options) -> Result<Formatted, FormatError> {
+    format_with_style(text, lang, opts, OutputStyle::Pretty)
+}
+
+/// Like [`format`], selecting [`OutputStyle::Pretty`] or [`OutputStyle::Minified`].
+/// Large Turtle and TriG inputs transparently use the parallel chunked streaming
+/// pipeline when streaming is supported and no cursor mapping is requested.
+pub fn format_with_style(
+    text: &str,
+    lang: Language,
+    opts: &Options,
+    style: OutputStyle,
+) -> Result<Formatted, FormatError> {
     if !lang.is_implemented() {
         return Err(FormatError::unsupported_language(lang));
     }
@@ -634,10 +628,10 @@ pub fn format(text: &str, lang: Language, opts: &Options) -> Result<Formatted, F
                 && opts.cursor.is_none()
                 && turtle::stream::can_stream(&opts) =>
         {
-            format_turtle_chunked(text, lang, &opts)
+            format_turtle_chunked(text, lang, &opts, style)
         }
-        Language::Turtle => check::run(&turtle::Turtle { trig: false }, text, &opts),
-        Language::TriG => check::run(&turtle::Turtle { trig: true }, text, &opts),
+        Language::Turtle => check::run(&turtle::StyledTurtle::new(false, style), text, &opts),
+        Language::TriG => check::run(&turtle::StyledTurtle::new(true, style), text, &opts),
         Language::NTriples | Language::NQuads => lines::format_str(text, lang, &opts),
         Language::JsonLd => check::run(&jsonld::JsonLd, text, &opts),
         Language::Shaclc => check::run(&shaclc::Shaclc, text, &opts),
@@ -650,13 +644,21 @@ fn format_turtle_chunked(
     text: &str,
     lang: Language,
     opts: &Options,
+    style: OutputStyle,
 ) -> Result<Formatted, FormatError> {
     let mut out = Vec::with_capacity(text.len() + text.len() / 16 + 1);
-    let cfg = turtle::stream::StreamConfig {
+    let stream_opts = turtle::stream::TurtleStreamOptions::new(turtle::stream::StreamConfig {
         max_statement_bytes: u64::MAX,
         ..turtle::stream::StreamConfig::default()
-    };
-    let stats = turtle::stream::format_stream(|| Ok(text.as_bytes()), &mut out, lang, opts, &cfg)?;
+    })
+    .with_style(style);
+    let stats = turtle::stream::format_stream_with_options(
+        || Ok(text.as_bytes()),
+        &mut out,
+        lang,
+        opts,
+        &stream_opts,
+    )?;
     let out = String::from_utf8(out).expect("the output is built from UTF-8");
     let changed = out != text;
     Ok(Formatted {
@@ -679,6 +681,19 @@ pub fn format_turtle_stream<R: std::io::BufRead>(
     cfg: &turtle::stream::StreamConfig,
 ) -> Result<LineStats, FormatError> {
     turtle::stream::format_stream(open, w, lang, opts, cfg)
+}
+
+/// Like [`format_turtle_stream`], accepting [`turtle::stream::TurtleStreamOptions`] to
+/// configure [`OutputStyle`] and parallelism without modifying [`Options`] or
+/// [`turtle::stream::StreamConfig`].
+pub fn format_turtle_stream_with_options<R: std::io::BufRead>(
+    open: impl FnMut() -> std::io::Result<R>,
+    w: impl std::io::Write,
+    lang: Language,
+    opts: &Options,
+    stream_opts: &turtle::stream::TurtleStreamOptions,
+) -> Result<LineStats, FormatError> {
+    turtle::stream::format_stream_with_options(open, w, lang, opts, stream_opts)
 }
 
 /// Format N-Triples or N-Quads from `r` to `w` in one streaming pass, in bounded memory:

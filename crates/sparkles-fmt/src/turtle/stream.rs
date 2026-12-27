@@ -78,7 +78,7 @@ use crate::sparql::keywords::Kw;
 use crate::syntax::NodeKind;
 use crate::tree::{NodeId, TokenId, Tree};
 use crate::trivia::{CommentRules, Comments};
-use crate::{Check, FormatError, Language, LineStats, Options, Warning};
+use crate::{Check, FormatError, Language, LineStats, Options, OutputStyle, Warning};
 use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -98,8 +98,6 @@ pub struct StreamConfig {
     pub max_statement_bytes: u64,
     /// bytes read from the input at a time
     pub read_bytes: usize,
-    /// threads formatting windows in parallel (0: one per core; 1: single-threaded)
-    pub threads: usize,
 }
 
 impl Default for StreamConfig {
@@ -108,8 +106,48 @@ impl Default for StreamConfig {
             window_bytes: 128 << 10,
             max_statement_bytes: 256 << 20,
             read_bytes: 128 << 10,
+        }
+    }
+}
+
+/// Extended options for streaming Turtle and TriG formatting beyond [`StreamConfig`]:
+/// selects [`OutputStyle`] (`pretty` or `minified`) and parallel worker count without
+/// changing the public fields of [`Options`] or [`StreamConfig`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TurtleStreamOptions {
+    pub config: StreamConfig,
+    pub style: OutputStyle,
+    /// threads formatting windows in parallel (0: one per core; 1: single-threaded)
+    pub threads: usize,
+}
+
+impl Default for TurtleStreamOptions {
+    fn default() -> TurtleStreamOptions {
+        TurtleStreamOptions {
+            config: StreamConfig::default(),
+            style: OutputStyle::Pretty,
             threads: 0,
         }
+    }
+}
+
+impl TurtleStreamOptions {
+    pub fn new(config: StreamConfig) -> TurtleStreamOptions {
+        TurtleStreamOptions {
+            config,
+            ..TurtleStreamOptions::default()
+        }
+    }
+
+    pub fn with_style(mut self, style: OutputStyle) -> TurtleStreamOptions {
+        self.style = style;
+        self
+    }
+
+    pub fn with_threads(mut self, threads: usize) -> TurtleStreamOptions {
+        self.threads = threads;
+        self
     }
 }
 
@@ -189,11 +227,23 @@ pub fn reads_twice(opts: &Options) -> bool {
 /// error, what was written is only the start of an output that does not exist, so the
 /// CLI writes to a temporary file and keeps it only on success.
 pub fn format_stream<R: BufRead>(
-    mut open: impl FnMut() -> std::io::Result<R>,
+    open: impl FnMut() -> std::io::Result<R>,
     w: impl Write,
     lang: Language,
     opts: &Options,
     cfg: &StreamConfig,
+) -> Result<LineStats, FormatError> {
+    format_stream_with_options(open, w, lang, opts, &TurtleStreamOptions::new(cfg.clone()))
+}
+
+/// Like [`format_stream`], using [`TurtleStreamOptions`] to select [`OutputStyle`] and
+/// parallel worker count.
+pub fn format_stream_with_options<R: BufRead>(
+    mut open: impl FnMut() -> std::io::Result<R>,
+    w: impl Write,
+    lang: Language,
+    opts: &Options,
+    stream_opts: &TurtleStreamOptions,
 ) -> Result<LineStats, FormatError> {
     let trig = match lang {
         Language::Turtle => false,
@@ -212,16 +262,16 @@ pub fn format_stream<R: BufRead>(
     let mut opts = crate::clamped(opts);
     opts.cursor = None;
     let cfg = StreamConfig {
-        window_bytes: cfg.window_bytes.max(1),
-        read_bytes: cfg.read_bytes.max(1),
-        ..cfg.clone()
+        window_bytes: stream_opts.config.window_bytes.max(1),
+        read_bytes: stream_opts.config.read_bytes.max(1),
+        ..stream_opts.config.clone()
     };
     // When a caller picks a very small window (<= 16 KiB) without explicitly setting
     // `threads`, stay single-threaded so tight heap budgets avoid thread-pool overhead.
-    let pool = if cfg.threads == 0 && cfg.window_bytes <= 16 << 10 {
+    let pool = if stream_opts.threads == 0 && cfg.window_bytes <= 16 << 10 {
         Pool::single()
     } else {
-        Pool::new(cfg.threads)
+        Pool::new(stream_opts.threads)
     };
     let batch_size = pool.batch_size();
     let mut facts = None;
@@ -244,6 +294,7 @@ pub fn format_stream<R: BufRead>(
     let mut f = Formatter {
         trig,
         lang,
+        style: stream_opts.style,
         opts: &opts,
         pool: &pool,
         batch_size,
@@ -670,6 +721,8 @@ struct Scanner {
     /// `<` and words): where items end is unknown from there, so the rest is one item,
     /// and the reference parser reports the error
     poisoned: bool,
+    /// a deferred UTF-8 error recorded after scanning any valid statements preceding it
+    pending_error: Option<FormatError>,
 }
 
 /// What the scanner saw of the whole input.
@@ -758,6 +811,7 @@ impl Scanner {
             ignore_file: false,
             cuts: VecDeque::new(),
             poisoned: false,
+            pending_error: None,
         }
     }
 
@@ -767,44 +821,80 @@ impl Scanner {
         }
     }
 
-    /// Lex the complete lines read since the last call and push the items that end in
-    /// them. Stops before a token more input may change (an unterminated string, `[` or
-    /// `(` with only whitespace after it).
+    /// Lex the complete lines read since the last call (or complete tokens within a long
+    /// physical line when no line break has arrived yet) and push the items that end in
+    /// them. Stops before a token more input may change. A genuine UTF-8 error is stored
+    /// in `pending_error` after scanning any valid prefix before it, so earlier queued
+    /// windows are always checked and reported first regardless of thread count.
     fn scan(&mut self, buf: &Buffer) -> Result<(), FormatError> {
-        let end = buf.lines_end();
+        let lines_end = buf.lines_end();
+        let end = if buf.eof {
+            buf.end()
+        } else if lines_end > self.pos {
+            lines_end
+        } else {
+            buf.end()
+        };
         if self.pos >= end {
             return Ok(());
         }
+        let partial = !buf.eof && end > lines_end;
         let from = self.pos;
         let bytes = buf.bytes(from..end);
-        let text = std::str::from_utf8(bytes).map_err(|e| {
-            let at = from + e.valid_up_to() as u64;
-            let (line, column) = buf.position(at);
-            FormatError::Syntax {
-                message: "the input is not valid UTF-8".into(),
-                line,
-                column,
-                offset: at as usize,
+        let (valid_len, deferred_err) = match std::str::from_utf8(bytes) {
+            Ok(_) => (bytes.len(), None),
+            Err(e) if partial && e.error_len().is_none() => {
+                // incomplete trailing UTF-8 codepoint at the end of a partial line read
+                (e.valid_up_to(), None)
             }
-        })?;
-        let tokens = lex::lex(text, LexMode::Turtle);
-        for (i, t) in tokens.iter().enumerate() {
-            if t.kind == TokenKind::Eof {
-                break;
+            Err(e) => {
+                let at = from + e.valid_up_to() as u64;
+                let (line, column) = buf.position(at);
+                let err = FormatError::Syntax {
+                    message: "the input is not valid UTF-8".into(),
+                    line,
+                    column,
+                    offset: at as usize,
+                };
+                (e.valid_up_to(), Some(err))
             }
-            let at = from + u64::from(t.start);
-            let r = at..at + u64::from(t.len);
-            if !buf.eof && self.unsure(text, &tokens, i) {
-                self.pos = at;
-                return Ok(());
-            }
-            match t.kind {
-                TokenKind::Whitespace => {}
-                TokenKind::Comment => self.comment(t.text(text)),
-                k => self.significant(buf, k, r)?,
+        };
+        let scan_end = from + valid_len as u64;
+        if valid_len > 0 {
+            let text = std::str::from_utf8(&bytes[..valid_len]).expect("valid UTF-8 prefix");
+            let tokens = lex::lex(text, LexMode::Turtle);
+            let eof_idx = tokens.len().saturating_sub(1);
+            let stop_on_partial = partial && deferred_err.is_none();
+            for (i, t) in tokens.iter().enumerate() {
+                if t.kind == TokenKind::Eof {
+                    break;
+                }
+                let at = from + u64::from(t.start);
+                let r = at..at + u64::from(t.len);
+                if stop_on_partial {
+                    let tail_margin = i + 2 >= eof_idx;
+                    let incomplete_partial = t.kind == TokenKind::Comment
+                        || t.kind == TokenKind::Unknown
+                        || (!t.kind.is_trivia() && !turtle_token(t.kind, t.text(text)));
+                    if tail_margin || incomplete_partial || self.unsure(text, &tokens, i) {
+                        self.pos = at;
+                        return Ok(());
+                    }
+                } else if !buf.eof && deferred_err.is_none() && self.unsure(text, &tokens, i) {
+                    self.pos = at;
+                    return Ok(());
+                }
+                match t.kind {
+                    TokenKind::Whitespace => {}
+                    TokenKind::Comment => self.comment(t.text(text)),
+                    k => self.significant(buf, k, r)?,
+                }
             }
         }
-        self.pos = end;
+        self.pos = scan_end;
+        if let Some(err) = deferred_err {
+            self.pending_error = Some(err);
+        }
         Ok(())
     }
 
@@ -1161,6 +1251,81 @@ fn window_c0(buf: &Buffer, last: Option<&Cut>) -> Option<Range<u64>> {
     Some(start..start + len as u64)
 }
 
+/// Whether `cut`'s closing separator already sits on a line taken by an earlier trailing
+/// comment (matching [`crate::trivia::Comments::line_taken`]): when true, a `# ...`
+/// comment after `cut.end` on the same line does NOT trail `cut` and instead belongs to
+/// whatever follows it.
+fn cut_line_taken(buf: &Buffer, cut: &Cut) -> bool {
+    let text = buf.text(cut.start..cut.end);
+    let tokens = lex::lex(text, LexMode::Turtle);
+    let is_sep =
+        |k: TokenKind| matches!(k, TokenKind::Dot | TokenKind::Semicolon | TokenKind::Comma);
+    let Some(mut idx) = tokens
+        .iter()
+        .rposition(|t| !t.kind.is_trivia() && t.kind != TokenKind::Eof)
+    else {
+        return false;
+    };
+    while is_sep(tokens[idx].kind) {
+        let Some(prev) = tokens[..idx]
+            .iter()
+            .rposition(|t| !t.kind.is_trivia() && t.kind != TokenKind::Eof)
+        else {
+            return false;
+        };
+        // Check if the first comment between `prev` and `idx` sits on `prev`'s same line.
+        for t in &tokens[prev + 1..idx] {
+            match t.kind {
+                TokenKind::Whitespace => {
+                    if t.text(text).contains(['\n', '\r']) {
+                        break;
+                    }
+                }
+                TokenKind::Comment => return true,
+                _ => break,
+            }
+        }
+        idx = prev;
+    }
+    false
+}
+
+/// If `cut` is followed on the same line by horizontal whitespace and a `# ...` comment
+/// that trails `cut`, return the byte offset right after that comment (before `\n`/`\r`,
+/// or at EOF). If no trailing `#` follows on the same line (or `cut`'s trailing slot is
+/// already taken), return `Some(cut.end)`. Returns `None` when more input must be read to
+/// decide whether a same-line trailing comment follows or completes.
+fn trailing_comment_end(buf: &Buffer, cut: &Cut) -> Option<u64> {
+    let at = cut.end;
+    let rest = buf.bytes(at..buf.end());
+    let mut i = 0usize;
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == rest.len() {
+        return buf.eof.then_some(at);
+    }
+    if rest[i] != b'#' {
+        return Some(at);
+    }
+    i += 1;
+    while i < rest.len() && !matches!(rest[i], b'\n' | b'\r') {
+        i += 1;
+    }
+    if i == rest.len() && !buf.eof {
+        return None;
+    }
+    // If the trailing comment contains invalid UTF-8, leave it for the next window / scanner
+    // to report as a syntax error instead of panicking in `buf.text(...)`.
+    if std::str::from_utf8(&rest[..i]).is_err() {
+        return Some(at);
+    }
+    if cut_line_taken(buf, cut) {
+        return Some(at);
+    }
+    Some(at + i as u64)
+}
+
 /// The barrier between a window's prologue and its context item.
 const BARRIER: &str = "[] <#b> <#b> # b\n. ";
 
@@ -1287,11 +1452,12 @@ fn drive(
         }
         loop {
             let from = ctx.as_ref().map_or(0, |c| c.end);
-            // past the statement limit, every item that ends goes
-            let budget = match buf.end() - from > cfg.max_statement_bytes {
-                true => 0,
-                false => cfg.window_bytes,
-            };
+            // past the statement limit or a deferred UTF-8 error, every completed item goes
+            let budget =
+                match buf.end() - from > cfg.max_statement_bytes || sc.pending_error.is_some() {
+                    true => 0,
+                    false => cfg.window_bytes,
+                };
             let Some(mut k) = sc.pick(from, budget) else {
                 break;
             };
@@ -1308,13 +1474,21 @@ fn drive(
                     if c.end > max_end || c.end - c.start > cfg.max_statement_bytes {
                         break;
                     }
-                    if c.allowed(prune) && window_c0(&buf, Some(c)).is_none() {
+                    if c.allowed(prune)
+                        && window_c0(&buf, Some(c)).is_none()
+                        && trailing_comment_end(&buf, c).is_some()
+                    {
                         k = j;
                         break;
                     }
                 }
             }
-            let new: Vec<Cut> = sc.cuts.drain(..=k).collect();
+            // Advance the window boundary past any same-line trailing `# ...` comment so
+            // the formatter always sees the complete trailing-comment context identically.
+            let Some(win_end) = trailing_comment_end(&buf, &sc.cuts[k]) else {
+                break;
+            };
+            let mut new: Vec<Cut> = sc.cuts.drain(..=k).collect();
             // a split graph block is held a part at a time
             let whole = |c: &&Cut| {
                 c.kind != Kind::Block || !c.block.as_ref().is_some_and(|b| b.split.get())
@@ -1330,6 +1504,7 @@ fn drive(
                 }
                 return Err(FormatError::TooLarge);
             }
+            new.last_mut().expect("a cut").end = win_end;
             let last = new.last().expect("a cut").clone();
             if last.kind == Kind::Inner
                 && let Some(b) = &last.block
@@ -1346,7 +1521,7 @@ fn drive(
                 ctx: ctx.take(),
                 new,
                 g,
-                end: Some(last.end),
+                end: Some(win_end),
                 c0: c0.clone(),
             });
             ctx = Some(last.clone());
@@ -1364,6 +1539,14 @@ fn drive(
                 g = last.gap;
             }
         }
+        if let Some(err) = sc.pending_error.take() {
+            if !batch.is_empty() {
+                pass.windows(&buf, &batch)?;
+                batch.clear();
+                buf.discard(g);
+            }
+            return Err(err);
+        }
         if buf.eof && sc.pos >= buf.end() {
             break;
         }
@@ -1376,7 +1559,14 @@ fn drive(
             }
             return Err(too_large(&buf, ctx.as_ref(), g, trig));
         }
-        fill(&mut r, &mut buf, cfg.read_bytes)?;
+        if let Err(err) = fill(&mut r, &mut buf, cfg.read_bytes) {
+            if !batch.is_empty() {
+                pass.windows(&buf, &batch)?;
+                batch.clear();
+                buf.discard(g);
+            }
+            return Err(err);
+        }
     }
     sc.finish_run();
     let new: Vec<Cut> = sc.cuts.drain(..).collect();
@@ -1408,11 +1598,36 @@ fn too_large(buf: &Buffer, ctx: Option<&Cut>, g: u64, trig: bool) -> FormatError
         }
     }
     let head = text.len();
-    let end = buf.lines_end();
-    let Ok(rest) = std::str::from_utf8(buf.bytes(from..end)) else {
+    let end = if buf.lines_end() > from {
+        buf.lines_end()
+    } else {
+        buf.end()
+    };
+    let raw = buf.bytes(from..end);
+    let valid_len = match std::str::from_utf8(raw) {
+        Ok(_) => raw.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    let Ok(rest) = std::str::from_utf8(&raw[..valid_len]) else {
         return FormatError::TooLarge;
     };
     text.push_str(rest);
+    let tokens = lex::lex(&text, LexMode::Turtle);
+    if let Err(FormatError::Unsupported {
+        message,
+        line,
+        column,
+    }) = crate::sparql::nesting(&text, &tokens)
+    {
+        let off = crate::offset_of(&text, line, column);
+        let abs = from + off.saturating_sub(head) as u64;
+        let (line, column) = buf.position(abs.min(end));
+        return FormatError::Unsupported {
+            message,
+            line,
+            column,
+        };
+    }
     let lang = match trig {
         true => Language::TriG,
         false => Language::Turtle,
@@ -1493,6 +1708,13 @@ impl Pass for Analysis<'_> {
         let results = self.pool.map(jobs, |job| {
             let text = job.texts.window.as_str();
             let tokens = lex::lex(text, LexMode::Turtle);
+            if crate::sparql::nesting(text, &tokens).is_err() {
+                // the formatting pass reports the nesting error with exact coordinates
+                return AnalysisResult {
+                    used: Vec::new(),
+                    trails: false,
+                };
+            }
             let tree = match super::parse::parse(text, tokens, trig) {
                 Ok(tree) => tree,
                 // the formatting pass reports it (as the reference parser's syntax error)
@@ -1583,6 +1805,7 @@ fn trails_at(tree: &Tree<'_>, comments: &Comments, c0_at: Option<u64>) -> bool {
 struct Formatter<'a, W: Write> {
     trig: bool,
     lang: Language,
+    style: OutputStyle,
     opts: &'a Options,
     pool: &'a Pool,
     batch_size: usize,
@@ -1621,6 +1844,7 @@ struct Stash {
 /// syntax errors and the graph check, and the printer records where the items are.
 struct WindowLang<'a> {
     trig: bool,
+    style: OutputStyle,
     /// the input slice after the prologue in force
     check: &'a str,
     /// window offsets: the context item, the last item, the trailer, the input slice
@@ -1646,7 +1870,8 @@ impl LangImpl for WindowLang<'_> {
         LexMode::Turtle
     }
 
-    fn reference(&self, _text: &str, _tokens: &[Token]) -> Result<(), FormatError> {
+    fn reference(&self, text: &str, tokens: &[Token]) -> Result<(), FormatError> {
+        crate::sparql::nesting(text, tokens)?;
         let quads = graph::parse(self.check, self.language())?;
         self.stash.borrow_mut().quads = Some(quads);
         Ok(())
@@ -1670,7 +1895,7 @@ impl LangImpl for WindowLang<'_> {
         comments: &Comments,
         opts: &Options,
     ) -> Result<Printed, FormatError> {
-        let printed = print::print(tree, comments, opts, self.trig)?;
+        let printed = print::print_with_style(tree, comments, opts, self.trig, self.style)?;
         let mut s = self.stash.borrow_mut();
         if s.printed {
             return Ok(printed);
@@ -1877,6 +2102,7 @@ impl<W: Write> Pass for Formatter<'_, W> {
 
         // Stage 1: parse, print, comment-check and idempotence-check windows in parallel.
         let trig = self.trig;
+        let style = self.style;
         let opts = self.opts;
         let stage1: Vec<Result<Stage1Done, FormatError>> =
             self.pool
@@ -1884,6 +2110,7 @@ impl<W: Write> Pass for Formatter<'_, W> {
                     let p = &prepared[i];
                     let lang = WindowLang {
                         trig,
+                        style,
                         check: &p.check_in,
                         ctx: p.ctx.clone(),
                         last: p.last.clone(),

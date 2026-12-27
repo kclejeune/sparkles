@@ -14,9 +14,13 @@ mod corpus;
 use common::{Counting, FailingReader, FailingWriter};
 use corpus::rdf;
 use proptest::prelude::*;
-use sparkles_fmt::turtle::stream::{StreamConfig, can_stream, format_stream, reads_twice};
+use sparkles_fmt::turtle::stream::{
+    StreamConfig, TurtleStreamOptions, can_stream, format_stream, format_stream_with_options,
+    reads_twice,
+};
 use sparkles_fmt::{
-    DirectiveStyle, FormatError, Language, Options, QuoteStyle, TurtleLayout, format,
+    DirectiveStyle, FormatError, Language, OperatorPosition, Options, OutputStyle, QuoteStyle,
+    TurtleLayout, format, format_with_style,
 };
 use std::io::{self, BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -47,18 +51,33 @@ const SIZES: [(usize, usize); 4] = [(1, 1), (1, 5), (64, 3), (256 << 10, 64 << 1
 
 /// Stream `text`: the output, or the error.
 fn stream(text: &str, trig: bool, opts: &Options, c: &StreamConfig) -> Result<String, FormatError> {
+    stream_styled(text, trig, opts, OutputStyle::Pretty, c)
+}
+
+fn stream_styled(
+    text: &str,
+    trig: bool,
+    opts: &Options,
+    style: OutputStyle,
+    c: &StreamConfig,
+) -> Result<String, FormatError> {
     let mut out = Vec::new();
-    format_stream(|| Ok(text.as_bytes()), &mut out, lang(trig), opts, c)?;
+    let so = TurtleStreamOptions::new(c.clone()).with_style(style);
+    format_stream_with_options(|| Ok(text.as_bytes()), &mut out, lang(trig), opts, &so)?;
     Ok(String::from_utf8(out).expect("UTF-8 output"))
 }
 
 /// Whether streaming `text` gives what `format` gives (the text, or the same error), in
 /// every size; the first difference otherwise.
 fn agrees(text: &str, trig: bool, opts: &Options) -> Result<(), String> {
-    let expected = format(text, lang(trig), opts).map(|f| f.text);
+    agrees_styled(text, trig, opts, OutputStyle::Pretty)
+}
+
+fn agrees_styled(text: &str, trig: bool, opts: &Options, style: OutputStyle) -> Result<(), String> {
+    let expected = format_with_style(text, lang(trig), opts, style).map(|f| f.text);
     for (window, read) in SIZES {
         let got = catch_unwind(AssertUnwindSafe(|| {
-            stream(text, trig, opts, &cfg(window, read))
+            stream_styled(text, trig, opts, style, &cfg(window, read))
         }))
         .map_err(|_| format!("window {window}, read {read}: panicked"))?;
         let same = match (&expected, &got) {
@@ -98,16 +117,17 @@ fn flipped() -> Options {
 }
 
 /// The option sets every input streams under.
-fn option_sets() -> Vec<(&'static str, Options)> {
+fn option_sets() -> Vec<(&'static str, Options, OutputStyle)> {
     vec![
-        ("defaults", Options::default()),
-        ("flipped", flipped()),
+        ("defaults", Options::default(), OutputStyle::Pretty),
+        ("flipped", flipped(), OutputStyle::Pretty),
         (
             "pruned",
             Options {
                 prune_prefixes: true,
                 ..Options::default()
             },
+            OutputStyle::Pretty,
         ),
         (
             "conventional",
@@ -116,8 +136,9 @@ fn option_sets() -> Vec<(&'static str, Options)> {
                 line_width: 60,
                 ..Options::default()
             },
+            OutputStyle::Pretty,
         ),
-        ("minified", Options::minified()),
+        ("minified", Options::default(), OutputStyle::Minified),
     ]
 }
 
@@ -146,8 +167,8 @@ fn check_all(inputs: &[(String, String, bool)]) -> Vec<String> {
     let sets = option_sets();
     corpus::par_map(inputs, |(name, text, trig)| {
         sets.iter()
-            .filter_map(|(set, opts)| {
-                agrees(text, *trig, opts)
+            .filter_map(|(set, opts, style)| {
+                agrees_styled(text, *trig, opts, *style)
                     .err()
                     .map(|e| format!("{name} ({set}): {e}"))
             })
@@ -782,9 +803,6 @@ fn memory_stays_bounded() {
 /// redefinitions, and both `pretty` and `minified` styles.
 #[test]
 fn large_chunked_and_parallel_match_single_shot() {
-    use sparkles_fmt::format_turtle_stream;
-    use sparkles_fmt::turtle::Turtle;
-
     let mut ttl = String::from(
         "# Large Turtle equivalence fixture\n\n@prefix ex: <http://example.org/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\n",
     );
@@ -832,39 +850,46 @@ fn large_chunked_and_parallel_match_single_shot() {
 
     for (name, text, trig_flag) in [("turtle", &ttl, false), ("trig", &trig, true)] {
         let language = lang(trig_flag);
-        for (label, opts) in [
-            ("pretty", Options::default()),
-            ("minified", Options::minified()),
+        for (label, opts, style) in [
+            ("pretty", Options::default(), OutputStyle::Pretty),
+            ("minified", Options::default(), OutputStyle::Minified),
             (
                 "pruned",
                 Options {
                     prune_prefixes: true,
                     ..Options::default()
                 },
+                OutputStyle::Pretty,
             ),
         ] {
-            let single_shot =
-                sparkles_fmt::check::run(&Turtle { trig: trig_flag }, text, &opts).unwrap();
-            let chunked = format(text, language, &opts).unwrap();
+            let single_shot = sparkles_fmt::check::run(
+                &sparkles_fmt::turtle::StyledTurtle::new(trig_flag, style),
+                text,
+                &opts,
+            )
+            .unwrap();
+            let chunked = format_with_style(text, language, &opts, style).unwrap();
             assert_eq!(
                 chunked.text, single_shot.text,
-                "{name}/{label}: transparent chunked format() differed from single-shot"
+                "{name}/{label}: transparent chunked format_with_style() differed from single-shot"
             );
             assert_eq!(chunked.changed, single_shot.changed);
 
-            let mut par_out = Vec::new();
-            let par_cfg = StreamConfig {
+            let base_cfg = StreamConfig {
                 window_bytes: 32 << 10,
                 read_bytes: 32 << 10,
-                threads: 4,
                 ..StreamConfig::default()
             };
-            format_turtle_stream(
+            let mut par_out = Vec::new();
+            let par_opts = TurtleStreamOptions::new(base_cfg.clone())
+                .with_style(style)
+                .with_threads(4);
+            sparkles_fmt::format_turtle_stream_with_options(
                 || Ok(text.as_bytes()),
                 &mut par_out,
                 language,
                 &opts,
-                &par_cfg,
+                &par_opts,
             )
             .unwrap();
             assert_eq!(
@@ -874,18 +899,15 @@ fn large_chunked_and_parallel_match_single_shot() {
             );
 
             let mut seq_out = Vec::new();
-            let seq_cfg = StreamConfig {
-                window_bytes: 32 << 10,
-                read_bytes: 32 << 10,
-                threads: 1,
-                ..StreamConfig::default()
-            };
-            format_turtle_stream(
+            let seq_opts = TurtleStreamOptions::new(base_cfg)
+                .with_style(style)
+                .with_threads(1);
+            sparkles_fmt::format_turtle_stream_with_options(
                 || Ok(text.as_bytes()),
                 &mut seq_out,
                 language,
                 &opts,
-                &seq_cfg,
+                &seq_opts,
             )
             .unwrap();
             assert_eq!(
@@ -895,7 +917,7 @@ fn large_chunked_and_parallel_match_single_shot() {
             );
 
             // Idempotence on the formatted output through transparent chunking.
-            let again = format(&chunked.text, language, &opts).unwrap();
+            let again = format_with_style(&chunked.text, language, &opts, style).unwrap();
             assert_eq!(again.text, chunked.text, "{name}/{label}: not idempotent");
             assert!(
                 !again.changed,
@@ -903,4 +925,268 @@ fn large_chunked_and_parallel_match_single_shot() {
             );
         }
     }
+}
+
+/// Finding 1 regression: window cuts must include same-line trailing `# ...` comments so
+/// predicate ordering and idempotence match single-shot across pretty, minified, and
+/// conventional layouts regardless of thread count or window size.
+#[test]
+fn trailing_comment_at_window_cut_matches_single_shot() {
+    let text = format!(
+        "#{}\n<s> <p> 1 ; # inner\n a <c> . # outer\n#{}\n",
+        "z".repeat(131_043),
+        "x".repeat(131_072)
+    );
+    let cases = [
+        ("pretty", Options::default(), OutputStyle::Pretty),
+        ("minified", Options::default(), OutputStyle::Minified),
+        (
+            "conventional",
+            Options {
+                turtle_layout: TurtleLayout::Conventional,
+                ..Options::default()
+            },
+            OutputStyle::Pretty,
+        ),
+    ];
+    for (label, opts, style) in cases {
+        let single_shot = sparkles_fmt::check::run(
+            &sparkles_fmt::turtle::StyledTurtle::new(false, style),
+            &text,
+            &opts,
+        )
+        .unwrap();
+        let via_format = format_with_style(&text, Language::Turtle, &opts, style).unwrap();
+        assert_eq!(
+            via_format.text, single_shot.text,
+            "{label}: format_with_style differed from single-shot"
+        );
+        let again = format_with_style(&via_format.text, Language::Turtle, &opts, style).unwrap();
+        assert_eq!(again.text, via_format.text, "{label}: not idempotent");
+        assert!(!again.changed);
+
+        for threads in [1, 2, 4] {
+            for window_bytes in [1, 64, 128 << 10] {
+                let mut out = Vec::new();
+                let stream_opts = TurtleStreamOptions::new(StreamConfig {
+                    window_bytes,
+                    read_bytes: 64 << 10,
+                    ..StreamConfig::default()
+                })
+                .with_style(style)
+                .with_threads(threads);
+                sparkles_fmt::format_turtle_stream_with_options(
+                    || Ok(text.as_bytes()),
+                    &mut out,
+                    Language::Turtle,
+                    &opts,
+                    &stream_opts,
+                )
+                .unwrap();
+                assert_eq!(
+                    String::from_utf8(out).unwrap(),
+                    single_shot.text,
+                    "{label}: threads={threads} window={window_bytes} differed from single-shot"
+                );
+            }
+        }
+    }
+}
+
+/// Finding 2 regression: streaming Turtle and TriG enforce the 256-level bracket nesting
+/// limit before recursive parsing in both passes and report exact source coordinates.
+#[test]
+fn streaming_enforces_nesting_limit() {
+    let pad = format!("#{}\n", "a".repeat(260 << 10));
+    let depth = sparkles_fmt::sparql::MAX_DEPTH + 4;
+    let deep_stmt = format!("{}<p> 1{} .\n", "[ <q> ".repeat(depth), "]".repeat(depth));
+    let ttl = format!("{pad}{deep_stmt}");
+    let trig = format!("{pad}GRAPH <g> {{\n{deep_stmt}}}\n");
+
+    for (name, text, trig_flag) in [("turtle", &ttl, false), ("trig", &trig, true)] {
+        let language = lang(trig_flag);
+        let expected = sparkles_fmt::check::run(
+            &sparkles_fmt::turtle::Turtle { trig: trig_flag },
+            text,
+            &Options::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &expected,
+                FormatError::Unsupported { message, .. } if message.contains("nesting deeper")
+            ),
+            "{name}: expected nesting error, got {expected:?}"
+        );
+        // Large input through transparent chunking in `format()`
+        let got_format = format(text, language, &Options::default()).unwrap_err();
+        assert_eq!(got_format, expected, "{name}: format() mismatch");
+
+        // Direct streaming with and without `prune_prefixes` (tests both passes)
+        for prune in [false, true] {
+            let opts = Options {
+                prune_prefixes: prune,
+                ..Options::default()
+            };
+            let got_stream = format_stream(
+                || Ok(text.as_bytes()),
+                io::sink(),
+                language,
+                &opts,
+                &StreamConfig::default(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                got_stream, expected,
+                "{name} (prune={prune}): format_stream mismatch"
+            );
+        }
+    }
+}
+
+/// Finding 3 regression: `Options` and `StreamConfig` remain exhaustively constructible
+/// and destructurable with their exact stable public fields.
+#[test]
+fn stable_options_and_stream_config_exhaustive_compat() {
+    let opts = Options {
+        line_width: 100,
+        indent_width: 2,
+        sort: false,
+        prune_prefixes: false,
+        canonicalize: false,
+        directive_style: DirectiveStyle::Sparql,
+        prefix_groups: Vec::new(),
+        type_shorthand: true,
+        compact_iris: true,
+        quote_style: QuoteStyle::Double,
+        operator_position: OperatorPosition::Leading,
+        turtle_layout: TurtleLayout::Diff,
+        align_values: false,
+        cursor: None,
+        deadline: None,
+    };
+    let Options {
+        line_width,
+        indent_width,
+        sort,
+        prune_prefixes,
+        canonicalize,
+        directive_style,
+        prefix_groups,
+        type_shorthand,
+        compact_iris,
+        quote_style,
+        operator_position,
+        turtle_layout,
+        align_values,
+        cursor,
+        deadline,
+    } = opts;
+    assert_eq!(line_width, 100);
+    assert_eq!(indent_width, 2);
+    assert!(!sort && !prune_prefixes && !canonicalize && !align_values);
+    assert!(type_shorthand && compact_iris && prefix_groups.is_empty());
+    assert_eq!(directive_style, DirectiveStyle::Sparql);
+    assert_eq!(quote_style, QuoteStyle::Double);
+    assert_eq!(operator_position, OperatorPosition::Leading);
+    assert_eq!(turtle_layout, TurtleLayout::Diff);
+    assert!(cursor.is_none() && deadline.is_none());
+
+    let cfg = StreamConfig {
+        window_bytes: 64 << 10,
+        max_statement_bytes: 256 << 20,
+        read_bytes: 64 << 10,
+    };
+    let StreamConfig {
+        window_bytes,
+        max_statement_bytes,
+        read_bytes,
+    } = cfg;
+    assert_eq!(window_bytes, 64 << 10);
+    assert_eq!(max_statement_bytes, 256 << 20);
+    assert_eq!(read_bytes, 64 << 10);
+}
+
+/// Finding 4 regression: first-error reporting is independent of thread count even when a
+/// later chunk contains invalid UTF-8 while earlier windows are still queued in a batch.
+#[test]
+fn first_error_is_independent_of_thread_count() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"<s> 2 .\n");
+    for _ in 0..13_000 {
+        bytes.extend_from_slice(b"<s> <p> 1 .\n");
+    }
+    bytes.extend_from_slice(b"\xff\n");
+
+    let mut errors = Vec::new();
+    for threads in [1, 2, 4] {
+        let so = TurtleStreamOptions::new(StreamConfig::default()).with_threads(threads);
+        let err = format_stream_with_options(
+            || Ok(bytes.as_slice()),
+            io::sink(),
+            Language::Turtle,
+            &Options::default(),
+            &so,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FormatError::Syntax {
+                    line: 1,
+                    column: 5,
+                    ..
+                }
+            ),
+            "threads={threads}: expected line 1 col 5, got {err:?}"
+        );
+        errors.push(err);
+    }
+    assert_eq!(errors[0], errors[1]);
+    assert_eq!(errors[1], errors[2]);
+}
+
+/// Finding 5 regression: short statements packed onto one long physical line respect
+/// `max_statement_bytes` instead of failing because no newline was seen yet.
+#[test]
+fn short_statements_on_one_long_line_respect_max_bytes() {
+    let text = "<s> <p> 1 . ".repeat(100);
+    let text = text.trim_end();
+    let expected = format(text, Language::Turtle, &Options::default()).unwrap();
+
+    for read_bytes in [16, 64, 128 << 10] {
+        let mut out = Vec::new();
+        let cfg = StreamConfig {
+            window_bytes: 128 << 10,
+            max_statement_bytes: 24,
+            read_bytes,
+        };
+        let stats = format_stream(
+            || Ok(text.as_bytes()),
+            &mut out,
+            Language::Turtle,
+            &Options::default(),
+            &cfg,
+        )
+        .unwrap_or_else(|e| panic!("read_bytes={read_bytes}: unexpected error {e}"));
+        assert_eq!(String::from_utf8(out).unwrap(), expected.text);
+        assert_eq!(stats.statements, 100);
+        assert!(stats.changed);
+    }
+
+    // A genuinely huge single statement on one physical line is still refused.
+    let huge = format!("<s> <p> \"{}\" .", "a".repeat(200));
+    let err = format_stream(
+        || Ok(huge.as_bytes()),
+        io::sink(),
+        Language::Turtle,
+        &Options::default(),
+        &StreamConfig {
+            window_bytes: 128 << 10,
+            max_statement_bytes: 24,
+            read_bytes: 128 << 10,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, FormatError::TooLarge);
 }

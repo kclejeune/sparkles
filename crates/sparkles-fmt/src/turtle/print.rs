@@ -45,6 +45,7 @@ pub const CONVENTIONAL_IMPLEMENTED: bool = true;
 pub struct Tx<'a, 's> {
     pub cx: Ctx<'a, 's>,
     pub trig: bool,
+    pub style: OutputStyle,
     /// With `sort`: a second printer over the same tree without comments, which builds
     /// the printed forms sorting compares ([`sort::printed`]).
     pub keys: Option<Box<Tx<'a, 's>>>,
@@ -74,16 +75,27 @@ impl<'a, 's> Tx<'a, 's> {
         opts: &'a Options,
         trig: bool,
     ) -> Tx<'a, 's> {
+        Self::with_style(tree, comments, opts, trig, OutputStyle::Pretty)
+    }
+
+    pub fn with_style(
+        tree: &'a Tree<'s>,
+        comments: &'a Comments,
+        opts: &'a Options,
+        trig: bool,
+        style: OutputStyle,
+    ) -> Tx<'a, 's> {
         Tx {
             cx: Ctx::new(tree, comments, opts),
             trig,
+            style,
             keys: None,
             dropped_prefixes: None,
         }
     }
 
     pub fn minified(&self) -> bool {
-        self.opts.style == OutputStyle::Minified
+        self.style == OutputStyle::Minified
     }
 
     /// `doc` with `n`'s comments around it (detached, leading and trailing).
@@ -155,20 +167,31 @@ impl<'a, 's> Tx<'a, 's> {
     }
 }
 
-/// Print a whole Turtle (`trig: false`) or TriG tree.
+/// Print a whole Turtle (`trig: false`) or TriG tree in [`OutputStyle::Pretty`].
 pub fn print(
     tree: &Tree<'_>,
     comments: &Comments,
     opts: &Options,
     trig: bool,
 ) -> Result<Printed, FormatError> {
+    print_with_style(tree, comments, opts, trig, OutputStyle::Pretty)
+}
+
+/// Print a whole Turtle (`trig: false`) or TriG tree in `style`.
+pub fn print_with_style(
+    tree: &Tree<'_>,
+    comments: &Comments,
+    opts: &Options,
+    trig: bool,
+    style: OutputStyle,
+) -> Result<Printed, FormatError> {
     let plain = Comments::default();
-    let mut tx = Tx::new(tree, comments, opts, trig);
+    let mut tx = Tx::with_style(tree, comments, opts, trig, style);
     if opts.sort {
-        tx.keys = Some(Box::new(Tx::new(tree, &plain, opts, trig)));
+        tx.keys = Some(Box::new(Tx::with_style(tree, &plain, opts, trig, style)));
     }
     let root = node(&mut tx, tree.root());
-    let (width, indent) = match opts.style {
+    let (width, indent) = match style {
         OutputStyle::Pretty => (opts.line_width, opts.indent_width),
         OutputStyle::Minified => (u16::MAX, 0),
     };
@@ -782,7 +805,7 @@ fn under_header(tx: &Tx<'_, '_>, decls: &[NodeId], prefixes: &[PrefixDecl]) -> O
 #[cfg(test)]
 mod tests {
     use super::super::Turtle;
-    use crate::{DirectiveStyle, Options};
+    use crate::{DirectiveStyle, Options, OutputStyle};
 
     fn fmt_with(src: &str, trig: bool, opts: &Options) -> String {
         let out = crate::check::run(&Turtle { trig }, src, opts)
@@ -1056,15 +1079,32 @@ mod tests {
 
     #[test]
     fn minified_style_is_compact_comment_safe_and_idempotent() {
-        let min = Options::minified();
+        let fmt_min = |src: &str, trig: bool| {
+            let out = crate::check::run(
+                &super::super::StyledTurtle::new(trig, OutputStyle::Minified),
+                src,
+                &Options::default(),
+            )
+            .unwrap_or_else(|e| panic!("{src:?}: {e}"))
+            .text;
+            let again = crate::check::run(
+                &super::super::StyledTurtle::new(trig, OutputStyle::Minified),
+                &out,
+                &Options::default(),
+            )
+            .unwrap()
+            .text;
+            assert_eq!(again, out, "not a fixpoint");
+            out
+        };
         let src = "@prefix ex: <http://example.org/> .\n@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\nex:s ex:p 1, 2 ; rdf:type ex:C ; ex:b [ ex:x 1 ; ex:y ( 1 2 3 ) ] .\n\n# keep me\nex:t ex:p 'ok' . # trail\n";
         assert_eq!(
-            fmt_with(src, false, &min),
+            fmt_min(src, false),
             "PREFIX ex:<http://example.org/>\nPREFIX rdf:<http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nex:s a ex:C;ex:p 1,2;ex:b [ex:x 1;ex:y (1 2 3)] .\n# keep me\nex:t ex:p \"ok\" . # trail\n"
         );
         let trig_src = "PREFIX ex: <http://example.org/>\n\nGRAPH ex:g {\n  ex:a ex:p 1 ; ex:q 2 .\n  ex:b ex:p 3 .\n}\n";
         assert_eq!(
-            fmt_with(trig_src, true, &min),
+            fmt_min(trig_src, true),
             "PREFIX ex:<http://example.org/>\nGRAPH ex:g{\nex:a ex:p 1;ex:q 2 .\nex:b ex:p 3 .\n}\n"
         );
     }
