@@ -38,7 +38,11 @@ fn cursors(
     for src in group {
         check()?;
         let c = match src {
-            Source::Batch(i) => seek(parts, *i, None, check)?,
+            Source::Batch(i) => {
+                let p = &parts[*i];
+                let f = Input::Sequential(File::open(&p.voc)?);
+                open_cursor(f, *i, p.keys, p.max_key, Some((0, None)), check)?
+            }
             Source::Run {
                 path,
                 keys,
@@ -52,7 +56,7 @@ fn cursors(
                         "unknown vocabulary merge run version".into(),
                     ));
                 }
-                open_cursor(f, 0, *keys, *max_key, None, check)?
+                open_cursor(Input::Sequential(f), 0, *keys, *max_key, None, check)?
             }
         };
         if let Some(c) = c {
@@ -327,11 +331,9 @@ pub(super) fn merge(
         Maps {
             file: Positioned::new(File::open(&path)?),
             path,
-            directory: Directory::Linked {
-                ends,
-                disk: disk.clone(),
-                bytes: out.pos,
-            },
+            disk: disk.clone(),
+            bytes: out.pos,
+            directory: Directory::Linked { ends },
             starts: vec![0, terms],
             read_pool: memory::pool(plan.share(192)),
             #[cfg(test)]

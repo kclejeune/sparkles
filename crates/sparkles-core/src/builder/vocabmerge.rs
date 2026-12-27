@@ -30,17 +30,18 @@ use parking_lot::Mutex;
 use sparkles_budget::{MemoryLease, ParentHandle};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-/// Limit the combined number of open inputs, including parallel range workers.
-pub(super) const MAX_INPUTS: usize = 64;
-/// Even the minimum plan has more than 5 MiB of metadata. Keep the rest
-/// for batch descriptors. Sequential passes do not need restart samples.
-const SAMPLE_BUDGET: u64 = 2 << 20;
+/// A sequential pass never needs more than this many input files.
+const MAX_INPUTS: usize = 64;
+/// One shared file per nonempty partial, independent of the worker count.
+/// Larger builds or hosts with a lower descriptor limit use bounded passes.
+const MAX_RANGE_INPUTS: usize = 2048;
+const FILE_HEADROOM: u64 = 256;
 /// Every this many keys of a partial vocabulary, a sample is kept.
 pub(super) const SAMPLE_EVERY: u64 = 4096;
 /// Keys per block of a partial vocabulary at most.
@@ -90,6 +91,7 @@ pub(super) fn write_partial<'a>(
     path: &Path,
     keys: impl Iterator<Item = &'a [u8]>,
     metadata: &Mutex<MemoryLease>,
+    sample_budget: u64,
     disk: &super::ParseDisk,
 ) -> Result<(Vec<Sample>, u64, usize)> {
     // Batch descriptors persist into sorting. Samples, their quantile
@@ -115,7 +117,7 @@ pub(super) fn write_partial<'a>(
         if sample {
             let cost = 128 + k.len() as u64;
             let mut lease = metadata.lock();
-            if cost <= SAMPLE_BUDGET.saturating_sub(lease.bytes()) {
+            if cost <= sample_budget.saturating_sub(lease.bytes()) {
                 lease.try_grow(cost).map_err(memory::refused)?;
                 samples.push((rank, offset, k.into()));
             }
@@ -165,11 +167,7 @@ struct MapRecord {
 enum Directory {
     Ranges(Vec<Vec<MapRecord>>),
     // End of the last record for each batch. Each record links to its predecessor.
-    Linked {
-        ends: Vec<u64>,
-        disk: super::ParseDisk,
-        bytes: u64,
-    },
+    Linked { ends: Vec<u64> },
 }
 
 /// The maps of all batches from the rank of a key in its batch to the key's global id.
@@ -182,6 +180,8 @@ enum Directory {
 pub(super) struct Maps {
     path: PathBuf,
     file: Positioned,
+    disk: super::ParseDisk,
+    bytes: u64,
     /// per batch, its records in rank order
     directory: Directory,
     /// The first global id of each range followed by the final term count.
@@ -213,7 +213,7 @@ impl Maps {
         let mut out = Vec::with_capacity(bytes as usize / 8);
         let mut records = match &self.directory {
             Directory::Ranges(records) => records.get(part).ok_or_else(bad)?.as_slice(),
-            Directory::Linked { ends, .. } => {
+            Directory::Linked { ends } => {
                 let end = *ends.get(part).ok_or_else(bad)?;
                 out.resize(keys as usize, 0);
                 self.read_linked(end, &mut out, check)?;
@@ -296,21 +296,22 @@ impl Maps {
     pub(super) fn remove(self) -> Result<()> {
         drop(self.file);
         std::fs::remove_file(self.path)?;
-        if let Directory::Linked { disk, bytes, .. } = self.directory {
-            disk.release(bytes);
-        }
+        self.disk.release(self.bytes);
         Ok(())
     }
 }
 
 /// The map file the ranges append to, and its length.
-type MapFile = Mutex<(BufWriter<File>, u64)>;
+struct MapFile {
+    output: Mutex<(BufWriter<File>, u64)>,
+    disk: super::ParseDisk,
+}
 
 /// The distinct keys of a range, front-coded.
 enum RangeKeys {
     /// in memory, holding this many bytes of [`RANGE_MEMORY`]
     Memory(Vec<u8>, MemoryLease),
-    File(PathBuf),
+    File(PathBuf, u64),
 }
 
 /// What a range of the merge produced.
@@ -378,6 +379,42 @@ fn ordered_ranges<S: Default, T: Send>(
     })
 }
 
+/// Share one descriptor across every range reading a given partial. Open
+/// the whole set before emitting anything so a tight file limit can still
+/// select the sequential merge without rebuilding the vocabulary.
+struct RangeFile {
+    part: usize,
+    file: Arc<Positioned>,
+}
+
+fn range_files(
+    parts: &[Partial],
+    inputs: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<Vec<RangeFile>>> {
+    if inputs > MAX_RANGE_INPUTS
+        || crate::disk::ensure_open_files(FILE_HEADROOM + inputs as u64).is_err()
+    {
+        return Ok(None);
+    }
+    let mut files = Vec::with_capacity(inputs);
+    for (part, p) in parts.iter().enumerate().filter(|(_, p)| p.keys != 0) {
+        check()?;
+        let file = match File::open(&p.voc) {
+            Ok(file) => file,
+            // Other builds may also have acquired descriptors since admission.
+            // A persistent open error will surface on the sequential path.
+            Err(_) if files.len() >= MAX_INPUTS => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        files.push(RangeFile {
+            part,
+            file: Arc::new(Positioned::new(file)),
+        });
+    }
+    Ok(Some(files))
+}
+
 /// Merge the partial vocabularies into the vocabulary of `dir` with `threads` tasks.
 /// Returns the number of terms and the maps of the batches to global ids.
 #[allow(clippy::too_many_arguments)]
@@ -394,8 +431,9 @@ pub(super) fn merge(
     interrupted: &(dyn Fn() -> Result<()> + Sync),
     progress: &(dyn Fn(f64) + Sync),
 ) -> Result<(u64, Maps)> {
-    // Each range can open every nonempty part. Include reader and map,
+    // Every range has a cursor for each nonempty part. Include reader and map,
     // two growable block buffers, key and tournament scratch, plus worker scratch.
+    let inputs = parts.iter().filter(|p| p.keys != 0).count();
     let cursor_pool = plan.share(1280);
     let cursor_bytes = parts
         .iter()
@@ -439,14 +477,22 @@ pub(super) fn merge(
             .iter()
             .all(|p| p.keys.div_ceil(SAMPLE_EVERY) == p.samples.len() as u64)
     });
-    if parts.len() > MAX_INPUTS || cursor_bytes > cursor_pool || max_ranges == 0 || !*sampled {
+    let files = if inputs <= MAX_RANGE_INPUTS
+        && cursor_bytes <= cursor_pool
+        && max_ranges > 0
+        && *sampled
+    {
+        range_files(parts, inputs, interrupted)?
+    } else {
+        None
+    };
+    let Some(files) = files else {
+        crate::disk::ensure_open_files(FILE_HEADROOM + inputs.min(MAX_INPUTS) as u64)?;
         tracing::debug!(target: "sparkles::builder", inputs = parts.len(), sampled = *sampled,
             cursor_bytes, cursor_pool, max_ranges, "bulk multipass merge");
         return multipass::merge(tmp, parts, plan, w, tmp_bytes, disk, interrupted);
-    }
-    let threads = threads
-        .min(cursor_pool / cursor_bytes)
-        .min(MAX_INPUTS / parts.len().max(1));
+    };
+    let threads = threads.min(cursor_pool / cursor_bytes);
     // the range boundaries: quantiles of the sampled keys
     let mut all: Vec<&[u8]> = parts
         .iter()
@@ -469,10 +515,10 @@ pub(super) fn merge(
         workers = threads.max(1).min(ranges), cursor_bytes, cursor_pool, "bulk range merge");
     let held = memory::pool(plan.share(RANGE_MEMORY));
     let map_path = tmp.join("vocab-map");
-    let map_file: MapFile = Mutex::new((
-        BufWriter::with_capacity(1 << 20, File::create(&map_path)?),
-        0,
-    ));
+    let map_file = MapFile {
+        output: Mutex::new((BufWriter::with_capacity(MIB, File::create(&map_path)?), 0)),
+        disk: disk.clone(),
+    };
     let mut records: Vec<Vec<MapRecord>> = (0..parts.len()).map(|_| Vec::new()).collect();
     let mut starts = Vec::with_capacity(ranges + 1);
     let mut key = Vec::new();
@@ -484,11 +530,9 @@ pub(super) fn merge(
             if restart {
                 cursors.clear();
                 let lo = r.checked_sub(1).map(|i| bounds[i]);
-                for (i, p) in parts.iter().enumerate() {
+                for file in &files {
                     interrupted()?;
-                    if p.keys != 0
-                        && let Some(c) = seek(parts, i, lo, interrupted)?
-                    {
+                    if let Some(c) = seek(parts, file, lo, interrupted)? {
                         cursors.push(c);
                     }
                 }
@@ -513,9 +557,9 @@ pub(super) fn merge(
                     drop(bytes);
                     drop(reserved);
                 }
-                RangeKeys::File(path) => {
+                RangeKeys::File(path, bytes) => {
                     let mut f = BufReader::with_capacity(1 << 20, File::open(&path)?);
-                    tmp_bytes.add(Tmp::VocabRanges, f.get_ref().metadata()?.len());
+                    tmp_bytes.add(Tmp::VocabRanges, bytes);
                     for i in 0..out.terms {
                         if i.is_multiple_of(BLOCK_KEYS) {
                             interrupted()?;
@@ -525,6 +569,7 @@ pub(super) fn merge(
                     }
                     drop(f);
                     std::fs::remove_file(&path)?;
+                    disk.release(bytes);
                 }
             }
             for (part, rec) in out.records {
@@ -534,13 +579,16 @@ pub(super) fn merge(
             Ok(())
         },
     );
+    drop(files);
     starts.push(w.len());
-    let (mut mw, map_len) = map_file.into_inner();
+    let (mut mw, map_len) = map_file.output.into_inner();
     let flushed = mw.flush();
     drop(mw);
     let maps = File::open(&map_path).map(|file| Maps {
         path: map_path.clone(),
         file: Positioned::new(file),
+        disk: disk.clone(),
+        bytes: map_len,
         directory: Directory::Ranges(records),
         starts,
         read_pool: memory::pool(plan.share(192)),
@@ -623,9 +671,34 @@ fn training_sample(parts: &[Partial], check: &dyn Fn() -> Result<()>) -> Result<
     Ok(out)
 }
 
+/// Range workers keep independent offsets, including on platforms where
+/// positional I/O mutates the file cursor. Sequential passes own their file.
+enum Input {
+    Sequential(File),
+    Range {
+        file: Arc<Positioned>,
+        offset: u64,
+        end: u64,
+    },
+}
+
+impl Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Sequential(f) => f.read(buf),
+            Self::Range { file, offset, end } => {
+                let n = end.saturating_sub(*offset).min(buf.len() as u64) as usize;
+                file.read_exact_at(&mut buf[..n], *offset)?;
+                *offset += n as u64;
+                Ok(n)
+            }
+        }
+    }
+}
+
 /// The read position of one partial vocabulary within a range.
 struct Cursor {
-    r: BufReader<File>,
+    r: BufReader<Input>,
     /// the current block, decoded, and the read position in it
     block: Vec<u8>,
     pos: usize,
@@ -748,7 +821,8 @@ impl MapOut<'_> {
             return Ok(());
         }
         let base = {
-            let mut f = self.file.lock();
+            self.file.disk.admit(self.buf.len() as u64)?;
+            let mut f = self.file.output.lock();
             let base = f.1;
             let end = base
                 .checked_add(self.buf.len() as u64)
@@ -773,14 +847,21 @@ struct KeysOut {
     mem: Vec<u8>,
     /// bytes of [`RANGE_MEMORY`] this range holds
     reserved: MemoryLease,
-    file: Option<(PathBuf, BufWriter<File>)>,
+    file: Option<File>,
+    written: u64,
+    disk: super::ParseDisk,
     path: PathBuf,
 }
 
 impl KeysOut {
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        if let Some((_, f)) = &mut self.file {
-            f.write_all(bytes)?;
+        if self.file.is_some() {
+            // Keep one output buffer in the worker scratch allowance. Charge
+            // a whole write at once, never take the ledger lock per key.
+            if bytes.len() > self.mem.capacity() - self.mem.len() {
+                return self.spill(bytes);
+            }
+            self.mem.extend_from_slice(bytes);
             return Ok(());
         }
         let need = self
@@ -810,22 +891,36 @@ impl KeysOut {
 
     /// Move the keys to a file, and write `bytes` after them.
     fn spill(&mut self, bytes: &[u8]) -> Result<()> {
-        let mut f = BufWriter::with_capacity(1 << 20, File::create(&self.path)?);
+        let first = self.file.is_none();
+        if first {
+            self.file = Some(File::create(&self.path)?);
+        }
+        let f = self.file.as_mut().unwrap();
+        let len = self.mem.len() as u64 + bytes.len() as u64;
+        self.disk.admit(len)?;
+        self.written += len;
         f.write_all(&self.mem)?;
         f.write_all(bytes)?;
-        self.mem = Vec::new();
-        self.reserved
-            .shrink(self.reserved.bytes())
-            .map_err(memory::refused)?;
-        self.file = Some((self.path.clone(), f));
+        if first {
+            self.mem = Vec::with_capacity(MIB);
+            self.reserved
+                .shrink(self.reserved.bytes())
+                .map_err(memory::refused)?;
+        } else {
+            self.mem.clear();
+        }
         Ok(())
     }
 
     fn finish(self) -> Result<RangeKeys> {
         match self.file {
-            Some((path, mut f)) => {
-                f.flush()?;
-                Ok(RangeKeys::File(path))
+            Some(mut f) => {
+                self.disk.admit(self.mem.len() as u64)?;
+                f.write_all(&self.mem)?;
+                Ok(RangeKeys::File(
+                    self.path,
+                    self.written + self.mem.len() as u64,
+                ))
             }
             None => Ok(RangeKeys::Memory(self.mem, self.reserved)),
         }
@@ -835,12 +930,12 @@ impl KeysOut {
 /// Open partial vocabulary `part` at the first key not below `lo`.
 fn seek(
     parts: &[Partial],
-    part: usize,
+    file: &RangeFile,
     lo: Option<&[u8]>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Option<Cursor>> {
+    let part = file.part;
     let p = &parts[part];
-    let f = File::open(&p.voc)?;
     let (mut rank, mut offset) = (0, 0);
     if let Some(lo) = lo {
         // the last sample at or below `lo`
@@ -849,23 +944,25 @@ fn seek(
             (rank, offset) = (p.samples[i - 1].0, p.samples[i - 1].1);
         }
     }
-    open_cursor(f, part, p.keys, p.max_key, Some((rank, offset, lo)), check)
+    let input = Input::Range {
+        file: file.file.clone(),
+        offset,
+        end: p.bytes,
+    };
+    open_cursor(input, part, p.keys, p.max_key, Some((rank, lo)), check)
 }
 
 // A tagged run is always read sequentially, starting just after its header.
 fn open_cursor(
-    f: File,
+    f: Input,
     part: usize,
     keys: u64,
     max_key: usize,
-    restart: Option<(u64, u64, Option<&[u8]>)>,
+    restart: Option<(u64, Option<&[u8]>)>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Option<Cursor>> {
-    let mut r = BufReader::with_capacity(16 << 10, f);
-    let (rank, offset, lo) = restart.unwrap_or_default();
-    if restart.is_some() {
-        r.seek(SeekFrom::Start(offset))?;
-    }
+    let r = BufReader::with_capacity(16 << 10, f);
+    let (rank, lo) = restart.unwrap_or_default();
     let mut c = Cursor {
         r,
         block: Vec::new(),
@@ -908,6 +1005,8 @@ fn merge_range(
         mem: Vec::new(),
         reserved: held.reserve(0).map_err(memory::refused)?,
         file: None,
+        written: 0,
+        disk: map_file.disk.clone(),
         path: tmp.join(format!("vocab-range-{r}")),
     };
     let mut maps = MapOut {
@@ -1149,6 +1248,90 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn document_tails_share_descriptors_across_ranges_under_a_14_gib_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = BuildPlan::for_capacity(
+            &mut super::super::BuildOptions::default().with_threads(11),
+            Some(14 << 30),
+        )
+        .unwrap();
+        // Model 108 document batches and the hot vocabulary. Start above
+        // the old 2 MiB sample limit so that every restart exercises the grant.
+        let metadata = Mutex::new(memory::pool(plan.share(128)).reserve(2 << 20).unwrap());
+        let mut parts = Vec::new();
+        for i in 0..109 {
+            let voc = tmp.path().join(format!("b{i}.voc"));
+            let key = format!("<urn:{i:03}");
+            let (samples, bytes, max_key) = write_partial(
+                &voc,
+                [key.as_bytes(), b"<urn:shared"].into_iter(),
+                &metadata,
+                plan.sample_budget(),
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(samples.len(), 1);
+            parts.push(Partial {
+                voc,
+                keys: 2,
+                bytes,
+                max_key,
+                samples,
+            });
+        }
+        let check = || Ok(());
+        let files = range_files(&parts, parts.len(), &check).unwrap().unwrap();
+        assert_eq!(files.len(), 109);
+        let mut a = seek(&parts, &files[0], None, &check).unwrap().unwrap();
+        let b = seek(&parts, &files[0], Some(b"<urn:shared"), &check)
+            .unwrap()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&files[0].file), 3);
+        assert_eq!(a.key, b"<urn:000");
+        assert!(a.advance().unwrap());
+        assert_eq!(a.key, b.key);
+        drop((a, b, files));
+
+        let builder = super::super::Builder::new(tmp.path(), Default::default())
+            .unwrap()
+            .with_volume(
+                crate::disk::Reservation::new(tmp.path(), 0, 0)
+                    .unwrap()
+                    .building(tmp.path()),
+            );
+        let disk = &builder.parse_disk;
+        let (terms, maps) = merge(
+            dir.path(),
+            tmp.path(),
+            &parts,
+            plan.workers,
+            plan,
+            VocabCodec::Front,
+            None,
+            &Default::default(),
+            disk,
+            &check,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(terms, 110);
+        assert!(matches!(maps.directory, Directory::Ranges(_)));
+        assert!(maps.starts.len() > plan.workers);
+        for i in 0..109 {
+            assert_eq!(
+                maps.read_with_room(i, 2, 0, &check).unwrap().0,
+                [i as u64, 109]
+            );
+        }
+        assert!(maps.bytes > 0);
+        assert_eq!(disk.0.as_ref().unwrap().lock().scratch, maps.bytes);
+        maps.remove().unwrap();
+        assert_eq!(disk.0.as_ref().unwrap().lock().scratch, 0);
+    }
+
+    #[test]
     fn more_than_thirteen_thousand_inputs_share_a_bounded_merge() {
         let dir = tempfile::tempdir().unwrap();
         let tmp = tempfile::tempdir().unwrap();
@@ -1158,6 +1341,7 @@ mod tests {
             &voc,
             [b"duplicate".as_slice()].into_iter(),
             &metadata,
+            2 << 20,
             &Default::default(),
         )
         .unwrap();
@@ -1225,6 +1409,7 @@ mod tests {
                     &voc,
                     keys.iter().map(|k| &k[..]),
                     &metadata,
+                    2 << 20,
                     &Default::default(),
                 )
                 .unwrap();
@@ -1304,6 +1489,8 @@ mod tests {
             file: Positioned::new(File::open(&path).unwrap()),
             path,
             starts: vec![0, 5, 10],
+            disk: Default::default(),
+            bytes: 0,
             directory: Directory::Ranges(vec![vec![record(0, 0), record(second_range, 2)]]),
             read_pool: memory::pool(64),
             reads: AtomicUsize::new(0),
@@ -1353,6 +1540,7 @@ mod tests {
             &voc,
             keys.iter().map(String::as_bytes),
             &metadata,
+            2 << 20,
             &Default::default(),
         )
         .unwrap();
@@ -1364,9 +1552,13 @@ mod tests {
             samples,
         }];
         let check = || Ok(());
-        let mut cursors = [seek(&parts, 0, None, &check).unwrap().unwrap()];
+        let files = range_files(&parts, 1, &check).unwrap().unwrap();
+        let mut cursors = [seek(&parts, &files[0], None, &check).unwrap().unwrap()];
         let path = tmp.join("map");
-        let file = Mutex::new((BufWriter::new(File::create(&path).unwrap()), 0));
+        let file = MapFile {
+            output: Mutex::new((BufWriter::new(File::create(&path).unwrap()), 0)),
+            disk: Default::default(),
+        };
         let held = memory::pool(4 * MIB);
         let mut records = Vec::new();
         let mut starts = Vec::new();
@@ -1384,7 +1576,7 @@ mod tests {
         }
         assert_eq!(cursors[0].decoded, terms);
         assert!(cursors[0].exhausted);
-        file.into_inner().0.flush().unwrap();
+        file.output.into_inner().0.flush().unwrap();
         starts.push(terms);
         let count = records.len();
         let output = keys.len() * 8;
@@ -1393,6 +1585,8 @@ mod tests {
             file: Positioned::new(File::open(&path).unwrap()),
             path,
             starts,
+            disk: Default::default(),
+            bytes: 0,
             directory: Directory::Ranges(vec![records]),
             read_pool: memory::pool(peak - 1),
             reads: AtomicUsize::new(0),
@@ -1431,6 +1625,8 @@ mod tests {
             mem: Vec::new(),
             reserved: held.reserve(0).unwrap(),
             file: None,
+            written: 0,
+            disk: Default::default(),
             path: dir.path().join("r"),
         };
         let mut want = Vec::new();
@@ -1442,15 +1638,18 @@ mod tests {
         // one step fitted the budget, the rest went to the file
         assert!(out.file.is_some());
         assert!(held.reserve(RANGE_STEP).is_ok());
-        let RangeKeys::File(p) = out.finish().unwrap() else {
+        let RangeKeys::File(p, bytes) = out.finish().unwrap() else {
             panic!("a range past the budget is a file");
         };
+        assert_eq!(bytes, want.len() as u64);
         assert_eq!(std::fs::read(p).unwrap(), want);
         // a range in memory gives its memory back when it is dropped
         let mut small = KeysOut {
             mem: Vec::new(),
             reserved: held.reserve(0).unwrap(),
             file: None,
+            written: 0,
+            disk: Default::default(),
             path: dir.path().join("s"),
         };
         small.write(b"abc").unwrap();

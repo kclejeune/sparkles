@@ -1480,6 +1480,7 @@ impl Builder {
             &self.tmp.path().join(format!("b{id}.voc")),
             order.iter().map(|&i| keys.key(i)),
             &self.metadata,
+            self.memory.sample_budget(),
             &self.parse_disk,
         )?;
         self.tmp_bytes.add(iostat::Tmp::PartialVocab, voc_bytes);
@@ -1599,7 +1600,13 @@ impl Builder {
         let ((hot_samples, hot_bytes, hot_max), hot_order) = if hot_keys > 0 {
             self.workers.get()?.install(|| {
                 hot.write(|keys| {
-                    vocabmerge::write_partial(&hot_voc, keys, &self.metadata, &self.parse_disk)
+                    vocabmerge::write_partial(
+                        &hot_voc,
+                        keys,
+                        &self.metadata,
+                        self.memory.sample_budget(),
+                        &self.parse_disk,
+                    )
                 })
             })?
         } else {
@@ -1617,14 +1624,6 @@ impl Builder {
         // ---- 2. vocabulary merge -------------------------------------------------
         self.interrupted()?;
         self.begin(LoadPhase::Vocabulary);
-        // Both the parallel range merge and the sequential passes bound
-        // their combined input descriptors independently of batch count.
-        let descriptors = batches
-            .len()
-            .saturating_add(1)
-            .saturating_mul(self.memory.workers)
-            .min(vocabmerge::MAX_INPUTS);
-        crate::disk::ensure_open_files(256 + descriptors as u64)?;
         let mut parts: Vec<vocabmerge::Partial> = batches
             .iter_mut()
             .map(|b| vocabmerge::Partial {

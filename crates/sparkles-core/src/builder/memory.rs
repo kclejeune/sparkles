@@ -142,6 +142,12 @@ impl BuildPlan {
         Ok(plan)
     }
 
+    /// Restart samples share the metadata lease with batch descriptors.
+    /// Leave at least half for descriptors, even on the smallest plan.
+    pub(super) fn sample_budget(self) -> u64 {
+        self.share(32).clamp(2 * MIB, 64 * MIB) as u64
+    }
+
     /// Captured source keys can outlive parsing through generation publication.
     pub fn change_tap_bytes(self) -> usize {
         self.share(128).min(128 * MIB)
@@ -671,6 +677,8 @@ mod tests {
             let p = BuildPlan::for_capacity(&mut opts, Some(14 << 30)).unwrap();
             assert_eq!(p.bytes, 7 << 30);
             assert_eq!(p.workers, workers);
+            assert_eq!(p.sample_budget(), 64 << 20);
+            assert!(p.sample_budget() as usize <= p.share(128) / 2);
             assert_eq!(p.batch_quads, 1 << 21);
             assert_eq!(p.batch_key_bytes, 64 * MIB);
             assert_eq!(p.sort_mem_quads, p.share(1792) / 32);
