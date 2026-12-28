@@ -59,8 +59,6 @@ const numbers = new Set([
   'limit',
   'reportLimit',
   'maxDepth',
-  'version',
-  'ifVersion',
 ]);
 const evidenceCounts = new Set([...counts, 'revision', 'number', 'start', 'end']);
 
