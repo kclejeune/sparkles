@@ -467,10 +467,23 @@ fn check_json_distinguishes_clean_warnings_errors_and_usage() {
     fs::create_dir_all(f.dir().join(&broken)).unwrap();
     let good = broken.with_file_name("z-warning");
     fs::rename(f.dir().join("db"), f.dir().join(&good)).unwrap();
+    f.failure(
+        &[
+            "dataset", "verify", "--input", "catalog", "--format", "json",
+        ],
+        2,
+        "unexpected argument '--input'",
+    );
     let catalog = check_json(
         &f,
         &[
-            "dataset", "verify", "--input", "catalog", "--format", "json", "--quick",
+            "dataset",
+            "verify",
+            "--data-dir",
+            "catalog",
+            "--format",
+            "json",
+            "--quick",
         ],
         1,
     );
