@@ -3,6 +3,7 @@
 # through the admin API / web UI (those are kept in `dataDir/config.json`).
 {
   config,
+  options,
   lib,
   pkgs,
   ...
@@ -20,6 +21,9 @@ let
   json = pkgs.formats.json { };
   toml = pkgs.formats.toml { };
   unified = import ./serve-config.nix { inherit lib pkgs cfg; };
+  declared = cfg.config.server or { };
+  # Opaque files may set timeouts. Only forward an explicit module override.
+  explicit = name: options.services.sparkles.${name}.highestPrio < 1500;
   generateSettings = cfg.settingsFile == null && (unified.files == [ ] || cfg.settings != { });
   policyFile =
     name: if cfg.${name}.settings != null then "/etc/sparkles/${name}.toml" else cfg.${name}.configFile;
@@ -153,8 +157,8 @@ let
   # `sparkles settings check` on it, with the generated model configuration when there
   # is one, so a wrong value fails the build. The check reads only these two files.
   settingsFile = "/etc/sparkles/settings.json";
-  settingsUnchecked = json.generate "sparkles-settings.json" cfg.settings;
-  modelsSource = json.generate "sparkles-models.json" cfg.models.settings;
+  settingsUnchecked = json.generate "sparkles-settings.json" (unified.publicInput cfg.settings);
+  modelsSource = json.generate "sparkles-models.json" (unified.publicInput cfg.models.settings);
   settingsSource =
     if pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform then
       pkgs.runCommand "sparkles-settings.json" { } ''
@@ -236,16 +240,24 @@ let
   ]
   ++ cacheArgs
   ++ lib.optional cfg.unionDefaultGraph "--union-default-graph"
-  ++ [
-    "serve"
+  ++ [ "serve" ]
+  ++ lib.optionals (!(declared ? data)) [
     "--data"
     cfg.dataDir
+  ]
+  ++ lib.optionals (!(declared ? host)) [
     "--host"
     cfg.listenAddress
+  ]
+  ++ lib.optionals (!(declared ? port)) [
     "--port"
     (toString cfg.port)
+  ]
+  ++ lib.optionals (unified.files == [ ] || explicit "queryTimeout") [
     "--timeout"
     (toString cfg.queryTimeout)
+  ]
+  ++ lib.optionals (unified.files == [ ] || explicit "shutdownGrace") [
     "--shutdown-grace"
     (toString cfg.shutdownGrace)
   ]
@@ -498,7 +510,8 @@ in
 
     listenAddress = mkOption {
       type = types.str;
-      default = "127.0.0.1";
+      default = declared.host or "127.0.0.1";
+      defaultText = lib.literalExpression "config.server.host or \"127.0.0.1\"";
       description = "Address the HTTP server binds to.";
     };
 
@@ -515,7 +528,8 @@ in
 
     port = mkOption {
       type = types.port;
-      default = 3030;
+      default = declared.port or 3030;
+      defaultText = lib.literalExpression "config.server.port or 3030";
       description = "HTTP port (Fuseki's default).";
     };
 
@@ -527,7 +541,8 @@ in
 
     dataDir = mkOption {
       type = types.path;
-      default = "/var/lib/sparkles";
+      default = declared.data or "/var/lib/sparkles";
+      defaultText = lib.literalExpression "config.server.data or \"/var/lib/sparkles\"";
       description = ''
         State directory: the dataset registry (`config.json`), databases created through
         the admin API (`databases/`), declarative persistent datasets (`declarative/`),
@@ -662,7 +677,8 @@ in
 
     shutdownGrace = mkOption {
       type = types.ints.unsigned;
-      default = 20;
+      default = builtins.ceil (declared.shutdownGrace or 20);
+      defaultText = lib.literalExpression "builtins.ceil (config.server.shutdownGrace or 20)";
       description = ''
         Seconds that requests in flight get to finish when the service stops
         (`--shutdown-grace`). Requests still running after that are cancelled, and a
@@ -1240,7 +1256,14 @@ in
 
       proxyTimeout = mkOption {
         type = types.ints.positive;
-        default = cfg.queryTimeout + 30;
+        default =
+          (
+            if explicit "queryTimeout" then
+              cfg.queryTimeout
+            else
+              builtins.ceil (declared.timeout or cfg.queryTimeout)
+          )
+          + 30;
         defaultText = lib.literalExpression "config.services.sparkles.queryTimeout + 30";
         description = "nginx proxy read/send timeout in seconds.";
       };
@@ -1252,6 +1275,13 @@ in
       unified.assertions
       ++ policyAssertions
       ++ [
+        {
+          assertion =
+            (declared.data or cfg.dataDir) == cfg.dataDir
+            && (declared.host or cfg.listenAddress) == cfg.listenAddress
+            && (declared.port or cfg.port) == cfg.port;
+          message = "The inline server data, host and port must agree with dataDir, listenAddress and port for systemd, nginx and the firewall.";
+        }
         {
           assertion = cfg.secretsKey == null || cfg.secretsKeyFile == null;
           message = "Choose secretsKey or the systemd credential secretsKeyFile.";
@@ -1449,7 +1479,7 @@ in
     environment.systemPackages = lib.optional cfg.installCli cfg.package;
 
     environment.etc."sparkles/rate-limits.json" = mkIf (rateLimits != null) {
-      source = json.generate "sparkles-rate-limits.json" rateLimits;
+      source = json.generate "sparkles-rate-limits.json" (unified.publicInput rateLimits);
     };
 
     environment.etc."sparkles/models.json" = mkIf (cfg.models.settings != null) {
@@ -1458,10 +1488,10 @@ in
 
     environment.etc."sparkles/settings.json" = mkIf generateSettings { source = settingsSource; };
     environment.etc."sparkles/backup.toml" = mkIf (cfg.backup.settings != null) {
-      source = toml.generate "sparkles-backup.toml" cfg.backup.settings;
+      source = toml.generate "sparkles-backup.toml" (unified.backupInput cfg.backup.settings);
     };
     environment.etc."sparkles/replication.toml" = mkIf (cfg.replication.settings != null) {
-      source = toml.generate "sparkles-replication.toml" cfg.replication.settings;
+      source = toml.generate "sparkles-replication.toml" (unified.publicInput cfg.replication.settings);
     };
 
     networking.firewall.allowedTCPPorts =

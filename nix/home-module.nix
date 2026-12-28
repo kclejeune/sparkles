@@ -323,14 +323,14 @@ in
           toString cfg.backup.configFile
         );
         xdg.configFile."sparkles/replication.toml" = lib.mkIf (cfg.replication.settings != { }) {
-          source = toml.generate "sparkles-replication.toml" cfg.replication.settings;
+          source = toml.generate "sparkles-replication.toml" (unified.publicInput cfg.replication.settings);
         };
 
         xdg.configFile."sparkles/memory.toml" = lib.mkIf writeMemory {
           source = toml.generate "sparkles-memory.toml" memoryConfig;
         };
         xdg.configFile."sparkles/backup.toml" = lib.mkIf (cfg.backup.settings != { }) {
-          source = toml.generate "sparkles-backup.toml" cfg.backup.settings;
+          source = toml.generate "sparkles-backup.toml" (unified.backupInput cfg.backup.settings);
         };
         home.file.".sparklesfmt.toml" = lib.mkIf (cfg.fmt.settings != { }) {
           source = toml.generate "sparklesfmt.toml" cfg.fmt.settings;

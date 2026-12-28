@@ -80,7 +80,7 @@ let
     programs.sparkles = {
       config.version = 1;
       backup.configFile = "/nix/store/example-backup.toml";
-      replication.settings.version = 1;
+      replication.settings.defaults.wait_seconds = 5;
       configFiles = [ "/etc/sparkles/datasets.yaml" ];
       lockConfig = true;
       secretsKey = "file:/run/keys/key";
@@ -138,12 +138,14 @@ pkgs.runCommand "sparkles-home-module"
       pkgs.python3
     ];
     files = full.config.home-files;
+    replicationFile = launcher.config.xdg.configFile."sparkles/replication.toml".source;
     briefFiles = brief.config.home-files;
     inherit expectedMemory;
   }
   ''
     export HOME="$TMPDIR/home"
     mkdir -p "$HOME"
+    sparkles serve --dry-run --replication-config "$replicationFile" > /dev/null
     export XDG_CONFIG_HOME="$files/.config"
     fail() { echo "home-module: $*" >&2; exit 1; }
     # the hooks in `want` and `got` are equal and not empty

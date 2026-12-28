@@ -102,11 +102,43 @@ let
   packaged = evaluate {
     services.sparkles = {
       config.version = 1;
+      config.server = {
+        host = "127.0.0.1";
+        port = 3131;
+        data = "/data/server";
+        shutdownGrace = 31;
+        timeout = 120;
+        watchConfig = false;
+      };
+      config.pinned = [
+        "host"
+        "port"
+        "data"
+        "watchConfig"
+        "timeout"
+        "shutdownGrace"
+      ];
+      config.models = { inherit models; };
       configFiles = [ "/etc/sparkles/datasets.yaml" ];
       secretsKey = "ring-file:/run/keys/ring.json";
       lockConfig = true;
-      backup.settings.version = 1;
-      replication.settings.version = 1;
+      backup.settings = {
+        version = 1;
+        repositories.local = {
+          type = "fs";
+          path = "/srv/backups/local";
+          encryption.keys = [
+            {
+              label = "live";
+              key = {
+                source = "env";
+                var = "BACKUP_KEY";
+              };
+            }
+          ];
+        };
+      };
+      replication.settings.defaults.wait_seconds = 5;
       auth.configFile = "/run/keys/auth.toml";
       boltBind = "0.0.0.0:7687";
       openFirewall = true;
@@ -136,6 +168,63 @@ let
   rejected = map (opts: evaluate { services.sparkles = opts; }) [
     { secretsKey = "ring-file:/nix/store/key"; }
     { secretsKey = "plaintext"; }
+    {
+      config = {
+        version = 1;
+        auth.tokens = [ { hash = "private"; } ];
+      };
+    }
+    {
+      config = {
+        version = 1;
+        server.secretsKey = "private";
+      };
+    }
+    {
+      config = {
+        version = 1;
+        models.providers.bad.apiKey = "private";
+      };
+    }
+    {
+      config = {
+        version = 1;
+        server.data = "/other";
+      };
+    }
+    {
+      backup.settings.repositories.bad.encryption.keys = [
+        {
+          label = "bad";
+          key = "private";
+        }
+      ];
+    }
+    { backup.settings.repositories.bad.credentials = "private"; }
+    { replication.settings.defaults.primary = "https://user:private@host"; }
+    {
+      config = {
+        version = 1;
+        connections.connections.a = {
+          kind = "s3";
+          auth = "private";
+        };
+      };
+    }
+    {
+      backup.settings.repositories.bad.encryption.keys = [
+        {
+          label = "bad";
+          key = {
+            source = "env";
+            var = "NAME";
+            value = "private";
+          };
+        }
+      ];
+    }
+    { replication.settings.replica = [ { token = "private"; } ]; }
+    { settings.server.notifications.channels.bad.password = "private"; }
     { boltBind = "0.0.0.0:7687"; }
     {
       gitSyncRoot = "/srv/git";
@@ -231,6 +320,22 @@ assert builtins.all (config: failures config != [ ]) rejected;
 assert !(packaged.environment.etc ? "sparkles/settings.json");
 assert !pkgs.lib.hasInfix "--settings" unit.ExecStart;
 assert builtins.length (service packaged).reloadTriggers == 2;
+assert unit.TimeoutStopSec == 46;
+assert packaged.services.sparkles.nginx.proxyTimeout == 150;
+assert builtins.elem 3131 packaged.networking.firewall.allowedTCPPorts;
+assert builtins.all (flag: !pkgs.lib.hasInfix flag unit.ExecStart) [
+  "--port "
+  "--host "
+  "--data "
+  "--timeout "
+  "--shutdown-grace "
+  "--watch-config"
+];
+assert builtins.all (flag: !pkgs.lib.hasInfix flag (service external).serviceConfig.ExecStart) [
+  "--timeout "
+  "--shutdown-grace "
+  "--watch-config"
+];
 assert builtins.elem 7687 packaged.networking.firewall.allowedTCPPorts;
 assert !builtins.elem 7687 external.networking.firewall.allowedTCPPorts;
 assert builtins.all (path: builtins.elem path unit.ReadWritePaths) [
@@ -269,6 +374,9 @@ pkgs.runCommand "sparkles-settings-test"
     ];
   }
   ''
+    ${pkgs.lib.getExe sparkles} serve --dry-run --replication-config ${
+      packaged.environment.etc."sparkles/replication.toml".source
+    } >/dev/null
     python3 - ${fixture} <<'PY'
     import json
     import pathlib
