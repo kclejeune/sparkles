@@ -9,6 +9,7 @@ mod corpus;
 
 use corpus::{on_small_stack, replay, write_seed};
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple};
+use sparkles::nesting::MAX_TRIPLE_TERMS;
 use sparkles_ffi::encode::{self, Item, Reader};
 use std::path::{Path, PathBuf};
 
@@ -38,12 +39,21 @@ fn written(terms: &[Term]) -> Vec<u8> {
     out
 }
 
-/// Triple terms nested as deep as the harness goes decode on a small stack, and every
-/// prefix of one is refused.
+/// The error of the first item of `bytes`, for which the harness gives the same answer.
+fn refusal(bytes: &[u8]) -> String {
+    let e = checks::reader(bytes).unwrap_err();
+    let item = Reader::new(bytes, &|_| None).item().unwrap_err();
+    assert_eq!(e, item.to_string());
+    e
+}
+
+/// Triple terms nested up to the limit decode on a small stack, and every prefix of one is
+/// refused. One more level is refused.
 #[test]
-fn nested_triple_terms_read_and_their_prefixes_do_not() {
+fn triple_terms_nest_up_to_the_limit() {
+    assert_eq!(MAX_TRIPLE_TERMS, 256);
     on_small_stack(|| {
-        let deep = nested(checks::MAX_TRIPLE_TAGS);
+        let deep = nested(MAX_TRIPLE_TERMS);
         let bytes = written(std::slice::from_ref(&deep));
         checks::reader(&bytes).unwrap();
         assert_eq!(
@@ -56,6 +66,55 @@ fn nested_triple_terms_read_and_their_prefixes_do_not() {
                 "a prefix of {end} bytes reads"
             );
         }
+        let e = refusal(&written(&[nested(MAX_TRIPLE_TERMS + 1)]));
+        assert!(e.contains("nesting limit"), "{e}");
+    });
+}
+
+/// A long malformed run of triple terms is refused without a stack that grows with it.
+#[test]
+fn long_malformed_triple_terms_are_refused() {
+    on_small_stack(|| {
+        let tags = vec![encode::TRIPLE; 1 << 20];
+        assert!(refusal(&tags).contains("subject"));
+        let open = [encode::TRIPLE, encode::IRI, 1, b's', encode::IRI, 1, b'p'];
+        let unclosed = open.repeat(100_000);
+        assert!(refusal(&unclosed).contains("nesting limit"));
+        // within the limit, with a tag that no object has after the last level
+        let mut wrong_object = open.repeat(MAX_TRIPLE_TERMS);
+        wrong_object.push(encode::DEFAULT_GRAPH);
+        assert!(refusal(&wrong_object).contains("tag"));
+        // each level is complete but for its predicate
+        let no_predicate = [encode::TRIPLE, encode::IRI, 1, b's'].repeat(100_000);
+        assert!(refusal(&no_predicate).contains("predicate"));
+    });
+}
+
+/// A batch of shallow terms with hundreds of bytes equal to the tag of a triple term.
+fn many_tag_bytes() -> Vec<u8> {
+    let tag = char::from(encode::TRIPLE).to_string();
+    let mut terms = vec![
+        Literal::new_simple_literal(tag.repeat(600)).into(),
+        // strings of eight bytes, whose length is the byte
+        Literal::new_simple_literal(tag.repeat(8)).into(),
+    ];
+    terms.extend((0..300).map(|_| nested(1)));
+    written(&terms)
+}
+
+#[test]
+fn shallow_batches_may_hold_many_bytes_equal_to_the_triple_tag() {
+    let batch = many_tag_bytes();
+    assert!(batch.iter().filter(|b| **b == encode::TRIPLE).count() > 900);
+    on_small_stack(move || {
+        checks::reader(&batch).unwrap();
+        let mut reader = Reader::new(&batch, &|_| None);
+        let mut items = 0;
+        while !reader.at_end() {
+            reader.item().unwrap();
+            items += 1;
+        }
+        assert_eq!(items, 302);
     });
 }
 
@@ -92,6 +151,9 @@ fn write_seeds() {
     let dir = seeds();
     write_seed(&dir, "valid-every-tag", &batch);
     write_seed(&dir, "valid-nested", &written(&[nested(20)]));
+    write_seed(&dir, "valid-nested-256", &written(&[nested(256)]));
+    write_seed(&dir, "refused-nested-257", &written(&[nested(257)]));
+    write_seed(&dir, "valid-tag-bytes", &many_tag_bytes());
     write_seed(
         &dir,
         "valid-iris",

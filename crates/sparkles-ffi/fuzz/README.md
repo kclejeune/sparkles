@@ -10,13 +10,13 @@ never builds it.
 |---|---|---|
 | `ffi_reader` | A batch of terms. | The three ways to read an item agree, and a decoded term survives a round trip. |
 
-Every target also checks that the decoder returns or refuses the input without a panic, a
-stack overflow or an allocation out of proportion to the input. `src/checks.rs` holds the
-checks.
+Every target also checks that the decoder returns or refuses the input without a panic or a
+stack overflow. `run.sh` gives libFuzzer a limit of 2 GiB on the memory of the process.
+`src/checks.rs` holds the checks.
 
-The reader recurses once for each triple term in a triple term, so an input with more than
-128 bytes that may start one is not decoded. `MAX_TRIPLE_TAGS` in `src/checks.rs` sets that
-bound.
+The reader decodes nested triple terms without recursion and refuses more than 256 levels.
+`tests/decoder_corpus.rs` checks both sides of that limit, long malformed runs of triple
+terms, and shallow batches with hundreds of bytes equal to the tag of a triple term.
 
 ## Seeds
 
@@ -28,6 +28,9 @@ truncated and changed copies of each, as an ordinary test on the stable toolchai
 ```sh
 mbx test --manifest-path crates/sparkles-ffi/Cargo.toml --test decoder_corpus
 ```
+
+The library of this crate sets a global allocator of its own, so the replay does not measure
+allocations.
 
 The ignored test `write_seeds` in the same file writes the binary seeds again after a change
 to an encoder.

@@ -6,18 +6,9 @@ use sparkles_ffi::encode::{self, Borrowed, Indexed, Item, Reader};
 
 pub type Checked = Result<(), String>;
 
-/// The most triple-term tags in an input that [`reader`] decodes. The reader recurses once
-/// for each triple term in a triple term, so this bounds its stack. An input that holds more
-/// is not decoded, which keeps the target on findings other than the depth of the recursion.
-pub const MAX_TRIPLE_TAGS: usize = 128;
-
 /// A batch of terms. The three ways to read an item agree, and a decoded term survives
 /// another round trip.
 pub fn reader(data: &[u8]) -> Checked {
-    let tags = data.iter().filter(|b| **b == encode::TRIPLE).count();
-    if tags > MAX_TRIPLE_TAGS {
-        return Err(format!("{tags} bytes may start a triple term"));
-    }
     let resolve = |label: &str| (label == "known").then(|| BlankNode::new_unchecked("resolved"));
     let mut items = Reader::new(data, &resolve);
     let mut indexed = Reader::new(data, &resolve);
