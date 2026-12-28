@@ -11,6 +11,13 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 GUARD = ("(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name "
          "== github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04'")
+ARM_GUARD = ("(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name "
+             "== github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm'")
+NAMESPACE_ARCH_GUARD = (
+    "runner.os == 'Linux' && runner.environment == 'self-hosted' && "
+    "((runner.arch == 'X64' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')) || "
+    "(runner.arch == 'ARM64' && startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')))"
+)
 HOSTED = "runner.environment == 'github-hosted'"
 
 
@@ -43,9 +50,12 @@ class RunnerPolicy(unittest.TestCase):
                     self.assertLess(block.index("scripts/ci-rust-volume.sh "), block.index("setup-rust-toolchain@"))
                 for step in block.split("\n      - "):
                     if "scripts/ci-rust-volume.sh " in step:
-                        self.assertIn("runner.os == 'Linux' && runner.arch == 'X64'", step)
-                        self.assertIn("runner.environment == 'self-hosted'", step)
-                        self.assertIn("startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')", step)
+                        if name == "server-artifacts" and "SPARKLES_RUNNER_ARM_LARGE" in step:
+                            self.assertIn(NAMESPACE_ARCH_GUARD, step)
+                        else:
+                            self.assertIn("runner.os == 'Linux' && runner.arch == 'X64'", step)
+                            self.assertIn("runner.environment == 'self-hosted'", step)
+                            self.assertIn("startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')", step)
                     if re.search("uses: (Swatinem/rust-cache|actions/cache/(restore|save))@", step):
                         self.assertIn(HOSTED, step, name)
         ci = (WORKFLOWS / "ci.yml").read_text()
@@ -56,6 +66,8 @@ class RunnerPolicy(unittest.TestCase):
         self.assertIn("&& '--volume /cache:/cache --volume /gitmirror:/gitmirror' || ''", server)
         self.assertIn("NSC_GIT_MIRROR: ${{ env.NSC_GIT_MIRROR }}", server)
         self.assertEqual(server.count("runs-on: *builder-runner"), 2)
+        self.assertIn(f"runs-on: &arm-builder-runner ${{{{ !inputs.github-hosted && {ARM_GUARD} }}}}", server)
+        self.assertEqual(server.count("runs-on: *arm-builder-runner"), 1)
         self.assertLess(server.index("*builder-volume"), server.index("*builder-rust"))
 
     def test_namespace_checkout_and_fallback(self):
@@ -77,12 +89,17 @@ class RunnerPolicy(unittest.TestCase):
                 for block in re.split(r"^  [\w-]+:$", text, flags=re.M):
                     if "id: namespace" not in block:
                         continue
-                    runner = "SPARKLES_RUNNER_LARGE" if "SPARKLES_RUNNER_LARGE" in block else "SPARKLES_RUNNER"
-                    self.assertIn("id: namespace\n        if: runner.os == 'Linux' && runner.arch == 'X64' && "
-                                  f"runner.environment == 'self-hosted' && startsWith(vars.{runner}, 'namespace-profile-')",
-                                  block)
-                    self.assertIn("!inputs.github-hosted && ", block)
-                    self.assertIn(GUARD.replace("SPARKLES_RUNNER_LARGE", runner), block)
+                    if name == "server-artifacts" and "SPARKLES_RUNNER_ARM_LARGE" in block:
+                        self.assertIn(f"id: namespace\n        if: {NAMESPACE_ARCH_GUARD}", block)
+                        self.assertIn("!inputs.github-hosted && ", block)
+                        self.assertIn(ARM_GUARD, block)
+                    else:
+                        runner = "SPARKLES_RUNNER_LARGE" if "SPARKLES_RUNNER_LARGE" in block else "SPARKLES_RUNNER"
+                        self.assertIn("id: namespace\n        if: runner.os == 'Linux' && runner.arch == 'X64' && "
+                                      f"runner.environment == 'self-hosted' && startsWith(vars.{runner}, 'namespace-profile-')",
+                                      block)
+                        self.assertIn("!inputs.github-hosted && ", block)
+                        self.assertIn(GUARD.replace("SPARKLES_RUNNER_LARGE", runner), block)
 
     def test_mirror_and_cache_volume_are_independent(self):
         with tempfile.TemporaryDirectory() as directory:
