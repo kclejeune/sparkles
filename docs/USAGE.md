@@ -5565,11 +5565,18 @@ and drawn-graph scope still works.
 
 Clicking a dashed edge opens **Why is this inferred?** in place of the resource details,
 and so does the **Why?** button beside an inferred value in the properties, or `W` when
-that button has focus. The panel shows a derivation tree of the edge from
+that button has focus. One line in words gives the conclusion and the facts it rests on.
+Below it, the panel shows a derivation tree of the edge from
 [`POST /api/v1/datasets/{ds}/reasoning/explain`](API.md#explanations). Each derived node names its rule,
 such as rdfs9 or cax-sco, and each leaf names the graph that asserts it. A premise that
 appears twice is shown in full once and marked "as above" after that, and a subtree cut at
-the depth limit has an **Expand** button that asks for its own tree.
+the depth limit has an **Expand** button that asks for its own tree. Choosing the graph of
+an asserted leaf shows the exact statement.
+
+**Plain**, **Manchester** and **Raw RDF** switch how the facts are written, as sentences,
+as OWL axioms in Manchester syntax or as triples with full IRIs. A triple that is no axiom
+of its own is written as subject, property and value in Manchester syntax. The justification
+panels have the same switch.
 
 **Show on graph** draws every premise of the tree on the canvas and highlights them with
 the explained edge, so the chain that produced the edge can be followed on the picture.
@@ -5587,12 +5594,26 @@ of showing a tree that may not hold at that state.
 
 The same trees come from `sparkles graph reason explain --why`, which takes the triple in Turtle with the
 database's prefixes and prints the tree as text or, with `--format json`, as the route's
-answer. It exits with 1 when no derivation is found and 2 when the search runs out of its
-budget. The MCP tool `explain_inference` and the library call
-`Dataset::reasoning().explain` answer the same way.
+answer. Each derived fact has one `via` branch with its rule, profile and premises, and `(*)`
+marks a fact whose proof is shown above:
 
-A derived node also shows the values its rule bound and the conditions the instance
-passed. Generalized intermediate facts are labeled, and a partial response marks the
+```text
+ex:tom a ex:Animal
+└─ via rdfs9 (subclass membership) [rdfs]
+   ├─ asserted: ex:Cat rdfs:subClassOf ex:Animal [graph: default]
+   └─ asserted: ex:tom a ex:Cat [graph: default]
+
+depth 1, from commit 2
+```
+
+`--raw` prints the indented listing of earlier releases. With `--server`, `--raw` prints the
+answer as one line of JSON, which was the only form there. The command exits with 1 when
+no derivation is found and 2 when the search runs out of its budget. The MCP tool
+`explain_inference` and the library call `Dataset::reasoning().explain` return the same
+trees as JSON.
+
+A derived node also shows the conditions the instance passed, and in **Raw RDF** the values
+its rule bound. Generalized intermediate facts are labeled, and a partial response marks the
 premises that need a separate explanation.
 
 ![Explore showing a verified hypothesis for a missing type](images/explore-why-not.png)

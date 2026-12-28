@@ -13052,8 +13052,9 @@ identity make the search incomplete. Such identities cannot be recreated by inse
 The library call is `Dataset::reasoning().explain`, and the Python and Node.js bindings
 expose it as `ds.reasoning.explain(triple)` with the triple in Turtle. In the CLI,
 `sparkles graph reason explain --store DB --why '<http://ex.org/tom> a ex:Animal' [--max-trees N]
-[--max-depth N] [--timeout S] [--format text|json]` prints the trees indented, one premise
-per line with its rule or graph. It exits with 1 when no derivation is found and with 2
+[--max-depth N] [--timeout S] [--format text|json]` prints each proof as a tree with the rule
+of every derived fact and the graph of every asserted one. `--raw` prints the indented
+listing of earlier releases instead. It exits with 1 when no derivation is found and with 2
 when the search passes its limits. The MCP tool `explain_inference` returns the same
 answer with a one-line summary per tree.
 

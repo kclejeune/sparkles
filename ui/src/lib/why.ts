@@ -158,13 +158,6 @@ export function leaves(d: Derivation): Derivation[] {
   });
 }
 
-/** The rule's name, with its OWL 2 RL id when it differs and its profile, for a node. */
-export function ruleText(d: Derivation): string {
-  if (!d.rule) return '';
-  const id = d.rule.owl2rl && d.rule.owl2rl !== d.rule.name ? ` (OWL 2 RL ${d.rule.owl2rl})` : '';
-  return `${d.rule.name}${id}`;
-}
-
 /** A short gloss of well-known rules, as the panel shows beside the name. */
 export function ruleGloss(name: string): string {
   const g: Record<string, string> = {
@@ -186,26 +179,20 @@ export function ruleGloss(name: string): string {
     'eq-trans': 'sameAs transitivity',
     'scm-sco': 'subclass chain',
     'scm-spo': 'subproperty chain',
+    'prp-fp': 'functional',
+    'prp-ifp': 'inverse functional',
+    'cls-int1': 'intersection',
+    'cls-int2': 'intersection',
+    'cls-uni': 'union',
+    'cls-svf1': 'some values from',
+    'cls-svf2': 'some values from',
+    'cls-avf': 'all values from',
+    'cls-hv1': 'has value',
+    'cls-hv2': 'has value',
+    'scm-eqc1': 'equivalent classes',
+    'scm-eqc2': 'equivalent classes',
   };
-  return g[name] ?? '';
-}
-
-/** How a node came to hold, in a few words: its rule, graph, or that it is cut. */
-export function how(d: Derivation, graphLabel: (g: string) => string = (g) => g): string {
-  switch (d.kind) {
-    case 'asserted':
-      return d.graph ? `asserted · graph ${graphLabel(d.graph)}` : 'asserted · RDFS schema';
-    case 'axiom':
-      return `axiom${d.rule ? ` · ${d.rule.name}` : ''}`;
-    case 'unexplained':
-      return 'not explained within the search budget';
-    case 'ref':
-      return 'derived deeper than shown';
-    default: {
-      const gloss = d.rule ? ruleGloss(d.rule.name) : '';
-      return `derived by ${ruleText(d)}${gloss ? ` (${gloss})` : ''}${d.shared ? ' · as above' : ''}`;
-    }
-  }
+  return Object.hasOwn(g, name) ? g[name] : '';
 }
 
 /** The most depth an explanation request may ask for, which the server allows. */

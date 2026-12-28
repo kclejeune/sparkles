@@ -185,7 +185,7 @@ fn infer_options(cmd: Command) -> Command {
         let allowed = match id {
             "status" | "clear" | "query_default" | "query_only" | "count_only" | "export" => false,
             "why" | "why_not" | "max_missing" | "max_hypotheses" | "source" | "max_trees"
-            | "max_depth" => name == "explain",
+            | "max_depth" | "raw" => name == "explain",
             "range" | "diff" => name == "diff",
             "format" => name != "clear",
             "timeout" => !matches!(name.as_str(), "clear" | "status"),

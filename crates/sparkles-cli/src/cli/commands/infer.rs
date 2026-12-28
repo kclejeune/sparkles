@@ -167,6 +167,10 @@ pub struct InferArgs {
     /// The depth of the trees, with --why (at most 64); deeper nodes are cut
     #[arg(long, value_name = "N", default_value_t = 32)]
     pub max_depth: u32,
+    /// With --why or --why-not, print the indented listing of earlier releases, one fact
+    /// per line, in place of the proof tree
+    #[arg(long)]
+    pub raw: bool,
     /// Run full saturation and report the exact derived triple count without expanding
     /// quadratic equivalence cliques or writing to the database
     #[arg(
@@ -333,6 +337,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         source,
         max_trees,
         max_depth,
+        raw,
         count_only,
         export,
     } = *args;
@@ -404,6 +409,9 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     {
         bail!("--dry-run applies to inference materialization only");
     }
+    if raw && why.is_none() && why_not.is_none() {
+        bail!("--raw applies to --why and --why-not");
+    }
     if why.is_some() || why_not.is_some() {
         let mode = if why_not.is_some() { "whyNot" } else { "why" };
         let text = why.or(why_not).expect("explanation text");
@@ -422,6 +430,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             max_hypotheses,
             timeout,
             &format,
+            raw,
         );
     }
     if let Some(server) = server {
@@ -914,19 +923,11 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     } else {
         print_diagnostics(&report, &j);
         if let Some(supports) = &supports {
-            for result in &supports.supports.results {
-                if let Some(finding) = &result.finding {
-                    println!("justification for {} at {}", finding.check, finding.focus);
-                }
-                for support in &result.justifications {
-                    for fact in &support.facts {
-                        println!("  {} {}", fact.role, fact.quad);
-                    }
-                }
-                if !result.complete {
-                    println!("  support search incomplete");
-                }
-            }
+            print!(
+                "{}",
+                crate::cli::proof_tree::ProofTree::new(dopts.prefixes.iter().cloned())
+                    .justifications(&supports.supports.to_json())
+            );
         }
     }
     if supports
@@ -1040,7 +1041,7 @@ fn cli_inputs(
     Ok(Some(i))
 }
 
-/// `sparkles infer --why`: the derivation trees of a triple, as text or JSON. Exits with
+/// `sparkles infer --why`: the proof trees of a triple, as text or JSON. Exits with
 /// 1 when no derivation is found and 2 when the search passes its limits.
 #[cfg(feature = "reasoning")]
 #[allow(clippy::too_many_arguments)]
@@ -1059,8 +1060,13 @@ fn explain_cli(
     max_hypotheses: usize,
     timeout: Option<f64>,
     format: &str,
+    raw: bool,
 ) -> Result<()> {
+    use crate::cli::proof_tree::{ProofTree, triple_json};
     use sparkles::reasoning::explain as ex;
+    if raw && format == "json" {
+        crate::cli::report::invalid("error: --raw and --format json cannot be used together")
+    }
     if !(1..=ex::MAX_TREES).contains(&max_trees) {
         crate::cli::report::invalid(format_args!(
             "error: --max-trees must be between 1 and {}",
@@ -1085,8 +1091,8 @@ fn explain_cli(
         .map(|d| d.prefixes().into_iter().collect())
         .unwrap_or_default();
     let triple = ex::triple_from_text(text, &prefixes)?;
-    let term = ex::term_json;
-    let request = serde_json::json!({"triple":{"s":term(&triple[0]),"p":term(&triple[1]),"o":term(&triple[2])},
+    let asked = triple_json(&triple);
+    let request = serde_json::json!({"triple":asked,
         "mode":mode,"source":source,"profile":profile,"maxTrees":max_trees,"maxDepth":max_depth,
         "maxMissing":max_missing,"maxHypotheses":max_hypotheses});
     let (mut req, _, _) = ex::request_from_json(&request)?;
@@ -1117,7 +1123,11 @@ fn explain_cli(
             |ds| format!("/api/v1/datasets/{ds}/reasoning/explain"),
             Some(&body),
         )?;
-        crate::cli::report::line(&mut std::io::stdout().lock(), &value)?;
+        if raw || format == "json" {
+            crate::cli::report::line(&mut std::io::stdout().lock(), &value)?;
+        } else {
+            print!("{}", ProofTree::new(prefixes).explanation(&asked, &value));
+        }
         if mode == "why" && value["entailed"] == false {
             std::process::exit(1)
         }
@@ -1130,12 +1140,12 @@ fn explain_cli(
         }
         Err(e) => return Err(e.into()),
     };
-    let found = ex::explanation_json(&e)["entailed"] == true || mode == "whyNot";
+    let answer = ex::explanation_json(&e);
+    let found = answer["entailed"] == true || mode == "whyNot";
     if format == "json" {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&ex::explanation_json(&e))?
-        );
+        println!("{}", serde_json::to_string_pretty(&answer)?);
+    } else if !raw {
+        print!("{}", ProofTree::new(prefixes).explanation(&asked, &answer));
     } else {
         let proof = ex::explanation_text(&e, &prefixes);
         crate::cli::diagnostic::Diagnostic::new(prefixes).show(

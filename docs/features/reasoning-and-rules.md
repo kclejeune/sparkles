@@ -116,6 +116,14 @@ curl -X POST http://localhost:3030/api/v1/datasets/catalog/reasoning/explain \
   -d '{"triple":{"s":{"type":"uri","value":"https://example.org/alice"},"p":{"type":"uri","value":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type"},"o":{"type":"uri","value":"https://example.org/Employee"}},"mode":"why","maxTrees":3}'
 ```
 
+The command line prints the same proof as a tree, with one `via` branch for each rule and the graph of each asserted fact:
+
+```sh
+sparkles graph reason explain --store DB --why 'ex:tom a ex:Animal'
+```
+
+Explore shows the proof with a one-line summary and a switch between **Plain**, **Manchester** and **Raw RDF**.
+
 Diagnostics run 19 OWL 2 RL inconsistency checks, minimal justifications pinpoint the smallest conflicting axiom set, and entailment diffs compare derived triples across two commits or branches before a write or merge commits. In Explore, pressing `W` opens the Why and Why-not panel on any inferred edge.
 
 ![Explore graph highlighting inferred edges with a derivation tree tracing Alice Ng from ex:Manager through ex:Employee to ex:Person](../images/explore-why.png)

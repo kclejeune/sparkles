@@ -13,6 +13,13 @@
   reifier, the source and both time intervals open behind **Inspect RDF & provenance**.
 - **Entity matches** on the Memory page reviews the possible matches of a matching policy,
   with a comparison of the entities' attributes and Merge, Keep separate and Defer.
+- `sparkles graph reason explain` prints proofs as a tree with a `via` branch for each rule,
+  also with `--server`, which printed JSON for `--format text`. `--raw` keeps the earlier
+  output, and `--format json` is unchanged. The supports of `--check --justify` print in the
+  same style.
+- **Why is this inferred?** and the justification panels state facts in words, with a switch
+  to Manchester syntax or raw RDF. A one-line summary stands above each proof, and an
+  asserted fact opens to its exact statement.
 
 ### Upstream conformance suites of the bindings
 

@@ -45,7 +45,12 @@ impl Diagnostic {
         let Some(pos) = iri.rfind(['/', '#']).filter(|&i| i + 1 < iri.len()) else {
             return iri.to_owned();
         };
-        let (ns, local) = iri.split_at(pos + 1);
+        self.generate(iri, pos + 1)
+    }
+
+    /// Make up a prefix for the first `end` bytes of an IRI.
+    fn generate(&mut self, iri: &str, end: usize) -> String {
+        let (ns, local) = iri.split_at(end);
         let mut i = self.generated.len() + 1;
         while self.prefixes.iter().any(|(p, _)| p == &format!("ns{i}")) {
             i += 1;
@@ -56,7 +61,46 @@ impl Diagnostic {
         format!("{p}:{local}")
     }
 
-    fn compact(&mut self, mut s: &str) -> String {
+    /// An IRI as a prefixed name that reads back as the same IRI, or in angle brackets when
+    /// no prefix leaves a plain local name.
+    #[cfg(feature = "reasoning")]
+    pub fn name(&mut self, iri: &str) -> String {
+        let plain = |local: &str| {
+            !local.is_empty()
+                && local
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        };
+        let end = iri.rfind(['/', '#']).map_or(0, |i| i + 1);
+        let known = self
+            .prefixes
+            .iter()
+            .map(|(p, n)| (p.as_str(), n.as_str()))
+            .chain(
+                STANDARD
+                    .iter()
+                    .copied()
+                    .filter(|(p, _)| !self.prefixes.iter().any(|(s, _)| s == p)),
+            )
+            .filter(|(_, ns)| iri.strip_prefix(ns).is_some_and(plain))
+            .max_by_key(|(_, ns)| ns.len());
+        if let Some((p, ns)) = known {
+            return format!("{p}:{}", &iri[ns.len()..]);
+        }
+        // `http://` alone is no namespace
+        if end == 0 || !plain(&iri[end..]) || iri[..end].ends_with("://") {
+            return format!("<{iri}>");
+        }
+        self.generate(iri, end)
+    }
+
+    /// The prefixes made up so far, as Turtle would declare them.
+    #[cfg(feature = "reasoning")]
+    pub fn generated(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.generated)
+    }
+
+    pub(super) fn compact(&mut self, mut s: &str) -> String {
         if (s.starts_with("http://") || s.starts_with("https://"))
             && !s.contains(char::is_whitespace)
         {

@@ -7,7 +7,8 @@
   import { candidateDerivation, statementOf, type Facts } from '$lib/consequences';
   import { explanationProgram } from '$lib/explanation-program';
   import type { PrefixMap } from '$lib/rdf';
-  import { explainMissing, how, type Derivation, type WhyTriple } from '$lib/why';
+  import { explainMissing, type WhyTriple } from '$lib/why';
+  import ProofTree from './ProofTree.svelte';
   import TermView from './TermView.svelte';
 
   let {
@@ -73,16 +74,6 @@
     <TermView term={t.o} {prefixes} /></span
   >
 {/snippet}
-{#snippet node(d: Derivation)}
-  <li>
-    {@render line(d.triple)}
-    <span class="faint">{d.missing ? 'added by this write' : how(d)}</span>
-    {#if d.premises?.length}<ul>
-        {#each d.premises as p, i (i)}{@render node(p)}{/each}
-      </ul>{/if}
-  </li>
-{/snippet}
-
 <section aria-label="Proof in the previewed state">
   <p>{@render line(triple)}</p>
   {#if !result}
@@ -95,7 +86,7 @@
       {#each result.found.uses as q, i (i)}<li class="mono added">+ {statementOf(q)}</li>{/each}
     </ul>
     <h3>Derivation</h3>
-    <ul aria-label="Derivation">{@render node(result.found.tree)}</ul>
+    <ProofTree tree={result.found.tree} {prefixes} missing="added by this write" root />
   {:else}
     <p role="status">
       {#if result.found.unverified}
@@ -122,11 +113,6 @@
     list-style: none;
     margin: 0;
     padding: 0;
-  }
-  ul ul {
-    margin-left: 9px;
-    padding-left: 12px;
-    border-left: 1px solid var(--border);
   }
   li {
     padding: 2px 6px;

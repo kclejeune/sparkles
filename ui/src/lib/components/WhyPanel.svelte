@@ -3,14 +3,13 @@
   // an inferred edge, with **Show on graph** to draw the premises, **Next** for another
   // derivation whose top rule differs, and the stale note of C08.
   import { onDestroy, untrack } from 'svelte';
-  import { displayIri, type PrefixMap } from '$lib/rdf';
+  import type { PrefixMap } from '$lib/rdf';
   import {
     explainsCommit,
     explainTriple,
     footer,
     deeper,
     graft,
-    how,
     matchesPinnedMaterialization,
     maxId,
     sameRead,
@@ -20,12 +19,12 @@
     staleNote,
     type Derivation,
     type MaterializationPin,
-    type RelationAtom,
     type WhyContext,
     type WhyResult,
     type WhyTriple,
   } from '$lib/why';
   import Icon from './Icon.svelte';
+  import ProofTree from './ProofTree.svelte';
   import TermView from './TermView.svelte';
 
   let {
@@ -70,8 +69,6 @@
   let result = $state<WhyResult | null>(null);
   let index = $state(0);
   let trees = $state<Derivation[]>([]);
-  /** Nodes folded by the person, by id. */
-  let folded = $state(new Set<number>());
   /** `ref` nodes being expanded, by id. */
   let expanding = $state(new Set<number>());
   let refError = $state('');
@@ -104,7 +101,6 @@
     result = null;
     index = 0;
     trees = [];
-    folded = new Set();
     refError = '';
     depthLimit = undefined;
     try {
@@ -168,7 +164,6 @@
   const explanation = $derived(result?.ok ? result.explanation : null);
   const tree = $derived(trees[index] ?? null);
   const stale = $derived(explanation ? staleNote(explanation) : null);
-  const graphLabel = (g: string) => (g === 'default' ? 'default' : displayIri(g, prefixes));
 
   function next() {
     if (!trees.length) return;
@@ -178,13 +173,6 @@
 
   function show() {
     if (tree) onshow?.(premiseTriples(tree));
-  }
-
-  function toggle(id: number) {
-    const f = new Set(folded);
-    if (f.has(id)) f.delete(id);
-    else f.add(id);
-    folded = f;
   }
 
   /**
@@ -224,7 +212,6 @@
         result = r;
         trees = r.explanation.trees;
         index = Math.min(at, trees.length - 1);
-        folded = new Set();
         depthLimit = depth;
       } else refError = r.message;
     } catch (e) {
@@ -302,64 +289,6 @@
   </span>
 {/snippet}
 
-{#snippet atom(r: RelationAtom)}
-  <span class="triple mono" data-relation={r.name}>
-    {r.name}(<!-- -->{#each r.args as a, i (i)}{#if i},{' '}{/if}<TermView
-        term={a}
-        {prefixes}
-        {onopen}
-      />{/each})
-  </span>
-{/snippet}
-
-{#snippet node(d: Derivation, root: boolean)}
-  {@const kids = d.premises ?? []}
-  {@const open = !folded.has(d.id)}
-  <li class="node {d.kind}" data-kind={d.kind} data-rule={d.rule?.name ?? ''}>
-    <div class="row">
-      {#if kids.length}
-        <button
-          class="fold"
-          aria-expanded={open}
-          aria-label={open ? 'Fold premises' : 'Show premises'}
-          onclick={() => toggle(d.id)}><span class="caret" class:open>▸</span></button
-        >
-      {:else}
-        <span class="fold-pad" aria-hidden="true"></span>
-      {/if}
-      {#if !root}{#if d.relation}{@render atom(d.relation)}{:else}{@render line(d.triple)}{/if}{/if}
-      <span class="how faint" class:root>{how(d, graphLabel)}</span>
-      {#if d.kind === 'ref'}
-        <button class="btn xs ghost" disabled={expanding.has(d.id)} onclick={() => expandRef(d)}>
-          {#if expanding.has(d.id)}<span class="spinner"></span>{/if} Expand
-        </button>
-      {/if}
-    </div>
-    {#if open && d.bindings && Object.keys(d.bindings).length}
-      <div class="pad small" aria-label="Rule bindings">
-        {#each Object.entries(d.bindings) as [name, term] (name)}
-          <span class="mono">?{name} = </span><TermView {term} {prefixes} {onopen} />{' '}
-        {/each}
-      </div>
-    {/if}
-    {#if open && d.builtins?.length}
-      <ul aria-label="Passed conditions">
-        {#each d.builtins as b}<li class="mono small">{b.call} ✓</li>{/each}
-      </ul>
-    {/if}
-    {#if d.generalized}<p class="pad small faint">
-        Intermediate rule fact. It is not stored as RDF.
-      </p>{/if}
-    {#if kids.length && open}
-      <ul role="group">
-        {#each kids as k, i (k.id + ':' + i)}
-          {@render node(k, false)}
-        {/each}
-      </ul>
-    {/if}
-  </li>
-{/snippet}
-
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   class="why"
@@ -399,9 +328,12 @@
     {#if explanation?.partial}<p class="pad faint" role="note">
         Partial derivation. {explanation.reason}
       </p>{/if}
-    <ul class="tree" role="tree" aria-label="Derivation">
-      {@render node(tree, true)}
-    </ul>
+    <!-- another explanation starts unfolded, and an expansion keeps the folds -->
+    {#key result}
+      <div class="proof">
+        <ProofTree {tree} {prefixes} {onopen} {expanding} onexpand={expandRef} role="tree" />
+      </div>
+    {/key}
     {#if refError}<p class="msg pad" role="status">{refError}</p>{/if}
     <div class="foot">
       <span class="faint small">{footer(explanation!, index)}</span>
@@ -469,54 +401,13 @@
     color: var(--warn);
     font-size: var(--fs-sm);
   }
-  .tree,
-  .tree ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-  .tree {
-    padding: 4px 12px 8px;
-  }
-  .tree ul {
-    padding-left: 12px;
-    border-left: 1px solid var(--border);
-    margin-left: 9px;
-  }
   .row {
     display: flex;
-    flex-wrap: wrap;
     align-items: baseline;
-    gap: 2px 8px;
-    padding: 3px 0;
-    font-size: var(--fs-sm);
+    gap: var(--sp-2);
   }
-  .how.root {
-    font-weight: 600;
-    color: var(--text);
-  }
-  .node.asserted > .row .how,
-  .node.axiom > .row .how {
-    font-style: italic;
-  }
-  .fold,
-  .fold-pad {
-    width: 18px;
-    flex: 0 0 18px;
-  }
-  .fold {
-    border: 0;
-    background: transparent;
-    padding: 0;
-    cursor: pointer;
-    color: var(--text-2);
-  }
-  .caret {
-    display: inline-block;
-    transition: transform 0.12s;
-  }
-  .caret.open {
-    transform: rotate(90deg);
+  .proof {
+    padding: var(--sp-1) var(--sp-4) var(--sp-2);
   }
   .foot {
     display: flex;
@@ -533,11 +424,6 @@
     overflow: hidden;
     clip: rect(0 0 0 0);
     white-space: nowrap;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .caret {
-      transition: none;
-    }
   }
   /* a phone: a full-height sheet, the tree indented 12 px per level */
   @media (max-width: 600px) {

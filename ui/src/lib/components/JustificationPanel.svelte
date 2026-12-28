@@ -3,6 +3,10 @@
   import * as api from '$lib/api';
   import { JustificationPanelState } from '$lib/justification-panel.svelte';
   import type { PrefixMap } from '$lib/rdf';
+  import { iriForm } from '$lib/iri-form.svelte';
+  import { namer, type ProofSyntax } from '$lib/proof-text';
+  import ProofFact from './ProofFact.svelte';
+  import SyntaxToggle from './SyntaxToggle.svelte';
   import TermView from './TermView.svelte';
   let {
     ds,
@@ -37,10 +41,31 @@
     /** Automatically request justifications when opened (used by WhyDrawer). */
     autoStart?: boolean;
   } = $props();
-  const state = new JustificationPanelState();
-  onDestroy(() => state.destroy());
+  const search = new JustificationPanelState();
+  let syntax = $state<ProofSyntax>(iriForm.raw ? 'raw' : 'plain');
+  const asTriple = ({ triple: [s, p, o] }: api.SupportFact) => ({ s, p, o });
+  const name = $derived(
+    namer(
+      search.results.flatMap((r) => r.facts.map(asTriple)),
+      prefixes,
+    ),
+  );
+  /** One line for a support: what it needs and that nothing in it can be left out. */
+  const summary = (facts: api.SupportFact[]) => {
+    const schema = facts.filter((f) => f.role === 'schema').length;
+    const data = facts.length - schema;
+    const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+    const parts = [
+      ...(schema ? [count(schema, 'schema axiom', 'schema axioms')] : []),
+      ...(data ? [count(data, 'data assertion', 'data assertions')] : []),
+    ];
+    return facts.length === 1
+      ? `It follows from ${parts[0]}.`
+      : `It follows from ${parts.join(' and ')} together, and each one is needed.`;
+  };
+  onDestroy(() => search.destroy());
   $effect(() => {
-    state.sync({
+    search.sync({
       ds,
       finding,
       commit,
@@ -59,35 +84,31 @@
   <div class="row">
     <strong>Minimal asserted supports · commit {commit}</strong><button
       class="btn ghost sm"
-      onclick={() => void state.justify()}
-      disabled={state.busy}
-      >{state.busy
+      onclick={() => void search.justify()}
+      disabled={search.busy}
+      >{search.busy
         ? 'Searching…'
-        : state.results.length
+        : search.results.length
           ? 'Find alternatives'
           : 'Find a justification'}</button
     >
   </div>
   {#if scopeNotice}<p class="faint scope-notice">{scopeNotice}</p>{/if}
-  {#if state.error}<p class="error-box">{state.error}</p>{/if}
-  {#each state.results as support, i (i)}
+  {#if search.error}<p class="error-box">{search.error}</p>{/if}
+  {#if search.results.some((r) => r.facts.length)}<SyntaxToggle bind:value={syntax} />{/if}
+  {#each search.results as support, i (i)}
     <section aria-label={`Justification ${i + 1}`}>
       <h4>Justification {i + 1}</h4>
       {#if !support.facts.length}<p class="faint">
           The rule program entails this without asserted facts.
-        </p>{/if}
+        </p>{:else}<p>{summary(support.facts)}</p>{/if}
       {#each ['schema', 'assertion'] as role (role)}
         {@const facts = support.facts.filter((fact) => fact.role === role)}
         {#if facts.length}<h5>{role === 'schema' ? 'Schema axioms' : 'Data assertions'}</h5>
           <ul>
             {#each facts as fact, j (j)}<li>
-                <span class="mono"
-                  >{#each fact.triple as term, k (k)}<TermView
-                      {term}
-                      {prefixes}
-                      {onopen}
-                    />{' '}{/each}</span
-                ><span class="faint"
+                <ProofFact triple={asTriple(fact)} {syntax} {name} {prefixes} {onopen} /><span
+                  class="faint"
                   >in {#if fact.graph === 'default'}default graph{:else}<TermView
                       term={fact.graph}
                       {prefixes}
@@ -101,9 +122,9 @@
       {/each}
     </section>
   {/each}
-  {#if state.complete === false}<p class="faint">
+  {#if search.complete === false}<p class="faint">
       The search is incomplete. Other justifications may exist.
-    </p>{:else if state.complete && !state.results.length}<p class="faint">
+    </p>{:else if search.complete && !search.results.length}<p class="faint">
       No asserted support for this finding was found under the current program.
     </p>{/if}
 </div>
@@ -111,8 +132,12 @@
 <style>
   .supports {
     display: grid;
+    justify-items: start;
     gap: 10px;
     padding: 10px;
+  }
+  p {
+    margin: 0;
   }
   ul {
     list-style: none;

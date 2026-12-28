@@ -24,6 +24,8 @@ pub(crate) use dispatch::parse;
 pub(crate) use report::usage;
 mod native;
 pub(crate) mod progress;
+#[cfg(feature = "reasoning")]
+mod proof_tree;
 pub(crate) mod report;
 mod routes;
 pub(crate) mod style;

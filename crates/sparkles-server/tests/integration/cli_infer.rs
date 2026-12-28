@@ -311,6 +311,20 @@ fn infer_why_prints_the_derivation() {
         0,
     );
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        text.contains("\n└─ via rdfs9 (subclass membership) [rdfs]\n"),
+        "{text}"
+    );
+    assert!(text.contains("└─ asserted: "), "{text}");
+    assert!(text.contains(" [graph: default]\n"), "{text}");
+    // the listing of earlier releases
+    let o = expect(
+        &[
+            "graph", "reason", "explain", "--store", &db, "--why", why, "--raw",
+        ],
+        0,
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
     assert!(text.contains("derived by rdfs9 (rdfs)"), "{text}");
     assert!(text.contains("asserted in graph default"), "{text}");
     let o = expect(

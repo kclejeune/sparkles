@@ -389,7 +389,7 @@ test('authenticated branch writers can remove supports and open premises on thei
     if (url.pathname.endsWith('/sparql') && (request.postData() ?? '').includes('<urn:Cat>'))
       premiseReads.push(decodeURIComponent(url.pathname));
   });
-  await support.getByRole('button', { name: 'urn:Cat', exact: true }).first().click();
+  await support.getByRole('button', { name: 'Cat', exact: true }).first().click();
   await expect(page).toHaveURL(
     (url) =>
       url.pathname === '/ui/explore' &&

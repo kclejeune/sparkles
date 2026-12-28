@@ -8,7 +8,6 @@ import {
   explainTriple,
   footer,
   graft,
-  how,
   leaves,
   matchesPinnedMaterialization,
   premiseTriples,
@@ -119,21 +118,6 @@ describe('derivation trees (U10 §2.4)', () => {
       ].map(tripleKey),
     );
     expect(leaves(A7).map((d) => d.id)).toEqual([3, 4, 5]);
-  });
-
-  it('says how each node holds: its rule with a gloss, its graph, an axiom or a cut', () => {
-    expect(how(A7)).toBe('derived by rdfs9 (subclass)');
-    expect(how(A7.premises![0])).toBe('derived by rdfs2 (domain)');
-    expect(how(A7.premises![1], () => 'ex:ontology')).toBe('asserted · graph ex:ontology');
-    expect(how({ ...A7, kind: 'ref', premises: undefined })).toBe('derived deeper than shown');
-    expect(how({ ...A7, kind: 'axiom', rule: { name: 'rule@line 13', profile: 'rdfs' } })).toBe(
-      'axiom · rule@line 13',
-    );
-    expect(how({ ...A7, rule: { name: 'cax-sco', profile: 'owl-rl', owl2rl: 'cax-sco' } })).toBe(
-      'derived by cax-sco (subclass)',
-    );
-    expect(how({ ...A7, shared: true })).toBe('derived by rdfs9 (subclass) · as above');
-    expect(how({ ...A7.premises![1], graph: undefined })).toBe('asserted · RDFS schema');
   });
 
   it('puts an expanded ref in place', () => {

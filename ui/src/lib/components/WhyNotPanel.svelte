@@ -4,12 +4,8 @@
   import * as api from '$lib/api';
   import { parseTermText } from '$lib/forms';
   import type { PrefixMap } from '$lib/rdf';
-  import {
-    explainMissing,
-    type WhyNotExplanation,
-    type WhyTriple,
-    type Derivation,
-  } from '$lib/why';
+  import { explainMissing, type WhyNotExplanation, type WhyTriple } from '$lib/why';
+  import ProofTree from './ProofTree.svelte';
   import TermView from './TermView.svelte';
 
   let {
@@ -70,15 +66,6 @@
     <TermView term={t.o} {prefixes} {onopen} /></span
   >
 {/snippet}
-{#snippet node(d: Derivation)}
-  <li>
-    {@render triple(d.triple)}
-    <span class="faint">{d.missing ? 'missing' : (d.rule?.name ?? d.kind)}</span>
-    {#if d.premises?.length}<ul>
-        {#each d.premises as p}{@render node(p)}{/each}
-      </ul>{/if}
-  </li>
-{/snippet}
 <section aria-label="Why not?">
   <details>
     <summary>Why not…?</summary>
@@ -128,7 +115,7 @@
               </p>{/if}
             <details>
               <summary>Verified derivation</summary>
-              <ul>{@render node(h.tree)}</ul>
+              <ProofTree tree={h.tree} {prefixes} {onopen} root />
             </details>
           </details>
         {/each}
