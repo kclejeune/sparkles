@@ -4,8 +4,10 @@
 #[path = "../../examples/common/lubm.rs"]
 mod lubm;
 
+mod compact_sym_trans;
 mod demand_lubm;
 mod demand_reuse;
+mod derived_layer;
 mod diagnostics;
 mod explain;
 mod geosparql;
@@ -21,5 +23,6 @@ mod ql_rewrite;
 mod reasoner;
 mod rule_programs;
 mod shacl_af;
+mod swrl;
 mod w3c_owl_ql;
 mod witnesses;

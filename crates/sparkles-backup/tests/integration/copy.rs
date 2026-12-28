@@ -1,6 +1,4 @@
-mod common;
-
-use common::*;
+use crate::common::*;
 use object_store::{ObjectStoreExt, PutPayload};
 use sparkles_backup::{Code, CopyOptions, layout};
 #[cfg(feature = "fs")]

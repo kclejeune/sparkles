@@ -6,9 +6,11 @@ mod common;
 #[path = "../../examples/shared_entity_replay/mod.rs"]
 mod replay;
 
+mod auto_compaction;
 #[cfg(feature = "reasoning")]
 mod auto_reasoning;
 mod blank_nodes;
+mod bounded_reads;
 mod branch_cache;
 mod catalog;
 #[cfg(feature = "backup")]
@@ -41,7 +43,9 @@ mod forms_paths;
 #[cfg(feature = "shacl")]
 mod forms_skos;
 mod handles;
+mod hierarchical_budget_views;
 mod history_limited;
+mod index_settings;
 mod jobs_control;
 #[cfg(feature = "backup")]
 mod jobs_restore;
@@ -61,12 +65,16 @@ mod ontology_inferred_browse;
 mod overview_deadline;
 mod overview_reports;
 mod parity;
+mod prepared_reads;
+mod progress;
 mod query_defaults;
 mod querybuilder;
+mod search_controls;
 mod shared_entity_profile;
 mod shared_entity_replay;
 #[cfg(feature = "shacl")]
 mod skos_shapes;
+mod snapshot_reports;
 mod valid_time;
 #[cfg(feature = "backup")]
 mod view_backup;

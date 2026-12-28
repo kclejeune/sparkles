@@ -1,5 +1,4 @@
-mod common;
-use common::{Reports, closed_source, make_db, memory_repo};
+use crate::common::{Reports, closed_source, make_db, memory_repo};
 use object_store::ObjectStoreExt;
 use sparkles_backup::{
     CopyOptions, CreateOptions, GcOptions, RestoreOptions, Source, VerifyLevel, VerifyOptions,

@@ -1,5 +1,4 @@
-mod common;
-use common::{make_db, memory_repo};
+use crate::common::{self, make_db, memory_repo};
 use sparkles_backup::{CreateOptions, RestoreOptions, Source};
 use sparkles_core::{history::At, store::Store};
 

@@ -1,6 +1,4 @@
-mod common;
-
-use common::*;
+use crate::common::*;
 use object_store::{ObjectStoreExt, memory::InMemory};
 use sparkles_backup::{Code, FileKind, OpenEnv, Repository, RepositoryOptions, layout};
 use std::sync::Arc;
