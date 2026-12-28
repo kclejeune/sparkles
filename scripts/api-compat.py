@@ -1077,6 +1077,62 @@ def compare_bindings(old, new):
     return diagnostics
 
 
+# The P06 table names type-checked library calls. Several HTTP bindings now
+# share a call, and kind-specific settings and preview calls share one HTTP
+# operation. Keep the projection finite so a new operation still needs review.
+NATIVE_BINDINGS = """
+    addPrefix backupNquads compactDataset createDataset deleteDataset deletePrefix
+    fusekiStats getDataset getDatasetStats getPrefixes getServer getTask gspDelete
+    gspGet gspHead gspPost gspPut listBackupFiles listDatasets listTasks metrics
+    patch patchPost ping putPrefix shacl sparqlQueryGet sparqlQueryPost update
+    upload validateData validateDataPost validateIri validateIriPost validateLangtag
+    validateLangtagPost validateQuery validateQueryPost validateUpdate validateUpdatePost
+""".split()
+SHARED_BINDINGS = {
+    'native' + name[0].upper() + name[1:]: name for name in NATIVE_BINDINGS
+} | {'fusekiBackupDump': 'backupNquads', 'fusekiStatus': 'getServer'}
+COMBINED_CALLS = {
+    'getPrefixes': 'getAllPrefixes',
+    'cherryPick': 'previewCherryPick',
+    'merge': 'previewMerge',
+    'revert': 'previewRevert',
+    'getSettings': (
+        'getAggregateErrors getAssistantSettings getAutoClassification getCompaction '
+        'getCypherSettings getDescribe getEvidenceSettings getGitSyncConfig getHistory '
+        'getJobsSettings getMemorySettings getQueryReasoning getQuota getRdfs '
+        'getReplicationSettings getServiceCache getWriteValidation'
+    ),
+    'putSettings': (
+        'putCypherSettings putGitSyncConfig putJobsSettings setAggregateErrors '
+        'setAutoClassification setAutoReasoning setCompaction setDescribe setHistory '
+        'setQueryReasoning setQuota setRdfs setServiceCache setWriteValidation'
+    ),
+    'resetSettings': (
+        'clearAutoClassification clearAutoReasoning clearQueryReasoning deleteAggregateErrors '
+        'deleteCompaction deleteDescribe deleteQuota deleteRdfs deleteServiceCache '
+        'deleteWriteValidation'
+    ),
+}
+
+
+def http_binding_keys(operations):
+    """Index P06 calls by the 0.1.0 wire IDs, retaining each underlying key."""
+    bindings = {name: {key} for name, key in operations.items()}
+    if 'renameDataset' not in bindings:
+        return bindings
+    for target, source in {**SHARED_BINDINGS, 'updateDataset': 'renameDataset'}.items():
+        if target in bindings or source not in bindings:
+            raise InputError(f'ambiguous or missing parity binding: {source} -> {target}')
+        bindings[target] = bindings[source].copy()
+    del bindings['renameDataset']
+    for target, calls in COMBINED_CALLS.items():
+        for source in calls.split():
+            if target not in bindings or source not in bindings:
+                raise InputError(f'missing parity binding: {source} -> {target}')
+            bindings[target].update(bindings.pop(source))
+    return bindings
+
+
 def compare_core(doc, root=ROOT):
     diagnostics = []
     manifest = 'crates/sparkles-server/Cargo.toml'
@@ -1099,7 +1155,8 @@ def compare_core(doc, root=ROOT):
     operations, keys = parity_keys((root / parity).read_text())
     ids = {op['operationId'] for path in doc['paths'].values()
            for method, op in path.items() if method in METHODS}
-    for identity in ids ^ operations.keys():
+    bindings = http_binding_keys(operations)
+    for identity in ids ^ bindings.keys():
         missing = 'parity.rs' if identity in ids else 'openapi.json'
         diagnostics.append(Diagnostic('rust', identity, '/' + missing, 'missing-operation'))
     for identity, key in old_ops.items():
