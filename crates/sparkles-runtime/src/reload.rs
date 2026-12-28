@@ -17,6 +17,8 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct Generation {
     number: u64,
+    pub(crate) pending_restart_fields: Vec<String>,
+    pub(crate) paths: Option<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)>,
     // The active generation also sees live settings edits. Before replacing
     // any policy the publisher freezes the old set for concurrent readers.
     retired: std::sync::OnceLock<Policies>,
@@ -133,6 +135,8 @@ pub struct Sources {
     pub models: models::ModelArgs,
     pub limits: ratelimit::Sources,
     pub replication: ReplicationCliArgs,
+    pub root: Option<crate::config::Resolver>,
+    pub watched: crate::config_watch::Paths,
 }
 
 pub fn replication(args: &ReplicationCliArgs) -> Result<(ReplicationConfig, Arc<PeerRoster>)> {
@@ -171,11 +175,22 @@ impl Sources {
     fn publish(&self, st: &Arc<AppState>) -> Result<u64> {
         let previous = st.generation.load_full();
         let unchanged = settings::server::unchanged_since_now(st);
+        let root = self
+            .root
+            .as_ref()
+            .map(|resolve| resolve())
+            .transpose()
+            .map_err(|e| rejected("invalid root configuration", e))?;
+        let mut model_args = self.models.clone();
+        let mut rate_sources = self.limits.clone();
+        if let Some(c) = &root {
+            model_args.model_config.clone_from(&c.models);
+            rate_sources.file.clone_from(&c.rate_limits);
+        }
         let (cfg, peers) = replication(&self.replication)
             .map_err(|e| rejected("invalid replication configuration", e))?;
-        let limits = self
-            .limits
-            .load()
+        let limits = rate_sources
+            .load_with(root.as_ref().and_then(|c| c.inline.rate_limits.as_ref()))
             .map_err(|e| rejected("invalid rate limits", e))?;
         let rate =
             match (&st.rate_limit, limits) {
@@ -183,6 +198,10 @@ impl Sources {
                     anyhow::anyhow!("invalid rate limits: policy validation failed")
                 })?),
                 (None, None) => None,
+                (Some(rl), None) if root.is_some() => Some(
+                    rl.prepare_reload(&Default::default())
+                        .map_err(anyhow::Error::msg)?,
+                ),
                 _ => anyhow::bail!("rate limiter topology changed"),
             };
         #[cfg(feature = "auth")]
@@ -205,11 +224,12 @@ impl Sources {
             None => None,
         };
         // Model verification can read large files. Keep serving during that I/O.
-        let models = settings::server::prepare(st, &self.models).map_err(|cause| {
-            let message = format!("model configuration not reloaded due to {cause}");
-            st.settings.models_reloaded(Err(message.clone()));
-            anyhow::anyhow!(message)
-        })?;
+        let models =
+            settings::server::prepare(st, &model_args, root.as_ref()).map_err(|cause| {
+                let message = format!("model configuration not reloaded due to {cause}");
+                st.settings.models_reloaded(Err(message.clone()));
+                anyhow::anyhow!(message)
+            })?;
         // Serialize publishers and runtime edits, but keep request entry open
         // during durable replication transitions and registry validation.
         let lock = st.settings.write_lock("", &settings::server::MODELS);
@@ -228,7 +248,11 @@ impl Sources {
             if let Some(a) = &st.auth {
                 a.run_hook(|hooks| &mut hooks.before_reload);
             }
-            let declarations = st.settings.declaration_update();
+            let declarations = if root.is_some() {
+                Some(st.settings.root_update())
+            } else {
+                st.settings.declaration_update()
+            };
             // Dropping an authority update advances the epoch even on error.
             // Reserve the checked names first, leaving both maps readable
             // until authority is exclusive. Publication can no longer fail.
@@ -261,10 +285,17 @@ impl Sources {
                 apply();
             }
             models(declarations.as_ref());
-            st.generation.store(Arc::new(Generation {
+            let mut generation = Generation {
                 number: published,
                 ..Default::default()
-            }));
+            };
+            if let Some(c) = root {
+                st.resources.set_declared(c.inline.sources);
+                generation.pending_restart_fields = c.pending_restart_fields;
+                generation.paths = Some((c.settings, c.models));
+                self.watched.replace(c.files);
+            }
+            st.generation.store(Arc::new(generation));
             #[cfg(feature = "auth")]
             drop(update);
             drop(declarations);

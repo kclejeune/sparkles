@@ -358,6 +358,8 @@ pub struct Declared {
     /// the declared layers of the server-wide kinds that the settings file holds
     /// (`server.notifications`), by kind
     server_values: BTreeMap<&'static str, Value>,
+    /// Source connection metadata, separate from SQLite mapping connections.
+    pub source_connections: BTreeMap<String, connections::SourceConnection>,
 }
 
 /// The names that `server.locked` may start with: the server-wide kinds and the
@@ -369,6 +371,10 @@ impl Declared {
     /// object it declares, for `defaults` alone and for each dataset.
     pub fn parse(text: &str, providers: Providers) -> Result<Declared, String> {
         let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        Self::from_value(v, providers)
+    }
+
+    fn from_value(v: Value, providers: Providers) -> Result<Declared, String> {
         if let Some(f) = forbidden_member(&without_prefixes(&v)) {
             return Err(format!(
                 "{f} is not allowed: providers are defined in the server's model configuration only"
@@ -1024,9 +1030,7 @@ fn now() -> String {
 
 /// Read and check a settings file.
 pub fn read_file(path: &Path, providers: Providers) -> anyhow::Result<Declared> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    Declared::parse(&text, providers)
+    Declared::from_value(crate::config::read_value(path)?, providers)
         .map_err(|e| anyhow::anyhow!("settings file {}: {e}", path.display()))
 }
 
@@ -1116,6 +1120,10 @@ impl Settings {
         let new = layer(ds.dataset.query_reasoning());
         log::record(st, ds, QUERY_REASONING, &old, &new, author);
         Ok(true)
+    }
+
+    pub(crate) fn root_update(&self) -> DeclarationUpdate<'_> {
+        self.declaration_guard.write()
     }
 
     pub(crate) fn declaration_update(&self) -> Option<DeclarationUpdate<'_>> {
@@ -1216,11 +1224,17 @@ impl Settings {
             })
         };
         let mut out = file(&self.file, &self.status.lock());
+        let generation = st.generation.load();
+        out["pendingRestartFields"] = json!(generation.pending_restart_fields);
         out["declared"] = d.dataset_names().cloned().collect::<Vec<_>>().into();
         out["unmatched"] = unmatched.into();
         out["kinds"] = KINDS.map(|k| k.name).to_vec().into();
         out["serverKinds"] = SERVER_KINDS.map(|k| k.name).to_vec().into();
         out["models"] = file(&self.models_file, &self.models_status.lock());
+        if let Some((settings, models)) = &generation.paths {
+            out["path"] = json!(settings);
+            out["models"]["path"] = json!(models);
+        }
         out
     }
 }

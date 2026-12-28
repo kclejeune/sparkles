@@ -1,7 +1,5 @@
-//! `sparkles config import SOURCE` and `sparkles config check SOURCE`: another
-//! server's configuration converted into Sparkles settings. Fuseki is the only source,
-//! and its conversion lives in `fuseki_config` (spec G08).
-
+//! Validate and inspect the serve plan, or import an Apache Jena Fuseki deployment.
+use super::serve::{ServeArgs, plan};
 use crate::fuseki_config::{self, UserSource};
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
@@ -36,6 +34,10 @@ enum ConfigCmd {
         /// The kind of configuration to read
         #[arg(value_enum)]
         source: Source,
+        /// Fuseki configuration files (config.ttl and service files), or Fuseki base
+        /// directories holding config.ttl, configuration/ and shiro.ini
+        #[arg(required = true, value_name = "PATH")]
+        inputs: Vec<PathBuf>,
         #[command(flatten)]
         input: Input,
         /// Directory to write serve.sh, load.sh, auth.toml, the dataset settings and
@@ -49,24 +51,36 @@ enum ConfigCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Report what `config import` would convert, without writing anything (the same
-    /// as `config import --check`, with the same exit statuses)
+    /// Validate the configuration, or report what an import would convert.
     Check {
-        /// The kind of configuration to read
-        #[arg(value_enum)]
-        source: Source,
+        #[arg(value_enum, requires = "inputs")]
+        source: Option<Source>,
+        /// Fuseki configuration files (config.ttl and service files), or Fuseki base
+        /// directories holding config.ttl, configuration/ and shiro.ini
+        #[arg(requires = "source", value_name = "PATH")]
+        inputs: Vec<PathBuf>,
         #[command(flatten)]
         input: Input,
+        /// Skip filesystem checks outside the configuration documents.
+        #[arg(long, conflicts_with = "source")]
+        no_preflight: bool,
+        #[command(flatten)]
+        serve: Box<ServeArgs>,
     },
+    /// Print the resolved configuration with the source of each field.
+    Show {
+        #[arg(long, required = true)]
+        effective: bool,
+        #[command(flatten)]
+        serve: Box<ServeArgs>,
+    },
+    /// Print the JSON Schema for this build.
+    Schema,
 }
 
 /// The configuration, its users and the report format.
 #[derive(Args)]
 struct Input {
-    /// Fuseki configuration files (config.ttl and service files), or Fuseki base
-    /// directories holding config.ttl, configuration/ and shiro.ini
-    #[arg(required = true, value_name = "PATH")]
-    inputs: Vec<PathBuf>,
     /// Shiro's shiro.ini with the users and URL rules (default: a shiro.ini next to the
     /// configuration)
     #[arg(long, value_name = "FILE", conflicts_with = "passwd")]
@@ -79,22 +93,58 @@ struct Input {
     format: String,
 }
 
-/// `sparkles config …`
-pub fn run(args: ConfigArgs) -> Result<()> {
-    let (source, input, out) = match args.cmd {
+/// Run before telemetry or store setup, just like serve --dry-run.
+pub(crate) fn inspect(mut cli: crate::Cli, m: &clap::ArgMatches) -> Result<()> {
+    let crate::Cmd::Config(args) = cli.cmd else {
+        unreachable!()
+    };
+    let (serve, no_preflight, show) = match args.cmd {
+        ConfigCmd::Schema => {
+            println!("{}", serde_json::to_string_pretty(&plan::schema())?);
+            return Ok(());
+        }
+        ConfigCmd::Check {
+            source: None,
+            serve,
+            no_preflight,
+            ..
+        } => (serve, no_preflight, false),
+        ConfigCmd::Show { serve, .. } => (serve, false, true),
+        _ => return run(args),
+    };
+    cli.cmd = crate::Cmd::Serve(serve);
+    let output = plan::compile(&mut cli, m, no_preflight, false)?;
+    if show {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan::effective(output))?
+        );
+    }
+    Ok(())
+}
+
+fn run(args: ConfigArgs) -> Result<()> {
+    let (source, inputs, input, out) = match args.cmd {
         ConfigCmd::Commands { format } => return crate::cli::discovery::run(format == "jsonl"),
         ConfigCmd::Import {
             source,
+            inputs,
             input,
             out,
             check,
             force,
-        } => (source, input, (!check).then_some((out, force))),
-        ConfigCmd::Check { source, input } => (source, input, None),
+        } => (source, inputs, input, (!check).then_some((out, force))),
+        ConfigCmd::Check {
+            source: Some(source),
+            inputs,
+            input,
+            ..
+        } => (source, inputs, input, None),
+        _ => unreachable!(),
     };
     match source {
         Source::Fuseki => fuseki_config::import(
-            &input.inputs,
+            &inputs,
             &UserSource {
                 shiro: input.shiro,
                 passwd: input.passwd,

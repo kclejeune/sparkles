@@ -2,23 +2,38 @@
 use super::*;
 use anyhow::ensure;
 use clap::parser::ValueSource;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sparkles_runtime::config::{Candidate, Documents, Domain, Provenance, Registry, Resolver};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Deployment {
+    #[schemars(range(min = 1, max = 1))]
     version: u32,
+    #[serde(rename = "$schema")]
+    _schema: Option<String>,
+    #[serde(default, rename = "include")]
+    _include: Vec<PathBuf>,
+    settings: Option<Input>,
+    models: Option<Input>,
+    rate_limits: Option<Input>,
+    connections: Option<Input>,
+    sources: Option<Input>,
+    auth: Option<PathBuf>,
+    backup: Option<PathBuf>,
+    replication: Option<PathBuf>,
     #[serde(default)]
     server: Server,
     #[serde(default)]
     datasets: Vec<Dataset>,
     #[serde(default)]
-    locked: BTreeSet<String>,
+    pinned: BTreeSet<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(JsonSchema, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Server {
     data: Option<PathBuf>,
@@ -108,7 +123,7 @@ struct Server {
     fuseki_config: Option<PathBuf>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy, PartialEq)]
+#[derive(JsonSchema, Deserialize, Serialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase")]
 enum Readiness {
     Degraded,
@@ -116,7 +131,7 @@ enum Readiness {
     RequireAll,
 }
 
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dataset {
     name: String,
@@ -126,19 +141,95 @@ struct Dataset {
     guard: Option<Setting>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(JsonSchema, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Storage {
     Memory,
     Persistent(PathBuf),
+    #[schemars(skip)]
     Registered,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(JsonSchema, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Setting {
     Default,
     File(PathBuf),
+}
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(untagged)]
+enum Input {
+    File(PathBuf),
+    Inline(serde_json::Map<String, Value>),
+}
+
+pub(crate) fn schema() -> Value {
+    let mut schema = json!(schemars::schema_for!(Deployment));
+    schema["title"] = json!("Sparkles configuration");
+    // The three settings parsers use dynamic maps. Keep their section
+    // boundaries closed and derive the typed policy and connection forms.
+    let object = json!({"type":"object"});
+    let mut rate = json!(schemars::schema_for!(ratelimit::Config));
+    let mut connection = json!(schemars::schema_for!(
+        settings::connections::SourceConnection
+    ));
+    let mut sources = json!(schemars::schema_for!(resources::CatalogFile));
+    sources["properties"]["format"] = json!({"type":"integer","minimum":1,"maximum":4});
+    sources["additionalProperties"] = json!(false);
+    for record in ["Resource", "Version"] {
+        sources["$defs"][record]["additionalProperties"] = json!(false);
+    }
+    for child in [&mut rate, &mut connection, &mut sources] {
+        let fields = child.as_object_mut().unwrap();
+        fields.remove("$schema");
+        if let Some(Value::Object(defs)) = fields.remove("$defs") {
+            schema["$defs"].as_object_mut().unwrap().extend(defs);
+        }
+    }
+    let sqlite = json!({"type":"object","properties":{"kind":{"const":"sqlite"},"path":{"type":"string"},"jdbcDsn":{"type":"string"}},"required":["kind","path"],"additionalProperties":false});
+    let named = json!({"type":"object","additionalProperties":{"oneOf":[sqlite,connection]}});
+    let locks = json!({"type":"array","items":{"type":"string"}});
+    let settings_server = json!({
+        "type":"object", "additionalProperties":false,
+        "properties":{
+            "locked":locks,
+            "notifications":object,
+            "connections":{
+                "type":"object", "additionalProperties":false,
+                "properties":{"connections":{"type":"object","additionalProperties":sqlite}}
+            }
+        }
+    });
+    let mut entry = json!({"locked":locks});
+    for kind in settings::KINDS {
+        entry[kind.name] = object.clone();
+    }
+    let entry = json!({"type":"object","properties":entry,"additionalProperties":false});
+    for (name, inline) in [
+        (
+            "settings",
+            json!({"type":"object","properties":{"defaults":entry,"datasets":{"type":"object","additionalProperties":entry},"server":settings_server},"additionalProperties":false}),
+        ),
+        (
+            "models",
+            json!({"type":"object","properties":{"providers":object,"roles":object,"routing":object},"additionalProperties":false}),
+        ),
+        ("rateLimits", rate),
+        (
+            "connections",
+            json!({"type":"object","properties":{"format":{"const":1},"connections":named},"additionalProperties":false}),
+        ),
+        ("sources", sources),
+    ] {
+        schema["properties"][name] = json!({"oneOf":[{"type":"string","minLength":1},inline]});
+    }
+    for name in ["auth", "backup", "replication"] {
+        schema["properties"][name] = json!({"type":"string","minLength":1});
+    }
+    schema["properties"]["$schema"] = json!({"type":"string"});
+    schema["$defs"].as_object_mut().unwrap().remove("Input");
+    schema
 }
 
 impl Setting {
@@ -183,13 +274,16 @@ fn readiness(args: &ServeArgs) -> Result<Readiness> {
 
 // Canonicalize existing path components without creating a database. A path
 // below a missing directory may still alias another through a symlink or "..".
-fn database_key(path: &str) -> Result<PathBuf> {
+fn database_key(path: &str, no_preflight: bool) -> Result<PathBuf> {
     let mut key = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         if part == std::path::Component::ParentDir {
             key.pop();
         } else {
             key.push(part);
+            if no_preflight {
+                continue;
+            }
             match std::fs::canonicalize(&key) {
                 Ok(target) => key = target,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -203,6 +297,7 @@ fn database_key(path: &str) -> Result<PathBuf> {
 fn datasets(
     a: &ServeArgs,
     converted: Option<&fuseki_config::Prepared>,
+    no_preflight: bool,
 ) -> Result<BTreeMap<String, PlannedDataset>> {
     let mut datasets = BTreeMap::new();
     let mut paths = BTreeSet::new();
@@ -223,7 +318,7 @@ fn datasets(
     for spec in &a.loc {
         let (name, path) = spec.split_once('=').context("--loc expects NAME=PATH")?;
         ensure!(!path.is_empty(), "empty database path");
-        let key = database_key(path)?;
+        let key = database_key(path, no_preflight)?;
         ensure!(paths.insert(key), "multiple writers for one database");
         insert(name, Storage::Persistent(path.into()))?;
     }
@@ -258,19 +353,21 @@ fn datasets(
                             None => Ok(serde_json::from_slice(&std::fs::read(&path)?)?),
                         }
                     };
-                    match kind {
-                        "text" => {
-                            serde_json::from_value::<settings::index::TextInput>(read()?)?
-                                .into_config()?;
+                    if !no_preflight {
+                        match kind {
+                            "text" => {
+                                serde_json::from_value::<settings::index::TextInput>(read()?)?
+                                    .into_config()?;
+                            }
+                            "geo" => {
+                                serde_json::from_value::<sparkles::geo::GeoConfig>(read()?)?
+                                    .validate()?;
+                            }
+                            #[cfg(any(feature = "shacl", feature = "shex"))]
+                            _ => write_validation::check_file(&path)?,
+                            #[cfg(not(any(feature = "shacl", feature = "shex")))]
+                            _ => bail!("validation disabled in this build"),
                         }
-                        "geo" => {
-                            serde_json::from_value::<sparkles::geo::GeoConfig>(read()?)?
-                                .validate()?;
-                        }
-                        #[cfg(any(feature = "shacl", feature = "shex"))]
-                        _ => write_validation::check_file(&path)?,
-                        #[cfg(not(any(feature = "shacl", feature = "shex")))]
-                        _ => bail!("validation disabled in this build"),
                     }
                     Setting::File(path)
                 }
@@ -341,7 +438,7 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
         auth: a.auth_config.is_some(),
     };
     limits
-        .load()
+        .load_with(a.inline.rate_limits.as_ref())
         .map_err(|_| anyhow::anyhow!("invalid rate limit configuration"))?;
     let replication = replication::config::ReplicationCliArgs {
         replica_of: a.replica_of.clone(),
@@ -357,11 +454,15 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
     sparkles_runtime::reload::replication(&replication)
         .map_err(|_| anyhow::anyhow!("invalid replication configuration"))?;
     let outbound = a.outbound.policy()?;
-    let model =
-        settings::server::preview(&a.data, a.settings.as_deref(), &a.models, outbound.clone())
-            .map_err(|_| {
-                anyhow::anyhow!("invalid settings, model configuration or secret reference")
-            })?;
+    let model = settings::server::preview_with(
+        &a.data,
+        a.settings.as_deref(),
+        &a.models,
+        outbound.clone(),
+        &a.inline,
+        false,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid settings, model configuration or secret reference"))?;
     if let Some(m) = &model {
         model_store::LocalModels::new(
             a.model_store
@@ -393,43 +494,175 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
 
 /// Resolve once before initializing telemetry, opening a store or generating files.
 /// Clap retains the distinction between a default and an explicit equal value.
-pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Value> {
+pub(crate) fn compile(
+    cli: &mut crate::Cli,
+    m: &clap::ArgMatches,
+    no_preflight: bool,
+    reloading: bool,
+) -> Result<Value> {
     let crate::Cmd::Serve(a) = &mut cli.cmd else {
-        unreachable!("deployment plans apply only to serve")
+        unreachable!()
     };
-    let deployment = match &a.deployment {
-        Some(path) => serde_json::from_slice::<Deployment>(&std::fs::read(path)?).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid deployment at line {}, column {}",
-                e.line(),
-                e.column()
-            )
-        })?,
-        None => Deployment {
-            version: 1,
-            server: Server::default(),
-            datasets: vec![],
-            locked: Default::default(),
-        },
-    };
-    ensure!(
-        deployment.version == 1,
-        "unsupported deployment version {}",
-        deployment.version
-    );
+    if a.config.is_empty()
+        && let Some(path) = std::env::var_os("SPARKLES_DEPLOYMENT")
+    {
+        a.config.push(path.into());
+    }
+    let docs = Documents::read(&a.config)?;
+    for key in [
+        "settings",
+        "models",
+        "connections",
+        "sources",
+        "rateLimits",
+        "auth",
+        "backup",
+        "replication",
+    ] {
+        if let Some(v) = docs.fields.get(key) {
+            ensure!(
+                !v.is_null() && v.as_str() != Some(""),
+                "invalid {key} section"
+            );
+        }
+    }
+    a.config_files = docs.files;
+    let deployment: Deployment = serde_json::from_value(Value::Object(docs.fields))
+        .context("invalid deployment configuration")?;
+    ensure!(deployment.version == 1, "unsupported deployment version");
     let mut provenance = BTreeMap::new();
-    let mut locked = deployment.locked.clone();
-    let s = deployment.server;
-    let source = |key: &str| match m.value_source(key) {
-        Some(ValueSource::CommandLine) => Some("flag"),
-        Some(ValueSource::EnvVariable) => Some("environment"),
-        _ => None,
+    let mut pinned = deployment.pinned.clone();
+    let mut s = deployment.server;
+    let mut origins = BTreeMap::new();
+    let mut extra = BTreeMap::new();
+    for (root, legacy) in [
+        ("auth", "authConfig"),
+        ("backup", "backupConfig"),
+        ("replication", "replicationConfig"),
+        ("models", "modelConfig"),
+        ("rateLimits", "rateLimitConfig"),
+    ] {
+        if pinned.remove(root) {
+            ensure!(pinned.insert(legacy.to_owned()), "duplicate pin for {root}");
+        }
+    }
+    for (name, input) in [
+        ("connections", deployment.connections),
+        ("sources", deployment.sources),
+    ] {
+        let Some(input) = input else { continue };
+        let value = match input {
+            Input::File(path) => {
+                ensure!(!path.as_os_str().is_empty(), "empty {name} reference");
+                a.config_files.push(path.clone());
+                extra.insert(name, json!(path));
+                if no_preflight {
+                    continue;
+                }
+                sparkles_runtime::config::read_value(&path)?
+            }
+            Input::Inline(obj) => {
+                let value = Value::Object(obj);
+                extra.insert(name, value.clone());
+                value
+            }
+        };
+        if name == "connections" {
+            a.inline.connections = Some(value);
+        } else {
+            a.inline.sources = Some(resources::Resources::configured(value)?);
+        }
+    }
+    for (domain, key, file, slot) in [
+        ("auth", "authConfig", deployment.auth, &mut s.auth_config),
+        (
+            "backup",
+            "backupConfig",
+            deployment.backup,
+            &mut s.backup_config,
+        ),
+        (
+            "replication",
+            "replicationConfig",
+            deployment.replication,
+            &mut s.replication_config,
+        ),
+    ] {
+        if let Some(path) = file {
+            ensure!(slot.is_none(), "conflicting {domain} and server.{key}");
+            *slot = Some(path);
+            origins.insert(key, domain);
+        }
+    }
+    for (domain, key, id, input, file, inline) in [
+        (
+            "settings",
+            "settings",
+            "settings",
+            deployment.settings,
+            &mut s.settings,
+            &mut a.inline.settings,
+        ),
+        (
+            "models",
+            "modelConfig",
+            "model_config",
+            deployment.models,
+            &mut s.model_config,
+            &mut a.inline.models,
+        ),
+        (
+            "rateLimits",
+            "rateLimitConfig",
+            "rate_limit_config",
+            deployment.rate_limits,
+            &mut s.rate_limit_config,
+            &mut a.inline.rate_limits,
+        ),
+    ] {
+        if let Some(input) = input {
+            ensure!(file.is_none(), "conflicting {domain} and server.{key}");
+            origins.insert(key, domain);
+            match input {
+                Input::File(path) => *file = Some(path),
+                Input::Inline(obj) => {
+                    let explicit = matches!(
+                        m.value_source(id),
+                        Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+                    );
+                    ensure!(
+                        !pinned.remove(key) || !explicit,
+                        "pinned setting {key} conflicts with override"
+                    );
+                    if !explicit {
+                        *inline = Some(Value::Object(obj));
+                    }
+                }
+            }
+        }
+    }
+    let origin = |domain: &str| docs.origins.get(domain).cloned().map(Provenance::Config);
+    let command = crate::cli::command();
+    let serve = command.find_subcommand("serve").unwrap();
+    let source = |key: &str| {
+        let which = m.value_source(key)?;
+        if which == ValueSource::DefaultValue {
+            return None;
+        }
+        let arg = serve.get_arguments().find(|a| a.get_id() == key)?;
+        match which {
+            ValueSource::CommandLine => Some(Provenance::Cli(format!("--{}", arg.get_long()?))),
+            ValueSource::EnvVariable => Some(Provenance::Env(
+                arg.get_env()?.to_string_lossy().into_owned(),
+            )),
+            _ => None,
+        }
     };
     macro_rules! layer {
         ($key:literal,$id:expr,$slot:expr,$declared:expr) => {{
             let v = $declared;
-            let lock = locked.remove($key);
-            ensure!(!lock || v.is_some(), "locked setting {} has no value", $key);
+            let lock = pinned.remove($key);
+            ensure!(!lock || v.is_some(), "pinned setting {} has no value", $key);
             let explicit = source($id);
             if let Some(value) = v {
                 if explicit.is_none() {
@@ -437,13 +670,23 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
                 } else {
                     ensure!(
                         !lock || $slot == value,
-                        "locked setting {} conflicts with override",
+                        "pinned setting {} conflicts with override",
                         $key
                     );
                 }
-                provenance.insert($key, explicit.unwrap_or("deployment"));
+                provenance.insert(
+                    $key,
+                    explicit
+                        .or_else(|| origin(origins.get($key).copied().unwrap_or("server")))
+                        .unwrap(),
+                );
             } else {
-                provenance.insert($key, explicit.unwrap_or("default"));
+                provenance.insert(
+                    $key,
+                    explicit
+                        .or_else(|| origins.get($key).and_then(|name| origin(name)))
+                        .unwrap_or(Provenance::Default),
+                );
             }
         }};
     }
@@ -666,13 +909,18 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     layer!("readiness", ready_id, ready, s.readiness);
     a.ready_ignore_failed = ready == Readiness::IgnoreFailed;
     a.require_all_datasets = ready == Readiness::RequireAll;
-    ensure!(locked.is_empty(), "unrecognized deployment lock");
+    ensure!(pinned.is_empty(), "unrecognized deployment pin");
     let mut dataset_sources = BTreeMap::new();
-    for spec in a.mem.iter().chain(&a.loc) {
-        dataset_sources.insert(startup::step_dataset(spec).to_owned(), "flag");
+    for (flag, specs) in [("--mem", &a.mem), ("--loc", &a.loc)] {
+        for spec in specs {
+            dataset_sources.insert(
+                startup::step_dataset(spec).to_owned(),
+                Provenance::Cli(flag.into()),
+            );
+        }
     }
     for ds in deployment.datasets {
-        dataset_sources.insert(ds.name.clone(), "deployment");
+        dataset_sources.insert(ds.name.clone(), origin("datasets").unwrap());
         ensure!(state::valid_name(&ds.name), "invalid deployment dataset");
         match ds.storage {
             Storage::Memory => a.mem.push(ds.name.clone()),
@@ -692,10 +940,10 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         }
     }
     let mut generated_auth = false;
-    if let Some(path) = &a.fuseki_config {
+    if !no_preflight && let Some(path) = &a.fuseki_config {
         let converted = fuseki_config::prepare_serve(path, &a.data, a.auth_config.is_some())?;
         for ds in &converted.plan.datasets {
-            dataset_sources.insert(ds.name.clone(), "fuseki");
+            dataset_sources.insert(ds.name.clone(), Provenance::Config(path.clone()));
         }
         let f = &converted.additions;
         a.mem.extend_from_slice(&f.mem);
@@ -705,24 +953,24 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         a.rdfs.extend_from_slice(&f.rdfs);
         if a.timeout.is_none() && f.timeout.is_some() {
             a.timeout = f.timeout;
-            provenance.insert("timeout", "fuseki");
+            provenance.insert("timeout", Provenance::Config(path.clone()));
         }
         if a.update_timeout.is_none() && f.update_timeout.is_some() {
             a.update_timeout = f.update_timeout;
-            provenance.insert("updateTimeout", "fuseki");
+            provenance.insert("updateTimeout", Provenance::Config(path.clone()));
         }
         if f.read_only && !a.read_only {
             ensure!(
-                !deployment.locked.contains("readOnly"),
-                "Fuseki conflicts with locked readOnly"
+                !deployment.pinned.contains("readOnly"),
+                "Fuseki conflicts with pinned readOnly"
             );
             a.read_only = true;
-            provenance.insert("readOnly", "fuseki");
+            provenance.insert("readOnly", Provenance::Config(path.clone()));
         }
         if f.auth_config.is_some() {
             generated_auth = true;
             a.auth_config = f.auth_config.clone();
-            provenance.insert("authConfig", "fuseki");
+            provenance.insert("authConfig", Provenance::Config(path.clone()));
         }
         a.prepared = Some(converted);
     }
@@ -734,7 +982,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     let crate::Cmd::Serve(a) = &cli.cmd else {
         unreachable!()
     };
-    let datasets = datasets(a, a.prepared.as_ref())?;
+    let datasets = datasets(a, a.prepared.as_ref(), no_preflight)?;
     ensure!(!a.host.is_empty(), "empty host");
     exposure::check(
         &a.host,
@@ -783,7 +1031,9 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     {
         ensure!(n <= u64::MAX >> 20, "memory limit overflows");
     }
-    a.tls.open()?;
+    if !no_preflight {
+        a.tls.open()?;
+    }
     ensure!(
         a.cors_origin.iter().all(|s| exposure::valid_origin(s)),
         "invalid CORS origin"
@@ -799,28 +1049,67 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     if let Some(url) = &a.map_style_url {
         ui::map_style_origin(url)?;
     }
-    crate::tools::jsonld::local_documents(&a.jsonld_context)?;
+    if !no_preflight {
+        crate::tools::jsonld::local_documents(&a.jsonld_context)?;
+    }
     #[cfg(feature = "fmt")]
     ensure!(a.format_timeout > 0., "--format-timeout must be positive");
     ensure!(a.view_pass_timeout > 0., "invalid --view-pass-timeout");
     // Declared prefixes count against the resolved limit during preview and
     // every later settings reload, including when a deployment overrides it.
-    settings::prefixes::set_max(store.max_prefixes);
-    let files = validate_files(a, generated_auth)?;
+    if !reloading {
+        settings::prefixes::set_max(store.max_prefixes);
+    }
+    let mut files = if no_preflight {
+        settings::server::preview_with(
+            &a.data,
+            a.settings.as_deref(),
+            &a.models,
+            a.outbound.policy()?,
+            &a.inline,
+            true,
+        )
+        .map_err(|_| anyhow::anyhow!("invalid inline settings or models"))?;
+        ratelimit::Sources {
+            flags: a.rate_limit.clone(),
+            trusted_proxies: a.rate_limit_trusted_proxy.clone(),
+            trusted_proxy_header: a.rate_limit_trusted_proxy_header.clone(),
+            auth: a.auth_config.is_some(),
+            file: None,
+        }
+        .load_with(a.inline.rate_limits.as_ref())?;
+        Vec::new()
+    } else {
+        validate_files(a, generated_auth)?
+    };
+    files.extend(a.config_files.iter().cloned());
     let watch = watch_config_enabled(a.watch_config, !a.reloadable_files().is_empty());
-    let caches = server_memory::cache_sizes(&flags);
-    let derived_tables = server_memory::derived_table_cache_bytes(&flags);
-    let pool = server_memory::pool_capacity(
-        a.total_query_memory_mb,
-        flags.memory_profile,
-        &caches,
-        derived_tables,
-    );
+    let available = if no_preflight {
+        None
+    } else {
+        server_memory::available_memory()
+    };
+    let caches = server_memory::cache_sizes_for(&flags, available);
+    let derived_tables = server_memory::derived_table_cache_bytes_for(&flags, available);
+    // Without a host budget, check retained-size overflow and explicit work
+    // sizes without probing cgroups or making up a deployment capacity.
+    let pool = if no_preflight && a.total_query_memory_mb.is_none() {
+        Some(0)
+    } else {
+        server_memory::pool_capacity(
+            a.total_query_memory_mb,
+            flags.memory_profile,
+            &caches,
+            derived_tables,
+        )
+    };
     if let Some(work) = pool {
         let vector_mb = store
             .vector_memory_mb
-            .unwrap_or_else(server_memory::default_vector_memory_mb);
-        let geo_mb = a.geo_mb.unwrap_or_else(server_memory::default_geo_mb);
+            .unwrap_or_else(|| server_memory::default_vector_memory_mb_for(available));
+        let geo_mb = a
+            .geo_mb
+            .unwrap_or_else(|| server_memory::default_geo_mb_for(available));
         let retained = server_memory::checked_retained_capacity(
             &caches,
             derived_tables,
@@ -875,22 +1164,174 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         "server": {
             "host": a.host, "port": a.port, "data": a.data, "unixSocket": a.unix_socket,
             "metricsAddr": a.metrics_addr, "boltBind": bolt_bind, "readOnly": a.read_only, "timeout": a.timeout.unwrap_or(60.),
+            "queryMemoryMb":a.query_memory_mb,"totalQueryMemoryMb":a.total_query_memory_mb,
             "shutdownGrace": a.shutdown_grace, "watchConfig": watch, "readiness": ready,
             "allowOpenNetwork": a.allow_open_network, "auth": a.auth_config.is_some(),
         },
         "datasets": datasets, "datasetSources": dataset_sources, "files": files, "references": references,
         "secretReferences": vec!["<redacted>"; secrets],
-        "provenance": provenance, "locked": deployment.locked,
+        "settings": a.inline.settings, "models":a.inline.models, "rateLimits":a.inline.rate_limits,
+        "provenance": provenance, "pinned": deployment.pinned,
         "memory": {
             "overrides": overrides,
-            "queryMemoryMb": server_memory::query_memory_mb(a.query_memory_mb, flags.memory_profile, pool),
+            "queryMemoryMb": server_memory::query_memory_bytes_for(
+                a.query_memory_mb, flags.memory_profile, pool, available
+            ).map_or(0, |bytes| bytes >> 20),
             "poolBytes": pool, "blockCacheBytes": caches.blocks, "resultCacheBytes": caches.results
         },
         "skipped": ["bind listeners", "acquire catalog and store locks", "open registered datasets",
             "validate stored data", "resolve runtime secrets"]
     });
     plan["server"].as_object_mut().unwrap().extend(limits);
+    for (name, key) in [
+        ("settings", "settings"),
+        ("models", "modelConfig"),
+        ("rateLimits", "rateLimitConfig"),
+        ("auth", "authConfig"),
+        ("backup", "backupConfig"),
+        ("replication", "replicationConfig"),
+    ] {
+        if let Some(path) = plan["references"].get(key) {
+            plan[name] = path.clone();
+        }
+        if let Some(src) = plan["provenance"].get(key).cloned() {
+            plan["provenance"][name] = src;
+        }
+    }
+    for (name, value) in extra {
+        plan[name] = value;
+    }
+    for name in ["connections", "sources", "datasets", "pinned"] {
+        provenance.insert(name, origin(name).unwrap_or(Provenance::Default));
+        plan["provenance"][name] = json!(provenance[name]);
+    }
+    for (key, id) in [
+        ("unixSocket", "unix_socket"),
+        ("metricsAddr", "metrics_addr"),
+        ("allowOpenNetwork", "allow_open_network"),
+        #[cfg(feature = "bolt")]
+        ("boltBind", "bolt_bind"),
+    ] {
+        plan["provenance"][key] = json!(source(id).unwrap_or(Provenance::Default));
+    }
+    let mut registry = Registry::default();
+    for (name, domain) in Domain::SECTIONS {
+        if docs.origins.contains_key(name)
+            || (domain != Domain::Server && domain != Domain::Datasets && !plan[name].is_null())
+        {
+            registry.declare(domain);
+        }
+    }
+    plan["owners"] = json!(registry.owners());
     Ok(plan)
+}
+
+/// Retain the flat server keys of the dry-run contract and qualify the
+/// individual members of compound declarations in the inspection command.
+pub(crate) fn effective(mut plan: Value) -> Value {
+    fn leaves(path: &str, value: &Value, source: &Value, out: &mut Value) {
+        match value {
+            Value::Object(fields) if !fields.is_empty() => {
+                for (key, v) in fields {
+                    leaves(&format!("{path}.{key}"), v, source, out);
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                for (i, v) in items.iter().enumerate() {
+                    leaves(&format!("{path}[{i}]"), v, source, out);
+                }
+            }
+            _ => out[path] = source.clone(),
+        }
+    }
+    let mut provenance = plan["provenance"].take();
+    for (key, _) in Domain::SECTIONS {
+        if key == "server" {
+            for (field, v) in plan[key].as_object().unwrap() {
+                let name = if field == "auth" { "authConfig" } else { field };
+                let src = provenance.get(name).cloned().unwrap_or(json!("default"));
+                leaves(&format!("server.{field}"), v, &src, &mut provenance);
+            }
+        } else if key == "datasets" {
+            for (dataset, v) in plan[key].as_object().unwrap() {
+                let src = plan["datasetSources"]
+                    .get(dataset)
+                    .cloned()
+                    .unwrap_or(json!("default"));
+                leaves(&format!("datasets.{dataset}"), v, &src, &mut provenance);
+            }
+        } else if let Some(v) = plan.get(key) {
+            let src = provenance[key].clone();
+            leaves(key, v, &src, &mut provenance);
+        }
+    }
+    plan["provenance"] = provenance;
+    plan
+}
+
+// Compare against the running process, never against the last edited file.
+// Mutable declarations and file membership are staged by reload::Sources.
+fn startup(plan: &Value) -> BTreeMap<String, Value> {
+    let mut fields = BTreeMap::new();
+    for (name, v) in plan["server"].as_object().unwrap() {
+        fields.insert(format!("server.{name}"), v.clone());
+    }
+    for key in ["datasets", "pinned", "auth", "backup", "replication"] {
+        fields.insert(key.into(), plan[key].clone());
+    }
+    for key in ["segmentTierConfig", "fusekiConfig"] {
+        fields.insert(format!("server.{key}"), plan["references"][key].clone());
+    }
+    fields
+}
+
+pub(crate) fn resolver(matches: clap::ArgMatches, plan: &Value, args: &ServeArgs) -> Resolver {
+    use clap::FromArgMatches;
+    let initial = startup(plan);
+    let roots = args.config.clone();
+    let fixed = [
+        args.auth_config.clone(),
+        args.replication_config.clone(),
+        args.peer_roster_file.clone(),
+        #[cfg(feature = "backup")]
+        args.backup_config.clone(),
+    ];
+    Arc::new(move || {
+        let mut cli = crate::Cli::from_arg_matches(&matches)?;
+        let crate::Cmd::Serve(a) = &mut cli.cmd else {
+            unreachable!()
+        };
+        a.config.clone_from(&roots);
+        let plan = compile(
+            &mut cli,
+            matches.subcommand_matches("serve").unwrap(),
+            false,
+            true,
+        )?;
+        let crate::Cmd::Serve(a) = cli.cmd else {
+            unreachable!()
+        };
+        let pending_restart_fields = startup(&plan)
+            .into_iter()
+            .filter_map(|(k, v)| (initial.get(&k) != Some(&v)).then_some(k))
+            .collect();
+        let mut files = a.config_files;
+        files.extend(fixed.iter().flatten().cloned());
+        files.extend(
+            [&a.settings, &a.models.model_config, &a.rate_limit_config]
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        Ok(Candidate {
+            inline: a.inline,
+            settings: a.settings,
+            models: a.models.model_config,
+            rate_limits: a.rate_limit_config,
+            files,
+            pending_restart_fields,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -917,7 +1358,94 @@ mod tests {
         )?;
         let serve = m.subcommand_matches("serve").unwrap();
         let mut cli = crate::Cli::from_arg_matches(&m)?;
-        compile(&mut cli, serve)
+        compile(&mut cli, serve, false, false)
+    }
+
+    #[test]
+    fn included_policies_and_restart_report_commit_together() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                use sparkles_runtime::{reload::Sources, state::AppState};
+                let d = tempfile::tempdir().unwrap();
+                let root = d.path().join("root.json");
+                let first = d.path().join("first.yaml");
+                let next = d.path().join("next.yaml");
+                let data = d.path().join("data");
+                let write = |file: &str, port: u16| {
+                    std::fs::write(
+                        &root,
+                        json!({"version":1,"include":[file],"server":{"data":data,"port":port}})
+                            .to_string(),
+                    )
+                    .unwrap();
+                };
+                write("first.yaml", 3030);
+                std::fs::write(&first, "version: 1\nsettings: {datasets: {before: {}}}").unwrap();
+                let m = crate::cli::command()
+                    .try_get_matches_from(["sparkles", "serve", "--config", root.to_str().unwrap()])
+                    .unwrap();
+                let mut cli = crate::Cli::from_arg_matches(&m).unwrap();
+                let plan = compile(
+                    &mut cli,
+                    m.subcommand_matches("serve").unwrap(),
+                    false,
+                    false,
+                )
+                .unwrap();
+                let crate::Cmd::Serve(args) = cli.cmd else {
+                    unreachable!()
+                };
+                let mut st =
+                    AppState::new(&data, Default::default(), Duration::from_secs(1)).unwrap();
+                st.rate_limit = Some(Arc::new(
+                    ratelimit::RateLimiter::new(&Default::default()).unwrap(),
+                ));
+                settings::server::start_with(&mut st, None, &args.models, &args.inline).unwrap();
+                let st = Arc::new(st);
+                let sources = Arc::new(Sources {
+                    root: Some(resolver(m, &plan, &args)),
+                    watched: config_watch::Paths::new(args.reloadable_files()),
+                    ..Default::default()
+                });
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .thread_stack_size(crate::THREAD_STACK)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let reload = || runtime.block_on(sources.clone().reload(st.clone()));
+                let status = || st.settings.status_json(&st);
+                write("next.yaml", 3031);
+                std::fs::write(
+                    &next,
+                    "version: 1\nsettings: {datasets: {after: {}}}\nrateLimits: {unknown: 1}",
+                )
+                .unwrap();
+                assert!(reload().is_err());
+                assert_eq!(status()["declared"], json!(["before"]));
+                assert_eq!(status()["pendingRestartFields"], json!([]));
+                assert!(sources.watched.current().contains(&first));
+                std::fs::write(
+                    &next,
+                    "version: 1\nsettings: {datasets: {after: {}}}\nrateLimits: {maxKeys: 10}",
+                )
+                .unwrap();
+                assert_eq!(reload().unwrap(), 1);
+                assert_eq!(status()["declared"], json!(["after"]));
+                assert_eq!(status()["pendingRestartFields"], json!(["server.port"]));
+                assert_eq!(sources.watched.current(), [root.clone(), next.clone()]);
+                std::fs::write(&next, "version: 1\nmodels: {unknown: 1}").unwrap();
+                write("next.yaml", 3030);
+                assert!(reload().is_err());
+                assert_eq!(status()["pendingRestartFields"], json!(["server.port"]));
+                std::fs::write(&next, "version: 1").unwrap();
+                assert_eq!(reload().unwrap(), 2);
+                assert_eq!(status()["pendingRestartFields"], json!([]));
+                assert_eq!(status()["declared"], json!([]));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
@@ -927,7 +1455,11 @@ mod tests {
         let path = input.to_str().unwrap();
         let args = ["--deployment", path];
         std::fs::write(&input, r#"{"version":1}"#).unwrap();
-        assert_eq!(plan(&args).unwrap(), plan(&[]).unwrap());
+        let mut expected = plan(&[]).unwrap();
+        // Even an empty document can gain live declarations on the next reload.
+        expected["files"] = json!([path]);
+        expected["server"]["watchConfig"] = json!(cfg!(unix));
+        assert_eq!(plan(&args).unwrap(), expected);
         let limits = json!({
             "maxRows": 7, "maxRowsProduced": 0, "maxResultMb": 5,
             "maxUpdateBodyMb": 6, "maxUploadMb": 9, "maxDecompressedMb": 11,
@@ -942,14 +1474,14 @@ mod tests {
         std::fs::write(
             &input,
             json!({"version":1,"server":limits,
-            "locked":["maxRows","cacheMb"]})
+            "pinned":["maxRows","cacheMb"]})
             .to_string(),
         )
         .unwrap();
         let resolved = plan(&args).unwrap();
         for (k, v) in limits.as_object().unwrap() {
             assert_eq!(resolved["server"][k], *v, "{k}");
-            assert_eq!(resolved["provenance"][k], "deployment", "{k}");
+            assert_eq!(resolved["provenance"][k], format!("config:{path}"), "{k}");
         }
         assert_eq!(resolved["memory"]["blockCacheBytes"], 9 << 20);
         assert_eq!(resolved["memory"]["queryMemoryMb"], 1024);
@@ -958,12 +1490,12 @@ mod tests {
                 plan(&["--deployment", path, flag, "2"])
                     .unwrap_err()
                     .to_string()
-                    .contains("locked")
+                    .contains("pinned")
             );
         }
         let over = plan(&["--deployment", path, "--max-rows", "7", "--max-tasks", "4"]).unwrap();
         assert_eq!(over["server"]["maxTasks"], 4);
-        assert_eq!(over["provenance"]["maxTasks"], "flag");
+        assert_eq!(over["provenance"]["maxTasks"], "cli:--max-tasks");
     }
 
     #[test]
@@ -1059,7 +1591,7 @@ mod tests {
             .join("../../testsuite/fuseki/jena/examples/config-1-mem.ttl");
         std::fs::write(&input,json!({
             "version":1,"server":{"data":data,"fusekiConfig":fuseki,"watchConfig":true,"port":3100,"readiness":"requireAll"},
-            "datasets":[{"name":"scratch","storage":"memory"}],"locked":["readiness"]
+            "datasets":[{"name":"scratch","storage":"memory"}],"pinned":["readiness"]
         }).to_string()).unwrap();
         let path = input.to_str().unwrap();
         let result = plan(&[
@@ -1075,7 +1607,7 @@ mod tests {
         assert_eq!(result["datasets"]["dataset"]["storage"], "memory");
         assert_eq!(result["datasets"]["scratch"]["storage"], "memory");
         assert_eq!(result["server"]["port"], 3030);
-        assert_eq!(result["provenance"]["port"], "flag");
+        assert_eq!(result["provenance"]["port"], "cli:--port");
         assert_eq!(result["server"]["watchConfig"], false);
         assert_eq!(result["server"]["readiness"], "requireAll");
         assert_eq!(result["provenance"]["totalQueryMemoryMb"], "default");
@@ -1162,7 +1694,10 @@ mod tests {
         )
         .unwrap();
         let p = plan(&args).unwrap();
-        assert_eq!(p["datasetSources"]["demo"], "deployment");
+        assert_eq!(
+            p["datasetSources"]["demo"],
+            format!("config:{}", file.display())
+        );
         assert_eq!(
             p["datasets"]["demo"]["guard"],
             input["datasets"][0]["guard"]
@@ -1185,13 +1720,16 @@ mod tests {
             .unwrap();
             let p = plan(&["--deployment", path]).unwrap();
             assert_eq!(p["server"]["port"], 3200);
-            assert_eq!(p["provenance"]["port"], "environment");
-            assert_eq!(p["provenance"]["streamIdleTimeout"], "environment");
+            assert_eq!(p["provenance"]["port"], "env:SPARKLES_PORT");
+            assert_eq!(
+                p["provenance"]["streamIdleTimeout"],
+                "env:SPARKLES_STREAM_IDLE_TIMEOUT"
+            );
             assert_eq!(p["server"]["streamIdleTimeout"], 3.5);
             assert_eq!(p["memory"]["overrides"], json!({}));
             std::fs::write(
                 &file,
-                r#"{"version":1,"server":{"port":3100},"locked":["port"]}"#,
+                r#"{"version":1,"server":{"port":3100},"pinned":["port"]}"#,
             )
             .unwrap();
             assert!(plan(&["--deployment", path]).is_err());
@@ -1204,7 +1742,7 @@ mod tests {
                 "0",
             ])
             .unwrap();
-            assert_eq!(p["provenance"]["port"], "flag");
+            assert_eq!(p["provenance"]["port"], "cli:--port");
             assert_eq!(p["memory"]["overrides"], json!({"queryMemoryMb":0}));
             return;
         }

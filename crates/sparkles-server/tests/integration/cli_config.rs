@@ -338,3 +338,124 @@ fn serve_sh_starts() {
         assert!(d.path().join("out/db").join(ds).is_dir(), "{config}");
     }
 }
+
+#[test]
+fn unified_config_check_and_show() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path();
+    std::fs::write(
+        path.join("limits.yml"),
+        "version: 1\nserver: {port: 3101, maxRows: 0440}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        path.join("root.jsonc"),
+        r#"{
+        // The section comes from another file.
+        "$schema":"sparkles.schema.json", "version":1, "include":["limits.yml"],
+        "settings":{"datasets":{"no":{}}}, "models":{}, "rateLimits":{"maxKeys":123},
+        "connections":{"connections":{"s":{"kind":"s3","bucket":"example","auth":{"secret":"key"}}}},
+        "sources":"resources.yml",
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        path.join("other.json"),
+        r#"{"version":1,"auth":"absent.toml"}"#,
+    )
+    .unwrap();
+    let args = [
+        "config",
+        "check",
+        "--config",
+        "root.jsonc",
+        "--config",
+        "other.json",
+    ];
+    assert!(!run(path, &args).status.success());
+    let result = run(path, &[&args[..], &["--no-preflight"]].concat());
+    assert!(result.status.success(), "{}", err(&result));
+    std::fs::write(path.join("resources.yml"), "format: 1\nresources: []").unwrap();
+    let show = Command::new(BIN)
+        .current_dir(path)
+        .args(["config", "show", "--effective", "--port", "3102"])
+        .env("SPARKLES_CONFIG", "root.jsonc")
+        .env("SPARKLES_STREAM_IDLE_TIMEOUT", "7")
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{}", err(&show));
+    let plan: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(plan["server"]["port"], 3102);
+    assert_eq!(plan["server"]["maxRows"], 440);
+    assert_eq!(plan["provenance"]["port"], "cli:--port");
+    assert_eq!(plan["provenance"]["maxRows"], "config:limits.yml");
+    assert_eq!(
+        plan["provenance"]["streamIdleTimeout"],
+        "env:SPARKLES_STREAM_IDLE_TIMEOUT"
+    );
+    assert_eq!(plan["provenance"]["host"], "default");
+    assert_eq!(plan["rateLimits"]["maxKeys"], 123);
+    assert_eq!(
+        plan["provenance"]["rateLimits.maxKeys"],
+        "config:root.jsonc"
+    );
+    assert_eq!(plan["owners"]["connections"], "config");
+    assert_eq!(plan["owners"]["sources"], "config");
+    assert_eq!(plan["owners"]["backup"], "runtime");
+    assert_eq!(plan["sources"], "resources.yml");
+    assert_eq!(plan["connections"]["connections"]["s"]["bucket"], "example");
+    assert!(plan["settings"]["datasets"]["no"].is_object());
+    assert!(!path.join("data").exists());
+    for bad in [
+        r#"{"version":1,"server":{"port":1}}"#,
+        r#"{"version":1,"unknown":{}}"#,
+        r#"{"version":1,"datasets":[{"name":"x","storage":"memory"},{"name":"x","storage":"memory"}]}"#,
+        r#"{"version":1,"pinned":["host"]}"#,
+        r#"{"version":1,"auth":{}}"#,
+    ] {
+        std::fs::write(path.join("other.json"), bad).unwrap();
+        let result = run(path, &[&args[..], &["--no-preflight"]].concat());
+        assert!(!result.status.success(), "{bad}");
+    }
+}
+
+#[cfg(all(feature = "backup", feature = "fmt", feature = "reasoning"))]
+#[test]
+fn config_schema_has_no_drift() {
+    let result = run(tempfile::tempdir().unwrap().path(), &["config", "schema"]);
+    assert!(result.status.success(), "{}", err(&result));
+    let committed =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/schemas/sparkles.schema.json");
+    assert_eq!(out(&result), std::fs::read_to_string(committed).unwrap());
+}
+
+#[test]
+fn unified_config_references_obey_the_same_strict_parsers() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("root.yml"),"version: 1\nsettings: settings.jsonc\nmodels: models.yml\nrateLimits: limits.json\nconnections: connections.json\nsources: resources.json").unwrap();
+    for (file, body) in [
+        ("settings.jsonc", "{/*defaults*/}"),
+        ("models.yml", "providers: {}"),
+        ("limits.json", r#"{"maxKeys":12,}"#),
+        (
+            "connections.json",
+            r#"{"format":1,"connections":{"a":{"kind":"sqlite","path":"/data/a"}}}"#,
+        ),
+        ("resources.json", r#"{"format":1,"resources":[]}"#),
+    ] {
+        std::fs::write(dir.join(file), body).unwrap();
+    }
+    let check = || run(dir, &["config", "check", "--config", "root.yml"]);
+    let ok = check();
+    assert!(ok.status.success(), "{}", err(&ok));
+    std::fs::write(dir.join("limits.json"), r#"{"maxKeys":1,"maxKeys":2}"#).unwrap();
+    assert!(!check().status.success());
+    std::fs::write(dir.join("limits.json"), "{}").unwrap();
+    std::fs::write(
+        dir.join("settings.jsonc"),
+        r#"{"server":{"connections":{}}}"#,
+    )
+    .unwrap();
+    assert!(!check().status.success());
+}

@@ -48,14 +48,21 @@ pub(crate) const ADVANCED_CONCURRENCY: &str = "Advanced: concurrency and backgro
 #[derive(clap::Args)]
 #[group(skip)]
 pub struct ServeArgs {
-    /// Read a versioned JSON deployment. Explicit flags and environment values override unlocked settings.
+    /// Read a version 1 JSONC or YAML configuration. Repeat for disjoint sections.
     #[arg(
         long,
-        value_name = "FILE",
-        env = "SPARKLES_DEPLOYMENT",
+        visible_alias = "deployment",
+        value_name = "PATH",
+        env = "SPARKLES_CONFIG",
         help_heading = "Datasets and storage"
     )]
-    pub deployment: Option<PathBuf>,
+    pub config: Vec<PathBuf>,
+    #[arg(skip)]
+    config_files: Vec<PathBuf>,
+    #[arg(skip)]
+    inline: sparkles_runtime::config::Inline,
+    #[arg(skip)]
+    pub(crate) resolver: Option<sparkles_runtime::config::Resolver>,
     /// Print the validated JSON deployment plan without binding or writing files.
     #[arg(long, help_heading = "Datasets and storage")]
     pub dry_run: bool,
@@ -925,6 +932,7 @@ impl ServeArgs {
         .into_iter()
         .flatten()
         .cloned()
+        .chain(self.config_files.iter().cloned())
         .collect()
     }
 
@@ -968,6 +976,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     } = ctx;
     let reloadable = args.reloadable_files();
     let ServeArgs {
+        inline,
+        resolver,
         data,
         host,
         port,
@@ -1343,7 +1353,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     // declared --model-config, the runtime layer of the data directory and the
     // locks of the settings file
     st.settings.server.sealing = settings::secrets::Sealing::start(secrets_key.as_deref(), &data)?;
-    settings::server::start(&mut st, settings.as_deref(), &models)?;
+    settings::server::start_with(&mut st, settings.as_deref(), &models, &inline)?;
     if let (Some(local), Some(m)) = (&st.local_models, st.models()) {
         local.validate_manifests(&m.config)?;
     }
@@ -1505,7 +1515,11 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         // with auth, the pre-authentication limit is on by default
         auth: st.auth.is_some(),
     };
-    let limit_cfg = limit_sources.load()?;
+    let mut limit_cfg = limit_sources.load_with(inline.rate_limits.as_ref())?;
+    // Keep a slot for a policy first declared on a later root reload.
+    if resolver.is_some() && limit_cfg.is_none() {
+        limit_cfg = Some(Default::default());
+    }
     for w in ratelimit::client_warnings(
         limit_cfg.as_ref(),
         st.auth.is_some(),
@@ -1843,7 +1857,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             },
         )?;
         let control = opening.control();
+        let paths = config_watch::Paths::new(watched.clone());
         let sources = Arc::new(sparkles_runtime::reload::Sources {
+            root: resolver,
+            watched: paths.clone(),
             models,
             limits: limit_sources,
             replication: replication_args,
@@ -1857,8 +1874,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                 tracing::info!(target: "sparkles::config_watch", "watching {} for changes", path.display());
             }
             let pending = watch_reply.clone();
-            Some(config_watch::spawn_acknowledged(
-                watched,
+            Some(config_watch::spawn_dynamic(
+                paths,
                 Default::default(),
                 move |changed, reply| {
                     *pending.lock() = Some(reply);

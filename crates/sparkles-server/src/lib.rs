@@ -149,16 +149,35 @@ unsafe fn run() -> Result<ExitCode> {
         .subcommand_matches("query")
         .map(cli::target::RemoteQueryFlags::from_matches)
         .unwrap_or_default();
-    let serve_matches = matches.subcommand_matches("serve").cloned();
+    let serve_matches = matches.subcommand_matches("serve").map(|_| matches.clone());
+    let config_matches = matches
+        .subcommand_matches("config")
+        .and_then(|m| m.subcommand())
+        .map(|(_, m)| m.clone());
     let mut cli = Cli::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|err| err.format(&mut command).exit());
+    if let Some(m) = config_matches {
+        commands::config::inspect(cli, &m)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     cli.tls.install(cli.non_interactive);
     if let Some(m) = serve_matches {
         // SAFETY: only the command line has been parsed since `run` was entered, and the
         // caller guarantees that no other thread existed then. Telemetry, the query pool
         // and the prefault threads all start later.
         unsafe { alloc::limit_retention() };
-        let plan = commands::serve::plan::compile(&mut cli, &m)?;
+        let plan = commands::serve::plan::compile(
+            &mut cli,
+            m.subcommand_matches("serve").unwrap(),
+            false,
+            false,
+        )?;
+        if let Cmd::Serve(args) = &mut cli.cmd
+            && !args.dry_run
+            && !args.config.is_empty()
+        {
+            args.resolver = Some(commands::serve::plan::resolver(m, &plan, args));
+        }
         if matches!(&cli.cmd, Cmd::Serve(args) if args.dry_run) {
             serde_json::to_writer_pretty(std::io::stdout().lock(), &plan)?;
             println!();
@@ -368,7 +387,7 @@ fn run_command(
         Cmd::Man(args) => cli_docs::man(args, cli::man_command()),
         Cmd::Shex(args) => commands::shex::run(args, opts),
         Cmd::Tools(cmd) => tools::run(cmd, opts),
-        Cmd::Config(args) => commands::config::run(args),
+        Cmd::Config(_) => unreachable!("handled before startup"),
         Cmd::Csv(args) => commands::csv::run(args),
         Cmd::Map(args) => commands::map::run(args, opts),
         Cmd::Load(args) => commands::load::run(

@@ -5946,6 +5946,12 @@ each evaluation child.
 
 ### Compatibility
 
+`sparkles serve --config` accepts multiple JSONC and YAML documents. The
+`--deployment` alias accepts the same inputs. Version 1 manifests use `pinned`
+for startup overrides in place of the former top-level `locked` array.
+`sparkles config check` validates the server configuration when no import
+source is given. The `config check fuseki PATH` form keeps its import report.
+
 The OpenAPI description of `PATCH` on a change request no longer lists `merged` for
 `status`. The server always refused that value with `409`, so no working request changes.
 It now lists the `quota` compaction reason and the `notifications` and `connections` server

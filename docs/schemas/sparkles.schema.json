@@ -1,0 +1,1910 @@
+{
+  "$defs": {
+    "Acceptance": {
+      "additionalProperties": false,
+      "description": "An administrator's acceptance of a resource's restricted terms.",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "licenses": {
+          "description": "the licences of the resource and its versions when they were accepted",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "by",
+        "at",
+        "licenses"
+      ],
+      "type": "object"
+    },
+    "AuthRef": {
+      "additionalProperties": false,
+      "description": "Root-only metadata for source clients. No credential material is stored here.",
+      "properties": {
+        "secret": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "secret"
+      ],
+      "type": "object"
+    },
+    "Class": {
+      "description": "How freely data under a licence may be redistributed, from most to least free.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "no conditions on redistribution",
+          "type": "string"
+        },
+        {
+          "const": "attribution",
+          "description": "redistribution with attribution",
+          "type": "string"
+        },
+        {
+          "const": "share-alike",
+          "description": "redistribution under the same licence",
+          "type": "string"
+        },
+        {
+          "const": "restricted",
+          "description": "no redistribution, such as non-commercial or no-derivatives terms",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "no licence is recorded, which means no redistribution",
+          "type": "string"
+        }
+      ]
+    },
+    "Dataset": {
+      "additionalProperties": false,
+      "properties": {
+        "geo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Setting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "guard": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Setting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "storage": {
+          "$ref": "#/$defs/Storage"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Setting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "storage"
+      ],
+      "type": "object"
+    },
+    "Distribution": {
+      "additionalProperties": false,
+      "description": "A file a version is published as.",
+      "properties": {
+        "byteSize": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mediaType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "description": "the SHA-256 digest of the file, in lowercase hexadecimal",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "GraphRecord": {
+      "additionalProperties": false,
+      "description": "A graph of a dataset version and the source versions it was built from.",
+      "properties": {
+        "graph": {
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/Pin"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "graph"
+      ],
+      "type": "object"
+    },
+    "Kind": {
+      "description": "What a resource is.",
+      "enum": [
+        "source",
+        "vocabulary",
+        "dataset"
+      ],
+      "type": "string"
+    },
+    "Limit": {
+      "additionalProperties": false,
+      "description": "The limits of one class (or one class on one dataset). Everything unset: unlimited.",
+      "properties": {
+        "burst": {
+          "description": "requests a client may send at once after being idle (default: the rate's count)",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "clientConcurrency": {
+          "description": "requests in flight per client",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "concurrency": {
+          "description": "requests in flight, server-wide",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "failureCost": {
+          "description": "what a response with status 401 or 403 costs, in requests (default 1): repeated\nfailed logins exhaust the budget faster",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rate": {
+          "description": "sustained request rate per client",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Location": {
+      "additionalProperties": false,
+      "description": "A graph of a server dataset.",
+      "properties": {
+        "dataset": {
+          "type": "string"
+        },
+        "graph": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "dataset",
+        "graph"
+      ],
+      "type": "object"
+    },
+    "Namespace": {
+      "additionalProperties": false,
+      "description": "A namespace that a vocabulary owns.",
+      "properties": {
+        "iri": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "prefix",
+        "iri"
+      ],
+      "type": "object"
+    },
+    "Ownership": {
+      "description": "Who may change a resource's data. This build keeps owned resources only.",
+      "enum": [
+        "owned",
+        "mirrored",
+        "synced"
+      ],
+      "type": "string"
+    },
+    "Pin": {
+      "additionalProperties": false,
+      "description": "A pinned reference to a version of a resource.",
+      "properties": {
+        "resource": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "resource",
+        "version"
+      ],
+      "type": "object"
+    },
+    "Policy": {
+      "additionalProperties": false,
+      "properties": {
+        "namespace": {
+          "type": "string"
+        },
+        "rule": {
+          "$ref": "#/$defs/Rule"
+        }
+      },
+      "required": [
+        "namespace",
+        "rule"
+      ],
+      "type": "object"
+    },
+    "Profile": {
+      "description": "A set of defaults for the memory flags. A flag given on the command line overrides\nthe profile, and the profile overrides the built-in default.",
+      "enum": [
+        "default",
+        "small"
+      ],
+      "type": "string"
+    },
+    "Range": {
+      "additionalProperties": false,
+      "properties": {
+        "end": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "Readiness": {
+      "enum": [
+        "degraded",
+        "ignoreFailed",
+        "requireAll"
+      ],
+      "type": "string"
+    },
+    "Resource": {
+      "additionalProperties": false,
+      "description": "A resource as the catalog keeps it.",
+      "properties": {
+        "acceptance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Acceptance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attribution": {
+          "description": "the attribution text the licence asks for, written into the NOTICE",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created": {
+          "$ref": "#/$defs/Stamp"
+        },
+        "dataset": {
+          "description": "the server dataset a dataset resource describes",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "graphs": {
+          "description": "the dataset graphs that hold a vocabulary",
+          "items": {
+            "$ref": "#/$defs/Location"
+          },
+          "type": "array"
+        },
+        "homepage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "iriPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Policy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/Kind"
+        },
+        "license": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "licenseClass": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Class"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "licenseUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modified": {
+          "$ref": "#/$defs/Stamp"
+        },
+        "namespaces": {
+          "description": "the namespaces a vocabulary owns",
+          "items": {
+            "$ref": "#/$defs/Namespace"
+          },
+          "type": "array"
+        },
+        "ownership": {
+          "$ref": "#/$defs/Ownership",
+          "default": "owned"
+        },
+        "title": {
+          "type": "string"
+        },
+        "versions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Version"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "title",
+        "created",
+        "modified"
+      ],
+      "type": "object"
+    },
+    "Rule": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "slug",
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "template"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "ulid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "end": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "sequence",
+              "type": "string"
+            },
+            "start": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "stem": {
+              "type": "string"
+            },
+            "width": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "stem",
+            "width",
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "obo",
+              "type": "string"
+            },
+            "ranges": {
+              "additionalProperties": {
+                "$ref": "#/$defs/Range"
+              },
+              "type": "object"
+            },
+            "stem": {
+              "type": "string"
+            },
+            "width": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "stem",
+            "width",
+            "ranges"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Server": {
+      "additionalProperties": false,
+      "properties": {
+        "algoCacheMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "algoExactBetweennessMax": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "algoMaxThreadsPerCall": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "algoThreads": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "authConfig": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "backupConfig": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "backupMaxTasks": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cacheMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "changeLogMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "classifyMemoryMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "data": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "derivedTableCacheMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "formatMaxMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "formatMemoryMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "formatTimeout": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fusekiConfig": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "geoMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "geoOpVertices": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "historyCacheMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "historyMaxGenerations": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "host": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "idleUnload": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxAdminBodyMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxBranchDepth": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxBranches": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxClones": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxDatasetMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxDecompressedMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxExportMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxLiveQueries": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxLiveQueriesPerPrincipal": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxMemDatasetMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxOntologyTriples": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxPrefixes": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxQueryBodyMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxResultMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxRows": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxRowsProduced": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxSnapshots": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxTasks": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxTimeout": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "maxUpdateBodyMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxUploadMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memoryProfile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Profile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "metricsMaxDatasets": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "minFreeDiskMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "modelConfig": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "openThreads": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "patternMemoryMb": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "port": {
+          "default": null,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "queryAdmissionWait": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "queryMemoryMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "querySpillMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rateLimitConfig": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "readOnly": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "readiness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Readiness"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reasonCacheTriples": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reasonMaxDerived": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reasonMaxInferred": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reasonThreads": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "replicationConfig": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resultCacheMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "schemaMaxEntries": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "segmentTierConfig": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serviceCacheDiskMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "serviceCacheMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "settings": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shutdownGrace": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "spillMaxMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "streamIdleTimeout": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "streamTransferTimeout": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "timeout": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "totalQueryMemoryMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "updateTimeout": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "vectorMemoryMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "viewPassTimeout": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "viewThreads": {
+          "default": null,
+          "format": "uint",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "viewsMemoryMb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "watchConfig": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Setting": {
+      "oneOf": [
+        {
+          "enum": [
+            "default"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Stamp": {
+      "additionalProperties": false,
+      "description": "Who did something, and when (RFC 3339, milliseconds, UTC).",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "by",
+        "at"
+      ],
+      "type": "object"
+    },
+    "Storage": {
+      "oneOf": [
+        {
+          "enum": [
+            "memory"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "persistent": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "persistent"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Version": {
+      "additionalProperties": false,
+      "description": "A version as the catalog keeps it.",
+      "properties": {
+        "added": {
+          "$ref": "#/$defs/Stamp"
+        },
+        "distributions": {
+          "items": {
+            "$ref": "#/$defs/Distribution"
+          },
+          "type": "array"
+        },
+        "graphs": {
+          "items": {
+            "$ref": "#/$defs/GraphRecord"
+          },
+          "type": "array"
+        },
+        "imports": {
+          "items": {
+            "$ref": "#/$defs/Pin"
+          },
+          "type": "array"
+        },
+        "issued": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "license": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "licenseClass": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Class"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "licenseUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retired": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Since when new loads cannot use the version."
+        },
+        "snapshot": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        },
+        "versionIri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "added"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "auth": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "backup": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "connections": {
+      "oneOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "connections": {
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "jdbcDsn": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "sqlite"
+                      },
+                      "path": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "path"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "auth": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/AuthRef"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "bucket": {
+                            "type": "string"
+                          },
+                          "endpoint": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "kind": {
+                            "const": "s3",
+                            "type": "string"
+                          },
+                          "region": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "bucket"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "auth": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/AuthRef"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "bucket": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "const": "gcs",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "bucket"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "account": {
+                            "type": "string"
+                          },
+                          "auth": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/AuthRef"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "container": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "const": "azure",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "account",
+                          "container"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "auth": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/AuthRef"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "endpoint": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "const": "http",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "endpoint"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "title": "SourceConnection"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "format": {
+              "const": 1
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "datasets": {
+      "items": {
+        "$ref": "#/$defs/Dataset"
+      },
+      "type": "array"
+    },
+    "include": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "models": {
+      "oneOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "providers": {
+              "type": "object"
+            },
+            "roles": {
+              "type": "object"
+            },
+            "routing": {
+              "type": "object"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "pinned": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "rateLimits": {
+      "oneOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Rate-limit configuration: the file of `--rate-limit-config` (JSON), then the\n`--rate-limit` flags on top.",
+          "properties": {
+            "classes": {
+              "additionalProperties": {
+                "$ref": "#/$defs/Limit"
+              },
+              "description": "per class: `auth`, `query`, `update`, `admin`, `preauth`",
+              "type": "object"
+            },
+            "datasets": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Limit"
+                },
+                "type": "object"
+              },
+              "description": "per dataset and class; replaces the class limit on that dataset",
+              "type": "object"
+            },
+            "maxKeys": {
+              "description": "clients tracked at most (default 100000)",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "trustedProxies": {
+              "default": [],
+              "description": "proxies whose forwarding header names the client (CIDR, address, or `unix` for\nthe Unix socket)",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "trustedProxyHeader": {
+              "description": "the header they name it in: `x-forwarded-for` (default) or `forwarded`",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "title": "Config",
+          "type": "object"
+        }
+      ]
+    },
+    "replication": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "server": {
+      "$ref": "#/$defs/Server"
+    },
+    "settings": {
+      "oneOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "datasets": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "assistant": {
+                    "type": "object"
+                  },
+                  "backup": {
+                    "type": "object"
+                  },
+                  "evidence": {
+                    "type": "object"
+                  },
+                  "forms": {
+                    "type": "object"
+                  },
+                  "gate": {
+                    "type": "object"
+                  },
+                  "graphrag": {
+                    "type": "object"
+                  },
+                  "index": {
+                    "type": "object"
+                  },
+                  "ingest": {
+                    "type": "object"
+                  },
+                  "locked": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "memory": {
+                    "type": "object"
+                  },
+                  "paths": {
+                    "type": "object"
+                  },
+                  "prefixes": {
+                    "type": "object"
+                  },
+                  "temporal": {
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "type": "object"
+            },
+            "defaults": {
+              "additionalProperties": false,
+              "properties": {
+                "assistant": {
+                  "type": "object"
+                },
+                "backup": {
+                  "type": "object"
+                },
+                "evidence": {
+                  "type": "object"
+                },
+                "forms": {
+                  "type": "object"
+                },
+                "gate": {
+                  "type": "object"
+                },
+                "graphrag": {
+                  "type": "object"
+                },
+                "index": {
+                  "type": "object"
+                },
+                "ingest": {
+                  "type": "object"
+                },
+                "locked": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "memory": {
+                  "type": "object"
+                },
+                "paths": {
+                  "type": "object"
+                },
+                "prefixes": {
+                  "type": "object"
+                },
+                "temporal": {
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "server": {
+              "additionalProperties": false,
+              "properties": {
+                "connections": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "connections": {
+                      "additionalProperties": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "jdbcDsn": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "const": "sqlite"
+                          },
+                          "path": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "path"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                },
+                "locked": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "notifications": {
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "sources": {
+      "oneOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The catalog file. Its records flatten their writers' members, so serde cannot deny\nunknown members in them. The routes check request bodies member by member instead.",
+          "properties": {
+            "format": {
+              "maximum": 4,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "resources": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Resource"
+              },
+              "type": "array"
+            }
+          },
+          "title": "CatalogFile",
+          "type": "object"
+        }
+      ]
+    },
+    "version": {
+      "format": "uint32",
+      "maximum": 1,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "title": "Sparkles configuration",
+  "type": "object"
+}

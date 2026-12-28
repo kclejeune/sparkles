@@ -226,11 +226,20 @@ impl ServerLayers {
 
     /// Read `--model-config` and `--model-secret`. The configuration must be valid by
     /// itself, as before the layers existed.
-    fn load_declared(&self, args: &ModelArgs) -> anyhow::Result<()> {
+    fn load_declared(
+        &self,
+        args: &ModelArgs,
+        inline: &crate::config::Inline,
+    ) -> anyhow::Result<()> {
         let sources = crate::models::parse_secrets(&args.model_secret)?;
-        let declared = match &args.model_config {
-            Some(p) => Some(ModelsConfig::load_value(p)?.1),
-            None => None,
+        let declared = match (&args.model_config, &inline.models) {
+            (None, Some(value)) => {
+                ModelsConfig::from_value(value)?;
+                Some(value.clone())
+            }
+            (Some(p), None) => Some(ModelsConfig::load_value(p)?.1),
+            (None, None) => None,
+            _ => anyhow::bail!("conflicting models declarations"),
         };
         *self.declared.lock() = declared;
         *self.sources.lock() = sources;
@@ -466,15 +475,46 @@ pub fn preview(
     args: &ModelArgs,
     outbound: sparkles::outbound::OutboundPolicy,
 ) -> anyhow::Result<Option<Models>> {
-    let d = settings
-        .map(|p| read_file(p, Providers::Unchecked))
-        .transpose()?
-        .unwrap_or_default();
+    preview_with(data, settings, args, outbound, &Default::default(), false)
+}
+
+fn declaration(
+    path: Option<&Path>,
+    inline: &crate::config::Inline,
+) -> anyhow::Result<Option<Declared>> {
+    let mut settings = match &inline.settings {
+        Some(value) => Some(
+            Declared::from_value(value.clone(), Providers::Unchecked)
+                .map_err(anyhow::Error::msg)?,
+        ),
+        None => path
+            .map(|p| read_file(p, Providers::Unchecked))
+            .transpose()?,
+    };
+    if let Some(connections) = &inline.connections {
+        super::connections::declare(settings.get_or_insert_default(), connections.clone())?;
+    }
+    Ok(settings)
+}
+
+pub fn preview_with(
+    data: &Path,
+    settings: Option<&Path>,
+    args: &ModelArgs,
+    outbound: sparkles::outbound::OutboundPolicy,
+    inline: &crate::config::Inline,
+    no_preflight: bool,
+) -> anyhow::Result<Option<Models>> {
+    let d = declaration(settings.filter(|_| !no_preflight), inline)?.unwrap_or_default();
     let mut layers = ServerLayers::default();
     layers.set_dir(data);
-    layers.load_declared(args)?;
-    layers.load_runtime()?;
-    layers.load_others()?;
+    if !no_preflight || args.model_config.is_none() {
+        layers.load_declared(args, inline)?;
+    }
+    if !no_preflight {
+        layers.load_runtime()?;
+        layers.load_others()?;
+    }
     let resolve = |runtime| -> anyhow::Result<Option<Models>> {
         if !layers.configured(&runtime) {
             return Ok(None);
@@ -490,8 +530,12 @@ pub fn preview(
     };
     // Startup falls back to declared providers for a stale runtime override.
     let models = resolve(layers.runtime()).or_else(|_| resolve(Value::Object(Map::new())))?;
-    d.validate(Providers::Checked(models.as_ref()))
-        .map_err(anyhow::Error::msg)?;
+    d.validate(if no_preflight && args.model_config.is_some() {
+        Providers::Unchecked
+    } else {
+        Providers::Checked(models.as_ref())
+    })
+    .map_err(anyhow::Error::msg)?;
     Ok(models)
 }
 
@@ -500,17 +544,23 @@ pub fn preview(
 /// configuration that does not load fails the start, and so does a settings file whose
 /// dataset entries name providers that the effective configuration lacks.
 pub fn start(st: &mut AppState, settings: Option<&Path>, args: &ModelArgs) -> anyhow::Result<()> {
-    // read without the provider checks, which need the models that its locks shape
-    let declared = settings
-        .map(|p| read_file(p, Providers::Unchecked))
-        .transpose()?;
+    start_with(st, settings, args, &Default::default())
+}
+
+pub fn start_with(
+    st: &mut AppState,
+    settings: Option<&Path>,
+    args: &ModelArgs,
+    inline: &crate::config::Inline,
+) -> anyhow::Result<()> {
+    let declared = declaration(settings, inline)?;
     // the stores' prefix filters hold the handle, so it is kept
     let mut s = super::Settings {
         declared: st.settings.declared.clone(),
         ..Default::default()
     };
-    if let (Some(path), Some(d)) = (settings, declared) {
-        s.file = Some(path.to_path_buf());
+    if let Some(d) = declared {
+        s.file = settings.map(Path::to_path_buf);
         s.replace_declared(Arc::new(d));
         s.status.lock().read_at = Some(super::now());
     }
@@ -520,16 +570,17 @@ pub fn start(st: &mut AppState, settings: Option<&Path>, args: &ModelArgs) -> an
     if let Some(dir) = s.server.secrets_dir() {
         s.server.sealing.prepare(&dir)?;
     }
-    s.server.load_declared(args)?;
+    s.server.load_declared(args, inline)?;
     s.server.load_runtime()?;
     s.server.load_others()?;
     s.set_models_file(args.model_config.clone());
+    st.resources.set_declared(inline.sources.clone());
     st.settings = s;
     let d = st.settings.declared();
     if let Err(e) = apply_or_declared(st, &d) {
         st.settings.models_reloaded(Err(e));
     }
-    if settings.is_some() {
+    if settings.is_some() || inline.settings.is_some() {
         d.validate(Providers::Checked(st.models().as_deref()))
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -566,15 +617,18 @@ pub(crate) fn unchanged_since_now(st: &AppState) -> impl FnOnce() -> bool + '_ {
 pub(crate) fn prepare<'a>(
     st: &'a AppState,
     args: &ModelArgs,
-) -> anyhow::Result<impl FnOnce(Option<&super::DeclarationUpdate<'_>>) + 'a> {
+    root: Option<&crate::config::Candidate>,
+) -> anyhow::Result<impl FnOnce(Option<&super::DeclarationUpdate<'_>>) + 'a + use<'a>> {
     let settings = &st.settings;
+    let empty = crate::config::Inline::default();
+    let inline = root.map_or(&empty, |c| &c.inline);
     let layers = ServerLayers {
         dir: settings.server.dir.clone(),
         ..Default::default()
     };
     use crate::reload::rejected;
     layers
-        .load_declared(args)
+        .load_declared(args, inline)
         .map_err(|e| rejected("invalid declared models", e))?;
     layers
         .load_runtime()
@@ -591,13 +645,21 @@ pub(crate) fn prepare<'a>(
             status.error_at = Some(super::now());
         }
     };
-    let d = match &settings.file {
-        Some(path) => Arc::new(
+    let d = if let Some(c) = root {
+        Arc::new(
+            declaration(c.settings.as_deref(), inline)
+                .map_err(|e| rejected("invalid declared settings", e))
+                .inspect_err(record_settings_error)?
+                .unwrap_or_default(),
+        )
+    } else if let Some(path) = &settings.file {
+        Arc::new(
             read_file(path, Providers::Unchecked)
                 .map_err(|e| rejected("invalid settings file", e))
                 .inspect_err(record_settings_error)?,
-        ),
-        None => settings.declared(),
+        )
+    } else {
+        settings.declared()
     };
     let models = candidate(st, &layers, &d, layers.runtime())
         .map_err(|_| anyhow::anyhow!("model provider validation failed"))?;
@@ -629,7 +691,7 @@ pub(crate) fn prepare<'a>(
 pub fn reload(st: &AppState, args: &ModelArgs) {
     let lock = st.settings.write_lock("", &MODELS);
     let _guard = lock.lock();
-    match prepare(st, args) {
+    match prepare(st, args, None) {
         Ok(apply) => apply(st.settings.declaration_update().as_ref()),
         Err(_) => st
             .settings

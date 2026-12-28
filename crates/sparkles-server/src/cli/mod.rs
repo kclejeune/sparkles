@@ -617,11 +617,7 @@ pub(crate) enum Cmd {
     // rset
     #[command(flatten)]
     Tools(tools::ToolCmd),
-    /// Configurations of other servers: import one as serve flags, dataset settings and
-    /// an auth configuration, or check what converts
-    ///
-    /// Sources: fuseki (Apache Jena Fuseki's config.ttl, the service files of
-    /// run/configuration/, and shiro.ini or the password file of fuseki:passwd).
+    /// Check or inspect a Sparkles configuration, print its schema or import Fuseki.
     Config(commands::config::ConfigArgs),
     /// CSV and TSV tables: convert them to RDF without loading, or print the CSVW
     /// metadata of the default mapping
