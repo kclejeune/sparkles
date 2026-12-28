@@ -249,7 +249,7 @@ for (const action of ['button', 'shortcut', 'shortcut after interrupting a read'
       interrupted = await second.pending;
       await expect(table).toBeVisible();
     }
-    const explain = await holdRequest(page, /\/org\/explain(\?|$)/);
+    const explain = await holdRequest(page, /\/api\/v1\/datasets\/org\/sparql\/plan(\?|$)/);
     await page.getByRole('button', { name: 'Explain', exact: true }).click();
     const heldExplain = await explain.pending;
     const cancelled = page.waitForEvent('requestfailed', (r) => r === heldExplain.request());

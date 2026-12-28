@@ -22,7 +22,7 @@ for (const recreate of [false, true]) {
       await page.goto('/ui/query?saved=named');
       const field = page.getByLabel('Saved query parameters').getByRole('textbox');
       await field.fill('chosen');
-      const route = `**/${ds}/queries/named?*`;
+      const route = `**/api/v1/datasets/${ds}/stored-queries/named/run?*`;
       await page.route(route, async (held) => {
         const req = held.request();
         expect(req.headers()['sparkles-query-digest']).toBe(version.digest);

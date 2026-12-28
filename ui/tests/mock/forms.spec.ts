@@ -581,7 +581,9 @@ test('node choices validate in the browser and switch fields in a single conditi
   await form.getByLabel('Email', { exact: true }).fill('bad');
   await expect(form.getByText(/must match/).first()).toBeVisible();
   await form.getByLabel('Email', { exact: true }).fill('choice@example.org');
-  const preview = page.waitForRequest((r) => r.url().endsWith('/forms/' + DS + '/check'));
+  const preview = page.waitForRequest((r) =>
+    r.url().endsWith(`/api/v1/datasets/${DS}/forms/check`),
+  );
   await form.getByRole('button', { name: 'Preview' }).click();
   expect(tag).toBeTruthy();
   expect((await preview).headers()['if-match']).toBe(tag);
@@ -603,7 +605,7 @@ test('node choices validate in the browser and switch fields in a single conditi
   await expect(conflicts).toHaveCount(0);
   const fresh = tag;
   expect(fresh).not.toBe(previous);
-  const save = page.waitForRequest((r) => r.url().endsWith('/forms/' + DS + '/save'));
+  const save = page.waitForRequest((r) => r.url().endsWith(`/api/v1/datasets/${DS}/forms/save`));
   await submit.click();
   const req = await save;
   expect(req.headers()['if-match']).toBe(fresh);
@@ -655,10 +657,11 @@ for (const action of ['Preview', 'Save']) {
     await update(request, 'INSERT DATA { ex:other ex:change "' + action + '" }');
     const responses: string[] = [];
     page.on('request', (r) => {
-      if (r.url().endsWith('/forms/' + DS + '/save')) responses.push(r.headers()['if-match']);
+      if (r.url().endsWith(`/api/v1/datasets/${DS}/forms/save`))
+        responses.push(r.headers()['if-match']);
     });
     const checked = page.waitForResponse(
-      (r) => r.url().endsWith('/forms/' + DS + '/check') && r.ok(),
+      (r) => r.url().endsWith(`/api/v1/datasets/${DS}/forms/check`) && r.ok(),
     );
     await form.getByRole('button', { name: action, exact: true }).click();
     const fresh = (await checked).request().headers()['if-match'];

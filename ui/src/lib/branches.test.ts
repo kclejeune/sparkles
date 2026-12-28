@@ -108,6 +108,40 @@ describe('dataset targets', () => {
     expect(branchPath('/api/v1/datasets/prod%40dev/indexes/vector-projections')).toBe(
       '/api/v1/datasets/prod/indexes/vector-projections?branch=dev',
     );
+    expect(branchPath('/api/v1/datasets/prod%40dev/revert', 'POST')).toBe(
+      '/api/v1/datasets/prod/revert?branch=dev',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev/cherry-pick', 'POST')).toBe(
+      '/api/v1/datasets/prod/cherry-pick?branch=dev',
+    );
+    expect(
+      branchPath('/api/v1/datasets/prod%40dev/catalog/resources/r/versions/1/lock/propose/'),
+    ).toBe('/api/v1/datasets/prod/catalog/resources/r/versions/1/lock/propose/?branch=dev');
+  });
+
+  it('preserves URL fragments when rewriting branch=', () => {
+    expect(branchPath('/api/v1/datasets/prod%40dev/stats?at=commit%3A1#p')).toBe(
+      '/api/v1/datasets/prod/stats?at=commit%3A1&branch=dev#p',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev/stats#p')).toBe(
+      '/api/v1/datasets/prod/stats?branch=dev#p',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40main/stats?at=commit%3A1#p')).toBe(
+      '/api/v1/datasets/prod/stats?at=commit%3A1#p',
+    );
+    expect(branchPath('/prod%40dev/sparql#p')).toBe('/prod@dev/sparql#p');
+  });
+
+  it('rewrites branch= on /ai/asks only for POST', () => {
+    expect(branchPath('/api/v1/datasets/prod%40dev/ai/asks', 'POST')).toBe(
+      '/api/v1/datasets/prod/ai/asks?branch=dev',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev/ai/asks', 'GET')).toBe(
+      '/api/v1/datasets/prod%40dev/ai/asks',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev/ai/asks', 'DELETE')).toBe(
+      '/api/v1/datasets/prod%40dev/ai/asks',
+    );
   });
 
   it('leaves main, and the routes without branches, alone', () => {

@@ -228,10 +228,15 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
       });
     return route.fulfill({ json: table([], ['x']) });
   });
-  await page.route(/\/rel2?(@\w+)?\/queries\//, async (route) => {
-    const [target, , name] = new URL(route.request().url()).pathname.slice(1).split('/');
+  await page.route(/\/api\/v1\/datasets\/(rel2?)\/stored-queries\/([^/]+)\/run/, async (route) => {
+    const url = new URL(route.request().url());
+    const [, ds, name] = /^\/api\/v1\/datasets\/(rel2?)\/stored-queries\/([^/]+)\/run$/.exec(
+      url.pathname,
+    )!;
+    const branch = url.searchParams.get('branch');
+    const target = branch ? `${ds}@${branch}` : ds;
     w.runs.push(`${target} ${name}`);
-    const rows = ANSWERS[name][target.includes('@') ? 1 : 0];
+    const rows = ANSWERS[name][branch ? 1 : 0];
     await route.fulfill({
       headers: {
         'Sparkles-Query-Digest': `digest-${name}`,

@@ -50,6 +50,7 @@ const V1_BRANCH_ROUTES = new Set([
   'cache',
   'change-feed',
   'changes',
+  'cherry-pick',
   'claims',
   'clone',
   'commits',
@@ -67,6 +68,7 @@ const V1_BRANCH_ROUTES = new Set([
   'patch',
   'prefixes',
   'reasoning',
+  'revert',
   'schema',
   'search',
   'snapshots',
@@ -105,16 +107,18 @@ const V1_BRANCH_MEMORY_ROUTES = new Set([
   'timeline',
 ]);
 
-function v1TakesBranch(segs: string[]): boolean {
+function v1TakesBranch(segs: string[], method = 'GET'): boolean {
+  let end = segs.length;
+  while (end > 5 && segs[end - 1] === '') end--;
   const route = segs[5];
-  const sub = segs[6];
-  const sub2 = segs[7];
+  const sub = end > 6 ? segs[6] : undefined;
+  const sub2 = end > 7 ? segs[7] : undefined;
   if (!route) return false;
   if (V1_BRANCH_ROUTES.has(route)) return true;
   if (route === 'algorithms') return sub === 'runs' || sub === 'export';
   if (route === 'ai')
     return (
-      (sub === 'asks' && !sub2) ||
+      (sub === 'asks' && !sub2 && method.toUpperCase() === 'POST') ||
       sub === 'query-explanations' ||
       (sub === 'graphrag' && sub2 === 'memberships')
     );
@@ -124,7 +128,7 @@ function v1TakesBranch(segs: string[]): boolean {
   if (route === 'stored-queries') return sub2 === 'run';
   if (route === 'settings') return !!sub && V1_BRANCH_SETTINGS_KINDS.has(sub);
   if (route === 'catalog')
-    return segs[segs.length - 1] === 'propose' && segs[segs.length - 2] === 'lock';
+    return end >= 12 && segs[end - 1] === 'propose' && segs[end - 2] === 'lock';
   return false;
 }
 
@@ -135,27 +139,30 @@ function v1TakesBranch(segs: string[]): boolean {
  * becomes `/api/v1/datasets/{ds}/…?branch=…`. Every other path is returned unchanged, so a route
  * that has no branches answers for the dataset `name@branch`, which does not exist.
  */
-export function branchPath(path: string): string {
-  const q = path.indexOf('?');
-  const pathname = q < 0 ? path : path.slice(0, q);
-  const query = q < 0 ? '' : path.slice(q + 1);
+export function branchPath(path: string, method = 'GET'): string {
+  const h = path.indexOf('#');
+  const withoutHash = h < 0 ? path : path.slice(0, h);
+  const hash = h < 0 ? '' : path.slice(h);
+  const q = withoutHash.indexOf('?');
+  const pathname = q < 0 ? withoutHash : withoutHash.slice(0, q);
+  const query = q < 0 ? '' : withoutHash.slice(q + 1);
   const segs = pathname.split('/');
   if (segs[1] !== 'api' || segs[2] !== 'v1' || segs[3] !== 'datasets') {
     if (!segs[1] || !/%40/i.test(segs[1])) return path;
     segs[1] = segs[1].replace(/%40/gi, '@');
-    return segs.join('/') + (q < 0 ? '' : `?${query}`);
+    return segs.join('/') + (q < 0 ? '' : `?${query}`) + hash;
   }
   const seg = segs[4];
-  if (!v1TakesBranch(segs) || !seg) return path;
+  if (!v1TakesBranch(segs, method) || !seg) return path;
   const plain = seg.replace(/%40/gi, '@');
   const i = plain.indexOf('@');
   if (i < 0) return path;
   segs[4] = plain.slice(0, i);
   const branch = decodeURIComponent(plain.slice(i + 1));
   const rest = segs.join('/');
-  if (!branch || branch === MAIN) return rest + (q < 0 ? '' : `?${query}`);
+  if (!branch || branch === MAIN) return rest + (q < 0 ? '' : `?${query}`) + hash;
   const param = `branch=${encodeURIComponent(branch)}`;
-  return `${rest}?${query ? `${query}&` : ''}${param}`;
+  return `${rest}?${query ? `${query}&` : ''}${param}${hash}`;
 }
 
 /** "main@42": the commit a branch started from; "deleted@42" when that branch is gone. */

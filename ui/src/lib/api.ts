@@ -815,7 +815,7 @@ export async function request(
   beforeSend?.();
   let res: Response;
   try {
-    res = await fetch(branchPath(path), withToken);
+    res = await fetch(branchPath(path, withToken.method), withToken);
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e;
     throw new ApiError(0, 'Cannot reach the Sparkles server', {

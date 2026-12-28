@@ -47,7 +47,7 @@ async function serve(page: Page, over: Partial<State> = {}) {
   });
 
   await page.route(
-    (url) => /^\/(\$\/(branches|reason|queries)\/)?org(@[^/]+)?(\/|$)/.test(url.pathname),
+    (url) => /^\/(api\/v1\/datasets\/)?org(@[^/]+)?(\/|$)/.test(url.pathname),
     async (route) => {
       const request = route.request();
       const url = new URL(request.url());

@@ -1616,6 +1616,7 @@ function createMock({
           method: 'session',
           csrfToken: 'mock-csrf',
           server: [],
+          branch: url.searchParams.get('branch') || 'main',
           datasets: roleDatasets,
           canMintTokens: false,
           logout: false,

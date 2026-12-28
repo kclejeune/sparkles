@@ -2733,7 +2733,7 @@ const server = http.createServer(async (req, res) => {
   try {
     // the branch the request chose (mock/branches.mjs): `datasets` below answers the
     // dataset's name with that branch
-    const chosen = chooseBranch(path, seg, url);
+    const chosen = chooseBranch(path, seg, url, req.method);
     if (chosen.error) return send(res, ...chosen.error);
     ({ path, seg } = chosen);
     let datasets = allDatasets;
@@ -2971,20 +2971,18 @@ const server = http.createServer(async (req, res) => {
     if (seg[0] === 'api' && seg[1] === 'v1') {
       const section = seg[2];
       if (section === 'auth') {
-        if (seg[3] === 'me')
-          return send(
-            res,
-            200,
-            whoamiFor(req, [...datasets.keys()]) ?? {
-              authEnabled: false,
-              principal: { kind: 'local' },
-              method: 'none',
-              server: ['server-admin'],
-              datasets: Object.fromEntries([...datasets.keys()].map((n) => [n, 'admin'])),
-              canMintTokens: false,
-              logout: false,
-            },
-          );
+        if (seg[3] === 'me') {
+          const identity = whoamiFor(req, [...datasets.keys()]) ?? {
+            authEnabled: false,
+            principal: { kind: 'local' },
+            method: 'none',
+            server: ['server-admin'],
+            datasets: Object.fromEntries([...datasets.keys()].map((n) => [n, 'admin'])),
+            canMintTokens: false,
+            logout: false,
+          };
+          return send(res, 200, { ...identity, branch: chosen.name ?? 'main' });
+        }
         if (seg[3] === 'config') return send(res, 200, { enabled: false });
         return fail(res, 404, 'not found');
       }

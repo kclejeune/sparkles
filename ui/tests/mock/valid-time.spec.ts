@@ -59,29 +59,34 @@ test.beforeEach(async ({ page }) => {
       },
     }),
   );
-  await page.route('**/temporal/select', (route) => {
-    const { candidate, datasetId, branchId, validAt } = route.request().postDataJSON();
-    const header = {
-      datasetId,
-      branchId,
-      candidate,
-      candidateDigest: candidate.digest,
-      commit: 1,
-      profile: 1,
-      profileDigest: 'profile',
-    };
-    const row = { bindings: { claim: validAt }, temporalVerdict: 'unknown' };
-    return route.fulfill({
-      contentType: 'application/x-ndjson',
-      body: JSON.stringify(header) + '\n' + JSON.stringify(row) + '\n',
-    });
-  });
+  await page.route(
+    (url) => url.pathname.endsWith('/temporal/select'),
+    (route) => {
+      const { candidate, datasetId, branchId, validAt } = route.request().postDataJSON();
+      const header = {
+        datasetId,
+        branchId,
+        candidate,
+        candidateDigest: candidate.digest,
+        commit: 1,
+        profile: 1,
+        profileDigest: 'profile',
+      };
+      const row = { bindings: { claim: validAt }, temporalVerdict: 'unknown' };
+      return route.fulfill({
+        contentType: 'application/x-ndjson',
+        body: JSON.stringify(header) + '\n' + JSON.stringify(row) + '\n',
+      });
+    },
+  );
 });
 
 const table = (page: Page) => page.getByRole('table', { name: 'Claim validity' });
 
 test('Schema history and valid time use the same non-main branch', async ({ page }) => {
-  const posted = page.waitForRequest('**/temporal/select**');
+  const posted = page.waitForRequest((req) =>
+    new URL(req.url()).pathname.endsWith('/temporal/select'),
+  );
   await page.goto(link('explore'));
   const postedUrl = new URL((await posted).url());
   expect(postedUrl.pathname).toBe('/api/v1/datasets/d/temporal/select');
@@ -108,7 +113,9 @@ test('Query drops the linked projection when the reader switches branches', asyn
     .filter({ hasText: /^Valid time$/ })
     .click();
   await page.getByLabel('Instant with offset').fill(second);
-  const posted = page.waitForRequest('**/d/temporal/select');
+  const posted = page.waitForRequest(
+    (req) => new URL(req.url()).pathname === '/api/v1/datasets/d/temporal/select',
+  );
   await page.getByRole('button', { name: 'Check validity' }).click();
   expect((await posted).postDataJSON()).toMatchObject({
     datasetId,
@@ -160,7 +167,9 @@ test('reopening Valid time preserves the selected candidate after fetching the c
   await toggle.click();
   await (await refreshed).finished();
   await expect(select.locator('option:checked')).toHaveText('other · v1');
-  const posted = page.waitForRequest('**/temporal/select');
+  const posted = page.waitForRequest((req) =>
+    new URL(req.url()).pathname.endsWith('/temporal/select'),
+  );
   await page.getByRole('button', { name: 'Check validity' }).click();
   expect((await posted).postDataJSON().candidate.name).toBe('other');
 });

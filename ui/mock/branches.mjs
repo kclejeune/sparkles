@@ -23,6 +23,7 @@ const BRANCH_ROUTES = new Set([
   'cache',
   'change-feed',
   'changes',
+  'cherry-pick',
   'claims',
   'clone',
   'commits',
@@ -77,16 +78,18 @@ const BRANCH_MEMORY_ROUTES = new Set([
   'timeline',
 ]);
 
-function v1TakesBranch(seg) {
+function v1TakesBranch(seg, method = 'GET') {
+  let end = seg.length;
+  while (end > 4 && seg[end - 1] === '') end--;
   const route = seg[4];
-  const sub = seg[5];
-  const sub2 = seg[6];
+  const sub = end > 5 ? seg[5] : undefined;
+  const sub2 = end > 6 ? seg[6] : undefined;
   if (!route) return false;
   if (BRANCH_ROUTES.has(route)) return true;
   if (route === 'algorithms') return sub === 'runs' || sub === 'export';
   if (route === 'ai')
     return (
-      (sub === 'asks' && !sub2) ||
+      (sub === 'asks' && !sub2 && method.toUpperCase() === 'POST') ||
       sub === 'query-explanations' ||
       (sub === 'graphrag' && sub2 === 'memberships')
     );
@@ -95,6 +98,8 @@ function v1TakesBranch(seg) {
   if (route === 'memory') return !!sub && BRANCH_MEMORY_ROUTES.has(sub);
   if (route === 'stored-queries') return sub2 === 'run';
   if (route === 'settings') return !!sub && BRANCH_SETTINGS_KINDS.has(sub);
+  if (route === 'catalog')
+    return end >= 11 && seg[end - 1] === 'propose' && seg[end - 2] === 'lock';
   return false;
 }
 
@@ -157,7 +162,7 @@ function branchJson(ds, b, upstream = b.upstream ? branchOf(ds, b.upstream) : nu
  * The branch a request chose, from the path form or `branch=`: `{ name, path, seg }`
  * with the path rewritten to `/{ds}/…`, or `{ error: [status, body] }`.
  */
-export function chooseBranch(path, seg, url) {
+export function chooseBranch(path, seg, url, method = 'GET') {
   const chosen = [];
   const isV1 = seg[0] === 'api' && seg[1] === 'v1';
   if (!isV1 && seg[0] !== '$' && seg[0]?.includes('@')) {
@@ -184,7 +189,8 @@ export function chooseBranch(path, seg, url) {
   if (name && name !== MAIN && !validName(name))
     return { error: [400, { error: `invalid branch name '${name}'`, code: 'invalid-branch' }] };
   if (isV1 && name && name !== MAIN) {
-    if (seg[2] !== 'datasets' || !v1TakesBranch(seg))
+    const isAuthMe = seg[2] === 'auth' && seg[3] === 'me' && seg.length === 4;
+    if (!isAuthMe && (seg[2] !== 'datasets' || !v1TakesBranch(seg, method)))
       return { error: [400, { error: `${path} does not take a branch`, code: 'invalid-branch' }] };
   }
   return { name: name === MAIN ? null : name, path, seg };

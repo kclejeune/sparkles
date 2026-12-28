@@ -344,8 +344,10 @@ test('the explanation of one query tab’s plan does not show beside another’s
   await run('SELECT ?s ?o WHERE { ?s <http://example.org/ontology#memberOf> ?o }');
   await expect(page.getByRole('checkbox', { name: 'Explanation' })).toBeVisible();
 
-  const newer = await hold(page, '**/org/sparql/explain', (r) => r.fallback());
-  const older = await hold(page, '**/org/sparql/explain', offline);
+  const newer = await hold(page, '**/api/v1/datasets/org/ai/query-explanations', (r) =>
+    r.fallback(),
+  );
+  const older = await hold(page, '**/api/v1/datasets/org/ai/query-explanations', offline);
   await page.getByRole('checkbox', { name: 'Explanation' }).check();
   await older.asked;
   await page.locator('.qtabs').getByRole('tab').first().click();

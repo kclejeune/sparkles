@@ -219,7 +219,11 @@ test('a global question is answered from community reports, and switches to the 
 }) => {
   const bodies: Record<string, unknown>[] = [];
   page.on('request', (r) => {
-    if (/\/org\/ask$/.test(new URL(r.url()).pathname)) bodies.push(r.postDataJSON());
+    if (
+      r.method() === 'POST' &&
+      /\/api\/v1\/datasets\/org\/ai\/asks$/.test(new URL(r.url()).pathname)
+    )
+      bodies.push(r.postDataJSON());
   });
   await openQuery(page, 'run');
   await ask(page, 'What are the main areas of work?');
