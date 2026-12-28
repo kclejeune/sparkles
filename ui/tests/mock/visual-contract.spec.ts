@@ -472,7 +472,41 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
       headers: { 'If-Match': afterRemovedUpload.etag },
     });
     expect(restoreScratchFoaf.status()).toBe(200);
-    expect((await restoreScratchFoaf.json()).effective.foaf).toBe(defaultScratchFoaf);
+    const restoredFoafBody = await restoreScratchFoaf.json();
+    expect(restoredFoafBody.effective.foaf).toBe(defaultScratchFoaf);
+
+    // Prefix names matching inherited Object.prototype keys (e.g., `constructor`) are learned,
+    // attributed to runtime, and cleared cleanly without leaving a null tombstone.
+    const ctorUploadResp = await request.post(`${baseUrl}/scratch/upload`, {
+      multipart: {
+        file: {
+          name: 'ctor.ttl',
+          mimeType: 'text/turtle',
+          buffer: Buffer.from(
+            '@prefix constructor: <http://example.org/ctor/> .\nconstructor:s constructor:p "ok" .\n',
+          ),
+        },
+      },
+    });
+    expect(ctorUploadResp.status()).toBe(200);
+    const afterCtorUpload = await (await request.get(scratchPrefixes)).json();
+    expect(afterCtorUpload.etag).not.toBe(restoredFoafBody.etag);
+    expect(Object.hasOwn(afterCtorUpload.effective, 'constructor')).toBe(true);
+    expect(afterCtorUpload.effective.constructor).toBe('http://example.org/ctor/');
+    expect(Object.hasOwn(afterCtorUpload.runtime, 'constructor')).toBe(true);
+    expect(afterCtorUpload.runtime.constructor).toBe('http://example.org/ctor/');
+    expect(Object.hasOwn(afterCtorUpload.sources, 'constructor')).toBe(true);
+    expect(afterCtorUpload.sources.constructor).toBe('runtime');
+
+    const clearCtorResp = await request.patch(scratchPrefixes, {
+      headers: { 'If-Match': afterCtorUpload.etag },
+      data: { constructor: null },
+    });
+    expect(clearCtorResp.status()).toBe(200);
+    const clearedCtorBody = await clearCtorResp.json();
+    expect(Object.hasOwn(clearedCtorBody.effective, 'constructor')).toBe(false);
+    expect(Object.hasOwn(clearedCtorBody.runtime, 'constructor')).toBe(false);
+    expect(Object.hasOwn(clearedCtorBody.sources, 'constructor')).toBe(false);
 
     // Memory settings emits leaf source paths matching the SettingsKind contract.
     const memResp = await request.get(`${baseUrl}/api/v1/datasets/org/settings/memory`);

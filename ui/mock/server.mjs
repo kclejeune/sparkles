@@ -2141,7 +2141,7 @@ function loadParts(res, ds, url, parts) {
     ensurePrefixLayers(ds);
     let mutated = false;
     for (const [pfx, iri] of learned) {
-      if (!(pfx in ds.prefixRuntime)) {
+      if (!Object.hasOwn(ds.prefixRuntime, pfx)) {
         ds.prefixRuntime[pfx] = iri;
         ds.prefixes[pfx] = iri;
         mutated = true;
@@ -3356,7 +3356,7 @@ const server = http.createServer(async (req, res) => {
             }
             const sources = {};
             for (const k of Object.keys(effective)) {
-              sources[escapeFieldPath(k)] = k in runtime ? 'runtime' : 'default';
+              sources[escapeFieldPath(k)] = Object.hasOwn(runtime, k) ? 'runtime' : 'default';
             }
             return {
               dataset: ds.name,
@@ -3401,7 +3401,7 @@ const server = http.createServer(async (req, res) => {
             }
             for (const [k, v] of Object.entries(patch)) {
               if (v === null) {
-                if (k in ds.prefixDefaults) ds.prefixRuntime[k] = null;
+                if (Object.hasOwn(ds.prefixDefaults, k)) ds.prefixRuntime[k] = null;
                 else delete ds.prefixRuntime[k];
               } else if (typeof v === 'string') {
                 ds.prefixRuntime[k] = v;
