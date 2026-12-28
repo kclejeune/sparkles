@@ -14,9 +14,9 @@ never builds it.
 | `core_records` | A byte for the decoder and a control frame, a control checkpoint, a control log, a commit catalog or a delta vocabulary. | A decoded frame encodes to the same bytes, and the good part of a torn log reads. |
 | `core_database` | A byte for the index format, a byte for a file, and edits to that file. | `sparkles check` reports on a small database with the edited file. |
 
-Every target also checks that the decoder returns or refuses the input without a panic, a
-stack overflow or an allocation out of proportion to the input. `src/checks.rs` holds the
-checks.
+Every target also checks that the decoder returns or refuses the input without a panic or a
+stack overflow. `run.sh` gives libFuzzer a limit of 2 GiB on the memory of the process.
+`src/checks.rs` holds the checks.
 
 The decoders are private to the crate. `src/fuzzing.rs` of `sparkles-core` exposes them
 under its `failpoints` feature, which only tests enable. A reader of an open database trusts
@@ -33,6 +33,10 @@ truncated and changed copies of each, as an ordinary test on the stable toolchai
 ```sh
 mbx test -p sparkles-core --test decoder_corpus
 ```
+
+After each input the replay compares the largest single allocation of the thread that ran the
+check with a limit of 32 MiB. The allocation has happened by then, so this reports an
+oversized one and does not prevent it. Allocations of other threads are not measured.
 
 The ignored test `write_seeds` in the same file writes the binary seeds again after a change
 to an encoder.

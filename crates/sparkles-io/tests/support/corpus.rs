@@ -9,9 +9,12 @@
 //!
 //! The replay then damages each seed at a bounded number of positions, by cutting it short
 //! and by changing single bytes, and calls the check again. Everything runs on a thread with
-//! the 2 MiB stack that Rust gives a thread, so recursion without a bound ends the test, and
-//! no single allocation may pass [`MAX_ALLOCATION`], so a length that sizes a buffer before it
-//! is checked against the input fails even where the system would grant the memory.
+//! the 2 MiB stack that Rust gives a thread, so recursion without a bound ends the test.
+//!
+//! After each call the replay compares the largest single allocation of that thread with
+//! [`MAX_ALLOCATION`], so a length that sizes a buffer before it is checked against the input
+//! is reported when the system grants the memory. The comparison comes after the allocation
+//! and does not prevent it, and the allocations of other threads are not measured.
 
 #![allow(dead_code)]
 
@@ -23,14 +26,14 @@ use std::path::Path;
 /// A decoder check: the reason of a refusal, or a panic when the decoder broke a promise.
 pub type Check = fn(&[u8]) -> Result<(), String>;
 
-/// The largest single allocation a check may ask for. The seeds are a few KiB at most, and
+/// The largest single allocation that a check may make on its own thread. The seeds are a few KiB at most, and
 /// the decoders keep some buffers of a fixed size.
 pub const MAX_ALLOCATION: usize = 32 << 20;
 
 const STACK: usize = 2 << 20;
 
-/// Counts the allocations of a check. A test that includes this file makes it the global
-/// allocator, unless the crate under test has one already, and no allocation is then counted.
+/// Records the largest allocation of each thread. A test that includes this file makes it the global
+/// allocator, unless the crate under test has one already, and nothing is then measured.
 pub struct Measured;
 
 thread_local! {

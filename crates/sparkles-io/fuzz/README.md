@@ -15,9 +15,9 @@ never builds it.
 | `io_nesting` | A byte for the syntax, a byte for the size of a read, and a document. | The nesting guard gives the same answer for reads of any size. |
 | `io_results` | A byte for the format (JSON, TSV, XML or Thrift) and a results document. | What the borrowing reader accepts, the owning reader accepts with the same rows. |
 
-Every target also checks that the decoder returns or refuses the input without a panic, a
-stack overflow or an allocation out of proportion to the input. `src/checks.rs` holds the
-checks.
+Every target also checks that the decoder returns or refuses the input without a panic or a
+stack overflow. `run.sh` gives libFuzzer a limit of 2 GiB on the memory of the process.
+`src/checks.rs` holds the checks.
 
 ## Seeds
 
@@ -29,6 +29,10 @@ truncated and changed copies of each, as an ordinary test on the stable toolchai
 ```sh
 mbx test -p sparkles-io --test decoder_corpus
 ```
+
+After each input the replay compares the largest single allocation of the thread that ran the
+check with a limit of 32 MiB. The allocation has happened by then, so this reports an
+oversized one and does not prevent it. Allocations of other threads are not measured.
 
 The ignored test `write_seeds` in the same file writes the binary seeds again after a change
 to an encoder.

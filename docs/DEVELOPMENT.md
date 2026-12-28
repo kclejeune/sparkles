@@ -522,20 +522,26 @@ comparability and acceptance criteria.
 
 ### Fuzzing decoders
 
-The decoders that read bytes from outside the process have cargo-fuzz targets in the `fuzz`
-directory of their crate: `sparkles-io` for the RDF and SPARQL results formats,
-`sparkles-core` for the index, vocabulary, write-ahead log and record files,
-`sparkles-backup` for the files of a backup repository, and `sparkles-ffi` for the term
-batches of the bindings. Fuzzing is opt-in, since it needs a nightly toolchain and
-cargo-fuzz. `mise run io:fuzz`, `core:fuzz`, `backup:fuzz` and `ffi:fuzz` run the targets.
+The decoders that read bytes from outside the process have cargo-fuzz targets. The README of
+each `fuzz` directory lists its targets and what they check.
 
-The tracked seeds in `fuzz/seeds/<target>/` also run in the ordinary test suite. The
-`decoder_corpus` test of each crate passes every seed, and truncated and changed copies of
-it, through the checks of its fuzz target. It runs on a 2 MiB stack and, except in
-`sparkles-ffi`, whose library sets an allocator of its own, limits the size of a single
-allocation. The same tests assert that each versioned file is refused when it names a
-version that this build does not read. A fixed finding is added as a `crash-*` seed. The
-README.md of each `fuzz` directory lists the targets and what they check.
+| Task | Decoders |
+|---|---|
+| [`io:fuzz`](../crates/sparkles-io/fuzz/README.md) | RDF Thrift, RDF Protobuf, TriX, RDF/JSON and the SPARQL results formats |
+| [`core:fuzz`](../crates/sparkles-core/fuzz/README.md) | Index, vocabulary, write-ahead log and record files |
+| [`backup:fuzz`](../crates/sparkles-backup/fuzz/README.md) | Manifests, blobs and markers of a backup repository |
+| [`ffi:fuzz`](../crates/sparkles-ffi/fuzz/README.md) | Term batches of the bindings |
+
+Fuzzing is opt-in, since it needs a nightly toolchain and cargo-fuzz. The tracked seeds of
+the targets also run in the ordinary test suite. The `decoder_corpus` test of each crate
+passes every seed, and truncated and changed copies of it, through the checks of its fuzz
+target on a thread with a 2 MiB stack. A fixed finding is added as a `crash-*` seed.
+
+After each input the test compares the largest single allocation of that thread with a limit.
+This reports an oversized allocation that has already been made and does not prevent it, and
+it does not observe other threads. The `sparkles-ffi` test measures no allocations, because
+the library sets an allocator of its own. The tests also assert that each versioned file is
+refused when it names a version that this build does not read.
 
 ### Known flaky tests
 
