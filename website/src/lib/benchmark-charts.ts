@@ -1586,7 +1586,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             headline: nlOverviewBars[0]!.display,
             badge: nlOverviewBars[0]!.label,
             bars: nlOverviewBars,
-            caption: "Dec 24 multi-model sweep across all 8 packs; Gemini 4 Helium (7 packs) and Neon (6 packs) appear in the full report.",
+            caption: "Multi-model sweep across all 8 packs; Gemini 4 Helium (7 packs) and Neon (6 packs) appear in the full report.",
             href: "/benchmarks/natural-language/",
             hrefLabel: "Natural language report",
             methodHref: "/benchmarks/natural-language/#workload-method",
@@ -1599,7 +1599,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             maxValue: 100,
             headline: `${nlGrOverviewMin.toFixed(1)}–${nlGrOverviewMax.toFixed(1)}%`,
             bars: nlGrOverviewBars,
-            caption: "Dec 25 multi-model GraphRAG sweep on the demo organisation graph; each row uses a different judge model, so win rates are not ranked across rows.",
+            caption: "Multi-model GraphRAG sweep on the demo organisation graph; each row uses a different judge model, so win rates are not ranked across rows.",
             href: "/benchmarks/natural-language/",
             hrefLabel: "Natural language report",
             methodHref: "/benchmarks/natural-language/#workload-method",
@@ -5699,7 +5699,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
   const rawMd = readChartText(fullPath);
   const tables = parseMarkdownTables(rawMd);
 
-  // ---- 1. Dec 24 Multi-Model Ask on 8 Domain RDF Packs -----------------------
+  // ---- 1. Multi-Model Ask on 8 Domain RDF Packs ------------------------------
   const packSummary = requireTable(
     tables,
     (t) => t.headers.includes("8-pack strict") && t.headers.includes("6-pack strict"),
@@ -5910,7 +5910,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     },
   ];
 
-  // ---- 2. Dec 25 Multi-Model GraphRAG Sweep ----------------------------------
+  // ---- 2. Multi-Model GraphRAG Sweep -----------------------------------------
   const grTable = requireTable(
     tables,
     (t) => t.headers.includes("Order agreement") && t.headers.includes("Median fine latency"),
@@ -6050,7 +6050,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     },
   ];
 
-  // ---- 3. Historical DBpedia (Nov 2026) & Oct 24 GraphRAG Baseline -----------
+  // ---- 3. DBpedia Baselines & GraphRAG Baseline ------------------------------
   const providerTables = tables.filter(
     (t) => /Ask across providers/i.test(t.heading) && t.headers.includes("Macro-F1"),
   );
@@ -6157,12 +6157,12 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     summary: "Compare strict accuracy, end-to-end accuracy, cost per correct answer and GraphRAG win rates across Anthropic, OpenAI and Gemini models.",
     tabs: [
       {
-        label: "Ask 8-Pack (Dec 24)",
+        label: "Ask 8-Pack",
         charts: [
           {
             id: "nl-packs-8-strict",
             title: "8-pack strict accuracy · 245 answerable questions",
-            subtitle: "Higher is better · Dec 24 multi-model sweep (0–100% scale)",
+            subtitle: "Higher is better · multi-model sweep (0–100% scale)",
             direction: "higher",
             maxValue: 100,
             headline: pack8StrictBars[0]!.display,
@@ -6272,7 +6272,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
       {
-        label: "GraphRAG Multi-Model (Dec 25)",
+        label: "GraphRAG Multi-Model",
         charts: [
           {
             id: "nl-graphrag-vs-bm25",
@@ -6349,11 +6349,11 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
       {
-        label: "DBpedia History (Nov 2026)",
+        label: "DBpedia Baselines",
         charts: [
           {
             id: "nl-unseen-acc",
-            title: "DBpedia Unseen · 150 QALD-9-plus training questions (Nov 2026)",
+            title: "DBpedia Unseen · 150 QALD-9-plus training questions",
             subtitle: "Higher is better · Final grounding build",
             direction: "higher",
             maxValue: 100,
@@ -6363,7 +6363,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "nl-unseen-cost",
-            title: "DBpedia Unseen · cost per correct answer (Nov 2026)",
+            title: "DBpedia Unseen · cost per correct answer",
             subtitle: "Lower is better · log scale · USD per correct answer",
             direction: "lower",
             scale: "log",
@@ -6373,7 +6373,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "nl-qald-acc",
-            title: "DBpedia QALD-9-plus test · 107 questions (Nov 2026)",
+            title: "DBpedia QALD-9-plus test · 107 questions",
             subtitle: "Higher is better · Final grounding build",
             direction: "higher",
             maxValue: 100,
@@ -6383,7 +6383,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "nl-db25-acc",
-            title: "DBpedia Text2SPARQL'25 db25 · 74 questions (Nov 2026)",
+            title: "DBpedia Text2SPARQL'25 db25 · 74 questions",
             subtitle: "Higher is better · Final grounding build",
             direction: "higher",
             maxValue: 100,
@@ -6393,7 +6393,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "nl-repair-options",
-            title: "Ask repair options · Haiku 5.5 on 51 validation Qs (Nov 1)",
+            title: "Ask repair options · Haiku 5.5 on 51 validation Qs",
             subtitle: "Higher is better · 3-run mean strict accuracy",
             direction: "higher",
             maxValue: 100,
@@ -6403,7 +6403,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "nl-global-win",
-            title: "GraphRAG baseline win rate · Sonnet 5.5 (Oct 24, 2026)",
+            title: "GraphRAG baseline win rate · Sonnet 5.5",
             subtitle: "Higher is better · comprehensiveness, Opus 5.5 judge",
             direction: "higher",
             maxValue: 100,
@@ -6418,7 +6418,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: "Dec 24–25 sweeps ran on wally (binary e50d361d, harness 2f590616) through a cost-capped proxy; Nov 2026 DBpedia baselines ran on local/stanley stores.",
+    footnote: "Multi-model sweeps ran on wally (binary e50d361d, harness 2f590616) through a cost-capped proxy; DBpedia baselines ran on local/stanley stores.",
   };
 }
 

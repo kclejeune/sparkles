@@ -542,20 +542,20 @@ describe("benchmark-charts extraction", () => {
     assert.notEqual(oxZero.missing, true, "measured zero reads/s must remain a zero mark, not missing");
   });
 
-  test("extracts Dec 24-25 Natural Language Ask 8-pack, GraphRAG multi-model, and DBpedia history charts verbatim", () => {
+  test("extracts Natural Language Ask 8-pack, GraphRAG multi-model, and DBpedia baseline charts verbatim", () => {
     const nl = getBenchmarkCharts("benchmarks/natural-language")!;
     assert.deepEqual(
       nl.tabs!.map((t) => t.label),
       [
-        "Ask 8-Pack (Dec 24)",
+        "Ask 8-Pack",
         "Ask Cost & Per-Pack",
-        "GraphRAG Multi-Model (Dec 25)",
-        "DBpedia History (Nov 2026)",
+        "GraphRAG Multi-Model",
+        "DBpedia Baselines",
       ],
     );
     const allNl = nl.tabs!.flatMap((t) => t.charts);
 
-    // Tab 1 (default): Dec 24 8-pack strict accuracy
+    // Tab 1 (default): 8-pack strict accuracy
     const strict8 = nl.tabs![0]!.charts.find((c) => c.id === "nl-packs-8-strict")!;
     assert.equal(strict8.headline, "213/245 (86.9%)");
     assert.equal(strict8.bars.find((b) => b.label === "Claude Opus 5.6")!.value, 86.9);
@@ -598,7 +598,7 @@ describe("benchmark-charts extraction", () => {
     assert.equal(opusByPack.bars.find((b) => b.label === "ecommerce")!.display, "24/24 (100.0%)");
     assert.equal(opusByPack.bars.find((b) => b.label === "agent-memory")!.display, "24/27 (88.9%)");
 
-    // Tab 3: Dec 25 GraphRAG Multi-Model sweep
+    // Tab 3: GraphRAG Multi-Model sweep
     // Judge-dependent metrics keep criterion means, order agreement and judge notes,
     // without winner highlighting or badges across different judges.
     for (const id of [
@@ -650,7 +650,7 @@ describe("benchmark-charts extraction", () => {
     assert.equal(grGrounding.bars.find((b) => b.label === "Cited facts verified")!.display, "4,995/4,995 (100%)");
     assert.equal(grGrounding.bars.find((b) => b.label === "Global scope routing recall")!.value, 96.7);
 
-    // Tab 4: Nov 2026 DBpedia history preserved (includes Claude Haiku 5.5)
+    // Tab 4: DBpedia baselines preserved (includes Claude Haiku 5.5)
     const unseen = allNl.find((c) => c.id === "nl-unseen-acc")!;
     assert.equal(unseen.bars.find((b) => b.label === "Haiku 5.5")!.value, 63);
     assert.ok(CHART_DATA_SOURCES.includes("benchmarks/natural-language/RESULTS.md"));
@@ -762,6 +762,48 @@ describe("benchmark-charts extraction", () => {
     assert.equal(bindings.tabs![0]!.charts.length, 14);
     assert.equal(bindings.tabs![1]!.charts.length, 14);
     assert.equal(bindings.tabs![2]!.charts.length, 14);
+  });
+
+  test("no chart tab label, title, subtitle, caption, or footnote contains calendar/progress dates", () => {
+    const CALENDAR_DATE_RE = /(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d|202\d-\d{2}-\d{2}/i;
+
+    for (const pageId of BENCHMARK_CHART_PAGE_IDS) {
+      const section = getBenchmarkCharts(pageId)!;
+      if (section.footnote) {
+        assert.doesNotMatch(
+          section.footnote,
+          CALENDAR_DATE_RE,
+          `${pageId} footnote must not contain a calendar/progress date: "${section.footnote}"`,
+        );
+      }
+      for (const tab of section.tabs ?? []) {
+        assert.doesNotMatch(
+          tab.label,
+          CALENDAR_DATE_RE,
+          `${pageId} tab label must not contain a calendar/progress date: "${tab.label}"`,
+        );
+      }
+      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
+      for (const chart of charts) {
+        assert.doesNotMatch(
+          chart.title,
+          CALENDAR_DATE_RE,
+          `${pageId}/${chart.id} title must not contain a calendar/progress date: "${chart.title}"`,
+        );
+        assert.doesNotMatch(
+          chart.subtitle,
+          CALENDAR_DATE_RE,
+          `${pageId}/${chart.id} subtitle must not contain a calendar/progress date: "${chart.subtitle}"`,
+        );
+        if (chart.caption) {
+          assert.doesNotMatch(
+            chart.caption,
+            CALENDAR_DATE_RE,
+            `${pageId}/${chart.id} caption must not contain a calendar/progress date: "${chart.caption}"`,
+          );
+        }
+      }
+    }
   });
 
   test("returns undefined for non-benchmark pages", () => {
