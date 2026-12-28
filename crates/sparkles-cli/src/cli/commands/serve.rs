@@ -27,7 +27,7 @@ use anyhow::{Context, Result, bail};
 use sparkles::store::StoreOptions;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Whether streamed operators may spill to disk (`serve --spill`), and whether their
 /// files are encrypted with keys held only in memory.
@@ -2052,15 +2052,11 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("the server task failed: {e}")))
     });
-    // cancels what still runs (dropping a request's future sets its cancel flag)
-    // and waits a little for it to stop; a write stops before its commit or
-    // finishes it
-    rt.shutdown_timeout(shutdown::CANCEL_WAIT);
-    st_after.shutdown_writers(shutdown::CANCEL_WAIT);
+    shutdown_requests(rt, &st_after, shutdown::CANCEL_WAIT);
     // a shutdown while datasets open waits for those opening now, and leaves
     // the rest registered for the next start
     if let Some(s) = startup_after.lock().take()
-        && let Err(error) = s.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT)
+        && let Err(error) = s.shutdown(Instant::now() + shutdown::CANCEL_WAIT)
     {
         tracing::warn!(target: "sparkles", %error, "worker shutdown timed out, continuing final cleanup");
     }
@@ -2078,6 +2074,53 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         Some(e) => Err(e),
         None => served,
     }
+}
+
+/// Dropping handlers signals cancellation. A write already committing can
+/// finish while the request runtime drains.
+fn shutdown_requests(rt: tokio::runtime::Runtime, st: &state::AppState, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
+    st.shutdown_writers(deadline.saturating_duration_since(Instant::now()));
+}
+
+#[test]
+fn stalled_readers_and_writers_share_one_shutdown_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state::AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap();
+    let ds = st.attach("ds", state::DbType::Persistent, None).unwrap();
+    let writer = st.write_executor(&ds, &Default::default());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (release_reader, reader_stop) = std::sync::mpsc::channel::<()>();
+    let (release_writer, writer_stop) = std::sync::mpsc::channel::<()>();
+    rt.block_on(async {
+        let (started, reader_ready) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = reader_stop.recv_timeout(Duration::from_secs(10));
+        });
+        reader_ready.await.unwrap();
+        let (started, writer_ready) = tokio::sync::oneshot::channel();
+        tokio::spawn(writer.run(move || {
+            started.send(()).unwrap();
+            let _ = writer_stop.recv_timeout(Duration::from_secs(10));
+            Ok(())
+        }));
+        tokio::time::timeout(Duration::from_secs(5), writer_ready)
+            .await
+            .expect("writer queued behind blocked reader")
+            .unwrap();
+    });
+    let wait = Duration::from_millis(500);
+    let start = Instant::now();
+    shutdown_requests(rt, &st, wait);
+    let elapsed = start.elapsed();
+    drop((release_reader, release_writer));
+    assert!(elapsed >= wait && elapsed < wait + wait / 2, "{elapsed:?}");
 }
 
 /// The connection caps of a listener. A trusted proxy carries many clients, so the cap per
@@ -2255,7 +2298,7 @@ fn stream_timeout(seconds: f64) -> std::result::Result<Duration, String> {
         return Err("expected finite positive seconds".into());
     }
     let duration = Duration::try_from_secs_f64(seconds).map_err(|e| e.to_string())?;
-    if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+    if duration.is_zero() || Instant::now().checked_add(duration).is_none() {
         return Err("stream timeout is not representable".into());
     }
     Ok(duration)

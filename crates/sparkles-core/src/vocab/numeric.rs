@@ -74,7 +74,7 @@ pub const GAP: u64 = 8192;
 /// Positions per rank entry: eight words of kinds, one cache line.
 const RANK_IDS: u64 = 128;
 const VALUED_BITS: u64 = 0x8888_8888_8888_8888;
-/// Read-ahead hints are given once per page.
+/// Read-ahead hints are tracked once per 4 KiB chunk.
 const HINT_CHUNK: usize = 4 << 10;
 /// Pages this close are asked for in one request.
 const HINT_GAP: usize = 1;
@@ -662,32 +662,35 @@ impl NumColumn {
         };
         if memory >= 1 << 30 {
             let budget = (memory / 128).min(cache_bytes / 8).min(16 << 20);
-            self.prefetch_prefix(budget as usize);
+            self.prefetch_prefix(budget as usize, rustix::param::page_size());
         }
     }
 
     #[cfg(unix)]
-    fn prefetch_prefix(&self, budget: usize) -> usize {
+    fn prefetch_prefix(&self, budget: usize, page_size: usize) -> usize {
+        // The kernel rounds advice out to whole native pages. Keep the
+        // bounds aligned to the hint bitmap too, even on smaller pages.
+        let unit = page_size.max(HINT_CHUNK);
         let mut left = budget;
         for (_, part) in &self.parts {
-            if left < HINT_CHUNK {
+            if left < unit {
                 break;
             }
             if let Some(col) = part {
-                left -= col.prefetch_prefix(left);
+                left -= col.prefetch_prefix(left, page_size);
             }
         }
-        if self.is_mapped() && self.count != 0 && left >= HINT_CHUNK {
+        if self.is_mapped() && self.count != 0 && left >= unit {
             // Skip the kinds and rank if the opener already read them.
             let start = if self.head.is_some() {
-                self.values / HINT_CHUNK * HINT_CHUNK
+                self.values / unit * unit
             } else {
                 0
             };
             let end = (self.values + self.count as usize * 8)
-                .min(start.saturating_add(left / HINT_CHUNK * HINT_CHUNK));
+                .min(start.saturating_add(left / unit * unit));
             self.advise(std::iter::once((start, end)));
-            left -= (end - start).next_multiple_of(HINT_CHUNK);
+            left -= (end - start).next_multiple_of(unit);
         }
         budget - left
     }
@@ -1214,16 +1217,19 @@ pub(crate) mod tests {
                 .map(|w| w.load(Relaxed).count_ones() as usize)
                 .sum::<usize>()
         };
-        assert_eq!(num.prefetch_prefix(HINT_CHUNK - 1), 0);
+        assert_eq!(num.prefetch_prefix(HINT_CHUNK - 1, HINT_CHUNK), 0);
         assert_eq!(pages(&num), 0);
-        assert_eq!(num.prefetch_prefix(3 * HINT_CHUNK + 1), 3 * HINT_CHUNK);
+        assert_eq!(
+            num.prefetch_prefix(3 * HINT_CHUNK + 1, HINT_CHUNK),
+            3 * HINT_CHUNK
+        );
         assert_eq!(pages(&num), 3);
         let first = num.values / HINT_CHUNK;
         assert_ne!(
             num.hinted[first / 64].load(Relaxed) & (1 << (first % 64)),
             0
         );
-        let total = num.prefetch_prefix(usize::MAX);
+        let total = num.prefetch_prefix(usize::MAX, HINT_CHUNK);
         assert_eq!(total, pages(&num) * HINT_CHUNK);
         assert!(total <= (num.disk_bytes() as usize).next_multiple_of(HINT_CHUNK));
         let (_other, mut second) = numeric_profile_fixture();
@@ -1234,10 +1240,46 @@ pub(crate) mod tests {
         )
         .unwrap();
         let budget = total + HINT_CHUNK;
-        assert_eq!(combined.prefetch_prefix(budget), budget);
+        assert_eq!(combined.prefetch_prefix(budget, HINT_CHUNK), budget);
         let second = combined.parts[1].1.as_ref().unwrap();
         assert_eq!(pages(second), 1);
         assert_eq!(second.hinted[0].load(Relaxed), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upfront_numeric_hints_charge_native_pages_per_partition() {
+        if !crate::index::io_hints() {
+            return;
+        }
+        for page in [16 << 10, 64 << 10] {
+            let (_dir, first) = numeric_profile_fixture();
+            let (_other, mut second) = numeric_profile_fixture();
+            second.head = None;
+            let start = numeric_value_offset(0) / page * page;
+            let end = numeric_value_offset(PROFILE_NUMBERS).next_multiple_of(page);
+            let first_cost = end - start;
+            let combined = NumColumn::combine(
+                vec![(0, Some(first)), (PROFILE_NUMBERS, Some(second))],
+                2 * PROFILE_NUMBERS,
+            )
+            .unwrap();
+            // The first mapping ends on a partial page. Its unused tail
+            // cannot be spent a second time in the next mapping.
+            let budget = first_cost + 2 * page - 1;
+            assert_eq!(combined.prefetch_prefix(budget, page), first_cost + page);
+            let first = combined.parts[0].1.as_ref().unwrap();
+            let second = combined.parts[1].1.as_ref().unwrap();
+            assert_eq!(
+                first.hinted[0].load(Relaxed).trailing_zeros() as usize * HINT_CHUNK,
+                start
+            );
+            assert_eq!(
+                second.hinted[0].load(Relaxed),
+                (1 << (page / HINT_CHUNK)) - 1
+            );
+            assert_eq!(combined.prefetch_prefix(page - 1, page), 0);
+        }
     }
 
     /// A request for the pages of some values marks their chunks once, with the column's

@@ -1980,6 +1980,11 @@ impl PermIndex {
         self.segs.first_key(b, s)
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn directory_hinted(&self, b: usize) -> bool {
+        self.segs.hinted[b / 64].load(std::sync::atomic::Ordering::Relaxed) & (1 << (b % 64)) != 0
+    }
+
     /// Ask the kernel for block `b`'s directory entries, before a reader searches them,
     /// once per process: the entries are small and stay in the page cache.
     pub(crate) fn prefetch_directory(&self, b: usize) {

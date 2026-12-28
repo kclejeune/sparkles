@@ -1224,6 +1224,9 @@ fn block_range(
 /// Bound the work before the first row. When half the window has been
 /// consumed, request only the newly exposed ranges, never the overlap.
 const PREFETCH_RANGES: usize = 16_384;
+// One key can span a whole permutation. Both passes stop at the same
+// prefix of distinct blocks, including when a range crosses the cutoff.
+const PREFETCH_BLOCKS: usize = 64;
 const PREFETCH_CHECK_STEPS: u32 = 1024;
 
 struct ReadAhead {
@@ -1311,7 +1314,8 @@ fn prefetch_window(
         }
         // the directories the reads below search, asked for together on a cold server
         let mut steps = 0u32;
-        for i in window.clone() {
+        let mut remaining = PREFETCH_BLOCKS;
+        'directories: for i in window.clone() {
             steps += 1;
             if steps >= PREFETCH_CHECK_STEPS {
                 steps = 0;
@@ -1326,6 +1330,10 @@ fn prefetch_window(
                     ctx.check()?;
                 }
                 if last != Some(b) {
+                    if remaining == 0 {
+                        break 'directories;
+                    }
+                    remaining -= 1;
                     last = Some(b);
                     idx.prefetch_directory(b);
                 }
@@ -1336,6 +1344,7 @@ fn prefetch_window(
     // a check reads the clock when the request has a deadline, so the loop checks once
     // per `PREFETCH_CHECK_STEPS` ranges and blocks rather than at every one
     let mut steps = 0u32;
+    let mut remaining = PREFETCH_BLOCKS;
     for i in window {
         steps += 1;
         if steps >= PREFETCH_CHECK_STEPS {
@@ -1350,6 +1359,15 @@ fn prefetch_window(
                 steps = 0;
                 ctx.check()?;
             }
+            // Sorted, disjoint ranges can share a block only consecutively.
+            if seen.0 != b {
+                if remaining == 0 {
+                    // Do not start a parallel decode with a partial candidate set.
+                    return ctx.check();
+                }
+                remaining -= 1;
+                seen = (b, 0);
+            }
             // a range of a few rows of the block: the segments the reader decodes, asked
             // for once when consecutive ranges share them
             if let Some((lb, (s0, s1))) = last_span
@@ -1363,9 +1381,6 @@ fn prefetch_window(
                 last_span = Some((b, span));
                 // ranges that read more than a quarter of the block's segments read it
                 // whole, and so do the readers after them
-                if seen.0 != b {
-                    seen = (b, 0);
-                }
                 seen.1 |= ((1u64 << (span.1 - span.0)) - 1) << span.0;
                 if seen.1.count_ones() as usize > idx.dense_limit(b) {
                     idx.mark_dense(b);
@@ -2869,6 +2884,47 @@ mod prefetch_tests {
             ReadAhead::after_first(5 * size, 5 * size + 1).advance(5 * size),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn high_fanout_ranges_share_one_block_allowance_per_window() {
+        use crate::index::{PermIndex, PermWriter};
+
+        if !crate::index::io_hints() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = PermWriter::create(dir.path(), Perm::Spo).unwrap();
+        // One block for the first key, then more than a full window for the next.
+        for i in 0..(PREFETCH_BLOCKS + 2) * BLOCK_ROWS {
+            writer
+                .push([u64::from(i >= BLOCK_ROWS), 1, i as u64, 0])
+                .unwrap();
+        }
+        writer.finish(dir.path(), Perm::Spo).unwrap();
+        let idx = PermIndex::open(dir.path(), Perm::Spo).unwrap();
+        assert!(idx.segmented());
+        let store = Store::in_memory(StoreOptions::default());
+        let mut snap = (*store.snapshot()).clone();
+        drop(store);
+        Arc::get_mut(&mut snap.generation).unwrap().perms[Perm::Spo.index()] = idx;
+        let ctx = Ctx::new(Arc::new(snap));
+        let keys: Vec<_> = (0..=PREFETCH_RANGES as u64).collect();
+        let ranges = Ranges::Keys {
+            prefix: &[],
+            keys: &keys,
+        };
+        let idx = ctx.snap.perm(Perm::Spo);
+        let trace = idx.trace_hints();
+        prefetch(&ctx, Perm::Spo, &ranges, ALL_COLS, &rule()).unwrap();
+        let spans = trace.spans();
+        assert_eq!(spans.len(), PREFETCH_BLOCKS);
+        let cutoff = idx.blocks[PREFETCH_BLOCKS].offset as usize;
+        assert!(spans.iter().all(|&(_, end)| end <= cutoff));
+        for b in 0..idx.blocks.len() {
+            assert_eq!(idx.directory_hinted(b), b < PREFETCH_BLOCKS);
+        }
     }
 
     #[test]
