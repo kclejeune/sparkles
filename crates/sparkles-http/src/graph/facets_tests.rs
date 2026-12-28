@@ -106,7 +106,7 @@ async fn post(app: &Router, uri: &str, body: &J) -> (StatusCode, J) {
 }
 
 async fn facets(app: &Router, body: J) -> J {
-    let (s, j) = post(app, "/$/graph/d/facets", &body).await;
+    let (s, j) = post(app, "/api/v1/datasets/d/graph/facets", &body).await;
     assert_eq!(s, StatusCode::OK, "{body}: {j}");
     j
 }
@@ -465,7 +465,7 @@ async fn node_and_query_sets() {
             "syntax",
         ),
     ] {
-        let (st, j) = post(&s.app, "/$/graph/d/facets", &body).await;
+        let (st, j) = post(&s.app, "/api/v1/datasets/d/graph/facets", &body).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}: {j}");
         assert!(j.to_string().contains(why), "{why}: {j}");
     }
@@ -518,7 +518,7 @@ async fn requests_are_checked_and_budgets_apply() {
         json!({ "within": person(), "candidates": true, "branch": "dev" }),
         json!({ "within": { "nodes": [] }, "candidates": true }),
     ] {
-        let (st, j) = post(&s.app, "/$/graph/d/facets", &body).await;
+        let (st, j) = post(&s.app, "/api/v1/datasets/d/graph/facets", &body).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}: {j}");
     }
     // a facet over the memory budget says why, and the answer still counts the set
@@ -534,7 +534,7 @@ async fn requests_are_checked_and_budgets_apply() {
     let s = server_with(|st| st.limits.query_memory_bytes = Some(64));
     let (st, j) = post(
         &s.app,
-        "/$/graph/d/facets",
+        "/api/v1/datasets/d/graph/facets",
         &json!({ "within": person(), "facets": [{ "property": format!("{EX}age") }] }),
     )
     .await;
@@ -544,7 +544,7 @@ async fn requests_are_checked_and_budgets_apply() {
     let s = server();
     let (st, j) = post(
         &s.app,
-        "/$/graph/d/facets?timeout=0.000001",
+        "/api/v1/datasets/d/graph/facets?timeout=0.000001",
         &json!({ "within": person(), "facets": [{ "property": format!("{EX}age") }] }),
     )
     .await;

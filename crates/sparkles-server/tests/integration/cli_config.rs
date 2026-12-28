@@ -207,11 +207,11 @@ fn a_fuseki_base_directory_with_shiro() {
     }
 }
 
-/// Whether the server on `port` answers `GET /$/ready` with `200`: it listens before its
+/// Whether the server on `port` answers `GET /api/v1/server/ready` with `200`: it listens before its
 /// datasets open.
 fn ready(port: u16) -> bool {
     std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-        && get(port, "/$/ready", "application/json").starts_with("HTTP/1.0 200")
+        && get(port, "/api/v1/server/ready", "application/json").starts_with("HTTP/1.0 200")
 }
 
 fn get(port: u16, path: &str, accept: &str) -> String {
@@ -345,7 +345,7 @@ fn unified_config_check_and_show() {
     let path = d.path();
     std::fs::write(
         path.join("limits.yml"),
-        "version: 1\nserver: {port: 3101, maxRows: 0440}\n",
+        "version: 1\nserver: {port: 3101, maxRows: 0440, lockConfig: true}\n",
     )
     .unwrap();
     std::fs::write(
@@ -387,6 +387,8 @@ fn unified_config_check_and_show() {
     let plan: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
     assert_eq!(plan["server"]["port"], 3102);
     assert_eq!(plan["server"]["maxRows"], 440);
+    assert_eq!(plan["server"]["lockConfig"], true);
+    assert_eq!(plan["provenance"]["lockConfig"], "config:limits.yml");
     assert_eq!(plan["provenance"]["port"], "cli:--port");
     assert_eq!(plan["provenance"]["maxRows"], "config:limits.yml");
     assert_eq!(

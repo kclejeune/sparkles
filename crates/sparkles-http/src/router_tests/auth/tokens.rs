@@ -3,12 +3,12 @@
 
 use super::*;
 
-/// `POST /$/auth/tokens` with a JSON body as `auth` (an `Authorization` value) or a
+/// `POST /api/v1/auth/tokens` with a JSON body as `auth` (an `Authorization` value) or a
 /// session (`cookie`, `csrf`).
 pub(super) async fn mint_as(app: &Router, creds: &[(&str, &str)], body: &str) -> R {
     let mut h = vec![("content-type", "application/json")];
     h.extend_from_slice(creds);
-    call(app, "POST", "/$/auth/tokens", &h, body).await
+    call(app, "POST", "/api/v1/auth/tokens", &h, body).await
 }
 
 fn session_creds<'a>(cookie: &'a str, csrf: &'a str) -> [(&'static str, &'a str); 2] {
@@ -59,12 +59,19 @@ async fn mint_use_list_revoke() {
         StatusCode::NOT_FOUND
     );
     // the token's own whoami
-    let who = get_as(&s.app, "/$/whoami", Some(&t)).await.json();
+    let who = get_as(&s.app, "/api/v1/auth/me", Some(&t)).await.json();
     assert_eq!(who["principal"]["kind"], "token");
     assert_eq!(who["principal"]["name"], id.as_str());
     assert_eq!(who["datasets"], serde_json::json!({ "wiki": "read" }));
 
-    let list = call(&s.app, "GET", "/$/auth/tokens", &[("cookie", &cookie)], "").await;
+    let list = call(
+        &s.app,
+        "GET",
+        "/api/v1/auth/tokens",
+        &[("cookie", &cookie)],
+        "",
+    )
+    .await;
     assert_eq!(list.status, StatusCode::OK, "{}", list.text());
     let l = list.json();
     let tokens = l["tokens"].as_array().unwrap();
@@ -87,7 +94,7 @@ async fn mint_use_list_revoke() {
     let del = call(
         &s.app,
         "DELETE",
-        &format!("/$/auth/tokens/{id}"),
+        &format!("/api/v1/auth/tokens/{id}"),
         &session_creds(&cookie, &csrf),
         "",
     )
@@ -159,7 +166,9 @@ async fn tokens_never_exceed_their_owner_and_chains_shrink() {
         StatusCode::FORBIDDEN
     );
     // the child lists with the same owner
-    let l = get_as(&s.app, "/$/auth/tokens", Some(&a2)).await.json();
+    let l = get_as(&s.app, "/api/v1/auth/tokens", Some(&a2))
+        .await
+        .json();
     assert_eq!(l["tokens"].as_array().unwrap().len(), 2);
 
     // removing bob's team-* grant shrinks both tokens at their next request
@@ -185,7 +194,7 @@ async fn tokens_never_exceed_their_owner_and_chains_shrink() {
     let del = call(
         &s.app,
         "DELETE",
-        &format!("/$/auth/tokens/{t1_id}"),
+        &format!("/api/v1/auth/tokens/{t1_id}"),
         &[("authorization", &bob)],
         "",
     )
@@ -243,7 +252,7 @@ async fn mint_rules() {
     let cfg = call(
         &s.app,
         "DELETE",
-        "/$/auth/tokens/cfg-prometheus",
+        "/api/v1/auth/tokens/cfg-prometheus",
         &[("authorization", &b("alice"))],
         "",
     )
@@ -255,15 +264,15 @@ async fn mint_rules() {
     let carol = call(
         &s.app,
         "DELETE",
-        &format!("/$/auth/tokens/{id}"),
+        &format!("/api/v1/auth/tokens/{id}"),
         &[("authorization", &b("carol"))],
         "",
     )
     .await;
     assert_eq!(carol.status, StatusCode::NOT_FOUND);
-    let all_bob = get_as(&s.app, "/$/auth/tokens?all=true", Some(&b("bob"))).await;
+    let all_bob = get_as(&s.app, "/api/v1/auth/tokens?all=true", Some(&b("bob"))).await;
     assert_eq!(all_bob.status, StatusCode::FORBIDDEN);
-    let all = get_as(&s.app, "/$/auth/tokens?all=true", Some(&b("alice")))
+    let all = get_as(&s.app, "/api/v1/auth/tokens?all=true", Some(&b("alice")))
         .await
         .json();
     let ids: Vec<&str> = all["tokens"]
@@ -279,7 +288,7 @@ async fn mint_rules() {
     let by_owner = call(
         &s.app,
         "DELETE",
-        "/$/auth/tokens?owner=user:bob",
+        "/api/v1/auth/tokens?owner=user:bob",
         &[("authorization", &b("alice"))],
         "",
     )
@@ -291,14 +300,14 @@ async fn mint_rules() {
     let del = call(
         &s.app,
         "DELETE",
-        "/$/auth/tokens/self",
+        "/api/v1/auth/tokens/self",
         &[("authorization", &me)],
         "",
     )
     .await;
     assert_eq!(del.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        get_as(&s.app, "/$/whoami", Some(&me)).await.status,
+        get_as(&s.app, "/api/v1/auth/me", Some(&me)).await.status,
         StatusCode::UNAUTHORIZED
     );
 }
@@ -314,7 +323,7 @@ async fn tokens_survive_a_restart() {
     let del = call(
         &s.app,
         "DELETE",
-        &format!("/$/auth/tokens/{gone_id}"),
+        &format!("/api/v1/auth/tokens/{gone_id}"),
         &[("authorization", &b("bob"))],
         "",
     )
@@ -341,10 +350,10 @@ async fn token_routes_are_absent_without_auth() {
         enabled: false,
         ..Default::default()
     });
-    let c = get_as(&s.app, "/$/auth/config", None).await;
+    let c = get_as(&s.app, "/api/v1/auth/config", None).await;
     assert_eq!(c.json(), serde_json::json!({ "enabled": false }));
     assert_eq!(
-        get_as(&s.app, "/$/auth/tokens", None).await.status,
+        get_as(&s.app, "/api/v1/auth/tokens", None).await.status,
         StatusCode::NOT_FOUND
     );
 }
@@ -372,13 +381,13 @@ async fn frozen_servers_still_admit_sessions_and_token_revocation() {
         let revoked = call(
             &s.app,
             "DELETE",
-            &format!("/$/auth/tokens/{id}"),
+            &format!("/api/v1/auth/tokens/{id}"),
             &creds,
             "",
         )
         .await;
         assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.text());
-        let logout = call(&s.app, "POST", "/$/auth/logout", &creds, "").await;
+        let logout = call(&s.app, "POST", "/api/v1/auth/logout", &creds, "").await;
         assert_eq!(logout.status, StatusCode::OK, "{}", logout.text());
     }
 }

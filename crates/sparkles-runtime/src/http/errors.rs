@@ -158,12 +158,12 @@ impl ApiError {
 #[derive(Clone)]
 pub struct ErrorJson(pub J);
 
-/// Whether a request to `route`, a route such as `/$/ontology/{ds}/axioms`, reads the
+/// Whether a request to `route`, a route such as `/api/v1/datasets/{ds}/ontology/axioms`, reads the
 /// kept classification, whose answers and refusals are never cached.
 pub fn kept_route(route: &str, method: &Method, uri: &Uri) -> bool {
     match route {
-        "/$/ontology/{ds}/classification" => true,
-        "/$/ontology/{ds}/axioms" | "/$/ontology/{ds}/entity" => {
+        "/api/v1/datasets/{ds}/ontology/classification" => true,
+        "/api/v1/datasets/{ds}/ontology/axioms" | "/api/v1/datasets/{ds}/ontology/entity" => {
             matches!(*method, Method::GET | Method::HEAD)
                 && Params::from_query(uri).get("classification").is_some()
         }
@@ -176,15 +176,15 @@ pub fn kept_route(route: &str, method: &Method, uri: &Uri) -> bool {
 pub fn kept_request(method: &Method, uri: &Uri) -> bool {
     let Some((ds, tail)) = uri
         .path()
-        .strip_prefix("/$/ontology/")
-        .and_then(|rest| rest.split_once('/'))
+        .strip_prefix("/api/v1/datasets/")
+        .and_then(|rest| rest.split_once("/ontology/"))
     else {
         return false;
     };
     let route = match tail {
-        "classification" => "/$/ontology/{ds}/classification",
-        "axioms" => "/$/ontology/{ds}/axioms",
-        "entity" => "/$/ontology/{ds}/entity",
+        "classification" => "/api/v1/datasets/{ds}/ontology/classification",
+        "axioms" => "/api/v1/datasets/{ds}/ontology/axioms",
+        "entity" => "/api/v1/datasets/{ds}/ontology/entity",
         _ => return false,
     };
     !ds.is_empty() && kept_route(route, method, uri)
@@ -673,7 +673,7 @@ pub fn dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>> {
 
 /// The `503` of a request to a dataset that is still opening (`dataset-opening`, with
 /// `Retry-After`) or that failed to open (`dataset-failed`, with the failure's `kind`).
-/// The reason itself names paths, so it is only in `GET /$/server` and `/$/ready` for
+/// The reason itself names paths, so it is only in `GET /$/server` and `/api/v1/server/ready` for
 /// server administrators.
 pub fn unavailable_error(name: &str, u: &crate::state::Unavailable) -> ApiError {
     match u {

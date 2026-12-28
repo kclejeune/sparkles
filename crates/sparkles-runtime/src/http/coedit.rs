@@ -1,7 +1,7 @@
 //! Real-time co-editing in the Ontology Workbench (spec U12, roadmap item 629):
 //! editor presence per `(branch, graph, entity)`, live SSE broadcast of presence
 //! changes and committed entity-axiom deltas, and concurrent axiom-level merge on
-//! `POST /$/ontology/{ds}/axioms`.
+//! `POST /api/v1/datasets/{ds}/ontology/axioms`.
 //!
 //! A room is keyed by the store's branch id, so a branch never shares a room with `main`
 //! or with an earlier branch of the same name. Presence carries no axiom text. A delta

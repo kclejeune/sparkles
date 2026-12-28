@@ -76,7 +76,7 @@ pub(super) enum Route {
 }
 
 /// The Fuseki route of a matched route (`None`: no Fuseki endpoint, such as `/$/…`,
-/// `/{ds}/shex` or `/{ds}/explain`).
+/// `/api/v1/datasets/{ds}/validation/shex` or `/api/v1/datasets/{ds}/sparql/plan`).
 pub(super) fn route(r: Option<&str>) -> Option<Route> {
     Some(match r? {
         "/{ds}" => Route::Dataset,
@@ -269,7 +269,7 @@ mod tests {
             name(Route::Shacl, Op::Shacl, false),
             Some(("shacl", "SHACL"))
         );
-        assert_eq!(route(Some("/{ds}/shex")), None);
+        assert_eq!(route(Some("/api/v1/datasets/{ds}/validation/shex")), None);
         assert_eq!(route(Some("/$/metrics")), None);
         assert_eq!(route(Some("/{ds}/upload")), Some(Route::Upload));
     }

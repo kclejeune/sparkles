@@ -1,5 +1,5 @@
 //! Stored, parameterized queries and updates (C16): `/$/queries/{ds}[/{name}[/versions]]`
-//! manages them and `/{ds}/queries/{name}` runs one. A run's parameter values are checked
+//! manages them and `/api/v1/datasets/{ds}/stored-queries/{name}/run` runs one. A run's parameter values are checked
 //! against their types and bound to the query's variables as initial bindings, then the
 //! query runs exactly as one sent to `/{ds}/sparql` with the caller's budgets and view.
 //! Stored updates run through the write path with the same guards, branch selection, audit
@@ -77,7 +77,7 @@ pub fn stored_json(ds: &Dataset, name: &str, s: &Stored) -> J {
     j
 }
 
-/// `GET /$/queries/{ds}`: list stored queries visible to the caller. GraphQL definitions
+/// `GET /api/v1/datasets/{ds}/stored-queries`: list stored queries visible to the caller. GraphQL definitions
 /// are listed apart, so that a client of `queries` finds SPARQL there only.
 pub(super) async fn list(
     st: St,
@@ -130,7 +130,7 @@ impl axum::extract::FromRequest<Arc<AppState>> for StoredRunBody {
     }
 }
 
-/// `GET /$/queries/{ds}/{name}`: get a stored query visible to the caller.
+/// `GET /api/v1/datasets/{ds}/stored-queries/{name}`: get a stored query visible to the caller.
 pub(super) async fn get_query(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -153,7 +153,7 @@ pub(super) async fn get_query(
     Ok(r)
 }
 
-/// `GET /$/queries/{ds}/{name}/versions`: versions of a visible query.
+/// `GET /api/v1/datasets/{ds}/stored-queries/{name}/versions`: versions of a visible query.
 pub(super) async fn versions(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -181,7 +181,7 @@ fn precondition(headers: &HeaderMap, exists: bool) -> ApiResult<Option<u64>> {
     super::version::precondition(headers, exists, "the stored query does not exist")
 }
 
-/// `PUT /$/queries/{ds}/{name}`: the JSON definition, with an optional `message`.
+/// `PUT /api/v1/datasets/{ds}/stored-queries/{name}`: the JSON definition, with an optional `message`.
 pub(super) async fn put_query(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -191,7 +191,7 @@ pub(super) async fn put_query(
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let mut j: J = serde_json::from_slice(&body)
@@ -287,7 +287,7 @@ pub(super) async fn put_query(
     .await
 }
 
-/// `DELETE /$/queries/{ds}/{name}`
+/// `DELETE /api/v1/datasets/{ds}/stored-queries/{name}`
 pub(super) async fn delete_query(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -296,7 +296,7 @@ pub(super) async fn delete_query(
     headers: HeaderMap,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let owner = owner_param(&Params::from_query(&uri));
@@ -452,7 +452,7 @@ fn head_precondition(
     })
 }
 
-/// `GET` or `POST /{ds}/queries/{name}`: run a stored query or update.
+/// `GET` or `POST /api/v1/datasets/{ds}/stored-queries/{name}/run`: run a stored query or update.
 pub(super) async fn run(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -464,6 +464,8 @@ pub(super) async fn run(
 ) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
     let mut params = Params::from_query(&uri);
+    // The branch selector is consumed by the router before binding parameters.
+    params.0.retain(|(name, _)| name != "branch");
     let mut json_body = None;
     if method == Method::POST && !body.is_empty() {
         match content_type(&headers).as_str() {
@@ -528,7 +530,7 @@ pub(super) async fn run(
     }
 
     if stored.definition.is_graphql() {
-        // as `/{ds}/graphql` needs
+        // as `/api/v1/datasets/{ds}/graphql` needs
         if !p.can_at(&ds.name, Endpoint::Graphql, Level::Read) {
             return Err(err(
                 StatusCode::FORBIDDEN,
@@ -695,7 +697,7 @@ async fn run_update(
     }
     // the update itself refuses a request that is not a dry run
     if st.read_only && !st.allow_dry_runs {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     super::history::reject_at(&params)?;
     let given = values(&params, json_body, RESERVED_UPDATE)?;

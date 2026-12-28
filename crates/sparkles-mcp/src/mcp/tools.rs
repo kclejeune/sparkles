@@ -232,7 +232,7 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "assert_facts" => t.assert_facts(args),
         "register_source" => t.register_source(args),
         "ingest_episode" => t.ingest_episode(args),
-        // `POST /$/ingest/{ds}`, never offered as a tool
+        // `POST /api/v1/datasets/{ds}/ai/ingestions`, never offered as a tool
         "register_converted" => t.register_converted(args),
         "read_chunks" => t.read_chunks(args),
         "list_sources" => t.list_sources(args),
@@ -242,7 +242,7 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "handoff_branch" => t.handoff_branch(args),
         "merge_branch" => t.merge_branch(args),
         "delete_branch" => t.delete_branch(args),
-        // `POST /{ds}/memory/brief`, never offered as a tool
+        // `POST /api/v1/datasets/{ds}/memory/brief`, never offered as a tool
         "memory_brief" => t.memory_brief(args),
         // the review routes of C18 §7.10 and §8.9, never offered as tools
         "memory_inbox" => t.memory_inbox(args),
@@ -344,7 +344,7 @@ pub fn remaining(deadline: Instant) -> Result<Duration, Error> {
         .ok_or(Error::Timeout)
 }
 
-/// The prefixes of a dataset: the well-known ones (as `/$/prefixes/{ds}`) and those
+/// The prefixes of a dataset: the well-known ones (as `/api/v1/datasets/{ds}/settings/prefixes`) and those
 /// seen at load or set on the dataset, which win.
 pub fn dataset_prefixes(ds: &Dataset) -> BTreeMap<String, String> {
     let mut p = sparkles::io::standard_prefixes();
@@ -1794,7 +1794,7 @@ impl Tools<'_> {
 
     // ------------------------------------------------------------- explain_query ------
 
-    /// The plan of `explain_query` and `POST /{ds}/sparql/explain` (C18 §6.6, §9.6):
+    /// The plan of `explain_query` and `POST /api/v1/datasets/{ds}/ai/query-explanations` (C18 §6.6, §9.6):
     /// the estimated plan with its warnings, or with `run` the plan of a read-only run,
     /// partial when a budget stopped it, or with `given` the client's plan.
     ///

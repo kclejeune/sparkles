@@ -104,7 +104,7 @@ async fn handler_panic_returns_an_internal_error_and_counts_once() {
 #[tokio::test]
 async fn service_cache_setting_can_be_replaced_and_reset() {
     let s = server_with_type(DbType::Persistent);
-    let uri = "/$/service-cache/ds";
+    let uri = "/api/v1/datasets/ds/settings/service-cache";
     let body = r#"{"disk":true,"diskMb":2,"ttlSeconds":17}"#;
     let r = send(&s.app, req("PUT", uri, Some("application/json"), body)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -248,4 +248,18 @@ async fn get_json(app: &Router, uri: &str) -> J {
     let r = get_uri(app, uri).await;
     assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
     r.json()
+}
+
+#[tokio::test]
+async fn replication_snapshots_require_a_peer_even_on_an_open_server() {
+    let s = server();
+    for suffix in [
+        "settings/replication",
+        "settings/%72eplication",
+        "replication",
+        "replication/commits",
+    ] {
+        let r = get_uri(&s.app, &format!("/api/v1/datasets/ds/{suffix}")).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{suffix}");
+    }
 }

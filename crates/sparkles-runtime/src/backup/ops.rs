@@ -651,7 +651,7 @@ pub fn gc(
 
 /// Start a `backup-gc` task on repository `repo` (server-scoped, cancellable; the
 /// repository counts as in use while it runs): `409 repository-read-only`. The
-/// receiver is told once the task runs or queues. For `POST /$/repositories/{repo}/gc`
+/// receiver is told once the task runs or queues. For `POST /api/v1/server/backups/repositories/{repo}/gc`
 /// and `gcAfterRetention` (`admission`: that of the request, see
 /// [`BackupState::admit`](super::BackupState::admit)).
 pub fn start_gc(

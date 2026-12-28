@@ -1,8 +1,8 @@
-//! Incremental views (spec F13 §2.1): `/$/views/{ds}` lists a dataset's views with
-//! their state, `/$/views/{ds}/{name}` defines, reads and removes one, and
-//! `/$/views/{ds}/{name}/rebuild` evaluates one again. `SERVICE view:read` reads a
-//! view's rows inside a query. `/$/view-graphs/{ds}` lists the output graphs of `graph`
-//! views and those marked as undeclassified, and `/$/view-graphs/{ds}/declassify`
+//! Incremental views (spec F13 §2.1): `/api/v1/datasets/{ds}/views` lists a dataset's views with
+//! their state, `/api/v1/datasets/{ds}/views/{name}` defines, reads and removes one, and
+//! `/api/v1/datasets/{ds}/views/{name}/rebuild` evaluates one again. `SERVICE view:read` reads a
+//! view's rows inside a query. `/api/v1/datasets/{ds}/view-graphs` lists the output graphs of `graph`
+//! views and those marked as undeclassified, and `/api/v1/datasets/{ds}/view-graphs/declassify`
 //! removes a mark.
 
 use super::{AdminBody, ApiError, ApiResult, St, blocking, dataset, err};
@@ -66,7 +66,7 @@ fn readable_for(reader: &Option<Option<Arc<GraphAccess>>>, readable: bool) -> bo
     reader.is_some() && readable
 }
 
-/// `GET /$/views/{ds}`
+/// `GET /api/v1/datasets/{ds}/views`
 pub(super) async fn list(
     st: St,
     Path(ds_name): Path<String>,
@@ -95,7 +95,7 @@ pub(super) async fn list(
     Ok(Json(json!({ "dataset": ds.name, "views": views })))
 }
 
-/// `GET /$/views/{ds}/{name}`
+/// `GET /api/v1/datasets/{ds}/views/{name}`
 pub(super) async fn get_view(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -123,7 +123,7 @@ pub(super) async fn get_view(
 /// The read-only refusal of a view management request, recorded in the audit log.
 fn read_only(ds: &str, view: &str, p: &Principal) -> ApiError {
     manage_refused(ds, view, p, "read-only");
-    err(StatusCode::FORBIDDEN, "server is read-only")
+    sparkles_runtime::config::Refusal::ServerReadOnly.into()
 }
 
 // Selectors also govern branches created later. A wildcard requires a
@@ -153,7 +153,7 @@ fn authorize_branches<'a>(
     }
 }
 
-/// `PUT /$/views/{ds}/{name}`. Branch views retain their definer so each
+/// `PUT /api/v1/datasets/{ds}/views/{name}`. Branch views retain their definer so each
 /// branch resolves the user's own graph grants on that branch.
 pub(super) async fn put_view(
     st: St,
@@ -303,7 +303,7 @@ fn build_task(
                 // the runtime logged the cause
                 sparkles::incr::ViewState::Failed { .. } => {
                     Err(sparkles_runtime::state::TaskFailure::error(format!(
-                        "view {name} could not be evaluated; GET /$/views/{}/{name} shows its state",
+                        "view {name} could not be evaluated; GET /api/v1/datasets/{}/views/{name} shows its state",
                         followed.name
                     )))
                 }
@@ -327,7 +327,7 @@ pub(super) struct DeleteQuery {
     drop_graph: bool,
 }
 
-/// `DELETE /$/views/{ds}/{name}`
+/// `DELETE /api/v1/datasets/{ds}/views/{name}`
 pub(super) async fn delete_view(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -367,7 +367,7 @@ pub(super) async fn delete_view(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /$/views/{ds}/{name}/rebuild`
+/// `POST /api/v1/datasets/{ds}/views/{name}/rebuild`
 pub(super) async fn rebuild(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -400,6 +400,10 @@ pub(super) async fn rebuild(
     );
     Ok((
         StatusCode::ACCEPTED,
+        [(
+            axum::http::header::LOCATION,
+            format!("/api/v1/server/tasks/{}", task.id),
+        )],
         Json(json!({ "dataset": ds.name, "name": name, "task": task.id })),
     )
         .into_response())
@@ -417,7 +421,7 @@ fn whole_dataset(p: &Principal, ds: &str) -> ApiResult<()> {
     ))
 }
 
-/// `GET /$/view-graphs/{ds}`
+/// `GET /api/v1/datasets/{ds}/view-graphs`
 pub(super) async fn list_graphs(
     st: St,
     Path(ds_name): Path<String>,
@@ -435,7 +439,7 @@ struct Declassify {
     graph: String,
 }
 
-/// `POST /$/view-graphs/{ds}/declassify`
+/// `POST /api/v1/datasets/{ds}/view-graphs/declassify`
 pub(super) async fn declassify(
     st: St,
     Path(ds_name): Path<String>,
@@ -443,7 +447,7 @@ pub(super) async fn declassify(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     whole_dataset(&p, &ds.name)?;

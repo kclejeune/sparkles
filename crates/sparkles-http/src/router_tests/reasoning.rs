@@ -90,17 +90,22 @@ async fn inference_freshness_lifecycle() {
     let app = router(st.clone());
 
     // nothing materialized yet
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["reasoning"], J::Null);
     assert_eq!(s["head"], 1);
     // a re-run needs a recorded status
-    let r = post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    let r = post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
 
-    let r = post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     let c = s["commit"].as_u64().unwrap();
     assert_eq!(
         (s["stale"].clone(), s["commitsSince"].clone()),
@@ -114,7 +119,7 @@ async fn inference_freshness_lifecycle() {
     assert_eq!(hdr, None, "fresh inferences send no header");
 
     update(&app, "t", "INSERT DATA { ex:y a ex:C }").await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], true);
     assert_eq!(s["commitsSince"], 1);
     assert_eq!(s["head"], c + 1);
@@ -146,22 +151,28 @@ async fn inference_freshness_lifecycle() {
     .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
-    assert_eq!(get_json(&app, "/$/reason/t").await["commitsSince"], 1);
+    assert_eq!(
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["commitsSince"],
+        1
+    );
 
     // nor does a restart
     drop(app);
     drop(st);
     let st = open(dir.path(), None, false);
     let app = router(st.clone());
-    assert_eq!(get_json(&app, "/$/reason/t").await["commitsSince"], 1);
+    assert_eq!(
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["commitsSince"],
+        1
+    );
 
-    let r = post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    let r = post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], false);
     assert_eq!(s["commit"], c + 2);
-    let commit = get_json(&app, &format!("/$/commits/t/{}", c + 2)).await;
+    let commit = get_json(&app, &format!("/api/v1/datasets/t/commits/{}", c + 2)).await;
     assert_eq!(commit["commit"]["kind"], "reason");
     let (rows, hdr) = b_instances(&app, "t").await;
     assert_eq!(rows, ["http://ex.org/x", "http://ex.org/y"]);
@@ -185,9 +196,14 @@ async fn only_default_graph_commits_make_inferences_stale() {
     st.create("t", DbType::Persistent).unwrap();
     load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
     let app = router(st.clone());
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
-    let c = get_json(&app, "/$/reason/t").await["commit"]
+    let c = get_json(&app, "/api/v1/datasets/t/reasoning").await["commit"]
         .as_u64()
         .unwrap();
 
@@ -199,7 +215,7 @@ async fn only_default_graph_commits_make_inferences_stale() {
         "INSERT DATA { GRAPH <urn:x-sparkles:inferred> { ex:z a ex:B } }",
     )
     .await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], false, "{s}");
     assert_eq!(s["commitsSince"], 2);
     assert_eq!(s["head"], c + 2);
@@ -219,11 +235,14 @@ async fn only_default_graph_commits_make_inferences_stale() {
     drop(st);
     let st = open(dir.path(), auto(), false);
     let app = router(st.clone());
-    assert_eq!(get_json(&app, "/$/reason/t").await["stale"], false);
+    assert_eq!(
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["stale"],
+        false
+    );
 
     // a change to the default graph makes them stale, counting every commit since
     update(&app, "t", "INSERT DATA { ex:w a ex:C }").await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], true);
     assert_eq!(s["commitsSince"], 3);
     let (_, hdr) = b_instances(&app, "t").await;
@@ -231,7 +250,10 @@ async fn only_default_graph_commits_make_inferences_stale() {
     sparkles_runtime::reasoning::auto_reason_tick(&st, Instant::now() + Duration::from_secs(60));
     wait_tasks(&st).await;
     assert_eq!(st.tasks.lock().len(), 1, "an automatic run");
-    assert_eq!(get_json(&app, "/$/reason/t").await["stale"], false);
+    assert_eq!(
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["stale"],
+        false
+    );
 }
 
 #[tokio::test]
@@ -258,7 +280,7 @@ async fn legacy_or_foreign_status_is_unknown() {
     let auto = AutoReason::new(Duration::ZERO, None);
     let st = open(dir.path(), Some(auto), false);
     let app = router(st.clone());
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(
         (s["stale"].clone(), s["commitsSince"].clone()),
         (J::Null, J::Null)
@@ -281,7 +303,7 @@ async fn legacy_or_foreign_status_is_unknown() {
     )
     .unwrap();
     let st = open(dir.path(), None, false);
-    let s = get_json(&router(st), "/$/reason/t").await;
+    let s = get_json(&router(st), "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], J::Null);
     assert_eq!(s["staleReason"], "recorded for another dataset");
 }
@@ -300,7 +322,12 @@ async fn automatic_runs_after_the_debounce() {
     st.attach("t", DbType::Mem, None).unwrap();
     load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
     let app = router(st.clone());
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
     let t0 = Instant::now();
     // fresh: nothing to do
@@ -310,7 +337,7 @@ async fn automatic_runs_after_the_debounce() {
     update(&app, "t", "INSERT DATA { ex:y a ex:C }").await;
     sparkles_runtime::reasoning::auto_reason_tick(&st, t0);
     assert_eq!(st.tasks.lock().len(), 1, "within the debounce");
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert!(s["auto"]["scheduledAt"].is_string(), "{s}");
     // writes keep coming: the head changed, the debounce restarts
     update(&app, "t", "INSERT DATA { ex:z a ex:C }").await;
@@ -325,7 +352,7 @@ async fn automatic_runs_after_the_debounce() {
         tasks[1].message.as_deref().unwrap().starts_with("auto: "),
         "{tasks:?}"
     );
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], false);
     // the automatic run updated the closure the dataset keeps in memory
     assert_eq!(tasks[1].detail.as_ref().unwrap()["method"], "incremental");
@@ -361,9 +388,14 @@ async fn incremental_runs() {
     st.create("t", DbType::Persistent).unwrap();
     load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
     let app = router(st.clone());
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["run"]["method"], "full", "{s}");
     assert_eq!(s["run"].get("fallback"), None);
 
@@ -373,9 +405,9 @@ async fn incremental_runs() {
         "DELETE DATA { ex:x a ex:C } ; INSERT DATA { ex:y a ex:C }",
     )
     .await;
-    post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], false);
     assert_eq!(s["run"]["method"], "incremental", "{s}");
     let c = &s["run"]["changes"];
@@ -399,9 +431,14 @@ async fn incremental_runs() {
 
     // asked for in full
     update(&app, "t", "INSERT DATA { ex:z a ex:C }").await;
-    post_json(&app, "/$/reason/t", r#"{"rerun":true,"full":true}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"rerun":true,"full":true}"#,
+    )
+    .await;
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(
         (&s["run"]["method"], &s["stale"]),
         (&serde_json::json!("full"), &serde_json::json!(false))
@@ -413,18 +450,23 @@ async fn incremental_runs() {
     let st = open(dir.path(), None, false);
     let app = router(st.clone());
     update(&app, "t", "DELETE DATA { ex:y a ex:C }").await;
-    post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["run"]["method"], "incremental", "{s}");
     assert_eq!(s["run"]["changes"]["source"], "store", "{s}");
     let (rows, _) = b_instances(&app, "t").await;
     assert_eq!(rows, ["http://ex.org/z"]);
 
     // another profile runs in full, and says why
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs-simple"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs-simple"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["run"]["method"], "full");
     assert_eq!(
         s["run"]["fallback"], "the rules changed since the previous run",
@@ -451,13 +493,13 @@ async fn input_graphs_and_imports() {
     .await;
     let r = post_json(
         &app,
-        "/$/reason/t",
+        "/api/v1/datasets/t/reasoning",
         r#"{"profile":"rdfs","ontologyGraphs":["http://ex.org/onto"]}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(
         s["inputGraphs"],
         serde_json::json!(["default", "http://ex.org/onto"]),
@@ -482,7 +524,7 @@ async fn input_graphs_and_imports() {
 
     // a graph the run does not read: still fresh
     update(&app, "t", "INSERT DATA { GRAPH ex:other { ex:y a ex:C } }").await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(
         (&s["stale"], &s["commitsSince"]),
         (&J::Bool(false), &J::from(1))
@@ -495,13 +537,13 @@ async fn input_graphs_and_imports() {
          INSERT DATA { GRAPH ex:onto { ex:A rdfs:subClassOf ex:B } }",
     )
     .await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], true, "{s}");
     let (_, hdr) = b_instances(&app, "t").await;
     assert_eq!(hdr.as_deref(), Some("stale; commits-since=2"));
-    post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], false, "{s}");
     assert_eq!(s["run"]["method"], "incremental", "{s}");
     let (rows, hdr) = b_instances(&app, "t").await;
@@ -509,16 +551,22 @@ async fn input_graphs_and_imports() {
 
     // the missing import appears: stale, and the re-run reads it, in full
     update(&app, "t", "INSERT DATA { GRAPH ex:extra { ex:z a ex:C } }").await;
-    assert_eq!(get_json(&app, "/$/reason/t").await["stale"], true);
+    assert_eq!(
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["stale"],
+        true
+    );
     // after a restart, the staleness of named graphs comes from the commit diff
     drop(app);
     drop(st);
     let st = open(dir.path(), auto(), false);
     let app = router(st.clone());
-    assert_eq!(get_json(&app, "/$/reason/t").await["stale"], true);
-    post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    assert_eq!(
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["stale"],
+        true
+    );
+    post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(
         s["run"]["fallback"], "the input graphs changed since the previous run",
         "{s}"
@@ -530,12 +578,17 @@ async fn input_graphs_and_imports() {
     // bad input graphs
     let r = post_json(
         &app,
-        "/$/reason/t",
+        "/api/v1/datasets/t/reasoning",
         r#"{"profile":"rdfs","dataGraphs":["urn:x-sparkles:inferred"]}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = post_json(&app, "/$/reason/t", r#"{"imports":"sometimes"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"imports":"sometimes"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 }
 
@@ -564,10 +617,10 @@ async fn fetched_imports() {
             "altName": format!("file://{}/onto.ttl", docs.path().canonicalize().unwrap().display()),
         }],
     });
-    let r = post_json(&app, "/$/reason/t", &body.to_string()).await;
+    let r = post_json(&app, "/api/v1/datasets/t/reasoning", &body.to_string()).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(
         s["fetchedImports"],
         serde_json::json!(["http://ex.org/onto"]),
@@ -591,12 +644,12 @@ async fn fetched_imports() {
         "<http://ex.org/C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/D> .",
     )
     .unwrap();
-    post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     wait_tasks(&st).await;
     assert_eq!(b_instances(&app, "t").await.0, ["http://ex.org/x"]);
     post_json(
         &app,
-        "/$/reason/t",
+        "/api/v1/datasets/t/reasoning",
         r#"{"rerun":true,"refreshImports":true}"#,
     )
     .await;
@@ -630,7 +683,7 @@ async fn no_automatic_runs_on_a_read_only_server() {
     load(&st, "t", "ex:y a ex:C .");
     sparkles_runtime::reasoning::auto_reason_tick(&st, Instant::now() + Duration::from_secs(60));
     assert!(st.tasks.lock().is_empty());
-    let s = get_json(&router(st.clone()), "/$/reason/t").await;
+    let s = get_json(&router(st.clone()), "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], true);
     assert_eq!(s["auto"]["enabled"], false);
 }
@@ -648,9 +701,10 @@ async fn diagnostics_over_chosen_graphs() {
         "INSERT DATA { GRAPH ex:data { ex:tom a ex:Cat, ex:Dog } }",
     )
     .await;
-    let r = get_json(&app, "/$/reason/t/diagnostics").await;
+    let r = get_json(&app, "/api/v1/datasets/t/reasoning/diagnostics").await;
     assert_eq!(r["status"], "none-found");
-    let q = "/$/reason/t/diagnostics?graph=default&graph=http%3A%2F%2Fex.org%2Fdata";
+    let q =
+        "/api/v1/datasets/t/reasoning/diagnostics?graph=default&graph=http%3A%2F%2Fex.org%2Fdata";
     let r = get_json(&app, q).await;
     assert_eq!(r["status"], "violations-found", "{r}");
     assert_eq!(r["scope"]["graph"], "graphs");
@@ -660,7 +714,7 @@ async fn diagnostics_over_chosen_graphs() {
     );
     let r = send(
         &app,
-        Request::get("/$/reason/t/diagnostics?graph=nope")
+        Request::get("/api/v1/datasets/t/reasoning/diagnostics?graph=nope")
             .body(Body::empty())
             .unwrap(),
     )
@@ -679,11 +733,16 @@ async fn diagnostics_timeout_keeps_the_materialized_report() {
         "ex:Kitten rdfs:subClassOf ex:Cat . ex:tom a ex:Kitten .",
     );
     let app = router(st.clone());
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
     let r = get_json(
         &app,
-        "/$/reason/t/diagnostics?checks=disjoint-classes&timeout=0.000000001",
+        "/api/v1/datasets/t/reasoning/diagnostics?checks=disjoint-classes&timeout=0.000000001",
     )
     .await;
     assert_eq!(r["status"], "incomplete");
@@ -707,7 +766,7 @@ async fn diagnostics_endpoint() {
          ex:tom a ex:Kitten, ex:Dog .",
     );
     let app = router(st.clone());
-    let r = get_json(&app, "/$/reason/t/diagnostics").await;
+    let r = get_json(&app, "/api/v1/datasets/t/reasoning/diagnostics").await;
     assert_eq!(r["diagnosticsFormat"], 1);
     assert_eq!(r["dataset"], "t");
     assert_eq!(r["status"], "violations-found");
@@ -724,8 +783,11 @@ async fn diagnostics_endpoint() {
     );
     // Turtle, by Accept or by format
     for (path, accept) in [
-        ("/$/reason/t/diagnostics", "text/turtle"),
-        ("/$/reason/t/diagnostics?format=turtle", "*/*"),
+        ("/api/v1/datasets/t/reasoning/diagnostics", "text/turtle"),
+        (
+            "/api/v1/datasets/t/reasoning/diagnostics?format=turtle",
+            "*/*",
+        ),
     ] {
         let r = send(
             &app,
@@ -741,26 +803,39 @@ async fn diagnostics_endpoint() {
         assert!(ttl.contains("sh:focusNode ex:tom"), "{ttl}");
         assert!(ttl.contains("spk:dataset \"t\""), "{ttl}");
     }
-    let r = get_json(&app, "/$/reason/t/diagnostics?closure=none").await;
+    let r = get_json(
+        &app,
+        "/api/v1/datasets/t/reasoning/diagnostics?closure=none",
+    )
+    .await;
     assert_eq!(r["status"], "none-found");
     let r = get_json(
         &app,
-        "/$/reason/t/diagnostics?checks=same-different,thing-empty",
+        "/api/v1/datasets/t/reasoning/diagnostics?checks=same-different,thing-empty",
     )
     .await;
     assert_eq!(r["checks"].as_array().unwrap().len(), 2);
 
     // with (stale) inferences: the scope says so
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
     update(&app, "t", "INSERT DATA { ex:felix a ex:Cat }").await;
-    let r = get_json(&app, "/$/reason/t/diagnostics").await;
+    let r = get_json(&app, "/api/v1/datasets/t/reasoning/diagnostics").await;
     let inf = &r["scope"]["inferences"];
     assert_eq!(inf["included"], true);
     assert_eq!(inf["profile"], "rdfs");
     assert_eq!(inf["stale"], true);
     assert_eq!(inf["commitsSince"], 1);
-    let r = get_json(&app, "/$/reason/t/diagnostics?reasoning=false").await;
+    let r = get_json(
+        &app,
+        "/api/v1/datasets/t/reasoning/diagnostics?reasoning=false",
+    )
+    .await;
     assert_eq!(r["scope"]["inferences"]["included"], false);
 
     for bad in [
@@ -773,7 +848,7 @@ async fn diagnostics_endpoint() {
     ] {
         let r = send(
             &app,
-            Request::get(format!("/$/reason/t/diagnostics?{bad}"))
+            Request::get(format!("/api/v1/datasets/t/reasoning/diagnostics?{bad}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -782,7 +857,7 @@ async fn diagnostics_endpoint() {
     }
     let r = send(
         &app,
-        Request::get("/$/reason/nope/diagnostics")
+        Request::get("/api/v1/datasets/nope/reasoning/diagnostics")
             .body(Body::empty())
             .unwrap(),
     )
@@ -836,12 +911,17 @@ async fn geosparql_vocabulary_and_default_geometries() {
     );
     let app = router(st.clone());
     // an unknown vocabulary is refused, in JSON and in a form
-    let r = post_json(&app, "/$/reason/t", r#"{"vocabularies":["dublin-core"]}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"vocabularies":["dublin-core"]}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.text().contains("unknown vocabulary"), "{}", r.text());
     let r = send(
         &app,
-        Request::post("/$/reason/t")
+        Request::post("/api/v1/datasets/t/reasoning")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from("profile=rdfs&vocabulary=nope"))
             .unwrap(),
@@ -851,13 +931,13 @@ async fn geosparql_vocabulary_and_default_geometries() {
 
     let r = post_json(
         &app,
-        "/$/reason/t",
+        "/api/v1/datasets/t/reasoning",
         r#"{"profile":"rdfs","vocabularies":["geosparql"],"geoDefaultGeometry":true}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["vocabularies"], serde_json::json!(["geosparql"]));
     assert_eq!(s["geoDefaultGeometry"], true);
     let inferred = s["inferred"].as_u64().unwrap();
@@ -889,10 +969,10 @@ async fn geosparql_vocabulary_and_default_geometries() {
         "INSERT DATA { ex:p3 <http://www.opengis.net/ont/geosparql#hasGeometry> ex:g3 }",
     )
     .await;
-    let r = post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    let r = post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["vocabularies"], serde_json::json!(["geosparql"]));
     assert_eq!(s["geoDefaultGeometry"], true);
     assert!(s["inferred"].as_u64().unwrap() > inferred);
@@ -900,10 +980,15 @@ async fn geosparql_vocabulary_and_default_geometries() {
     assert!(g.contains(&"default http://ex.org/p3".to_string()), "{g:?}");
 
     // without the extras the vocabulary and the default geometries go away
-    let r = post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert!(s.get("vocabularies").is_none() && s.get("geoDefaultGeometry").is_none());
     assert_eq!(geometries(&app, "t").await, Vec::<String>::new());
 }
@@ -911,7 +996,7 @@ async fn geosparql_vocabulary_and_default_geometries() {
 async fn put_auto(app: &Router, ds: &str, body: &str) -> Resp {
     send(
         app,
-        Request::put(format!("/$/reason/{ds}/auto"))
+        Request::put(format!("/api/v1/datasets/{ds}/settings/reason-auto"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap(),
@@ -929,9 +1014,14 @@ async fn per_dataset_automatic_runs() {
     // the setting lives with a recorded status
     let r = put_auto(&app, "t", r#"{"enabled":true}"#).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(
         s["auto"],
         serde_json::json!({"enabled": false, "source": "server"})
@@ -978,7 +1068,7 @@ async fn per_dataset_automatic_runs() {
     sparkles_runtime::reasoning::auto_reason_tick(&st, t0 + Duration::from_secs(3));
     wait_tasks(&st).await;
     assert_eq!(st.tasks.lock().len(), 2);
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(s["stale"], false);
     assert_eq!(s["auto"]["source"], "dataset");
 
@@ -992,7 +1082,7 @@ async fn per_dataset_automatic_runs() {
     );
     let app = router(st.clone());
     assert_eq!(
-        get_json(&app, "/$/reason/t").await["auto"]["debounceSeconds"],
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["auto"]["debounceSeconds"],
         2.0
     );
     let r = put_auto(&app, "t", r#"{"enabled":false}"#).await;
@@ -1006,7 +1096,7 @@ async fn per_dataset_automatic_runs() {
     // removed, the server's setting applies again
     let r = send(
         &app,
-        Request::delete("/$/reason/t/auto")
+        Request::delete("/api/v1/datasets/t/settings/reason-auto")
             .body(Body::empty())
             .unwrap(),
     )
@@ -1023,7 +1113,7 @@ async fn per_dataset_automatic_runs() {
     drop(st);
     let st = open(dir.path(), Some(AutoReason::per_dataset()), true);
     let r = put_auto(&router(st), "t", r#"{"enabled":true}"#).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -1037,7 +1127,12 @@ async fn a_waiting_write_supersedes_an_automatic_run() {
     let ds = st.attach("t", DbType::Mem, None).unwrap();
     load(&st, "t", "ex:C0 rdfs:subClassOf ex:C1 .");
     let app = router(st.clone());
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
     // enough data that a run takes a while: a long subclass chain with many members
     let mut ttl = String::new();
@@ -1088,7 +1183,10 @@ async fn a_waiting_write_supersedes_an_automatic_run() {
     let t = task(&st);
     assert_eq!(t.state, "cancelled", "{t:?} (the write waited {waited:?})");
     // still stale: the next pass starts a new run
-    assert_eq!(get_json(&app, "/$/reason/t").await["stale"], true);
+    assert_eq!(
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["stale"],
+        true
+    );
     sparkles_runtime::reasoning::auto_reason_tick(&st, Instant::now());
     assert_eq!(st.tasks.lock().len(), 3);
     let id = st.tasks.lock()[2].id.clone();
@@ -1108,9 +1206,14 @@ async fn dry_runs_leave_inferences_fresh() {
     st.create("t", DbType::Persistent).unwrap();
     load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
     let app = router(st.clone());
-    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     wait_tasks(&st).await;
-    let before = get_json(&app, "/$/reason/t").await;
+    let before = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(before["stale"], false);
     let r = send(
         &app,
@@ -1124,7 +1227,7 @@ async fn dry_runs_leave_inferences_fresh() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["wouldCommit"], true);
-    let s = get_json(&app, "/$/reason/t").await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(
         (&s["stale"], &s["commitsSince"]),
         (&J::Bool(false), &J::from(0))
@@ -1144,7 +1247,7 @@ async fn a_reasoning_run_can_be_previewed() {
     load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
     let app = router(st.clone());
     let head = || st.get("t").unwrap().store.head_commit().seq;
-    let preview = "/$/reason/t?dryRun=true&changes=10";
+    let preview = "/api/v1/datasets/t/reasoning?dryRun=true&changes=10";
 
     let before = head();
     let r = post_json(&app, preview, r#"{"profile":"rdfs"}"#).await;
@@ -1158,12 +1261,17 @@ async fn a_reasoning_run_can_be_previewed() {
     assert_eq!(head(), before);
     assert_eq!(st.tasks.lock().len(), 0);
     assert_eq!(
-        get_json(&app, "/$/reason/t").await["reasoning"],
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["reasoning"],
         J::Null,
         "a preview records nothing"
     );
 
-    let r = post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
     assert_eq!(head(), before + 1);
@@ -1172,12 +1280,12 @@ async fn a_reasoning_run_can_be_previewed() {
 
     // an incremental preview after a write, then one that finds nothing to change
     update(&app, "t", "INSERT DATA { ex:y a ex:C }").await;
-    let status = get_json(&app, "/$/reason/t").await;
+    let status = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     let r = post_json(&app, preview, r#"{"rerun":true}"#).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["outcome"], "commit");
-    assert_eq!(get_json(&app, "/$/reason/t").await, status);
-    post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    assert_eq!(get_json(&app, "/api/v1/datasets/t/reasoning").await, status);
+    post_json(&app, "/api/v1/datasets/t/reasoning", r#"{"rerun":true}"#).await;
     wait_tasks(&st).await;
     assert_eq!(b_instances(&app, "t").await.0.len(), 2);
     let r = post_json(&app, preview, r#"{"rerun":true}"#).await;
@@ -1186,14 +1294,30 @@ async fn a_reasoning_run_can_be_previewed() {
     // nothing here may start a run
     let (at, tasks) = (head(), st.tasks.lock().len());
     for (path, body, status) in [
-        ("/$/reason/t", r#"{"dryRun":true}"#, 400),
-        ("/$/reason/t?dryRun=yes", "{}", 400),
-        ("/$/reason/t?dryRun=true&entailments=true", "{}", 400),
-        ("/$/reason/t?dryRun=true", r#"{"storage":"layer"}"#, 400),
-        ("/$/reason/t?dryRun=true", r#"{"imports":"fetch"}"#, 400),
-        ("/$/reason/t?dryRun=true", r#"{"refreshImports":true}"#, 400),
+        ("/api/v1/datasets/t/reasoning", r#"{"dryRun":true}"#, 400),
+        ("/api/v1/datasets/t/reasoning?dryRun=yes", "{}", 400),
         (
-            "/$/reason/t?dryRun=true",
+            "/api/v1/datasets/t/reasoning?dryRun=true&entailments=true",
+            "{}",
+            400,
+        ),
+        (
+            "/api/v1/datasets/t/reasoning?dryRun=true",
+            r#"{"storage":"layer"}"#,
+            400,
+        ),
+        (
+            "/api/v1/datasets/t/reasoning?dryRun=true",
+            r#"{"imports":"fetch"}"#,
+            400,
+        ),
+        (
+            "/api/v1/datasets/t/reasoning?dryRun=true",
+            r#"{"refreshImports":true}"#,
+            400,
+        ),
+        (
+            "/api/v1/datasets/t/reasoning?dryRun=true",
             r#"{"profile":"rdfs","full":true,"maxInferred":1}"#,
             422,
         ),
@@ -1224,14 +1348,19 @@ async fn a_reasoning_preview_stops_waiting_for_the_writer() {
     }
     for incremental in [false, true] {
         if incremental {
-            post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+            post_json(
+                &app,
+                "/api/v1/datasets/t/reasoning",
+                r#"{"profile":"rdfs"}"#,
+            )
+            .await;
             wait_tasks(&st).await;
             update(&app, "t", "INSERT DATA { ex:y a ex:C }").await;
         }
         let writer = store.write();
         let r = post_json(
             &app,
-            "/$/reason/t?dryRun=true&timeout=0.2",
+            "/api/v1/datasets/t/reasoning?dryRun=true&timeout=0.2",
             r#"{"profile":"rdfs"}"#,
         )
         .await;
@@ -1244,7 +1373,12 @@ async fn a_reasoning_preview_stops_waiting_for_the_writer() {
         let gone = {
             let app = app.clone();
             tokio::spawn(async move {
-                post_json(&app, "/$/reason/t?dryRun=true", r#"{"profile":"rdfs"}"#).await
+                post_json(
+                    &app,
+                    "/api/v1/datasets/t/reasoning?dryRun=true",
+                    r#"{"profile":"rdfs"}"#,
+                )
+                .await
             })
         };
         until("the preview never waited", || store.writers_waiting() == 1).await;
@@ -1255,7 +1389,12 @@ async fn a_reasoning_preview_stops_waiting_for_the_writer() {
         .await;
         drop(writer);
 
-        let r = post_json(&app, "/$/reason/t?dryRun=true", r#"{"profile":"rdfs"}"#).await;
+        let r = post_json(
+            &app,
+            "/api/v1/datasets/t/reasoning?dryRun=true",
+            r#"{"profile":"rdfs"}"#,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     }
 }
@@ -1279,7 +1418,12 @@ async fn a_reasoning_preview_keeps_to_its_memory_ceiling() {
         st.create("t", DbType::Mem).unwrap();
         load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
         let app = router(st.clone());
-        let r = post_json(&app, &format!("/$/reason/t?dryRun=true{asked}"), "{}").await;
+        let r = post_json(
+            &app,
+            &format!("/api/v1/datasets/t/reasoning?dryRun=true{asked}"),
+            "{}",
+        )
+        .await;
         assert_eq!(
             r.status.as_u16(),
             status,
@@ -1307,10 +1451,10 @@ async fn read_only_servers_preview_runs_only_when_allowed() {
             st.allow_dry_runs = allowed;
         });
         let app = router(st.clone());
-        let r = post_json(&app, "/$/reason/t?dryRun=true", "{}").await;
+        let r = post_json(&app, "/api/v1/datasets/t/reasoning?dryRun=true", "{}").await;
         assert_eq!(r.status == StatusCode::OK, allowed, "{}", r.text());
-        let r = post_json(&app, "/$/reason/t", "{}").await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        let r = post_json(&app, "/api/v1/datasets/t/reasoning", "{}").await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     }
 }
 
@@ -1345,7 +1489,12 @@ async fn the_service_description_names_the_materialized_regime() {
         "{nt}"
     );
     assert!(nt.contains("void#triples"), "{nt}");
-    let r = post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
     let nt = describe().await;
@@ -1376,25 +1525,35 @@ async fn a9_merges_leave_inferences_out_and_mark_them_stale() {
     st.create("m", DbType::Persistent).unwrap();
     load(&st, "m", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
     let app = router(st.clone());
-    let r = post_json(&app, "/$/reason/m", r#"{"profile":"rdfs"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/m/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
-    let r = post_json(&app, "/$/branches/m", r#"{"name":"dev"}"#).await;
+    let r = post_json(&app, "/api/v1/datasets/m/branches", r#"{"name":"dev"}"#).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let s = get_json(&app, "/$/reason/m?branch=dev").await;
+    let s = get_json(&app, "/api/v1/datasets/m/reasoning?branch=dev").await;
     assert_eq!(s["stale"], false, "{s}");
     update(&app, "m@dev", "INSERT DATA { ex:y a ex:C }").await;
-    let r = post_json(&app, "/$/reason/m?branch=dev", r#"{"rerun":true}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/m/reasoning?branch=dev",
+        r#"{"rerun":true}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     wait_tasks(&st).await;
     let (rows, _) = b_instances(&app, "m@dev").await;
     assert_eq!(rows, ["http://ex.org/x", "http://ex.org/y"]);
-    let r = post_json(&app, "/$/merge/m", r#"{"source":"dev"}"#).await;
+    let r = post_json(&app, "/api/v1/datasets/m/merge", r#"{"source":"dev"}"#).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let m = r.json();
     assert!(m["inferences"]["excluded"].as_u64().unwrap() > 0, "{m}");
     assert_eq!(m["inferences"]["stale"], true);
-    let s = get_json(&app, "/$/reason/m").await;
+    let s = get_json(&app, "/api/v1/datasets/m/reasoning").await;
     assert_eq!(s["stale"], true, "{s}");
     // the asserted triple came, the inferred one did not
     let (rows, _) = b_instances(&app, "m").await;
@@ -1426,7 +1585,7 @@ async fn explain_route_tracks_replaced_demand_premises() {
         "http://ex.org/B",
         r#","source":"demand","profile":"rdfs-simple""#,
     );
-    let path = "/$/reason/t/explain";
+    let path = "/api/v1/datasets/t/reasoning/explain";
     let first = post_json(&app, path, &why).await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.text());
     assert!(first.text().contains("http://ex.org/C"));
@@ -1461,15 +1620,20 @@ async fn explain_route_answers_why() {
     let app = router(st.clone());
     let why = explain_body("http://ex.org/alice", TYPE, "http://ex.org/Employee", "");
     // nothing materialized: not entailed
-    let r = post_json(&app, "/$/reason/t/explain", &why).await;
+    let r = post_json(&app, "/api/v1/datasets/t/reasoning/explain", &why).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     assert_eq!(r.json()["code"], "no-visible-derivation");
 
-    let r = post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     wait_tasks(&st).await;
-    let s = get_json(&app, "/$/reason/t").await;
-    let r = post_json(&app, "/$/reason/t/explain", &why).await;
+    let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
+    let r = post_json(&app, "/api/v1/datasets/t/reasoning/explain", &why).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["mode"], "why");
@@ -1498,7 +1662,7 @@ async fn explain_route_answers_why() {
     // a cut at depth 1 leaves a ref
     let r = post_json(
         &app,
-        "/$/reason/t/explain",
+        "/api/v1/datasets/t/reasoning/explain",
         &explain_body(
             "http://ex.org/alice",
             TYPE,
@@ -1521,7 +1685,7 @@ async fn explain_route_answers_why() {
     // Why-not checks entailment over the same visible inputs.
     let r = post_json(
         &app,
-        "/$/reason/t/explain",
+        "/api/v1/datasets/t/reasoning/explain",
         &explain_body(
             "http://ex.org/alice",
             TYPE,
@@ -1557,13 +1721,13 @@ async fn explain_route_answers_why() {
         ),
         "not json".to_string(),
     ] {
-        let r = post_json(&app, "/$/reason/t/explain", &bad).await;
+        let r = post_json(&app, "/api/v1/datasets/t/reasoning/explain", &bad).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.text());
     }
     // a search past its deadline
     let r = post_json(
         &app,
-        "/$/reason/t/explain",
+        "/api/v1/datasets/t/reasoning/explain",
         &explain_body(
             "http://ex.org/alice",
             TYPE,
@@ -1583,7 +1747,7 @@ async fn explain_route_answers_why() {
         "http://ex.org/Employee",
         r#","source":"materialized""#,
     );
-    let r = post_json(&app, "/$/reason/t/explain", &historical).await;
+    let r = post_json(&app, "/api/v1/datasets/t/reasoning/explain", &historical).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["stale"], true);
@@ -1612,11 +1776,16 @@ async fn explain_route_keeps_the_query_limits() {
              ex:alice ex:manages ex:team7 .",
         );
         let app = router(st.clone());
-        let r = post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+        let r = post_json(
+            &app,
+            "/api/v1/datasets/t/reasoning",
+            r#"{"profile":"rdfs"}"#,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::ACCEPTED);
         wait_tasks(&st).await;
         let why = explain_body("http://ex.org/alice", TYPE, "http://ex.org/Employee", "");
-        let r = post_json(&app, "/$/reason/t/explain", &why).await;
+        let r = post_json(&app, "/api/v1/datasets/t/reasoning/explain", &why).await;
         if bytes.is_some() {
             // the tree is larger than 200 bytes
             assert_ne!(r.status, status, "{}", r.text());
@@ -1714,7 +1883,12 @@ async fn auto_reasoning_and_the_query_setting_over_http() {
         "ex:C rdfs:subClassOf ex:B . ex:x a ex:C . ex:z a ex:B .",
     );
     let app = router(st.clone());
-    let r = post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/t/reasoning",
+        r#"{"profile":"rdfs"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     wait_tasks(&st).await;
     let q = "SELECT ?s { ?s a <http://ex.org/B> } ORDER BY ?s";
@@ -1783,7 +1957,7 @@ async fn auto_reasoning_and_the_query_setting_over_http() {
         async move {
             send(
                 &app,
-                Request::put("/$/reason/t/query")
+                Request::put("/api/v1/datasets/t/settings/reason-query")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(body))
                     .unwrap(),
@@ -1816,7 +1990,7 @@ async fn auto_reasoning_and_the_query_setting_over_http() {
     // a query names its own mode regardless
     let (rows, _, _) = get("reasoning=false&").await;
     assert_eq!(rows, std::slice::from_ref(&z));
-    let got = get_json(&app, "/$/reason/t/query").await;
+    let got = get_json(&app, "/api/v1/datasets/t/settings/reason-query").await;
     assert_eq!(got["default"], "auto", "{got}");
     assert_eq!(got["stale"], "allow", "{got}");
     assert!(
@@ -1826,7 +2000,7 @@ async fn auto_reasoning_and_the_query_setting_over_http() {
     // removed: materialized reasoning is the default again
     let r = send(
         &app,
-        Request::delete("/$/reason/t/query")
+        Request::delete("/api/v1/datasets/t/settings/reason-query")
             .body(Body::empty())
             .unwrap(),
     )
@@ -1835,7 +2009,7 @@ async fn auto_reasoning_and_the_query_setting_over_http() {
     let (rows, reasoning, _) = get("").await;
     assert_eq!(rows, [x, z]);
     assert_eq!(reasoning, None);
-    assert!(get_json(&app, "/$/reason/t/query").await["default"].is_null());
+    assert!(get_json(&app, "/api/v1/datasets/t/settings/reason-query").await["default"].is_null());
 }
 
 #[tokio::test]
@@ -1848,7 +2022,7 @@ async fn entailment_diff_route_is_read_only_and_serializes_complete_formats() {
     load(&st, "t", "ex:alice a ex:Manager .");
     let head = st.get("t").unwrap().store.snapshot().commit;
     let app = router(st.clone());
-    let path = format!("/$/reason/t/diff?from={from}&to=head&profile=rdfs-simple");
+    let path = format!("/api/v1/datasets/t/reasoning/diff?from={from}&to=head&profile=rdfs-simple");
     let value = get_json(&app, &path).await;
     assert_eq!(value["added"], 1);
     assert_eq!(value["removed"], 0);
@@ -1881,7 +2055,7 @@ async fn justification_route_returns_minimal_class_support_and_capped_search() {
     let app = router(st.clone());
     let response = post_json(
         &app,
-        "/$/reason/t/justify",
+        "/api/v1/datasets/t/reasoning/justify",
         r#"{"class":"http://ex.org/CatDog","profile":"owl-rl"}"#,
     )
     .await;
@@ -1897,7 +2071,7 @@ async fn justification_route_returns_minimal_class_support_and_capped_search() {
     );
     let response = post_json(
         &app,
-        "/$/reason/t/justify",
+        "/api/v1/datasets/t/reasoning/justify",
         r#"{"class":"http://ex.org/CatDog","profile":"owl-rl","maxChecks":1}"#,
     )
     .await;
@@ -1919,7 +2093,7 @@ async fn diagnostics_justify_adds_one_minimal_support_per_finding() {
     let app = router(st.clone());
     let report = get_json(
         &app,
-        "/$/reason/t/diagnostics?justify=true&checks=disjoint-classes",
+        "/api/v1/datasets/t/reasoning/diagnostics?justify=true&checks=disjoint-classes",
     )
     .await;
     assert_eq!(
@@ -1932,7 +2106,7 @@ async fn diagnostics_justify_adds_one_minimal_support_per_finding() {
     assert_eq!(report["justificationsComplete"], true);
     let response = send(
         &app,
-        Request::get("/$/reason/t/diagnostics?justify=true&checks=disjoint-classes&format=turtle")
+        Request::get("/api/v1/datasets/t/reasoning/diagnostics?justify=true&checks=disjoint-classes&format=turtle")
             .body(Body::empty())
             .unwrap(),
     )
@@ -2008,7 +2182,7 @@ async fn support_patch_preview_keeps_inherited_blank_identity_and_only_applies_t
     let app = router(st.clone());
     let created = post_json(
         &app,
-        "/$/branches/t",
+        "/api/v1/datasets/t/branches",
         &serde_json::json!({"name":"support-removal","from":"main","at":format!("commit:{source_head}")})
             .to_string(),
     )
@@ -2079,14 +2253,10 @@ async fn merge_entailments_compare_the_merged_candidate_and_preserve_divergent_t
     let branch = ds.dataset.branch("feature").unwrap();
     let feature_head = branch.store().snapshot().commit;
     let app = router(st.clone());
-    let report = get_json(
-        &app,
-        "/$/merge/t?source=feature&target=main&entailments=true&profile=rdfs-simple",
-    )
-    .await;
+    let report = post_json(&app,"/api/v1/datasets/t/merge",r#"{"source": "feature", "target": "main", "entailments": true, "profile": "rdfs-simple", "dryRun": true}"#).await.json();
     assert_eq!(report["entailments"]["added"], 1, "{report}");
     assert_eq!(report["entailments"]["removed"], 0, "{report}");
-    let response = post_json(&app,"/$/merge/t",r#"{"source":"feature","target":"main","dryRun":true,"entailments":true,"profile":"rdfs-simple","changes":0}"#).await;
+    let response = post_json(&app,"/api/v1/datasets/t/merge",r#"{"source":"feature","target":"main","dryRun":true,"entailments":true,"profile":"rdfs-simple","changes":0}"#).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     assert_eq!(
         response.json()["entailments"]["added"],
@@ -2115,11 +2285,13 @@ async fn unchanged_merge_has_zero_entailments_without_a_write() {
         .unwrap();
     let head = ds.store.snapshot().commit;
     let app = router(st.clone());
-    let report = get_json(
+    let report = post_json(
         &app,
-        "/$/merge/t?source=feature&entailments=true&profile=rdfs-simple",
+        "/api/v1/datasets/t/merge",
+        r#"{"source": "feature", "entailments": true, "profile": "rdfs-simple", "dryRun": true}"#,
     )
-    .await;
+    .await
+    .json();
     assert_eq!(report["upToDate"], true, "{report}");
     assert_eq!(report["entailments"]["added"], 0, "{report}");
     assert_eq!(report["entailments"]["removed"], 0);
@@ -2150,11 +2322,13 @@ async fn merge_conflicts_leave_entailments_unknown_until_a_complete_candidate_is
     )
     .await;
     let head = ds.store.snapshot().commit;
-    let unresolved = get_json(
+    let unresolved = post_json(
         &app,
-        "/$/merge/t?source=feature&entailments=true&profile=rdfs-simple",
+        "/api/v1/datasets/t/merge",
+        r#"{"source": "feature", "entailments": true, "profile": "rdfs-simple", "dryRun": true}"#,
     )
-    .await;
+    .await
+    .json();
     assert!(unresolved["entailments"].is_null(), "{unresolved}");
     assert!(
         unresolved["entailmentsUnavailable"]
@@ -2162,18 +2336,10 @@ async fn merge_conflicts_leave_entailments_unknown_until_a_complete_candidate_is
             .unwrap()
             .contains("conflict")
     );
-    let ours = get_json(
-        &app,
-        "/$/merge/t?source=feature&entailments=true&profile=rdfs-simple&onConflict=ours",
-    )
-    .await;
+    let ours = post_json(&app,"/api/v1/datasets/t/merge",r#"{"source": "feature", "entailments": true, "profile": "rdfs-simple", "onConflict": "ours", "dryRun": true}"#).await.json();
     assert_eq!(ours["entailments"]["added"], 0, "{ours}");
     assert_eq!(ours["entailments"]["removed"], 0);
-    let theirs = get_json(
-        &app,
-        "/$/merge/t?source=feature&entailments=true&profile=rdfs-simple&onConflict=theirs",
-    )
-    .await;
+    let theirs = post_json(&app,"/api/v1/datasets/t/merge",r#"{"source": "feature", "entailments": true, "profile": "rdfs-simple", "onConflict": "theirs", "dryRun": true}"#).await.json();
     assert_eq!(theirs["entailments"]["added"], 1, "{theirs}");
     assert_eq!(theirs["entailments"]["removed"], 1);
     assert_eq!(ds.store.snapshot().commit, head);
@@ -2193,7 +2359,7 @@ async fn replay_preview_entailments_cover_every_source_commit() {
     update(&app, "t@feature", "INSERT DATA {ex:alice a ex:Manager}").await;
     update(&app, "t@feature", "INSERT DATA {ex:bob a ex:Manager}").await;
     let head = ds.store.snapshot().commit;
-    let response=post_json(&app,"/$/merge/t",r#"{"source":"feature","ff":"replay","dryRun":true,"entailments":true,"profile":"rdfs-simple"}"#).await;
+    let response=post_json(&app,"/api/v1/datasets/t/merge",r#"{"source":"feature","ff":"replay","dryRun":true,"entailments":true,"profile":"rdfs-simple"}"#).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     let report = response.json();
     assert_eq!(report["entailments"]["added"], 2, "{report}");
@@ -2214,7 +2380,7 @@ async fn review_adapters_diagnostics_honor_the_shared_support_check_budget() {
     let app = router(st);
     let report = get_json(
         &app,
-        "/$/reason/t/diagnostics?justify=true&checks=disjoint-classes&maxChecks=1",
+        "/api/v1/datasets/t/reasoning/diagnostics?justify=true&checks=disjoint-classes&maxChecks=1",
     )
     .await;
     assert_eq!(report["justificationsComplete"], false, "{report}");
@@ -2234,7 +2400,7 @@ async fn review_adapters_diagnostics_reject_invalid_support_check_budgets() {
         let response = send(
             &app,
             Request::get(format!(
-                "/$/reason/t/diagnostics?justify=true&maxChecks={limit}"
+                "/api/v1/datasets/t/reasoning/diagnostics?justify=true&maxChecks={limit}"
             ))
             .body(Body::empty())
             .unwrap(),
@@ -2265,7 +2431,7 @@ async fn review_adapters_justified_diagnostics_enforce_json_and_turtle_byte_limi
         let response = send(
             &app,
             Request::get(format!(
-                "/$/reason/t/diagnostics?justify=true&checks=disjoint-classes&format={format}"
+                "/api/v1/datasets/t/reasoning/diagnostics?justify=true&checks=disjoint-classes&format={format}"
             ))
             .body(Body::empty())
             .unwrap(),
@@ -2356,7 +2522,9 @@ async fn a_hybrid_configuration_derives_before_a_materialization() {
     let app = router(st.clone());
     let r = send(
         &app,
-        Request::delete("/$/reason/h").body(Body::empty()).unwrap(),
+        Request::delete("/api/v1/datasets/h/reasoning")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -2398,7 +2566,7 @@ async fn owl_ql_rewriting_over_http() {
     let app = router(st.clone());
     let r = send(
         &app,
-        Request::put("/$/reason/q/query")
+        Request::put("/api/v1/datasets/q/settings/reason-query")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"default":"demand","profile":"owl-ql"}"#))
             .unwrap(),
@@ -2445,7 +2613,12 @@ async fn owl_ql_rewriting_over_http() {
         0,
         "{body}"
     );
-    let r = post_json(&app, "/$/reason/q", r#"{"profile":"owl-ql"}"#).await;
+    let r = post_json(
+        &app,
+        "/api/v1/datasets/q/reasoning",
+        r#"{"profile":"owl-ql"}"#,
+    )
+    .await;
     assert!(r.status.is_client_error(), "{} {}", r.status, r.text());
 }
 
@@ -2464,7 +2637,7 @@ async fn named_reversal_schedules_one_rerun_and_auto_uses_the_requested_commit()
     update(&app, "t", "INSERT DATA { GRAPH ex:onto { ex:C <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:B } }").await;
     let response = post_json(
         &app,
-        "/$/reason/t",
+        "/api/v1/datasets/t/reasoning",
         r#"{"profile":"rdfs","ontologyGraphs":["http://ex.org/onto"]}"#,
     )
     .await;
@@ -2476,7 +2649,7 @@ async fn named_reversal_schedules_one_rerun_and_auto_uses_the_requested_commit()
     update(&app, "t", "DELETE DATA { GRAPH ex:onto { ex:y a ex:C } }").await;
     let now = Instant::now();
     auto_reason_tick(&st, now);
-    let status = get_json(&app, "/$/reason/t").await;
+    let status = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert!(status["auto"]["scheduledAt"].is_string(), "{status}");
     assert_eq!(status["stale"], true);
     assert_eq!(status["commitsSince"], 2);
@@ -2530,7 +2703,7 @@ async fn named_reversal_schedules_one_rerun_and_auto_uses_the_requested_commit()
     assert!(!h.contains_key("sparkles-inferences"));
     let response = send(
         &app,
-        Request::put("/$/reason/t/query")
+        Request::put("/api/v1/datasets/t/settings/reason-query")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"default":"auto","stale":"allow"}"#))
             .unwrap(),
@@ -2549,7 +2722,7 @@ async fn named_reversal_schedules_one_rerun_and_auto_uses_the_requested_commit()
     wait_tasks(&st).await;
     assert_eq!(st.tasks.lock().len(), 2);
     assert!(last_task(&st).1.starts_with("auto: "));
-    let status = get_json(&app, "/$/reason/t").await;
+    let status = get_json(&app, "/api/v1/datasets/t/reasoning").await;
     assert_eq!(status["stale"], false);
     assert_eq!(status["commitsSince"], 0);
     assert_eq!(status["commit"], n + 2);
@@ -3288,16 +3461,19 @@ async fn derived_layer_is_discarded_on_write_and_rerun_keeps_storage() {
             vec!["http://ex.org/x", "http://ex.org/y"],
         ),
     ] {
-        let r = post_json(&app, "/$/reason/t", body).await;
+        let r = post_json(&app, "/api/v1/datasets/t/reasoning", body).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         wait_tasks(&st).await;
-        let status = get_json(&app, "/$/reason/t").await;
+        let status = get_json(&app, "/api/v1/datasets/t/reasoning").await;
         assert_eq!(status["storage"], "layer", "{status}");
         assert_eq!(status["stale"], false);
         assert_eq!(b_instances(&app, "t").await.0, expected);
         if expected.len() == 1 {
             update(&app, "t", "INSERT DATA { ex:y a ex:C }").await;
-            assert_eq!(get_json(&app, "/$/reason/t").await["stale"], true);
+            assert_eq!(
+                get_json(&app, "/api/v1/datasets/t/reasoning").await["stale"],
+                true
+            );
             assert!(b_instances(&app, "t").await.0.is_empty());
         }
     }
@@ -3344,7 +3520,7 @@ async fn demand_construct_and_lens_membership_use_the_same_profile() {
         );
         let facets = post_json(
             &app,
-            &format!("/$/graph/t/facets?{params}"),
+            &format!("/api/v1/datasets/t/graph/facets?{params}"),
             r#"{"within":{"class":"http://ex.org/B"},"facets":[{"property":"http://ex.org/p"}]}"#,
         )
         .await;
@@ -3376,10 +3552,10 @@ async fn ontology_policy_resolves_imports_and_keeps_skips_on_rerun() {
         serde_json::json!({"rerun":true, "ontPolicy":body["ontPolicy"]}),
         serde_json::json!({"rerun":true, "ontPolicy":null}),
     ] {
-        let r = post_json(&app, "/$/reason/t", &payload.to_string()).await;
+        let r = post_json(&app, "/api/v1/datasets/t/reasoning", &payload.to_string()).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         wait_tasks(&st).await;
-        let s = get_json(&app, "/$/reason/t").await;
+        let s = get_json(&app, "/api/v1/datasets/t/reasoning").await;
         assert_eq!(s["inputs"]["maxImports"], 1, "{s}");
         assert_eq!(s["inputs"]["skipImports"][0], "http://ex.org/skip");
         assert_eq!(
@@ -3395,7 +3571,10 @@ async fn ontology_policy_resolves_imports_and_keeps_skips_on_rerun() {
         assert_eq!(b_instances(&app, "t").await.0, ["http://ex.org/x"]);
     }
     update(&app, "t", "INSERT DATA { GRAPH ex:skip { ex:y a ex:C } }").await;
-    assert_eq!(get_json(&app, "/$/reason/t").await["stale"], false);
+    assert_eq!(
+        get_json(&app, "/api/v1/datasets/t/reasoning").await["stale"],
+        false
+    );
     for bad in [
         r#"{"maxImports":1001}"#,
         r#"{"maxImports":-1}"#,
@@ -3403,7 +3582,7 @@ async fn ontology_policy_resolves_imports_and_keeps_skips_on_rerun() {
         r#"{"ontPolicy":42}"#,
         r#"{"ontPolicy":"/etc/file.rdf"}"#,
     ] {
-        let r = post_json(&app, "/$/reason/t", bad).await;
+        let r = post_json(&app, "/api/v1/datasets/t/reasoning", bad).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad} {}", r.text());
     }
 }
@@ -3430,7 +3609,7 @@ async fn cancelled_import_releases_stalled_connection() {
     for partial in [false, true] {
         let r = post_json(
             &app,
-            "/$/reason/t",
+            "/api/v1/datasets/t/reasoning",
             r#"{"profile":"rdfs","imports":"fetch"}"#,
         )
         .await;
@@ -3453,7 +3632,11 @@ async fn cancelled_import_releases_stalled_connection() {
         if partial {
             peer.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/turtle\r\nContent-Length: 1024\r\n\r\n<urn:").await.unwrap();
         }
-        let r = send(&app, empty_req("DELETE", &format!("/$/tasks/{id}"))).await;
+        let r = send(
+            &app,
+            empty_req("POST", &format!("/api/v1/server/tasks/{id}/cancel")),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         match timeout(wait, peer.read(&mut [0]))
             .await

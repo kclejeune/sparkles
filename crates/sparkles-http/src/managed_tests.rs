@@ -159,7 +159,7 @@ async fn ordinary_writes_to_a_managed_graph_are_refused() {
     assert!(status.is_success(), "{status} {j}");
 }
 
-/// `GET`/`PUT /$/evidence/{ds}/settings` and `POST /$/evidence/{ds}/detach` (spec C25
+/// `GET`/`PUT /api/v1/datasets/{ds}/settings/evidence` and `POST /api/v1/datasets/{ds}/evidence/detach` (spec C25
 /// §7): configuration protects every role graph, never weakens protection, and unknown
 /// profiles refuse as `unsupported-profile`.
 #[tokio::test]
@@ -170,7 +170,14 @@ async fn evidence_settings_are_configured_and_detached_over_http() {
     );
     state.attach("d", DbType::Persistent, None).unwrap();
     let app = router(state.clone());
-    let (status, j) = call(&app, "GET", "/$/evidence/d/settings", None, "").await;
+    let (status, j) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/settings/evidence",
+        None,
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{j}");
     assert_eq!(j["settings"]["enabled"], false);
     assert_eq!(
@@ -241,7 +248,7 @@ async fn evidence_settings_are_configured_and_detached_over_http() {
     let (status, j) = call(
         &app,
         "POST",
-        "/$/evidence/d/detach",
+        "/api/v1/datasets/d/evidence/detach",
         Some("application/json"),
         r#"{"graph":"urn:ev:accepted"}"#,
     )
@@ -282,13 +289,13 @@ async fn evidence_settings_are_configured_and_detached_over_http() {
             None,
         ),
         (
-            "/$/evidence/d/detach",
+            "/api/v1/datasets/d/evidence/detach",
             r#"{"graph":"urn:not-managed"}"#,
             StatusCode::NOT_FOUND,
             None,
         ),
         (
-            "/$/evidence/d/detach",
+            "/api/v1/datasets/d/evidence/detach",
             r#"{"iri":"urn:ev:sources"}"#,
             StatusCode::BAD_REQUEST,
             None,
@@ -305,7 +312,14 @@ async fn evidence_settings_are_configured_and_detached_over_http() {
             assert_eq!(j["code"], code, "{body}");
         }
     }
-    let (status, j) = call(&app, "GET", "/$/evidence/d/settings", None, "").await;
+    let (status, j) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/settings/evidence",
+        None,
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(j["settings"], fewer_canonical(&fewer));
 }
@@ -322,7 +336,7 @@ fn fewer_canonical(v: &J) -> J {
         .clone()
 }
 
-/// `GET`/`POST /$/evidence/{ds}/holds`, `DELETE /$/evidence/{ds}/holds/{id}` and
+/// `GET`/`POST /api/v1/datasets/{ds}/evidence/holds`, `DELETE /api/v1/datasets/{ds}/evidence/holds/{id}` and
 /// `releaseHolds` on a branch deletion (spec C25 §3 and §7).
 #[tokio::test]
 async fn evidence_holds_are_acquired_listed_and_released_over_http() {
@@ -353,7 +367,7 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
     let (status, j) = call(
         &app,
         "POST",
-        "/$/evidence/d/holds",
+        "/api/v1/datasets/d/evidence/holds",
         Some("application/json"),
         &body.to_string(),
     )
@@ -365,7 +379,7 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
     let (status, _) = call(
         &app,
         "POST",
-        "/$/evidence/d/holds",
+        "/api/v1/datasets/d/evidence/holds",
         Some("application/json"),
         &body.to_string(),
     )
@@ -375,7 +389,7 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
     let (status, j) = call(
         &app,
         "POST",
-        "/$/evidence/d/holds",
+        "/api/v1/datasets/d/evidence/holds",
         Some("application/json"),
         &on_dev.to_string(),
     )
@@ -383,7 +397,7 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
     assert_eq!(status, StatusCode::CREATED, "{j}");
     assert_eq!(j["commits"][0]["branch"], "dev");
     let dev_hold = j["id"].as_str().unwrap().to_string();
-    let (status, j) = call(&app, "GET", "/$/evidence/d/holds", None, "").await;
+    let (status, j) = call(&app, "GET", "/api/v1/datasets/d/evidence/holds", None, "").await;
     assert_eq!(status, StatusCode::OK, "{j}");
     assert_eq!(j["holds"].as_array().unwrap().len(), 2);
     assert_eq!(j["heldCommits"], 3);
@@ -391,7 +405,7 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
     let (status, j) = call(
         &app,
         "GET",
-        "/$/evidence/d/holds?onBranch=dev&limit=1",
+        "/api/v1/datasets/d/evidence/holds?onBranch=dev&limit=1",
         None,
         "",
     )
@@ -399,13 +413,20 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
     assert_eq!(status, StatusCode::OK, "{j}");
     assert_eq!(j["holds"][0]["id"], dev_hold.as_str());
     assert_eq!(j["next"], J::Null);
-    let (status, j) = call(&app, "GET", "/$/evidence/d/holds?limit=1", None, "").await;
+    let (status, j) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/evidence/holds?limit=1",
+        None,
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{j}");
     let after = j["next"].as_str().unwrap().to_string();
     let (_, j) = call(
         &app,
         "GET",
-        &format!("/$/evidence/d/holds?limit=1&after={after}"),
+        &format!("/api/v1/datasets/d/evidence/holds?limit=1&after={after}"),
         None,
         "",
     )
@@ -414,19 +435,19 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
     assert_eq!(j["next"], J::Null);
 
     // the held branch is deleted only with its holds released
-    let (status, j) = call(&app, "DELETE", "/$/branches/d/dev", None, "").await;
+    let (status, j) = call(&app, "DELETE", "/api/v1/datasets/d/branches/dev", None, "").await;
     assert_eq!(status, StatusCode::CONFLICT, "{j}");
     assert_eq!(j["code"], "branch-held");
     let (status, j) = call(
         &app,
         "DELETE",
-        "/$/branches/d/dev?releaseHolds=true",
+        "/api/v1/datasets/d/branches/dev?releaseHolds=true",
         None,
         "",
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{j}");
-    let (_, j) = call(&app, "GET", "/$/evidence/d/holds", None, "").await;
+    let (_, j) = call(&app, "GET", "/api/v1/datasets/d/evidence/holds", None, "").await;
     assert_eq!(j["holds"].as_array().unwrap().len(), 1);
 
     // refusals
@@ -461,7 +482,7 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
         let (status, j) = call(
             &app,
             "POST",
-            "/$/evidence/d/holds",
+            "/api/v1/datasets/d/evidence/holds",
             Some("application/json"),
             &body.to_string(),
         )
@@ -471,12 +492,19 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
             assert_eq!(j["code"], code, "{body}");
         }
     }
-    let (status, _) = call(&app, "GET", "/$/evidence/d/holds?limit=0", None, "").await;
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/evidence/holds?limit=0",
+        None,
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = call(
         &app,
         "DELETE",
-        &format!("/$/evidence/d/holds/{id}"),
+        &format!("/api/v1/datasets/d/evidence/holds/{id}"),
         None,
         "",
     )
@@ -485,17 +513,24 @@ async fn evidence_holds_are_acquired_listed_and_released_over_http() {
     let (status, _) = call(
         &app,
         "DELETE",
-        &format!("/$/evidence/d/holds/{id}"),
+        &format!("/api/v1/datasets/d/evidence/holds/{id}"),
         None,
         "",
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call(&app, "DELETE", "/$/evidence/d/holds/not-a-uuid", None, "").await;
+    let (status, _) = call(
+        &app,
+        "DELETE",
+        "/api/v1/datasets/d/evidence/holds/not-a-uuid",
+        None,
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
-/// `POST /{ds}/claims/resolve` verifies stored facts at their exact commits and
+/// `POST /api/v1/datasets/{ds}/claims/resolve` verifies stored facts at their exact commits and
 /// authenticated records, answers the first reference that does not verify with its
 /// code, and refuses malformed references field by field.
 #[tokio::test]
@@ -576,7 +611,7 @@ async fn evidence_references_are_resolved_over_http() {
             call(
                 &app,
                 "POST",
-                "/d/claims/resolve",
+                "/api/v1/datasets/d/claims/resolve",
                 Some("application/json"),
                 &json!({ "references": refs }).to_string(),
             )
@@ -659,7 +694,7 @@ async fn evidence_references_are_resolved_over_http() {
     let (status, body) = call(
         &app,
         "POST",
-        "/d/claims/resolve?branch=dev",
+        "/api/v1/datasets/d/claims/resolve?branch=dev",
         Some("application/json"),
         &json!({ "references": [record(json!([]))] }).to_string(),
     )
@@ -667,7 +702,7 @@ async fn evidence_references_are_resolved_over_http() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// `POST /{ds}/claims` publishes one batch as one commit of the evidence owner with
+/// `POST /api/v1/datasets/{ds}/claims` publishes one batch as one commit of the evidence owner with
 /// server-owned receipts, replays a repeated key, and answers each refusal with its
 /// status and code, writing nothing.
 #[tokio::test]
@@ -696,7 +731,7 @@ async fn claims_are_proposed_over_http() {
             call(
                 &app,
                 "POST",
-                "/d/claims",
+                "/api/v1/datasets/d/claims",
                 Some("application/json"),
                 &body.to_string(),
             )
@@ -791,7 +826,7 @@ async fn claims_are_proposed_over_http() {
     let (status, j) = call(
         &app,
         "POST",
-        "/d/claims/resolve",
+        "/api/v1/datasets/d/claims/resolve",
         Some("application/json"),
         &json!({"references": [{"key": "c", "record": {"iri": claim, "kinds": ["Claim"]}}]})
             .to_string(),
@@ -866,10 +901,13 @@ async fn claims_are_proposed_over_http() {
     // clients discover the operation
     let (_, server) = call(&app, "GET", "/$/server", None, "").await;
     assert_eq!(server["capabilities"]["claims"]["profiles"], json!([1]));
-    assert_eq!(server["capabilities"]["claims"]["propose"], "/{ds}/claims");
+    assert_eq!(
+        server["capabilities"]["claims"]["propose"],
+        "/api/v1/datasets/{ds}/claims"
+    );
 }
 
-/// `POST /{ds}/claims/review` and `POST /{ds}/claims/withdraw` record decisions and
+/// `POST /api/v1/datasets/{ds}/claims/review` and `POST /api/v1/datasets/{ds}/claims/withdraw` record decisions and
 /// withdrawals, project accepted claims into the policy's output graph and answer each
 /// refusal with its status and code, writing nothing.
 #[tokio::test]
@@ -921,7 +959,7 @@ async fn claims_are_reviewed_and_withdrawn_over_http() {
                         "kind": "reported", "polarity": "positive", "author": "urn:publisher"}],
         })
     };
-    let (status, p) = post("/d/claims", propose("advisory")).await;
+    let (status, p) = post("/api/v1/datasets/d/claims", propose("advisory")).await;
     assert_eq!(status, StatusCode::OK, "{p}");
     let claim = p["records"]
         .as_array()
@@ -939,11 +977,11 @@ async fn claims_are_reviewed_and_withdrawn_over_http() {
     // a dry run writes nothing
     let mut dry = accept(head, J::Null);
     dry["dryRun"] = true.into();
-    let (status, j) = post("/d/claims/review", dry).await;
+    let (status, j) = post("/api/v1/datasets/d/claims/review", dry).await;
     assert_eq!(status, StatusCode::OK, "{j}");
     assert_eq!(j["dryRun"]["wouldCommit"], true, "{j}");
     assert_eq!(ds.store.head_commit().seq, head);
-    let (status, r) = post("/d/claims/review", accept(head, J::Null)).await;
+    let (status, r) = post("/api/v1/datasets/d/claims/review", accept(head, J::Null)).await;
     assert_eq!(status, StatusCode::OK, "{r}");
     assert_eq!(r["committed"], true);
     assert!(r["decisions"][0]["support"].is_string(), "{r}");
@@ -983,7 +1021,7 @@ async fn claims_are_reviewed_and_withdrawn_over_http() {
             "invalid-proposal",
         ),
     ] {
-        let (status, j) = post("/d/claims/review", body.clone()).await;
+        let (status, j) = post("/api/v1/datasets/d/claims/review", body.clone()).await;
         assert_eq!(status, want, "{body}: {j}");
         if !code.is_empty() {
             assert_eq!(j["code"], code, "{body}: {j}");
@@ -992,7 +1030,7 @@ async fn claims_are_reviewed_and_withdrawn_over_http() {
     }
     // a withdrawal removes the last live support's triple
     let (status, w) = post(
-        "/d/claims/withdraw",
+        "/api/v1/datasets/d/claims/withdraw",
         json!({"idempotencyKey": "w1", "withdrawals": [{"key": "w", "target": claim["iri"],
                "targetDigest": claim["recordDigest"]}]}),
     )
@@ -1004,7 +1042,7 @@ async fn claims_are_reviewed_and_withdrawn_over_http() {
         "ASK { GRAPH ?g { <urn:release> <urn:affectedBy> <urn:cve> } }"
     ));
     let (status, again) = post(
-        "/d/claims/withdraw",
+        "/api/v1/datasets/d/claims/withdraw",
         json!({"idempotencyKey": "w1", "withdrawals": [{"key": "w", "target": claim["iri"],
                "targetDigest": claim["recordDigest"]}]}),
     )
@@ -1014,7 +1052,7 @@ async fn claims_are_reviewed_and_withdrawn_over_http() {
     // an acceptance of the withdrawn claim
     let head = ds.store.head_commit().seq;
     let (status, j) = post(
-        "/d/claims/review",
+        "/api/v1/datasets/d/claims/review",
         accept(head, r["decisions"][0]["iri"].clone()),
     )
     .await;
@@ -1026,17 +1064,17 @@ async fn claims_are_reviewed_and_withdrawn_over_http() {
     let (_, server) = call(&app, "GET", "/$/server", None, "").await;
     assert_eq!(
         server["capabilities"]["claims"]["review"],
-        "/{ds}/claims/review"
+        "/api/v1/datasets/{ds}/claims/review"
     );
     assert_eq!(
         server["capabilities"]["claims"]["withdraw"],
-        "/{ds}/claims/withdraw"
+        "/api/v1/datasets/{ds}/claims/withdraw"
     );
 }
 
-/// Identity proposals through `POST /{ds}/claims`, their reviews under a matching
-/// policy through `POST /{ds}/claims/review` and the resolution read through `POST
-/// /{ds}/claims/identities`, with each refusal's status and code.
+/// Identity proposals through `POST /api/v1/datasets/{ds}/claims`, their reviews under a matching
+/// policy through `POST /api/v1/datasets/{ds}/claims/review` and the resolution read through `POST
+/// /api/v1/datasets/{ds}/claims/identities`, with each refusal's status and code.
 #[tokio::test]
 async fn identities_are_proposed_reviewed_and_resolved_over_http() {
     let dir = tempfile::tempdir().unwrap();
@@ -1088,7 +1126,7 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
                                "method": {"method": "urn:method:names", "version": "1"}}]})
     };
     let (status, p) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         propose("ab", json!(["urn:a", "urn:b"]), "possibleMatch"),
     )
     .await;
@@ -1097,19 +1135,19 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
     assert_eq!(ab["kind"], "IdentityProposal", "{p}");
     assert_eq!(ab["graph"], "urn:ev:identity");
     let (status, j) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         propose("bad", json!(["urn:a"]), "possibleMatch"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
     let (status, j) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         propose("bad", json!(["urn:a", "urn:b"]), "sameAs"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
     let (_, d) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         propose("ab-apart", json!(["urn:a", "urn:b"]), "distinctEntities"),
     )
     .await;
@@ -1120,7 +1158,11 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
                               "targetDigest": target["recordDigest"],
                               "disposition": disposition, "supersedes": supersedes}]})
     };
-    let (status, r) = post("/d/claims/review", review(&ab, "accepted", J::Null)).await;
+    let (status, r) = post(
+        "/api/v1/datasets/d/claims/review",
+        review(&ab, "accepted", J::Null),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{r}");
     assert_eq!(r["changed"]["map"]["number"], 1, "{r}");
     assert_eq!(r["mapRevision"], r["changed"]["map"]["revision"]);
@@ -1130,7 +1172,11 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
     ).unwrap());
     // a separation of a cluster conflicts and writes nothing
     let head = ds.store.head_commit().seq;
-    let (status, j) = post("/d/claims/review", review(&apart, "accepted", J::Null)).await;
+    let (status, j) = post(
+        "/api/v1/datasets/d/claims/review",
+        review(&apart, "accepted", J::Null),
+    )
+    .await;
     assert_eq!(
         (status, j["code"].as_str()),
         (StatusCode::CONFLICT, Some("identity-conflict")),
@@ -1139,7 +1185,7 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
     assert_eq!(ds.store.head_commit().seq, head);
     // the read
     let (status, read) = post(
-        "/d/claims/identities",
+        "/api/v1/datasets/d/claims/identities",
         json!({"policy": "people", "entities": ["urn:b", "urn:z"]}),
     )
     .await;
@@ -1153,20 +1199,20 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
     );
     assert_eq!(read["entities"][1]["representative"], "urn:z");
     let (status, _) = post(
-        "/d/claims/identities",
+        "/api/v1/datasets/d/claims/identities",
         json!({"policy": "nobody", "entities": ["urn:b"]}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = post(
-        "/d/claims/identities",
+        "/api/v1/datasets/d/claims/identities",
         json!({"policy": "people", "entities": ["urn:b"], "extra": 1}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // an analysis that used the map's revision
     let (status, a) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({"proposalGraph": "urn:ev:claims",
                "assessments": [{"key": "a", "occurrenceKey": "a1", "target": {"iri": ab["iri"]},
                                 "conclusion": "<urn:conclusion:plausible>",
@@ -1181,7 +1227,7 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
     let analysis = a["records"][0]["iri"].clone();
     // a split reverses the match, and the map is empty again
     let (status, s) = post(
-        "/d/claims/review",
+        "/api/v1/datasets/d/claims/review",
         review(&ab, "rejected", r["decisions"][0]["iri"].clone()),
     )
     .await;
@@ -1195,7 +1241,7 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
     );
     // the split's predecessor finds the analysis that used it
     let (status, found) = post(
-        "/d/claims/dependents",
+        "/api/v1/datasets/d/claims/dependents",
         json!({"changed": [s["changed"]["map"]["previous"]], "transitive": true}),
     )
     .await;
@@ -1211,17 +1257,17 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
         json!({"changed": ["not an iri"]}),
         json!({"changed": ["urn:a"], "extra": 1}),
     ] {
-        let (status, j) = post("/d/claims/dependents", bad).await;
+        let (status, j) = post("/api/v1/datasets/d/claims/dependents", bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
     }
     let (_, server) = call(&app, "GET", "/$/server", None, "").await;
     assert_eq!(
         server["capabilities"]["claims"]["identities"],
-        "/{ds}/claims/identities"
+        "/api/v1/datasets/{ds}/claims/identities"
     );
     assert_eq!(
         server["capabilities"]["claims"]["dependents"],
-        "/{ds}/claims/dependents"
+        "/api/v1/datasets/{ds}/claims/dependents"
     );
 }
 
@@ -1311,7 +1357,7 @@ async fn cross_dataset_claims_proposal_holds_referenced_dataset_over_http() {
     let (status, proposed) = call(
         &app,
         "POST",
-        "/ev/claims",
+        "/api/v1/datasets/ev/claims",
         Some("application/json"),
         &body.to_string(),
     )
@@ -1319,8 +1365,8 @@ async fn cross_dataset_claims_proposal_holds_referenced_dataset_over_http() {
     assert_eq!(status, StatusCode::OK, "{proposed}");
     assert_eq!(proposed["committed"], true);
     let hold_id = proposed["hold"].as_str().expect("hold uuid").to_string();
-    // GET /$/evidence/inv/holds lists the cross-dataset hold with forDatasetId = ev
-    let (status, listed) = call(&app, "GET", "/$/evidence/inv/holds", None, "").await;
+    // GET /api/v1/datasets/inv/evidence/holds lists the cross-dataset hold with forDatasetId = ev
+    let (status, listed) = call(&app, "GET", "/api/v1/datasets/inv/evidence/holds", None, "").await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     let holds = listed["holds"].as_array().unwrap();
     assert_eq!(holds.len(), 1);
@@ -1344,7 +1390,7 @@ async fn cross_dataset_claims_proposal_holds_referenced_dataset_over_http() {
     let (status, resolved) = call(
         &app,
         "POST",
-        "/ev/claims/resolve",
+        "/api/v1/datasets/ev/claims/resolve",
         Some("application/json"),
         &json!({"references": [{"key": "f", "storedFact": {
             "datasetId": inv.store.dataset_id(),
@@ -1360,7 +1406,7 @@ async fn cross_dataset_claims_proposal_holds_referenced_dataset_over_http() {
     let (status, _) = call(
         &app,
         "DELETE",
-        &format!("/$/evidence/inv/holds/{hold_id}"),
+        &format!("/api/v1/datasets/inv/evidence/holds/{hold_id}"),
         None,
         "",
     )
@@ -1378,7 +1424,7 @@ async fn cross_dataset_claims_proposal_holds_referenced_dataset_over_http() {
     let (status, gone) = call(
         &app,
         "POST",
-        "/ev/claims/resolve",
+        "/api/v1/datasets/ev/claims/resolve",
         Some("application/json"),
         &json!({"references": [{"key": "f", "storedFact": {
             "datasetId": inv.store.dataset_id(),
@@ -1499,7 +1545,7 @@ fn memory_source_rename_refuses(point: &'static str, expected_holds: usize) {
     );
 }
 
-/// `POST /$/evidence/{ds}/identities/rebuild` (item 643): rebuilds a matching policy's
+/// `POST /api/v1/datasets/{ds}/evidence/identities/rebuild` (item 643): rebuilds a matching policy's
 /// resolution map after a boundary removal or detach-and-reprotect, supports dry-run,
 /// idempotency replay, branches and restart durability, and restores reviews and reads.
 #[tokio::test]
@@ -1564,14 +1610,14 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
             })
         };
         let (s, p1) = post(
-            "/d/claims",
+            "/api/v1/datasets/d/claims",
             propose("urn:ev:identity2", "ab", json!(["urn:a", "urn:b"])),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{p1}");
         let ab = p1["records"][0].clone();
         let (s, p2) = post(
-            "/d/claims",
+            "/api/v1/datasets/d/claims",
             propose("urn:ev:identity", "cd", json!(["urn:c", "urn:d"])),
         )
         .await;
@@ -1587,10 +1633,10 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
                 }]
             })
         };
-        let (s, r1) = post("/d/claims/review", review_body(&ab)).await;
+        let (s, r1) = post("/api/v1/datasets/d/claims/review", review_body(&ab)).await;
         assert_eq!(s, StatusCode::OK, "{r1}");
         let dab = r1["decisions"][0]["iri"].clone();
-        let (s, r2) = post("/d/claims/review", review_body(&cd)).await;
+        let (s, r2) = post("/api/v1/datasets/d/claims/review", review_body(&cd)).await;
         assert_eq!(s, StatusCode::OK, "{r2}");
         let rev2 = r2["mapRevision"].clone();
 
@@ -1598,7 +1644,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         let (s, b) = call(
             &app,
             "POST",
-            "/$/branches/d",
+            "/api/v1/datasets/d/branches",
             Some("application/json"),
             &json!({"name": "dev"}).to_string(),
         )
@@ -1616,7 +1662,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         .await;
         assert_eq!(s, StatusCode::OK, "{j}");
         let (s, j) = post(
-            "/d/claims/identities",
+            "/api/v1/datasets/d/claims/identities",
             json!({"policy": "people", "entities": ["urn:a", "urn:c"]}),
         )
         .await;
@@ -1631,19 +1677,19 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
 
         // Malformed / invalid preconditions.
         let (s, _) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "nobody"}),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         let (s, _) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "extra": 1}),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         let (s, j) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "policyVersion": 9}),
         )
         .await;
@@ -1653,7 +1699,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
             "{j}"
         );
         let (s, j) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "ifHead": 0}),
         )
         .await;
@@ -1666,7 +1712,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         // Dry run does not commit.
         let head = ds.store.head_commit().seq;
         let (s, dry) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "policyVersion": 1, "ifHead": head, "dryRun": true}),
         )
         .await;
@@ -1677,7 +1723,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
 
         // Commit rebuild with idempotency key.
         let (s, rebuilt) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "policyVersion": 1, "ifHead": head, "idempotencyKey": "rb-1"}),
         )
         .await;
@@ -1692,7 +1738,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
 
         // Replay returns first receipt; changed payload conflicts.
         let (s, replay) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "policyVersion": 1, "ifHead": head, "idempotencyKey": "rb-1"}),
         )
         .await;
@@ -1702,7 +1748,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         assert_eq!(replay["revision"], rev3_iri);
         assert_eq!(replay["boundary"], json!(["urn:ev:identity"]));
         let (s, conflict) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "idempotencyKey": "rb-1"}),
         )
         .await;
@@ -1726,7 +1772,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         .await;
         assert_eq!(s, StatusCode::OK, "{j}");
         let (s, replay_after_bump) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "policyVersion": 1, "ifHead": head, "idempotencyKey": "rb-1"}),
         )
         .await;
@@ -1736,7 +1782,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         assert_eq!(replay_after_bump["policyVersion"], 1);
         assert_eq!(replay_after_bump["revision"], rev3_iri);
         let (s, stale_v) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people", "policyVersion": 1, "idempotencyKey": "rb-fresh"}),
         )
         .await;
@@ -1758,7 +1804,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
 
         // Reads and reviews succeed again on main.
         let (s, read) = post(
-            "/d/claims/identities",
+            "/api/v1/datasets/d/claims/identities",
             json!({"policy": "people", "entities": ["urn:a", "urn:d"]}),
         )
         .await;
@@ -1769,14 +1815,14 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
 
         // Rebuild also works on a branch (?branch=dev).
         let (s, dev_rb) = post(
-            "/$/evidence/d/identities/rebuild?branch=dev",
+            "/api/v1/datasets/d/evidence/identities/rebuild?branch=dev",
             json!({"policy": "people"}),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{dev_rb}");
         assert_eq!(dev_rb["committed"], true);
         let (s, dev_read) = post(
-            "/d/claims/identities?branch=dev",
+            "/api/v1/datasets/d/claims/identities?branch=dev",
             json!({"policy": "people", "entities": ["urn:a", "urn:d"]}),
         )
         .await;
@@ -1785,7 +1831,11 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         assert_eq!(dev_read["entities"][1]["representative"], "urn:c");
 
         // Detach and re-protect the remaining identity graph -> projection-unavailable -> rebuild -> empty map.
-        let (s, _) = post("/$/evidence/d/detach", json!({"graph": "urn:ev:identity"})).await;
+        let (s, _) = post(
+            "/api/v1/datasets/d/evidence/detach",
+            json!({"graph": "urn:ev:identity"}),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
         let (s, _) = call(
             &app,
@@ -1797,7 +1847,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         .await;
         assert_eq!(s, StatusCode::OK);
         let (s, j) = post(
-            "/d/claims/identities",
+            "/api/v1/datasets/d/claims/identities",
             json!({"policy": "people", "entities": ["urn:c"]}),
         )
         .await;
@@ -1810,7 +1860,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
             "{j}"
         );
         let (s, rebuilt2) = post(
-            "/$/evidence/d/identities/rebuild",
+            "/api/v1/datasets/d/evidence/identities/rebuild",
             json!({"policy": "people"}),
         )
         .await;
@@ -1830,7 +1880,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
     let (s, read) = call(
         &app,
         "POST",
-        "/d/claims/identities",
+        "/api/v1/datasets/d/claims/identities",
         Some("application/json"),
         &json!({"policy": "people", "entities": ["urn:c"]}).to_string(),
     )
@@ -1842,7 +1892,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
     let (s, p3) = call(
         &app,
         "POST",
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         Some("application/json"),
         &json!({
             "identityGraph": "urn:ev:identity",
@@ -1861,7 +1911,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
     let (s, r) = call(
         &app,
         "POST",
-        "/d/claims/review",
+        "/api/v1/datasets/d/claims/review",
         Some("application/json"),
         &json!({
             "policy": "people", "policyVersion": 1, "ifHead": ds.store.head_commit().seq,
@@ -1877,7 +1927,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
     assert_eq!(r["changed"]["map"]["number"], 5);
 }
 
-/// `POST /$/evidence/{ds}/reauthenticate` (spec C25, roadmap item 552): verifies records
+/// `POST /api/v1/datasets/{ds}/evidence/reauthenticate` (spec C25, roadmap item 552): verifies records
 /// written under an earlier protection nonce after a detach + re-protect, refuses
 /// tampered records cleanly, restores resolution and proposals, and matches OpenAPI.
 #[tokio::test]
@@ -1963,7 +2013,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
             "author": "https://example.org/author"
         }]
     });
-    let (status, proposed) = post("/d/claims", batch.clone()).await;
+    let (status, proposed) = post("/api/v1/datasets/d/claims", batch.clone()).await;
     assert_eq!(status, StatusCode::OK, "{proposed}");
     let rev_iri = proposed["records"][0]["iri"].as_str().unwrap().to_string();
     let claim_iri = proposed["records"][1]["iri"].as_str().unwrap().to_string();
@@ -1973,11 +2023,15 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         .to_string();
 
     // Detach and re-protect `urn:ev:claims`.
-    let (status, _) = post("/$/evidence/d/detach", json!({ "graph": "urn:ev:claims" })).await;
+    let (status, _) = post(
+        "/api/v1/datasets/d/evidence/detach",
+        json!({ "graph": "urn:ev:claims" }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     // Refuses while still detached.
     let (status, j) = post(
-        "/$/evidence/d/reauthenticate",
+        "/api/v1/datasets/d/evidence/reauthenticate",
         json!({ "graph": "urn:ev:claims" }),
     )
     .await;
@@ -1998,19 +2052,19 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     // Resolution fails with `origin-not-reproduced`, and re-proposal fails with
     // `immutable-record-conflict`.
     let (status, j) = post(
-        "/d/claims/resolve",
+        "/api/v1/datasets/d/claims/resolve",
         json!({ "references": [{ "key": "k", "record": { "iri": claim_iri } }] }),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{j}");
     assert_eq!(j["code"], "origin-not-reproduced");
-    let (status, j) = post("/d/claims", batch.clone()).await;
+    let (status, j) = post("/api/v1/datasets/d/claims", batch.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{j}");
     assert_eq!(j["code"], "immutable-record-conflict");
 
     // Dry-run preview works without committing.
     let (status, dry) = post(
-        "/$/evidence/d/reauthenticate",
+        "/api/v1/datasets/d/evidence/reauthenticate",
         json!({ "graph": "urn:ev:claims", "dryRun": true }),
     )
     .await;
@@ -2025,7 +2079,11 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         "records": [{ "iri": claim_iri, "recordDigest": claim_digest }],
         "message": "re-authenticate claims after maintenance"
     });
-    let (status, res) = post("/$/evidence/d/reauthenticate", req_body.clone()).await;
+    let (status, res) = post(
+        "/api/v1/datasets/d/evidence/reauthenticate",
+        req_body.clone(),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["committed"], true);
     assert_eq!(res["replayed"], false);
@@ -2034,7 +2092,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     assert_eq!(res["records"][0]["alreadyAuthenticated"], false);
 
     // Replay returns the original receipt cleanly.
-    let (status, replay) = post("/$/evidence/d/reauthenticate", req_body).await;
+    let (status, replay) = post("/api/v1/datasets/d/evidence/reauthenticate", req_body).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay["committed"], false);
     assert_eq!(replay["replayed"], true);
@@ -2043,7 +2101,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
 
     // Same key with a different payload returns 409 idempotency-conflict.
     let (status, conflict) = post(
-        "/$/evidence/d/reauthenticate",
+        "/api/v1/datasets/d/evidence/reauthenticate",
         json!({ "graph": "urn:ev:claims", "idempotencyKey": "http-reauth-1" }),
     )
     .await;
@@ -2052,14 +2110,14 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
 
     // Resolution and new proposals referencing the records now succeed.
     let (status, resolved) = post(
-        "/d/claims/resolve",
+        "/api/v1/datasets/d/claims/resolve",
         json!({ "references": [{ "key": "k", "record": { "iri": claim_iri } }] }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resolved}");
     assert_eq!(resolved["resolved"][0]["record"]["iri"], claim_iri);
     let (status, followup) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({
             "claims": [{
                 "key": "c2",
@@ -2076,7 +2134,11 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     assert_eq!(status, StatusCode::OK, "{followup}");
 
     // Tampering while detached causes 409 immutable-record-conflict over HTTP.
-    let (status, _) = post("/$/evidence/d/detach", json!({ "graph": "urn:ev:claims" })).await;
+    let (status, _) = post(
+        "/api/v1/datasets/d/evidence/detach",
+        json!({ "graph": "urn:ev:claims" }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = call(
         &app,
@@ -2097,7 +2159,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let (status, tampered) = post(
-        "/$/evidence/d/reauthenticate",
+        "/api/v1/datasets/d/evidence/reauthenticate",
         json!({ "graph": "urn:ev:claims" }),
     )
     .await;
@@ -2115,7 +2177,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let (status, inactive) = post(
-        "/$/evidence/legacy/reauthenticate",
+        "/api/v1/datasets/legacy/evidence/reauthenticate",
         json!({ "graph": "urn:ev:claims" }),
     )
     .await;
@@ -2131,15 +2193,15 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         json!({ "graph": "urn:ev:claims", "idempotencyKey": "" }),
         json!({ "graph": "urn:ev:claims", "extra": 1 }),
     ] {
-        let (status, j) = post("/$/evidence/d/reauthenticate", bad).await;
+        let (status, j) = post("/api/v1/datasets/d/evidence/reauthenticate", bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
         assert!(j.get("code").is_none(), "unexpected error code on 400: {j}");
     }
 
     // Response matches the published OpenAPI schema.
     let doc = sparkles_runtime::openapi::build("0.0.0");
-    let schema = doc["paths"]["/$/evidence/{ds}/reauthenticate"]["post"]["responses"]["200"]
-        ["content"]["application/json"]["schema"]
+    let schema = doc["paths"]["/api/v1/datasets/{ds}/evidence/reauthenticate"]["post"]["responses"]
+        ["200"]["content"]["application/json"]["schema"]
         .clone();
     assert_eq!(sparkles_openapi::mismatch(&doc, &schema, &res, "$"), None);
 
@@ -2162,7 +2224,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         }));
         let req = Request::builder()
             .method("POST")
-            .uri("/$/evidence/d/reauthenticate")
+            .uri("/api/v1/datasets/d/evidence/reauthenticate")
             .header("content-type", "application/json")
             .body(Body::from_stream(stream))
             .unwrap();
@@ -2176,7 +2238,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         );
     }
 
-    // Read-only server rejects re-authentication with 403.
+    // Read-only server rejects re-authentication with 409.
     {
         let ro_dir = tempfile::tempdir().unwrap();
         let mut ro_state = AppState::new(
@@ -2192,12 +2254,12 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         let (status, j) = call(
             &ro_app,
             "POST",
-            "/$/evidence/d/reauthenticate",
+            "/api/v1/datasets/d/evidence/reauthenticate",
             Some("application/json"),
             &json!({ "graph": "urn:ev:claims" }).to_string(),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+        assert_eq!(status, StatusCode::CONFLICT, "{j}");
     }
 
     // Local preparation budget exhaustion during whole-graph discovery must return
@@ -2206,7 +2268,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         let (status, _) = call(
             &app,
             "POST",
-            "/$/evidence/d/detach",
+            "/api/v1/datasets/d/evidence/detach",
             Some("application/json"),
             &json!({ "graph": "urn:ev:claims" }).to_string(),
         )
@@ -2240,7 +2302,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         .await;
         assert_eq!(status, StatusCode::OK);
         let (status, budget_err) = post(
-            "/$/evidence/d/reauthenticate",
+            "/api/v1/datasets/d/evidence/reauthenticate",
             json!({ "graph": "urn:ev:claims" }),
         )
         .await;
@@ -2249,7 +2311,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     }
 }
 
-/// `POST /{ds}/claims` accepts `wasRevisionOf` on source revisions (existing IRI or
+/// `POST /api/v1/datasets/{ds}/claims` accepts `wasRevisionOf` on source revisions (existing IRI or
 /// batch-local key), authenticates the resulting revision, and refuses invalid,
 /// missing, wrong-kind and self-referential predecessors.
 #[tokio::test]
@@ -2285,7 +2347,7 @@ async fn evidence_source_revision_predecessors_over_http() {
         }
     };
     let (status, first) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({
             "revisions": [{
                 "key": "r1",
@@ -2311,7 +2373,7 @@ async fn evidence_source_revision_predecessors_over_http() {
 
     // Existing predecessor revision is linked as prov:wasRevisionOf and authenticates.
     let (status, second) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({
             "revisions": [{
                 "key": "r2",
@@ -2333,7 +2395,7 @@ async fn evidence_source_revision_predecessors_over_http() {
             .unwrap()
     );
     let (status, resolved) = post(
-        "/d/claims/resolve",
+        "/api/v1/datasets/d/claims/resolve",
         json!({"references": [{"key": "rev", "record": {"iri": r2, "kinds": ["SourceRevision"]}}]}),
     )
     .await;
@@ -2345,7 +2407,7 @@ async fn evidence_source_revision_predecessors_over_http() {
 
     // Batch-local predecessor link in one request.
     let (status, batch) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({
             "revisions": [
                 {"key": "a", "source": "https://example.org/other", "sourceKey": "other", "content": {"text": "a"}},
@@ -2367,13 +2429,13 @@ async fn evidence_source_revision_predecessors_over_http() {
 
     // Refusal edge cases: invalid IRI, self-link, missing predecessor, wrong kind.
     let (status, j) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({"revisions": [{"key": "x", "source": "urn:src", "sourceKey": "src", "content": {"text": "x"}, "wasRevisionOf": {"iri": "not an iri"}}]}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
     let (status, j) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({"revisions": [{"key": "x", "source": "urn:src", "sourceKey": "src", "content": {"text": "x"}, "wasRevisionOf": {"key": "x"}}]}),
     )
     .await;
@@ -2383,7 +2445,7 @@ async fn evidence_source_revision_predecessors_over_http() {
         "{j}"
     );
     let (status, j) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({"revisions": [{"key": "x", "source": "urn:src", "sourceKey": "src", "content": {"text": "x"}, "wasRevisionOf": {"iri": "urn:uuid:00000000-0000-4000-8000-000000000000"}}]}),
     )
     .await;
@@ -2396,7 +2458,7 @@ async fn evidence_source_revision_predecessors_over_http() {
         "{j}"
     );
     let (status, j) = post(
-        "/d/claims",
+        "/api/v1/datasets/d/claims",
         json!({"revisions": [{"key": "x", "source": "urn:src", "sourceKey": "src", "content": {"text": "x"}, "wasRevisionOf": {"iri": c1}}]}),
     )
     .await;
@@ -2407,7 +2469,7 @@ async fn evidence_source_revision_predecessors_over_http() {
     );
 }
 
-/// Administered projection reconciliation through `POST /$/evidence/{ds}/projections/reconcile`
+/// Administered projection reconciliation through `POST /api/v1/datasets/{ds}/evidence/projections/reconcile`
 /// after detaching and re-protecting a policy's output or supports graph, including dry runs,
 /// idempotent replays, branches and refusals.
 #[tokio::test]
@@ -2461,7 +2523,7 @@ async fn projection_reconciliation_over_http() {
 
     let propose_claim = |occ: &str, obj: &str| {
         post(
-            "/d/claims".into(),
+            "/api/v1/datasets/d/claims".into(),
             json!({
                 "revisions": [{
                     "key": "rev", "source": "urn:src", "sourceKey": occ,
@@ -2496,7 +2558,7 @@ async fn projection_reconciliation_over_http() {
 
     let head = ds.store.head_commit().seq;
     let (status, r) = post(
-        "/d/claims/review".into(),
+        "/api/v1/datasets/d/claims/review".into(),
         json!({
             "policy": "main", "policyVersion": 1, "ifHead": head,
             "decisions": [{"key": "d1", "target": c1["iri"], "targetDigest": c1["recordDigest"], "disposition": "accepted"}]
@@ -2513,7 +2575,7 @@ async fn projection_reconciliation_over_http() {
 
     // Detach output, inject bogus triple, delete valid triple, re-protect.
     let (status, j) = post(
-        "/$/evidence/d/detach".into(),
+        "/api/v1/datasets/d/evidence/detach".into(),
         json!({"graph": "urn:ev:accepted"}),
     )
     .await;
@@ -2541,7 +2603,7 @@ async fn projection_reconciliation_over_http() {
     // Review and withdraw fail with 503 projection-unavailable.
     let head = ds.store.head_commit().seq;
     let (status, j) = post(
-        "/d/claims/review".into(),
+        "/api/v1/datasets/d/claims/review".into(),
         json!({
             "policy": "main", "policyVersion": 1, "ifHead": head,
             "decisions": [{"key": "d2", "target": c2["iri"], "targetDigest": c2["recordDigest"], "disposition": "accepted"}]
@@ -2559,7 +2621,7 @@ async fn projection_reconciliation_over_http() {
 
     // Dry run previews rebuild without committing.
     let (status, dry) = post(
-        "/$/evidence/d/projections/reconcile".into(),
+        "/api/v1/datasets/d/evidence/projections/reconcile".into(),
         json!({"policy": "main", "policyVersion": 1, "ifHead": head, "dryRun": true}),
     )
     .await;
@@ -2572,7 +2634,7 @@ async fn projection_reconciliation_over_http() {
 
     // Real reconciliation rebuilds output from vouched support and replays cleanly.
     let (status, rec) = post(
-        "/$/evidence/d/projections/reconcile".into(),
+        "/api/v1/datasets/d/evidence/projections/reconcile".into(),
         json!({
             "policy": "main", "policyVersion": 1, "ifHead": head,
             "idempotencyKey": "reconcile-http-1", "message": "rebuild output"
@@ -2595,7 +2657,7 @@ async fn projection_reconciliation_over_http() {
     );
 
     let (status, replay) = post(
-        "/$/evidence/d/projections/reconcile".into(),
+        "/api/v1/datasets/d/evidence/projections/reconcile".into(),
         json!({
             "policy": "main", "policyVersion": 1,
             "idempotencyKey": "reconcile-http-1"
@@ -2609,7 +2671,7 @@ async fn projection_reconciliation_over_http() {
     // Subsequent review and withdrawal succeed.
     let head = ds.store.head_commit().seq;
     let (status, r2) = post(
-        "/d/claims/review".into(),
+        "/api/v1/datasets/d/claims/review".into(),
         json!({
             "policy": "main", "policyVersion": 1, "ifHead": head,
             "decisions": [{"key": "d2", "target": c2["iri"], "targetDigest": c2["recordDigest"], "disposition": "accepted"}]
@@ -2618,7 +2680,7 @@ async fn projection_reconciliation_over_http() {
     .await;
     assert_eq!(status, StatusCode::OK, "{r2}");
     let (status, w) = post(
-        "/d/claims/withdraw".into(),
+        "/api/v1/datasets/d/claims/withdraw".into(),
         json!({"withdrawals": [{"key": "w1", "target": c1["iri"], "targetDigest": c1["recordDigest"]}]}),
     )
     .await;
@@ -2636,7 +2698,7 @@ async fn projection_reconciliation_over_http() {
 
     // Branch reconciliation works via ?branch=dev.
     let (status, rec_dev) = post(
-        "/$/evidence/d/projections/reconcile?branch=dev".into(),
+        "/api/v1/datasets/d/evidence/projections/reconcile?branch=dev".into(),
         json!({"policy": "main"}),
     )
     .await;
@@ -2645,7 +2707,7 @@ async fn projection_reconciliation_over_http() {
 
     // Detach & re-protect SUPPORTS -> reconciliation empties output.
     let (status, _) = post(
-        "/$/evidence/d/detach".into(),
+        "/api/v1/datasets/d/evidence/detach".into(),
         json!({"graph": "urn:ev:supports"}),
     )
     .await;
@@ -2660,7 +2722,7 @@ async fn projection_reconciliation_over_http() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let (status, emptied) = post(
-        "/$/evidence/d/projections/reconcile".into(),
+        "/api/v1/datasets/d/evidence/projections/reconcile".into(),
         json!({"policy": "main"}),
     )
     .await;
@@ -2691,14 +2753,18 @@ async fn projection_reconciliation_over_http() {
             Some("invalid-proposal"),
         ),
     ] {
-        let (status, j) = post("/$/evidence/d/projections/reconcile".into(), body.clone()).await;
+        let (status, j) = post(
+            "/api/v1/datasets/d/evidence/projections/reconcile".into(),
+            body.clone(),
+        )
+        .await;
         assert_eq!(status, want, "{body}: {j}");
         if let Some(code) = code {
             assert_eq!(j["code"], code, "{body}: {j}");
         }
     }
 
-    // Read-only server refuses projection reconciliation with 403.
+    // Read-only server refuses projection reconciliation with 409.
     let ro_dir = tempfile::tempdir().unwrap();
     let mut ro_state = AppState::new(
         ro_dir.path(),
@@ -2712,15 +2778,15 @@ async fn projection_reconciliation_over_http() {
     let (status, j) = call(
         &ro_app,
         "POST",
-        "/$/evidence/d/projections/reconcile",
+        "/api/v1/datasets/d/evidence/projections/reconcile",
         Some("application/json"),
         &json!({"policy": "main"}).to_string(),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
 }
 
-/// `POST /$/evidence/{ds}/projections/reconcile` participates in query memory pool
+/// `POST /api/v1/datasets/{ds}/evidence/projections/reconcile` participates in query memory pool
 /// admission and response lifetime accounting:
 /// - saturating the pool returns `503` with `Retry-After`,
 /// - leaving room only for the initial grant forces `Preparation::with_grant` growth to
@@ -2787,7 +2853,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
     let (status, j) = call(
         &app,
         "POST",
-        "/$/evidence/d/detach",
+        "/api/v1/datasets/d/evidence/detach",
         Some("application/json"),
         &json!({"graph": "urn:ev:accepted"}).to_string(),
     )
@@ -2822,7 +2888,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
     let hog = pool.try_grant(pool.capacity()).expect("saturate pool");
     let req = Request::builder()
         .method("POST")
-        .uri("/$/evidence/d/projections/reconcile")
+        .uri("/api/v1/datasets/d/evidence/projections/reconcile")
         .header("content-type", "application/json")
         .body(Body::from(json!({"policy": "main"}).to_string()))
         .unwrap();
@@ -2840,7 +2906,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
         .expect("leave only initial grant");
     let req = Request::builder()
         .method("POST")
-        .uri("/$/evidence/d/projections/reconcile")
+        .uri("/api/v1/datasets/d/evidence/projections/reconcile")
         .header("content-type", "application/json")
         .body(Body::from(json!({"policy": "main"}).to_string()))
         .unwrap();
@@ -2864,7 +2930,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
     );
     let req = Request::builder()
         .method("POST")
-        .uri("/$/evidence/d/projections/reconcile")
+        .uri("/api/v1/datasets/d/evidence/projections/reconcile")
         .header("content-type", "application/json")
         .body(Body::from(json!({"policy": "main"}).to_string()))
         .unwrap();
@@ -2931,7 +2997,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
     let (status, j) = call(
         &small_app,
         "POST",
-        "/$/evidence/d/detach",
+        "/api/v1/datasets/d/evidence/detach",
         Some("application/json"),
         &json!({"graph": "urn:ev:accepted"}).to_string(),
     )
@@ -2953,7 +3019,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
 
     let req = Request::builder()
         .method("POST")
-        .uri("/$/evidence/d/projections/reconcile")
+        .uri("/api/v1/datasets/d/evidence/projections/reconcile")
         .header("content-type", "application/json")
         .body(Body::from(json!({"policy": "main"}).to_string()))
         .unwrap();
@@ -3034,7 +3100,7 @@ async fn projection_reconciliation_emitted_frames_retain_pool_charge_after_body_
     let (status, j) = call(
         &app,
         "POST",
-        "/$/evidence/d/detach",
+        "/api/v1/datasets/d/evidence/detach",
         Some("application/json"),
         &json!({"graph": "urn:ev:accepted"}).to_string(),
     )
@@ -3053,7 +3119,7 @@ async fn projection_reconciliation_emitted_frames_retain_pool_charge_after_body_
 
     let req = Request::builder()
         .method("POST")
-        .uri("/$/evidence/d/projections/reconcile")
+        .uri("/api/v1/datasets/d/evidence/projections/reconcile")
         .header("content-type", "application/json")
         .body(Body::from(json!({"policy": "main"}).to_string()))
         .unwrap();
@@ -3095,7 +3161,7 @@ async fn projection_reconciliation_emitted_frames_retain_pool_charge_after_body_
     let (status, j) = call(
         &app,
         "POST",
-        "/$/evidence/d/detach",
+        "/api/v1/datasets/d/evidence/detach",
         Some("application/json"),
         &json!({"graph": "urn:ev:accepted"}).to_string(),
     )
@@ -3114,7 +3180,7 @@ async fn projection_reconciliation_emitted_frames_retain_pool_charge_after_body_
 
     let req = Request::builder()
         .method("POST")
-        .uri("/$/evidence/d/projections/reconcile")
+        .uri("/api/v1/datasets/d/evidence/projections/reconcile")
         .header("content-type", "application/json")
         .body(Body::from(json!({"policy": "main"}).to_string()))
         .unwrap();
@@ -3195,7 +3261,7 @@ async fn projection_reconciliation_delivers_committed_receipt_after_deadline_exp
     let (status, j) = call(
         &app,
         "POST",
-        "/$/evidence/d/detach",
+        "/api/v1/datasets/d/evidence/detach",
         Some("application/json"),
         &json!({"graph": "urn:ev:accepted"}).to_string(),
     )
@@ -3230,7 +3296,7 @@ async fn projection_reconciliation_delivers_committed_receipt_after_deadline_exp
     let started = std::time::Instant::now();
     let req = Request::builder()
         .method("POST")
-        .uri("/$/evidence/d/projections/reconcile")
+        .uri("/api/v1/datasets/d/evidence/projections/reconcile")
         .header("content-type", "application/json")
         .body(Body::from(json!({"policy": "main"}).to_string()))
         .unwrap();

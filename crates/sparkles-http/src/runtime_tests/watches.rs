@@ -259,7 +259,9 @@ impl Srv {
     }
 
     async fn watch(&self, user: &str, body: J) -> J {
-        let (s, v) = self.call("POST", "/$/watches", user, body).await;
+        let (s, v) = self
+            .call("POST", "/api/v1/server/watches", user, body)
+            .await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
         v
     }
@@ -276,7 +278,12 @@ impl Srv {
         .unwrap();
         self.f = f;
         let (s, v) = self
-            .call("GET", &format!("/$/watches/{id}/matches"), user, J::Null)
+            .call(
+                "GET",
+                &format!("/api/v1/server/watches/{id}/matches"),
+                user,
+                J::Null,
+            )
             .await;
         assert_eq!(s, StatusCode::OK, "{v}");
         let mut m = v["matches"].as_array().unwrap().clone();
@@ -339,12 +346,14 @@ async fn an_entity_watch_matches_commits_that_name_it() {
     assert!(m[0].get("own").is_none());
     assert_eq!(m[1]["own"], true);
     // the list counts them unread until marked read
-    let (_, l) = s.call("GET", "/$/watches", "bob", J::Null).await;
+    let (_, l) = s
+        .call("GET", "/api/v1/server/watches", "bob", J::Null)
+        .await;
     assert_eq!(l["unread"], 2);
     let (st, _) = s
         .call(
             "POST",
-            &format!("/$/watches/{id}/seen"),
+            &format!("/api/v1/server/watches/{id}/seen"),
             "bob",
             json!({"commit": named}),
         )
@@ -353,19 +362,21 @@ async fn an_entity_watch_matches_commits_that_name_it() {
     // a lower value does not move it back
     s.call(
         "POST",
-        &format!("/$/watches/{id}/seen"),
+        &format!("/api/v1/server/watches/{id}/seen"),
         "bob",
         json!({"commit": 1}),
     )
     .await;
-    let (_, l) = s.call("GET", "/$/watches", "bob", J::Null).await;
+    let (_, l) = s
+        .call("GET", "/api/v1/server/watches", "bob", J::Null)
+        .await;
     assert_eq!(l["unread"], 1);
     assert_eq!(l["watches"][0]["seen"], named);
     // the same watch again is the same watch
     let (st, again) = s
         .call(
             "POST",
-            "/$/watches",
+            "/api/v1/server/watches",
             "bob",
             json!({"dataset": "ds", "graph": G, "entity": "urn:a"}),
         )
@@ -373,18 +384,35 @@ async fn an_entity_watch_matches_commits_that_name_it() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(again["id"], id);
     // another user neither lists nor reads it
-    let (_, l) = s.call("GET", "/$/watches", "alice", J::Null).await;
+    let (_, l) = s
+        .call("GET", "/api/v1/server/watches", "alice", J::Null)
+        .await;
     assert_eq!(l["watches"], json!([]));
     let (st, _) = s
-        .call("GET", &format!("/$/watches/{id}/matches"), "alice", J::Null)
+        .call(
+            "GET",
+            &format!("/api/v1/server/watches/{id}/matches"),
+            "alice",
+            J::Null,
+        )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, _) = s
-        .call("DELETE", &format!("/$/watches/{id}"), "alice", J::Null)
+        .call(
+            "DELETE",
+            &format!("/api/v1/server/watches/{id}"),
+            "alice",
+            J::Null,
+        )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, _) = s
-        .call("DELETE", &format!("/$/watches/{id}"), "bob", J::Null)
+        .call(
+            "DELETE",
+            &format!("/api/v1/server/watches/{id}"),
+            "bob",
+            J::Null,
+        )
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
@@ -474,7 +502,7 @@ async fn a_depth_limit_keeps_deeper_classes_out() {
     let (st, _) = s
         .call(
             "POST",
-            "/$/watches",
+            "/api/v1/server/watches",
             "bob",
             json!({"dataset": "ds", "entity": "urn:root", "depth": 2}),
         )
@@ -537,7 +565,9 @@ async fn watches_follow_a_renamed_branch_and_go_with_a_deleted_one() {
     s.update("alice", "next", &label("urn:a", "A")).await;
     let m = s.matched("bob", &id).await;
     assert_eq!(m.len(), 1);
-    let (_, l) = s.call("GET", "/$/watches", "bob", J::Null).await;
+    let (_, l) = s
+        .call("GET", "/api/v1/server/watches", "bob", J::Null)
+        .await;
     assert_eq!(l["watches"][0]["branch"], "next");
     // a branch made again under the old name is another branch
     main.store
@@ -549,7 +579,9 @@ async fn watches_follow_a_renamed_branch_and_go_with_a_deleted_one() {
     tokio::task::spawn_blocking(move || f.step(&st))
         .await
         .unwrap();
-    let (_, l) = s.call("GET", "/$/watches", "bob", J::Null).await;
+    let (_, l) = s
+        .call("GET", "/api/v1/server/watches", "bob", J::Null)
+        .await;
     assert_eq!(l["watches"], json!([]));
 }
 
@@ -560,7 +592,7 @@ async fn access_decides_what_can_be_watched_and_listed() {
     let (st, _) = s
         .call(
             "POST",
-            "/$/watches",
+            "/api/v1/server/watches",
             "erin",
             json!({"dataset": "ds", "graph": G, "entity": "urn:a"}),
         )
@@ -577,7 +609,7 @@ async fn access_decides_what_can_be_watched_and_listed() {
     let (st, v) = s
         .call(
             "POST",
-            "/$/watches",
+            "/api/v1/server/watches",
             "pat",
             json!({"dataset": "cds", "graph": G, "entity": "urn:a"}),
         )
@@ -588,7 +620,7 @@ async fn access_decides_what_can_be_watched_and_listed() {
     let (st, _) = s
         .call(
             "POST",
-            "/$/watches",
+            "/api/v1/server/watches",
             "erin",
             json!({"dataset": "nope", "entity": "urn:a"}),
         )
@@ -690,7 +722,7 @@ async fn classify_pets(s: &Srv) {
     let (st, v) = s
         .call(
             "POST",
-            &format!("/$/ontology/ds/classify?graph={G}"),
+            &format!("/api/v1/datasets/ds/ontology/classify?graph={G}"),
             "alice",
             json!({}),
         )
@@ -745,7 +777,7 @@ async fn an_inferred_watch_follows_the_kept_classification() {
     let (st, v) = s
         .call(
             "POST",
-            "/$/watches",
+            "/api/v1/server/watches",
             "erin",
             json!({"dataset": "ds", "graph": "urn:g:open", "entity": "urn:a", "scope": "inferred"}),
         )
@@ -1025,12 +1057,16 @@ async fn a_match_made_with_more_shown_is_withheld() {
         ("pds", "main"),
         &[id.clone()].into(),
     ));
-    let (_, v) = s.call("GET", "/$/watches", "pat", J::Null).await;
+    let (_, v) = s
+        .call("GET", "/api/v1/server/watches", "pat", J::Null)
+        .await;
     assert_eq!(v["unread"], 0, "{v}");
     assert!(v["watches"][0].get("latest").is_none(), "{v}");
     // the follower's own match, made under pat's protection now, is listed
     assert_eq!(commits(&s.matched("pat", &id).await), vec![head]);
-    let (_, v) = s.call("GET", "/$/watches", "pat", J::Null).await;
+    let (_, v) = s
+        .call("GET", "/api/v1/server/watches", "pat", J::Null)
+        .await;
     assert_eq!(
         (&v["unread"], &v["watches"][0]["latest"]),
         (&json!(1), &json!(head))
@@ -1042,13 +1078,15 @@ async fn a_refused_file_is_left_as_it_is() {
     let s = server();
     let p = s.st.data_dir.join(FILE);
     std::fs::write(&p, r#"{"format": 99, "watches": []}"#).unwrap();
-    let (st, v) = s.call("GET", "/$/watches", "bob", J::Null).await;
+    let (st, v) = s
+        .call("GET", "/api/v1/server/watches", "bob", J::Null)
+        .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(v["code"], "watches-unavailable");
     let (st, _) = s
         .call(
             "POST",
-            "/$/watches",
+            "/api/v1/server/watches",
             "bob",
             json!({"dataset": "ds", "entity": "urn:a"}),
         )
@@ -1111,7 +1149,12 @@ async fn a_watch_on_an_unreadable_graph_cannot_be_deleted_or_read() {
             .create(&s.st, &user("erin"), new_watch(&s, G, "urn:a"), Utc::now())
             .unwrap();
     let (st, v) = s
-        .call("DELETE", &format!("/$/watches/{}", w.id), "erin", J::Null)
+        .call(
+            "DELETE",
+            &format!("/api/v1/server/watches/{}", w.id),
+            "erin",
+            J::Null,
+        )
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(v["code"], "watch-access-lost");
@@ -1136,10 +1179,17 @@ async fn a_renamed_branch_is_authorized_under_its_new_name_at_once() {
     main.store.rename_branch("dev", "next").unwrap();
     s.st.renamed_branch(&main, "dev", "next");
     // rita's grant names dev, which no longer is this branch; the follower has not run
-    let (_, l) = s.call("GET", "/$/watches", "rita", J::Null).await;
+    let (_, l) = s
+        .call("GET", "/api/v1/server/watches", "rita", J::Null)
+        .await;
     assert_eq!(l["watches"], json!([]));
     let (st, _) = s
-        .call("GET", &format!("/$/watches/{id}/matches"), "rita", J::Null)
+        .call(
+            "GET",
+            &format!("/api/v1/server/watches/{id}/matches"),
+            "rita",
+            J::Null,
+        )
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
@@ -1339,7 +1389,9 @@ async fn a_file_without_its_format_is_refused() {
     let s = server();
     let p = s.st.data_dir.join(FILE);
     std::fs::write(&p, r#"{"watches": []}"#).unwrap();
-    let (st, _) = s.call("GET", "/$/watches", "bob", J::Null).await;
+    let (st, _) = s
+        .call("GET", "/api/v1/server/watches", "bob", J::Null)
+        .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"watches": []}"#);
 }
@@ -1462,12 +1514,17 @@ async fn a_watch_can_ask_for_mail_about_its_owners_own_commits() {
     assert_eq!(env["data"]["watches"][0]["commits"][0]["commit"], own);
     // the same watch without the option is answered as it is
     let (st, v) = s
-        .call("POST", "/$/watches", "bob", body("urn:a", None))
+        .call("POST", "/api/v1/server/watches", "bob", body("urn:a", None))
         .await;
     assert_eq!((st, &v["mailOwn"]), (StatusCode::OK, &json!(true)));
     // and with it changed, which also holds for the mail that waits
     let (st, v) = s
-        .call("POST", "/$/watches", "bob", body("urn:a", Some(false)))
+        .call(
+            "POST",
+            "/api/v1/server/watches",
+            "bob",
+            body("urn:a", Some(false)),
+        )
         .await;
     assert_eq!((st, &v["mailOwn"]), (StatusCode::OK, &json!(false)));
     assert_eq!(v["id"], id.as_str());
@@ -1512,7 +1569,12 @@ async fn a_batch_is_built_again_from_the_watches_at_each_attempt() {
     assert_eq!(env["data"]["watches"][0]["entity"], "urn:a");
     // the watch is removed before the attempt: nothing is left to send
     let (st, _) = s
-        .call("DELETE", &format!("/$/watches/{id}"), "bob", J::Null)
+        .call(
+            "DELETE",
+            &format!("/api/v1/server/watches/{id}"),
+            "bob",
+            J::Null,
+        )
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     assert!(build(&s, &b, Utc::now()).is_err());

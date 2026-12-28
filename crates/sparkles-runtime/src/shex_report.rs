@@ -1,5 +1,5 @@
 //! Output formats and serialization for ShEx validation reports, shared between
-//! `POST /{ds}/shex` and `sparkles shex`.
+//! `POST /api/v1/datasets/{ds}/validation/shex` and `sparkles shex`.
 
 #[cfg(feature = "shex")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

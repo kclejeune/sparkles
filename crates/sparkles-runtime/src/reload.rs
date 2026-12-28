@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct Generation {
+    pub(crate) registry: Option<crate::config::Registry>,
     pub(crate) number: u64,
     pub(crate) pending_restart_fields: Vec<String>,
     pub(crate) paths: Option<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)>,
@@ -382,6 +383,7 @@ impl Sources {
             };
             if let Some(c) = root {
                 st.resources.set_declared(c.inline.sources);
+                generation.registry = c.registry;
                 generation.pending_restart_fields = c.pending_restart_fields;
                 generation.paths = Some((c.settings, c.models));
                 self.watched.replace(c.files);

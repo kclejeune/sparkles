@@ -6,7 +6,7 @@ use sparkles_runtime::settings::{store_runtime, temporal::TEMPORAL};
 async fn select(app: &Router, payload: &J) -> Resp {
     send(
         app,
-        Request::post("/ds/temporal/select")
+        Request::post("/api/v1/datasets/ds/temporal/select")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(payload.to_string()))
             .unwrap(),
@@ -216,7 +216,7 @@ async fn temporal_select_checks_min_commit_before_running_the_candidate() {
     let Server { app, _dir, .. } = server();
     let response = send(
         &app,
-        Request::post("/ds/temporal/select?minCommit=invalid")
+        Request::post("/api/v1/datasets/ds/temporal/select?minCommit=invalid")
             .body(Body::empty())
             .unwrap(),
     )

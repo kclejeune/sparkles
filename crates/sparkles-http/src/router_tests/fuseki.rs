@@ -30,11 +30,13 @@ async fn datasets_are_described_the_fuseki_way() {
     let server = get(&s.app, "/$/server", "*/*").await.json();
     assert!(server["uptime"].is_u64() && server["startDateTime"].is_string());
     assert_eq!(server["datasets"][0]["ds.name"], "/ds");
-    for method in ["GET", "POST"] {
-        let status = call(&s.app, method, "/$/status", None, vec![]).await.json();
-        assert_eq!(status["datasets"], server["datasets"]);
-        assert_eq!(status["startDateTime"], server["startDateTime"]);
-    }
+    let status = get(&s.app, "/$/status", "*/*").await.json();
+    assert_eq!(status["datasets"], server["datasets"]);
+    assert_eq!(status["startDateTime"], server["startDateTime"]);
+    assert_eq!(
+        call(&s.app, "POST", "/$/status", None, vec![]).await.status,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
 }
 
 #[tokio::test]
@@ -198,6 +200,12 @@ async fn tasks_carry_fuseki_names_and_backups_are_listed() {
             br#"{"repository":"absent"}"#.to_vec(),
         )
         .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+        assert_eq!(
+            get(&other.app, "/$/tasks", "*/*").await.json(),
+            serde_json::json!([])
+        );
+        let r = call(&other.app, "POST", path, None, vec![]).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         let task = r.json();
         assert_eq!(task["task"], "Backup");
@@ -430,7 +438,10 @@ async fn an_assembler_loads_its_data_files_as_one_task() {
         .unwrap();
     let (r, headers) = send_h(&s.app, req).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
-    assert_eq!(headers[header::LOCATION], "/$/datasets/data");
+    assert_eq!(
+        headers[header::LOCATION],
+        format!("/$/tasks/{}", r.json()["taskId"].as_str().unwrap())
+    );
     let t = ended(&s.app, r.json()["taskId"].as_str().unwrap()).await;
     assert_eq!(t["success"], true, "{t}");
     let ds = s.state.get("data").unwrap();
@@ -503,7 +514,7 @@ async fn an_assembler_enables_a_text_index_over_its_data() {
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let t = ended(&s.app, r.json()["taskId"].as_str().unwrap()).await;
     assert_eq!(t["success"], true, "{t}");
-    let r = get(&s.app, "/txt/text?q=parrot", "*/*").await;
+    let r = get(&s.app, "/api/v1/datasets/txt/search/text?q=parrot", "*/*").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(
         r.text().contains("green") && !r.text().contains("blue"),
@@ -521,7 +532,9 @@ async fn an_assembler_enables_a_spatial_index_without_a_task() {
     let r = describe_dataset(&s, "", description("g", dataset)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     assert!(r.json()["report"].is_array(), "{}", r.text());
-    let geo = get(&s.app, "/$/geo/g", "*/*").await.json();
+    let geo = get(&s.app, "/api/v1/datasets/g/indexes/geo", "*/*")
+        .await
+        .json();
     assert_eq!(geo["enabled"], true, "{geo}");
     assert_eq!(geo["config"]["queryRewrite"], false, "{geo}");
 }
@@ -1014,6 +1027,62 @@ async fn direct_naming_needs_the_flag() {
         .await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{suffix}");
     }
+    for suffix in [
+        "ask",
+        "changes",
+        "check",
+        "claims",
+        "claims/dependents",
+        "claims/identities",
+        "claims/resolve",
+        "claims/review",
+        "claims/withdraw",
+        "cypher",
+        "diff",
+        "explain",
+        "facts",
+        "geo",
+        "graphql",
+        "graphql/schema",
+        "history",
+        "live",
+        "live/ws",
+        "mappings/item/run",
+        "memory/brief",
+        "memory/episode",
+        "memory/link",
+        "memory/template",
+        "memory/timeline",
+        "queries/item",
+        "recall",
+        "shex",
+        "sources",
+        "sparql/diagnose",
+        "sparql/diff",
+        "sparql/explain",
+        "temporal/select",
+        "text",
+    ] {
+        let encoded = format!(
+            "%{:02x}{}",
+            suffix.as_bytes()[0],
+            suffix[1..].replace('/', "%2F")
+        );
+        for path in [format!("/ds/{suffix}"), format!("/ds@main/{encoded}/")] {
+            for method in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .body(Body::empty())
+                    .unwrap();
+                assert_eq!(
+                    send(&app, request).await.status,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}"
+                );
+            }
+        }
+    }
     for suffix in ["query/", "%71uery", "spa%72ql/"] {
         let r = get(
             &app,
@@ -1083,7 +1152,11 @@ async fn read_only_direct_naming_refuses_writes() {
         assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{m}");
         assert_eq!(
             res.headers().get(header::ALLOW).unwrap(),
-            "GET, HEAD, OPTIONS",
+            if m == "PATCH" {
+                "GET,HEAD,POST,PUT,DELETE"
+            } else {
+                "GET, HEAD, OPTIONS"
+            },
             "{m}"
         );
     }

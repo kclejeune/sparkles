@@ -12,7 +12,12 @@ const ASK: &str = "ASK { <http://example.org/alice> a <http://example.org/Person
 async fn answers(s: &Server, extra: &str) -> (bool, bool, bool) {
     let q = percent_encoding::utf8_percent_encode(ASK, percent_encoding::NON_ALPHANUMERIC);
     let http = ask_bool(&s.app, &format!("/ds/sparql?query={q}{extra}"), None).await;
-    let stored = ask_bool(&s.app, &format!("/ds/queries/alice?{extra}"), None).await;
+    let stored = ask_bool(
+        &s.app,
+        &format!("/api/v1/datasets/ds/stored-queries/alice/run?{extra}"),
+        None,
+    )
+    .await;
     let lib = s.state.get("ds").unwrap().dataset.ask(ASK).unwrap();
     (http, stored, lib)
 }
@@ -180,7 +185,7 @@ async fn false_disables_both_inference_sources_at_the_requested_commit() {
     let q = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
     for path in [
         format!("/ds/sparql?query={q}"),
-        "/ds/queries/people?".into(),
+        "/api/v1/datasets/ds/stored-queries/people/run?".into(),
     ] {
         for execution in ["streaming", "auto"] {
             for (history, inferred) in [("".to_owned(), 3), (format!("&at=commit:{at}"), 2)] {
@@ -241,7 +246,7 @@ async fn false_excludes_inferred_triples_from_the_default_union() {
     let q = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
     for path in [
         format!("/ds/sparql?query={q}"),
-        "/ds/queries/people?".into(),
+        "/api/v1/datasets/ds/stored-queries/people/run?".into(),
     ] {
         let (baseline, headers) =
             send_h(&s.app, Request::get(&path).body(Body::empty()).unwrap()).await;

@@ -509,7 +509,7 @@ pub fn start(
     stop: &crate::startup::StopFlag,
 ) -> Result<()> {
     // a dataset's reading of errors in aggregates, set once: one with a setting of its
-    // own, such as from `PUT /$/aggregate-errors/{ds}`, keeps it
+    // own, such as from `PUT /api/v1/datasets/{ds}/settings/aggregate-errors`, keeps it
     for (name, m) in &add.dataset_aggregate_errors {
         let ds = st
             .get(name)

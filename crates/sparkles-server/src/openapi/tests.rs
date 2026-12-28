@@ -37,7 +37,7 @@ fn paths_match_the_route_table() {
     let doc = doc();
     let described = described(&doc);
     let mut listed = BTreeSet::new();
-    for (route, methods) in auth::ROUTES {
+    for (route, methods) in auth::ROUTES.iter() {
         if UI_ROUTES.contains(route) {
             continue;
         }
@@ -48,10 +48,6 @@ fn paths_match_the_route_table() {
                 "route {route} is not in the OpenAPI description (crates/sparkles-server/src/openapi/paths.rs)"
             );
         };
-        if *methods == ["*"] {
-            assert!(!have.is_empty(), "{route} has no operation");
-            continue;
-        }
         let want: BTreeSet<String> = methods.iter().map(|m| m.to_string()).collect();
         assert_eq!(
             have, &want,
@@ -135,7 +131,7 @@ fn document_is_consistent() {
             used_tags.insert(tag);
             assert!(!o["summary"].as_str().unwrap().is_empty(), "{what}");
             let responses = o["responses"].as_object().unwrap();
-            if method == "get" && path == "/{ds}/live/ws" {
+            if method == "get" && path == "/api/v1/datasets/{ds}/live/ws" {
                 assert!(responses.contains_key("101"), "{what} must upgrade");
             } else {
                 assert!(
@@ -245,14 +241,14 @@ fn security_follows_the_need() {
         "server-admin"
     );
     assert_eq!(
-        op("/$/auth/tokens", "delete")["x-sparkles-permission"],
+        op("/api/v1/auth/tokens", "delete")["x-sparkles-permission"],
         "server-admin"
     );
     assert_eq!(
-        op("/$/auth/tokens", "get")["x-sparkles-permission"],
+        op("/api/v1/auth/tokens", "get")["x-sparkles-permission"],
         "signed in"
     );
-    let approve = op("/$/auth/device/{user_code}/approve", "post");
+    let approve = op("/api/v1/auth/device/{user_code}/approve", "post");
     assert_eq!(approve["x-sparkles-permission"], "web session");
     assert!(
         !approve["security"]
@@ -264,13 +260,10 @@ fn security_follows_the_need() {
         op("/api/v1/openapi.json", "get")["x-sparkles-permission"],
         "public"
     );
+    assert_eq!(op("/{ds}", "post")["x-sparkles-permission"], "by-operation");
     assert_eq!(
-        op("/{ds}", "post")["x-sparkles-permission"],
-        "read or write, by operation"
-    );
-    assert_eq!(
-        op("/$/algo/{ds}/run", "post")["x-sparkles-permission"],
-        "read or write, by operation"
+        op("/api/v1/datasets/{ds}/algorithms/runs", "post")["x-sparkles-permission"],
+        "by-operation"
     );
 }
 
@@ -814,7 +807,7 @@ fn entailment_contracts_preserve_distinct_explanation_requests_and_typed_support
     );
     assert_eq!(schemas["ExplainRequest"]["required"], json!(["query"]));
     assert_eq!(
-        doc["paths"]["/$/reason/{ds}/explain"]["post"]["requestBody"]["content"]["application/json"]
+        doc["paths"]["/api/v1/datasets/{ds}/reasoning/explain"]["post"]["requestBody"]["content"]["application/json"]
             ["schema"]["$ref"],
         "#/components/schemas/InferenceExplainRequest"
     );
@@ -862,7 +855,7 @@ fn compatible_with_api_baseline() {
 #[test]
 fn rename_response_uses_a_media_type_and_preserves_its_wire_members() {
     let built = doc();
-    let content = &built["paths"]["/$/datasets/{ds}/rename"]["post"]["responses"]["200"]["content"];
+    let content = &built["paths"]["/api/v1/datasets/{ds}"]["patch"]["responses"]["200"]["content"];
     assert_eq!(content.as_object().unwrap().len(), 1);
     let schema = &content["application/json"]["schema"];
     assert_eq!(schema["type"], "object");
@@ -876,12 +869,12 @@ fn durable_work_openapi_describes_authorization_and_event_payloads() {
     let doc = doc();
     let paths = &doc["paths"];
     for (route, method) in [
-        ("/$/jobs/{ds}/deliveries", "get"),
-        ("/$/jobs/{ds}/deliveries/{id}", "post"),
-        ("/$/jobs/{ds}/recurring", "get"),
-        ("/$/jobs/{ds}/recurring/{name}", "put"),
-        ("/$/jobs/{ds}/recurring/{name}", "post"),
-        ("/$/jobs/{ds}/recurring/{name}", "delete"),
+        ("/api/v1/datasets/{ds}/jobs/deliveries", "get"),
+        ("/api/v1/datasets/{ds}/jobs/deliveries/{id}", "post"),
+        ("/api/v1/datasets/{ds}/jobs/recurring", "get"),
+        ("/api/v1/datasets/{ds}/jobs/recurring/{name}", "put"),
+        ("/api/v1/datasets/{ds}/jobs/recurring/{name}", "post"),
+        ("/api/v1/datasets/{ds}/jobs/recurring/{name}", "delete"),
     ] {
         assert_eq!(
             paths[route][method]["x-sparkles-permission"], "admin",
@@ -922,7 +915,8 @@ fn stored_graphql_queries_are_described() {
     let budget = serde_json::json!({ "error": "over the budget", "budget": "memory", "limit": 1 });
     let data = serde_json::json!({ "data": null, "errors": [], "extensions": {} });
     for method in ["get", "post"] {
-        let responses = &doc["paths"]["/{ds}/queries/{name}"][method]["responses"];
+        let responses =
+            &doc["paths"]["/api/v1/datasets/{ds}/stored-queries/{name}/run"][method]["responses"];
         let schema =
             |status: &str, media: &str| responses[status]["content"][media]["schema"].clone();
         let ok = schema("200", graphql);
@@ -981,7 +975,7 @@ fn the_stored_post_run_takes_the_update_parameters() {
             .collect()
     };
     let update = names("/{ds}/update");
-    let stored = names("/{ds}/queries/{name}");
+    let stored = names("/api/v1/datasets/{ds}/stored-queries/{name}/run");
     let missing: Vec<_> = update.difference(&stored).collect();
     assert!(missing.is_empty(), "the stored POST run lacks {missing:?}");
 }
@@ -999,7 +993,7 @@ fn change_request_merge_dry_run_is_nullable_boolean() {
 #[test]
 fn temporal_select_describes_the_request_and_stream_frames() {
     let doc = doc();
-    let op = &doc["paths"]["/{ds}/temporal/select"]["post"];
+    let op = &doc["paths"]["/api/v1/datasets/{ds}/temporal/select"]["post"];
     assert_eq!(
         op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/TemporalSelectRequest"
@@ -1079,8 +1073,8 @@ fn agent_request_limits_match_the_memory_tools() {
 #[test]
 fn alternative_field_constraints_allow_the_server_constraint_members() {
     let doc = doc();
-    let schema = &doc["paths"]["/$/forms/{ds}"]["get"]["responses"]["200"]["content"]["application/json"]
-        ["schema"];
+    let schema = &doc["paths"]["/api/v1/datasets/{ds}/forms"]["get"]["responses"]["200"]["content"]
+        ["application/json"]["schema"];
     let option = &schema["properties"]["alternatives"]["items"]["properties"]["options"]["items"];
     let constraints = &option["properties"]["fields"]["items"]["properties"]["constraints"];
     assert_eq!(constraints["additionalProperties"], true, "{constraints}");

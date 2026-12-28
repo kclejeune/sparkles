@@ -89,7 +89,7 @@ fn a_clone_between_servers_matches_the_exported_archives() {
         "remote": { "url": format!("{a_url}/prod"), "branch": "dev", "at": at },
     });
     let accepted = http
-        .post(format!("{b_url}/$/datasets/prod/clone"))
+        .post(format!("{b_url}/api/v1/datasets/prod/clone"))
         .header("content-type", "application/json")
         .body(request.to_string())
         .send()

@@ -175,7 +175,7 @@ async fn independent_idle_ends_live_progress_without_polling_body() {
         .app
         .clone()
         .oneshot(
-            Request::get("/$/running/stalled")
+            Request::get("/api/v1/server/queries/stalled")
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
@@ -517,8 +517,14 @@ async fn finite_graph_diff_and_changes_aborts_unread_plain_and_gzip_body() {
     for encoding in ["identity", "gzip"] {
         for (uri, accept) in [
             ("/ds/data?default", "application/n-triples"),
-            ("/ds/diff?from=0&quads=true", "application/json"),
-            ("/ds/changes?after=0", "application/json"),
+            (
+                "/api/v1/datasets/ds/diff?from=0&quads=true",
+                "application/json",
+            ),
+            (
+                "/api/v1/datasets/ds/change-feed?after=0",
+                "application/json",
+            ),
         ] {
             unread_transfer_fails(&s, uri, accept, encoding).await;
         }

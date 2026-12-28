@@ -53,7 +53,13 @@ async fn events(app: &Router, id: &str, user: &str) -> Vec<(String, Value)> {
     ];
     let r = tokio::time::timeout(
         Duration::from_secs(60),
-        call(app, "GET", &format!("/$/running/{id}"), &headers, ""),
+        call(
+            app,
+            "GET",
+            &format!("/api/v1/server/queries/{id}"),
+            &headers,
+            "",
+        ),
     )
     .await
     .expect("the stream ends with its query");
@@ -137,7 +143,7 @@ async fn the_inventory_shows_progress_to_the_owner_and_administrators_only() {
         tokio::spawn(
             async move { ask(&app, "live-2", SLOW, &[("sparkles-progress", "true")]).await },
         );
-    let uri = "/$/running/live-2";
+    let uri = "/api/v1/server/queries/live-2";
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let running = loop {
         let r = get_as(&s.app, uri, Some(&b("bob"))).await;
@@ -154,7 +160,9 @@ async fn the_inventory_shows_progress_to_the_owner_and_administrators_only() {
     assert_eq!(running["plan"]["id"], "0");
     assert_eq!(running["nodes"][0]["state"], "running");
     // the list names no plan, and others learn nothing
-    let list = get_as(&s.app, "/$/running", Some(&b("bob"))).await.json();
+    let list = get_as(&s.app, "/api/v1/server/queries", Some(&b("bob")))
+        .await
+        .json();
     assert_eq!(list[0]["id"], "live-2");
     assert!(list[0].get("plan").is_none() && list[0].get("nodes").is_none());
     assert_eq!(
@@ -185,7 +193,9 @@ async fn the_inventory_shows_progress_to_the_owner_and_administrators_only() {
         get_as(&s.app, uri, Some(&b("carol"))).await.status,
         StatusCode::NOT_FOUND
     );
-    let list = get_as(&s.app, "/$/running", Some(&b("alice"))).await.json();
+    let list = get_as(&s.app, "/api/v1/server/queries", Some(&b("alice")))
+        .await
+        .json();
     assert_eq!(list, serde_json::json!([]));
     assert_eq!(
         delete_as(&s.app, uri, &b("bob")).await.status,
@@ -198,7 +208,7 @@ async fn a_query_that_did_not_ask_has_no_progress() {
     let s = server(400);
     let app = s.app.clone();
     let query = tokio::spawn(async move { ask(&app, "plain", SLOW, &[]).await });
-    let uri = "/$/running/plain";
+    let uri = "/api/v1/server/queries/plain";
     let entry = loop {
         let r = get_as(&s.app, uri, Some(&b("bob"))).await;
         if r.status == StatusCode::OK {
@@ -280,7 +290,7 @@ async fn every_end_is_told() {
     // a query that does not parse is never planned
     let r = ask(&s.app, "broken", "SELECT * {", &watch).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = get_as(&s.app, "/$/running/broken", Some(&b("bob"))).await;
+    let r = get_as(&s.app, "/api/v1/server/queries/broken", Some(&b("bob"))).await;
     if r.status == StatusCode::OK {
         assert_eq!(r.json()["outcome"], "error");
         assert!(r.json().get("plan").is_none());
@@ -327,14 +337,14 @@ async fn a_narrowed_caller_does_not_read_plans_of_wider_queries() {
     let small = "SELECT ?s { ?s <urn:n> 7 }";
     let r = ask_as(&s.app, "dan", "before", small, &watch).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get_as(&s.app, "/$/running/before", Some(&dan)).await;
+    let r = get_as(&s.app, "/api/v1/server/queries/before", Some(&dan)).await;
     assert_eq!(r.json()["outcome"], "ok", "{}", r.text());
 
     let app = s.app.clone();
     let query = tokio::spawn(async move {
         ask_as(&app, "dan", "wide", SLOW, &[("sparkles-progress", "true")]).await
     });
-    let uri = "/$/running/wide";
+    let uri = "/api/v1/server/queries/wide";
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let r = get_as(&s.app, uri, Some(&dan)).await;
@@ -381,7 +391,7 @@ async fn a_narrowed_caller_does_not_read_plans_of_wider_queries() {
 
     // neither query's end is dan's to read, and both are an administrator's
     for id in ["before", "wide"] {
-        let uri = format!("/$/running/{id}");
+        let uri = format!("/api/v1/server/queries/{id}");
         let r = get_as(&s.app, &uri, Some(&dan)).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{id}: {}", r.text());
         let r = get_as(&s.app, &uri, Some(&admin)).await;
@@ -390,7 +400,7 @@ async fn a_narrowed_caller_does_not_read_plans_of_wider_queries() {
     // a query of the narrowed view is
     let r = ask_as(&s.app, "dan", "after", small, &watch).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get_as(&s.app, "/$/running/after", Some(&dan)).await;
+    let r = get_as(&s.app, "/api/v1/server/queries/after", Some(&dan)).await;
     assert_eq!(r.json()["outcome"], "ok", "{}", r.text());
     assert!(r.json()["plan"].is_object());
 }
@@ -453,7 +463,7 @@ async fn provenance_has_no_progress() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.text().contains("Sparkles-Progress"), "{}", r.text());
     // it was never registered
-    let r = get_as(&s.app, "/$/running/why", Some(&auth)).await;
+    let r = get_as(&s.app, "/api/v1/server/queries/why", Some(&auth)).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // without the header it answers
     let r = call(&s.app, "POST", uri, &headers[..4], query).await;

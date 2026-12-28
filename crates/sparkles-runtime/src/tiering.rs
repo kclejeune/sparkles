@@ -1,8 +1,8 @@
 //! Transfers of `partitioned` ranges to the server's segment tier (`serve
 //! --segment-tier-config`, spec X17): the scheduler that starts a transfer task when a
-//! dataset has a new generation, the status at `/$/tiering/{ds}`, and the metrics.
+//! dataset has a new generation, the status at `/api/v1/datasets/{ds}/tiering`, and the metrics.
 //!
-//! Authorization (the route table in `auth/routes.rs`): `GET /$/tiering/{ds}` needs `read`
+//! Authorization (the route table in `auth/routes.rs`): `GET /api/v1/datasets/{ds}/tiering` needs `read`
 //! on `{ds}`. The state of the shared cache is in the answer to a server admin only.
 
 use crate::auth::{Principal, ServerPerm};
@@ -26,7 +26,7 @@ type St = State<Arc<AppState>>;
 pub const TASK: &str = "tier";
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/$/tiering/{ds}", get(get_status))
+    Router::new().route("/api/v1/datasets/{ds}/tiering", get(get_status))
 }
 
 /// The server's segment tier, and what it knows of each dataset's transfers.

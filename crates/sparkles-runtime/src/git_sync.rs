@@ -1,14 +1,14 @@
 //! Git ref sync configuration, inbound webhooks and the durable job worker (F25 Phase 3).
 //!
 //! Routes:
-//! - `GET  /$/git-sync/{ds}/config` reads the dataset's versioned `git-sync.json` (admin).
-//! - `PUT  /$/git-sync/{ds}/config` validates and saves it, and registers the dataset's
+//! - `GET  /api/v1/datasets/{ds}/settings/git-sync` reads the dataset's versioned `git-sync.json` (admin).
+//! - `PUT  /api/v1/datasets/{ds}/settings/git-sync` validates and saves it, and registers the dataset's
 //!   `git-import` durable job definitions (admin).
-//! - `POST /$/git-sync/{ds}/remotes/{remote}/sync` enqueues a durable job that imports a
+//! - `POST /api/v1/datasets/{ds}/git-sync/remotes/{remote}/sync` enqueues a durable job that imports a
 //!   configured ref onto `git/<remote>/<ref>` and applies the configured merge policy. The
 //!   caller needs unrestricted write on the dataset, and F09's merge grants when the policy
 //!   merges, and the grants are checked again when the job runs.
-//! - `POST /$/git-sync/{ds}/webhook/{remote}` takes a push delivery authenticated by
+//! - `POST /api/v1/datasets/{ds}/git-sync/webhook/{remote}` takes a push delivery authenticated by
 //!   HMAC-SHA256 (`X-Hub-Signature-256` or Standard Webhooks `webhook-signature`) and
 //!   enqueues the same job, deduplicated by a key derived from the signed content.
 //!
@@ -514,21 +514,27 @@ impl GitSyncRemoteConfig {
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/git-sync/{ds}/config", get(get_config).put(put_config))
-        .route("/$/git-sync/{ds}/remotes/{remote}/sync", post(trigger_sync))
         .route(
-            "/$/git-sync/{ds}/remotes/{remote}/runs/{id}",
+            "/api/v1/datasets/{ds}/settings/git-sync",
+            get(get_config).put(put_config),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/git-sync/remotes/{remote}/sync",
+            post(trigger_sync),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/git-sync/remotes/{remote}/runs/{id}",
             get(get_manual_run),
         )
         .route(
-            "/$/git-sync/{ds}/webhook/{remote}",
+            "/api/v1/datasets/{ds}/git-sync/webhook/{remote}",
             post(inbound_webhook).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES + 1024)),
         )
 }
 
 fn writable(st: &AppState) -> ApiResult<()> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     Ok(())
 }
@@ -968,7 +974,7 @@ async fn trigger_sync(
     // the requester reads the run through the Git sync route, which recognizes the
     // run they asked for
     let location = format!(
-        "/$/git-sync/{name}/remotes/{remote}/runs/{}?ref={}",
+        "/api/v1/datasets/{name}/git-sync/remotes/{remote}/runs/{}?ref={}",
         submitted.run,
         query_escape(&git_ref)
     );
@@ -1000,7 +1006,7 @@ struct ManualRunQuery {
     git_ref: String,
 }
 
-/// `GET /$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`: a manual sync's run, for the
+/// `GET /api/v1/datasets/{ds}/git-sync/remotes/{remote}/runs/{id}?ref=`: a manual sync's run, for the
 /// caller who asked for it and for admins of the whole dataset. The run must be a manual
 /// trigger of this remote and ref, as its stored payload records, so webhook runs and
 /// runs of other remotes or refs answer `404` to every caller, and so does the run of
@@ -1379,7 +1385,7 @@ async fn inbound_webhook(
     if !submitted.replayed {
         st.git_sync.wake.notify_one();
     }
-    let location = format!("/$/jobs/{name}/{}", submitted.run);
+    let location = format!("/api/v1/datasets/{name}/jobs/{}", submitted.run);
     Ok(receipt(
         location,
         &submitted,

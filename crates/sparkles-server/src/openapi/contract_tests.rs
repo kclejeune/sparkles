@@ -25,13 +25,13 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
     ds_excluded.dataset.update("PREFIX : <urn:> PREFIX owl: <http://www.w3.org/2002/07/owl#> INSERT DATA { :A a owl:Class ; owl:equivalentClass :B . :B a owl:Class . :x a :A . }").unwrap();
     let app = crate::http::router(state);
     let doc = build("test");
-    let path = "/$/ontology/{ds}/classification";
+    let path = "/api/v1/datasets/{ds}/ontology/classification";
     let missing = checked(
         &doc,
         &app,
         "GET",
         path,
-        "/$/ontology/kept/classification",
+        "/api/v1/datasets/kept/ontology/classification",
         None,
     )
     .await;
@@ -40,8 +40,8 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &doc,
         &app,
         "POST",
-        "/$/ontology/{ds}/classify",
-        "/$/ontology/kept/classify",
+        "/api/v1/datasets/{ds}/ontology/classify",
+        "/api/v1/datasets/kept/ontology/classify",
         Some(json!({"projection":"frame","about":"urn:A","limit":1})),
     )
     .await;
@@ -52,7 +52,7 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &app,
         "GET",
         path,
-        "/$/ontology/kept/classification",
+        "/api/v1/datasets/kept/ontology/classification",
         None,
     )
     .await;
@@ -62,7 +62,7 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &app,
         "GET",
         path,
-        "/$/ontology/kept/classification?assertions=true&about=urn%3AA",
+        "/api/v1/datasets/kept/ontology/classification?assertions=true&about=urn%3AA",
         None,
     )
     .await;
@@ -83,7 +83,7 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
             &app,
             "GET",
             path,
-            &format!("/$/ontology/kept/classification?assertions=true&part={part}{about}&limit=1"),
+            &format!("/api/v1/datasets/kept/ontology/classification?assertions=true&part={part}{about}&limit=1"),
             None,
         )
         .await;
@@ -94,8 +94,8 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &doc,
         &app,
         "POST",
-        "/$/ontology/{ds}/classify",
-        "/$/ontology/kept/classify",
+        "/api/v1/datasets/{ds}/ontology/classify",
+        "/api/v1/datasets/kept/ontology/classify",
         Some(json!({"about":"urn:A","nodes":true,"limit":10})),
     )
     .await;
@@ -106,8 +106,8 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &doc,
         &app,
         "POST",
-        "/$/ontology/{ds}/classify",
-        "/$/ontology/kept/classify",
+        "/api/v1/datasets/{ds}/ontology/classify",
+        "/api/v1/datasets/kept/ontology/classify",
         Some(json!({"about":"urn:A","elOnly":true})),
     )
     .await;
@@ -117,7 +117,7 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &app,
         "GET",
         path,
-        "/$/ontology/kept/classification?elOnly=true&assertions=true",
+        "/api/v1/datasets/kept/ontology/classification?elOnly=true&assertions=true",
         None,
     )
     .await;
@@ -128,8 +128,8 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &doc,
         &app,
         "POST",
-        "/$/ontology/{ds}/classify",
-        "/$/ontology/kept_excluded/classify",
+        "/api/v1/datasets/{ds}/ontology/classify",
+        "/api/v1/datasets/kept_excluded/ontology/classify",
         Some(json!({"about":"urn:A","assertions":true})),
     )
     .await;
@@ -139,23 +139,23 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &app,
         "GET",
         path,
-        "/$/ontology/kept_excluded/classification?assertions=true",
+        "/api/v1/datasets/kept_excluded/ontology/classification?assertions=true",
         None,
     )
     .await;
     assert_eq!(kept_abox["status"], "available");
     assert_eq!(kept_abox["result"]["assertions"], true);
     assert_eq!(kept_abox["outcome"]["complete"], true);
-    let receipt_schema = &doc["paths"]["/$/ontology/{ds}/classify"]["post"]["responses"]["200"]["content"]
-        ["application/x-sparkles+json"]["schema"];
+    let receipt_schema = &doc["paths"]["/api/v1/datasets/{ds}/ontology/classify"]["post"]["responses"]
+        ["200"]["content"]["application/x-sparkles+json"]["schema"];
     for (uri, accept, target) in [
         (
-            "/$/ontology/kept/classify?receipt=true",
+            "/api/v1/datasets/kept/ontology/classify?receipt=true",
             None,
             "urn:kept:tax-query",
         ),
         (
-            "/$/ontology/kept/classify",
+            "/api/v1/datasets/kept/ontology/classify",
             Some("application/x-sparkles+json"),
             "urn:kept:tax-accept",
         ),
@@ -188,8 +188,8 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &doc,
         &app,
         "POST",
-        "/$/ontology/{ds}/classify",
-        "/$/ontology/kept_excluded/classify",
+        "/api/v1/datasets/{ds}/ontology/classify",
+        "/api/v1/datasets/kept_excluded/ontology/classify",
         Some(json!({"about":"urn:A","nodes":true,"limit":10,"assertions":false})),
     )
     .await;
@@ -216,8 +216,8 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &doc,
         &app,
         "POST",
-        "/$/ontology/{ds}/classify",
-        "/$/ontology/kept_excluded/classify",
+        "/api/v1/datasets/{ds}/ontology/classify",
+        "/api/v1/datasets/kept_excluded/ontology/classify",
         Some(json!({"projection":"frame","about":"urn:A","limit":10,"assertions":false})),
     )
     .await;
@@ -237,7 +237,7 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &app,
         "GET",
         path,
-        "/$/ontology/kept_excluded/classification?about=urn%3AA",
+        "/api/v1/datasets/kept_excluded/ontology/classification?about=urn%3AA",
         None,
     )
     .await;
@@ -263,7 +263,7 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &app,
         "GET",
         path,
-        "/$/ontology/kept_excluded/classification?part=excluded&limit=10",
+        "/api/v1/datasets/kept_excluded/ontology/classification?part=excluded&limit=10",
         None,
     )
     .await;
@@ -370,6 +370,31 @@ async fn call_as(
     (status, j)
 }
 
+fn operation(doc: &J, template: &str, method: &str) -> J {
+    let method = method.to_ascii_lowercase();
+    if let Some(kind) = template.strip_prefix("/api/v1/datasets/{ds}/settings/")
+        && kind != "history"
+        && kind != "{kind}"
+    {
+        let mut operation = doc["paths"]["/api/v1/datasets/{ds}/settings/{kind}"][&method].clone();
+        let spec = &operation["x-sparkles-kinds"][kind];
+        assert!(spec.is_object(), "{method} {template}");
+        let request = spec["requestVariant"].as_u64();
+        let response = spec["responseVariant"].as_u64();
+        if let Some(i) = request {
+            let schema = &mut operation["requestBody"]["content"]["application/json"]["schema"];
+            *schema = schema["anyOf"][i as usize].take();
+        }
+        if let Some(i) = response {
+            let schema =
+                &mut operation["responses"]["200"]["content"]["application/json"]["schema"];
+            *schema = schema["anyOf"][i as usize].take();
+        }
+        return operation;
+    }
+    doc["paths"][template][method].clone()
+}
+
 /// Send `method uri` with a JSON `body`, and check the body against the operation's JSON
 /// request schema and the answer against the JSON schema of its status, which must be a
 /// success. The answer's body.
@@ -381,7 +406,7 @@ async fn checked(
     uri: &str,
     body: Option<J>,
 ) -> J {
-    let op = &doc["paths"][template][method.to_ascii_lowercase()];
+    let op = operation(doc, template, method);
     assert!(!op.is_null(), "no {method} {template}");
     if let Some(b) = &body {
         let sch = &op["requestBody"]["content"]["application/json"]["schema"];
@@ -447,8 +472,8 @@ async fn automatic_routing_decision_and_budget_error_match_query_setting_schema(
             &doc,
             &app,
             "GET",
-            "/$/reason/{ds}/query",
-            "/$/reason/r/query",
+            "/api/v1/datasets/{ds}/settings/reason-query",
+            "/api/v1/datasets/r/settings/reason-query",
             None,
         )
         .await;
@@ -517,16 +542,46 @@ async fn admin_responses_match_their_schemas() {
         allow(unused_mut)
     )]
     let mut routes: Vec<(&str, &str)> = vec![
-        ("/$/history/{ds}", "/$/history/h"),
-        ("/$/snapshots/{ds}", "/$/snapshots/h"),
-        ("/$/snapshots/{ds}/{name}", "/$/snapshots/h/v1"),
-        ("/{ds}/history", "/h/history?subject=http://example.org/a"),
-        ("/$/queries/{ds}", "/$/queries/h"),
-        ("/$/queries/{ds}/{name}", "/$/queries/h/labels"),
-        ("/$/vector/{ds}", "/$/vector/h"),
-        ("/$/vector/{ds}/{name}", "/$/vector/h/v1"),
-        ("/$/evidence/{ds}/settings", "/$/evidence/h/settings"),
-        ("/$/evidence/{ds}/holds", "/$/evidence/h/holds"),
+        (
+            "/api/v1/datasets/{ds}/settings/retention",
+            "/api/v1/datasets/h/settings/retention",
+        ),
+        (
+            "/api/v1/datasets/{ds}/snapshots",
+            "/api/v1/datasets/h/snapshots",
+        ),
+        (
+            "/api/v1/datasets/{ds}/snapshots/{name}",
+            "/api/v1/datasets/h/snapshots/v1",
+        ),
+        (
+            "/api/v1/datasets/{ds}/changes",
+            "/api/v1/datasets/h/changes?subject=http://example.org/a",
+        ),
+        (
+            "/api/v1/datasets/{ds}/stored-queries",
+            "/api/v1/datasets/h/stored-queries",
+        ),
+        (
+            "/api/v1/datasets/{ds}/stored-queries/{name}",
+            "/api/v1/datasets/h/stored-queries/labels",
+        ),
+        (
+            "/api/v1/datasets/{ds}/indexes/vector",
+            "/api/v1/datasets/h/indexes/vector",
+        ),
+        (
+            "/api/v1/datasets/{ds}/indexes/vector/{name}",
+            "/api/v1/datasets/h/indexes/vector/v1",
+        ),
+        (
+            "/api/v1/datasets/{ds}/settings/evidence",
+            "/api/v1/datasets/h/settings/evidence",
+        ),
+        (
+            "/api/v1/datasets/{ds}/evidence/holds",
+            "/api/v1/datasets/h/evidence/holds",
+        ),
     ];
     let put = |uri: &'static str, body: J| {
         let app = app.clone();
@@ -544,27 +599,42 @@ async fn admin_responses_match_their_schemas() {
     };
     let doc = build("0.0.0");
     let schema = |template: &str| {
-        doc["paths"][template]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        operation(&doc,template,"get")["responses"]["200"]["content"]["application/json"]["schema"]
             .clone()
     };
     // validation is off first: {config: null}. A build without SHACL answers `501`.
     #[cfg(feature = "shacl")]
     {
-        let (_, j) = call(&app, "GET", "/$/validation/h", None).await;
-        assert_eq!(mismatch(&doc, &schema("/$/validation/{ds}"), &j, "$"), None);
+        let (_, j) = call(&app, "GET", "/api/v1/datasets/h/settings/validation", None).await;
+        assert_eq!(
+            mismatch(
+                &doc,
+                &schema("/api/v1/datasets/{ds}/settings/validation"),
+                &j,
+                "$"
+            ),
+            None
+        );
     }
     put(
-        "/$/queries/h/labels",
+        "/api/v1/datasets/h/stored-queries/labels",
         json!({ "query": "SELECT ?s ?l WHERE { ?s <http://www.w3.org/2000/01/rdf-schema#label> ?l }", "description": "labels" }),
     )
     .await;
-    post("/$/snapshots/h", json!({ "name": "v1", "note": "first" })).await;
+    post(
+        "/api/v1/datasets/h/snapshots",
+        json!({ "name": "v1", "note": "first" }),
+    )
+    .await;
     put(
-        "/$/vector/h/v1",
+        "/api/v1/datasets/h/indexes/vector/v1",
         json!({ "predicate": "http://example.org/emb", "dimension": 3 }),
     )
     .await;
-    until(&app, "/$/vector/h/v1", |j| j["state"] == "ready").await;
+    until(&app, "/api/v1/datasets/h/indexes/vector/v1", |j| {
+        j["state"] == "ready"
+    })
+    .await;
     put(
         "/api/v1/datasets/h/settings/evidence",
         json!({ "format": 1, "profile": 1, "enabled": true,
@@ -574,29 +644,54 @@ async fn admin_responses_match_their_schemas() {
     #[cfg(feature = "shacl")]
     {
         put(
-            "/$/validation/h",
+            "/api/v1/datasets/h/settings/validation",
             json!({ "mode": "warn", "shapes": { "inline": "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> . ex:S a sh:NodeShape ; sh:targetClass ex:Thing ; sh:property [ sh:path ex:p ; sh:maxCount 1 ] ." } }),
         )
         .await;
-        routes.push(("/$/validation/{ds}", "/$/validation/h"));
+        routes.push((
+            "/api/v1/datasets/{ds}/settings/validation",
+            "/api/v1/datasets/h/settings/validation",
+        ));
     }
     #[cfg(feature = "text")]
     {
-        put("/$/text/h", json!({ "languages": ["en", "ja"] })).await;
-        until(&app, "/$/text/h", |j| j["state"] == "ready").await;
-        routes.push(("/$/text/{ds}", "/$/text/h"));
+        put(
+            "/api/v1/datasets/h/indexes/text",
+            json!({ "languages": ["en", "ja"] }),
+        )
+        .await;
+        until(&app, "/api/v1/datasets/h/indexes/text", |j| {
+            j["state"] == "ready"
+        })
+        .await;
+        routes.push((
+            "/api/v1/datasets/{ds}/indexes/text",
+            "/api/v1/datasets/h/indexes/text",
+        ));
     }
     #[cfg(feature = "geo")]
     {
-        put("/$/geo/h", json!({})).await;
-        until(&app, "/$/geo/h", |j| j["state"] == "ready").await;
-        routes.push(("/$/geo/{ds}", "/$/geo/h"));
+        put("/api/v1/datasets/h/indexes/geo", json!({})).await;
+        until(&app, "/api/v1/datasets/h/indexes/geo", |j| {
+            j["state"] == "ready"
+        })
+        .await;
+        routes.push((
+            "/api/v1/datasets/{ds}/indexes/geo",
+            "/api/v1/datasets/h/indexes/geo",
+        ));
     }
     #[cfg(feature = "reasoning")]
     {
-        post("/$/reason/h", json!({ "profile": "rdfs" })).await;
-        until(&app, "/$/reason/h", |j| j["inferred"].as_u64() > Some(0)).await;
-        routes.push(("/$/reason/{ds}", "/$/reason/h"));
+        post("/api/v1/datasets/h/reasoning", json!({ "profile": "rdfs" })).await;
+        until(&app, "/api/v1/datasets/h/reasoning", |j| {
+            j["inferred"].as_u64() > Some(0)
+        })
+        .await;
+        routes.push((
+            "/api/v1/datasets/{ds}/reasoning",
+            "/api/v1/datasets/h/reasoning",
+        ));
     }
     #[cfg(feature = "backup")]
     {
@@ -605,7 +700,7 @@ async fn admin_responses_match_their_schemas() {
         let (s, j) = call(
             &app,
             "POST",
-            "/$/repositories",
+            "/api/v1/server/backups/repositories",
             Some(json!({ "name": "r1", "type": "fs", "path": repo })),
         )
         .await;
@@ -639,15 +734,21 @@ async fn admin_responses_match_their_schemas() {
             None
         );
         routes.extend([
-            ("/$/repositories", "/$/repositories"),
-            ("/$/repositories/{repo}", "/$/repositories/r1"),
+            (
+                "/api/v1/server/backups/repositories",
+                "/api/v1/server/backups/repositories",
+            ),
+            (
+                "/api/v1/server/backups/repositories/{repo}",
+                "/api/v1/server/backups/repositories/r1",
+            ),
             (
                 "/api/v1/datasets/{ds}/backups",
                 "/api/v1/datasets/h/backups",
             ),
             (
-                "/$/repositories/{repo}/backups",
-                "/$/repositories/r1/backups",
+                "/api/v1/server/backups/repositories/{repo}/backups",
+                "/api/v1/server/backups/repositories/r1/backups",
             ),
         ]);
     }
@@ -667,7 +768,7 @@ async fn admin_responses_match_their_schemas() {
 #[cfg(feature = "backup")]
 async fn finished(app: &axum::Router, task: &J) {
     let id = task["id"].as_str().expect("a task id");
-    let uri = format!("/$/tasks/{id}");
+    let uri = format!("/api/v1/server/tasks/{id}");
     for _ in 0..3000 {
         let (s, j) = call(app, "GET", &uri, None).await;
         assert_eq!(s, StatusCode::OK, "{uri}: {j}");
@@ -713,39 +814,69 @@ async fn more_answers(doc: &J, app: &axum::Router) {
     ] {
         c("GET", t, u, None).await;
     }
-    c("GET", "/$/compaction/{ds}", "/$/compaction/h", None).await;
-    c("GET", "/$/tiering/{ds}", "/$/tiering/h", None).await;
-    let j = c("GET", "/$/commit-graph/{ds}", "/$/commit-graph/h", None).await;
+    c(
+        "GET",
+        "/api/v1/datasets/{ds}/settings/compaction",
+        "/api/v1/datasets/h/settings/compaction",
+        None,
+    )
+    .await;
+    c(
+        "GET",
+        "/api/v1/datasets/{ds}/tiering",
+        "/api/v1/datasets/h/tiering",
+        None,
+    )
+    .await;
+    let j = c(
+        "GET",
+        "/api/v1/datasets/{ds}/commit-graph",
+        "/api/v1/datasets/h/commit-graph",
+        None,
+    )
+    .await;
     assert_eq!(j["branches"][0]["name"], "main", "{j}");
     c(
         "PUT",
-        "/$/compaction/{ds}",
-        "/$/compaction/h",
+        "/api/v1/datasets/{ds}/settings/compaction",
+        "/api/v1/datasets/h/settings/compaction",
         Some(json!({ "deltaRatio": 0.5, "partial": "off" })),
     )
     .await;
-    let j = c("GET", "/{ds}/diff", "/h/diff?from=0&quads=true", None).await;
+    let j = c(
+        "GET",
+        "/api/v1/datasets/{ds}/diff",
+        "/api/v1/datasets/h/diff?from=0&quads=true",
+        None,
+    )
+    .await;
     assert!(j["added"].as_u64() > Some(0), "{j}");
-    let j = c("GET", "/{ds}/changes", "/h/changes?after=0", None).await;
+    let j = c(
+        "GET",
+        "/api/v1/datasets/{ds}/change-feed",
+        "/api/v1/datasets/h/change-feed?after=0",
+        None,
+    )
+    .await;
     assert!(!j["commits"].as_array().unwrap().is_empty(), "{j}");
     c(
         "GET",
-        "/$/queries/{ds}/{name}/versions",
-        "/$/queries/h/labels/versions",
+        "/api/v1/datasets/{ds}/stored-queries/{name}/versions",
+        "/api/v1/datasets/h/stored-queries/labels/versions",
         None,
     )
     .await;
     c(
         "POST",
-        "/$/vector/{ds}/{name}/recall",
-        "/$/vector/h/v1/recall?samples=1&k=1",
+        "/api/v1/datasets/{ds}/indexes/vector/{name}/recall",
+        "/api/v1/datasets/h/indexes/vector/v1/recall?samples=1&k=1",
         None,
     )
     .await;
     c(
         "PUT",
-        "/$/history/{ds}",
-        "/$/history/h",
+        "/api/v1/datasets/{ds}/settings/retention",
+        "/api/v1/datasets/h/settings/retention",
         Some(json!({
             "keepCommits": 100, "keepAge": "7d",
             "schedules": [{ "prefix": "daily", "every": "1d", "keepLast": 3 }],
@@ -756,21 +887,33 @@ async fn more_answers(doc: &J, app: &axum::Router) {
     .await;
     c(
         "POST",
-        "/$/snapshots/{ds}",
-        "/$/snapshots/h",
+        "/api/v1/datasets/{ds}/snapshots",
+        "/api/v1/datasets/h/snapshots",
         Some(json!({ "name": "v2", "at": 1, "note": "n", "expires": "1d", "warm": false })),
     )
     .await;
-    c("GET", "/$/rdfs/{ds}", "/$/rdfs/h", None).await;
+    c(
+        "GET",
+        "/api/v1/datasets/{ds}/settings/rdfs",
+        "/api/v1/datasets/h/settings/rdfs",
+        None,
+    )
+    .await;
     let j = c(
         "PUT",
-        "/$/rdfs/{ds}",
-        "/$/rdfs/h",
+        "/api/v1/datasets/{ds}/settings/rdfs",
+        "/api/v1/datasets/h/settings/rdfs",
         Some(json!({ "graph": "default" })),
     )
     .await;
     assert_eq!(j["enabled"], true, "{j}");
-    c("DELETE", "/$/rdfs/{ds}", "/$/rdfs/h", None).await;
+    c(
+        "DELETE",
+        "/api/v1/datasets/{ds}/settings/rdfs",
+        "/api/v1/datasets/h/settings/rdfs",
+        None,
+    )
+    .await;
     // a dry run answers in JSON whatever the update's media type
     let res = app
         .clone()
@@ -797,8 +940,8 @@ async fn more_answers(doc: &J, app: &axum::Router) {
     {
         let j = c(
             "GET",
-            "/$/schema/{ds}/constraints",
-            "/$/schema/h/constraints?shapes=guard",
+            "/api/v1/datasets/{ds}/schema/constraints",
+            "/api/v1/datasets/h/schema/constraints?shapes=guard",
             None,
         )
         .await;
@@ -808,29 +951,35 @@ async fn more_answers(doc: &J, app: &axum::Router) {
     {
         c(
             "GET",
-            "/$/reason/{ds}/diagnostics",
-            "/$/reason/h/diagnostics",
+            "/api/v1/datasets/{ds}/reasoning/diagnostics",
+            "/api/v1/datasets/h/reasoning/diagnostics",
             None,
         )
         .await;
         c(
             "PUT",
-            "/$/reason/{ds}/auto",
-            "/$/reason/h/auto",
+            "/api/v1/datasets/{ds}/settings/reason-auto",
+            "/api/v1/datasets/h/settings/reason-auto",
             Some(json!({ "enabled": true, "debounceSeconds": 5 })),
         )
         .await;
     }
     #[cfg(feature = "text")]
     {
-        let j = c("GET", "/{ds}/text", "/h/text?q=alpha&highlight=true", None).await;
+        let j = c(
+            "GET",
+            "/api/v1/datasets/{ds}/search/text",
+            "/api/v1/datasets/h/search/text?q=alpha&highlight=true",
+            None,
+        )
+        .await;
         assert!(!j["hits"].as_array().unwrap().is_empty(), "{j}");
     }
     #[cfg(feature = "geo")]
     c(
         "POST",
-        "/$/geo/convert",
-        "/$/geo/convert",
+        "/api/v1/tools/geo/convert",
+        "/api/v1/tools/geo/convert",
         Some(json!({ "literals": [
             { "value": "POINT(1 2)", "datatype": "http://www.opengis.net/ont/geosparql#wktLiteral" },
             { "value": "POINT(", "datatype": "http://www.opengis.net/ont/geosparql#wktLiteral" },
@@ -843,12 +992,18 @@ async fn more_answers(doc: &J, app: &axum::Router) {
             "schema": "PREFIX ex: <http://example.org/> ex:S { ex:p . }",
             "map": "<http://example.org/x>@<http://example.org/S>",
         });
-        let j = c("POST", "/{ds}/shex", "/h/shex", Some(envelope.clone())).await;
+        let j = c(
+            "POST",
+            "/api/v1/datasets/{ds}/validation/shex",
+            "/api/v1/datasets/h/validation/shex",
+            Some(envelope.clone()),
+        )
+        .await;
         assert_eq!(j["conforms"], false, "{j}");
         let j = c(
             "POST",
-            "/{ds}/shex",
-            "/h/shex?format=shapemap",
+            "/api/v1/datasets/{ds}/validation/shex",
+            "/api/v1/datasets/h/validation/shex?format=shapemap",
             Some(envelope),
         )
         .await;
@@ -883,16 +1038,16 @@ async fn backup_answers(doc: &J, app: &axum::Router) {
     finished(app, &t).await;
     let t = c(
         "POST",
-        "/$/repositories/{repo}/gc",
-        "/$/repositories/r1/gc",
+        "/api/v1/server/backups/repositories/{repo}/gc",
+        "/api/v1/server/backups/repositories/r1/gc",
         Some(json!({ "dryRun": true, "graceHours": 1 })),
     )
     .await;
     finished(app, &t).await;
     c(
         "GET",
-        "/$/repositories/{repo}/locks",
-        "/$/repositories/r1/locks",
+        "/api/v1/server/backups/repositories/{repo}/locks",
+        "/api/v1/server/backups/repositories/r1/locks",
         None,
     )
     .await;
@@ -906,8 +1061,8 @@ async fn backup_answers(doc: &J, app: &axum::Router) {
     finished(app, &t).await;
     c(
         "POST",
-        "/$/backup-policies",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
+        "/api/v1/server/backups/policies",
         Some(json!({
             "name": "p1", "repository": "r1", "datasets": ["h"], "schedule": "every 1h",
             "retention": { "expireAfter": null, "minCount": 1, "maxCount": 5 },
@@ -916,8 +1071,8 @@ async fn backup_answers(doc: &J, app: &axum::Router) {
     .await;
     c(
         "POST",
-        "/$/backup-policies/preview",
-        "/$/backup-policies/preview",
+        "/api/v1/server/backups/policies/preview",
+        "/api/v1/server/backups/policies/preview",
         Some(json!({
             "schedule": "0 2 * * *", "timezone": "Europe/Berlin", "count": 2,
             "nameTemplate": "{policy}-{dataset}", "dataset": "h",
@@ -926,43 +1081,49 @@ async fn backup_answers(doc: &J, app: &axum::Router) {
     .await;
     let t = c(
         "POST",
-        "/$/backup-policies/{policy}/run",
-        "/$/backup-policies/p1/run",
+        "/api/v1/server/backups/policies/{policy}/run",
+        "/api/v1/server/backups/policies/p1/run",
         None,
     )
     .await;
     finished(app, &t).await;
     let j = c(
         "GET",
-        "/$/backup-policies/{policy}/runs",
-        "/$/backup-policies/p1/runs",
+        "/api/v1/server/backups/policies/{policy}/runs",
+        "/api/v1/server/backups/policies/p1/runs",
         None,
     )
     .await;
     assert!(!j["runs"].as_array().unwrap().is_empty(), "{j}");
     c(
         "POST",
-        "/$/backup-policies/{policy}/retention",
-        "/$/backup-policies/p1/retention?dryRun=true",
+        "/api/v1/server/backups/policies/{policy}/retention",
+        "/api/v1/server/backups/policies/p1/retention?dryRun=true",
         None,
     )
     .await;
     c(
         "PUT",
-        "/$/backup-policies/{policy}",
-        "/$/backup-policies/p1",
+        "/api/v1/server/backups/policies/{policy}",
+        "/api/v1/server/backups/policies/p1",
         Some(json!({ "repository": "r1", "schedule": "every 2h", "enabled": false })),
     )
     .await;
     let j = c(
         "GET",
-        "/$/backup-policies/{policy}",
-        "/$/backup-policies/p1",
+        "/api/v1/server/backups/policies/{policy}",
+        "/api/v1/server/backups/policies/p1",
         None,
     )
     .await;
     assert!(j["state"]["lastRun"].is_object(), "{j}");
-    c("GET", "/$/backup-policies", "/$/backup-policies", None).await;
+    c(
+        "GET",
+        "/api/v1/server/backups/policies",
+        "/api/v1/server/backups/policies",
+        None,
+    )
+    .await;
 }
 
 #[cfg(feature = "backup")]
@@ -981,28 +1142,28 @@ async fn backup_runs_and_copy_match_their_schemas() {
     let app = crate::http::router(state);
     let doc = build("0.0.0");
     for name in ["src", "dst"] {
-        checked(&doc, &app, "POST", "/$/repositories", "/$/repositories", Some(json!({
+        checked(&doc, &app, "POST", "/api/v1/server/backups/repositories", "/api/v1/server/backups/repositories", Some(json!({
             "name": name, "type": "fs", "path": dir.path().join(name), "contentDefinedChunking": true
         }))).await;
     }
     for (route, path, body) in [
         (
-            "/$/repositories/{repo}/backups",
-            "/$/repositories/src/backups",
+            "/api/v1/server/backups/repositories/{repo}/backups",
+            "/api/v1/server/backups/repositories/src/backups",
             json!({
                 "datasets": ["alpha", "beta"], "name": "pair", "message": "selected", "includeHistory": true
             }),
         ),
         (
-            "/$/server/backups",
-            "/$/server/backups",
+            "/api/v1/server/backups",
+            "/api/v1/server/backups",
             json!({
                 "repository": "src", "datasets": "*", "name": "whole"
             }),
         ),
         (
-            "/$/repositories/{repo}/copy",
-            "/$/repositories/src/copy",
+            "/api/v1/server/backups/repositories/{repo}/copy",
+            "/api/v1/server/backups/repositories/src/copy",
             json!({
                 "destination": "dst", "names": ["pair", "whole"]
             }),
@@ -1015,8 +1176,8 @@ async fn backup_runs_and_copy_match_their_schemas() {
         &doc,
         &app,
         "GET",
-        "/$/repositories/{repo}/backups",
-        "/$/repositories/dst/backups",
+        "/api/v1/server/backups/repositories/{repo}/backups",
+        "/api/v1/server/backups/repositories/dst/backups",
         None,
     )
     .await;
@@ -1065,9 +1226,9 @@ async fn rename_response_matches_the_corrected_media_schema() {
     let answer = checked(
         &build("0.0.0"),
         &app,
-        "POST",
-        "/$/datasets/{ds}/rename",
-        "/$/datasets/old/rename",
+        "PATCH",
+        "/api/v1/datasets/{ds}",
+        "/api/v1/datasets/old",
         Some(json!({"name": "new"})),
     )
     .await;

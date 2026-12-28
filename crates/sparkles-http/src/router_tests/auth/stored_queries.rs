@@ -75,7 +75,14 @@ async fn post(app: &Router, uri: &str, who: &str, ct: &str, body: &str) -> R {
 }
 
 async fn define_mark(s: &AuthServer) {
-    let r = put(&s.app, "/$/queries/wiki/mark", "carol", MARK, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark",
+        "carol",
+        MARK,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 }
 
@@ -86,29 +93,69 @@ async fn stored_updates_need_write_through_the_update_endpoint() {
     let form = "application/x-www-form-urlencoded";
     let before = head(&s.state, "wiki");
     // a reader of the dataset may not run the update, and nothing is written
-    let r = post(&s.app, "/wiki/queries/mark", "dave", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        "dave",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(head(&s.state, "wiki"), before);
     // a GET of a stored update answers 405, before its parameters are checked
-    let r = get_as(&s.app, "/wiki/queries/mark", Some(&b("bob"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{}", r.text());
     // a writer runs it
-    let r = post(&s.app, "/wiki/queries/mark", "bob", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        "bob",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(head(&s.state, "wiki"), before + 1);
     // and so does a caller whose write grant covers the update endpoint only
-    let r = post(&s.app, "/wiki/queries/mark", "upd", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        "upd",
+        form,
+        ITEM,
+    )
+    .await;
     assert!(r.status.is_success(), "{}: {}", r.status, r.text());
     // that caller runs no stored query, which needs the query endpoint
     let q = r#"{"query": "SELECT * WHERE { ?s ?p ?o }"}"#;
-    let r = put(&s.app, "/$/queries/wiki/all", "carol", q, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/all",
+        "carol",
+        q,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let r = post(&s.app, "/wiki/queries/all", "upd", form, "").await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/all/run",
+        "upd",
+        form,
+        "",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     let r = call(
         &s.app,
         "GET",
-        "/wiki/queries/all",
+        "/api/v1/datasets/wiki/stored-queries/all/run",
         &[("authorization", &b("upd"))],
         "",
     )
@@ -125,7 +172,7 @@ async fn stored_update_write_controls_are_checked() {
     let body = r#"{"item": "<http://ex.org/wiki>", "dryRun": true}"#;
     let r = post(
         &s.app,
-        "/wiki/queries/mark",
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
         "bob",
         "application/json",
         body,
@@ -136,7 +183,7 @@ async fn stored_update_write_controls_are_checked() {
     // a dry run writes nothing
     let r = post(
         &s.app,
-        &format!("/wiki/queries/mark?dryRun=true&{ITEM}"),
+        &format!("/api/v1/datasets/wiki/stored-queries/mark/run?dryRun=true&{ITEM}"),
         "bob",
         "application/x-www-form-urlencoded",
         "",
@@ -147,7 +194,10 @@ async fn stored_update_write_controls_are_checked() {
     // ifHead names the head the write expects
     let r = post(
         &s.app,
-        &format!("/wiki/queries/mark?ifHead={}&{ITEM}", before + 7),
+        &format!(
+            "/api/v1/datasets/wiki/stored-queries/mark/run?ifHead={}&{ITEM}",
+            before + 7
+        ),
         "bob",
         "application/x-www-form-urlencoded",
         "",
@@ -157,7 +207,7 @@ async fn stored_update_write_controls_are_checked() {
     assert_eq!(head(&s.state, "wiki"), before);
     let r = post(
         &s.app,
-        &format!("/wiki/queries/mark?ifHead=x&{ITEM}"),
+        &format!("/api/v1/datasets/wiki/stored-queries/mark/run?ifHead=x&{ITEM}"),
         "bob",
         "application/x-www-form-urlencoded",
         "",
@@ -169,7 +219,7 @@ async fn stored_update_write_controls_are_checked() {
     let r = call(
         &s.app,
         "POST",
-        &format!("/wiki/queries/mark?ifHead={before}&{ITEM}"),
+        &format!("/api/v1/datasets/wiki/stored-queries/mark/run?ifHead={before}&{ITEM}"),
         &[
             ("authorization", &b("bob")),
             ("content-type", "application/x-www-form-urlencoded"),
@@ -182,7 +232,7 @@ async fn stored_update_write_controls_are_checked() {
     assert_eq!(head(&s.state, "wiki"), before);
     let r = post(
         &s.app,
-        &format!("/wiki/queries/mark?ifHead={before}&{ITEM}"),
+        &format!("/api/v1/datasets/wiki/stored-queries/mark/run?ifHead={before}&{ITEM}"),
         "bob",
         "application/x-www-form-urlencoded",
         "",
@@ -193,7 +243,7 @@ async fn stored_update_write_controls_are_checked() {
     // `at` is refused on a write, as on `/{ds}/update`
     let r = post(
         &s.app,
-        &format!("/wiki/queries/mark?at=1&{ITEM}"),
+        &format!("/api/v1/datasets/wiki/stored-queries/mark/run?at=1&{ITEM}"),
         "bob",
         "application/x-www-form-urlencoded",
         "",
@@ -212,7 +262,14 @@ async fn stored_updates_follow_the_file_load_policy() {
         "query": format!("LOAD <file://{}>", file.display()),
     })
     .to_string();
-    let r = put(&s.app, "/$/queries/wiki/load", "carol", &def, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/load",
+        "carol",
+        &def,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let before = head(&s.state, "wiki");
     // even the server admin, whom the LOAD capability check admits, meets the server's
@@ -220,7 +277,7 @@ async fn stored_updates_follow_the_file_load_policy() {
     for who in ["alice", "bob"] {
         let r = post(
             &s.app,
-            "/wiki/queries/load",
+            "/api/v1/datasets/wiki/stored-queries/load/run",
             who,
             "application/x-www-form-urlencoded",
             "",
@@ -239,11 +296,18 @@ async fn an_empty_list_changes_nothing() {
       "query": "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
       "parameters": { "s": { "type": "iri", "list": true } }
     }"#;
-    let r = put(&s.app, "/$/queries/wiki/drop", "carol", def, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/drop",
+        "carol",
+        def,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let r = post(
         &s.app,
-        "/wiki/queries/drop",
+        "/api/v1/datasets/wiki/stored-queries/drop/run",
         "bob",
         "application/json",
         r#"{"s": []}"#,
@@ -264,9 +328,23 @@ async fn stored_updates_are_charged_as_updates() {
     let s = server_with(vec!["update@wiki=1/min"]);
     define_mark(&s).await;
     let form = "application/x-www-form-urlencoded";
-    let r = post(&s.app, "/wiki/queries/mark", "bob", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        "bob",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = post(&s.app, "/wiki/queries/mark", "bob", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        "bob",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
 }
 
@@ -275,25 +353,54 @@ async fn readers_keep_private_queries() {
     let s = server();
     let private = r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "visibility": "private"}"#;
     // a reader of the dataset keeps a private query of its own
-    let r = put(&s.app, "/$/queries/wiki/mine", "dave", private, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mine",
+        "dave",
+        private,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     assert_eq!(r.json()["owner"], "user:dave");
     // an owner in the body is ignored
     let spoof =
         r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "visibility": "private", "owner": "bob"}"#;
-    let r = put(&s.app, "/$/queries/wiki/spoof", "dave", spoof, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/spoof",
+        "dave",
+        spoof,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     assert_eq!(r.json()["owner"], "user:dave");
     // another reader sees nothing of it
-    let r = get_as(&s.app, "/$/queries/wiki/mine", Some(&b("bob"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mine",
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let r = get_as(&s.app, "/$/queries/wiki/mine/versions", Some(&b("bob"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mine/versions",
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let r = get_as(&s.app, "/$/queries/wiki", Some(&b("bob"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries",
+        Some(&b("bob")),
+    )
+    .await;
     assert!(!r.text().contains("mine"), "{}", r.text());
     let r = post(
         &s.app,
-        "/wiki/queries/mine",
+        "/api/v1/datasets/wiki/stored-queries/mine/run",
         "bob",
         "application/x-www-form-urlencoded",
         "",
@@ -303,7 +410,7 @@ async fn readers_keep_private_queries() {
     // the same name is free for bob, even with If-None-Match, so it reveals nothing
     let r = put(
         &s.app,
-        "/$/queries/wiki/mine",
+        "/api/v1/datasets/wiki/stored-queries/mine",
         "bob",
         private,
         &[("if-none-match", "*")],
@@ -314,16 +421,21 @@ async fn readers_keep_private_queries() {
     // naming another owner needs an admin, and names the owner with its kind
     let r = get_as(
         &s.app,
-        "/$/queries/wiki/mine?owner=user:dave",
+        "/api/v1/datasets/wiki/stored-queries/mine?owner=user:dave",
         Some(&b("bob")),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let r = get_as(&s.app, "/$/queries/wiki/mine?owner=dave", Some(&b("carol"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mine?owner=dave",
+        Some(&b("carol")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     let r = get_as(
         &s.app,
-        "/$/queries/wiki/mine?owner=user:dave",
+        "/api/v1/datasets/wiki/stored-queries/mine?owner=user:dave",
         Some(&b("carol")),
     )
     .await;
@@ -331,16 +443,30 @@ async fn readers_keep_private_queries() {
     assert_eq!(r.json()["owner"], "user:dave");
     // dataset-visible definitions and updates need an admin
     let shared = r#"{"query": "SELECT * WHERE { ?s ?p ?o }"}"#;
-    let r = put(&s.app, "/$/queries/wiki/shared", "dave", shared, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/shared",
+        "dave",
+        shared,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     let upd = r#"{"kind": "update", "query": "INSERT DATA { <a:a> <a:b> <a:c> }", "visibility": "private"}"#;
-    let r = put(&s.app, "/$/queries/wiki/upd", "dave", upd, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/upd",
+        "dave",
+        upd,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     // the anonymous caller has no identity to own a query
     let r = call(
         &s.app,
         "PUT",
-        "/$/queries/public/anon",
+        "/api/v1/datasets/public/stored-queries/anon",
         &[("content-type", "application/json")],
         private,
     )
@@ -351,13 +477,18 @@ async fn readers_keep_private_queries() {
     let r = call(
         &s.app,
         "DELETE",
-        "/$/queries/wiki/mine",
+        "/api/v1/datasets/wiki/stored-queries/mine",
         &[("authorization", a.as_str())],
         "",
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
-    let r = get_as(&s.app, "/$/queries/wiki/mine", Some(&b("bob"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mine",
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
@@ -365,22 +496,51 @@ async fn readers_keep_private_queries() {
 async fn a_published_query_keeps_its_private_past() {
     let s = server();
     let private = r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "visibility": "private", "description": "draft"}"#;
-    let r = put(&s.app, "/$/queries/wiki/h", "carol", private, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/h",
+        "carol",
+        private,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let public = r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "description": "published"}"#;
-    let r = put(&s.app, "/$/queries/wiki/h", "carol", public, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/h",
+        "carol",
+        public,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["version"]["version"], 2);
-    let r = get_as(&s.app, "/$/queries/wiki/h", Some(&b("dave"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/h",
+        Some(&b("dave")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get_as(&s.app, "/$/queries/wiki/h?version=1", Some(&b("dave"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/h?version=1",
+        Some(&b("dave")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let r = get_as(&s.app, "/$/queries/wiki/h/versions", Some(&b("dave"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/h/versions",
+        Some(&b("dave")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["versions"].as_array().unwrap().len(), 1);
     let r = post(
         &s.app,
-        "/wiki/queries/h?version=1",
+        "/api/v1/datasets/wiki/stored-queries/h/run?version=1",
         "dave",
         "application/x-www-form-urlencoded",
         "",
@@ -393,14 +553,33 @@ async fn a_published_query_keeps_its_private_past() {
 async fn a_stored_update_round_trips_through_get_and_put() {
     let s = server();
     define_mark(&s).await;
-    let r = get_as(&s.app, "/$/queries/wiki/mark", Some(&b("carol"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark",
+        Some(&b("carol")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["kind"], "UPDATE");
-    let r = put(&s.app, "/$/queries/wiki/mark", "carol", &r.text(), &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark",
+        "carol",
+        &r.text(),
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["changed"], false);
     let bad = r#"{"kind": "bogus", "query": "SELECT * WHERE { ?s ?p ?o }"}"#;
-    let r = put(&s.app, "/$/queries/wiki/bad", "carol", bad, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/bad",
+        "carol",
+        bad,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 }
 
@@ -408,13 +587,20 @@ async fn a_stored_update_round_trips_through_get_and_put() {
 async fn a_session_and_basic_auth_share_an_owner() {
     let s = server();
     let private = r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "visibility": "private"}"#;
-    let r = put(&s.app, "/$/queries/wiki/mine", "dave", private, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mine",
+        "dave",
+        private,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let (cookie, _) = password_session(&s, "dave").await;
     let r = call(
         &s.app,
         "GET",
-        "/$/queries/wiki/mine",
+        "/api/v1/datasets/wiki/stored-queries/mine",
         &[("cookie", cookie.as_str())],
         "",
     )
@@ -427,13 +613,20 @@ async fn a_session_and_basic_auth_share_an_owner() {
 async fn naming_an_owner_without_the_query_changes_nothing() {
     let s = server();
     let shared = r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "description": "shared"}"#;
-    let r = put(&s.app, "/$/queries/wiki/h", "carol", shared, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/h",
+        "carol",
+        shared,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let other = r#"{"query": "ASK { ?s ?p ?o }", "description": "other"}"#;
     for extra in [&[("if-none-match", "*")][..], &[][..]] {
         let r = put(
             &s.app,
-            "/$/queries/wiki/h?owner=user:bob",
+            "/api/v1/datasets/wiki/stored-queries/h?owner=user:bob",
             "carol",
             other,
             extra,
@@ -441,11 +634,21 @@ async fn naming_an_owner_without_the_query_changes_nothing() {
         .await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     }
-    let r = get_as(&s.app, "/$/queries/wiki/h", Some(&b("dave"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/h",
+        Some(&b("dave")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.header("etag"), "\"v1\"");
     assert_eq!(r.json()["description"], "shared");
-    let r = get_as(&s.app, "/$/queries/wiki/h/versions", Some(&b("dave"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/h/versions",
+        Some(&b("dave")),
+    )
+    .await;
     assert_eq!(
         r.json()["versions"].as_array().unwrap().len(),
         1,
@@ -457,7 +660,7 @@ async fn naming_an_owner_without_the_query_changes_nothing() {
     for extra in [&[("if-none-match", "*")][..], &[][..]] {
         let r = put(
             &s.app,
-            "/$/queries/wiki/free?owner=user:bob",
+            "/api/v1/datasets/wiki/stored-queries/free?owner=user:bob",
             "carol",
             private,
             extra,
@@ -467,12 +670,17 @@ async fn naming_an_owner_without_the_query_changes_nothing() {
     }
     let r = get_as(
         &s.app,
-        "/$/queries/wiki/free?owner=user:bob",
+        "/api/v1/datasets/wiki/stored-queries/free?owner=user:bob",
         Some(&b("carol")),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let r = get_as(&s.app, "/$/queries/wiki/free", Some(&b("bob"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/free",
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
@@ -484,9 +692,23 @@ async fn define_flip(s: &AuthServer, update_first: bool) {
     } else {
         (query, MARK)
     };
-    let r = put(&s.app, "/$/queries/wiki/flip", "carol", first, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/flip",
+        "carol",
+        first,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let r = put(&s.app, "/$/queries/wiki/flip", "carol", second, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/flip",
+        "carol",
+        second,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["version"]["version"], 2);
 }
@@ -498,7 +720,7 @@ async fn a_historical_version_is_charged_as_its_own_kind() {
     // an update
     let s = server_with(vec!["update@wiki=1/min"]);
     define_flip(&s, true).await;
-    let uri = format!("/wiki/queries/flip?version=1&{ITEM}");
+    let uri = format!("/api/v1/datasets/wiki/stored-queries/flip/run?version=1&{ITEM}");
     let r = post(&s.app, &uri, "bob", form, "").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = post(&s.app, &uri, "bob", form, "").await;
@@ -507,7 +729,7 @@ async fn a_historical_version_is_charged_as_its_own_kind() {
     // which the update limit does not count
     let s = server_with(vec!["update@wiki=1/min"]);
     define_flip(&s, false).await;
-    let uri = format!("/wiki/queries/flip?version=1&{ITEM}");
+    let uri = format!("/api/v1/datasets/wiki/stored-queries/flip/run?version=1&{ITEM}");
     for _ in 0..3 {
         let r = post(&s.app, &uri, "bob", form, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -522,7 +744,14 @@ async fn a_body_version_of_the_other_kind_is_refused() {
         define_flip(&s, update_first).await;
         let before = head(&s.state, "wiki");
         let body = format!("version=1&{ITEM}");
-        let r = post(&s.app, "/wiki/queries/flip", "bob", form, &body).await;
+        let r = post(
+            &s.app,
+            "/api/v1/datasets/wiki/stored-queries/flip/run",
+            "bob",
+            form,
+            &body,
+        )
+        .await;
         assert_eq!(
             r.status,
             StatusCode::CONFLICT,
@@ -533,7 +762,7 @@ async fn a_body_version_of_the_other_kind_is_refused() {
         // the same version in the URI runs
         let r = post(
             &s.app,
-            &format!("/wiki/queries/flip?version=1&{ITEM}"),
+            &format!("/api/v1/datasets/wiki/stored-queries/flip/run?version=1&{ITEM}"),
             "bob",
             form,
             "",
@@ -553,9 +782,23 @@ async fn a_blank_owner_header_is_ignored_at_admission() {
         ("content-type", "application/x-www-form-urlencoded"),
         ("sparkles-query-owner", "  "),
     ];
-    let r = call(&s.app, "POST", "/wiki/queries/mark", &headers, ITEM).await;
+    let r = call(
+        &s.app,
+        "POST",
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        &headers,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = call(&s.app, "POST", "/wiki/queries/mark", &headers, ITEM).await;
+    let r = call(
+        &s.app,
+        "POST",
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        &headers,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
 }
 
@@ -593,7 +836,7 @@ async fn a_branch_run_is_admitted_from_the_branch_catalog() {
     for _ in 0..3 {
         let r = post(
             &s.app,
-            &format!("/wiki@dev/queries/flip?{ITEM}"),
+            &format!("/api/v1/datasets/wiki/stored-queries/flip/run?branch=dev&{ITEM}"),
             "bob",
             form,
             "",
@@ -603,10 +846,24 @@ async fn a_branch_run_is_admitted_from_the_branch_catalog() {
     }
     // a branch update that main does not have runs, and is charged as an update
     let before = head(&s.state, "wiki");
-    let r = post(&s.app, "/wiki@dev/queries/tick", "bob", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/tick/run?branch=dev",
+        "bob",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(head(&s.state, "wiki"), before, "main is untouched");
-    let r = post(&s.app, "/wiki@dev/queries/tick", "bob", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/tick/run?branch=dev",
+        "bob",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
 }
 
@@ -615,11 +872,18 @@ async fn a_caller_granted_only_the_branch_runs_its_update() {
     let form = "application/x-www-form-urlencoded";
     let s = server();
     branch_catalog(&s);
-    let r = post(&s.app, "/wiki@dev/queries/tick", "devw", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/tick/run?branch=dev",
+        "devw",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = post(
         &s.app,
-        &format!("/wiki@dev/queries/flip?{ITEM}"),
+        &format!("/api/v1/datasets/wiki/stored-queries/flip/run?branch=dev&{ITEM}"),
         "devw",
         form,
         "",
@@ -627,7 +891,14 @@ async fn a_caller_granted_only_the_branch_runs_its_update() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // main is outside the grant
-    let r = post(&s.app, "/wiki/queries/flip", "devw", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/flip/run",
+        "devw",
+        form,
+        ITEM,
+    )
+    .await;
     assert!(r.status.is_client_error(), "{}: {}", r.status, r.text());
 }
 
@@ -653,19 +924,47 @@ graphs = ["http://ex.org/g"]
         r#"{ "preconditions": [{ "ask": "ASK { ?item ?p ?o }", "message": "no such item" }],"#,
         1,
     );
-    let r = put(&s.app, "/$/queries/wiki/mark", "carol", &guarded, &[]).await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark",
+        "carol",
+        &guarded,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let form = "application/x-www-form-urlencoded";
     let before = head(&s.state, "wiki");
-    let r = post(&s.app, "/wiki/queries/mark", "part", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        "part",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert!(!r.text().contains("no such item"), "{}", r.text());
     assert_eq!(head(&s.state, "wiki"), before);
     // an unrestricted writer runs it, and a missing item gets the definition's message
-    let r = post(&s.app, "/wiki/queries/mark", "bob", form, ITEM).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        "bob",
+        form,
+        ITEM,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let none = "item=%3Chttp%3A%2F%2Fex.org%2Fnone%3E";
-    let r = post(&s.app, "/wiki/queries/mark", "bob", form, none).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/mark/run",
+        "bob",
+        form,
+        none,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
     assert!(r.text().contains("no such item"), "{}", r.text());
 }
@@ -684,13 +983,13 @@ fn a_governed_update_is_audited_without_its_values() {
                 r#"{ "preconditions": [{ "ask": "ASK { ?item ?p ?o }", "message": "no such item" }],"#,
                 1,
             );
-            let r = put(&s.app, "/$/queries/wiki/mark", "carol", &guarded, &[]).await;
+            let r = put(&s.app, "/api/v1/datasets/wiki/stored-queries/mark", "carol", &guarded, &[]).await;
             assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
             let form = "application/x-www-form-urlencoded";
             for item in [ITEM, "item=%3Chttp%3A%2F%2Fex.org%2Fnone%3E"] {
-                post(&s.app, "/wiki/queries/mark", "bob", form, item).await;
+                post(&s.app, "/api/v1/datasets/wiki/stored-queries/mark/run", "bob", form, item).await;
             }
-            post(&s.app, "/wiki/queries/mark?dryRun=true", "bob", form, ITEM).await;
+            post(&s.app, "/api/v1/datasets/wiki/stored-queries/mark/run?dryRun=true", "bob", form, ITEM).await;
         })
     });
     let runs: Vec<&J> = records
@@ -745,18 +1044,32 @@ graphs = ["http://ex.org/metric"]
         .unwrap();
     let r = put(
         &s.app,
-        "/$/queries/wiki/subjects",
+        "/api/v1/datasets/wiki/stored-queries/subjects",
         "carol",
         &count("approved", "none"),
         &[],
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let whole = post(&s.app, "/wiki/queries/subjects", "bob", form, "").await;
+    let whole = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/subjects/run",
+        "bob",
+        form,
+        "",
+    )
+    .await;
     assert_eq!(whole.status, StatusCode::OK, "{}", whole.text());
     let whole: J = serde_json::from_str(&whole.text()).unwrap();
     assert_eq!(whole["restricted"], false);
-    let part = post(&s.app, "/wiki/queries/subjects", "part", form, "by=g").await;
+    let part = post(
+        &s.app,
+        "/api/v1/datasets/wiki/stored-queries/subjects/run",
+        "part",
+        form,
+        "by=g",
+    )
+    .await;
     assert_eq!(part.status, StatusCode::OK, "{}", part.text());
     let part: J = serde_json::from_str(&part.text()).unwrap();
     assert_eq!(part["restricted"], true, "{part}");
@@ -767,7 +1080,7 @@ graphs = ["http://ex.org/metric"]
 #[tokio::test]
 async fn an_author_does_not_approve_an_independent_metric() {
     let s = server();
-    let uri = "/$/queries/wiki/subjects";
+    let uri = "/api/v1/datasets/wiki/stored-queries/subjects";
     let r = put(&s.app, uri, "carol", &count("draft", "independent"), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let r = put(&s.app, uri, "carol", &count("approved", "independent"), &[]).await;
@@ -793,7 +1106,7 @@ async fn put_with(app: &Router, uri: &str, authorization: &str, body: &str) -> R
 #[tokio::test]
 async fn two_credentials_of_one_administrator_are_one_reviewer() {
     let s = server();
-    let uri = "/$/queries/wiki/subjects";
+    let uri = "/api/v1/datasets/wiki/stored-queries/subjects";
     let mut tokens = Vec::new();
     for name in ["ci", "laptop"] {
         let r = super::tokens::mint_as(
@@ -848,7 +1161,14 @@ fn a_refused_governed_update_is_audited() {
         rt.block_on(async {
             let s = server();
             let reviewed = MARK.replacen('{', r#"{ "review": true,"#, 1);
-            let r = put(&s.app, "/$/queries/wiki/mark", "carol", &reviewed, &[]).await;
+            let r = put(
+                &s.app,
+                "/api/v1/datasets/wiki/stored-queries/mark",
+                "carol",
+                &reviewed,
+                &[],
+            )
+            .await;
             assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
             let form = "application/x-www-form-urlencoded";
             for (who, query, status) in [
@@ -864,13 +1184,13 @@ fn a_refused_governed_update_is_audited() {
                 // a dry-run flag that does not parse is no preview
                 ("bob", "?dryRun=maybe", StatusCode::BAD_REQUEST),
             ] {
-                let uri = format!("/wiki/queries/mark{query}");
+                let uri = format!("/api/v1/datasets/wiki/stored-queries/mark/run{query}");
                 let r = post(&s.app, &uri, who, form, ITEM).await;
                 assert_eq!(r.status, status, "{who} {query}: {}", r.text());
             }
             // previews leave no record, whether they are refused or not
             for query in ["?dryRun=true", "?dryRun=true&ifVersion=7"] {
-                let uri = format!("/wiki/queries/mark{query}");
+                let uri = format!("/api/v1/datasets/wiki/stored-queries/mark/run{query}");
                 post(&s.app, &uri, "bob", form, ITEM).await;
             }
         })

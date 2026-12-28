@@ -104,7 +104,7 @@ async fn run(app: &Router, user: &str, body: &J) -> R {
     call(
         app,
         "POST",
-        "/$/algo/av/run",
+        "/api/v1/datasets/av/algorithms/runs",
         &[
             ("authorization", &b(user)),
             ("content-type", "application/json"),
@@ -182,7 +182,7 @@ async fn a_restricted_caller_follows_and_cancels_its_own_background_run() {
     let r = run(&app, "aga", &body).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let id = r.json()["id"].as_str().unwrap().to_string();
-    let uri = format!("/$/tasks/{id}");
+    let uri = format!("/api/v1/server/tasks/{id}");
     // the starter sees its task although its view is restricted
     assert_eq!(
         get_as(&app, &uri, Some(&b("aga"))).await.status,
@@ -196,7 +196,14 @@ async fn a_restricted_caller_follows_and_cancels_its_own_background_run() {
         get_as(&app, &uri, Some(&b("aga2"))).await.status,
         StatusCode::OK
     );
-    let r = call(&app, "DELETE", &uri, &[("authorization", &b("aga2"))], "").await;
+    let r = call(
+        &app,
+        "POST",
+        &format!("{uri}/cancel"),
+        &[("authorization", &b("aga2"))],
+        "",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     // the full reader runs its own, and does not see the restricted caller's task
     let f = run(&app, "afull", &body).await;
@@ -204,7 +211,14 @@ async fn a_restricted_caller_follows_and_cancels_its_own_background_run() {
     assert_ne!(f.json()["id"], id.as_str());
     let fid = f.json()["id"].as_str().unwrap().to_string();
     // the starter cancels
-    let r = call(&app, "DELETE", &uri, &[("authorization", &b("aga"))], "").await;
+    let r = call(
+        &app,
+        "POST",
+        &format!("{uri}/cancel"),
+        &[("authorization", &b("aga"))],
+        "",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     crate::algo::view::PAUSED.lock().retain(|d| d != "av");
     let done = crate::router_tests::tasks::wait_done(&st, &id).await;
@@ -228,7 +242,7 @@ async fn followers_lose_the_task_when_their_access_changes() {
     let r = run(&app, "aga", &body).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let id = r.json()["id"].as_str().unwrap().to_string();
-    let uri = format!("/$/tasks/{id}");
+    let uri = format!("/api/v1/server/tasks/{id}");
     let j = run(&app, "aga2", &body).await;
     assert_eq!(j.json()["joined"], true, "{}", j.text());
     assert_eq!(
@@ -251,7 +265,14 @@ async fn followers_lose_the_task_when_their_access_changes() {
             r.text()
         );
     }
-    let r = call(&app, "DELETE", &uri, &[("authorization", &b("aga"))], "").await;
+    let r = call(
+        &app,
+        "POST",
+        &format!("{uri}/cancel"),
+        &[("authorization", &b("aga"))],
+        "",
+    )
+    .await;
     assert_ne!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     crate::algo::view::PAUSED.lock().retain(|d| d != "av");
     let done = crate::router_tests::tasks::wait_done(&st, &id).await;
@@ -264,7 +285,7 @@ async fn a_branch_run_is_followed_on_its_branch() {
     let r = call(
         &app,
         "POST",
-        "/$/branches/av",
+        "/api/v1/datasets/av/branches",
         &[
             ("authorization", &b("aadmin")),
             ("content-type", "application/json"),
@@ -283,7 +304,7 @@ async fn a_branch_run_is_followed_on_its_branch() {
     let r = call(
         &app,
         "POST",
-        "/$/algo/av/run?branch=dev",
+        "/api/v1/datasets/av/algorithms/runs?branch=dev",
         &[
             ("authorization", &b("adev")),
             ("content-type", "application/json"),
@@ -294,7 +315,7 @@ async fn a_branch_run_is_followed_on_its_branch() {
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let id = r.json()["id"].as_str().unwrap().to_string();
     assert_eq!(r.json()["dataset"], "av@dev", "{}", r.text());
-    let uri = format!("/$/tasks/{id}");
+    let uri = format!("/api/v1/server/tasks/{id}");
     // the reader of the branch follows it, and a reader of main only does not see it
     let r = get_as(&app, &uri, Some(&b("adev"))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -308,9 +329,11 @@ async fn a_branch_run_is_followed_on_its_branch() {
 async fn memberships_take_a_grant_through_the_query_endpoint() {
     assert_eq!(
         sparkles_runtime::auth::routes::endpoint(
-            "/$/graphrag/{ds}/memberships",
+            "/api/v1/datasets/{ds}/ai/graphrag/memberships",
             &axum::http::Method::POST,
-            &"/$/graphrag/av/memberships".parse().unwrap(),
+            &"/api/v1/datasets/av/ai/graphrag/memberships"
+                .parse()
+                .unwrap(),
             &axum::http::HeaderMap::new(),
         ),
         Some(sparkles_runtime::auth::Endpoint::Query)

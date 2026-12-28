@@ -170,7 +170,14 @@ fn configured(
 }
 
 async fn check(s: &AuthServer, id: &str) -> R {
-    send(s, "bob", "POST", &format!("/$/resources/{id}/check"), None).await
+    send(
+        s,
+        "bob",
+        "POST",
+        &format!("/api/v1/server/catalog/resources/{id}/check"),
+        None,
+    )
+    .await
 }
 
 async fn checked(s: &AuthServer, id: &str) -> J {
@@ -180,12 +187,12 @@ async fn checked(s: &AuthServer, id: &str) -> J {
 }
 
 async fn schedule(s: &AuthServer, id: &str, body: J) -> R {
-    let uri = format!("/$/resources/{id}/schedule");
+    let uri = format!("/api/v1/server/catalog/resources/{id}/schedule");
     send(s, "bob", "PUT", &uri, Some(&body)).await
 }
 
 async fn state(s: &AuthServer, id: &str) -> J {
-    let uri = format!("/$/resources/{id}/schedule");
+    let uri = format!("/api/v1/server/catalog/resources/{id}/schedule");
     let r = send(s, "bob", "GET", &uri, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     r.json()
@@ -235,10 +242,17 @@ async fn a_check_proposes_one_version_for_each_digest() {
     for _ in 0..2 {
         assert_eq!(&checked(&s, "open").await["proposal"], proposal);
     }
-    let r = send(&s, "bob", "GET", "/$/resources/open", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "GET",
+        "/api/v1/server/catalog/resources/open",
+        None,
+    )
+    .await;
     assert_eq!(r.json()["versions"].as_array().unwrap().len(), 1);
 
-    let uri = "/$/resources/open/versions";
+    let uri = "/api/v1/server/catalog/resources/open/versions";
     let r = send(&s, "bob", "POST", uri, Some(&proposal["version"])).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     assert_eq!(state(&s, "open").await["proposal"], J::Null);
@@ -285,7 +299,7 @@ async fn a_registry_entry_names_the_proposed_version_and_its_files_are_checked_a
         &s,
         "bob",
         "POST",
-        "/$/resources/open/versions",
+        "/api/v1/server/catalog/resources/open/versions",
         Some(&changed["proposal"]["version"]),
     )
     .await;
@@ -364,7 +378,7 @@ async fn an_interrupted_check_resumes_after_a_restart() {
     };
     origin.serve("/a.nt", stalled);
     monitored(&s, &origin.at("/a.nt")).await;
-    let route = "/$/resources/open/check?async=true";
+    let route = "/api/v1/server/catalog/resources/open/check?async=true";
     let r = send(&s, "bob", "POST", route, None).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let task = r.json();
@@ -376,8 +390,8 @@ async fn an_interrupted_check_resumes_after_a_restart() {
     // a source has one check at a time
     let r = check(&s, "open").await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
-    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
-    send(&s, "bob", "DELETE", &uri, None).await;
+    let uri = format!("/api/v1/server/tasks/{}", task["id"].as_str().unwrap());
+    send(&s, "bob", "POST", &format!("{uri}/cancel"), None).await;
     let cancelled = until(&s, "bob", &task, ended).await;
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
     // a cancelled check says nothing about the origin
@@ -446,7 +460,14 @@ async fn a_schedule_acts_with_the_grants_that_its_creator_has_now() {
     let done = scheduled(&s).await;
     assert_eq!(done["lastCheck"]["result"], "promoted", "{done}");
     assert_eq!(done["proposal"], J::Null);
-    let r = send(&s, "bob", "GET", "/$/resources/open", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "GET",
+        "/api/v1/server/catalog/resources/open",
+        None,
+    )
+    .await;
     let added = &r.json()["versions"][1];
     assert_eq!(added["distributions"][0]["sha256"], sha256(&new));
     assert_eq!(added["added"]["by"], "user:bob", "{added}");
@@ -485,13 +506,34 @@ async fn an_unknown_state_format_disables_checks_and_is_not_rewritten() {
     monitor::tick(&s.state, &tokio::runtime::Handle::current());
     assert!(origin.requests().is_empty());
     // what the catalog holds stays available
-    let r = send(&s, "bob", "GET", "/$/resources/open", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "GET",
+        "/api/v1/server/catalog/resources/open",
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = send(&s, "bob", "DELETE", "/$/resources/open", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "DELETE",
+        "/api/v1/server/catalog/resources/open",
+        None,
+    )
+    .await;
     assert!(r.status.is_success(), "{}", r.text());
     // the file can hold the state of an earlier resource with the id of a new one
     let body = source("open", &origin.at("/a.nt"));
-    let r = send(&s, "alice", "POST", "/$/resources", Some(&body)).await;
+    let r = send(
+        &s,
+        "alice",
+        "POST",
+        "/api/v1/server/catalog/resources",
+        Some(&body),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     assert_eq!(r.json()["code"], "source-state-unreadable");
     assert_eq!(std::fs::read(&path).unwrap(), future);
@@ -504,14 +546,14 @@ async fn a_pinned_fetch_fills_the_store_without_a_commit() {
     origin.serve("/a.nt", file("\"one\"", TRIPLE));
     monitored(&s, &origin.at("/a.nt")).await;
     let before = head(&s.state, "wiki");
-    let uri = "/$/resources/open/versions/1/fetch";
+    let uri = "/api/v1/server/catalog/resources/open/versions/1/fetch";
     let r = send(&s, "bob", "POST", uri, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["files"][0]["byteSize"], TRIPLE.len());
     assert_eq!(head(&s.state, "wiki"), before);
     assert!(!origin.requests().is_empty());
 
-    let load = "/$/sources/wiki/load";
+    let load = "/api/v1/datasets/wiki/catalog/load";
     let r = send(&s, "bob", "POST", load, Some(&recipe("open"))).await;
     assert!(r.status.is_success(), "{}", r.text());
     assert!(origin.requests().is_empty());
@@ -519,7 +561,7 @@ async fn a_pinned_fetch_fills_the_store_without_a_commit() {
     // a file that no longer has the pinned digest is refused
     add(&s, source_of("other", &origin.at("/a.nt"), "else")).await;
     grant(&s, &[("user:bob", "*", "read-write")]).await;
-    let uri = "/$/resources/other/versions/1/fetch";
+    let uri = "/api/v1/server/catalog/resources/other/versions/1/fetch";
     let r = send(&s, "bob", "POST", uri, None).await;
     assert!(!r.status.is_success(), "{}", r.text());
 }
@@ -538,7 +580,14 @@ async fn after_the_running_check(s: &AuthServer) -> J {
 }
 
 async fn version_count(s: &AuthServer) -> usize {
-    let r = send(s, "bob", "GET", "/$/resources/open", None).await;
+    let r = send(
+        s,
+        "bob",
+        "GET",
+        "/api/v1/server/catalog/resources/open",
+        None,
+    )
+    .await;
     r.json()["versions"].as_array().unwrap().len()
 }
 
@@ -599,7 +648,7 @@ async fn a_check_records_nothing_once_its_schedule_or_resource_changed() {
             ..file("\"two\"", &body)
         };
         origin.serve("/a.nt", held);
-        let route = "/$/resources/open/check?async=true";
+        let route = "/api/v1/server/catalog/resources/open/check?async=true";
         let r = send(&s, "bob", "POST", route, None).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         let task = r.json();
@@ -617,7 +666,7 @@ async fn a_check_records_nothing_once_its_schedule_or_resource_changed() {
         } else {
             let version = json!({"version": "2", "distributions": [
                 {"url": origin.at("/b.nt"), "sha256": sha256("else")}]});
-            let uri = "/$/resources/open/versions";
+            let uri = "/api/v1/server/catalog/resources/open/versions";
             let r = send(&s, "bob", "POST", uri, Some(&version)).await;
             assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
         }
@@ -676,7 +725,7 @@ async fn a_cancelled_check_counts_the_files_that_it_completed() {
         {"url": origin.at("/b.nt"), "sha256": sha256("b")}]);
     add(&s, two).await;
     grant(&s, &[("user:bob", "open", "read-write")]).await;
-    let route = "/$/resources/open/check?async=true";
+    let route = "/api/v1/server/catalog/resources/open/check?async=true";
     let r = send(&s, "bob", "POST", route, None).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let task = r.json();
@@ -684,8 +733,8 @@ async fn a_cancelled_check_counts_the_files_that_it_completed() {
         t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
     })
     .await;
-    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
-    send(&s, "bob", "DELETE", &uri, None).await;
+    let uri = format!("/api/v1/server/tasks/{}", task["id"].as_str().unwrap());
+    send(&s, "bob", "POST", &format!("{uri}/cancel"), None).await;
     let cancelled = until(&s, "bob", &task, ended).await;
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
     let s = s.restart();
@@ -707,7 +756,7 @@ async fn a_check_of_a_removed_resource_leaves_nothing_to_a_new_one_with_its_id()
             ..file("\"two\"", &triples(0..5_000))
         };
         origin.serve("/a.nt", held);
-        let route = "/$/resources/open/check?async=true";
+        let route = "/api/v1/server/catalog/resources/open/check?async=true";
         let r = send(&s, "bob", "POST", route, None).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         let task = r.json();
@@ -715,7 +764,14 @@ async fn a_check_of_a_removed_resource_leaves_nothing_to_a_new_one_with_its_id()
             t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
         })
         .await;
-        let r = send(&s, "alice", "DELETE", "/$/resources/open", None).await;
+        let r = send(
+            &s,
+            "alice",
+            "DELETE",
+            "/api/v1/server/catalog/resources/open",
+            None,
+        )
+        .await;
         assert!(r.status.is_success(), "{}", r.text());
         if early {
             add(&s, source("open", &url)).await;
@@ -774,7 +830,7 @@ async fn a_scheduled_check_needs_the_roles_of_its_creator_when_it_adds_a_version
         ("user:bob", "open", "read-write"),
     ];
     grant(&s, &grants).await;
-    let uri = "/$/resources/open/schedule";
+    let uri = "/api/v1/server/catalog/resources/open/schedule";
     let plan = json!({"intervalSeconds": 900, "promote": true});
     let r = send(&s, "dan", "PUT", uri, Some(&plan)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());

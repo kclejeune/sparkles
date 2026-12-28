@@ -1,5 +1,5 @@
 //! What the rest of the server uses from the auth layer: CORS by policy, the query
-//! restrictions of a principal, `/$/whoami` and the `auth` member of `/$/server`.
+//! restrictions of a principal, `/api/v1/auth/me` and the `auth` member of `/$/server`.
 
 use super::{Level, Principal, ServerPerm};
 use crate::state::AppState;
@@ -279,8 +279,8 @@ pub fn proxy_host_warning(st: &AppState, public_hosts: bool) -> Option<String> {
     None
 }
 
-/// The `/$/whoami` and `/$/auth/*` routes (without auth, `/$/auth/config` says so and
-/// the other `/$/auth/*` routes do not exist).
+/// The `/api/v1/auth/me` and `/api/v1/auth/*` routes (without auth, `/api/v1/auth/config` says so and
+/// the other `/api/v1/auth/*` routes do not exist).
 ///
 /// `mcp_mounted` records whether the router being assembled actually mounts `/mcp`;
 /// OAuth protected-resource discovery derives from this router-level flag rather than
@@ -288,7 +288,7 @@ pub fn proxy_host_warning(st: &AppState, public_hosts: bool) -> Option<String> {
 pub fn routes(mcp_mounted: bool) -> axum::Router<Arc<AppState>> {
     use axum::routing::get;
     let r = axum::Router::new()
-        .route("/$/whoami", get(whoami))
+        .route("/api/v1/auth/me", get(whoami))
         // RFC 9728 metadata of `/mcp`, in every build (`404` unless it applies)
         .route(
             "/.well-known/oauth-protected-resource",
@@ -302,7 +302,7 @@ pub fn routes(mcp_mounted: bool) -> axum::Router<Arc<AppState>> {
     return r.merge(super::handlers::routes());
     #[cfg(not(feature = "auth"))]
     r.route(
-        "/$/auth/config",
+        "/api/v1/auth/config",
         get(|| async { axum::Json(json!({ "enabled": false })) }),
     )
 }
@@ -385,7 +385,7 @@ pub fn render_metrics(st: &AppState, o: &mut String) {
     let _ = (st, o);
 }
 
-/// `GET /$/whoami`: the caller and its effective permissions on existing datasets.
+/// `GET /api/v1/auth/me`: the caller and its effective permissions on existing datasets.
 pub async fn whoami(
     State(st): State<Arc<AppState>>,
     Extension(p): Extension<Principal>,

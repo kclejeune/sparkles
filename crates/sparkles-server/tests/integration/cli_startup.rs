@@ -48,12 +48,12 @@ fn get(url: &str) -> Option<(u16, J)> {
     ))
 }
 
-/// Wait until `/$/ready` reports a status other than `starting`.
+/// Wait until `/api/v1/server/ready` reports a status other than `starting`.
 fn settled(s: &mut Server) -> (u16, J) {
     let t0 = Instant::now();
     loop {
         assert!(s.child.try_wait().unwrap().is_none(), "the server exited");
-        if let Some((code, r)) = get(&format!("{}/$/ready", s.base))
+        if let Some((code, r)) = get(&format!("{}/api/v1/server/ready", s.base))
             && r["status"] != "starting"
         {
             assert!(s.child.try_wait().unwrap().is_none(), "the server exited");
@@ -561,7 +561,7 @@ fn deployment_limits_reach_the_running_server() {
     let (_, status) = get(&format!("{}/$/server", s.base)).unwrap();
     assert_eq!(status["limits"]["maxRows"], 456, "{status}");
     assert_eq!(status["limits"]["maxUpdateBodyBytes"], 1 << 20);
-    let (_, memory) = get(&format!("{}/$/server/memory", s.base)).unwrap();
+    let (_, memory) = get(&format!("{}/api/v1/server/memory", s.base)).unwrap();
     assert_eq!(memory["pool"]["capacityBytes"], 64 << 20);
     assert_eq!(memory["caches"]["block"]["capacityBytes"], 9 << 20);
 
@@ -673,7 +673,7 @@ fn a_segment_tier_opens_with_the_server() {
         .send()
         .unwrap();
     assert!(r.status().is_success(), "{r:?}");
-    let (code, j) = get(&format!("{}/$/tiering/m", s.base)).unwrap();
+    let (code, j) = get(&format!("{}/api/v1/datasets/m/tiering", s.base)).unwrap();
     assert_eq!(code, 200, "{j}");
     assert_eq!(j["blocker"], "memory", "{j}");
     assert_eq!(j["cache"]["backend"], id, "{j}");

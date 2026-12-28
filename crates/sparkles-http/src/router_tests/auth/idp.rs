@@ -41,7 +41,7 @@ fn at_claims(m: &Mock) -> J {
 }
 
 async fn whoami(s: &AuthServer, token: &str) -> R {
-    get_as(&s.app, "/$/whoami", Some(&bearer(token))).await
+    get_as(&s.app, "/api/v1/auth/me", Some(&bearer(token))).await
 }
 
 fn b64(v: &[u8]) -> String {
@@ -86,7 +86,7 @@ async fn access_tokens_authenticate_on_the_api() {
     let mint = call(
         &s.app,
         "POST",
-        "/$/auth/tokens",
+        "/api/v1/auth/tokens",
         &[
             ("authorization", &bearer(&t)),
             ("content-type", "application/json"),
@@ -386,7 +386,7 @@ async fn backchannel(s: &AuthServer, token: &str) -> R {
     call(
         &s.app,
         "POST",
-        "/$/auth/oidc/backchannel-logout",
+        "/api/v1/auth/oidc/backchannel-logout",
         &[("content-type", "application/x-www-form-urlencoded")],
         &format!("logout_token={token}"),
     )
@@ -394,7 +394,7 @@ async fn backchannel(s: &AuthServer, token: &str) -> R {
 }
 
 async fn session_kind(s: &AuthServer, cookie: &str) -> J {
-    call(&s.app, "GET", "/$/whoami", &[("cookie", cookie)], "")
+    call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", cookie)], "")
         .await
         .json()["principal"]["kind"]
         .clone()
@@ -456,7 +456,7 @@ async fn backchannel_logout_ends_sessions() {
     let missing = call(
         &s.app,
         "POST",
-        "/$/auth/oidc/backchannel-logout",
+        "/api/v1/auth/oidc/backchannel-logout",
         &[("content-type", "application/x-www-form-urlencoded")],
         "",
     )
@@ -505,7 +505,7 @@ async fn frontchannel_logout_ends_the_session_in_a_frame() {
     let logout = |query: String| {
         let app = s.app.clone();
         async move {
-            let uri = format!("/$/auth/oidc/frontchannel-logout{query}");
+            let uri = format!("/api/v1/auth/oidc/frontchannel-logout{query}");
             call(&app, "GET", &uri, &[], "").await
         }
     };
@@ -586,7 +586,7 @@ async fn cloudflare_access_assertions() {
     let seen = super::oidc::addresses(&s);
     let t = m.sign(&cf_claims(&m));
     // from any peer: the signature is what counts
-    let w = cf_call(&s, "GET", "/$/whoami", &t, &[]).await;
+    let w = cf_call(&s, "GET", "/api/v1/auth/me", &t, &[]).await;
     assert_eq!(w.status, StatusCode::OK, "{}", w.text());
     // the address Access authenticated is the account's verified one
     assert_eq!(
@@ -610,7 +610,7 @@ async fn cloudflare_access_assertions() {
     let lo = cf_call(
         &s,
         "POST",
-        "/$/auth/logout",
+        "/api/v1/auth/logout",
         &t,
         &[("x-sparkles-csrf", &csrf)],
     )
@@ -633,7 +633,7 @@ async fn cloudflare_access_assertions() {
         json!("abc123.access"),
     );
     let st = m.sign(&svc);
-    let w = cf_call(&s, "GET", "/$/whoami", &st, &[]).await.json();
+    let w = cf_call(&s, "GET", "/api/v1/auth/me", &st, &[]).await.json();
     assert_eq!(w["principal"]["name"], "abc123.access");
     assert_eq!(
         seen.lock().take(),
@@ -695,7 +695,7 @@ async fn cloudflare_access_assertions() {
     let r = call(
         &s.app,
         "GET",
-        "/$/whoami",
+        "/api/v1/auth/me",
         &[
             ("cf-access-jwt-assertion", &t),
             ("authorization", &b("bob")),
@@ -772,7 +772,7 @@ async fn mint_with(s: &AuthServer, peer: Peer, headers: &[(&str, &str)]) -> Stri
         &s.app,
         peer,
         "POST",
-        "/$/auth/tokens",
+        "/api/v1/auth/tokens",
         &h,
         r#"{"name":"ci","datasets":{"wiki":"write"}}"#,
     )
@@ -814,7 +814,7 @@ async fn oidc_token_owners_follow_their_groups() {
     assert_eq!(rec["tokens"][0]["owner"]["groups"], json!(["sparkles"]));
     // the older session follows too
     assert!(
-        call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+        call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
             .await
             .json()["datasets"]["wiki"]
             .is_null()
@@ -846,7 +846,7 @@ async fn proxy_token_owners_follow_their_groups() {
         &s.app,
         proxy.clone(),
         "GET",
-        "/$/whoami",
+        "/api/v1/auth/me",
         &dave("sparkles,kg-editors"),
         "",
     )
@@ -862,7 +862,7 @@ async fn proxy_token_owners_follow_their_groups() {
         &s.app,
         proxy.clone(),
         "GET",
-        "/$/whoami",
+        "/api/v1/auth/me",
         &dave("sparkles"),
         "",
     )
@@ -872,7 +872,7 @@ async fn proxy_token_owners_follow_their_groups() {
         &s.app,
         proxy.clone(),
         "GET",
-        "/$/whoami",
+        "/api/v1/auth/me",
         &dave("sparkles,kg-editors"),
         "",
     )
@@ -883,7 +883,7 @@ async fn proxy_token_owners_follow_their_groups() {
         &s.app,
         proxy,
         "GET",
-        "/$/whoami",
+        "/api/v1/auth/me",
         &[("remote-user", "dave")],
         "",
     )
@@ -900,7 +900,7 @@ async fn idle_sessions_end() {
         ..Default::default()
     });
     let (cookie, _) = password_session(&s, "bob").await;
-    let who = || async { call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "").await };
+    let who = || async { call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "").await };
     let w = who().await.json();
     assert_eq!(w["principal"]["kind"], "user");
     let expires =
@@ -936,7 +936,7 @@ fn idle_timeout_within_ttl() {
 async fn device_poll(s: &AuthServer, device_code: &str) -> R {
     super::cli_grants::form(
         &s.app,
-        "/$/auth/token",
+        "/api/v1/auth/token",
         &format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={device_code}"
         ),
@@ -947,7 +947,7 @@ async fn device_poll(s: &AuthServer, device_code: &str) -> R {
 #[tokio::test]
 async fn device_grants_survive_restarts() {
     let s = auth_server();
-    let g = super::cli_grants::form(&s.app, "/$/auth/device", "label=cli&hostname=h")
+    let g = super::cli_grants::form(&s.app, "/api/v1/auth/device", "label=cli&hostname=h")
         .await
         .json();
     let (dc, uc) = (
@@ -960,7 +960,7 @@ async fn device_grants_survive_restarts() {
     let ok = call(
         &s.app,
         "POST",
-        &format!("/$/auth/device/{uc}/approve"),
+        &format!("/api/v1/auth/device/{uc}/approve"),
         &[
             ("cookie", &cookie),
             ("x-sparkles-csrf", &csrf),
@@ -979,7 +979,7 @@ async fn device_grants_survive_restarts() {
     let exp = tj["expires_in"].as_i64().unwrap();
     assert!((7 * 86400 - 60..=7 * 86400).contains(&exp), "{tj}");
     let token = tj["access_token"].as_str().unwrap();
-    let w = get_as(&s.app, "/$/whoami", Some(&bearer(token)))
+    let w = get_as(&s.app, "/api/v1/auth/me", Some(&bearer(token)))
         .await
         .json();
     assert_eq!(w["principal"]["owner"], "user:alice");
@@ -990,7 +990,7 @@ async fn device_grants_survive_restarts() {
         assert!(!text.contains(&dc), "{f}: {text}");
     }
     // a grant approved and revoked before the restart gives nothing
-    let g = super::cli_grants::form(&s.app, "/$/auth/device", "label=cli")
+    let g = super::cli_grants::form(&s.app, "/api/v1/auth/device", "label=cli")
         .await
         .json();
     let (dc, uc) = (
@@ -1001,7 +1001,7 @@ async fn device_grants_survive_restarts() {
     let ok = call(
         &s.app,
         "POST",
-        &format!("/$/auth/device/{uc}/approve"),
+        &format!("/api/v1/auth/device/{uc}/approve"),
         &[
             ("cookie", &cookie),
             ("x-sparkles-csrf", &csrf),

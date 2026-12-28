@@ -520,7 +520,7 @@ async fn result_cache_nocache_and_clear() {
 
     let r = send(
         &s.app,
-        Request::post("/$/cache/clear/ds")
+        Request::post("/api/v1/datasets/ds/cache/evictions")
             .body(Body::empty())
             .unwrap(),
     )
@@ -533,7 +533,7 @@ async fn result_cache_nocache_and_clear() {
 
     let r = send(
         &s.app,
-        Request::post("/$/cache/clear/nope")
+        Request::post("/api/v1/datasets/nope/cache/evictions")
             .body(Body::empty())
             .unwrap(),
     )
@@ -598,7 +598,8 @@ async fn read_only_server_rejects_compaction() {
         Some(("ds", DbType::Mem)),
     );
     let r = send(&s.app, empty_req("POST", "/$/compact/ds")).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["code"], "server-read-only");
     assert!(s.state.tasks.lock().is_empty(), "no task may be scheduled");
 }
 
@@ -689,7 +690,9 @@ async fn writes_return_commits_and_reads_name_them() {
     // The small first load is a transactional commit.
     let list = send(
         &s.app,
-        Request::get("/$/commits/ds").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/datasets/ds/commits")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await
     .json();
@@ -831,7 +834,7 @@ async fn the_commit_catalog_pages_and_rejects_bad_ranges() {
     }
     // head is 8 (root 0, fixture load 1, then 2..8)
     let get = |q: &str| {
-        Request::get(format!("/$/commits/ds{q}"))
+        Request::get(format!("/api/v1/datasets/ds/commits{q}"))
             .body(Body::empty())
             .unwrap()
     };
@@ -845,7 +848,7 @@ async fn the_commit_catalog_pages_and_rejects_bad_ranges() {
     };
     let j = send(&s.app, get("?limit=3")).await.json();
     assert_eq!(seqs(&j), [8, 7, 6]);
-    assert_eq!(j["next"], "/$/commits/ds?before=6&limit=3");
+    assert_eq!(j["next"], "/api/v1/datasets/ds/commits?before=6&limit=3");
     assert_eq!(
         seqs(&send(&s.app, get("?before=6&limit=3")).await.json()),
         [5, 4, 3]
@@ -864,7 +867,9 @@ async fn the_commit_catalog_pages_and_rejects_bad_ranges() {
             "{bad}"
         );
     }
-    let nope = Request::get("/$/commits/nope").body(Body::empty()).unwrap();
+    let nope = Request::get("/api/v1/datasets/nope/commits")
+        .body(Body::empty())
+        .unwrap();
     assert_eq!(send(&s.app, nope).await.status, StatusCode::NOT_FOUND);
     let r = send(&s.app, get("/99")).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
@@ -892,14 +897,16 @@ async fn full_text_endpoints() {
     let s = server();
     let get = |p: &str| Request::get(p.to_string()).body(Body::empty()).unwrap();
     assert_eq!(
-        send(&s.app, get("/$/text/ds")).await.json()["enabled"],
+        send(&s.app, get("/api/v1/datasets/ds/indexes/text"))
+            .await
+            .json()["enabled"],
         false
     );
     let q = "/ds/sparql?query=PREFIX%20text%3A%20%3Chttp%3A%2F%2Fjena.apache.org%2Ftext%23%3E%20SELECT%20%3Fs%20%7B%20%3Fs%20text%3Aquery%20%22alice%22%20%7D";
     assert_eq!(send(&s.app, get(q)).await.status, StatusCode::BAD_REQUEST);
     // rebuilding needs an enabled index
     let rebuild = || {
-        Request::post("/$/text/ds/rebuild")
+        Request::post("/api/v1/datasets/ds/indexes/text/rebuild")
             .body(Body::empty())
             .unwrap()
     };
@@ -909,7 +916,7 @@ async fn full_text_endpoints() {
     );
     let r = send(
         &s.app,
-        Request::put("/$/text/ds")
+        Request::put("/api/v1/datasets/ds/indexes/text")
             .body(Body::from(r#"{"predicates": "all"}"#))
             .unwrap(),
     )
@@ -917,14 +924,18 @@ async fn full_text_endpoints() {
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let task = r.json()["id"].as_str().unwrap().to_string();
     for _ in 0..100 {
-        let t = send(&s.app, get(&format!("/$/tasks/{task}"))).await.json();
+        let t = send(&s.app, get(&format!("/api/v1/server/tasks/{task}")))
+            .await
+            .json();
         if t["state"] != "running" {
             assert_eq!(t["state"], "done", "{t}");
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let st = send(&s.app, get("/$/text/ds")).await.json();
+    let st = send(&s.app, get("/api/v1/datasets/ds/indexes/text"))
+        .await
+        .json();
     assert_eq!(
         (st["enabled"].as_bool(), st["state"].as_str()),
         (Some(true), Some("ready"))
@@ -952,12 +963,16 @@ async fn full_text_endpoints() {
     // disable
     let r = send(
         &s.app,
-        Request::delete("/$/text/ds").body(Body::empty()).unwrap(),
+        Request::delete("/api/v1/datasets/ds/indexes/text")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        send(&s.app, get("/$/text/ds")).await.json()["enabled"],
+        send(&s.app, get("/api/v1/datasets/ds/indexes/text"))
+            .await
+            .json()["enabled"],
         false
     );
 }
@@ -988,7 +1003,9 @@ async fn datasets_created_with_full_text_search() {
     let cfg = r#"{"dbName":"t2","dbType":"mem","text":{"predicates":["http://www.w3.org/2000/01/rdf-schema#label"]}}"#;
     let r = send(&s.app, create(json, cfg)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let st = send(&s.app, get("/$/text/t2")).await.json();
+    let st = send(&s.app, get("/api/v1/datasets/t2/indexes/text"))
+        .await
+        .json();
     assert_eq!(
         st["config"]["predicates"],
         serde_json::json!(["http://www.w3.org/2000/01/rdf-schema#label"])
@@ -997,7 +1014,9 @@ async fn datasets_created_with_full_text_search() {
     let r = send(&s.app, create(form, "dbName=t3&dbType=mem&text=true")).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     assert_eq!(
-        send(&s.app, get("/$/text/t3")).await.json()["state"],
+        send(&s.app, get("/api/v1/datasets/t3/indexes/text"))
+            .await
+            .json()["state"],
         "ready"
     );
     // the new index follows writes at once
@@ -1082,7 +1101,7 @@ async fn vector_status_lists_packed_predicates() {
         .unwrap();
     // in the base index, which is what gets packed
     ds.store.compact().unwrap();
-    let before = get_json(&s.app, "/$/vector/ds").await;
+    let before = get_json(&s.app, "/api/v1/datasets/ds/indexes/vector").await;
     assert_eq!(before["predicates"], serde_json::json!([]));
     assert_eq!(before["budgetBytes"], sparkles::vector::budget());
     let q = "SELECT ?s { ?s <urn:x-sparkles:vectorSearch> (<urn:emb> <urn:v1> 2) }";
@@ -1095,7 +1114,7 @@ async fn vector_status_lists_packed_predicates() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let j = get_json(&s.app, "/$/vector/ds").await;
+    let j = get_json(&s.app, "/api/v1/datasets/ds/indexes/vector").await;
     let p = &j["predicates"][0];
     assert_eq!(p["predicate"], "urn:emb");
     assert_eq!(p["malformed"], 1);
@@ -1105,7 +1124,9 @@ async fn vector_status_lists_packed_predicates() {
     );
     assert!(j["usedBytes"].as_u64().unwrap() > 0);
     assert_eq!(
-        get_uri(&s.app, "/$/vector/nope").await.status,
+        get_uri(&s.app, "/api/v1/datasets/nope/indexes/vector")
+            .await
+            .status,
         StatusCode::NOT_FOUND
     );
 }
@@ -1135,7 +1156,7 @@ async fn vector_index_endpoints() {
     ds.store.compact().unwrap();
     let get = |p: &str| Request::get(p.to_string()).body(Body::empty()).unwrap();
     let put = |name: &str, body: &str| {
-        Request::put(format!("/$/vector/ds/{name}"))
+        Request::put(format!("/api/v1/datasets/ds/indexes/vector/{name}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -1157,20 +1178,26 @@ async fn vector_index_endpoints() {
     assert_eq!(j["index"]["name"], "e");
     let task = j["task"]["id"].as_str().unwrap().to_string();
     for _ in 0..500 {
-        let t = send(&s.app, get(&format!("/$/tasks/{task}"))).await.json();
+        let t = send(&s.app, get(&format!("/api/v1/server/tasks/{task}")))
+            .await
+            .json();
         if t["state"] != "running" {
             assert_eq!(t["state"], "done", "{t}");
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let st = send(&s.app, get("/$/vector/ds/e")).await.json();
+    let st = send(&s.app, get("/api/v1/datasets/ds/indexes/vector/e"))
+        .await
+        .json();
     assert_eq!(st["state"], "ready", "{st}");
     assert_eq!(st["rows"], 300);
     assert_eq!(st["skipped"]["wrongDimension"], 1);
     assert_eq!(st["skipped"]["malformed"], 1);
     assert_eq!(st["hnsw"]["m"], 8);
-    let all = send(&s.app, get("/$/vector/ds")).await.json();
+    let all = send(&s.app, get("/api/v1/datasets/ds/indexes/vector"))
+        .await
+        .json();
     assert_eq!(all["indexes"][0]["name"], "e");
     // one index per predicate
     let r = send(&s.app, put("f", r#"{"predicate":"urn:emb","dimension":3}"#)).await;
@@ -1185,7 +1212,11 @@ async fn vector_index_endpoints() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let rc = send(&s.app, post("/$/vector/ds/e/recall?samples=50&k=5")).await;
+    let rc = send(
+        &s.app,
+        post("/api/v1/datasets/ds/indexes/vector/e/recall?samples=50&k=5"),
+    )
+    .await;
     assert_eq!(rc.status, StatusCode::OK, "{}", rc.text());
     assert!(
         rc.json()["recall"].as_f64().unwrap() >= 0.9,
@@ -1211,15 +1242,19 @@ async fn vector_index_endpoints() {
     let r = send(&s.app, get(&format!("/ds/sparql?query={}", enc(bad)))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert_eq!(
-        send(&s.app, post("/$/vector/ds/e/rebuild")).await.status,
+        send(&s.app, post("/api/v1/datasets/ds/indexes/vector/e/rebuild"))
+            .await
+            .status,
         StatusCode::ACCEPTED
     );
     assert_eq!(
-        send(&s.app, get("/$/vector/ds/nope")).await.status,
+        send(&s.app, get("/api/v1/datasets/ds/indexes/vector/nope"))
+            .await
+            .status,
         StatusCode::NOT_FOUND
     );
     let del = |n: &str| {
-        Request::delete(format!("/$/vector/ds/{n}"))
+        Request::delete(format!("/api/v1/datasets/ds/indexes/vector/{n}"))
             .body(Body::empty())
             .unwrap()
     };
@@ -1229,7 +1264,9 @@ async fn vector_index_endpoints() {
     );
     assert_eq!(send(&s.app, del("e")).await.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        send(&s.app, get("/$/vector/ds/e")).await.status,
+        send(&s.app, get("/api/v1/datasets/ds/indexes/vector/e"))
+            .await
+            .status,
         StatusCode::NOT_FOUND
     );
 }
@@ -1267,7 +1304,7 @@ async fn prefixes_can_be_set_read_and_removed() {
     );
     // the UI's listing sees it too
     assert_eq!(
-        get_json(&s.app, "/$/prefixes/ds").await["prefixes"]["zz"],
+        get_json(&s.app, "/api/v1/datasets/ds/settings/prefixes").await["prefixes"]["zz"],
         "http://zz.example/"
     );
     // invalid names and IRIs
@@ -1340,7 +1377,7 @@ async fn shacl_stored_shapes() {
     // no guard
     let r = shacl_form(&s.app, "?shapes=guard", "target=ex:bob").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let put = Request::put("/$/validation/ds")
+    let put = Request::put("/api/v1/datasets/ds/settings/validation")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({ "mode": "warn", "shapes": { "inline": PERSON_SHAPES } }).to_string(),

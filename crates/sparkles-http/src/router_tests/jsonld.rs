@@ -315,7 +315,7 @@ async fn the_budgets_of_the_request_hold_for_the_form() {
             assert_eq!(r.status, status, "{id}: {}", r.text());
             let r = get_accept(
                 &s.app,
-                &format!("/$/running/{id}"),
+                &format!("/api/v1/server/queries/{id}"),
                 Some("application/json"),
             )
             .await;

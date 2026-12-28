@@ -202,7 +202,13 @@ async fn configured_encrypted_server_create_policy_branch_restore_verify_gc_and_
     .unwrap_or_else(|_| panic!("scheduled policy was not admitted"));
     let policy = s.wait(&scheduled.id).await;
     assert_eq!(policy.state, "done", "{:?}", policy.message);
-    let (status, listing) = call(&s.app, "GET", "/$/repositories/enc/backups", Value::Null).await;
+    let (status, listing) = call(
+        &s.app,
+        "GET",
+        "/api/v1/server/backups/repositories/enc/backups",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{listing}");
     assert_eq!(listing["backups"].as_array().unwrap().len(), 3);
     let verify = s
@@ -222,7 +228,10 @@ async fn configured_encrypted_server_create_policy_branch_restore_verify_gc_and_
     assert_eq!(restore.state, "done", "{:?}", restore.message);
     assert_eq!(s.st.get("copy").unwrap().store.snapshot().len(), 2);
     let gc = s
-        .run("/$/repositories/enc/gc", json!({"dryRun":true}))
+        .run(
+            "/api/v1/server/backups/repositories/enc/gc",
+            json!({"dryRun":true}),
+        )
         .await;
     assert_eq!(gc.state, "done", "{:?}", gc.message);
     let marker: Value =
@@ -244,7 +253,13 @@ async fn configured_encrypted_server_create_policy_branch_restore_verify_gc_and_
     restarted.set_phase(sparkles_runtime::obs::Phase::Ready);
     let restarted = Arc::new(restarted);
     let app = router(restarted.clone());
-    let (status, listing) = call(&app, "GET", "/$/repositories/enc/backups", Value::Null).await;
+    let (status, listing) = call(
+        &app,
+        "GET",
+        "/api/v1/server/backups/repositories/enc/backups",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{listing}");
     assert_eq!(listing["backups"].as_array().unwrap().len(), 3);
     assert_eq!(
@@ -272,7 +287,13 @@ async fn unchanged_reload_resolves_changed_keys_preserves_uuid_and_redacts_diagn
     let err = s.b().open_repo("enc").await.unwrap_err();
     assert_eq!(err.code(), Code::WrongRepositoryKey);
     assert_eq!(s.b().registry.repos.read()["enc"].id, Some(id));
-    let (status, view) = call(&s.app, "GET", "/$/repositories/enc", Value::Null).await;
+    let (status, view) = call(
+        &s.app,
+        "GET",
+        "/api/v1/server/backups/repositories/enc",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{view}");
     let text = view.to_string();
     assert!(
@@ -924,7 +945,13 @@ async fn encrypted_post_open_backend_errors_are_static_in_admin_status_and_test_
             .await,
         refresh::Outcome::Failed("encrypted repository statistics are unavailable".into())
     );
-    let (status, view) = call(&s.app, "GET", "/$/repositories/enc", Value::Null).await;
+    let (status, view) = call(
+        &s.app,
+        "GET",
+        "/api/v1/server/backups/repositories/enc",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         view["status"]["error"],
@@ -937,7 +964,13 @@ async fn encrypted_post_open_backend_errors_are_static_in_admin_status_and_test_
     );
     fault.fail_list.store(false, Ordering::Relaxed);
     fault.fail_probe.store(true, Ordering::Relaxed);
-    let (status, report) = call(&s.app, "POST", "/$/repositories/enc/test", json!({})).await;
+    let (status, report) = call(
+        &s.app,
+        "POST",
+        "/api/v1/server/backups/repositories/enc/test",
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["ok"], false);
     assert_eq!(
@@ -971,7 +1004,13 @@ async fn plaintext_post_open_backend_errors_keep_existing_operator_diagnostics()
     );
     fault.fail_list.store(false, Ordering::Relaxed);
     fault.fail_probe.store(true, Ordering::Relaxed);
-    let (status, report) = call(&s.app, "POST", "/$/repositories/enc/test", json!({})).await;
+    let (status, report) = call(
+        &s.app,
+        "POST",
+        "/api/v1/server/backups/repositories/enc/test",
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["ok"], false);
     assert!(
@@ -989,10 +1028,16 @@ async fn identity_only_repository_is_listed_read_only_and_refused_as_a_policy_de
     let s = Fixture::new();
     let policy = |name: &str| json!({"name": name, "repository": "enc", "schedule": "30 2 * * *"});
     let readonly = |listing: &Value| listing["repositories"][0]["readonly"].clone();
-    let (status, listing) = call(&s.app, "GET", "/$/repositories", Value::Null).await;
+    let (status, listing) = call(
+        &s.app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{listing}");
     assert_eq!(readonly(&listing), false);
-    let uri = "/$/backup-policies";
+    let uri = "/api/v1/server/backups/policies";
     let (status, created) = call(&s.app, "POST", uri, policy("before")).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
 
@@ -1001,13 +1046,23 @@ async fn identity_only_repository_is_listed_read_only_and_refused_as_a_policy_de
         path: s.root.path().join("identity").to_str().unwrap().into(),
     };
     s.reload(Some(settings));
-    let (_, listing) = call(&s.app, "GET", "/$/repositories", Value::Null).await;
+    let (_, listing) = call(
+        &s.app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        Value::Null,
+    )
+    .await;
     assert_eq!(listing["repositories"][0]["name"], "enc");
     assert_eq!(readonly(&listing), true);
-    let run = "/$/backup-policies/nightly/run";
+    let run = "/api/v1/server/backups/policies/nightly/run";
     for (method, uri, body) in [
         ("POST", uri, policy("after")),
-        ("PUT", "/$/backup-policies/before", policy("before")),
+        (
+            "PUT",
+            "/api/v1/server/backups/policies/before",
+            policy("before"),
+        ),
         ("POST", run, Value::Null),
     ] {
         let (status, refused) = call(&s.app, method, uri, body).await;
@@ -1017,7 +1072,13 @@ async fn identity_only_repository_is_listed_read_only_and_refused_as_a_policy_de
 
     // A key makes the same repository writable again.
     s.reload(Some(s.settings()));
-    let (_, listing) = call(&s.app, "GET", "/$/repositories", Value::Null).await;
+    let (_, listing) = call(
+        &s.app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        Value::Null,
+    )
+    .await;
     assert_eq!(readonly(&listing), false);
     let (status, created) = call(&s.app, "POST", uri, policy("after")).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -1050,10 +1111,15 @@ async fn a_write_only_server_backs_up_and_answers_403_to_every_read() {
         )
         .await;
     assert_eq!(created.state, "done", "{:?}", created.message);
-    let gc = s.run("/$/repositories/enc/gc", json!({})).await;
+    let gc = s
+        .run("/api/v1/server/backups/repositories/enc/gc", json!({}))
+        .await;
     assert_eq!(gc.state, "done", "{:?}", gc.message);
     let verify = s
-        .run("/$/repositories/enc/verify", json!({"level":"exists"}))
+        .run(
+            "/api/v1/server/backups/repositories/enc/verify",
+            json!({"level":"exists"}),
+        )
         .await;
     assert_eq!(verify.state, "done", "{:?}", verify.message);
     for (uri, body) in [
@@ -1069,7 +1135,10 @@ async fn a_write_only_server_backs_up_and_answers_403_to_every_read() {
             "/api/v1/datasets/ds/backups/enc/sealed/verify",
             json!({"level":"restore"}),
         ),
-        ("/$/repositories/enc/verify", json!({"level":"data"})),
+        (
+            "/api/v1/server/backups/repositories/enc/verify",
+            json!({"level":"data"}),
+        ),
     ] {
         let (status, answer) = call(&s.app, "POST", uri, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {answer}");

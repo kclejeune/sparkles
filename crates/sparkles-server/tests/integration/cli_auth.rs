@@ -75,7 +75,7 @@ fn start() -> Server {
     );
     let url = format!("http://127.0.0.1:{port}");
     let t0 = Instant::now();
-    while reqwest::blocking::get(format!("{url}/$/ready"))
+    while reqwest::blocking::get(format!("{url}/api/v1/server/ready"))
         .map_or(true, |r| !r.status().is_success())
     {
         assert!(
@@ -95,7 +95,7 @@ fn start() -> Server {
 fn alice_session(url: &str) -> (String, String) {
     let c = reqwest::blocking::Client::new();
     let r = c
-        .post(format!("{url}/$/auth/login"))
+        .post(format!("{url}/api/v1/auth/login"))
         .header("content-type", "application/json")
         .body(r#"{"user":"alice","password":"alice-pw"}"#)
         .send()
@@ -104,7 +104,7 @@ fn alice_session(url: &str) -> (String, String) {
     let set = r.headers()["set-cookie"].to_str().unwrap();
     let cookie = set.split(';').next().unwrap().to_string();
     let who: serde_json::Value = serde_json::from_slice(
-        &c.get(format!("{url}/$/whoami"))
+        &c.get(format!("{url}/api/v1/auth/me"))
             .header("cookie", &cookie)
             .send()
             .unwrap()
@@ -118,7 +118,7 @@ fn alice_session(url: &str) -> (String, String) {
 fn approve_device(url: &str, code: &str) {
     let (cookie, csrf) = alice_session(url);
     let r = reqwest::blocking::Client::new()
-        .post(format!("{url}/$/auth/device/{code}/approve"))
+        .post(format!("{url}/api/v1/auth/device/{code}/approve"))
         .header("cookie", cookie)
         .header("x-sparkles-csrf", csrf)
         .header("content-type", "application/json")
@@ -444,7 +444,7 @@ fn device_login_status_tokens_and_logout() {
     assert!(lo.status.success(), "{}", stderr(&lo));
     assert!(!std::fs::read_to_string(&creds).unwrap().contains("spk_"));
     let r = reqwest::blocking::Client::new()
-        .get(format!("{}/$/whoami", s.url))
+        .get(format!("{}/api/v1/auth/me", s.url))
         .bearer_auth(&token)
         .send()
         .unwrap();
@@ -460,7 +460,7 @@ fn logout_revokes_the_saved_token_and_not_the_environments() {
     let http = reqwest::blocking::Client::new();
     let mint = |name: &str| {
         let r = http
-            .post(format!("{}/$/auth/tokens", s.url))
+            .post(format!("{}/api/v1/auth/tokens", s.url))
             .header("cookie", &cookie)
             .header("x-sparkles-csrf", &csrf)
             .header("content-type", "application/json")
@@ -491,7 +491,7 @@ fn logout_revokes_the_saved_token_and_not_the_environments() {
         .args(["auth", "logout"]));
     assert!(lo.status.success(), "{}", stderr(&lo));
     let status = |token: &str| {
-        http.get(format!("{}/$/whoami", s.url))
+        http.get(format!("{}/api/v1/auth/me", s.url))
             .bearer_auth(token)
             .send()
             .unwrap()
@@ -560,7 +560,7 @@ fn browser_login() {
         "name": "laptop",
     });
     let r = reqwest::blocking::Client::new()
-        .post(format!("{}/$/auth/cli/authorize", s.url))
+        .post(format!("{}/api/v1/auth/cli/authorize", s.url))
         .header("cookie", cookie)
         .header("x-sparkles-csrf", csrf)
         .header("content-type", "application/json")
@@ -643,7 +643,7 @@ fn mcp_bridge() {
     );
     let url = format!("http://127.0.0.1:{port}");
     let t0 = Instant::now();
-    while reqwest::blocking::get(format!("{url}/$/ready"))
+    while reqwest::blocking::get(format!("{url}/api/v1/server/ready"))
         .map_or(true, |r| !r.status().is_success())
     {
         assert!(

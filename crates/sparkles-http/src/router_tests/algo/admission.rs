@@ -124,7 +124,10 @@ async fn raw(s: &Fixture, path: &str, body: &str, token: Option<char>) -> Respon
 #[tokio::test]
 async fn body_aware_query_only_reads_rows_and_summary() {
     let s = fixture(&[], true, false);
-    for path in ["/$/algo/g/run", "/$/algo/g/run?summary=true"] {
+    for path in [
+        "/api/v1/datasets/g/algorithms/runs",
+        "/api/v1/datasets/g/algorithms/runs?summary=true",
+    ] {
         let r = send(&s.app, request(path, READ, Some('H'))).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert!(
@@ -147,10 +150,22 @@ async fn an_export_needs_the_query_endpoint() {
         ('I', StatusCode::FORBIDDEN),
         ('J', StatusCode::FORBIDDEN),
     ] {
-        let r = send(&s.app, request("/$/algo/g/export", EXPORT, Some(token))).await;
+        let r = send(
+            &s.app,
+            request("/api/v1/datasets/g/algorithms/export", EXPORT, Some(token)),
+        )
+        .await;
         assert_eq!(r.status, status, "{token} {}", r.text());
     }
-    let r = send(&s.app, request("/$/algo/other/export", EXPORT, Some('H'))).await;
+    let r = send(
+        &s.app,
+        request(
+            "/api/v1/datasets/other/algorithms/export",
+            EXPORT,
+            Some('H'),
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
@@ -158,11 +173,11 @@ async fn an_export_needs_the_query_endpoint() {
 #[tokio::test]
 async fn an_export_uses_the_query_limits() {
     let s = fixture(&["query=1/min"], false, true);
-    let first = raw(&s, "/$/algo/g/export", "{}", None).await;
+    let first = raw(&s, "/api/v1/datasets/g/algorithms/export", "{}", None).await;
     assert_eq!(first.status(), StatusCode::OK);
     assert!(first.headers().contains_key("ratelimit"));
     drop(first);
-    let r = raw(&s, "/$/algo/g/export", "{}", None).await;
+    let r = raw(&s, "/api/v1/datasets/g/algorithms/export", "{}", None).await;
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
@@ -172,7 +187,10 @@ async fn an_export_uses_the_export_size_limit() {
     let s = configured(&[], false, false, |st| {
         st.limits.max_export_bytes = Some(500);
     });
-    for path in ["/$/algo/g/export", "/$/algo/g/export?max-result-mb=8"] {
+    for path in [
+        "/api/v1/datasets/g/algorithms/export",
+        "/api/v1/datasets/g/algorithms/export?max-result-mb=8",
+    ] {
         let r = send(&s.app, request(path, "{}", None)).await;
         assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
         assert_eq!(r.json()["budget"], "result-bytes");
@@ -184,7 +202,11 @@ async fn an_export_uses_the_export_size_limit() {
 #[tokio::test]
 async fn body_aware_update_only_creates_task() {
     let s = fixture(&[], true, false);
-    let r = send(&s.app, request("/$/algo/g/run", WRITE, Some('I'))).await;
+    let r = send(
+        &s.app,
+        request("/api/v1/datasets/g/algorithms/runs", WRITE, Some('I')),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let id = r.json()["id"].as_str().unwrap().to_string();
     let task = super::super::tasks::wait_done(&s.state, &id).await;
@@ -195,7 +217,11 @@ async fn body_aware_update_only_creates_task() {
 #[tokio::test]
 async fn body_aware_info_cannot_run() {
     let s = fixture(&[], true, false);
-    let r = send(&s.app, request("/$/algo/g/run", READ, Some('J'))).await;
+    let r = send(
+        &s.app,
+        request("/api/v1/datasets/g/algorithms/runs", READ, Some('J')),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }
 
@@ -212,10 +238,18 @@ async fn body_aware_denied_mode_precedes_restore_disclosure() {
             "secret-restore-task",
         )
         .unwrap();
-    let r = send(&s.app, request("/$/algo/g/run", READ, Some('J'))).await;
+    let r = send(
+        &s.app,
+        request("/api/v1/datasets/g/algorithms/runs", READ, Some('J')),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert!(!r.text().contains("secret-restore-task"));
-    let r = send(&s.app, request("/$/algo/g/run", READ, Some('H'))).await;
+    let r = send(
+        &s.app,
+        request("/api/v1/datasets/g/algorithms/runs", READ, Some('H')),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     assert!(r.text().contains("secret-restore-task"));
 }
@@ -223,11 +257,17 @@ async fn body_aware_denied_mode_precedes_restore_disclosure() {
 #[tokio::test]
 async fn body_aware_query_rate_covers_rows_and_summary() {
     let s = fixture(&["query=1/min"], false, false);
-    let first = raw(&s, "/$/algo/g/run", READ, None).await;
+    let first = raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None).await;
     assert_eq!(first.status(), StatusCode::OK);
     assert!(first.headers().contains_key("ratelimit"));
     drop(first);
-    let r = raw(&s, "/$/algo/g/run?summary=true", READ, None).await;
+    let r = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?summary=true",
+        READ,
+        None,
+    )
+    .await;
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(r.headers().contains_key(header::RETRY_AFTER));
 }
@@ -235,13 +275,27 @@ async fn body_aware_query_rate_covers_rows_and_summary() {
 #[tokio::test]
 async fn body_aware_query_body_retains_concurrency() {
     let s = fixture(&["query=concurrency=1"], false, false);
-    let first = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
+    let first = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=auto",
+        READ,
+        None,
+    )
+    .await;
     assert_eq!(first.status(), StatusCode::OK);
-    let busy = raw(&s, "/$/algo/g/run?summary=true", READ, None).await;
+    let busy = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?summary=true",
+        READ,
+        None,
+    )
+    .await;
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     drop(first);
     assert_eq!(
-        raw(&s, "/$/algo/g/run", READ, None).await.status(),
+        raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+            .await
+            .status(),
         StatusCode::OK
     );
 }
@@ -249,21 +303,39 @@ async fn body_aware_query_body_retains_concurrency() {
 // Finding-validation regressions originally failing on a0101f50.
 async fn finding_json_error_keeps_raw_body(authenticated: bool, token: Option<char>) {
     let s = fixture(&["query=concurrency=1"], authenticated, false);
-    let first = raw(&s, "/$/algo/g/run?execution=bad", READ, token).await;
+    let first = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=bad",
+        READ,
+        token,
+    )
+    .await;
     assert_eq!(first.status(), StatusCode::BAD_REQUEST);
     let id = first.headers()["x-request-id"].to_str().unwrap().to_owned();
     assert_eq!(first.headers()["x-content-type-options"], "nosniff");
     let (parts, body) = first.into_parts();
     drop(parts);
     // Hold the raw unread Body after dropping all Response Parts/extensions.
-    let busy = raw(&s, "/$/algo/g/run?execution=auto", READ, token).await;
+    let busy = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=auto",
+        READ,
+        token,
+    )
+    .await;
     let held_status = busy.status();
     drop(busy);
     let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
     let error: J = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(error["requestId"], id);
     assert!(error["error"].as_str().unwrap().contains("execution"));
-    let after_eof = raw(&s, "/$/algo/g/run?execution=auto", READ, token).await;
+    let after_eof = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=auto",
+        READ,
+        token,
+    )
+    .await;
     let released_status = after_eof.status();
     drop(after_eof);
     assert_eq!(released_status, StatusCode::OK);
@@ -288,15 +360,33 @@ async fn finding_json_error_body_holds_query_with_auth() {
 #[tokio::test]
 async fn finding_success_raw_body_control() {
     let s = fixture(&["query=concurrency=1"], false, false);
-    let first = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
+    let first = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=auto",
+        READ,
+        None,
+    )
+    .await;
     assert_eq!(first.status(), StatusCode::OK);
     let (parts, body) = first.into_parts();
     drop(parts);
-    let busy = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
+    let busy = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=auto",
+        READ,
+        None,
+    )
+    .await;
     let held_status = busy.status();
     drop(busy);
     drop(body);
-    let released = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
+    let released = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=auto",
+        READ,
+        None,
+    )
+    .await;
     let released_status = released.status();
     drop(released);
     assert_eq!(held_status, StatusCode::SERVICE_UNAVAILABLE);
@@ -314,13 +404,13 @@ async fn finding_update_error_keeps_raw_body(authenticated: bool, token: Option<
             "owned-restore",
         )
         .unwrap();
-    let first = raw(&s, "/$/algo/g/run", WRITE, token).await;
+    let first = raw(&s, "/api/v1/datasets/g/algorithms/runs", WRITE, token).await;
     assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
     let (parts, body) = first.into_parts();
     let id = parts.headers["x-request-id"].to_str().unwrap().to_owned();
     assert_eq!(parts.headers[header::RETRY_AFTER], "5");
     drop(parts);
-    let busy = raw(&s, "/$/algo/g/run", WRITE, token).await;
+    let busy = raw(&s, "/api/v1/datasets/g/algorithms/runs", WRITE, token).await;
     let busy_json: J = serde_json::from_slice(
         &axum::body::to_bytes(busy.into_body(), 1 << 20)
             .await
@@ -331,7 +421,7 @@ async fn finding_update_error_keeps_raw_body(authenticated: bool, token: Option<
         serde_json::from_slice(&axum::body::to_bytes(body, 1 << 20).await.unwrap()).unwrap();
     assert_eq!(first_json["code"], "dataset-restoring");
     assert_eq!(first_json["requestId"], id);
-    let after = raw(&s, "/$/algo/g/run", WRITE, token).await;
+    let after = raw(&s, "/api/v1/datasets/g/algorithms/runs", WRITE, token).await;
     let after_json: J = serde_json::from_slice(
         &axum::body::to_bytes(after.into_body(), 1 << 20)
             .await
@@ -364,7 +454,7 @@ const FINDING_TURTLE: &str = "<urn:report> <urn:result> <urn:rejected> .\n";
 fn finding_error_adapter(s: &Fixture, inner_formatter: bool) -> Router {
     let app = Router::new()
         .route(
-            "/$/algo/{ds}/run",
+            "/api/v1/datasets/{ds}/algorithms/runs",
             axum::routing::post(|| async {
                 crate::err_body(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -397,7 +487,7 @@ async fn finding_adapter_keeps_body(authenticated: bool, token: Option<char>, tu
     let s = fixture(&["query=concurrency=1"], authenticated, false);
     // No inner formatter isolates the real outer auth add_request_id path.
     let app = finding_error_adapter(&s, turtle);
-    let mut req = request("/$/algo/g/run", READ, token);
+    let mut req = request("/api/v1/datasets/g/algorithms/runs", READ, token);
     if turtle {
         req.headers_mut()
             .insert(header::ACCEPT, "text/turtle".parse().unwrap());
@@ -417,7 +507,7 @@ async fn finding_adapter_keeps_body(authenticated: bool, token: Option<char>, tu
     drop(parts);
     let busy = app
         .clone()
-        .oneshot(request("/$/algo/g/run", READ, token))
+        .oneshot(request("/api/v1/datasets/g/algorithms/runs", READ, token))
         .await
         .unwrap();
     let held_status = busy.status();
@@ -432,7 +522,7 @@ async fn finding_adapter_keeps_body(authenticated: bool, token: Option<char>, tu
         );
     }
     let released = app
-        .oneshot(request("/$/algo/g/run", READ, token))
+        .oneshot(request("/api/v1/datasets/g/algorithms/runs", READ, token))
         .await
         .unwrap();
     let released_status = released.status();
@@ -465,7 +555,13 @@ async fn finding_outer_auth_json_formatter_body_holds() {
 #[tokio::test]
 async fn finding_busy_error_does_not_spend_rate_token() {
     let s = fixture(&["query=1/min,burst=2,concurrency=1"], false, false);
-    let first = raw(&s, "/$/algo/g/run?execution=bad", READ, None).await;
+    let first = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=bad",
+        READ,
+        None,
+    )
+    .await;
     assert_eq!(first.status(), StatusCode::BAD_REQUEST);
     assert!(
         first.headers()["ratelimit-policy"]
@@ -474,11 +570,23 @@ async fn finding_busy_error_does_not_spend_rate_token() {
             .contains("query")
     );
     let body = first.into_body();
-    let busy = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
+    let busy = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=auto",
+        READ,
+        None,
+    )
+    .await;
     let held_status = busy.status();
     drop(busy);
     drop(body);
-    let released = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
+    let released = raw(
+        &s,
+        "/api/v1/datasets/g/algorithms/runs?execution=auto",
+        READ,
+        None,
+    )
+    .await;
     let released_status = released.status();
     drop(released);
     assert_eq!(held_status, StatusCode::SERVICE_UNAVAILABLE);
@@ -506,7 +614,11 @@ async fn body_aware_parse_grant_restore_lookup_order_and_denials() {
     use crate::algo::probe::Probe;
     let s = fixture(&[], true, false);
     let p = Probe::default();
-    let r = send(&s.app, probed("/$/algo/g/run", READ, Some('H'), &p)).await;
+    let r = send(
+        &s.app,
+        probed("/api/v1/datasets/g/algorithms/runs", READ, Some('H'), &p),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
         *p.events.lock(),
@@ -577,7 +689,12 @@ async fn body_aware_parse_grant_restore_lookup_order_and_denials() {
         let p = Probe::default();
         let r = send(
             &s.app,
-            probed(&format!("/$/algo/{name}/run"), body, token, &p),
+            probed(
+                &format!("/api/v1/datasets/{name}/algorithms/runs"),
+                body,
+                token,
+                &p,
+            ),
         )
         .await;
         assert_eq!(r.status, status, "{}", r.text());
@@ -586,17 +703,32 @@ async fn body_aware_parse_grant_restore_lookup_order_and_denials() {
     }
     // Exact POST only. Projection policy stays Info for reads and Admin for writes.
     for method in ["GET", "PUT", "DELETE", "PATCH"] {
-        let mut req = request("/$/algo/g/run", READ, Some('H'));
+        let mut req = request("/api/v1/datasets/g/algorithms/runs", READ, Some('H'));
         *req.method_mut() = method.parse().unwrap();
         assert_eq!(send(&s.app, req).await.status, StatusCode::FORBIDDEN);
     }
     for (method, path, token, status) in [
-        ("GET", "/$/algo/g/projections", 'J', StatusCode::OK),
-        ("GET", "/$/algo/g/projections", 'H', StatusCode::FORBIDDEN),
-        ("PUT", "/$/algo/g/projections/p", 'I', StatusCode::FORBIDDEN),
+        (
+            "GET",
+            "/api/v1/datasets/g/algorithms/projections",
+            'J',
+            StatusCode::OK,
+        ),
+        (
+            "GET",
+            "/api/v1/datasets/g/algorithms/projections",
+            'H',
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "PUT",
+            "/api/v1/datasets/g/algorithms/projections/p",
+            'I',
+            StatusCode::FORBIDDEN,
+        ),
         (
             "DELETE",
-            "/$/algo/g/projections/p",
+            "/api/v1/datasets/g/algorithms/projections/p",
             'I',
             StatusCode::FORBIDDEN,
         ),
@@ -608,7 +740,11 @@ async fn body_aware_parse_grant_restore_lookup_order_and_denials() {
     assert_eq!(
         send(
             &s.app,
-            request("/$/algo/g/run?branch=main", READ, Some('H'))
+            request(
+                "/api/v1/datasets/g/algorithms/runs?branch=main",
+                READ,
+                Some('H')
+            )
         )
         .await
         .status,
@@ -618,7 +754,12 @@ async fn body_aware_parse_grant_restore_lookup_order_and_denials() {
     assert_eq!(
         send(
             &s.app,
-            probed("/$/algo/g/run?branch=other", READ, Some('H'), &p)
+            probed(
+                "/api/v1/datasets/g/algorithms/runs?branch=other",
+                READ,
+                Some('H'),
+                &p
+            )
         )
         .await
         .status,
@@ -638,9 +779,16 @@ async fn body_aware_admin_is_not_charged_and_update_has_its_own_rate() {
         false,
         false,
     );
-    let r = send(&s.app, json_req("PUT", "/$/algo/g/projections/p", "{}")).await;
+    let r = send(
+        &s.app,
+        json_req("PUT", "/api/v1/datasets/g/algorithms/projections/p", "{}"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    for path in ["/$/algo/g/run", "/$/algo/g/run?summary=true"] {
+    for path in [
+        "/api/v1/datasets/g/algorithms/runs",
+        "/api/v1/datasets/g/algorithms/runs?summary=true",
+    ] {
         let r = raw(&s, path, READ, None).await;
         assert_eq!(r.status(), StatusCode::OK);
         assert!(
@@ -651,10 +799,16 @@ async fn body_aware_admin_is_not_charged_and_update_has_its_own_rate() {
         );
     }
     assert_eq!(
-        raw(&s, "/$/algo/g/run", READ, None).await.status(),
+        raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+            .await
+            .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    let r = send(&s.app, request("/$/algo/g/run", WRITE, None)).await;
+    let r = send(
+        &s.app,
+        request("/api/v1/datasets/g/algorithms/runs", WRITE, None),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let id = r.json()["id"].as_str().unwrap().to_string();
     assert_eq!(
@@ -663,7 +817,9 @@ async fn body_aware_admin_is_not_charged_and_update_has_its_own_rate() {
     );
     let before = s.state.tasks.lock().len();
     assert_eq!(
-        raw(&s, "/$/algo/other/run", WRITE, None).await.status(),
+        raw(&s, "/api/v1/datasets/other/algorithms/runs", WRITE, None)
+            .await
+            .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(s.state.tasks.lock().len(), before);
@@ -682,8 +838,12 @@ async fn body_aware_read_only_writes_refuse_before_restore_or_task() {
             "not-for-readonly",
         )
         .unwrap();
-    let r = send(&s.app, probed("/$/algo/g/run", WRITE, None, &p)).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = send(
+        &s.app,
+        probed("/api/v1/datasets/g/algorithms/runs", WRITE, None, &p),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert_eq!(*p.events.lock(), ["pre-grant", "parse", "grant"]);
     assert!(!r.text().contains("not-for-readonly"));
     assert!(s.state.tasks.lock().is_empty());
@@ -703,7 +863,7 @@ async fn body_aware_caps_and_compression_preserve_request_parts() {
         out.finish().unwrap()
     };
     let p = Probe::default();
-    let mut req = probed("/$/algo/g/run", READ, None, &p);
+    let mut req = probed("/api/v1/datasets/g/algorithms/runs", READ, None, &p);
     *req.body_mut() = Body::from(gzip(READ.as_bytes()));
     req.headers_mut()
         .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
@@ -726,7 +886,7 @@ async fn body_aware_caps_and_compression_preserve_request_parts() {
     );
     for compressed in [false, true] {
         let p = Probe::default();
-        let mut req = probed("/$/algo/g/run", READ, None, &p);
+        let mut req = probed("/api/v1/datasets/g/algorithms/runs", READ, None, &p);
         *req.body_mut() = Body::from(if compressed {
             gzip(&[b' '; 200])
         } else {
@@ -745,7 +905,7 @@ async fn body_aware_caps_and_compression_preserve_request_parts() {
         );
     }
     let p = Probe::default();
-    let mut req = probed("/$/algo/g/run", READ, None, &p);
+    let mut req = probed("/api/v1/datasets/g/algorithms/runs", READ, None, &p);
     *req.body_mut() = Body::from_stream(futures_util::stream::iter([
         Ok::<_, std::io::Error>(vec![b' '; 80]),
         Ok(vec![b' '; 80]),
@@ -755,7 +915,7 @@ async fn body_aware_caps_and_compression_preserve_request_parts() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(*p.events.lock(), ["pre-grant"]);
-    let mut req = request("/$/algo/g/run", "invalid gzip", None);
+    let mut req = request("/api/v1/datasets/g/algorithms/runs", "invalid gzip", None);
     req.headers_mut()
         .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
     assert_eq!(send(&s.app, req).await.status, StatusCode::BAD_REQUEST);
@@ -763,7 +923,7 @@ async fn body_aware_caps_and_compression_preserve_request_parts() {
         st.limits.max_admin_body_bytes = Some(512);
         st.limits.max_decompressed_bytes = Some(32);
     });
-    let mut req = request("/$/algo/g/run", READ, None);
+    let mut req = request("/api/v1/datasets/g/algorithms/runs", READ, None);
     *req.body_mut() = Body::from(gzip(READ.as_bytes()));
     req.headers_mut()
         .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
@@ -785,7 +945,7 @@ async fn body_aware_query_blocking_share_survives_disconnect_all_modes() {
             ..Default::default()
         };
         let req = probed(
-            &format!("/$/algo/g/run?execution={mode}"),
+            &format!("/api/v1/datasets/g/algorithms/runs?execution={mode}"),
             READ,
             None,
             &probe,
@@ -797,7 +957,7 @@ async fn body_aware_query_blocking_share_survives_disconnect_all_modes() {
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
             .unwrap();
-        let busy = raw(&s, "/$/algo/g/run", READ, None).await;
+        let busy = raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None).await;
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
         running.0.as_ref().unwrap().abort();
         assert!(running.0.take().unwrap().await.unwrap_err().is_cancelled());
@@ -810,7 +970,9 @@ async fn body_aware_query_blocking_share_survives_disconnect_all_modes() {
                 .load(std::sync::atomic::Ordering::Relaxed)
         );
         assert_eq!(
-            raw(&s, "/$/algo/g/run", READ, None).await.status(),
+            raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+                .await
+                .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         gate.release();
@@ -819,12 +981,14 @@ async fn body_aware_query_blocking_share_survives_disconnect_all_modes() {
             .unwrap();
         assert!(!gate.timed_out.load(std::sync::atomic::Ordering::Relaxed));
         drop(release);
-        let next = raw(&s, "/$/algo/g/run", READ, None).await;
+        let next = raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None).await;
         assert_eq!(next.status(), StatusCode::OK);
         drop(next);
         // Busy attempts did not consume the second token.
         assert_eq!(
-            raw(&s, "/$/algo/g/run", READ, None).await.status(),
+            raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+                .await
+                .status(),
             StatusCode::TOO_MANY_REQUESTS
         );
     }
@@ -844,7 +1008,7 @@ async fn body_aware_stream_producer_share_survives_dropped_body() {
         let first = tokio::time::timeout(
             Duration::from_secs(5),
             s.app.clone().oneshot(probed(
-                &format!("/$/algo/g/run?execution={mode}"),
+                &format!("/api/v1/datasets/g/algorithms/runs?execution={mode}"),
                 READ,
                 None,
                 &probe,
@@ -858,7 +1022,9 @@ async fn body_aware_stream_producer_share_survives_dropped_body() {
             .await
             .unwrap();
         assert_eq!(
-            raw(&s, "/$/algo/g/run", READ, None).await.status(),
+            raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+                .await
+                .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         drop(first);
@@ -871,7 +1037,9 @@ async fn body_aware_stream_producer_share_survives_dropped_body() {
                 .load(std::sync::atomic::Ordering::Relaxed)
         );
         assert_eq!(
-            raw(&s, "/$/algo/g/run", READ, None).await.status(),
+            raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+                .await
+                .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         gate.release();
@@ -881,7 +1049,9 @@ async fn body_aware_stream_producer_share_survives_dropped_body() {
         assert!(!gate.timed_out.load(std::sync::atomic::Ordering::Relaxed));
         drop(release);
         assert_eq!(
-            raw(&s, "/$/algo/g/run", READ, None).await.status(),
+            raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+                .await
+                .status(),
             StatusCode::OK
         );
     }
@@ -898,14 +1068,21 @@ async fn body_aware_anonymous_and_error_headers_keep_outer_auth() {
         |_| {},
     );
     assert_eq!(
-        raw(&s, "/$/algo/g/run", READ, None).await.status(),
+        raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+            .await
+            .status(),
         StatusCode::OK
     );
     let p = crate::algo::probe::Probe::default();
     let response = s
         .app
         .clone()
-        .oneshot(probed("/$/algo/g/run", WRITE, None, &p))
+        .oneshot(probed(
+            "/api/v1/datasets/g/algorithms/runs",
+            WRITE,
+            None,
+            &p,
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -922,7 +1099,10 @@ async fn body_aware_anonymous_and_error_headers_keep_outer_auth() {
     assert_eq!(serde_json::from_slice::<J>(&body).unwrap()["requestId"], id);
     assert_eq!(*p.events.lock(), ["pre-grant", "parse", "grant"]);
     assert!(s.state.tasks.lock().is_empty());
-    for path in ["/$/algo/other/run", "/$/algo/missing/run"] {
+    for path in [
+        "/api/v1/datasets/other/algorithms/runs",
+        "/api/v1/datasets/missing/algorithms/runs",
+    ] {
         assert_eq!(
             raw(&s, path, READ, None).await.status(),
             StatusCode::UNAUTHORIZED
@@ -930,7 +1110,10 @@ async fn body_aware_anonymous_and_error_headers_keep_outer_auth() {
     }
     // Read-only refusal still does not disclose a hidden dataset to an authenticated reader.
     let s = fixture(&[], true, true);
-    for path in ["/$/algo/other/run", "/$/algo/missing/run"] {
+    for path in [
+        "/api/v1/datasets/other/algorithms/runs",
+        "/api/v1/datasets/missing/algorithms/runs",
+    ] {
         assert_eq!(
             raw(&s, path, WRITE, Some('H')).await.status(),
             StatusCode::NOT_FOUND
@@ -942,8 +1125,8 @@ async fn body_aware_anonymous_and_error_headers_keep_outer_auth() {
 #[tokio::test]
 async fn body_aware_principal_and_client_keys_survive_preparation() {
     let s = fixture(&["query=client-concurrency=1"], true, false);
-    let first = raw(&s, "/$/algo/g/run", READ, Some('H')).await;
-    let mut same_principal = request("/$/algo/g/run", READ, Some('H'));
+    let first = raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, Some('H')).await;
+    let mut same_principal = request("/api/v1/datasets/g/algorithms/runs", READ, Some('H'));
     same_principal
         .extensions_mut()
         .insert(axum::extract::ConnectInfo(
@@ -959,21 +1142,27 @@ async fn body_aware_principal_and_client_keys_survive_preparation() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
-        raw(&s, "/$/algo/g/run", READ, Some('M')).await.status(),
+        raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, Some('M'))
+            .await
+            .status(),
         StatusCode::OK
     );
     drop(first);
     assert_eq!(
-        raw(&s, "/$/algo/g/run", READ, Some('H')).await.status(),
+        raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, Some('H'))
+            .await
+            .status(),
         StatusCode::OK
     );
     let s = fixture(&["query=client-concurrency=1"], false, false);
-    let first = raw(&s, "/$/algo/g/run", READ, None).await;
+    let first = raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None).await;
     assert_eq!(
-        raw(&s, "/$/algo/g/run", READ, None).await.status(),
+        raw(&s, "/api/v1/datasets/g/algorithms/runs", READ, None)
+            .await
+            .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let mut other_client = request("/$/algo/g/run", READ, None);
+    let mut other_client = request("/api/v1/datasets/g/algorithms/runs", READ, None);
     other_client
         .extensions_mut()
         .insert(axum::extract::ConnectInfo(
@@ -994,7 +1183,7 @@ async fn body_aware_session_csrf_and_origin_precede_parsing() {
     let login = auth::call(
         &s.app,
         "POST",
-        "/$/auth/login",
+        "/api/v1/auth/login",
         &[
             ("content-type", "application/json"),
             ("origin", "http://localhost:3030"),
@@ -1004,7 +1193,7 @@ async fn body_aware_session_csrf_and_origin_precede_parsing() {
     .await;
     assert_eq!(login.status, StatusCode::NO_CONTENT, "{}", login.text());
     let cookie = login.cookie("sparkles_session").unwrap();
-    let who = auth::call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = auth::call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     let csrf = who["csrfToken"].as_str().unwrap();
@@ -1014,7 +1203,7 @@ async fn body_aware_session_csrf_and_origin_precede_parsing() {
         ("http://localhost:3030", Some(csrf), StatusCode::OK),
     ] {
         let p = crate::algo::probe::Probe::default();
-        let mut req = probed("/$/algo/wiki/run", READ, None, &p);
+        let mut req = probed("/api/v1/datasets/wiki/algorithms/runs", READ, None, &p);
         req.headers_mut()
             .insert(header::COOKIE, cookie.parse().unwrap());
         req.headers_mut()
@@ -1055,7 +1244,7 @@ async fn body_aware_query_and_update_views_preserve_graph_and_triple_limits() {
     let ds = s.state.get("g").unwrap();
     ds.store.load(&[Source::from_bytes(b"<http://ex/visible> { <http://ex/allowed-a> <http://ex/p> <http://ex/allowed-b> . <http://ex/protected-a> <http://ex/hidden> <http://ex/protected-b> . } <http://ex/secret> { <http://ex/secret-a> <http://ex/p> <http://ex/secret-b> . }".to_vec(), oxrdfio::RdfFormat::TriG, None)]).unwrap();
     let body = r#"{"algorithm":"pageRank","projection":{"predicates":["http://ex/p","http://ex/hidden"]}}"#;
-    let path = "/$/algo/g/run?default-graph-uri=http%3A%2F%2Fex%2Fvisible&default-graph-uri=http%3A%2F%2Fex%2Fsecret";
+    let path = "/api/v1/datasets/g/algorithms/runs?default-graph-uri=http%3A%2F%2Fex%2Fvisible&default-graph-uri=http%3A%2F%2Fex%2Fsecret";
     let r = send(&s.app, request(path, body, Some('V'))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let mut nodes: Vec<String> = r.json()["results"]["bindings"]
@@ -1120,7 +1309,7 @@ async fn body_aware_update_permit_is_http_body_not_background_task() {
     let s = fixture(&["update=concurrency=1"], false, false);
     let (blocker, gate, release) = blocked_task(&s).await;
     let _cleanup = TaskCleanup(s.state.clone());
-    let first = raw(&s, "/$/algo/g/run", WRITE, None).await;
+    let first = raw(&s, "/api/v1/datasets/g/algorithms/runs", WRITE, None).await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
     let id = s.state.active_task(crate::algo::TASK, "g").unwrap();
     assert_eq!(
@@ -1135,7 +1324,9 @@ async fn body_aware_update_permit_is_http_body_not_background_task() {
     );
     let before = s.state.tasks.lock().len();
     assert_eq!(
-        raw(&s, "/$/algo/other/run", WRITE, None).await.status(),
+        raw(&s, "/api/v1/datasets/other/algorithms/runs", WRITE, None)
+            .await
+            .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(s.state.tasks.lock().len(), before);
@@ -1145,10 +1336,12 @@ async fn body_aware_update_permit_is_http_body_not_background_task() {
         .unwrap();
     assert_eq!(serde_json::from_slice::<J>(&body).unwrap()["id"], id);
     assert_eq!(
-        raw(&s, "/$/algo/g/run", WRITE, None).await.status(),
+        raw(&s, "/api/v1/datasets/g/algorithms/runs", WRITE, None)
+            .await
+            .status(),
         StatusCode::CONFLICT
     );
-    let second = raw(&s, "/$/algo/other/run", WRITE, None).await;
+    let second = raw(&s, "/api/v1/datasets/other/algorithms/runs", WRITE, None).await;
     assert_eq!(second.status(), StatusCode::ACCEPTED);
     let other = s.state.active_task(crate::algo::TASK, "other").unwrap();
     drop(second);
@@ -1165,7 +1358,11 @@ async fn body_aware_update_permit_is_http_body_not_background_task() {
             .state,
         task_state::DONE
     );
-    let r = send(&s.app, request("/$/algo/g/run", WRITE, None)).await;
+    let r = send(
+        &s.app,
+        request("/api/v1/datasets/g/algorithms/runs", WRITE, None),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let id = r.json()["id"].as_str().unwrap().to_string();
     assert_eq!(
@@ -1190,7 +1387,11 @@ async fn body_aware_queue_full_refuses_before_new_task_id() {
     }
     let p = crate::algo::probe::Probe::default();
     let before = s.state.tasks.lock().len();
-    let r = send(&s.app, probed("/$/algo/g/run", WRITE, None, &p)).await;
+    let r = send(
+        &s.app,
+        probed("/api/v1/datasets/g/algorithms/runs", WRITE, None, &p),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     assert_eq!(
         *p.events.lock(),
@@ -1251,7 +1452,7 @@ async fn only_a_server_administrator_sees_the_projection_cache() {
     );
     let s = policy_fixture(&[], true, false, &admin, |_| {});
     for (token, cache) in [('J', false), ('A', true)] {
-        let mut req = request("/$/algo/g/projections", "", Some(token));
+        let mut req = request("/api/v1/datasets/g/algorithms/projections", "", Some(token));
         *req.method_mut() = axum::http::Method::GET;
         let r = send(&s.app, req).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());

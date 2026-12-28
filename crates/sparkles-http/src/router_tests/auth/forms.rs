@@ -121,7 +121,13 @@ async fn server() -> AuthServer {
     let r = update_as(&s.app, "ppl", &b("fadmin"), DATA).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let cfg = json!({ "mode": "warn", "shapes": { "inline": SHAPES } }).to_string();
-    let r = put_json_user(&s.app, "fadmin", "/$/validation/ppl", &cfg).await;
+    let r = put_json_user(
+        &s.app,
+        "fadmin",
+        "/api/v1/datasets/ppl/settings/validation",
+        &cfg,
+    )
+    .await;
     assert!(r.status.is_success(), "{}", r.text());
     s
 }
@@ -129,7 +135,10 @@ async fn server() -> AuthServer {
 async fn model(app: &Router, user: &str) -> J {
     let r = get_as(
         app,
-        &format!("/$/forms/ppl?focus={}", enc(&format!("{EX}alice"))),
+        &format!(
+            "/api/v1/datasets/ppl/forms?focus={}",
+            enc(&format!("{EX}alice"))
+        ),
         Some(&b(user)),
     )
     .await;
@@ -159,7 +168,7 @@ async fn post(app: &Router, user: &str, route: &str, body: &J) -> R {
     post_json_user(
         app,
         user,
-        &format!("/$/forms/ppl/{route}"),
+        &format!("/api/v1/datasets/ppl/forms/{route}"),
         &body.to_string(),
     )
     .await
@@ -287,7 +296,7 @@ async fn a_writer_of_some_branches_saves_with_the_branch_in_the_body() {
     let r = call(
         &s.app,
         "POST",
-        "/$/branches/ppl",
+        "/api/v1/datasets/ppl/branches",
         &[
             ("authorization", &b("fadmin")),
             ("content-type", "application/json"),
@@ -324,7 +333,7 @@ async fn reviewed_forms_check_unscoped_heads_and_scoped_skos_grants() {
     let writer = b("fgraph");
     let old = get_as(
         &s.app,
-        "/$/forms/ppl?focus=http://example.org/alice",
+        "/api/v1/datasets/ppl/forms?focus=http://example.org/alice",
         Some(&writer),
     )
     .await
@@ -332,7 +341,7 @@ async fn reviewed_forms_check_unscoped_heads_and_scoped_skos_grants() {
     let r = update_as(&s.app, "ppl", &b("fadmin"), r#"PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
         INSERT DATA { <urn:c> a skos:Concept . GRAPH <urn:hidden> { <urn:c> a skos:Concept ; skos:note "secret" } }"#).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let url = "/$/forms/ppl?focus=urn:c&shapes=skos&graph=";
+    let url = "/api/v1/datasets/ppl/forms?focus=urn:c&shapes=skos&graph=";
     let model = get_as(&s.app, &format!("{url}default"), Some(&writer)).await;
     assert_eq!(model.status, StatusCode::OK, "{}", model.text());
     assert!(!model.text().contains("secret"));
@@ -342,7 +351,7 @@ async fn reviewed_forms_check_unscoped_heads_and_scoped_skos_grants() {
         "changes":[{"field":id,"add":[{"type":"literal","value":"visible"}]}],"expect":{id:[]}})
     .to_string();
     for op in ["check", "save"] {
-        let uri = format!("/$/forms/ppl/{op}");
+        let uri = format!("/api/v1/datasets/ppl/forms/{op}");
         for (etag, change, status) in [
             (
                 &old,

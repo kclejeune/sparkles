@@ -161,7 +161,7 @@ impl Rag {
             .json(
                 "tadmin",
                 "POST",
-                &format!("/$/graphrag/rag/{what}"),
+                &format!("/api/v1/datasets/rag/ai/graphrag/{what}"),
                 Some(json!({ "confirm": true })),
             )
             .await;
@@ -178,7 +178,7 @@ impl Rag {
             .json(
                 user,
                 "GET",
-                &format!("/$/graphrag/rag/communities?config={config}"),
+                &format!("/api/v1/datasets/rag/ai/graphrag/communities?config={config}"),
                 None,
             )
             .await;
@@ -212,10 +212,14 @@ async fn audiences_read_only_their_own_reports() {
     assert_eq!((ext.len(), int.len()), (1, 2));
     assert!(int.iter().all(|c| c["iri"] != ext[0]["iri"]));
 
-    let st = f.json("tint", "GET", "/$/graphrag/rag", None).await;
+    let st = f
+        .json("tint", "GET", "/api/v1/datasets/rag/ai/graphrag", None)
+        .await;
     assert_eq!(st["configuration"]["name"], "external", "{st}");
     assert_eq!(st["configurations"].as_array().unwrap().len(), 2, "{st}");
-    let st = f.json("tpub", "GET", "/$/graphrag/rag", None).await;
+    let st = f
+        .json("tpub", "GET", "/api/v1/datasets/rag/ai/graphrag", None)
+        .await;
     assert_eq!(st["available"], true, "{st}");
     let names: Vec<&str> = st["configurations"]
         .as_array()
@@ -321,7 +325,9 @@ async fn a_hidden_default_is_not_replaced() {
     f.configure(configurations("internal")).await;
     f.run("build").await;
     f.run("build?config=external").await;
-    let st = f.json("tpub", "GET", "/$/graphrag/rag", None).await;
+    let st = f
+        .json("tpub", "GET", "/api/v1/datasets/rag/ai/graphrag", None)
+        .await;
     assert_eq!(st["available"], false, "{st}");
     assert_eq!(
         (&st["reportsGraph"], &st["enabled"]),
@@ -329,7 +335,12 @@ async fn a_hidden_default_is_not_replaced() {
     );
     assert!(st.get("configuration").is_none(), "{st}");
     let v = f
-        .json("tpub", "GET", "/$/graphrag/rag/communities", None)
+        .json(
+            "tpub",
+            "GET",
+            "/api/v1/datasets/rag/ai/graphrag/communities",
+            None,
+        )
         .await;
     assert_eq!(v, json!({ "available": false, "communities": [] }));
     assert_eq!(f.communities("tpub", "external").await.len(), 1);
@@ -343,7 +354,7 @@ async fn a_hidden_default_is_not_replaced() {
                 .req(
                     user,
                     "POST",
-                    &format!("/$/graphrag/rag/{route}?config=external"),
+                    &format!("/api/v1/datasets/rag/ai/graphrag/{route}?config=external"),
                     Some(json!({})),
                 )
                 .await;
@@ -351,7 +362,12 @@ async fn a_hidden_default_is_not_replaced() {
         }
     }
     let (s, t) = f
-        .req("tadmin", "GET", "/$/graphrag/rag?config=nosuch", None)
+        .req(
+            "tadmin",
+            "GET",
+            "/api/v1/datasets/rag/ai/graphrag?config=nosuch",
+            None,
+        )
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{t}");
     assert!(t.contains("unknown-configuration"), "{t}");
@@ -371,7 +387,7 @@ async fn review_histories_stay_apart() {
     let review = |q: &'static str, body: Value| {
         let f = &f;
         async move {
-            let path = format!("/$/graphrag/rag/review{q}");
+            let path = format!("/api/v1/datasets/rag/ai/graphrag/review{q}");
             f.req("twrite", "POST", &path, Some(body)).await
         }
     };
@@ -393,10 +409,17 @@ async fn review_histories_stay_apart() {
     let counts = |v: &Value| {
         ["unreviewed", "reviewed", "rejected"].map(|s| v["reports"][s].as_u64().unwrap())
     };
-    let st = f.json("tadmin", "GET", "/$/graphrag/rag", None).await;
+    let st = f
+        .json("tadmin", "GET", "/api/v1/datasets/rag/ai/graphrag", None)
+        .await;
     assert_eq!(counts(&st), [0, 1, 0], "{st}");
     let st = f
-        .json("tadmin", "GET", "/$/graphrag/rag?config=internal", None)
+        .json(
+            "tadmin",
+            "GET",
+            "/api/v1/datasets/rag/ai/graphrag?config=internal",
+            None,
+        )
         .await;
     assert_eq!(counts(&st), [1, 0, 1], "{st}");
     let now = f.communities("tadmin", "external").await;
@@ -429,20 +452,32 @@ async fn a_migration_keeps_reports_state_and_charges() {
     assert_eq!(version("graphrag.json"), Some(1));
     assert_eq!(version("graphrag/state.json"), Some(3));
     assert_eq!(version("graphrag/ledger.json"), Some(1));
-    let before = f.json("tadmin", "GET", "/$/graphrag/rag", None).await;
+    let before = f
+        .json("tadmin", "GET", "/api/v1/datasets/rag/ai/graphrag", None)
+        .await;
     for k in ["configuration", "configurations"] {
         assert!(before.get(k).is_none(), "{before}");
     }
     assert!(before["budget"].get("configuration").is_none(), "{before}");
     // the single form reads as the configuration `default`
     let named = f
-        .json("tadmin", "GET", "/$/graphrag/rag?config=default", None)
+        .json(
+            "tadmin",
+            "GET",
+            "/api/v1/datasets/rag/ai/graphrag?config=default",
+            None,
+        )
         .await;
     assert_eq!(named["reports"], before["reports"]);
 
     let state = std::fs::read(db.join("graphrag/state.json")).unwrap();
     let m = f
-        .json("tadmin", "POST", "/$/graphrag/rag/migrate", Some(json!({})))
+        .json(
+            "tadmin",
+            "POST",
+            "/api/v1/datasets/rag/ai/graphrag/migrate",
+            Some(json!({})),
+        )
         .await;
     assert_eq!(m["migrated"], true, "{m}");
     assert_eq!(m["configurations"][0]["name"], "default", "{m}");
@@ -451,7 +486,9 @@ async fn a_migration_keeps_reports_state_and_charges() {
         std::fs::read(db.join("graphrag/state.json")).unwrap(),
         state
     );
-    let after = f.json("tadmin", "GET", "/$/graphrag/rag", None).await;
+    let after = f
+        .json("tadmin", "GET", "/api/v1/datasets/rag/ai/graphrag", None)
+        .await;
     for k in ["reports", "levels", "lastBuild", "reportsGraph"] {
         assert_eq!(after[k], before[k], "{k}: {after}");
     }
@@ -465,7 +502,12 @@ async fn a_migration_keeps_reports_state_and_charges() {
     assert_eq!((t.state.as_str(), sent.len()), ("done", 0), "{t:?}");
     assert_eq!(version("graphrag/state.json"), Some(4));
     let m = f
-        .json("tadmin", "POST", "/$/graphrag/rag/migrate", Some(json!({})))
+        .json(
+            "tadmin",
+            "POST",
+            "/api/v1/datasets/rag/ai/graphrag/migrate",
+            Some(json!({})),
+        )
         .await;
     assert_eq!(m["migrated"], false, "{m}");
 
@@ -535,8 +577,13 @@ async fn a_withheld_overview_follows_the_coverage_of_its_own_graph() {
         let ask = |user: &'static str, body: Value| {
             let f = &f;
             async move {
-                f.json(user, "POST", "/$/graph/rag/groups", Some(body))
-                    .await
+                f.json(
+                    user,
+                    "POST",
+                    "/api/v1/datasets/rag/graph/groups",
+                    Some(body),
+                )
+                .await
             }
         };
         write(format!("COPY <{own}> TO <{KEPT}>"));

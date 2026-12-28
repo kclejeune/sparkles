@@ -1,6 +1,6 @@
 //! Per-dataset files of spec C18 Phase 1: the memory settings of §8.8 in
-//! `<db>/memory.json` (`GET`, `PUT /$/memory/{ds}`), and the suggested examples in
-//! `<db>/query-suggestions.json` (`GET`, `POST`, `DELETE /$/queries/{ds}/suggestions`).
+//! `<db>/memory.json` (`GET`, `PUT /api/v1/datasets/{ds}/settings/memory`), and the suggested examples in
+//! `<db>/query-suggestions.json` (`GET`, `POST`, `DELETE /api/v1/datasets/{ds}/query-suggestions`).
 //!
 //! An in-memory dataset keeps both in the process ([`Volatile`]). Both files are small
 //! JSON documents written atomically, and both are changed only through these routes.
@@ -844,21 +844,12 @@ pub fn check_review_transfer(
 }
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/$/memory/{ds}", get(get_memory))
-        .route(
-            "/$/queries/{ds}/suggestions",
-            get(list_suggestions)
-                .post(suggest)
-                .delete(delete_suggestion),
-        )
-}
-
-async fn get_memory(State(st): St, Path(name): Path<String>) -> ApiResult<Json<Value>> {
-    let ds = dataset(&st, &name)?;
-    Ok(Json(
-        serde_json::to_value(memory_settings(&st, &ds)).unwrap_or_default(),
-    ))
+    Router::new().route(
+        "/api/v1/datasets/{ds}/query-suggestions",
+        get(list_suggestions)
+            .post(suggest)
+            .delete(delete_suggestion),
+    )
 }
 
 /// One suggested example.

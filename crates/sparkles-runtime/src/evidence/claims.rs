@@ -1,4 +1,4 @@
-//! `POST /{ds}/claims` (spec C25 §5 and §7): authenticated claim proposals.
+//! `POST /api/v1/datasets/{ds}/claims` (spec C25 §5 and §7): authenticated claim proposals.
 //!
 //! The body is one batch of source revisions, renditions, passages, evidence
 //! references, claim occurrences, evidence links and assessments, with `dryRun`,
@@ -9,7 +9,7 @@
 //! Authorization: `write` on `{ds}` (or the branch) through the update endpoint (the
 //! route table in `auth/routes.rs`), update grants on every graph the batch writes,
 //! and read access to every record and stored fact it references, decided as `POST
-//! /{ds}/claims/resolve` decides it. A reference the caller cannot read answers as a
+//! /api/v1/datasets/{ds}/claims/resolve` decides it. A reference the caller cannot read answers as a
 //! missing one. The caller's credential and the access policy are checked again right
 //! before the commit publishes, under the authority registry's fence, so a revocation
 //! is ordered before that check or after the commit.
@@ -562,7 +562,7 @@ pub fn record_json(r: &sparkles::evidence::ProposedRecord) -> J {
     wire::record_json(r)
 }
 
-/// The caller's authority and drift fence, for a proposal made outside `POST /{ds}/claims`.
+/// The caller's authority and drift fence, for a proposal made outside `POST /api/v1/datasets/{ds}/claims`.
 pub fn caller_fence(
     st: Arc<AppState>,
     main: &crate::state::Dataset,
@@ -573,7 +573,7 @@ pub fn caller_fence(
 }
 
 /// Propose `input` on `logical`, a branch of `main` or `main` itself, as `p`, reading
-/// references with `p`'s query view as `POST /{ds}/claims` does. A claims ingestion
+/// references with `p`'s query view as `POST /api/v1/datasets/{ds}/claims` does. A claims ingestion
 /// publishes its batch and its source registration this way.
 #[cfg(feature = "mcp")]
 pub fn propose_ingested(
@@ -605,7 +605,7 @@ pub fn propose_ingested(
     )?)
 }
 
-/// `POST /{ds}/claims`: propose one batch. `200` with the operation and its records,
+/// `POST /api/v1/datasets/{ds}/claims`: propose one batch. `200` with the operation and its records,
 /// committed, replayed or previewed. `400` for a malformed or inconsistent batch, `409`
 /// for `head-changed`, `idempotency-conflict`, `immutable-record-conflict`,
 /// `hold-conflict` and `unsupported-profile`, `422` for the reference outcomes
@@ -630,7 +630,7 @@ pub(super) fn propose_now(
     execution: super::Execution,
 ) -> ApiResult<J> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     if bytes.len() > MAX_CLAIMS_BYTES {
         return Err(err(

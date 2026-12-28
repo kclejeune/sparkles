@@ -113,7 +113,7 @@ impl Level {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ServerPerm {
-    /// `GET /$/metrics`, the full dataset list of `/$/ready`
+    /// `GET /$/metrics`, the full dataset list of `/api/v1/server/ready`
     Metrics,
     /// outbound HTTP from queries and updates (`SERVICE`, `LOAD <http…>`)
     Federate,
@@ -176,7 +176,7 @@ fn branch_covered(patterns: &Option<Vec<String>>, branch: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Endpoint {
-    /// SPARQL queries, explain, `/{ds}/text`, `/{ds}/geo`, the MCP query tools
+    /// SPARQL queries, explain, `/api/v1/datasets/{ds}/search/text`, `/api/v1/datasets/{ds}/search/geo`, the MCP query tools
     Query,
     /// SPARQL Update, the MCP update tool
     Update,
@@ -192,11 +192,11 @@ pub enum Endpoint {
     Patch,
     /// every other route that reads (or, for prefixes, writes) the dataset's description
     Info,
-    /// GraphQL queries (`/{ds}/graphql`); a `query` grant covers it
+    /// GraphQL queries (`/api/v1/datasets/{ds}/graphql`); a `query` grant covers it
     Graphql,
-    /// creating, changing and deleting branches (`/$/branches/{ds}/…`)
+    /// creating, changing and deleting branches (`/api/v1/datasets/{ds}/branches/…`)
     Branches,
-    /// merges and merge previews (`/$/merge/{ds}`)
+    /// merges and merge previews (`/api/v1/datasets/{ds}/merge`)
     Merge,
     /// replication stream, captures, settings and status (`/api/v1/datasets/{ds}/replication/…`, spec F10 §4.8)
     Replication,
@@ -842,7 +842,7 @@ pub struct Principal {
     /// the branch the request chose: dataset names without one are checked on it
     pub branch: Option<Arc<str>>,
     /// graph IRIs or `*` patterns hidden from this principal's reads on top of its
-    /// grants (`reviewedOnly` of `POST /{ds}/ask` hides agent memory)
+    /// grants (`reviewedOnly` of `POST /api/v1/datasets/{ds}/ai/asks` hides agent memory)
     hidden: Option<Arc<[String]>>,
     reviewed_only: bool,
     /// the disclosure guard of reports graphs (spec C22 §6); without one, no guarded

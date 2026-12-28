@@ -85,7 +85,7 @@ pub struct AskOptions {
     pub about_iri: Option<String>,
     pub dataset: String,
     pub question: String,
-    /// the ask's id, reported in `usage` (`POST /{ds}/ask` gives one)
+    /// the ask's id, reported in `usage` (`POST /api/v1/datasets/{ds}/ai/asks` gives one)
     pub id: Option<String>,
     /// pairs forced for some roles (`--pair`): the role's list is that pair alone
     pub pairs: Vec<(Role, Pair)>,

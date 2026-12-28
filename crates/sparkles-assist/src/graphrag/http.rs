@@ -1,16 +1,16 @@
 //! The GraphRAG routes (spec C22 §2.2, §2.3, §6.4).
 //!
-//! - `POST /$/graphrag/{ds}/build` and `POST /$/graphrag/{ds}/refresh` start a run as a
+//! - `POST /api/v1/datasets/{ds}/ai/graphrag/build` and `POST /api/v1/datasets/{ds}/ai/graphrag/refresh` start a run as a
 //!   task in `/$/tasks`. Without `"confirm": true` the run waits for
-//!   `POST /$/graphrag/{ds}/confirm`.
-//! - `GET /$/graphrag/{ds}` reports the state.
-//! - `GET /$/graphrag/{ds}/communities` lists the communities, and
-//!   `GET /$/graphrag/{ds}/community?iri=` shows one with its report.
-//! - `POST /$/graphrag/{ds}/memberships` answers which communities hold the listed nodes,
+//!   `POST /api/v1/datasets/{ds}/ai/graphrag/confirm`.
+//! - `GET /api/v1/datasets/{ds}/ai/graphrag` reports the state.
+//! - `GET /api/v1/datasets/{ds}/ai/graphrag/communities` lists the communities, and
+//!   `GET /api/v1/datasets/{ds}/ai/graphrag/community?iri=` shows one with its report.
+//! - `POST /api/v1/datasets/{ds}/ai/graphrag/memberships` answers which communities hold the listed nodes,
 //!   for the community colour lens of the graph canvas (spec U10 §2.3).
-//! - `POST /$/graphrag/{ds}/review` sets a report's status, or replaces its title and
+//! - `POST /api/v1/datasets/{ds}/ai/graphrag/review` sets a report's status, or replaces its title and
 //!   summary with a person's edit.
-//! - `POST /$/graphrag/{ds}/migrate` turns the single form of the settings into named
+//! - `POST /api/v1/datasets/{ds}/ai/graphrag/migrate` turns the single form of the settings into named
 //!   configurations (spec C22b).
 //!
 //! Every route but the last takes `?config=NAME` for one of the dataset's report
@@ -43,15 +43,36 @@ use std::sync::Arc;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/graphrag/{ds}", get(get_status))
-        .route("/$/graphrag/{ds}/build", post(post_build))
-        .route("/$/graphrag/{ds}/refresh", post(post_refresh))
-        .route("/$/graphrag/{ds}/confirm", post(post_confirm))
-        .route("/$/graphrag/{ds}/communities", get(get_communities))
-        .route("/$/graphrag/{ds}/community", get(get_community))
-        .route("/$/graphrag/{ds}/memberships", post(post_memberships))
-        .route("/$/graphrag/{ds}/review", post(post_review))
-        .route("/$/graphrag/{ds}/migrate", post(post_migrate))
+        .route("/api/v1/datasets/{ds}/ai/graphrag", get(get_status))
+        .route("/api/v1/datasets/{ds}/ai/graphrag/build", post(post_build))
+        .route(
+            "/api/v1/datasets/{ds}/ai/graphrag/refresh",
+            post(post_refresh),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/graphrag/confirm",
+            post(post_confirm),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/graphrag/communities",
+            get(get_communities),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/graphrag/community",
+            get(get_community),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/graphrag/memberships",
+            post(post_memberships),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/graphrag/review",
+            post(post_review),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/graphrag/migrate",
+            post(post_migrate),
+        )
 }
 
 fn bad(m: impl Into<String>) -> crate::http::ApiError {
@@ -292,7 +313,7 @@ async fn start(
     mode: Mode,
 ) -> ApiResult<Response> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     if !p.can(&name, Level::Admin) {
         return Err(err(StatusCode::FORBIDDEN, "dataset admin required"));
@@ -323,7 +344,7 @@ async fn start(
             ),
         )
     })?;
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(sparkles_runtime::http::tasks_ctx::accepted(task))
 }
 
 #[derive(Default, Deserialize)]
@@ -380,7 +401,7 @@ fn check_migration_declarations(cur: &crate::settings::Resolved) -> ApiResult<()
     Ok(())
 }
 
-/// `POST /$/graphrag/{ds}/migrate`: write the dataset's single form as the named form
+/// `POST /api/v1/datasets/{ds}/ai/graphrag/migrate`: write the dataset's single form as the named form
 /// with one configuration, `default`, which keeps its identity, its build state, its
 /// reports graph and the day's charges (spec C22b §5). It replaces one settings file, so
 /// an interruption leaves either form whole. It calls no model.
@@ -390,7 +411,7 @@ async fn post_migrate(
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Response> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     if !p.can(&name, Level::Admin) {
         return Err(err(StatusCode::FORBIDDEN, "dataset admin required"));
@@ -782,7 +803,7 @@ struct MembershipsRequest {
     level: Option<u64>,
 }
 
-/// `POST /$/graphrag/{ds}/memberships`: the communities of the reports graph that hold
+/// `POST /api/v1/datasets/{ds}/ai/graphrag/memberships`: the communities of the reports graph that hold
 /// each listed node, at one level or at every level, with each community's member count
 /// and report title. Read on main only and through the caller's view, under the coverage
 /// rule of §6.3, so a caller for whom the graph is not proven gets `available: false`.
@@ -1022,7 +1043,7 @@ async fn post_review(
     AdminBody(b): AdminBody,
 ) -> ApiResult<Response> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     if !p.can(&name, Level::Write) {
         return Err(err(

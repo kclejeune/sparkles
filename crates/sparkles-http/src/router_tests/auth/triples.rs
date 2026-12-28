@@ -124,7 +124,7 @@ async fn graph_store_reads_and_explain_follow_the_protections() {
     // explain: no estimates from the statistics of every triple
     let r = get(
         format!(
-            "/hr/explain?query={}",
+            "/api/v1/datasets/hr/sparql/plan?query={}",
             enc("SELECT * { ?s <http://ex/salary> ?o }")
         ),
         "tstaff",
@@ -153,7 +153,7 @@ async fn graph_store_reads_and_explain_follow_the_protections() {
             v
         };
         assert_eq!(
-            hits(get("/hr/text?q=fox".into(), "tadmin").await),
+            hits(get("/api/v1/datasets/hr/search/text?q=fox".into(), "tadmin").await),
             [
                 "http://ex/alice",
                 "http://ex/bob",
@@ -162,7 +162,7 @@ async fn graph_store_reads_and_explain_follow_the_protections() {
             ]
         );
         assert_eq!(
-            hits(get("/hr/text?q=fox".into(), "tcarol").await),
+            hits(get("/api/v1/datasets/hr/search/text?q=fox".into(), "tcarol").await),
             ["http://ex/alice", "http://ex/d1"]
         );
     }
@@ -252,7 +252,11 @@ async fn routes_listings_and_whoami() {
         async move { call(&app, "GET", u, &[("authorization", &b(user))], "").await }
     };
     // routes that report on every triple refuse a protected caller
-    for u in ["/$/stats/hr", "/$/text/hr", "/$/history/hr"] {
+    for u in [
+        "/$/stats/hr",
+        "/api/v1/datasets/hr/indexes/text",
+        "/api/v1/datasets/hr/settings/retention",
+    ] {
         let r = get(u, "tstaff").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{u}: {}", r.text());
         assert_ne!(get(u, "tadmin").await.status, StatusCode::FORBIDDEN, "{u}");
@@ -277,18 +281,18 @@ async fn routes_listings_and_whoami() {
     let r = get("/$/datasets/hr", "tadmin").await.json();
     assert_eq!(r["quads"], 15, "{r}");
     // whoami says that triples are protected, never which
-    let w = get("/$/whoami", "tstaff").await.json();
+    let w = get("/api/v1/auth/me", "tstaff").await.json();
     assert_eq!(w["restricted"]["hr"]["triples"], true, "{w}");
     assert_eq!(w["restricted"]["hr"]["graphs"], false, "{w}");
     assert!(!w.to_string().contains("salar"), "{w}");
-    let w = get("/$/whoami", "tadmin").await.json();
+    let w = get("/api/v1/auth/me", "tadmin").await.json();
     assert!(w["restricted"].get("hr").is_none(), "{w}");
     // schema reports and drafted shapes count the visible triples
-    let r = get("/$/schema/hr", "tstaff").await;
+    let r = get("/api/v1/datasets/hr/schema", "tstaff").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["totals"]["triples"], 3, "{}", r.text());
     assert!(!r.text().contains("salary"));
-    let r = get("/$/schema/hr/shapes", "tstaff").await;
+    let r = get("/api/v1/datasets/hr/schema/shapes", "tstaff").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(
         !r.text().contains("salary") && !r.text().contains("Patient"),
@@ -313,7 +317,7 @@ async fn diffs_and_the_change_feed() {
         async move { call(&app, "GET", u, &[("authorization", &b(user))], "").await }
     };
     // alice became a patient: for staff her name disappears, eve's appears
-    let d = get("/hr/diff?quads=true", "tstaff").await;
+    let d = get("/api/v1/datasets/hr/diff?quads=true", "tstaff").await;
     assert_eq!(d.status, StatusCode::OK, "{}", d.text());
     let d = d.json();
     assert_eq!(d["added"], 1, "{d}");
@@ -321,10 +325,12 @@ async fn diffs_and_the_change_feed() {
     let t = d.to_string();
     assert!(t.contains("Eve") && !t.contains("Patient"), "{d}");
     // the feed would need the view at every commit
-    let r = get("/hr/changes?after=1", "tstaff").await;
+    let r = get("/api/v1/datasets/hr/change-feed?after=1", "tstaff").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(
-        get("/hr/changes?after=1", "tadmin").await.status,
+        get("/api/v1/datasets/hr/change-feed?after=1", "tadmin")
+            .await
+            .status,
         StatusCode::OK
     );
 }
@@ -351,7 +357,7 @@ async fn stored_queries_run_on_the_protected_view() {
             call(
                 &app,
                 "GET",
-                "/hr/queries/pay",
+                "/api/v1/datasets/hr/stored-queries/pay/run",
                 &[("authorization", &b(user)), ("accept", "text/csv")],
                 "",
             )
@@ -424,7 +430,7 @@ async fn diff_etags_differ_between_lifted_and_kept_protections() {
     let first = call(
         &s.app,
         "GET",
-        "/hr/diff",
+        "/api/v1/datasets/hr/diff",
         &[("authorization", &b("thr"))],
         "",
     )
@@ -434,7 +440,7 @@ async fn diff_etags_differ_between_lifted_and_kept_protections() {
         first.header("sparkles-diff-from"),
         first.header("sparkles-diff-to"),
     );
-    let url = format!("/hr/diff?from={from}&to={to}&quads=true");
+    let url = format!("/api/v1/datasets/hr/diff?from={from}&to={to}&quads=true");
     let hr = call(&s.app, "GET", &url, &[("authorization", &b("thr"))], "").await;
     assert_eq!(hr.status, StatusCode::OK, "{}", hr.text());
     assert!(hr.text().contains("salary"), "{}", hr.text());
@@ -483,13 +489,13 @@ async fn grouped_diffs_keep_the_protections() {
         let app = s.app.clone();
         async move { call(&app, "GET", u, &[("authorization", &b(user))], "").await }
     };
-    let r = get("/hr/diff?group=class", "tstaff").await;
+    let r = get("/api/v1/datasets/hr/diff?group=class", "tstaff").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let t = r.text();
     assert!(!t.contains("Patient") && !t.contains("salary"), "{t}");
     let d = r.json();
     // the same counts as the plain diff under the same view
-    let plain = get("/hr/diff", "tstaff").await.json();
+    let plain = get("/api/v1/datasets/hr/diff", "tstaff").await.json();
     assert_eq!(d["added"], plain["added"], "{d} {plain}");
     assert_eq!(d["removed"], plain["removed"], "{d} {plain}");
     // bob, an in-patient, is hidden: eve's link to him is not grouped by his class
@@ -502,7 +508,7 @@ async fn grouped_diffs_keep_the_protections() {
         );
     }
     // a doctor reads patients, and their classes
-    let r = get("/hr/diff?group=class", "tdoc").await;
+    let r = get("/api/v1/datasets/hr/diff?group=class", "tdoc").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("http://ex/Patient"), "{}", r.text());
 }
@@ -520,7 +526,7 @@ async fn demand_reasoning_reads_the_protected_view() {
     let r = call(
         &s.app,
         "POST",
-        "/$/reason/hr",
+        "/api/v1/datasets/hr/reasoning",
         &[
             ("authorization", &b("tadmin")),
             ("content-type", "application/json"),

@@ -206,7 +206,7 @@ pub fn effective_with(
 }
 
 /// The effective prefixes of a dataset, the well-known ones included
-/// (`GET /$/prefixes/{ds}`).
+/// (`GET /api/v1/datasets/{ds}/settings/prefixes`).
 pub fn effective(st: &AppState, ds: &Dataset) -> BTreeMap<String, String> {
     effective_with(&st.settings.declared(), ds, true)
 }

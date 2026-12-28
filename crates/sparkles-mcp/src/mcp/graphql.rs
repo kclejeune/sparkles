@@ -1,6 +1,6 @@
 //! `graphql_query`: a read-only GraphQL query against a dataset's GraphQL API (C03). The
 //! tool is listed only while a dataset the caller may query through GraphQL has a mapping
-//! schema installed. A call runs like `GET /{ds}/graphql` for the caller: with its graph
+//! schema installed. A call runs like `GET /api/v1/datasets/{ds}/graphql` for the caller: with its graph
 //! view, the protections of triples, the budgets of MCP calls, and no mutations. Without
 //! `query` the tool returns the API schema (SDL) to write queries against. A stored
 //! GraphQL query runs the same way through its own tool ([`super::stored`]), whose

@@ -1439,10 +1439,10 @@ fn offline_disaster_recovery() {
     assert_eq!(r["identity"], "new");
 
     let server = Server::start(&data);
-    let info = server.get("/$/datasets/ds");
+    let info = server.get("/api/v1/datasets/ds");
     assert_eq!(info["head"].as_u64(), Some(b2_seq), "{info}");
     assert_eq!(info["quads"].as_u64(), Some(2), "{info}");
-    assert!(server.get("/$/datasets/db")["id"].is_string());
+    assert!(server.get("/api/v1/datasets/db")["id"].is_string());
 
     // while it runs: its data directory and its databases are refused
     let o = expect(
@@ -2301,7 +2301,7 @@ impl Server {
             port,
         };
         let t0 = Instant::now();
-        while s.try_get("/$/ready").is_none() {
+        while s.try_get("/api/v1/server/ready").is_none() {
             assert!(
                 t0.elapsed() < Duration::from_secs(30),
                 "server did not start"
@@ -3003,7 +3003,7 @@ fn remote_commands_wait_for_tasks_and_restore_the_server_offline() {
     let client = reqwest::blocking::Client::new();
     for repo in ["src", "dst"] {
         let response = client
-            .post(format!("{url}/$/repositories"))
+            .post(format!("{url}/api/v1/server/backups/repositories"))
             .header("content-type", "application/json")
             .body(serde_json::json!({"name":repo,"type":"fs","path":h.join(repo)}).to_string())
             .send()
@@ -3412,7 +3412,7 @@ fn check_paused_startup(whole: bool) {
     };
     {
         let server = start();
-        let status = server.get("/$/datasets/wiki");
+        let status = server.get("/api/v1/datasets/wiki");
         let files = status["restoredFrom"]["quarantined"].as_array().unwrap();
         for (file, contents) in configs {
             assert!(!restored.join(file).exists(), "activated {file}");
@@ -3424,12 +3424,16 @@ fn check_paused_startup(whole: bool) {
             !whole
         );
         let index = server.get("/$/vector/wiki/names");
+        let index = server.get("/api/v1/datasets/wiki/indexes/vector/names");
         if !index["embedding"].is_null() {
             wait_for_request();
         }
         assert_eq!(mock.state().requests, 0);
         assert!(index["embedding"].is_null(), "{index}");
-        assert_eq!(server.get("/$/vector/wiki/plain")["predicate"], "urn:other");
+        assert_eq!(
+            server.get("/api/v1/datasets/wiki/indexes/vector/plain")["predicate"],
+            "urn:other"
+        );
     }
     assert_eq!(mock.state().requests, 0);
     assert!(!out.join("models.json").exists());
@@ -3534,7 +3538,7 @@ fn restored_server_rotates_secrets_from_a_retired_key() {
     fs::create_dir_all(data.join("secrets")).unwrap();
     fs::write(data.join("secrets/gw"), "old-value").unwrap();
     let start = |path: &Path| Server::start_with(path, &["--secrets-key", &source]);
-    let old = start(&data).get("/$/server/secrets")["activeKeyId"].clone();
+    let old = start(&data).get("/api/v1/server/secrets")["activeKeyId"].clone();
     expect(h, &["repo", "add", "src", "--path", s(&h.join("repo"))], 0);
     expect(
         h,
@@ -3568,12 +3572,12 @@ fn restored_server_rotates_secrets_from_a_retired_key() {
     write_ring(serde_json::json!([primary, retired]));
     {
         let server = start(&restored);
-        let status = server.get("/$/server/secrets");
+        let status = server.get("/api/v1/server/secrets");
         assert_eq!(status["ringKeyIds"][1], old);
         assert_eq!(status["staleKeyCount"], 1);
         let response = reqwest::blocking::Client::new()
             .post(format!(
-                "http://127.0.0.1:{}/$/server/secrets/rotate",
+                "http://127.0.0.1:{}/api/v1/server/secrets/rotate",
                 server.port
             ))
             .send()
@@ -3582,7 +3586,7 @@ fn restored_server_rotates_secrets_from_a_retired_key() {
     }
     write_ring(serde_json::json!([primary]));
     assert_eq!(
-        start(&restored).get("/$/server/secrets")["staleKeyCount"],
+        start(&restored).get("/api/v1/server/secrets")["staleKeyCount"],
         0
     );
 }

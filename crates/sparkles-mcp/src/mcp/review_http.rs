@@ -1,14 +1,14 @@
 //! The review routes of C18 §7.10, §8.9 and §10: the inbox, the review of one branch,
 //! the reviewer's actions, and the ingest profiles.
 //!
-//! - `GET /$/memory/{ds}/inbox` lists unreviewed session facts with their signals and
+//! - `GET /api/v1/datasets/{ds}/memory/inbox` lists unreviewed session facts with their signals and
 //!   the open review branches.
-//! - `GET /$/memory/{ds}/review/{name}` lists what a branch proposes and retracts,
+//! - `GET /api/v1/datasets/{ds}/memory/review/{name}` lists what a branch proposes and retracts,
 //!   its new entities and the text of the sources it cites.
-//! - `POST /$/memory/{ds}/promote`, `/reject`, `/relink` and `/edit` are **Promote
+//! - `POST /api/v1/datasets/{ds}/memory/promote`, `/reject`, `/relink` and `/edit` are **Promote
 //!   selected**, **Reject**, **Use existing** and **Edit value**.
-//! - `GET /$/ingest/{ds}/profiles`, `PUT /$/ingest/{ds}/settings` and `GET`, `PUT` and
-//!   `DELETE /$/ingest/{ds}/profiles/{name}` keep the ingest settings of §7.4.
+//! - `GET /api/v1/datasets/{ds}/ai/ingestions/profiles`, `PUT /api/v1/datasets/{ds}/ai/ingestions/settings` and `GET`, `PUT` and
+//!   `DELETE /api/v1/datasets/{ds}/ai/ingestions/profiles/{name}` keep the ingest settings of §7.4.
 //!
 //! The memory routes need `read` on the dataset. Each action writes through
 //! `assert_facts` or the guard as the request's principal, so the grants on the graphs
@@ -33,15 +33,18 @@ use std::time::Instant;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/memory/{ds}/inbox", get(inbox))
-        .route("/$/memory/{ds}/review/{name}", get(review))
-        .route("/$/memory/{ds}/promote", post(promote))
-        .route("/$/memory/{ds}/reject", post(reject))
-        .route("/$/memory/{ds}/relink", post(relink))
-        .route("/$/memory/{ds}/edit", post(edit))
-        .route("/$/ingest/{ds}/profiles", get(list_profiles))
+        .route("/api/v1/datasets/{ds}/memory/inbox", get(inbox))
+        .route("/api/v1/datasets/{ds}/memory/review/{name}", get(review))
+        .route("/api/v1/datasets/{ds}/memory/promote", post(promote))
+        .route("/api/v1/datasets/{ds}/memory/reject", post(reject))
+        .route("/api/v1/datasets/{ds}/memory/relink", post(relink))
+        .route("/api/v1/datasets/{ds}/memory/edit", post(edit))
         .route(
-            "/$/ingest/{ds}/profiles/{name}",
+            "/api/v1/datasets/{ds}/ai/ingestions/profiles",
+            get(list_profiles),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/ingestions/profiles/{name}",
             get(get_profile).put(put_profile).delete(delete_profile),
         )
 }
@@ -66,7 +69,7 @@ async fn run(
         ));
     }
     if write && st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     if args.contains_key("dataset") {
         return Err(err_code(
@@ -315,7 +318,7 @@ async fn put_profile(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<Value>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = main_dataset(&st, &name)?;
     profile_name(&profile)?;
@@ -348,7 +351,7 @@ async fn delete_profile(
     Path((name, profile)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = main_dataset(&st, &name)?;
     profile_name(&profile)?;

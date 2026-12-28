@@ -1,4 +1,4 @@
-//! `POST /{ds}/ask`, `/$/assistant/{ds}`, `/$/asks/{ds}` and `GET /$/models/usage`
+//! `POST /api/v1/datasets/{ds}/ai/asks`, `/api/v1/datasets/{ds}/settings/assistant`, `/api/v1/datasets/{ds}/ai/asks` and `GET /api/v1/server/models/usage`
 //! against mock providers (C18 A12, A14, A15, A19, A22, A28, A34, A40 to A42).
 
 use super::tests::{ORG, draft, is_summary};
@@ -160,7 +160,7 @@ fn events(text: &str) -> Vec<(String, Value)> {
 }
 
 async fn ask_sse(app: &Router, body: Value) -> Vec<(String, Value)> {
-    let r = Request::post("/org/ask")
+    let r = Request::post("/api/v1/datasets/org/ai/asks")
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
         .body(Body::from(body.to_string()))
@@ -171,7 +171,7 @@ async fn ask_sse(app: &Router, body: Value) -> Vec<(String, Value)> {
 }
 
 pub(super) async fn ask_json(app: &Router, body: Value) -> (StatusCode, Value) {
-    let r = Request::post("/org/ask")
+    let r = Request::post("/api/v1/datasets/org/ai/asks")
         .header("content-type", "application/json")
         .header("accept", "application/json")
         .body(Body::from(body.to_string()))
@@ -265,7 +265,7 @@ async fn a12_schema_only_streams_without_a_summary() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let (s, status_body) = send(
         &app,
-        Request::get("/$/assistant/org")
+        Request::get("/api/v1/datasets/org/settings/assistant")
             .body(Body::empty())
             .unwrap(),
     )
@@ -446,11 +446,11 @@ async fn a19_settings_refusals() {
     let ok = json!({ "enabled": true, "roles": { "draft": [{ "provider": "cheap", "model": "m2" }] }, "historyDays": 7 });
     let (s, v) = put_settings(&app, ok).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    // GET /$/assistant/org exposes status alongside settings; GET /api/v1/datasets/org/settings/assistant
+    // GET /api/v1/datasets/org/settings/assistant exposes status alongside settings; GET /api/v1/datasets/org/settings/assistant
     // effective settings round-trip cleanly through PUT /api/v1/datasets/org/settings/assistant.
     let (s, body) = send(
         &app,
-        Request::get("/$/assistant/org")
+        Request::get("/api/v1/datasets/org/settings/assistant")
             .body(Body::empty())
             .unwrap(),
     )
@@ -509,7 +509,7 @@ async fn a40_a41_try_harder_feedback_and_usage() {
         &app,
         req(
             "POST",
-            &format!("/$/asks/org/{id2}/feedback"),
+            &format!("/api/v1/datasets/org/ai/asks/{id2}/feedback"),
             json!({ "outcome": "accepted" }),
         ),
     )
@@ -519,7 +519,7 @@ async fn a40_a41_try_harder_feedback_and_usage() {
         &app,
         req(
             "POST",
-            "/$/asks/org/nope/feedback",
+            "/api/v1/datasets/org/ai/asks/nope/feedback",
             json!({ "outcome": "accepted" }),
         ),
     )
@@ -527,7 +527,9 @@ async fn a40_a41_try_harder_feedback_and_usage() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (_, h) = send(
         &app,
-        Request::get("/$/asks/org").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/datasets/org/ai/asks")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     let h: Value = serde_json::from_str(&h).unwrap();
@@ -546,7 +548,7 @@ async fn a40_a41_try_harder_feedback_and_usage() {
     assert!(asks[0].get("summary").is_none());
     let (s, u) = send(
         &app,
-        Request::get("/$/models/usage?days=7")
+        Request::get("/api/v1/server/models/usage?days=7")
             .body(Body::empty())
             .unwrap(),
     )
@@ -590,7 +592,9 @@ async fn a34_history_is_private_and_optional() {
     let id = out["usage"]["askId"].as_str().unwrap().to_string();
     let (_, h) = send(
         &app,
-        Request::get("/$/asks/org").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/datasets/org/ai/asks")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     let h: Value = serde_json::from_str(&h).unwrap();
@@ -605,7 +609,7 @@ async fn a34_history_is_private_and_optional() {
         &app,
         req(
             "POST",
-            &format!("/$/asks/org/{id}/feedback"),
+            &format!("/api/v1/datasets/org/ai/asks/{id}/feedback"),
             json!({ "outcome": "accepted" }),
         ),
     )
@@ -624,7 +628,9 @@ async fn a34_history_is_private_and_optional() {
     ask_json(&app, json!({ "question": "Which teams are there?" })).await;
     let (_, h) = send(
         &app,
-        Request::get("/$/asks/org").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/datasets/org/ai/asks")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert!(!h.contains("Bob's private question"), "{h}");
@@ -633,7 +639,9 @@ async fn a34_history_is_private_and_optional() {
     // deleting one's own history leaves the others'
     let (s, _) = send(
         &app,
-        Request::delete("/$/asks/org").body(Body::empty()).unwrap(),
+        Request::delete("/api/v1/datasets/org/ai/asks")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -748,11 +756,11 @@ async fn repair_options_come_from_the_settings_and_the_request() {
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
-/// The history of `org` as `GET /$/asks/org{query}` answers it.
+/// The history of `org` as `GET /api/v1/datasets/org/ai/asks{query}` answers it.
 async fn history(app: &Router, query: &str) -> (StatusCode, Value) {
     let (s, b) = send(
         app,
-        Request::get(format!("/$/asks/org{query}"))
+        Request::get(format!("/api/v1/datasets/org/ai/asks{query}"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -958,7 +966,7 @@ async fn newer_or_damaged_history_is_refused_and_kept() {
             &app,
             req(
                 "POST",
-                &format!("/$/asks/org/{id}/feedback"),
+                &format!("/api/v1/datasets/org/ai/asks/{id}/feedback"),
                 json!({ "outcome": "rejected" }),
             ),
         )
@@ -967,7 +975,9 @@ async fn newer_or_damaged_history_is_refused_and_kept() {
         assert_eq!(raw_history(&st), file, "feedback leaves the file");
         let (s, _) = send(
             &app,
-            Request::delete("/$/asks/org").body(Body::empty()).unwrap(),
+            Request::delete("/api/v1/datasets/org/ai/asks")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(s, StatusCode::CONFLICT);

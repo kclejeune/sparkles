@@ -629,7 +629,7 @@ fn refused_output_is_never_written() {
 
     let server = Server::start(dir, &[("SPARKLES_FMT_FAULT", "drop-token")]);
     let (status, body) = server.post(
-        "/$/format",
+        "/api/v1/tools/format",
         "application/json",
         r#"{"text": "SELECT ?s WHERE { ?s ?p ?o }"}"#,
     );
@@ -650,7 +650,7 @@ fn the_endpoint_on_a_running_server() {
     let d = tempdir();
     let server = Server::start(d.path(), &[]);
     let (status, body) = server.post(
-        "/$/format",
+        "/api/v1/tools/format",
         "application/json",
         r#"{"text": "ASK {}", "language": "sparql", "cursorOffset": 3}"#,
     );
@@ -658,10 +658,10 @@ fn the_endpoint_on_a_running_server() {
     let j: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(j["language"], "sparql");
     assert_eq!(j["text"], formatted("ASK {}"));
-    let (status, body) = server.post("/$/format", "application/sparql-query", QUERY);
+    let (status, body) = server.post("/api/v1/tools/format", "application/sparql-query", QUERY);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, formatted(QUERY));
-    let (status, _) = server.post("/$/format", "application/rdf+xml", "<rdf:RDF/>");
+    let (status, _) = server.post("/api/v1/tools/format", "application/rdf+xml", "<rdf:RDF/>");
     assert_eq!(status, 415);
 }
 
@@ -684,7 +684,11 @@ impl Server {
             port,
         };
         let t0 = std::time::Instant::now();
-        while s.request("GET", "/$/ready", "", "").map(|r| r.0) != Some(200) {
+        while s
+            .request("GET", "/api/v1/server/ready", "", "")
+            .map(|r| r.0)
+            != Some(200)
+        {
             assert!(
                 t0.elapsed() < Duration::from_secs(30),
                 "server did not start"

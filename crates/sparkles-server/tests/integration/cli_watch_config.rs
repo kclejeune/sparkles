@@ -28,7 +28,7 @@ impl Server {
         );
         let s = Server { child, port };
         let t0 = Instant::now();
-        while s.get("/$/ready").0 != 200 {
+        while s.get("/api/v1/server/ready").0 != 200 {
             assert!(
                 t0.elapsed() < Duration::from_secs(30),
                 "server did not start"
@@ -59,7 +59,7 @@ impl Server {
     }
 
     fn providers(&self) -> Vec<String> {
-        let (_, v) = self.get("/$/models");
+        let (_, v) = self.get("/api/v1/server/models");
         v["providers"]
             .as_array()
             .map(|a| {

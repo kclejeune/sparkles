@@ -1,4 +1,4 @@
-//! `POST /$/format` through the router: both body forms, the error shapes, the body
+//! `POST /api/v1/tools/format` through the router: both body forms, the error shapes, the body
 //! limit, `--format-endpoint`, CORS.
 
 use super::*;
@@ -25,7 +25,7 @@ async fn formats_json_bodies() {
     let text = "SELECT (\"😀\" AS ?x)\nWHERE {}\n";
     let r = post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": text, "language": "sparql", "cursorOffset": 11 }),
     )
     .await;
@@ -42,7 +42,12 @@ async fn formats_json_bodies() {
         })
     );
     // no language: sniffed; an undeclared prefix is a warning with its position
-    let r = post_json(&app, "/$/format", json!({ "text": "ASK { ?s ex:p ?o }" })).await;
+    let r = post_json(
+        &app,
+        "/api/v1/tools/format",
+        json!({ "text": "ASK { ?s ex:p ?o }" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["language"], "sparql");
@@ -53,7 +58,7 @@ async fn formats_json_bodies() {
     // options from the body and the query string
     let r = post_json(
         &app,
-        "/$/format?operatorPosition=trailing&prefixGroup=rdf,rdfs&prefixGroup=%22%22,ex",
+        "/api/v1/tools/format?operatorPosition=trailing&prefixGroup=rdf,rdfs&prefixGroup=%22%22,ex",
         json!({ "text": "ASK {}", "options": { "lineWidth": 80, "typeShorthand": false } }),
     )
     .await;
@@ -65,7 +70,7 @@ async fn syntax_errors_have_the_query_error_shape() {
     let (_d, app) = fmt_server(|_| {});
     let r = post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": "select * {", "language": "sparql" }),
     )
     .await;
@@ -98,7 +103,7 @@ async fn bad_requests() {
     };
     let j = bad(post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": "ASK {}", "options": { "lineWidth": 1000 } }),
     )
     .await);
@@ -109,46 +114,61 @@ async fn bad_requests() {
     );
     let j = bad(post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": "ASK {}", "options": { "line-width": 80 } }),
     )
     .await);
     assert_eq!(j["option"], "line-width");
     let j = bad(post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": "ASK {}", "options": { "quoteStyle": "single" } }),
     )
     .await);
     assert_eq!(j["option"], "quoteStyle");
-    let j = bad(post_json(&app, "/$/format?indentWidth=x", json!({ "text": "ASK {}" })).await);
+    let j = bad(post_json(
+        &app,
+        "/api/v1/tools/format?indentWidth=x",
+        json!({ "text": "ASK {}" }),
+    )
+    .await);
     assert_eq!(j["option"], "indentWidth");
     let j = bad(post_json(
         &app,
-        "/$/format?prefixGroup=rdf,rdf",
+        "/api/v1/tools/format?prefixGroup=rdf,rdf",
         json!({ "text": "ASK {}" }),
     )
     .await);
     assert_eq!(j["option"], "prefixGroups");
-    bad(post_json(&app, "/$/format?sort=yes", json!({ "text": "ASK {}" })).await);
     bad(post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format?sort=yes",
+        json!({ "text": "ASK {}" }),
+    )
+    .await);
+    bad(post_json(
+        &app,
+        "/api/v1/tools/format",
         json!({ "text": "ASK {}", "cursorOffset": 7 }),
     )
     .await);
     bad(post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": "ASK {}", "language": "cobol" }),
     )
     .await);
-    bad(post_json(&app, "/$/format", json!({ "language": "sparql" })).await);
-    bad(post_as(&app, "/$/format", "application/json", "{").await);
+    bad(post_json(
+        &app,
+        "/api/v1/tools/format",
+        json!({ "language": "sparql" }),
+    )
+    .await);
+    bad(post_as(&app, "/api/v1/tools/format", "application/json", "{").await);
     // the query string's options are checked even where the body's override them
     let r = post_json(
         &app,
-        "/$/format?lineWidth=10",
+        "/api/v1/tools/format?lineWidth=10",
         json!({ "text": "ASK {}", "options": { "lineWidth": 80 } }),
     )
     .await;
@@ -160,23 +180,29 @@ async fn unsupported_languages() {
     let (_d, app) = fmt_server(|_| {});
     let r = post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": "x", "language": "rdfxml" }),
     )
     .await;
     assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(r.json()["error"], sparkles_fmt::RDF_XML_MESSAGE);
-    let r = post_as(&app, "/$/format", "application/rdf+xml", "<rdf:RDF/>").await;
+    let r = post_as(
+        &app,
+        "/api/v1/tools/format",
+        "application/rdf+xml",
+        "<rdf:RDF/>",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(r.json()["error"], sparkles_fmt::RDF_XML_MESSAGE);
-    let r = post_as(&app, "/$/format", "image/png", "x").await;
+    let r = post_as(&app, "/api/v1/tools/format", "image/png", "x").await;
     assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
 #[tokio::test]
 async fn raw_bodies() {
     let (_d, app) = fmt_server(|_| {});
-    let req = Request::post("/$/format")
+    let req = Request::post("/api/v1/tools/format")
         .header(header::CONTENT_TYPE, "application/sparql-update")
         .body(Body::from("CLEAR ALL\n"))
         .unwrap();
@@ -192,13 +218,25 @@ async fn raw_bodies() {
         .unwrap();
     assert_eq!(&body[..], b"CLEAR ALL\n");
     // text/plain needs the language
-    let r = post_as(&app, "/$/format", "text/plain", "ASK {}").await;
+    let r = post_as(&app, "/api/v1/tools/format", "text/plain", "ASK {}").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = post_as(&app, "/$/format?language=sparql", "text/plain", "ASK {}").await;
+    let r = post_as(
+        &app,
+        "/api/v1/tools/format?language=sparql",
+        "text/plain",
+        "ASK {}",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.text(), "ASK {}\n");
     // errors stay JSON
-    let r = post_as(&app, "/$/format", "application/sparql-query", "ASK {").await;
+    let r = post_as(
+        &app,
+        "/api/v1/tools/format",
+        "application/sparql-query",
+        "ASK {",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["code"], "syntax");
 }
@@ -210,7 +248,7 @@ async fn formats_shaclc_in_both_body_forms() {
     let want = "PREFIX ex: <http://example.org/>\n\nshape ex:S -> ex:C {\n  ex:p IRI [1..1] .\n}\n";
     let r = post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": text, "language": "shaclc" }),
     )
     .await;
@@ -220,16 +258,16 @@ async fn formats_shaclc_in_both_body_forms() {
     assert_eq!(j["changed"], true);
     assert_eq!(j["text"], want);
     // the media type names the language of a raw body, and the output is a fixpoint
-    let r = post_as(&app, "/$/format", "text/shaclc", text).await;
+    let r = post_as(&app, "/api/v1/tools/format", "text/shaclc", text).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.content_type, "text/shaclc");
     assert_eq!(r.text(), want);
-    let r = post_as(&app, "/$/format", "text/shaclc", want).await;
+    let r = post_as(&app, "/api/v1/tools/format", "text/shaclc", want).await;
     assert_eq!(r.text(), want);
     // a syntax error keeps the JSON error shape and its position
     let r = post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": "shape ex:S {", "language": "shaclc" }),
     )
     .await;
@@ -241,7 +279,7 @@ async fn formats_shaclc_in_both_body_forms() {
 async fn body_limit_and_endpoint_switch() {
     let (_d, app) = fmt_server(|st| st.format.max_bytes = Some(64));
     let text = format!("ASK {{}} # {}", "x".repeat(100));
-    let r = post_json(&app, "/$/format", json!({ "text": text })).await;
+    let r = post_json(&app, "/api/v1/tools/format", json!({ "text": text })).await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(
         r.json()["error"]
@@ -249,15 +287,15 @@ async fn body_limit_and_endpoint_switch() {
             .unwrap()
             .contains("--format-max-mb")
     );
-    let r = post_json(&app, "/$/format", json!({ "text": "ASK {}" })).await;
+    let r = post_json(&app, "/api/v1/tools/format", json!({ "text": "ASK {}" })).await;
     assert_eq!(r.status, StatusCode::OK);
 
     let (_d, app) = fmt_server(|st| st.format.endpoint = FormatEndpoint::Off);
-    let r = post_json(&app, "/$/format", json!({ "text": "ASK {}" })).await;
+    let r = post_json(&app, "/api/v1/tools/format", json!({ "text": "ASK {}" })).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // without auth there is no anonymous caller: `authenticated` admits everyone
     let (_d, app) = fmt_server(|st| st.format.endpoint = FormatEndpoint::Authenticated);
-    let r = post_json(&app, "/$/format", json!({ "text": "ASK {}" })).await;
+    let r = post_json(&app, "/api/v1/tools/format", json!({ "text": "ASK {}" })).await;
     assert_eq!(r.status, StatusCode::OK);
 }
 
@@ -271,7 +309,7 @@ async fn the_cursor_counts_utf16_units_both_ways() {
     let units = before.encode_utf16().count();
     let r = post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": text, "cursorOffset": units }),
     )
     .await;
@@ -285,7 +323,7 @@ async fn the_cursor_counts_utf16_units_both_ways() {
     // past the end, by one unit
     let r = post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": text, "cursorOffset": text.encode_utf16().count() + 1 }),
     )
     .await;
@@ -297,7 +335,13 @@ async fn default_body_limit_and_deadline() {
     // the default limit is 16 MiB
     let (_d, app) = fmt_server(|_| {});
     let big = format!("ASK {{}} # {}", "x".repeat(17 << 20));
-    let r = post_as(&app, "/$/format", "application/sparql-query", &big).await;
+    let r = post_as(
+        &app,
+        "/api/v1/tools/format",
+        "application/sparql-query",
+        &big,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         r.json()["error"],
@@ -305,7 +349,7 @@ async fn default_body_limit_and_deadline() {
     );
     // a deadline that has passed
     let (_d, app) = fmt_server(|st| st.format.timeout = Duration::ZERO);
-    let r = post_json(&app, "/$/format", json!({ "text": "ASK {}" })).await;
+    let r = post_json(&app, "/api/v1/tools/format", json!({ "text": "ASK {}" })).await;
     assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
     assert!(r.json()["requestId"].is_string());
 }
@@ -315,7 +359,7 @@ async fn long_syntax_errors_are_cut() {
     let (_d, app) = fmt_server(|_| {});
     let r = post_json(
         &app,
-        "/$/format",
+        "/api/v1/tools/format",
         json!({ "text": "SELECT * {\n  FILTER(?o > )\n}", "language": "sparql" }),
     )
     .await;
@@ -334,7 +378,7 @@ async fn long_syntax_errors_are_cut() {
 #[tokio::test]
 async fn cors_exposes_the_changed_header() {
     let (_d, app) = fmt_server(|st| st.cors_origins = vec!["https://app.example".into()]);
-    let req = Request::post("/$/format")
+    let req = Request::post("/api/v1/tools/format")
         .header(header::CONTENT_TYPE, "application/sparql-query")
         .header(header::ORIGIN, "https://app.example")
         .body(Body::from("ASK {}"))
@@ -373,11 +417,27 @@ async fn authenticated_mode_refuses_anonymous_callers() {
         let app = router(st);
         let ct = ("content-type", "application/json");
         let body = r#"{"text": "ASK {}"}"#;
-        let r = call_from(&app, default_peer(), "POST", "/$/format", &[ct], body).await;
+        let r = call_from(
+            &app,
+            default_peer(),
+            "POST",
+            "/api/v1/tools/format",
+            &[ct],
+            body,
+        )
+        .await;
         assert_eq!(r.status, anonymous, "{mode:?}: {}", r.text());
         let alice = b("alice");
         let signed_in = [ct, ("authorization", alice.as_str())];
-        let r = call_from(&app, default_peer(), "POST", "/$/format", &signed_in, body).await;
+        let r = call_from(
+            &app,
+            default_peer(),
+            "POST",
+            "/api/v1/tools/format",
+            &signed_in,
+            body,
+        )
+        .await;
         let expected = match mode {
             FormatEndpoint::Off => StatusCode::NOT_FOUND,
             _ => StatusCode::OK,
@@ -386,7 +446,7 @@ async fn authenticated_mode_refuses_anonymous_callers() {
     }
 }
 
-/// `POST /$/lint`: findings with UTF-16 ranges and safe fixes, `fix`, rule levels, the
+/// `POST /api/v1/tools/lint`: findings with UTF-16 ranges and safe fixes, `fix`, rule levels, the
 /// error shapes and `--format-endpoint`.
 #[tokio::test]
 async fn lints_json_bodies() {
@@ -394,7 +454,7 @@ async fn lints_json_bodies() {
     let text = "PREFIX ex: <http://x/>\nSELECT ?s { ?s ?p \"\u{1F600}\"@en-us }";
     let r = post_json(
         &app,
-        "/$/lint",
+        "/api/v1/tools/lint",
         json!({ "text": text, "rules": { "single-use-variable": "off" } }),
     )
     .await;
@@ -415,14 +475,19 @@ async fn lints_json_bodies() {
     let tag = text[..text.find("@en-us").unwrap()].encode_utf16().count() as u64;
     assert_eq!(d[1]["from"].as_u64(), Some(tag));
     assert_eq!(d[1]["fix"]["title"], "Write @en-US");
-    let r = post_json(&app, "/$/lint", json!({ "text": text, "fix": true })).await;
+    let r = post_json(
+        &app,
+        "/api/v1/tools/lint",
+        json!({ "text": text, "fix": true }),
+    )
+    .await;
     let j = r.json();
     assert_eq!(j["applied"], 2, "{j}");
     assert_eq!(j["text"], "SELECT ?s { ?s ?p \"\u{1F600}\"@en-US }");
     // a syntax error is a finding, not an error
     let r = post_json(
         &app,
-        "/$/lint",
+        "/api/v1/tools/lint",
         json!({ "text": "SELECT * {", "language": "sparql" }),
     )
     .await;
@@ -431,7 +496,7 @@ async fn lints_json_bodies() {
     // errors
     let r = post_json(
         &app,
-        "/$/lint",
+        "/api/v1/tools/lint",
         json!({ "text": "<a> <b> <c> .", "language": "rdfxml" }),
     )
     .await;
@@ -440,7 +505,7 @@ async fn lints_json_bodies() {
     // and so is RDF/XML that the language is detected from
     let r = post_json(
         &app,
-        "/$/lint",
+        "/api/v1/tools/lint",
         json!({ "text": "<?xml version=\"1.0\"?><rdf:RDF/>" }),
     )
     .await;
@@ -449,7 +514,7 @@ async fn lints_json_bodies() {
     // a name the server does not know is a bad request
     let r = post_json(
         &app,
-        "/$/lint",
+        "/api/v1/tools/lint",
         json!({ "text": "<a> <b> <c> .", "language": "cobol" }),
     )
     .await;
@@ -463,15 +528,21 @@ async fn lints_json_bodies() {
     );
     let r = post_json(
         &app,
-        "/$/lint",
+        "/api/v1/tools/lint",
         json!({ "text": "ASK {}", "rules": { "nope": "off" } }),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = post_as(&app, "/$/lint", "application/sparql-query", "ASK {}").await;
+    let r = post_as(
+        &app,
+        "/api/v1/tools/lint",
+        "application/sparql-query",
+        "ASK {}",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let (_d, app) = fmt_server(|st| st.format.endpoint = FormatEndpoint::Off);
-    let r = post_json(&app, "/$/lint", json!({ "text": "ASK {}" })).await;
+    let r = post_json(&app, "/api/v1/tools/lint", json!({ "text": "ASK {}" })).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -481,7 +552,7 @@ async fn format_and_lint_memory_is_independent_of_body_limit() {
         st.format.max_bytes = None;
         st.format.memory_bytes = Some(16);
     });
-    for uri in ["/$/format", "/$/lint"] {
+    for uri in ["/api/v1/tools/format", "/api/v1/tools/lint"] {
         let r = post_json(&app, uri, json!({"text":"ASK {}","language":"sparql"})).await;
         assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
         assert_eq!(r.json()["budget"], "memory");
@@ -497,7 +568,7 @@ async fn format_and_lint_wire_contract() {
     .unwrap();
     assert!(!cases.is_empty());
     for case in cases {
-        let uri = format!("/$/{}", case["route"].as_str().unwrap());
+        let uri = format!("/api/v1/tools/{}", case["route"].as_str().unwrap());
         let req = &case["request"];
         let r = post_json(&app, &uri, req.clone()).await;
         assert_eq!(case["status"], r.status.as_u16(), "{uri} {req}");
@@ -517,7 +588,7 @@ async fn format_and_lint_wire_contract() {
 #[tokio::test]
 async fn json_overrides_query_defaults_and_preserves_error_order() {
     let (_d, app) = fmt_server(|_| {});
-    let uri = "/$/format?language=turtle&indentWidth=2";
+    let uri = "/api/v1/tools/format?language=turtle&indentWidth=2";
     let r = post_json(
         &app,
         uri,
@@ -539,7 +610,7 @@ async fn json_overrides_query_defaults_and_preserves_error_order() {
     assert_eq!(r.json()["option"], "bogus");
     let r = post_json(
         &app,
-        "/$/format?language=sparql",
+        "/api/v1/tools/format?language=sparql",
         json!({
             "text": "ASK {}", "language": null
         }),

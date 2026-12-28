@@ -338,7 +338,11 @@ async fn declared_entries_apply_to_new_datasets() {
             .is_agent_graph("urn:x-sparkles:agents/a")
     );
     // the older route answers the effective object in its shape
-    let (_, v, _) = send(&app, req("GET", "/$/assistant/slurp", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/assistant", None),
+    )
+    .await;
     assert_eq!(v["enabled"], true);
     assert!(v["status"].is_object());
     let (_, v, _) = send(&app, req("GET", "/api/v1/server/settings", None)).await;
@@ -598,7 +602,7 @@ async fn locks_preconditions_and_put() {
         ),
     )
     .await;
-    assert_eq!(legacy_s, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(legacy_s, StatusCode::NOT_FOUND);
     let (s, v, _) = send(
         &app,
         req("PUT", u, Some(json!({"enabled": true, "send": "rows"}))),
@@ -1153,7 +1157,7 @@ async fn query_reasoning_lock_protects_the_saved_policy_across_reload() {
     st.create("one", DbType::Persistent).unwrap();
     st.create("two", DbType::Mem).unwrap();
     let app = crate::router(st.clone());
-    let path = "/$/reason/one/query";
+    let path = "/api/v1/datasets/one/settings/reason-query";
     let policy = json!({"default": "demand", "profile": "rdfs-simple"});
     let (status, _, _) = send(&app, req("PUT", path, Some(policy.clone()))).await;
     assert_eq!(status, StatusCode::OK);
@@ -1239,7 +1243,7 @@ async fn settings_changes_are_recorded() {
             ),
             (
                 "PUT",
-                "/$/reason/slurp/query",
+                "/api/v1/datasets/slurp/settings/reason-query",
                 json!({"default": "demand", "profile": "rdfs-simple"}),
             ),
         ] {

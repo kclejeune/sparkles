@@ -51,12 +51,12 @@ fn cancellation_worker_case(operation: DetachedOperation, fail: bool, detach: bo
                 }
                 DetachedOperation::BranchCreate => (
                     "POST",
-                    format!("/$/branches/{name}"),
+                    format!("/api/v1/datasets/{name}/branches"),
                     format!(r#"{{"name":"{branch}"}}"#),
                 ),
                 DetachedOperation::BranchDelete => (
                     "DELETE",
-                    format!("/$/branches/{name}/{branch}"),
+                    format!("/api/v1/datasets/{name}/branches/{branch}"),
                     String::new(),
                 ),
             };

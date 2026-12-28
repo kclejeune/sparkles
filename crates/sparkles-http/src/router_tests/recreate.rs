@@ -35,7 +35,7 @@ async fn count(app: &Router, name: &str) -> usize {
 /// full-text index.
 #[cfg(feature = "text")]
 async fn fox_hits(app: &Router, name: &str) -> Option<usize> {
-    let r = get_uri(app, &format!("/{name}/text?q=fox")).await;
+    let r = get_uri(app, &format!("/api/v1/datasets/{name}/search/text?q=fox")).await;
     (r.status == StatusCode::OK).then(|| r.json()["hits"].as_array().unwrap().len())
 }
 

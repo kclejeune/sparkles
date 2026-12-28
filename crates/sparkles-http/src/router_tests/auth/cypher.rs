@@ -61,7 +61,7 @@ async fn ask(app: &Router, user: &str, query: &str) -> R {
         "query": query,
         "default-graph-uri": "urn:x-arq:UnionGraph",
     });
-    post_json_user(app, user, "/cy/cypher", &body.to_string()).await
+    post_json_user(app, user, "/api/v1/datasets/cy/cypher", &body.to_string()).await
 }
 
 fn values(r: &R) -> J {
@@ -117,12 +117,18 @@ async fn the_query_endpoint_of_grants_covers_cypher() {
     let r = call(
         &s.app,
         "GET",
-        "/$/cypher/cy",
+        "/api/v1/datasets/cy/settings/cypher",
         &[("authorization", &b("cfull"))],
         "",
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = put_json_user(&s.app, "cfull", "/$/cypher/cy", &settings).await;
+    let r = put_json_user(
+        &s.app,
+        "cfull",
+        "/api/v1/datasets/cy/settings/cypher",
+        &settings,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }

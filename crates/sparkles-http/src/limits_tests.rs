@@ -86,7 +86,12 @@ async fn bodies_have_a_ceiling_per_request_class() {
     let q = |n: usize| padded("ASK {}", n);
     let form_q = |n: usize| format!("query={}", padded("ASK%7B%7D", n - 6));
     // queries: declared and streamed lengths
-    for uri in ["/c/sparql", "/c/query", "/c", "/c/explain"] {
+    for uri in [
+        "/c/sparql",
+        "/c/query",
+        "/c",
+        "/api/v1/datasets/c/sparql/plan",
+    ] {
         let r = send(&app, post(uri, "application/sparql-query", q(1000))).await;
         assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
         let r = send(&app, post(uri, "application/sparql-query", q(1500))).await;
@@ -153,11 +158,11 @@ async fn bodies_have_a_ceiling_per_request_class() {
             format!(r#"{{"prefix":"p","uri":"urn:{name}"}}"#),
         ),
         (
-            "/$/history/c",
+            "/api/v1/datasets/c/settings/retention",
             format!(r#"{{"keepCommits":1,"x":"{name}"}}"#),
         ),
     ] {
-        let method = if uri.starts_with("/$/history") {
+        let method = if uri.ends_with("/settings/retention") {
             "PUT"
         } else {
             "POST"
@@ -569,7 +574,7 @@ async fn mapping_output_keeps_free_disk_space() {
     let r2rml = "@prefix rr: <http://www.w3.org/ns/r2rml#> .\n<#t> rr:logicalTable [ rr:tableName \"t\" ] ; rr:subjectMap [ rr:template \"http://ex.org/t/{id}\" ; rr:class <http://ex.org/T> ] .\n";
     let r = send(
         &app,
-        Request::put("/$/mappings/c/t")
+        Request::put("/api/v1/datasets/c/mappings/t")
             .header(header::CONTENT_TYPE, "text/turtle")
             .body(Body::from(r2rml))
             .unwrap(),
@@ -578,7 +583,7 @@ async fn mapping_output_keeps_free_disk_space() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let r = send(
         &app,
-        Request::post("/c/mappings/t/run")
+        Request::post("/api/v1/datasets/c/mappings/t/run")
             .body(Body::empty())
             .unwrap(),
     )
@@ -650,9 +655,11 @@ async fn live_local_ceiling_counts_across_datasets_even_before_the_first_poll() 
     st.attach("other", DbType::Mem, None).unwrap();
     let open = |name| {
         app.clone().oneshot(
-            Request::get(format!("/{name}/live?query=ASK%20%7B%3Fs%20%3Fp%20%3Fo%7D"))
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!(
+                "/api/v1/datasets/{name}/live?query=ASK%20%7B%3Fs%20%3Fp%20%3Fo%7D"
+            ))
+            .body(Body::empty())
+            .unwrap(),
         )
     };
     let held = open("c").await.unwrap();
@@ -676,7 +683,7 @@ async fn live_local_connections_can_exceed_the_authenticated_principal_limit() {
         let response = app
             .clone()
             .oneshot(
-                Request::get("/c/live?query=ASK%20%7B%3Fs%20%3Fp%20%3Fo%7D")
+                Request::get("/api/v1/datasets/c/live?query=ASK%20%7B%3Fs%20%3Fp%20%3Fo%7D")
                     .body(Body::empty())
                     .unwrap(),
             )

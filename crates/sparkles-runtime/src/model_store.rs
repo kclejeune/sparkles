@@ -389,7 +389,7 @@ impl LocalModels {
         Ok(e)
     }
 
-    /// The local models of `cfg` with their state, for `GET /$/models`: `absent`,
+    /// The local models of `cfg` with their state, for `GET /api/v1/server/models`: `absent`,
     /// `downloading`, `present` (in the store, not started), `unloaded`, `loading` or
     /// `loaded`, with the weights' size while loaded.
     pub fn describe(&self, cfg: &ModelsConfig) -> Value {
@@ -708,7 +708,7 @@ mod tests {
             assert!(m.contains("embed-local"), "{m}");
         }
 
-        // the state of the local model for GET /$/models
+        // the state of the local model for GET /api/v1/server/models
         let local = st.local_models.as_ref().unwrap();
         let models = st.models().unwrap();
         let d = local.describe(&models.config);

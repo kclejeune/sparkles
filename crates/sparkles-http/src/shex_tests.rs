@@ -1,4 +1,4 @@
-//! `POST /{ds}/shex` over HTTP: routing, permissions, rate-limit class, metrics,
+//! `POST /api/v1/datasets/{ds}/validation/shex` over HTTP: routing, permissions, rate-limit class, metrics,
 //! parameters, and the `validation-work` budget.
 
 use super::super::*;
@@ -68,13 +68,13 @@ const SCHEMA: &str = "<http://ex.org/S> { <http://ex.org/p> . }";
 fn route_and_class() {
     let methods = sparkles_runtime::auth::ROUTES
         .iter()
-        .find(|(r, _)| *r == "/{ds}/shex")
-        .map(|(_, m)| *m);
+        .find(|(r, _)| *r == "/api/v1/datasets/{ds}/validation/shex")
+        .map(|(_, m)| m.as_slice());
     assert_eq!(methods, Some(&["POST"][..]));
-    let uri: Uri = "/ds/shex".parse().unwrap();
+    let uri: Uri = "/api/v1/datasets/ds/validation/shex".parse().unwrap();
     assert_eq!(
         sparkles_runtime::ratelimit::classify(
-            Some("/{ds}/shex"),
+            Some("/api/v1/datasets/{ds}/validation/shex"),
             &Method::POST,
             &uri,
             &HeaderMap::new()
@@ -108,7 +108,10 @@ async fn dataset_info_lists_the_endpoint() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.json()["endpoints"]["shex"], "/ds/shex");
+    assert_eq!(
+        r.json()["endpoints"]["shex"],
+        "/api/v1/datasets/ds/validation/shex"
+    );
 }
 
 #[tokio::test]
@@ -122,7 +125,11 @@ async fn parameters_are_checked() {
         ("map=x&node=y", "either map or node"),
         ("shape=S", "shape needs node"),
     ] {
-        let r = send(&app, post(&format!("/ds/shex?{q}"), SCHEMA)).await;
+        let r = send(
+            &app,
+            post(&format!("/api/v1/datasets/ds/validation/shex?{q}"), SCHEMA),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}: {}", r.text());
         assert!(
             r.json()["error"].as_str().unwrap().contains(needle),
@@ -133,14 +140,18 @@ async fn parameters_are_checked() {
     let r = send(
         &app,
         post(
-            "/ds/shex?graph=http://ex.org/none&node=%3Chttp://ex.org/a%3E&shape=%3Chttp://ex.org/S%3E",
+            "/api/v1/datasets/ds/validation/shex?graph=http://ex.org/none&node=%3Chttp://ex.org/a%3E&shape=%3Chttp://ex.org/S%3E",
             SCHEMA,
         ),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     assert_eq!(r.json()["error"], "no such graph: <http://ex.org/none>");
-    let r = send(&app, post("/nope/shex?node=x", SCHEMA)).await;
+    let r = send(
+        &app,
+        post("/api/v1/datasets/nope/validation/shex?node=x", SCHEMA),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -150,7 +161,7 @@ async fn requests_count_as_shex() {
     let r = send(
         &app,
         post(
-            "/ds/shex?graph=http://ex.org/g&results=nonconformant&format=smap&node=%3Chttp://ex.org/a%3E&shape=%3Chttp://ex.org/S%3E",
+            "/api/v1/datasets/ds/validation/shex?graph=http://ex.org/g&results=nonconformant&format=smap&node=%3Chttp://ex.org/a%3E&shape=%3Chttp://ex.org/S%3E",
             SCHEMA,
         ),
     )
@@ -223,7 +234,14 @@ fn error_of(r: &Resp) -> String {
 async fn validates_a_query_map() {
     let (_dir, app) = server_with(PEOPLE, |_| {});
     let map = enc("{FOCUS a foaf:Person}@ex:Person");
-    let r = send(&app, post(&format!("/ds/shex?map={map}"), PERSON)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}"),
+            PERSON,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.headers.contains_key("sparkles-commit"));
     assert_eq!(r.headers[header::CONTENT_TYPE], "application/json");
@@ -248,7 +266,9 @@ async fn validates_a_query_map() {
     let r = send(
         &app,
         post(
-            &format!("/ds/shex?map={map}&results=nonconformant&stats=true"),
+            &format!(
+                "/api/v1/datasets/ds/validation/shex?map={map}&results=nonconformant&stats=true"
+            ),
             PERSON,
         ),
     )
@@ -265,7 +285,7 @@ async fn validates_a_query_map() {
 async fn report_formats() {
     let (_dir, app) = server_with(PEOPLE, |_| {});
     let node = enc("<http://ex.org/carol>");
-    let q = format!("/ds/shex?node={node}");
+    let q = format!("/api/v1/datasets/ds/validation/shex?node={node}");
     let r = send(&app, post(&format!("{q}&format=smap"), PERSON)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.text(), "<http://ex.org/carol>@!START\n");
@@ -300,7 +320,7 @@ async fn report_formats() {
     let r = send(
         &app,
         post(
-            &format!("/ds/shex?node={alice}&shape={shape}&format=text"),
+            &format!("/api/v1/datasets/ds/validation/shex?node={alice}&shape={shape}&format=text"),
             PERSON,
         ),
     )
@@ -318,7 +338,11 @@ async fn shexj_bodies_and_envelopes() {
     for ct in ["application/shex+json", "application/json"] {
         let r = send(
             &app,
-            post_as(&format!("/ds/shex?map={map}&format=smap"), ct, shexj),
+            post_as(
+                &format!("/api/v1/datasets/ds/validation/shex?map={map}&format=smap"),
+                ct,
+                shexj,
+            ),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{ct}: {}", r.text());
@@ -335,7 +359,11 @@ async fn shexj_bodies_and_envelopes() {
     });
     let r = send(
         &app,
-        post_as("/ds/shex?format=smap", "application/json", &env.to_string()),
+        post_as(
+            "/api/v1/datasets/ds/validation/shex?format=smap",
+            "application/json",
+            &env.to_string(),
+        ),
     )
     .await;
     // foaf: is not declared in the importing schema
@@ -350,7 +378,11 @@ async fn shexj_bodies_and_envelopes() {
     env["externs"] = json!("<http://ex.org/Ext> { }");
     let r = send(
         &app,
-        post_as("/ds/shex?format=smap", "application/json", &env.to_string()),
+        post_as(
+            "/api/v1/datasets/ds/validation/shex?format=smap",
+            "application/json",
+            &env.to_string(),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -363,7 +395,11 @@ async fn shexj_bodies_and_envelopes() {
     env.as_object_mut().unwrap().remove("externs");
     let r = send(
         &app,
-        post_as("/ds/shex", "application/json", &env.to_string()),
+        post_as(
+            "/api/v1/datasets/ds/validation/shex",
+            "application/json",
+            &env.to_string(),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
@@ -378,7 +414,7 @@ async fn request_errors() {
     let r = send(
         &app,
         post(
-            &format!("/ds/shex?node={node}"),
+            &format!("/api/v1/datasets/ds/validation/shex?node={node}"),
             "PREFIX ex: <http://ex.org/>\nex:S { ex:p @@ }",
         ),
     )
@@ -394,7 +430,10 @@ async fn request_errors() {
     // a shape map syntax error
     let r = send(
         &app,
-        post(&format!("/ds/shex?map={}", enc("<x>@@")), PERSON),
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={}", enc("<x>@@")),
+            PERSON,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
@@ -407,32 +446,42 @@ async fn request_errors() {
     let shape = enc("<http://ex.org/Nope>");
     let r = send(
         &app,
-        post(&format!("/ds/shex?node={node}&shape={shape}"), PERSON),
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?node={node}&shape={shape}"),
+            PERSON,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert!(error_of(&r).contains("http://ex.org/Nope"), "{}", r.text());
-    let r = send(&app, post(&format!("/ds/shex?node={node}"), SCHEMA)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?node={node}"),
+            SCHEMA,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     // a structure error
     let r = send(
         &app,
         post(
-            &format!("/ds/shex?node={node}"),
+            &format!("/api/v1/datasets/ds/validation/shex?node={node}"),
             "start = @<http://ex.org/Missing>",
         ),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     // no shape map
-    let r = send(&app, post("/ds/shex", PERSON)).await;
+    let r = send(&app, post("/api/v1/datasets/ds/validation/shex", PERSON)).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(error_of(&r).contains("no shape map"), "{}", r.text());
     // envelopes: unknown keys, a map twice
     let r = send(
         &app,
         post_as(
-            "/ds/shex",
+            "/api/v1/datasets/ds/validation/shex",
             "application/json",
             r#"{"schema": "", "mapp": "x"}"#,
         ),
@@ -443,7 +492,7 @@ async fn request_errors() {
     let r = send(
         &app,
         post_as(
-            &format!("/ds/shex?node={node}"),
+            &format!("/api/v1/datasets/ds/validation/shex?node={node}"),
             "application/json",
             &json!({"schema": PERSON, "map": "<x>@START"}).to_string(),
         ),
@@ -453,7 +502,14 @@ async fn request_errors() {
     assert!(error_of(&r).contains("not both"), "{}", r.text());
     // a body over --max-query-body-mb
     let big = format!("{PERSON}\n#{}", "x".repeat(5000));
-    let r = send(&app, post(&format!("/ds/shex?node={node}"), &big)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?node={node}"),
+            &big,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
@@ -461,7 +517,14 @@ async fn request_errors() {
 async fn result_bytes_budget() {
     let (_dir, app) = server_with(PEOPLE, |st| st.limits.max_result_bytes = Some(60));
     let map = enc("{FOCUS a foaf:Person}@ex:Person");
-    let r = send(&app, post(&format!("/ds/shex?map={map}"), PERSON)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}"),
+            PERSON,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert_eq!(r.json()["budget"], "result-bytes");
 }
@@ -473,7 +536,14 @@ async fn typing_pairs_fit_the_memory_budget() {
     // engine's own tests cover the typing pair limit itself.
     let (_dir, app) = server_with(PEOPLE, |st| st.limits.query_memory_bytes = Some(64));
     let node = enc("<http://ex.org/alice>");
-    let r = send(&app, post(&format!("/ds/shex?node={node}"), PERSON)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?node={node}"),
+            PERSON,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert_eq!(r.json()["budget"], "memory");
 }
@@ -492,7 +562,14 @@ async fn file_imports_need_the_load_directory() {
     );
     let map = enc("<http://ex.org/carol>@<http://ex.org/K>");
     let (_dir, closed) = server_with(PEOPLE, |_| {});
-    let r = send(&closed, post(&format!("/ds/shex?map={map}"), &schema)).await;
+    let r = send(
+        &closed,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}"),
+            &schema,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert!(error_of(&r).contains("import not allowed"), "{}", r.text());
     let dir = files.path().to_path_buf();
@@ -501,7 +578,10 @@ async fn file_imports_need_the_load_directory() {
     });
     let r = send(
         &open,
-        post(&format!("/ds/shex?map={map}&format=smap"), &schema),
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}&format=smap"),
+            &schema,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -509,12 +589,19 @@ async fn file_imports_need_the_load_directory() {
     // http(s) imports follow the outbound policy: loopback is refused by default
     let schema = "IMPORT <http://127.0.0.1:9/common> <http://ex.org/S> { }";
     let map = enc("<http://ex.org/a>@<http://ex.org/S>");
-    let r = send(&open, post(&format!("/ds/shex?map={map}"), schema)).await;
+    let r = send(
+        &open,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}"),
+            schema,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert!(error_of(&r).contains("import not allowed"), "{}", r.text());
 }
 
-/// `--shex-max-imports` and `--shex-max-import-mb` bound the imports of `/{ds}/shex`.
+/// `--shex-max-imports` and `--shex-max-import-mb` bound the imports of `/api/v1/datasets/{ds}/validation/shex`.
 #[tokio::test]
 async fn import_limits_follow_the_server_flags() {
     let files = tempfile::tempdir().unwrap();
@@ -536,16 +623,33 @@ async fn import_limits_follow_the_server_flags() {
         })
     };
     let (_d1, none) = limited(|l| l.max_schemas = 0);
-    let r = send(&none, post(&format!("/ds/shex?map={map}"), &schema)).await;
+    let r = send(
+        &none,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}"),
+            &schema,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert!(error_of(&r).contains("limit of 0 schemas"), "{}", r.text());
     let (_d2, tiny) = limited(|l| l.max_bytes = 8);
-    let r = send(&tiny, post(&format!("/ds/shex?map={map}"), &schema)).await;
+    let r = send(
+        &tiny,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}"),
+            &schema,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     let (_d3, one) = limited(|l| l.max_schemas = 1);
     let r = send(
         &one,
-        post(&format!("/ds/shex?map={map}&format=smap"), &schema),
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}&format=smap"),
+            &schema,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -595,14 +699,20 @@ async fn imports_share_the_outbound_request_budget() {
     // one import fits
     let r = send(
         &app,
-        post(&format!("/ds/shex?map={map}&format=smap"), &schema(&["A"])),
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}&format=smap"),
+            &schema(&["A"]),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // two do not
     let r = send(
         &app,
-        post(&format!("/ds/shex?map={map}"), &schema(&["A", "B"])),
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={map}"),
+            &schema(&["A", "B"]),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
@@ -668,7 +778,7 @@ fn verdicts(j: &J) -> Vec<(String, String)> {
 #[tokio::test]
 async fn shexr_bodies() {
     let (_dir, app) = server_with(B1_DATA, |_| {});
-    let q = format!("/ds/shex?map={}", enc(B1_MAP));
+    let q = format!("/api/v1/datasets/ds/validation/shex?map={}", enc(B1_MAP));
     let b1 = send(&app, post(&q, B1_SCHEMA)).await;
     assert_eq!(b1.status, StatusCode::OK, "{}", b1.text());
     let expected = report(&b1);
@@ -680,7 +790,7 @@ async fn shexr_bodies() {
     let xml = sparkles_shex::shexr::to_text(&schema, RdfFormat::RdfXml);
     // the Turtle's prefixes are the schema's, for the shape map; N-Triples has none
     let full = format!(
-        "/ds/shex?map={}",
+        "/api/v1/datasets/ds/validation/shex?map={}",
         enc("{FOCUS a <http://ex.org/Person>}@<http://ex.org/Person>,\
              <http://ex.org/acme>@<http://ex.org/Org>")
     );
@@ -735,7 +845,11 @@ async fn shexr_bodies() {
     let env = json!({"schema": turtle, "schemaFormat": "shexr", "map": B1_MAP});
     let r = send(
         &app,
-        post_as("/ds/shex", "application/json", &env.to_string()),
+        post_as(
+            "/api/v1/datasets/ds/validation/shex",
+            "application/json",
+            &env.to_string(),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -820,7 +934,10 @@ async fn sparql_selectors() {
     let (_dir, app) = server_with(B1_DATA, |_| {});
     let b1 = send(
         &app,
-        post(&format!("/ds/shex?map={}", enc(B1_MAP)), B1_SCHEMA),
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={}", enc(B1_MAP)),
+            B1_SCHEMA,
+        ),
     )
     .await;
     let expected = report(&b1);
@@ -836,14 +953,27 @@ async fn sparql_selectors() {
     );
     // the query has no prefixes but its own
     let map = r#"SPARQL """SELECT ?focus { ?focus a <http://ex.org/Person> }"""@ex:Person,ex:acme@ex:Org"#;
-    let r = send(&app, post(&format!("/ds/shex?map={}", enc(map)), B1_SCHEMA)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={}", enc(map)),
+            B1_SCHEMA,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(report(&r), expected);
     // ?focus, else the first projected variable
     let map = "SPARQL 'PREFIX ex: <http://ex.org/> SELECT ?x ?y { ?x ex:mayor ?y }'@ex:Org";
     let r = send(
         &app,
-        post(&format!("/ds/shex?map={}&format=smap", enc(map)), B1_SCHEMA),
+        post(
+            &format!(
+                "/api/v1/datasets/ds/validation/shex?map={}&format=smap",
+                enc(map)
+            ),
+            B1_SCHEMA,
+        ),
     )
     .await;
     assert_eq!(r.text(), "<http://ex.org/acme>@!<http://ex.org/Org>\n");
@@ -852,7 +982,10 @@ async fn sparql_selectors() {
     let r = send(
         &app,
         post(
-            &format!("/ds/shex?map={}&results=nonconformant", enc(map)),
+            &format!(
+                "/api/v1/datasets/ds/validation/shex?map={}&results=nonconformant",
+                enc(map)
+            ),
             B1_SCHEMA,
         ),
     )
@@ -871,7 +1004,11 @@ async fn sparql_selectors() {
         {"node": "http://ex.org/acme", "shape": "http://ex.org/Org"}]});
     let r = send(
         &app,
-        post_as("/ds/shex", "application/json", &env.to_string()),
+        post_as(
+            "/api/v1/datasets/ds/validation/shex",
+            "application/json",
+            &env.to_string(),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -892,7 +1029,14 @@ async fn sparql_selectors() {
             "invalid SPARQL selector",
         ),
     ] {
-        let r = send(&app, post(&format!("/ds/shex?map={}", enc(map)), B1_SCHEMA)).await;
+        let r = send(
+            &app,
+            post(
+                &format!("/api/v1/datasets/ds/validation/shex?map={}", enc(map)),
+                B1_SCHEMA,
+            ),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{map}: {}", r.text());
         let j = r.json();
         assert!(error_of(&r).contains(needle), "{map}: {j}");
@@ -902,7 +1046,14 @@ async fn sparql_selectors() {
         );
     }
     let map = "ex:alice@ex:Person,\nSPARQL 'ASK {}'@ex:Person";
-    let r = send(&app, post(&format!("/ds/shex?map={}", enc(map)), B1_SCHEMA)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={}", enc(map)),
+            B1_SCHEMA,
+        ),
+    )
+    .await;
     let j = r.json();
     assert_eq!((&j["line"], &j["column"]), (&json!(2), &json!(1)), "{j}");
 }
@@ -912,12 +1063,26 @@ async fn sparql_selectors_have_the_query_budgets() {
     // --max-query-rows
     let (_dir, app) = server_with(B1_DATA, |st| st.limits.max_rows = 2);
     let map = "SPARQL 'SELECT ?focus { ?focus a <http://ex.org/Person> }'@ex:Person";
-    let r = send(&app, post(&format!("/ds/shex?map={}", enc(map)), B1_SCHEMA)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={}", enc(map)),
+            B1_SCHEMA,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert!(r.json()["budget"].is_string(), "{}", r.text());
     // the report's size counts the selected nodes
     let (_dir, app) = server_with(B1_DATA, |st| st.limits.max_result_bytes = Some(60));
-    let r = send(&app, post(&format!("/ds/shex?map={}", enc(map)), B1_SCHEMA)).await;
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/datasets/ds/validation/shex?map={}", enc(map)),
+            B1_SCHEMA,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert_eq!(r.json()["budget"], "result-bytes");
     // the validation's timeout covers the selector: a long chain's closure
@@ -934,7 +1099,10 @@ async fn sparql_selectors_have_the_query_budgets() {
     let r = send(
         &app,
         post(
-            &format!("/ds/shex?map={}&timeout=0.001", enc(map)),
+            &format!(
+                "/api/v1/datasets/ds/validation/shex?map={}&timeout=0.001",
+                enc(map)
+            ),
             "<http://ex.org/S> { }",
         ),
     )
@@ -942,11 +1110,11 @@ async fn sparql_selectors_have_the_query_budgets() {
     assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
 }
 
-/// `PUT /$/validation/ds` of a ShEx guard in warn mode over `PERSON`.
+/// `PUT /api/v1/datasets/ds/settings/validation` of a ShEx guard in warn mode over `PERSON`.
 async fn shex_guard(app: &Router, map: &str) {
     let cfg = json!({"language": "shex", "mode": "warn",
         "schema": {"inline": PERSON, "format": "shexc"}, "shapeMap": map});
-    let req = Request::put("/$/validation/ds")
+    let req = Request::put("/api/v1/datasets/ds/settings/validation")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(cfg.to_string()))
         .unwrap();
@@ -962,7 +1130,11 @@ async fn guard_schema_with_a_map_of_nodes() {
     // no guard yet
     let r = send(
         &app,
-        post_as("/ds/shex?schema=guard&node=ex:carol", "text/plain", ""),
+        post_as(
+            "/api/v1/datasets/ds/validation/shex?schema=guard&node=ex:carol",
+            "text/plain",
+            "",
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
@@ -978,7 +1150,7 @@ async fn guard_schema_with_a_map_of_nodes() {
     let r = send(
         &app,
         post_as(
-            "/ds/shex?schema=guard",
+            "/api/v1/datasets/ds/validation/shex?schema=guard",
             "application/x-www-form-urlencoded",
             &format!("map={}", enc(map)),
         ),
@@ -999,7 +1171,10 @@ async fn guard_schema_with_a_map_of_nodes() {
     let r = send(
         &app,
         post_as(
-            &format!("/ds/shex?schema=guard&map={}", enc("ex:dave@ex:Person")),
+            &format!(
+                "/api/v1/datasets/ds/validation/shex?schema=guard&map={}",
+                enc("ex:dave@ex:Person")
+            ),
             "text/plain",
             "",
         ),
@@ -1013,7 +1188,7 @@ async fn guard_schema_with_a_map_of_nodes() {
     let r = send(
         &app,
         post_as(
-            "/ds/shex?schema=guard&node=ex:carol&at=commit:0",
+            "/api/v1/datasets/ds/validation/shex?schema=guard&node=ex:carol&at=commit:0",
             "text/plain",
             "",
         ),
@@ -1024,25 +1199,25 @@ async fn guard_schema_with_a_map_of_nodes() {
     // errors: a body with the source, graph, selectors, too many associations
     for (uri, ct, body, needle) in [
         (
-            "/ds/shex?schema=guard&node=ex:a",
+            "/api/v1/datasets/ds/validation/shex?schema=guard&node=ex:a",
             "text/shex",
             SCHEMA,
             "not both",
         ),
         (
-            "/ds/shex?schema=guard&node=ex:a&graph=default",
+            "/api/v1/datasets/ds/validation/shex?schema=guard&node=ex:a&graph=default",
             "text/plain",
             "",
             "leave out graph",
         ),
         (
-            "/ds/shex?schema=other&node=ex:a",
+            "/api/v1/datasets/ds/validation/shex?schema=other&node=ex:a",
             "text/plain",
             "",
             "invalid schema",
         ),
         (
-            "/ds/shex?schema=guard",
+            "/api/v1/datasets/ds/validation/shex?schema=guard",
             "application/x-www-form-urlencoded",
             "map=%7BFOCUS%20a%20_%7D%40START",
             "names a node",
@@ -1058,7 +1233,7 @@ async fn guard_schema_with_a_map_of_nodes() {
     let r = send(
         &app,
         post_as(
-            "/ds/shex?schema=guard",
+            "/api/v1/datasets/ds/validation/shex?schema=guard",
             "application/x-www-form-urlencoded",
             &format!("map={}", enc(&many.join(","))),
         ),
@@ -1084,7 +1259,10 @@ async fn a_deeply_nested_schema_is_a_400() {
     ] {
         let r = send(
             &app,
-            post("/ds/shex?node=%3Chttp://ex.org/a%3E&shape=%3CS%3E", &schema),
+            post(
+                "/api/v1/datasets/ds/validation/shex?node=%3Chttp://ex.org/a%3E&shape=%3CS%3E",
+                &schema,
+            ),
         )
         .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());

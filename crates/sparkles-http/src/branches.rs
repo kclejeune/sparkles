@@ -1,6 +1,6 @@
 //! Branches and merges over HTTP ([F09](../../../../docs/specs/F09-branches-and-merges.md)):
 //! the branch a request works on (`?branch=NAME` or the path form `/{ds}@{branch}/…`),
-//! the branch routes `/$/branches/{ds}[/{name}]`, and merges `/$/merge/{ds}`.
+//! the branch routes `/$/branches/{ds}[/{name}]`, and merges `/api/v1/datasets/{ds}/merge`.
 
 use super::*;
 use sparkles::branch::{
@@ -36,39 +36,6 @@ fn with_report(
     response
 }
 
-/// Admin routes that take `branch` (the others refuse one other than `main`).
-const ADMIN_BRANCH_ROUTES: &[&str] = &[
-    "whoami",
-    "export",
-    "commits",
-    "snapshots",
-    "history",
-    "compaction",
-    "compact",
-    "tiering",
-    "stats",
-    "schema",
-    "graph",
-    "forms",
-    "ontology",
-    "reason",
-    "validation",
-    "graphql",
-    "prefixes",
-    "describe",
-    "text",
-    "geo",
-    "vector",
-    "vector-projections",
-    "rdfs",
-    "cache",
-    "backups",
-];
-
-/// Admin routes whose `branch` names the branch a commit-level merge writes to: their
-/// handlers check it.
-const PICK_ROUTES: &[&str] = &["revert", "cherry-pick"];
-
 fn bad_branch(msg: impl Into<String>) -> Response {
     let body = json!({ "error": msg.into(), "code": "invalid-branch" });
     let mut r = (StatusCode::BAD_REQUEST, Json(body.clone())).into_response();
@@ -101,11 +68,7 @@ async fn select_branch(
 ) -> Response {
     let path = req.uri().path().to_string();
     let mut chosen: Vec<String> = Vec::new();
-    let mut rewrite_kept = false;
-    let native = path
-        .strip_prefix("/api/v1/datasets/")
-        .and_then(|rest| rest.split_once('/'))
-        .map(|(_, resource)| resource);
+    let mut rewrite_kept = super::kept_request(req.method(), req.uri());
     let admin = path.starts_with("/$/") || path.starts_with("/api/v1/");
     // the path form
     if !admin && !path.starts_with("/ui") {
@@ -122,7 +85,7 @@ async fn select_branch(
                 Some(q) => format!("{new_path}?{q}"),
                 None => new_path,
             };
-            if ds.is_empty() || b.is_empty() {
+            if !sparkles_runtime::state::valid_name(ds) || b.is_empty() {
                 let mut r = bad_branch(format!("invalid dataset and branch '{decoded}'"));
                 let mut parts = req.uri().clone().into_parts();
                 if let Ok(p) = pq.parse() {
@@ -159,7 +122,11 @@ async fn select_branch(
     }
     // the parameter, in the query string
     // (parsed only when it names a branch, so other requests pay for a substring check)
-    if req.uri().query().is_some_and(|q| q.contains("branch=")) {
+    if req
+        .uri()
+        .query()
+        .is_some_and(|q| q.contains("branch=") || q.contains('%'))
+    {
         chosen.extend(Params::from_query(req.uri()).all("branch"));
     }
     // and in a form body (not compressed: the decompression layer runs later)
@@ -180,7 +147,7 @@ async fn select_branch(
             Ok(b) => b,
             Err(e) => return err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()).into_response(),
         };
-        if bytes.windows(7).any(|w| w == b"branch=") {
+        if bytes.contains(&b'%') || bytes.windows(7).any(|w| w == b"branch=") {
             let mut p = Params::default();
             p.extend_form(&bytes);
             chosen.extend(p.all("branch"));
@@ -217,51 +184,16 @@ async fn select_branch(
         }
         return r;
     }
-    if admin {
-        let seg = native.map_or_else(
-            || path.split('/').nth(2).unwrap_or(""),
-            |resource| resource.split('/').next().unwrap_or(""),
-        );
-        // `/$/datasets/{ds}/clone` copies a branch too
-        let clone = seg == "datasets" && path.ends_with("/clone");
-        let lock_proposal = matches!(
-            path.split('/').collect::<Vec<_>>().as_slice(),
-            ["", "$", "resources", _, "versions", _, "lock", "propose", _]
-        );
-        // reverts and cherry-picks name their branch with `branch`, and check it
-        if PICK_ROUTES.contains(&seg) {
-            return next.run(req).await;
-        }
-        // an algorithm run reads a branch, and its handler refuses a write-back run there;
-        // an export of a projection only reads
-        let algo_run = seg == "algo" && (path.ends_with("/run") || path.ends_with("/export"));
-        // the memberships route answers `available: false` off main itself
-        let memberships = seg == "graphrag" && path.ends_with("/memberships");
-        // rebuilding a resolution map works on any branch
-        let rebuild_identities = seg == "evidence" && path.ends_with("/identities/rebuild");
-        let evidence_reconcile = seg == "evidence" && path.ends_with("/projections/reconcile");
-        // Index settings display the selected branch's inherited codec.
-        let index_settings = native
-            .and_then(|resource| resource.strip_prefix("settings/"))
-            .is_some_and(|kind| {
-                percent_encoding::percent_decode_str(kind).decode_utf8_lossy()
-                    == sparkles_runtime::settings::index::INDEX.name
-            });
-        if branch != MAIN
-            && !clone
-            && !lock_proposal
-            && !algo_run
-            && !memberships
-            && !rebuild_identities
-            && !evidence_reconcile
-            && !index_settings
-            && !ADMIN_BRANCH_ROUTES.contains(&seg)
-        {
-            return bad_branch(format!("{path} does not take a branch"));
-        }
-        if seg == "branches" || seg == "merge" {
-            return next.run(req).await;
-        }
+    if let Some(resource) = path
+        .strip_prefix("/api/v1/datasets/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, r)| r)
+        && matches!(
+            resource.split('/').next(),
+            Some("branches" | "merge" | "revert" | "cherry-pick")
+        )
+    {
+        return next.run(req).await;
     }
     req.extensions_mut().insert(SelectedBranch(branch.clone()));
     #[cfg(test)]
@@ -409,7 +341,7 @@ pub(super) fn reviewed_branch(
     Some(source)
 }
 
-/// `GET /$/branches/{ds}`: the branches the caller may see, `main` first.
+/// `GET /api/v1/datasets/{ds}/branches`: the branches the caller may see, `main` first.
 pub async fn list(
     State(st): St,
     Path(name): Path<String>,
@@ -462,7 +394,7 @@ fn predicates(v: &J, what: &str) -> ApiResult<Vec<oxrdf::NamedNode>> {
         .collect()
 }
 
-/// `PATCH /$/branches/{ds}`: the dataset's branch settings, `exemptPredicates`, the
+/// `PATCH /api/v1/datasets/{ds}/branches`: the dataset's branch settings, `exemptPredicates`, the
 /// predicates whose cells never conflict in its merges. Needs admin on `main`.
 pub async fn patch_settings(
     State(st): St,
@@ -499,7 +431,7 @@ pub async fn patch_settings(
     Ok(Json(json!({ "dataset": name, "exemptPredicates": exempt })).into_response())
 }
 
-/// `GET /$/branches/{ds}/{name}`.
+/// `GET /api/v1/datasets/{ds}/branches/{name}`.
 pub async fn get_branch(
     State(st): St,
     Path((name, branch)): Path<(String, String)>,
@@ -582,7 +514,7 @@ pub fn gate_json_of(
     Ok(json!({ "branch": name, "suites": suites }))
 }
 
-/// `GET /$/gate/{ds}/{branch}`: the gate suites that merges into the branch must pass.
+/// `GET /api/v1/datasets/{ds}/branches/{branch}/gate`: the gate suites that merges into the branch must pass.
 pub async fn get_gate(
     State(st): St,
     Path((name, branch)): Path<(String, String)>,
@@ -597,7 +529,7 @@ pub async fn get_gate(
     Ok(Json(j).into_response())
 }
 
-/// `PUT /$/gate/{ds}/{branch}`: require gate suites on the branch's merges, each pinned
+/// `PUT /api/v1/datasets/{ds}/branches/{branch}/gate`: require gate suites on the branch's merges, each pinned
 /// at the revision the branch holds now (`{"suites": [IRI, …]}`, empty to remove the
 /// requirement). Needs `admin` on the branch, which must be protected.
 pub async fn put_gate(
@@ -664,11 +596,11 @@ pub async fn put_gate(
     Ok(Json(j).into_response())
 }
 
-/// The run records one page of `GET /$/gate/{ds}/{branch}/runs` holds unless `limit`
+/// The run records one page of `GET /api/v1/datasets/{ds}/branches/{branch}/gate/runs` holds unless `limit`
 /// asks for another number.
 const RUNS_PAGE: usize = 100;
 
-/// `GET /$/gate/{ds}/{branch}/runs?limit=&after=`: a page of the run records of the
+/// `GET /api/v1/datasets/{ds}/branches/{branch}/gate/runs?limit=&after=`: a page of the run records of the
 /// gated merges into the branch, oldest first, each marked `stale` when an input it
 /// read, the suite, a shapes graph or a pinned stored query, is different on the branch
 /// now. `next`, when set, is the `after` of the next page.
@@ -771,7 +703,7 @@ struct CreateBody {
     note: Option<String>,
 }
 
-/// `POST /$/branches/{ds}`: create a branch.
+/// `POST /api/v1/datasets/{ds}/branches`: create a branch.
 pub async fn create(
     State(st): St,
     Path(name): Path<String>,
@@ -878,7 +810,10 @@ async fn create_inner(
         result
     })
     .await?;
-    let loc = format!("/$/branches/{name}/{}", path_segment(&info.name));
+    let loc = format!(
+        "/api/v1/datasets/{name}/branches/{}",
+        path_segment(&info.name)
+    );
     Ok((
         StatusCode::CREATED,
         [(header::LOCATION, loc)],
@@ -887,7 +822,7 @@ async fn create_inner(
         .into_response())
 }
 
-/// `PATCH /$/branches/{ds}/{name}`: change `protected` or `note` (`null` removes it),
+/// `PATCH /api/v1/datasets/{ds}/branches/{name}`: change `protected` or `note` (`null` removes it),
 /// rename the branch, or clear its scratch mark with `scratch: false` (C17 §5.7), which
 /// needs `admin` and turns a scratch branch into an ordinary one.
 pub async fn patch_branch(
@@ -896,7 +831,6 @@ pub async fn patch_branch(
     Extension(p): Extension<Principal>,
     body: Bytes,
 ) -> ApiResult {
-    writable(&st)?;
     let ds = main_dataset(&st, &name)?;
     let v: J = serde_json::from_slice(&body)
         .map_err(|e| invalid("invalid-branch", format!("invalid request body: {e}")))?;
@@ -998,6 +932,16 @@ pub async fn patch_branch(
         whole(&p, &name, &branch)?;
         whole(&p, &name, new)?;
     }
+    use sparkles_runtime::http::catalog::{Effect, Resolver};
+    sparkles_runtime::http::policy::resolved(
+        &st,
+        Resolver::BranchPatch,
+        if protected.is_some() {
+            Effect::ConfigDatasetBranches
+        } else {
+            Effect::DataWrite
+        },
+    )?;
     let is_admin = p
         .level(&on_branch(&name, &branch))
         .is_some_and(|l| l >= Level::Admin);
@@ -1097,7 +1041,7 @@ pub async fn patch_branch(
         );
     }
     j["grantsChanged"] = json!(changing.len());
-    let loc = format!("/$/branches/{name}/{}", path_segment(&new));
+    let loc = format!("/api/v1/datasets/{name}/branches/{}", path_segment(&new));
     Ok(([(header::LOCATION, loc)], Json(j)).into_response())
 }
 
@@ -1112,7 +1056,7 @@ fn grants_changing(st: &AppState, ds: &str, old: &str, new: &str) -> Vec<String>
     Vec::new()
 }
 
-/// `DELETE /$/branches/{ds}/{name}`: delete a branch (`?force=true` with unmerged
+/// `DELETE /api/v1/datasets/{ds}/branches/{name}`: delete a branch (`?force=true` with unmerged
 /// commits, `?releaseHolds=true`, which needs `admin`, while source holds name it).
 pub async fn delete_branch(
     State(st): St,
@@ -1620,204 +1564,6 @@ impl Op {
     }
 }
 
-/// `GET /$/merge/{ds}?source=&target=`: what a merge would do, without writing.
-pub async fn preview(
-    State(st): St,
-    Path(name): Path<String>,
-    Extension(p): Extension<Principal>,
-    uri: Uri,
-    headers: HeaderMap,
-) -> ApiResult {
-    let ds = main_dataset(&st, &name)?;
-    let params = Params::from_query(&uri);
-    let v = query_options(&params, &["source", "target", "ff"])?;
-    let mut ask = merge_options(&st, &v, true)?;
-    let op = Op::Merge {
-        source: ask.source,
-        target: ask.target,
-    };
-    op.access(&p, &name)?;
-    configure_gate(&st, &ds, &mut ask.o)?;
-    if params
-        .get("entailments")
-        .map(|value| dry_run::flag(value, "entailments"))
-        .transpose()?
-        .unwrap_or(false)
-    {
-        return preview_entailments(&st, &p, &name, ds, op, ask.o, &params, &headers).await;
-    }
-    run_preview(&p, &name, ds, op, ask.o).await
-}
-
-/// Merge options given as query parameters (the previews), as the JSON body has them.
-fn query_options(params: &Params, own: &[&str]) -> ApiResult<J> {
-    let mut v = serde_json::Map::new();
-    for k in own
-        .iter()
-        .copied()
-        .chain(["conflicts", "onConflict", "inferences", "timeout"])
-    {
-        if let Some(x) = params.get(k) {
-            v.insert(k.into(), x.into());
-        }
-    }
-    if let Some(x) = params.get("squash") {
-        v.insert("squash".into(), matches!(x, "true" | "1" | "").into());
-    }
-    let exempt = params.all("exempt");
-    if !exempt.is_empty() {
-        v.insert("exempt".into(), exempt.into());
-    }
-    if let Some(l) = params.get("limit") {
-        v.insert(
-            "limit".into(),
-            l.parse::<u64>()
-                .map_err(|_| invalid("invalid-merge", "limit: 1 to 10000"))?
-                .into(),
-        );
-    }
-    Ok(J::Object(v))
-}
-
-async fn run_preview(
-    p: &Principal,
-    name: &str,
-    ds: Arc<Dataset>,
-    op: Op,
-    o: MergeOptions,
-) -> ApiResult {
-    op.access(p, name)?;
-    let owner = ds.store.owner_dataset_id();
-    let (cancel, _guard) = cancel_on_drop();
-    let mut o = o;
-    o.cancel = Some(cancel.clone());
-    o.write.cancel = Some(cancel);
-    o.write.deadline = o.deadline;
-    let op2 = op.clone();
-    let r = blocking(move || Ok(op2.preview(&ds.store, &o)?)).await?;
-    Ok(with_report(
-        Json(op.json(&r, None)).into_response(),
-        owner,
-        &r,
-        r.target.seq,
-    ))
-}
-
-/// Compute the target before/after the complete merge candidate under pinned heads.
-#[allow(clippy::too_many_arguments)]
-async fn preview_entailments(
-    st: &Arc<AppState>,
-    p: &Principal,
-    name: &str,
-    ds: Arc<Dataset>,
-    op: Op,
-    mut options: MergeOptions,
-    params: &Params,
-    headers: &HeaderMap,
-) -> ApiResult {
-    op.access(p, name)?;
-    let target = st.branch_dataset(&ds, op.target())?;
-    let mut parameters = Params(params.0.clone());
-    parameters.0.push(("dryRun".into(), "true".into()));
-    let dry = dry_run::parse(st, &parameters, headers)?.expect("explicit dry run");
-    let (cancel, _guard) = cancel_on_drop();
-    options.cancel = Some(cancel.clone());
-    options.write.cancel = Some(cancel);
-    options.write.deadline = options.deadline;
-    let request = dry_run::Request::for_write(
-        st,
-        headers,
-        &parameters,
-        &dry,
-        false,
-        Some(p),
-        &target,
-        &options.write,
-    )?;
-    options.write.dry_run = Some(dry);
-    let op2 = op.clone();
-    blocking(move || {
-        // Pin the named source for both passes. For inherited picks and
-        // reverts the report's source can be an ancestor of this branch.
-        if options.expect_source_id.is_none() {
-            options.expect_source_id = Some(ds.store.branch_id_of(op2.source())?);
-        }
-        options.preview_plan_only = true;
-        let report = op2.preview(&ds.store, &options)?;
-        if report.target.branch_id != target.store.branch_id() {
-            return Err(
-                Error::PreconditionFailed("the preview target identity changed".into()).into(),
-            );
-        }
-        let mut doc = op2.json(&report, None);
-        if report.conflicts.is_some() && report.conflicts_found > report.conflicts_resolved {
-            doc["entailments"] = J::Null;
-            doc["entailmentsUnavailable"] =
-                json!("resolve the merge conflicts to compute a candidate");
-            return Ok(with_report(
-                Json(doc).into_response(),
-                ds.store.owner_dataset_id(),
-                &report,
-                report.target.seq,
-            ));
-        }
-        options.expect_source = Some(report.source.seq);
-        #[cfg(test)]
-        ds.store.failpoint("entailment-preview-planned");
-        options.expect_target = Some(report.target.seq);
-        options.expect_target_id = Some(report.target.branch_id);
-        match op2.run(&ds.store, &options) {
-            Err(Error::DryRun(preview)) => {
-                if preview.branch_id != report.target.branch_id
-                    || preview.dataset_id != target.store.owner_dataset_id()
-                {
-                    return Err(Error::PreconditionFailed(
-                        "the preview target identity changed".into(),
-                    )
-                    .into());
-                }
-                let checked = request.json_checked(&target, &preview)?;
-                doc["entailments"] = checked.get("entailments").cloned().unwrap_or(J::Null);
-                if let Some(reason) = checked.get("entailmentsUnavailable") {
-                    doc["entailmentsUnavailable"] = reason.clone();
-                }
-                if let Some(g) = &preview.gate {
-                    doc["gate"] = g.to_json();
-                }
-                doc["previewOutcome"] = json!(preview.outcome().name());
-            }
-            Ok(MergeOutcome::UpToDate(_)) => {
-                doc["entailments"] = request.unchanged_entailments(&target, report.target.seq)?;
-            }
-            Ok(MergeOutcome::Conflicts(_)) => {
-                return Err(invalid(
-                    "head-moved",
-                    "merge conflicts changed while computing the preview",
-                ));
-            }
-            Ok(MergeOutcome::Merged(_)) => {
-                return Err(err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "a merge dry run unexpectedly committed",
-                ));
-            }
-            Err(Error::GateFailed(v)) => {
-                doc["gate"] = v.to_json();
-                doc["entailments"] = J::Null;
-                doc["entailmentsUnavailable"] = json!("the merge gate refused the candidate");
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(with_report(
-            Json(doc).into_response(),
-            ds.store.owner_dataset_id(),
-            &report,
-            report.target.seq,
-        ))
-    })
-    .await
-}
-
 fn analysis_parameters(value: &J) -> ApiResult<Params> {
     let mut params = Params(Vec::new());
     match value.get("entailments") {
@@ -1855,7 +1601,7 @@ fn analysis_parameters(value: &J) -> ApiResult<Params> {
     Ok(params)
 }
 
-/// `POST /$/merge/{ds}`: merge, or (`dryRun`) preview the merge commit with the
+/// `POST /api/v1/datasets/{ds}/merge`: merge, or (`dryRun`) preview the merge commit with the
 /// target's write-time validation and quota.
 pub async fn merge(
     State(st): St,
@@ -1864,7 +1610,6 @@ pub async fn merge(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    writable(&st)?;
     let ds = main_dataset(&st, &name)?;
     let v: J = serde_json::from_slice(&body)
         .map_err(|e| invalid("invalid-merge", format!("invalid request body: {e}")))?;
@@ -1931,26 +1676,7 @@ fn branch_param(params: &Params) -> String {
     params.get("branch").unwrap_or(MAIN).to_string()
 }
 
-/// `GET /$/revert/{ds}?branch=&commit=`: what reverting the commit would do.
-pub async fn preview_revert(
-    State(st): St,
-    Path(name): Path<String>,
-    Extension(p): Extension<Principal>,
-    uri: Uri,
-) -> ApiResult {
-    let ds = main_dataset(&st, &name)?;
-    let params = Params::from_query(&uri);
-    let mut v = query_options(&params, &[])?;
-    v["source"] = MAIN.into();
-    let ask = merge_options(&st, &v, true)?;
-    let op = Op::Revert {
-        branch: branch_param(&params),
-        commit: commit_param(&params)?,
-    };
-    run_preview(&p, &name, ds, op, ask.o).await
-}
-
-/// `POST /$/revert/{ds}?branch=&commit=`: revert a commit of the branch's history on the
+/// `POST /api/v1/datasets/{ds}/revert?branch=&commit=`: revert a commit of the branch's history on the
 /// branch, with the merge options of the JSON body, if any.
 pub async fn revert(
     State(st): St,
@@ -1960,7 +1686,6 @@ pub async fn revert(
     uri: Uri,
     body: Bytes,
 ) -> ApiResult {
-    writable(&st)?;
     let ds = main_dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let (v, ask) = pick_options(&st, &body, false)?;
@@ -1998,6 +1723,16 @@ pub async fn execute(
         }
         return Err(e);
     }
+    use sparkles_runtime::http::catalog::{Effect, Resolver};
+    sparkles_runtime::http::policy::resolved(
+        st,
+        Resolver::Publish,
+        if dry_run {
+            Effect::Preview
+        } else {
+            Effect::DataWrite
+        },
+    )?;
     if matches!(op, Op::Merge { .. })
         && let Err(e) = configure_gate(st, &ds, &mut o)
     {
@@ -2131,6 +1866,50 @@ pub async fn execute(
         Ok(r) => r,
         Err(e) => return Err(refused_override(name, &op, &o, dry_run, e)),
     };
+    // Report unresolved conflicts without attempting a write. Pin both
+    // heads between the plan and the dry run so a replacement cannot
+    // supply the candidate for a report on a different branch.
+    if dry_run && matches!(op, Op::Merge { .. }) {
+        let d = ds.clone();
+        let op2 = op.clone();
+        let mut plan = o.clone();
+        // A governed branch cannot execute an unapproved merge. Its preview
+        // runs the gates through the store's non-publishing preview API.
+        let governed = o.approval.is_none() && ds.store.change_requests(op.target())?;
+        plan.preview_plan_only = !governed;
+        let report = blocking(move || Ok(op2.preview(&d.store, &plan)?)).await?;
+        if report.target.branch_id != tds.store.branch_id() {
+            return Err(
+                Error::PreconditionFailed("the preview target identity changed".into()).into(),
+            );
+        }
+        if governed
+            || report.conflicts.is_some() && report.conflicts_found > report.conflicts_resolved
+        {
+            let mut doc = op.json(&report, None);
+            if requested {
+                doc["entailments"] = J::Null;
+                doc["entailmentsUnavailable"] = if governed {
+                    json!("a governed target requires an approved change request")
+                } else {
+                    json!("resolve the merge conflicts to compute a candidate")
+                };
+            }
+            return Ok(with_report(
+                Json(doc).into_response(),
+                ds.store.owner_dataset_id(),
+                &report,
+                report.target.seq,
+            ));
+        }
+        o.expect_source.get_or_insert(report.source.seq);
+        o.expect_target.get_or_insert(report.target.seq);
+        o.expect_target_id.get_or_insert(report.target.branch_id);
+        #[cfg(test)]
+        if requested {
+            ds.store.failpoint("entailment-preview-planned");
+        }
+    }
     let reasoned = tds.read_reasoning().is_some();
     let d = ds.clone();
     let (op2, o2) = (op.clone(), o.clone());
@@ -2415,7 +2194,7 @@ fn start_task(
             })
         },
     );
-    let loc = format!("/$/tasks/{}", task.id);
+    let loc = format!("/api/v1/server/tasks/{}", task.id);
     Ok((
         StatusCode::ACCEPTED,
         [
@@ -2551,23 +2330,7 @@ fn cherry_pick_op(params: &Params) -> ApiResult<Op> {
     })
 }
 
-/// `GET /$/cherry-pick/{ds}?source=&commit=&branch=`: what applying the commit would do.
-pub async fn preview_cherry_pick(
-    State(st): St,
-    Path(name): Path<String>,
-    Extension(p): Extension<Principal>,
-    uri: Uri,
-) -> ApiResult {
-    let ds = main_dataset(&st, &name)?;
-    let params = Params::from_query(&uri);
-    let mut v = query_options(&params, &[])?;
-    v["source"] = MAIN.into();
-    let ask = merge_options(&st, &v, true)?;
-    let op = cherry_pick_op(&params)?;
-    run_preview(&p, &name, ds, op, ask.o).await
-}
-
-/// `POST /$/cherry-pick/{ds}?source=&commit=&branch=`: apply a commit of the source
+/// `POST /api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=`: apply a commit of the source
 /// branch's history to the branch, with the merge options of the JSON body, if any.
 pub async fn cherry_pick(
     State(st): St,
@@ -2577,7 +2340,6 @@ pub async fn cherry_pick(
     uri: Uri,
     body: Bytes,
 ) -> ApiResult {
-    writable(&st)?;
     let ds = main_dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let (v, ask) = pick_options(&st, &body, false)?;
@@ -2606,7 +2368,7 @@ fn relink_error(e: Error) -> ApiError {
     }
 }
 
-/// `POST /$/branches/{ds}/{name}/relink`: move a persistent linked branch onto main's
+/// `POST /api/v1/datasets/{ds}/branches/{name}/relink`: move a persistent linked branch onto main's
 /// current index. The branch keeps its id, head, commits and state. Needs admin on the
 /// branch. With `Prefer: respond-async` it runs as a cancellable task.
 pub async fn relink(
@@ -2669,7 +2431,7 @@ pub async fn relink(
                 })
             },
         );
-        let loc = format!("/$/tasks/{}", task.id);
+        let loc = format!("/api/v1/server/tasks/{}", task.id);
         return Ok((
             StatusCode::ACCEPTED,
             [

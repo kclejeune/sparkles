@@ -268,6 +268,13 @@ impl EvidenceState {
     pub fn json(&self, dataset: &str) -> sparkles::Result<Value> {
         let settings = self.recorded.settings.canonical(&Control::none())?;
         let mut v = self.resolved.json(dataset);
+        if let Value::Object(fields) =
+            sparkles::evidence::wire::settings_body(self.recorded.clone())?
+        {
+            for (name, field) in fields {
+                v.as_object_mut().unwrap().entry(name).or_insert(field);
+            }
+        }
         v["recorded"] = json!({
             "settings": settings.value(),
             "digest": self.recorded.digest,
@@ -375,7 +382,7 @@ impl DriftFence {
     }
 }
 
-/// Refuse `POST /$/evidence/{ds}/detach` when `enabled` is locked to `true` and `graph`
+/// Refuse `POST /api/v1/datasets/{ds}/evidence/detach` when `enabled` is locked to `true` and `graph`
 /// is required by a locked role or locked policy field of the declared settings.
 /// Detaching a graph that is no longer required by the locked settings stays allowed so
 /// an administrator can reconcile drift without weakening protection automatically.

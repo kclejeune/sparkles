@@ -55,7 +55,7 @@ async fn answer(req: RequestBuilder) -> Value {
 #[tokio::test]
 async fn saved_read_cannot_become_an_update_even_when_version_is_reused() {
     let s = Server::start();
-    let def = format!("{}/$/queries/review/selected", s.url);
+    let def = format!("{}/api/v1/datasets/review/stored-queries/selected", s.url);
     let read = answer(
         s.client
             .put(&def)
@@ -65,7 +65,7 @@ async fn saved_read_cannot_become_an_update_even_when_version_is_reused() {
     .await;
     let digest = read["version"]["digest"].as_str().unwrap();
     let run = || {
-        s.post("/review/queries/selected?version=1")
+        s.post("/api/v1/datasets/review/stored-queries/selected/run?version=1")
             .header("accept", "application/sparql-results+json")
             .header("sparkles-query-digest", digest)
     };
@@ -93,11 +93,12 @@ async fn saved_read_cannot_become_an_update_even_when_version_is_reused() {
     assert_eq!(replacement["version"]["version"], 1);
     for req in [
         run(),
-        s.post("/review/queries/selected?version=1&at=head"),
-        s.post("/review/queries/selected?version=1").header(
-            "sparkles-query-digest",
-            replacement["version"]["digest"].as_str().unwrap(),
-        ),
+        s.post("/api/v1/datasets/review/stored-queries/selected/run?version=1&at=head"),
+        s.post("/api/v1/datasets/review/stored-queries/selected/run?version=1")
+            .header(
+                "sparkles-query-digest",
+                replacement["version"]["digest"].as_str().unwrap(),
+            ),
     ] {
         let refusal = req.send().await.unwrap();
         assert!(
@@ -114,7 +115,7 @@ async fn saved_read_cannot_become_an_update_even_when_version_is_reused() {
 #[tokio::test]
 async fn reviewed_apply_checks_branch_uuid_and_head_independently() {
     let s = Server::start();
-    let branches = "/$/branches/review";
+    let branches = "/api/v1/datasets/review/branches";
     let fork = || {
         s.post(branches)
             .header("content-type", "application/json")
@@ -196,7 +197,10 @@ impl Server {
             .unwrap();
         answer(
             self.client
-                .put(format!("{}/$/validation/review", self.url))
+                .put(format!(
+                    "{}/api/v1/datasets/review/settings/validation",
+                    self.url
+                ))
                 .header("content-type", "application/json")
                 .body(
                     json!({"mode":"warn","shapes":{"inline":shapes},"dataGraph":["urn:g"]})
@@ -281,14 +285,14 @@ async fn scoped_forms_keep_lists_and_nested_values_in_the_selected_graph() {
         <urn:Child> sh:property [ sh:path <urn:name> ; sh:minCount 1 ] ."#,
     ).await;
     let fork = || {
-        s.post("/$/branches/review")
+        s.post("/api/v1/datasets/review/branches")
             .header("content-type", "application/json")
             .body(r#"{"name":"draft"}"#)
     };
     let original = answer(fork()).await;
     let model = || {
         s.client.get(format!(
-            "{}/$/forms/review?branch=draft&focus=urn:a&graph=urn:g&nested=true",
+            "{}/api/v1/datasets/review/forms?branch=draft&focus=urn:a&graph=urn:g&nested=true",
             s.url
         ))
     };
@@ -309,7 +313,7 @@ async fn scoped_forms_keep_lists_and_nested_values_in_the_selected_graph() {
             "expect":{"<urn:name>":[name]}}]
     });
     let form = |op: &str| {
-        s.post(&format!("/$/forms/review/{op}"))
+        s.post(&format!("/api/v1/datasets/review/forms/{op}"))
             .header("content-type", "application/json")
             .body(request.to_string())
     };
@@ -326,7 +330,10 @@ async fn scoped_forms_keep_lists_and_nested_values_in_the_selected_graph() {
     assert_eq!(check["preview"]["graphs"][0]["graph"], "urn:g");
     assert_eq!(check["validation"]["conforms"], true);
     s.client
-        .delete(format!("{}/$/branches/review/draft?force=true", s.url))
+        .delete(format!(
+            "{}/api/v1/datasets/review/branches/draft?force=true",
+            s.url
+        ))
         .send()
         .await
         .unwrap()

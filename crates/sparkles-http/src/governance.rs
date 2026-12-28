@@ -42,9 +42,9 @@ const MAX_SCAN: usize = 2000;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/vocabularies/{ds}", get(list_vocabularies))
+        .route("/api/v1/datasets/{ds}/vocabularies", get(list_vocabularies))
         .route(
-            "/$/vocabularies/{ds}/{id}",
+            "/api/v1/datasets/{ds}/vocabularies/{id}",
             get(get_vocabulary)
                 .put(put_vocabulary)
                 .delete(delete_vocabulary),
@@ -862,7 +862,7 @@ fn write_options() -> sparkles::guard::WriteOptions {
     }
 }
 
-/// `PUT /$/vocabularies/{ds}/{id}`: govern a protected release branch, or change a
+/// `PUT /api/v1/datasets/{ds}/vocabularies/{id}`: govern a protected release branch, or change a
 /// vocabulary's title, graphs and roles. Needs `admin` on the whole release branch.
 /// Creating one requires change requests on the branch before the vocabulary is
 /// written, so a failure leaves the branch refusing merges rather than open.
@@ -1085,7 +1085,7 @@ async fn put_vocabulary(
     .await
 }
 
-/// `DELETE /$/vocabularies/{ds}/{id}`: stop governing a release branch. Needs `admin`
+/// `DELETE /api/v1/datasets/{ds}/vocabularies/{id}`: stop governing a release branch. Needs `admin`
 /// on the whole branch, and no open request. The vocabulary goes first and the branch's
 /// requirement after it, so a failure leaves the branch refusing merges.
 async fn delete_vocabulary(

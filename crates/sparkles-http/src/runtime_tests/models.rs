@@ -391,7 +391,7 @@ fn refusals_and_outages() {
 }
 
 /// Keys come from named secrets, go out only in the request header, and never appear
-/// in `GET /$/models`, in an error or in a record (A19).
+/// in `GET /api/v1/server/models`, in an error or in a record (A19).
 #[test]
 fn keys_stay_in_headers() {
     let key = "sk-test-0123456789-secret";
@@ -738,7 +738,7 @@ fn describe_lists_roles_and_models() {
     assert_eq!(d["roles"]["summarize"], json!([]));
 }
 
-/// `GET /$/models` and `POST /$/models/{name}/test` over HTTP (A19, A26).
+/// `GET /api/v1/server/models` and `POST /api/v1/server/models/{name}/test` over HTTP (A19, A26).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_routes() {
     use axum::body::Body;
@@ -765,7 +765,11 @@ async fn the_routes() {
             .unwrap();
         (status, String::from_utf8_lossy(&b).into_owned())
     };
-    let get = || Request::get("/$/models").body(Body::empty()).unwrap();
+    let get = || {
+        Request::get("/api/v1/server/models")
+            .body(Body::empty())
+            .unwrap()
+    };
     // no configuration
     let app = crate::router(Arc::new(state()));
     let (s, b) = send(app.clone(), get()).await;
@@ -776,7 +780,7 @@ async fn the_routes() {
     );
     let (s, b) = send(
         app,
-        Request::post("/$/models/x/test")
+        Request::post("/api/v1/server/models/x/test")
             .body(Body::empty())
             .unwrap(),
     )
@@ -808,7 +812,7 @@ async fn the_routes() {
     let app = crate::router(Arc::new(st));
     let (s, b) = send(
         app.clone(),
-        Request::post("/$/models/gw/test")
+        Request::post("/api/v1/server/models/gw/test")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"model":"m1","timeoutSeconds":10}"#))
             .unwrap(),
@@ -840,7 +844,7 @@ async fn the_routes() {
     assert_eq!(v["providers"][1]["models"][0]["status"]["state"], "ok");
     let (s, b) = send(
         app.clone(),
-        Request::post("/$/models/nope/test")
+        Request::post("/api/v1/server/models/nope/test")
             .body(Body::empty())
             .unwrap(),
     )
@@ -849,7 +853,7 @@ async fn the_routes() {
     assert!(b.contains("unknown-provider"));
     let (s, _) = send(
         app,
-        Request::post("/$/models/gw/test")
+        Request::post("/api/v1/server/models/gw/test")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"endpoint":"http://evil.example"}"#))
             .unwrap(),
@@ -864,7 +868,7 @@ async fn the_routes() {
 
 /// A provider whose certificate no system trusts (spec C19 §11.6): refused by default,
 /// reached with its CA as `tls.caCert` from a file or a secret, and reached with
-/// `insecureSkipVerify`, which `GET /$/models` reports as unverified. The outbound
+/// `insecureSkipVerify`, which `GET /api/v1/server/models` reports as unverified. The outbound
 /// policy still applies with either option.
 #[cfg(feature = "tls")]
 #[test]

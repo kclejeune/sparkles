@@ -8,7 +8,7 @@ async fn login(s: &AuthServer, body: &str, origin: &str) -> R {
     call(
         &s.app,
         "POST",
-        "/$/auth/login",
+        "/api/v1/auth/login",
         &[("content-type", "application/json"), ("origin", origin)],
         body,
     )
@@ -34,7 +34,7 @@ async fn password_login_and_session_csrf() {
         "{set}"
     );
     let cookie = r.cookie("sparkles_session").unwrap();
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     assert_eq!(who["principal"]["name"], "bob");
@@ -87,7 +87,7 @@ async fn password_login_and_session_csrf() {
     let lo = call(
         &s.app,
         "POST",
-        "/$/auth/logout",
+        "/api/v1/auth/logout",
         &[("cookie", &cookie), ("x-sparkles-csrf", &csrf)],
         "",
     )
@@ -129,7 +129,7 @@ async fn a_logout_that_cannot_be_stored_is_an_error() {
     )
     .await;
     let cookie = r.cookie("sparkles_session").unwrap();
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     let csrf = who["csrfToken"].as_str().unwrap().to_string();
@@ -139,7 +139,7 @@ async fn a_logout_that_cannot_be_stored_is_an_error() {
     let lo = call(
         &s.app,
         "POST",
-        "/$/auth/logout",
+        "/api/v1/auth/logout",
         &[("cookie", &cookie), ("x-sparkles-csrf", &csrf)],
         "",
     )
@@ -157,7 +157,7 @@ async fn a_logout_that_cannot_be_stored_is_an_error() {
             .unwrap()
             .contains("Max-Age=0")
     );
-    let after = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "").await;
+    let after = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "").await;
     assert_ne!(after.json()["principal"]["name"], "bob", "{}", after.text());
 }
 
@@ -207,7 +207,7 @@ fn token_login_server() -> AuthServer {
 #[tokio::test]
 async fn token_login_is_off_unless_configured() {
     let s = auth_server();
-    let config = get_as(&s.app, "/$/auth/config", None).await.json();
+    let config = get_as(&s.app, "/api/v1/auth/config", None).await.json();
     assert_eq!(config["methods"], serde_json::json!(["password"]));
     // a valid minted token opens no session
     let m = mint_as(&s.app, &[("authorization", &b("bob"))], r#"{"name":"ui"}"#).await;
@@ -221,11 +221,11 @@ async fn token_login_is_off_unless_configured() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert!(r.set_cookie("sparkles_session").is_none());
     // the token still authenticates API requests
-    let who = get_as(&s.app, "/$/whoami", Some(&bearer(&token))).await;
+    let who = get_as(&s.app, "/api/v1/auth/me", Some(&bearer(&token))).await;
     assert_eq!(who.json()["principal"]["kind"], "token");
     // turned on, the login page offers it, and a static token is still refused
     let s = token_login_server();
-    let config = get_as(&s.app, "/$/auth/config", None).await.json();
+    let config = get_as(&s.app, "/api/v1/auth/config", None).await.json();
     assert_eq!(config["methods"], serde_json::json!(["token", "password"]));
     let stat = login(
         &s,
@@ -263,7 +263,7 @@ async fn token_login_dies_with_its_token() {
         .unwrap();
     assert!((3590..=3600).contains(&max_age), "{set}");
     let cookie = r.cookie("sparkles_session").unwrap();
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     assert_eq!(who["principal"]["kind"], "token");
@@ -272,13 +272,13 @@ async fn token_login_dies_with_its_token() {
     let del = call(
         &s.app,
         "DELETE",
-        &format!("/$/auth/tokens/{id}"),
+        &format!("/api/v1/auth/tokens/{id}"),
         &[("authorization", &b("bob"))],
         "",
     )
     .await;
     assert_eq!(del.status, StatusCode::NO_CONTENT);
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     assert_eq!(who["principal"]["kind"], "anonymous");
@@ -291,7 +291,7 @@ async fn tampered_cookies_are_anonymous() {
     let (name, value) = cookie.split_once('=').unwrap();
     let (id, _sig) = value.rsplit_once('.').unwrap();
     let forged = format!("{name}={id}.{}", "A".repeat(43));
-    let r = call(&s.app, "GET", "/$/whoami", &[("cookie", &forged)], "").await;
+    let r = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &forged)], "").await;
     assert_eq!(r.json()["principal"]["kind"], "anonymous");
     assert!(
         r.set_cookie("sparkles_session")
@@ -332,13 +332,13 @@ async fn sessions_survive_restarts_until_the_key_changes() {
         1
     );
     let s = s.restart();
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     assert_eq!(who["principal"]["name"], "bob");
     std::fs::remove_file(s.dir.path().join("auth/session.key")).unwrap();
     let s = s.restart();
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     assert_eq!(who["principal"]["kind"], "anonymous");
@@ -391,7 +391,7 @@ async fn one_owner_cannot_log_everyone_out() {
     let kind = |cookie: String| {
         let app = s.app.clone();
         async move {
-            let who = call(&app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+            let who = call(&app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
                 .await
                 .json();
             who["principal"]["kind"].as_str().unwrap().to_string()
@@ -421,19 +421,19 @@ async fn an_ontology_read_that_fetches_imports_passes_the_write_gates() {
             let r = login(s, &body, "http://localhost:3030").await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
             let cookie = r.cookie("sparkles_session").unwrap();
-            let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+            let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
                 .await
                 .json();
             (cookie, who["csrfToken"].as_str().unwrap().to_string())
         }
     };
     let (cookie, csrf) = session("carol").await;
-    let fetch = "/$/ontology/wiki?imports=fetch";
+    let fetch = "/api/v1/datasets/wiki/ontology?imports=fetch";
     // a plain read needs no token
     let r = call(
         &s.app,
         "GET",
-        "/$/ontology/wiki",
+        "/api/v1/datasets/wiki/ontology",
         &[("cookie", &cookie)],
         "",
     )
@@ -443,9 +443,9 @@ async fn an_ontology_read_that_fetches_imports_passes_the_write_gates() {
     // is percent-encoded, which the gate decodes as the handler does
     for uri in [
         fetch,
-        "/$/ontology/wiki?imports=dataset&imports=fetch",
-        "/$/ontology/wiki?imports=fe%74ch",
-        "/$/ontology/wiki?%69mports=fetch",
+        "/api/v1/datasets/wiki/ontology?imports=dataset&imports=fetch",
+        "/api/v1/datasets/wiki/ontology?imports=fe%74ch",
+        "/api/v1/datasets/wiki/ontology?%69mports=fetch",
     ] {
         let r = call(&s.app, "GET", uri, &[("cookie", &cookie)], "").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.text());
@@ -453,8 +453,8 @@ async fn an_ontology_read_that_fetches_imports_passes_the_write_gates() {
     }
     // another case is no fetch at all, and the handler refuses it
     for uri in [
-        "/$/ontology/wiki?imports=FETCH",
-        "/$/ontology/wiki?imports=Fetch",
+        "/api/v1/datasets/wiki/ontology?imports=FETCH",
+        "/api/v1/datasets/wiki/ontology?imports=Fetch",
     ] {
         let r = call(&s.app, "GET", uri, &[("cookie", &cookie)], "").await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
@@ -499,7 +499,7 @@ async fn an_ontology_read_that_fetches_imports_passes_the_write_gates() {
     let r = call(
         &s.app,
         "POST",
-        "/$/ontology/wiki/check",
+        "/api/v1/datasets/wiki/ontology/check",
         &[("cookie", &cookie), ("content-type", "application/json")],
         r#"{"imports":"fetch"}"#,
     )
@@ -508,7 +508,7 @@ async fn an_ontology_read_that_fetches_imports_passes_the_write_gates() {
     assert_eq!(r.json()["error"], "CSRF token missing or invalid");
     // a writer without admin access cannot fetch, with or without the token
     let (cookie, csrf) = session("bob").await;
-    for uri in [fetch, "/$/ontology/wiki?imports=fe%74ch"] {
+    for uri in [fetch, "/api/v1/datasets/wiki/ontology?imports=fe%74ch"] {
         let r = call(
             &s.app,
             "GET",

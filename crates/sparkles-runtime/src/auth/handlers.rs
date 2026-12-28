@@ -1,4 +1,4 @@
-//! The `/$/auth/*` routes: discovery, UI logins and logout, OIDC, the token API and the
+//! The `/api/v1/auth/*` routes: discovery, UI logins and logout, OIDC, the token API and the
 //! CLI grants (device codes, loopback codes and the token endpoint).
 
 use super::grants::{Issued, Poll};
@@ -30,35 +30,38 @@ pub const SESSION_COOKIE: &str = "sparkles_session";
 /// Name of the cookie binding an OIDC login to its browser.
 const OIDC_COOKIE: &str = "sparkles_oidc";
 
-/// Largest body of an `/$/auth/*` request (JSON or form, a few fields): `413` past it.
+/// Largest body of an `/api/v1/auth/*` request (JSON or form, a few fields): `413` past it.
 pub const MAX_AUTH_BODY: usize = 64 << 10;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/auth/config", get(config))
-        .route("/$/auth/login", post(login))
-        .route("/$/auth/logout", post(logout))
-        .route("/$/auth/oidc/login", get(oidc_login))
-        .route("/$/auth/oidc/callback", get(oidc_callback))
+        .route("/api/v1/auth/config", get(config))
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/oidc/login", get(oidc_login))
+        .route("/api/v1/auth/oidc/callback", get(oidc_callback))
         .route(
-            "/$/auth/oidc/backchannel-logout",
+            "/api/v1/auth/oidc/backchannel-logout",
             post(oidc_backchannel_logout),
         )
         .route(
-            "/$/auth/oidc/frontchannel-logout",
+            "/api/v1/auth/oidc/frontchannel-logout",
             get(oidc_frontchannel_logout),
         )
         .route(
-            "/$/auth/tokens",
+            "/api/v1/auth/tokens",
             get(list_tokens).post(mint_token).delete(revoke_by_owner),
         )
-        .route("/$/auth/tokens/{id}", delete(revoke_token))
-        .route("/$/auth/device", post(device_start))
-        .route("/$/auth/device/{user_code}", get(device_info))
-        .route("/$/auth/device/{user_code}/approve", post(device_approve))
-        .route("/$/auth/device/{user_code}/deny", post(device_deny))
-        .route("/$/auth/cli/authorize", post(cli_authorize))
-        .route("/$/auth/token", post(token_endpoint))
+        .route("/api/v1/auth/tokens/{id}", delete(revoke_token))
+        .route("/api/v1/auth/device", post(device_start))
+        .route("/api/v1/auth/device/{user_code}", get(device_info))
+        .route(
+            "/api/v1/auth/device/{user_code}/approve",
+            post(device_approve),
+        )
+        .route("/api/v1/auth/device/{user_code}/deny", post(device_deny))
+        .route("/api/v1/auth/cli/authorize", post(cli_authorize))
+        .route("/api/v1/auth/token", post(token_endpoint))
         .layer(DefaultBodyLimit::max(MAX_AUTH_BODY))
 }
 
@@ -70,7 +73,7 @@ fn bad(msg: &str) -> Response {
     json_error(StatusCode::BAD_REQUEST, msg)
 }
 
-/// The auth state, or a 404 (every `/$/auth/*` route but `config` is absent without
+/// The auth state, or a 404 (every `/api/v1/auth/*` route but `config` is absent without
 /// auth).
 #[allow(clippy::result_large_err)]
 fn auth_of(st: &AppState) -> Result<Arc<Auth>, Response> {
@@ -149,7 +152,7 @@ fn audit_token_minted(rec: &TokenRecord) {
 
 // ----------------------------------------------------------------------- config ------
 
-/// `GET /$/auth/config`: the login methods, for the UI and the CLI.
+/// `GET /api/v1/auth/config`: the login methods, for the UI and the CLI.
 async fn config(State(st): St) -> Response {
     let Some(auth) = st.auth.clone() else {
         return no_store(axum::Json(json!({ "enabled": false })).into_response());
@@ -159,7 +162,8 @@ async fn config(State(st): St) -> Response {
     let mut doc = json!({ "enabled": true });
     if let Some(o) = &p.oidc {
         methods.push("oidc");
-        doc["oidc"] = json!({ "loginUrl": "/$/auth/oidc/login", "displayName": o.display_name });
+        doc["oidc"] =
+            json!({ "loginUrl": "/api/v1/auth/oidc/login", "displayName": o.display_name });
     }
     if p.token_login {
         methods.push("token");
@@ -173,8 +177,8 @@ async fn config(State(st): St) -> Response {
     doc["methods"] = json!(methods);
     doc["cli"] = json!({
         "authorizeUrl": "/ui/cli/authorize",
-        "deviceAuthorizationEndpoint": "/$/auth/device",
-        "tokenEndpoint": "/$/auth/token",
+        "deviceAuthorizationEndpoint": "/api/v1/auth/device",
+        "tokenEndpoint": "/api/v1/auth/token",
         "deviceVerificationUri": "/ui/cli/device",
     });
     no_store(axum::Json(doc).into_response())
@@ -247,7 +251,7 @@ fn network(addr: &Option<Extension<ClientAddr>>) -> Option<ClientKey> {
     addr.as_ref().map(|Extension(c)| c.0.network())
 }
 
-/// `POST /$/auth/login` with `{user, password}` or `{token}`: a session cookie.
+/// `POST /api/v1/auth/login` with `{user, password}` or `{token}`: a session cookie.
 async fn login(
     State(st): St,
     adm: Option<Extension<Admission>>,
@@ -421,7 +425,7 @@ async fn login(
     no_store(r)
 }
 
-/// `POST /$/auth/logout`: end the session; `{redirect}` is the IdP's or proxy's logout
+/// `POST /api/v1/auth/logout`: end the session; `{redirect}` is the IdP's or proxy's logout
 /// page when there is one.
 async fn logout(State(st): St, Extension(p): Extension<Principal>, headers: HeaderMap) -> Response {
     let auth = match auth_of(&st) {
@@ -497,7 +501,7 @@ fn login_error(code: &str) -> Response {
     no_store(r)
 }
 
-/// `GET /$/auth/oidc/login?return_to=/ui/…`: redirect to the provider.
+/// `GET /api/v1/auth/oidc/login?return_to=/ui/…`: redirect to the provider.
 async fn oidc_login(
     State(st): St,
     headers: HeaderMap,
@@ -547,7 +551,7 @@ fn strings(v: Option<&J>) -> Vec<String> {
     }
 }
 
-/// `GET /$/auth/oidc/callback?code&state`: finish the login and start a session.
+/// `GET /api/v1/auth/oidc/callback?code&state`: finish the login and start a session.
 async fn oidc_callback(
     State(st): St,
     headers: HeaderMap,
@@ -719,7 +723,7 @@ async fn oidc_callback(
     no_store(r)
 }
 
-/// `POST /$/auth/oidc/backchannel-logout` with a form field `logout_token` (OpenID
+/// `POST /api/v1/auth/oidc/backchannel-logout` with a form field `logout_token` (OpenID
 /// Connect Back-Channel Logout 1.0): the provider ends sessions it names by `sid` or
 /// `sub`. Tokens minted from those sessions are not revoked; they belong to the account.
 async fn oidc_backchannel_logout(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
@@ -784,7 +788,7 @@ struct FrontchannelLogout {
     sid: Option<String>,
 }
 
-/// `GET /$/auth/oidc/frontchannel-logout?iss=…&sid=…` (OpenID Connect Front-Channel
+/// `GET /api/v1/auth/oidc/frontchannel-logout?iss=…&sid=…` (OpenID Connect Front-Channel
 /// Logout 1.0): a page of the provider embeds this in a frame, which ends the session
 /// with that `sid`. The browser sends no cookie to a cross-site frame, so the `sid`,
 /// which only the provider and this server know, is what selects the session.
@@ -1030,7 +1034,7 @@ fn same_owner(a: &Identity, b: &Identity) -> bool {
     a.kind == b.kind && a.name == b.name
 }
 
-/// `GET /$/auth/tokens[?all=true]`
+/// `GET /api/v1/auth/tokens[?all=true]`
 async fn list_tokens(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -1068,7 +1072,7 @@ async fn list_tokens(
     no_store(axum::Json(json!({ "tokens": tokens })).into_response())
 }
 
-/// `POST /$/auth/tokens`
+/// `POST /api/v1/auth/tokens`
 async fn mint_token(State(st): St, Extension(p): Extension<Principal>, body: Bytes) -> Response {
     let auth = match auth_of(&st) {
         Ok(a) => a,
@@ -1093,7 +1097,7 @@ async fn mint_token(State(st): St, Extension(p): Extension<Principal>, body: Byt
     }
 }
 
-/// `DELETE /$/auth/tokens/{id}` (`self`: the token in use)
+/// `DELETE /api/v1/auth/tokens/{id}` (`self`: the token in use)
 async fn revoke_token(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -1140,7 +1144,7 @@ async fn revoke_token(
     }
 }
 
-/// `DELETE /$/auth/tokens?owner=oidc:alice@…` (server-admin)
+/// `DELETE /api/v1/auth/tokens?owner=oidc:alice@…` (server-admin)
 async fn revoke_by_owner(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -1174,7 +1178,7 @@ async fn revoke_by_owner(
 
 // ---------------------------------------------------------------- device grants ------
 
-/// `POST /$/auth/device` (RFC 8628 §3.1)
+/// `POST /api/v1/auth/device` (RFC 8628 §3.1)
 async fn device_start(
     State(st): St,
     addr: Option<Extension<ClientAddr>>,
@@ -1248,7 +1252,7 @@ fn unknown_code(auth: &Auth, keys: [ClientKey; 2]) -> Response {
     ))
 }
 
-/// `GET /$/auth/device/{user_code}` (interactive): the grant, for the approval page.
+/// `GET /api/v1/auth/device/{user_code}` (interactive): the grant, for the approval page.
 async fn device_info(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -1288,7 +1292,7 @@ fn issued(token: &Zeroizing<String>, rec: &TokenRecord, p: &Principal) -> Issued
     }
 }
 
-/// `POST /$/auth/device/{user_code}/approve` (interactive): mint the token the CLI's
+/// `POST /api/v1/auth/device/{user_code}/approve` (interactive): mint the token the CLI's
 /// next poll retrieves.
 async fn device_approve(
     State(st): St,
@@ -1341,7 +1345,7 @@ async fn device_approve(
     no_store(axum::Json(json!({ "approved": true, "tokenId": rec.id })).into_response())
 }
 
-/// `POST /$/auth/device/{user_code}/deny` (interactive)
+/// `POST /api/v1/auth/device/{user_code}/deny` (interactive)
 async fn device_deny(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -1384,7 +1388,7 @@ struct AuthorizeBody {
     mint: MintBody,
 }
 
-/// `POST /$/auth/cli/authorize` (interactive): mint a token for a CLI waiting on
+/// `POST /api/v1/auth/cli/authorize` (interactive): mint a token for a CLI waiting on
 /// `127.0.0.1:port`, and hand the browser a one-time code for it.
 async fn cli_authorize(State(st): St, Extension(p): Extension<Principal>, body: Bytes) -> Response {
     let auth = match auth_of(&st) {
@@ -1475,7 +1479,7 @@ fn loopback_port(uri: &str) -> Option<u16> {
     (path == "callback").then(|| port.parse().ok())?
 }
 
-/// `POST /$/auth/token`: the OAuth token endpoint of both CLI grants.
+/// `POST /api/v1/auth/token`: the OAuth token endpoint of both CLI grants.
 async fn token_endpoint(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let auth = match auth_of(&st) {
         Ok(a) => a,

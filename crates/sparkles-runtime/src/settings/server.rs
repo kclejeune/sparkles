@@ -524,7 +524,9 @@ pub fn start_with(
         s.server.sealing.prepare(&dir)?;
     }
     s.server.load_declared(args, inline)?;
-    s.server.load_runtime()?;
+    if !st.config_registry.lock_config {
+        s.server.load_runtime()?;
+    }
     s.set_models_file(args.model_config.clone());
     st.resources.set_declared(inline.sources.clone());
     st.settings = s;
@@ -580,9 +582,11 @@ pub(crate) fn prepare<'a>(
     layers
         .load_declared(args, inline)
         .map_err(|e| rejected("invalid declared models", e))?;
-    layers
-        .load_runtime()
-        .map_err(|e| rejected("invalid runtime settings", e))?;
+    if !st.config_registry.lock_config {
+        layers
+            .load_runtime()
+            .map_err(|e| rejected("invalid runtime settings", e))?;
+    }
     // Only failures of the declared settings belong in the file report. Record
     // them after redaction and leave readAt unchanged until publication.
     let record_settings_error = |error: &anyhow::Error| {

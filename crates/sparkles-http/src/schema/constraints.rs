@@ -1,5 +1,5 @@
-//! The SHACL constraints layer of the schema report: `shapes=` on `GET /$/schema/{ds}`
-//! and `GET /$/schema/{ds}/constraints`.
+//! The SHACL constraints layer of the schema report: `shapes=` on `GET /api/v1/datasets/{ds}/schema`
+//! and `GET /api/v1/datasets/{ds}/schema/constraints`.
 //!
 //! Without `shapes=`, the layer holds the shapes of the dataset's write-time SHACL
 //! validation, when it has one, and is left out otherwise. `shapes=guard` asks for them
@@ -27,7 +27,7 @@ pub(crate) fn shapes_param(params: &Params) -> ApiResult<ShapesRequest> {
     ShapesRequest::from_values(&params.all("shapes")).map_err(bad)
 }
 
-/// `GET /$/schema/{ds}/constraints`: the constraints layer alone, without computing the
+/// `GET /api/v1/datasets/{ds}/schema/constraints`: the constraints layer alone, without computing the
 /// rest of the report.
 pub(crate) async fn constraints(
     st: St,

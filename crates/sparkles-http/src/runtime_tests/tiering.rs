@@ -165,7 +165,7 @@ async fn finish(st: &AppState) {
 #[tokio::test]
 async fn a_new_generation_moves_once_and_reports_it() {
     let f = server(|_, _| {});
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status(&f.app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["configured"], true);
     assert_eq!(j["state"], "pending", "{j}");
     assert_eq!(j["tieredRanges"], 0);
@@ -175,7 +175,7 @@ async fn a_new_generation_moves_once_and_reports_it() {
 
     tick(&f.st, Instant::now());
     finish(&f.st).await;
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status(&f.app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["state"], "idle", "{j}");
     assert_eq!(j["tieredRanges"], pending);
     assert_eq!(j["tieredBytes"], bytes);
@@ -201,7 +201,10 @@ async fn a_new_generation_moves_once_and_reports_it() {
     tick(&f.st, Instant::now());
     finish(&f.st).await;
     assert_eq!(transfers(&f.st).len(), 2);
-    assert_eq!(status(&f.app, "/$/tiering/p").await["state"], "idle");
+    assert_eq!(
+        status(&f.app, "/api/v1/datasets/p/tiering").await["state"],
+        "idle"
+    );
 
     let (_, m) = get(&f.app, "/$/metrics", None).await;
     assert!(
@@ -220,7 +223,7 @@ async fn a_failed_transfer_waits_and_keeps_the_reason_out_of_the_answer() {
     finish(&f.st).await;
     tick(&f.st, now);
     assert_eq!(transfers(&f.st).len(), 1);
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status(&f.app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["state"], "deferred", "{j}");
     assert_eq!(j["deferred"], "backoff");
     assert_eq!(j["failures"], 1);
@@ -230,7 +233,7 @@ async fn a_failed_transfer_waits_and_keeps_the_reason_out_of_the_answer() {
     f.bucket.refuse.store(false, SeqCst);
     tick(&f.st, now + Duration::from_secs(3600));
     finish(&f.st).await;
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status(&f.app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["state"], "idle", "{j}");
     assert_eq!(j["failures"], 0);
 }
@@ -248,7 +251,7 @@ async fn transfers_share_the_limit_and_yield_to_a_compaction() {
     });
     tick(&f.st, Instant::now());
     assert!(transfers(&f.st).is_empty());
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status(&f.app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["deferred"], "compaction", "{j}");
     held.store(false, SeqCst);
     let t0 = Instant::now();
@@ -318,7 +321,10 @@ async fn a_branch_rename_keeps_its_running_transfer() {
         }
         let j = status_json(&f.st, &dev, true).unwrap();
         assert_eq!(j["state"], "running", "{j}");
-        assert_eq!(status(&f.app, "/$/tiering/p").await["state"], "deferred");
+        assert_eq!(
+            status(&f.app, "/api/v1/datasets/p/tiering").await["state"],
+            "deferred"
+        );
         f.bucket.hold.store(false, SeqCst);
         finish(&f.st).await;
         let j = status_json(&f.st, &dev, true).unwrap();
@@ -328,7 +334,10 @@ async fn a_branch_rename_keeps_its_running_transfer() {
         tick(&f.st, Instant::now());
         finish(&f.st).await;
         assert_eq!(transfers(&f.st).len(), 3);
-        assert_eq!(status(&f.app, "/$/tiering/p").await["state"], "idle");
+        assert_eq!(
+            status(&f.app, "/api/v1/datasets/p/tiering").await["state"],
+            "idle"
+        );
     }
 }
 
@@ -348,8 +357,8 @@ async fn a_pass_with_more_transfers_than_slots_queues_none() {
         assert_eq!(f.st.task_queue.counts(), (1, 0));
     }
     let waiting = match transfers(&f.st)[0].dataset.as_str() {
-        "p" => "/$/tiering/q",
-        _ => "/$/tiering/p",
+        "p" => "/api/v1/datasets/q/tiering",
+        _ => "/api/v1/datasets/p/tiering",
     };
     let j = status(&f.app, waiting).await;
     assert_eq!(j["state"], "deferred", "{j}");
@@ -403,12 +412,12 @@ async fn a_restore_cancels_a_transfer_that_starts_as_it_reserves() {
     let j = status_json(&f.st, &p, true).unwrap();
     assert_eq!(j["deferred"], "restore", "{j}");
     // A request for the dataset is refused for as long as the restore holds it.
-    let (code, body) = get(&f.app, "/$/tiering/p", None).await;
+    let (code, body) = get(&f.app, "/api/v1/datasets/p/tiering", None).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let j: J = serde_json::from_str(&body).unwrap();
     assert_eq!(j["code"], "dataset-restoring", "{j}");
     drop(reservation);
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status(&f.app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["tieredRanges"], 0, "{j}");
 }
 
@@ -430,7 +439,7 @@ async fn a_superseded_transfer_reports_what_it_moved() {
     tick(&f.st, Instant::now());
     finish(&f.st).await;
     ds.store.set_failpoint("tier-before-publish", None);
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status(&f.app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["last"]["outcome"], "superseded", "{j}");
     assert_eq!(j["last"]["ranges"], 1);
     let bytes = j["last"]["bytes"].as_u64().unwrap();
@@ -450,7 +459,7 @@ async fn ranges_above_the_cache_size_are_reported_and_not_retried() {
     let f = server_with(1, 1, |_, _| {});
     tick(&f.st, Instant::now());
     assert!(transfers(&f.st).is_empty());
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status(&f.app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["state"], "idle", "{j}");
     assert_eq!(j["pendingRanges"], 0);
     assert!(j["oversizedRanges"].as_u64().unwrap() > 0, "{j}");
@@ -461,10 +470,10 @@ async fn ranges_above_the_cache_size_are_reported_and_not_retried() {
 async fn datasets_with_nothing_to_move_say_why() {
     let f = server(|_, _| {});
     f.st.create("m", DbType::Mem).unwrap();
-    let j = status(&f.app, "/$/tiering/m").await;
+    let j = status(&f.app, "/api/v1/datasets/m/tiering").await;
     assert_eq!(j["state"], "blocked", "{j}");
     assert_eq!(j["blocker"], "memory");
-    let (code, _) = get(&f.app, "/$/tiering/none", None).await;
+    let (code, _) = get(&f.app, "/api/v1/datasets/none/tiering", None).await;
     assert_eq!(code, StatusCode::NOT_FOUND);
 
     let dir = tempfile::tempdir().unwrap();
@@ -473,7 +482,7 @@ async fn datasets_with_nothing_to_move_say_why() {
     st.create("p", DbType::Persistent).unwrap();
     tick(&st, Instant::now());
     let app = router(st);
-    let j = status(&app, "/$/tiering/p").await;
+    let j = status(&app, "/api/v1/datasets/p/tiering").await;
     assert_eq!(j["configured"], false);
     assert_eq!(j["state"], "off");
     let (_, m) = get(&app, "/$/metrics", None).await;
@@ -508,15 +517,15 @@ async fn a_reader_does_not_see_the_shared_cache() {
             base64::engine::general_purpose::STANDARD.encode(format!("{user}:pw"))
         )
     };
-    let (code, body) = get(&f.app, "/$/tiering/p", Some(&basic("reader"))).await;
+    let (code, body) = get(&f.app, "/api/v1/datasets/p/tiering", Some(&basic("reader"))).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     let j: J = serde_json::from_str(&body).unwrap();
     assert_eq!(j["state"], "pending");
     assert!(j.get("cache").is_none(), "{j}");
-    let (code, body) = get(&f.app, "/$/tiering/p", Some(&basic("root"))).await;
+    let (code, body) = get(&f.app, "/api/v1/datasets/p/tiering", Some(&basic("root"))).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     let j: J = serde_json::from_str(&body).unwrap();
     assert!(j["cache"].is_object(), "{j}");
-    let (code, _) = get(&f.app, "/$/tiering/p", Some(&basic("other"))).await;
+    let (code, _) = get(&f.app, "/api/v1/datasets/p/tiering", Some(&basic("other"))).await;
     assert!(code == StatusCode::FORBIDDEN || code == StatusCode::NOT_FOUND);
 }

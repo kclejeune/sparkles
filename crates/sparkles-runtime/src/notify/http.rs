@@ -1,5 +1,5 @@
-//! The routes of spec C21 §8: `GET /$/notifications` and
-//! `POST /$/notifications/test/{channel}`, both for server administrators. The
+//! The routes of spec C21 §8: `GET /api/v1/server/notifications` and
+//! `POST /api/v1/server/notifications/test/{channel}`, both for server administrators. The
 //! configuration is the server-wide settings kind at
 //! `/api/v1/server/settings/notifications`.
 
@@ -17,8 +17,8 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/notifications", get(status))
-        .route("/$/notifications/test/{channel}", post(test))
+        .route("/api/v1/server/notifications", get(status))
+        .route("/api/v1/server/notifications/test/{channel}", post(test))
 }
 
 async fn status(State(st): St) -> ApiResult<Json<Value>> {

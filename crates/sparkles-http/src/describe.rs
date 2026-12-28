@@ -1,5 +1,5 @@
 //! How DESCRIBE describes a resource (spec G06 Phase 2): the dataset's setting at
-//! `/$/describe/{ds}`, kept in its `describe.json`, and the request parameters that
+//! `/api/v1/datasets/{ds}/settings/describe`, kept in its `describe.json`, and the request parameters that
 //! choose another mode or lower the limits for one query.
 //!
 //! Authorization (the route table in `auth/routes.rs`): `GET` needs `read` on `{ds}`,
@@ -12,7 +12,7 @@ pub use sparkles_runtime::http::describe_ctx::{
     SPARKLES_DESCRIBE_TRUNCATED, request_options, validate_params,
 };
 
-/// The setting as `GET /$/describe/{ds}` reports it.
+/// The setting as `GET /api/v1/datasets/{ds}/settings/describe` reports it.
 pub fn status_json(ds: &Dataset) -> J {
     serde_json::to_value(ds.dataset.settings().describe().status()).unwrap_or_default()
 }
@@ -22,7 +22,7 @@ async fn get_setting(State(st): St, Path(name): Path<String>) -> ApiResult<Json<
     Ok(Json(status_json(&ds)))
 }
 
-/// `PUT /$/describe/{ds}`: replace the setting with the JSON object's options. Options it
+/// `PUT /api/v1/datasets/{ds}/settings/describe`: replace the setting with the JSON object's options. Options it
 /// leaves out take their defaults.
 async fn put_setting(
     State(st): St,
@@ -30,7 +30,7 @@ async fn put_setting(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let mut j: J = serde_json::from_slice(&body)
@@ -50,10 +50,10 @@ async fn put_setting(
     .await
 }
 
-/// `DELETE /$/describe/{ds}`: back to the defaults.
+/// `DELETE /api/v1/datasets/{ds}/settings/describe`: back to the defaults.
 async fn delete_setting(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {
@@ -65,7 +65,7 @@ async fn delete_setting(State(st): St, Path(name): Path<String>) -> ApiResult<Js
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route(
-        "/$/describe/{ds}",
+        "/api/v1/datasets/{ds}/settings/describe",
         get(get_setting).put(put_setting).delete(delete_setting),
     )
 }
@@ -105,7 +105,7 @@ ex:z ex:link ex:a .
     }
 
     fn put(body: &str) -> Request<Body> {
-        Request::put("/$/describe/d")
+        Request::put("/api/v1/datasets/d/settings/describe")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -149,7 +149,11 @@ ex:z ex:link ex:a .
             )])
             .unwrap();
         let app = crate::router(st.clone());
-        let get = || Request::get("/$/describe/d").body(Body::empty()).unwrap();
+        let get = || {
+            Request::get("/api/v1/datasets/d/settings/describe")
+                .body(Body::empty())
+                .unwrap()
+        };
         let (s, _, body) = call(&app, get()).await;
         let j = json(&body);
         assert_eq!(s, StatusCode::OK);
@@ -259,7 +263,7 @@ ex:z ex:link ex:a .
             let (s, _, _) = call(&app, put(bad)).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
         }
-        let req = Request::delete("/$/describe/d")
+        let req = Request::delete("/api/v1/datasets/d/settings/describe")
             .body(Body::empty())
             .unwrap();
         let (s, _, body) = call(&app, req).await;

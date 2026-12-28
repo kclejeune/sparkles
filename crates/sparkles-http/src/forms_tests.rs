@@ -81,7 +81,7 @@ async fn server() -> (tempfile::TempDir, Arc<AppState>, Router) {
     let r = send(
         &app,
         "PUT",
-        "/$/validation/people",
+        "/api/v1/datasets/people/settings/validation",
         "application/json",
         &cfg.to_string(),
     )
@@ -103,7 +103,7 @@ async fn model(app: &Router, query: &str) -> J {
         app,
         "GET",
         &format!(
-            "/$/forms/people?focus={}{query}",
+            "/api/v1/datasets/people/forms?focus={}{query}",
             enc(&format!("{EX}alice"))
         ),
         "",
@@ -173,12 +173,15 @@ async fn a1_a7_the_form_model_over_http() {
     assert_eq!(m["save"]["to"], "main");
     assert_eq!(m["editable"], true);
     // a focus that is missing, and one no shape targets
-    let r = send(&app, "GET", "/$/forms/people", "", "").await;
+    let r = send(&app, "GET", "/api/v1/datasets/people/forms", "", "").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let r = send(
         &app,
         "GET",
-        &format!("/$/forms/people?focus={}", enc(&format!("{EX}acme"))),
+        &format!(
+            "/api/v1/datasets/people/forms?focus={}",
+            enc(&format!("{EX}acme"))
+        ),
         "",
         "",
     )
@@ -202,7 +205,7 @@ async fn a3_the_check_maps_results_and_agrees_with_shacl() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/check",
+        "/api/v1/datasets/people/forms/check",
         "application/json",
         &c.to_string(),
     )
@@ -236,12 +239,19 @@ async fn a3_the_check_maps_results_and_agrees_with_shacl() {
     send(
         &app,
         "PUT",
-        "/$/validation/people",
+        "/api/v1/datasets/people/settings/validation",
         "application/json",
         &off.to_string(),
     )
     .await;
-    send(&app, "DELETE", "/$/validation/people", "", "").await;
+    send(
+        &app,
+        "DELETE",
+        "/api/v1/datasets/people/settings/validation",
+        "",
+        "",
+    )
+    .await;
     let r = send(
         &app,
         "POST",
@@ -285,7 +295,7 @@ async fn a4_saves_go_to_a_session_branch_while_main_is_protected() {
     let r = send(
         &app,
         "PATCH",
-        "/$/branches/people/main",
+        "/api/v1/datasets/people/branches/main",
         "application/json",
         r#"{"protected": true}"#,
     )
@@ -317,7 +327,7 @@ async fn a4_saves_go_to_a_session_branch_while_main_is_protected() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/check",
+        "/api/v1/datasets/people/forms/check",
         "application/json",
         &c.to_string(),
     )
@@ -341,7 +351,7 @@ async fn a4_saves_go_to_a_session_branch_while_main_is_protected() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &c.to_string(),
     )
@@ -381,7 +391,7 @@ async fn a4_saves_go_to_a_session_branch_while_main_is_protected() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &c.to_string(),
     )
@@ -396,7 +406,7 @@ async fn a4_saves_go_to_a_session_branch_while_main_is_protected() {
     let b = send(
         &app,
         "GET",
-        &format!("/$/branches/people/{session}"),
+        &format!("/api/v1/datasets/people/branches/{session}"),
         "",
         "",
     )
@@ -409,7 +419,7 @@ async fn a4_saves_go_to_a_session_branch_while_main_is_protected() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &c.to_string(),
     )
@@ -430,7 +440,7 @@ async fn a5_a_stale_form_gets_the_conflict_and_concurrent_saves_one_wins() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &first.to_string(),
     )
@@ -445,7 +455,7 @@ async fn a5_a_stale_form_gets_the_conflict_and_concurrent_saves_one_wins() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &second.to_string(),
     )
@@ -461,7 +471,7 @@ async fn a5_a_stale_form_gets_the_conflict_and_concurrent_saves_one_wins() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/check",
+        "/api/v1/datasets/people/forms/check",
         "application/json",
         &second.to_string(),
     )
@@ -483,7 +493,7 @@ async fn a5_a_stale_form_gets_the_conflict_and_concurrent_saves_one_wins() {
             send(
                 &app,
                 "POST",
-                "/$/forms/people/save",
+                "/api/v1/datasets/people/forms/save",
                 "application/json",
                 &c.to_string(),
             )
@@ -517,7 +527,7 @@ async fn rejected_saves_and_request_checks() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &c.to_string(),
     )
@@ -534,7 +544,7 @@ async fn rejected_saves_and_request_checks() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &c.to_string(),
     )
@@ -544,7 +554,7 @@ async fn rejected_saves_and_request_checks() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/check",
+        "/api/v1/datasets/people/forms/check",
         "application/json",
         &c.to_string(),
     )
@@ -553,13 +563,13 @@ async fn rejected_saves_and_request_checks() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/check",
+        "/api/v1/datasets/people/forms/check",
         "application/json",
         r#"{"focus":"http://example.org/alice","changes":[],"x":1}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = send(&app, "POST", "/$/forms/people/check", "application/json", r#"{"focus":"http://example.org/alice","changes":[{"field":"<http://example.org/email>","add":[{"type":"bnode","value":"b1"}]}]}"#).await;
+    let r = send(&app, "POST", "/api/v1/datasets/people/forms/check", "application/json", r#"{"focus":"http://example.org/alice","changes":[{"field":"<http://example.org/email>","add":[{"type":"bnode","value":"b1"}]}]}"#).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
@@ -582,7 +592,7 @@ async fn the_forms_settings_kind_chooses_shapes_and_saves() {
     send(
         &app,
         "PUT",
-        "/$/validation/people",
+        "/api/v1/datasets/people/settings/validation",
         "application/json",
         &off.to_string(),
     )
@@ -661,7 +671,16 @@ async fn a_new_instance_gets_a_minted_iri() {
     let (_d, st, app) = server().await;
     let get = |q: String| {
         let app = app.clone();
-        async move { send(&app, "GET", &format!("/$/forms/people?{q}"), "", "").await }
+        async move {
+            send(
+                &app,
+                "GET",
+                &format!("/api/v1/datasets/people/forms?{q}"),
+                "",
+                "",
+            )
+            .await
+        }
     };
     let r = get(format!("class={}", enc(&format!("{EX}Person")))).await;
     assert_eq!(
@@ -692,7 +711,7 @@ async fn a_new_instance_gets_a_minted_iri() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/check",
+        "/api/v1/datasets/people/forms/check",
         "application/json",
         &body.to_string(),
     )
@@ -707,7 +726,7 @@ async fn a_new_instance_gets_a_minted_iri() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &body.to_string(),
     )
@@ -737,7 +756,7 @@ async fn a_new_instance_gets_a_minted_iri() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/people/save",
+        "/api/v1/datasets/people/forms/save",
         "application/json",
         &bad.to_string(),
     )
@@ -791,7 +810,7 @@ async fn nested_children_lists_and_alternatives_over_http() {
     let r = send(
         &app,
         "PUT",
-        "/$/validation/skos",
+        "/api/v1/datasets/skos/settings/validation",
         "application/json",
         &cfg.to_string(),
     )
@@ -803,7 +822,7 @@ async fn nested_children_lists_and_alternatives_over_http() {
     );
 
     let uri = format!(
-        "/$/forms/skos?focus={}&nested=true",
+        "/api/v1/datasets/skos/forms?focus={}&nested=true",
         enc(&format!("{EX}cats"))
     );
     let r = send(&app, "GET", &uri, "", "").await;
@@ -840,7 +859,7 @@ async fn nested_children_lists_and_alternatives_over_http() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/skos/check",
+        "/api/v1/datasets/skos/forms/check",
         "application/json",
         &body.to_string(),
     )
@@ -862,7 +881,7 @@ async fn nested_children_lists_and_alternatives_over_http() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/skos/save",
+        "/api/v1/datasets/skos/forms/save",
         "application/json",
         &body.to_string(),
     )
@@ -876,7 +895,7 @@ async fn nested_children_lists_and_alternatives_over_http() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/skos/save",
+        "/api/v1/datasets/skos/forms/save",
         "application/json",
         &body.to_string(),
     )
@@ -888,7 +907,10 @@ async fn nested_children_lists_and_alternatives_over_http() {
     assert_eq!(j["fields"][0]["node"]["value"], label.as_str());
 
     // the ordered collection's members: a list and alternatives
-    let uri = format!("/$/forms/skos?focus={}", enc(&format!("{EX}ranked")));
+    let uri = format!(
+        "/api/v1/datasets/skos/forms?focus={}",
+        enc(&format!("{EX}ranked"))
+    );
     let m = send(&app, "GET", &uri, "", "").await.json();
     let fields = m["fields"].as_array().unwrap();
     let list = fields
@@ -921,7 +943,7 @@ async fn nested_children_lists_and_alternatives_over_http() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/skos/save",
+        "/api/v1/datasets/skos/forms/save",
         "application/json",
         &body.to_string(),
     )
@@ -951,7 +973,7 @@ async fn nested_children_lists_and_alternatives_over_http() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/skos/check",
+        "/api/v1/datasets/skos/forms/check",
         "application/json",
         &bad.to_string(),
     )
@@ -962,13 +984,13 @@ async fn nested_children_lists_and_alternatives_over_http() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
-/// The built-in SKOS shapes (spec U12): `GET /$/skos/shapes` answers them, forms read them
+/// The built-in SKOS shapes (spec U12): `GET /api/v1/tools/skos/shapes` answers them, forms read them
 /// with `shapes=skos`, a check validates against them, `/{ds}/shacl` runs them, and the
 /// stored `forms` setting refuses them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_built_in_skos_shapes_over_http() {
     let (_d, st, app) = server().await;
-    let r = send(&app, "GET", "/$/skos/shapes", "", "").await;
+    let r = send(&app, "GET", "/api/v1/tools/skos/shapes", "", "").await;
     assert_eq!(r.status, StatusCode::OK);
     let shapes = String::from_utf8(r.body).unwrap();
     assert!(shapes.contains("<urn:x-sparkles:skos:>"));
@@ -994,7 +1016,7 @@ async fn the_built_in_skos_shapes_over_http() {
         &app,
         "GET",
         &format!(
-            "/$/forms/thes?focus={}&shapes=skos",
+            "/api/v1/datasets/thes/forms?focus={}&shapes=skos",
             enc("http://example.org/animals")
         ),
         "",
@@ -1027,7 +1049,7 @@ async fn the_built_in_skos_shapes_over_http() {
     let r = send(
         &app,
         "POST",
-        "/$/forms/thes/check",
+        "/api/v1/datasets/thes/forms/check",
         "application/json",
         &body.to_string(),
     )
@@ -1073,7 +1095,7 @@ async fn the_built_in_skos_shapes_over_http() {
         &app,
         "GET",
         &format!(
-            "/$/forms/thes?focus={}&shapes=owl",
+            "/api/v1/datasets/thes/forms?focus={}&shapes=owl",
             enc("http://example.org/animals")
         ),
         "",
@@ -1100,7 +1122,7 @@ async fn node_alternatives_switch_in_one_guarded_save() {
         let r = send(
             &app,
             "PUT",
-            "/$/validation/people",
+            "/api/v1/datasets/people/settings/validation",
             "application/json",
             &cfg.to_string(),
         )
@@ -1129,7 +1151,7 @@ async fn node_alternatives_switch_in_one_guarded_save() {
             send(
                 &app,
                 "POST",
-                "/$/forms/people/save",
+                "/api/v1/datasets/people/forms/save",
                 "application/json",
                 &body,
             )
@@ -1171,14 +1193,15 @@ async fn repeated_shared_alternatives_cannot_escape_through_a_flat_retry() {
     let r = send(
         &app,
         "PUT",
-        "/$/validation/people",
+        "/api/v1/datasets/people/settings/validation",
         "application/json",
         &cfg.to_string(),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
     for nested in [false, true] {
-        let uri = format!("/$/forms/people?focus=http://example.org/alice&nested={nested}");
+        let uri =
+            format!("/api/v1/datasets/people/forms?focus=http://example.org/alice&nested={nested}");
         let r = send(&app, "GET", &uri, "", "").await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
         assert!(

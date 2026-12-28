@@ -25,10 +25,13 @@ fn create_without_background_views(
 }
 
 async fn rename(app: &Router, source: &str, target: &str) -> Resp {
-    post_json_body(
+    send(
         app,
-        &format!("/$/datasets/{source}/rename"),
-        serde_json::json!({"name": target}).to_string(),
+        json_req(
+            "PATCH",
+            &format!("/api/v1/datasets/{source}"),
+            serde_json::json!({"name":target}).to_string(),
+        ),
     )
     .await
 }
@@ -122,6 +125,6 @@ async fn rename_read_only_is_forbidden() {
     st.read_only = true;
     assert_eq!(
         rename(&router(Arc::new(st)), "old", "new").await.status,
-        StatusCode::FORBIDDEN
+        StatusCode::CONFLICT
     );
 }

@@ -1,7 +1,7 @@
 //! `sparkles fmt` on Turtle and TriG, run as the real binary in temporary directories:
 //! walks pick `.ttl` and `.trig`, `--check` exit codes, positioned syntax errors, the
 //! nearest `.sparklesfmt.toml`, stdin by name or by content, and output the safety checks
-//! refuse (never written; `POST /$/format` answers 422).
+//! refuse (never written; `POST /api/v1/tools/format` answers 422).
 
 use crate::common::{
     self, expect_fmt as expect, read_file as read, run_fmt_env as fmt_in, stderr, stdout,
@@ -142,7 +142,7 @@ fn refused_output_is_never_written() {
     }
 
     let server = Server::start(dir, &fault);
-    let (status, body) = server.post("/$/format", "text/turtle", TURTLE);
+    let (status, body) = server.post("/api/v1/tools/format", "text/turtle", TURTLE);
     assert_eq!(status, 422, "{body}");
     let j: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(j["code"], "unsafe-format", "{j}");
@@ -152,20 +152,20 @@ fn refused_output_is_never_written() {
     );
 }
 
-/// `POST /$/format` on a real server: Turtle and TriG by media type and by name, syntax
+/// `POST /api/v1/tools/format` on a real server: Turtle and TriG by media type and by name, syntax
 /// errors with their position.
 #[test]
 fn the_endpoint_formats_turtle_and_trig() {
     let d = tempdir();
     let server = Server::start(d.path(), &[]);
-    let (status, body) = server.post("/$/format", "text/turtle", TURTLE);
+    let (status, body) = server.post("/api/v1/tools/format", "text/turtle", TURTLE);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, TURTLE_OUT);
-    let (status, body) = server.post("/$/format", "application/trig", TRIG);
+    let (status, body) = server.post("/api/v1/tools/format", "application/trig", TRIG);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, TRIG_OUT);
     let req = serde_json::json!({ "text": TURTLE, "language": "turtle", "options": { "directiveStyle": "turtle" } });
-    let (status, body) = server.post("/$/format", "application/json", &req.to_string());
+    let (status, body) = server.post("/api/v1/tools/format", "application/json", &req.to_string());
     assert_eq!(status, 200, "{body}");
     let j: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(j["language"], "turtle");
@@ -176,7 +176,7 @@ fn the_endpoint_formats_turtle_and_trig() {
             .starts_with("@prefix ex: <http://example.org/> .\n"),
         "{j}"
     );
-    let (status, body) = server.post("/$/format", "text/turtle", BAD);
+    let (status, body) = server.post("/api/v1/tools/format", "text/turtle", BAD);
     assert_eq!(status, 400, "{body}");
     let j: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(j["code"], "syntax", "{j}");
@@ -205,7 +205,11 @@ impl Server {
             port,
         };
         let t0 = std::time::Instant::now();
-        while s.request("GET", "/$/ready", "", "").map(|r| r.0) != Some(200) {
+        while s
+            .request("GET", "/api/v1/server/ready", "", "")
+            .map(|r| r.0)
+            != Some(200)
+        {
             assert!(
                 t0.elapsed() < Duration::from_secs(30),
                 "server did not start"

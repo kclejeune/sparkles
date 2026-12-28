@@ -129,7 +129,9 @@ async fn p1_p2_a_patch_is_one_commit_of_kind_patch() {
     assert!(j["timing"]["totalMs"].is_number());
     assert_eq!(r.header("sparkles-commit").as_deref(), Some("1"));
     assert!(r.header("sparkles-dataset-id").is_some());
-    let c = call(&s.app, "GET", "/$/commits/ds/1", &[], "").await.json();
+    let c = call(&s.app, "GET", "/api/v1/datasets/ds/commits/1", &[], "")
+        .await
+        .json();
     assert_eq!(c["commit"]["kind"], "patch", "{c}");
     // no net change: no commit, and a receipt when asked for
     let r = call(
@@ -515,7 +517,9 @@ async fn p14_dry_runs_preview_and_commit_messages() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let c = call(&s.app, "GET", "/$/commits/ds/1", &[], "").await.json();
+    let c = call(&s.app, "GET", "/api/v1/datasets/ds/commits/1", &[], "")
+        .await
+        .json();
     assert_eq!(c["commit"]["message"], "by header", "{c}");
 }
 
@@ -530,7 +534,7 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
     let r = call(
         &s.app,
         "PUT",
-        "/$/validation/ds",
+        "/api/v1/datasets/ds/settings/validation",
         &[("content-type", "application/json")],
         cfg.to_string(),
     )

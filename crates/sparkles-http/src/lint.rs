@@ -1,4 +1,4 @@
-//! `POST /$/lint`: lint a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads,
+//! `POST /api/v1/tools/lint`: lint a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads,
 //! JSON-LD or SHACLC document (spec X04). RDF/XML is `415`. The JSON body is
 //! `{text, language?, rules?, fix?}`; the answer is `{language, diagnostics}`, and with
 //! `fix` also the fixed `text` and the number of fixes `applied`. Each diagnostic has
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn utf16_offsets_keep_to_the_deadline() {
-        // a long text with a finding at its end, as POST /$/lint and the MCP tool convert
+        // a long text with a finding at its end, as POST /api/v1/tools/lint and the MCP tool convert
         let text = format!("{}\u{1F600}x", "é".repeat(8 << 20));
         let found = [finding(text.len() - 1, text.len())];
         let past = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));

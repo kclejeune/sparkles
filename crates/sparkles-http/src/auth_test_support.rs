@@ -638,7 +638,7 @@ pub fn names(v: &J) -> Vec<String> {
 
 /// The whoami `csrfToken` of a session cookie.
 pub async fn csrf_of(app: &Router, cookie: &str) -> String {
-    let who = call(app, "GET", "/$/whoami", &[("cookie", cookie)], "")
+    let who = call(app, "GET", "/api/v1/auth/me", &[("cookie", cookie)], "")
         .await
         .json();
     who["csrfToken"].as_str().unwrap().to_string()
@@ -649,7 +649,7 @@ pub async fn password_session(s: &AuthServer, user: &str) -> (String, String) {
     let r = call(
         &s.app,
         "POST",
-        "/$/auth/login",
+        "/api/v1/auth/login",
         &[
             ("content-type", "application/json"),
             ("origin", s.fixture.public_url),

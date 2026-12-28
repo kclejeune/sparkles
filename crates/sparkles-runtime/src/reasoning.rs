@@ -275,7 +275,7 @@ pub fn configure_query(st: &AppState, spec: &str) -> anyhow::Result<()> {
 #[cfg(feature = "reasoning")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
-    /// `POST /$/reason/{ds}`
+    /// `POST /api/v1/datasets/{ds}/reasoning`
     Request,
     /// the automatic run loop; a superseded run stops as soon as a write transaction
     /// waits for the writer lock it holds
@@ -562,7 +562,7 @@ fn reason_running(st: &AppState, name: &str) -> bool {
 /// not changed for the debounce, or the maximum delay after they became stale when
 /// writes never pause that long. `serve --auto-reason SECS [--auto-reason-max-delay
 /// SECS]` sets the server-wide timing; a dataset's own setting (`PUT
-/// /$/reason/{ds}/auto`) takes precedence over it.
+/// /api/v1/datasets/{ds}/settings/reason-auto`) takes precedence over it.
 pub struct AutoReason {
     /// the server-wide setting; `None` runs only datasets that enable it themselves
     pub server: Option<AutoTiming>,

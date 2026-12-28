@@ -42,7 +42,7 @@ mod load_task;
 mod residency;
 pub mod running;
 pub use load_task::{LOAD_TASK, LoadTask};
-pub use residency::{Lease as ResidencyLease, Residency};
+pub use residency::{Lease as ResidencyLease, Residency, hold_response};
 
 /// What [`AppState::lookup`] finds.
 pub enum Lookup {
@@ -757,7 +757,7 @@ pub struct AppState {
     pub task_queue: TaskQueue,
     /// the admission of archive exports, apart from the task slots
     pub exports: ExportSlots,
-    /// `POST /$/format` (`serve --format-*`)
+    /// `POST /api/v1/tools/format` (`serve --format-*`)
     #[cfg(feature = "fmt")]
     pub format: FormatConf,
     /// the MCP endpoint `/mcp` (`serve --mcp`); private type-checked slot bound once per instance
@@ -818,7 +818,7 @@ pub type MetricsWriter = Box<dyn Fn(&mut String) + Send + Sync>;
 pub type ScratchExpiringHook =
     fn(&Arc<AppState>, &str, chrono::DateTime<chrono::Utc>) -> Option<crate::notify::Raised>;
 
-/// Callback type for GraphRAG review-inbox entries attached to `GET /$/memory/{ds}/inbox`.
+/// Callback type for GraphRAG review-inbox entries attached to `GET /api/v1/datasets/{ds}/memory/inbox`.
 pub type GraphragInboxHook =
     fn(&AppState, &Dataset, &crate::auth::Principal) -> Option<serde_json::Value>;
 
@@ -1289,7 +1289,7 @@ impl AppState {
     }
 }
 
-/// Who may use `POST /$/format` (`serve --format-endpoint`).
+/// Who may use `POST /api/v1/tools/format` (`serve --format-endpoint`).
 #[cfg(feature = "fmt")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum FormatEndpoint {
@@ -1378,7 +1378,7 @@ pub struct Limits {
     pub update_timeout: Option<std::time::Duration>,
     /// decompressed size of a compressed request body or uploaded file
     pub max_decompressed_bytes: Option<u64>,
-    /// request body of a SPARQL query (also `/{ds}/explain` and `/{ds}/shacl`)
+    /// request body of a SPARQL query (also `/api/v1/datasets/{ds}/sparql/plan` and `/{ds}/shacl`)
     pub max_query_body_bytes: Option<u64>,
     /// request body of a SPARQL update
     pub max_update_body_bytes: Option<u64>,
@@ -1392,7 +1392,7 @@ pub struct Limits {
     pub query_spill_bytes: Option<u64>,
     /// the largest `timeout` a request may ask for (never below the server's default)
     pub max_timeout: Option<std::time::Duration>,
-    /// commits one request of `GET /$/commits/{ds}/timeline` reads
+    /// commits one request of `GET /api/v1/datasets/{ds}/commits/timeline` reads
     pub max_timeline_commits: u64,
 }
 

@@ -1,5 +1,5 @@
 //! Admission to the query memory pool (spec X08 §4): queueing, `503` with `Retry-After`,
-//! grant release, `/$/server/memory` and the metrics.
+//! grant release, `/api/v1/server/memory` and the metrics.
 
 use super::router;
 use axum::Router;
@@ -115,7 +115,7 @@ async fn a_request_waits_for_memory_in_the_queue() {
     assert_eq!(pool(&s).waiting(), 1);
     let (_, _, m) = get(&s.app, "/$/metrics").await;
     assert!(m.contains("sparkles_query_admission_waiting 1"), "{m}");
-    let (_, _, mem) = get(&s.app, "/$/server/memory").await;
+    let (_, _, mem) = get(&s.app, "/api/v1/server/memory").await;
     let j: J = serde_json::from_str(&mem).unwrap();
     assert_eq!(j["pool"]["waiting"], 1);
     assert_eq!(j["pool"]["grantedBytes"], 56 * MB);
@@ -143,7 +143,7 @@ async fn a_server_without_a_pool_reports_none() {
     );
     state.set_phase(Phase::Ready);
     let app = router(state);
-    let (status, _, body) = get(&app, "/$/server/memory").await;
+    let (status, _, body) = get(&app, "/api/v1/server/memory").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let j: J = serde_json::from_str(&body).unwrap();
     assert_eq!(j["pool"]["enabled"], false);
@@ -156,7 +156,7 @@ async fn a_server_without_a_pool_reports_none() {
 async fn server_memory_lists_the_caches_per_dataset() {
     let s = server(256, Duration::from_secs(2));
     s.state.attach("other", DbType::Mem, None).unwrap();
-    let (status, _, body) = get(&s.app, "/$/server/memory").await;
+    let (status, _, body) = get(&s.app, "/api/v1/server/memory").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let j: J = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -351,7 +351,7 @@ async fn algorithm(app: &Router, body: &str) -> (StatusCode, String) {
     let res = app
         .clone()
         .oneshot(
-            Request::post("/$/algo/ds/run")
+            Request::post("/api/v1/datasets/ds/algorithms/runs")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "application/sparql-results+json")
                 .body(Body::from(body.to_string()))
@@ -373,7 +373,7 @@ async fn a_projection_export_waits_for_the_memory_pool_and_returns_its_grant() {
     let s = server(64, Duration::from_millis(200));
     let export = || {
         s.app.clone().oneshot(
-            Request::post("/$/algo/ds/export")
+            Request::post("/api/v1/datasets/ds/algorithms/export")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -626,7 +626,7 @@ async fn kept_axiom_pages_are_admitted_to_the_query_memory_pool() {
             )
             .unwrap();
     };
-    const KEPT: &str = "/$/ontology/ds/axioms?classification=kept";
+    const KEPT: &str = "/api/v1/datasets/ds/ontology/axioms?classification=kept";
     let s = server(64, Duration::from_millis(200));
     classified(&s.state);
     let before_first = pool(&s).granted();
@@ -665,7 +665,7 @@ async fn kept_axiom_pages_are_admitted_to_the_query_memory_pool() {
     );
     // the asserted listing is not admitted to the pool, and keeps its own caching
     let before = pool(&s).stats().admitted;
-    let (status, headers, body) = get(&s.app, "/$/ontology/ds/axioms").await;
+    let (status, headers, body) = get(&s.app, "/api/v1/datasets/ds/ontology/axioms").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(pool(&s).stats().admitted, before);
     assert!(
@@ -839,8 +839,14 @@ async fn every_whole_serializer_reserves_before_headers_and_charges_until_body_d
     let meter = s.state.admission.response_meter();
     for (uri, accept) in [
         ("/ds/data?default", "application/n-triples"),
-        ("/ds/diff?from=0&quads=true", "application/json"),
-        ("/ds/changes?after=0", "application/json"),
+        (
+            "/api/v1/datasets/ds/diff?from=0&quads=true",
+            "application/json",
+        ),
+        (
+            "/api/v1/datasets/ds/change-feed?after=0",
+            "application/json",
+        ),
         (Q, "application/sparql-results+json"),
         (
             &format!("{Q}&execution=auto"),
@@ -938,7 +944,7 @@ async fn disconnected_sparql_parsers_hold_decoded_body_credit_through_blocking_h
             "ASK {}",
         ),
         (
-            "/ds/explain",
+            "/api/v1/datasets/ds/sparql/plan",
             "application/sparql-query",
             "SELECT * WHERE { ?s ?p ?o }",
         ),

@@ -2097,8 +2097,8 @@ mod tests {
         };
         let router = axum::Router::new()
             .route("/ds/sparql", post(sparql))
-            .route("/ds/sources", post(tool("sources")))
-            .route("/ds/facts", post(tool("facts")));
+            .route("/api/v1/datasets/ds/memory/sources", post(tool("sources")))
+            .route("/api/v1/datasets/ds/memory/facts", post(tool("facts")));
         (Conn::with_router("ds", router), calls)
     }
 

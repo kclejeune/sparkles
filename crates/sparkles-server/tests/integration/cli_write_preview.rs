@@ -1170,7 +1170,7 @@ mod remote_infer {
     /// omitted one leaves the server's own.
     #[test]
     fn a_remote_preview_sends_the_limit_it_was_given() {
-        const DISCOVERY: &str = r##"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"query"}}}}"##;
+        const DISCOVERY: &str = r##"{"paths":{"/api/v1/datasets/{ds}/reasoning":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"query"}}}}"##;
         let dir = tempfile::tempdir().unwrap();
         for (limit, sent) in [
             (None, Value::Null),
@@ -1199,7 +1199,7 @@ mod remote_infer {
             assert!(
                 requests[1]
                     .line
-                    .starts_with("POST /$/reason/ds?dryRun=true "),
+                    .starts_with("POST /api/v1/datasets/ds/reasoning?dryRun=true "),
                 "{requests:?}"
             );
             let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
@@ -1212,13 +1212,13 @@ mod remote_infer {
     fn a_server_without_reasoning_previews_receives_no_run() {
         let dir = tempfile::tempdir().unwrap();
         for discovery in [
-            r#"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"name":"ds"}]}}}}"#,
+            r#"{"paths":{"/api/v1/datasets/{ds}/reasoning":{"post":{"parameters":[{"name":"ds"}]}}}}"#,
             // a header of that name, a reference to one, and a reference to nothing
-            r#"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"name":"dryRun","in":"header"}]}}}}"#,
-            r##"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"header"}}}}"##,
-            r##"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}}}"##,
+            r#"{"paths":{"/api/v1/datasets/{ds}/reasoning":{"post":{"parameters":[{"name":"dryRun","in":"header"}]}}}}"#,
+            r##"{"paths":{"/api/v1/datasets/{ds}/reasoning":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"header"}}}}"##,
+            r##"{"paths":{"/api/v1/datasets/{ds}/reasoning":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}}}"##,
             // a path with the parameter and without the operation
-            r#"{"paths":{"/$/reason/{ds}":{"get":{},"parameters":[{"name":"dryRun","in":"query"}]}}}"#,
+            r#"{"paths":{"/api/v1/datasets/{ds}/reasoning":{"get":{},"parameters":[{"name":"dryRun","in":"query"}]}}}"#,
             r#"{"paths":{}}"#,
         ] {
             let probe = HttpProbe::new(Some(("200 OK", discovery)));
@@ -1238,7 +1238,7 @@ mod remote_infer {
             assert!(
                 requests
                     .iter()
-                    .all(|r| r.line.starts_with("GET /$/openapi.json ")),
+                    .all(|r| r.line.starts_with("GET /api/v1/openapi.json ")),
                 "{requests:?}"
             );
         }

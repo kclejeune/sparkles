@@ -1,4 +1,4 @@
-//! The brief of spec C18 §8.10.9 (`POST /{ds}/memory/brief`): a bounded digest of the
+//! The brief of spec C18 §8.10.9 (`POST /api/v1/datasets/{ds}/memory/brief`): a bounded digest of the
 //! facts the graph holds for one scope, with citations, for a session start hook.
 //!
 //! Three scopes gather the facts. The project scope reads the import graphs of one

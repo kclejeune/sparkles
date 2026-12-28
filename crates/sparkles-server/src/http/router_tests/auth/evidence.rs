@@ -6,7 +6,7 @@ async fn resolve(s: &AuthServer, ds: &str, user: &str, references: serde_json::V
     post_json_user(
         &s.app,
         user,
-        &format!("/{ds}/claims/resolve"),
+        &format!("/api/v1/datasets/{ds}/claims/resolve"),
         &serde_json::json!({ "references": references }).to_string(),
     )
     .await
@@ -204,7 +204,14 @@ graphs = ["urn:ev:claims"]
 }
 
 async fn propose(s: &AuthServer, creds: &str, body: &serde_json::Value) -> R {
-    call_json_auth(&s.app, "POST", "/ev/claims", Some(creds), &body.to_string()).await
+    call_json_auth(
+        &s.app,
+        "POST",
+        "/api/v1/datasets/ev/claims",
+        Some(creds),
+        &body.to_string(),
+    )
+    .await
 }
 
 fn identity_policy_settings_json() -> String {
@@ -832,7 +839,13 @@ graphs = ["http://ex.org/src/*"]
         async move {
             let body = serde_json::json!({ "text": "# Notes\n\nThe wiki has one page.\n",
                 "format": "text/markdown", "mode": "claims", "graph": graph });
-            let r = post_json_user(&app, user, &format!("/$/ingest/{ds}"), &body.to_string()).await;
+            let r = post_json_user(
+                &app,
+                user,
+                &format!("/api/v1/datasets/{ds}/ai/ingestions"),
+                &body.to_string(),
+            )
+            .await;
             if r.status != StatusCode::ACCEPTED {
                 return r.json();
             }
@@ -840,7 +853,7 @@ graphs = ["http://ex.org/src/*"]
             let w = call_json_user(
                 &app,
                 "GET",
-                &format!("/$/ingest/{ds}/{id}?wait=30"),
+                &format!("/api/v1/datasets/{ds}/ai/ingestions/{id}?wait=30"),
                 user,
                 "",
             )
@@ -977,7 +990,7 @@ async fn evidence_settings_reads_use_admin_middleware() {
     }
 }
 
-/// `POST /$/evidence/{ds}/identities/rebuild` requires unrestricted `admin` on `{ds}`:
+/// `POST /api/v1/datasets/{ds}/evidence/identities/rebuild` requires unrestricted `admin` on `{ds}`:
 /// anonymous callers get `401`, non-admin writers and readers get `403`, and an admin
 /// succeeds.
 #[tokio::test]
@@ -997,7 +1010,7 @@ async fn identity_map_rebuild_requires_admin() {
     let r = call_json_auth(
         &s.app,
         "POST",
-        "/$/evidence/ev/identities/rebuild",
+        "/api/v1/datasets/ev/evidence/identities/rebuild",
         None,
         &req_body,
     )
@@ -1008,7 +1021,7 @@ async fn identity_map_rebuild_requires_admin() {
     let r = post_json_user(
         &s.app,
         "evw",
-        "/$/evidence/ev/identities/rebuild",
+        "/api/v1/datasets/ev/evidence/identities/rebuild",
         &req_body,
     )
     .await;
@@ -1018,7 +1031,7 @@ async fn identity_map_rebuild_requires_admin() {
     let r = post_json_user(
         &s.app,
         "bob",
-        "/$/evidence/ev/identities/rebuild",
+        "/api/v1/datasets/ev/evidence/identities/rebuild",
         &req_body,
     )
     .await;
@@ -1033,7 +1046,7 @@ async fn identity_map_rebuild_requires_admin() {
     let r = post_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/identities/rebuild",
+        "/api/v1/datasets/ev/evidence/identities/rebuild",
         &req_body,
     )
     .await;
@@ -1042,7 +1055,7 @@ async fn identity_map_rebuild_requires_admin() {
     assert_eq!(r.json()["number"], 1);
 }
 
-/// `POST /$/evidence/{ds}/identities/rebuild` refuses restricted admins (including
+/// `POST /api/v1/datasets/{ds}/evidence/identities/rebuild` refuses restricted admins (including
 /// branch-scoped error formatting), allows branch-scoped unrestricted admins only on their
 /// branch, and refuses on a read-only server.
 #[tokio::test]
@@ -1056,7 +1069,13 @@ async fn identity_map_rebuild_enforces_restricted_branch_and_read_only_admin() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = post_json_user(&s.app, "alice", "/$/branches/ev", r#"{"name":"dev"}"#).await;
+    let r = post_json_user(
+        &s.app,
+        "alice",
+        "/api/v1/datasets/ev/branches",
+        r#"{"name":"dev"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 
     let req_body = serde_json::json!({"policy": "people"}).to_string();
@@ -1101,7 +1120,7 @@ async fn identity_map_rebuild_enforces_restricted_branch_and_read_only_admin() {
     let r = post_json_user(
         &s.app,
         "devadmin",
-        "/$/evidence/ev/identities/rebuild",
+        "/api/v1/datasets/ev/evidence/identities/rebuild",
         &req_body,
     )
     .await;
@@ -1114,7 +1133,7 @@ async fn identity_map_rebuild_enforces_restricted_branch_and_read_only_admin() {
     let r = post_json_user(
         &s.app,
         "devadmin",
-        "/$/evidence/ev/identities/rebuild?branch=dev",
+        "/api/v1/datasets/ev/evidence/identities/rebuild?branch=dev",
         &req_body,
     )
     .await;
@@ -1163,12 +1182,13 @@ async fn identity_map_rebuild_enforces_restricted_branch_and_read_only_admin() {
     let r = call_json_auth(
         &ro_app,
         "POST",
-        "/$/evidence/ev/identities/rebuild",
+        "/api/v1/datasets/ev/evidence/identities/rebuild",
         None,
         &req_body,
     )
     .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(r.json()["code"], "server-read-only");
 }
 
 #[tokio::test]
@@ -1227,7 +1247,7 @@ level = "admin"
     let r = post_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/detach",
+        "/api/v1/datasets/ev/evidence/detach",
         &serde_json::json!({ "graph": "urn:ev:claims" }).to_string(),
     )
     .await;
@@ -1251,18 +1271,31 @@ level = "admin"
     let body = serde_json::json!({ "graph": "urn:ev:claims" }).to_string();
 
     // Anonymous caller -> 401.
-    let r = call_json_auth(&s.app, "POST", "/$/evidence/ev/reauthenticate", None, &body).await;
+    let r = call_json_auth(
+        &s.app,
+        "POST",
+        "/api/v1/datasets/ev/evidence/reauthenticate",
+        None,
+        &body,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
 
     // Writer `evw` (non-admin) -> 403.
-    let r = post_json_user(&s.app, "evw", "/$/evidence/ev/reauthenticate", &body).await;
+    let r = post_json_user(
+        &s.app,
+        "evw",
+        "/api/v1/datasets/ev/evidence/reauthenticate",
+        &body,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
     // Branch-scoped admin (`main_admin` has admin on `main` only) -> 403 on `branch: "dev"`.
     let r = call_json_auth(
         &s.app,
         "POST",
-        "/$/evidence/ev/reauthenticate",
+        "/api/v1/datasets/ev/evidence/reauthenticate",
         Some(&main_admin),
         &serde_json::json!({ "graph": "urn:ev:claims", "branch": "dev" }).to_string(),
     )
@@ -1270,7 +1303,13 @@ level = "admin"
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
     // Unrelated user `bob` -> 403/404.
-    let r = post_json_user(&s.app, "bob", "/$/evidence/ev/reauthenticate", &body).await;
+    let r = post_json_user(
+        &s.app,
+        "bob",
+        "/api/v1/datasets/ev/evidence/reauthenticate",
+        &body,
+    )
+    .await;
     assert!(
         matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
         "{}: {}",
@@ -1294,13 +1333,25 @@ level = "admin"
             }
         }),
     );
-    let r = post_json_user(&s.app, "alice", "/$/evidence/ev/reauthenticate", &body).await;
+    let r = post_json_user(
+        &s.app,
+        "alice",
+        "/api/v1/datasets/ev/evidence/reauthenticate",
+        &body,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert_eq!(r.json()["code"], "evidence-settings-drift");
     s.state.settings.replace_declared_for_test(orig_declared);
 
     // Admin `alice` succeeds once reconciled and restores resolution for `evw`.
-    let r = post_json_user(&s.app, "alice", "/$/evidence/ev/reauthenticate", &body).await;
+    let r = post_json_user(
+        &s.app,
+        "alice",
+        "/api/v1/datasets/ev/evidence/reauthenticate",
+        &body,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["committed"], true);
 
@@ -1897,7 +1948,7 @@ datasets = {{ ev = "read" }}
         rall = user_pw("rall"),
     ));
 
-    // Wire a mock model so we can verify POST /ev/ask as well.
+    // Wire a mock model so we can verify POST /api/v1/datasets/ev/ai/asks as well.
     let mock_model = MockModel::start(|req, _| {
         let body = req.body.to_string();
         if body.contains("summarize") || body.contains("Question:") {
@@ -2040,7 +2091,7 @@ datasets = {{ ev = "read" }}
             let r = call(
                 &app,
                 "POST",
-                "/ev/recall",
+                "/api/v1/datasets/ev/memory/recall",
                 &[
                     ("authorization", &b(user)),
                     ("content-type", "application/json"),
@@ -2123,7 +2174,7 @@ datasets = {{ ev = "read" }}
             let r = call(
                 &app,
                 "POST",
-                "/ev/ask",
+                "/api/v1/datasets/ev/ai/asks",
                 &[
                     ("authorization", &b(user)),
                     ("content-type", "application/json"),
@@ -2388,7 +2439,7 @@ graphs = ["{ACCEPTED}", "{DECISIONS}", "{SUPPORTS}", "{CLAIMS_A}", "{SOURCES_A}"
         "controlled GraphRAG guard must not exempt reports over review-policy output graph"
     );
 
-    // 2. HTTP /$/graph/{ds}/groups and /$/graph/{ds}/facets caches must invalidate after
+    // 2. HTTP /api/v1/datasets/{ds}/graph/groups and /api/v1/datasets/{ds}/graph/facets caches must invalidate after
     //    detach + re-configure at same commit.
     let groups_req = || {
         let app = s.app.clone();
@@ -2396,7 +2447,7 @@ graphs = ["{ACCEPTED}", "{DECISIONS}", "{SUPPORTS}", "{CLAIMS_A}", "{SOURCES_A}"
             let r = call(
                 &app,
                 "POST",
-                &format!("/$/graph/ev/groups?default-graph-uri={ACCEPTED}"),
+                &format!("/api/v1/datasets/ev/graph/groups?default-graph-uri={ACCEPTED}"),
                 &[
                     ("authorization", &b("ra")),
                     ("content-type", "application/json"),
@@ -2417,7 +2468,7 @@ graphs = ["{ACCEPTED}", "{DECISIONS}", "{SUPPORTS}", "{CLAIMS_A}", "{SOURCES_A}"
             let r = call(
                 &app,
                 "POST",
-                &format!("/$/graph/ev/facets?default-graph-uri={ACCEPTED}"),
+                &format!("/api/v1/datasets/ev/graph/facets?default-graph-uri={ACCEPTED}"),
                 &[
                     ("authorization", &b("ra")),
                     ("content-type", "application/json"),
@@ -2953,7 +3004,7 @@ level = "read"
     };
 
     // 2a. Restricted `ra` asks while policy is active (and `alice` also asks), then remove policy
-    //     AFTER Ask completes -> `GET /$/asks/evask1` for restricted `ra` must return
+    //     AFTER Ask completes -> `GET /api/v1/datasets/evask1/ai/asks` for restricted `ra` must return
     //     `answerWithheld: true` with no answer text, while `alice` sees her stored answer.
     let ds_ask1 = setup_ask_ds("evask1");
     enable_assistant_rows(&s.app, "evask1").await;
@@ -2961,7 +3012,7 @@ level = "read"
     let ask_alice = call(
         &s.app,
         "POST",
-        "/evask1/ask",
+        "/api/v1/datasets/evask1/ai/asks",
         &[
             ("authorization", &b("alice")),
             ("content-type", "application/json"),
@@ -2979,7 +3030,7 @@ level = "read"
     let ask_ra = call(
         &s.app,
         "POST",
-        "/evask1/ask",
+        "/api/v1/datasets/evask1/ai/asks",
         &[
             ("authorization", &b("ra")),
             ("content-type", "application/json"),
@@ -2997,14 +3048,14 @@ level = "read"
 
     detach_and_clear_policy(&ds_ask1, ACCEPTED, &cleared);
 
-    let asks_alice = get_as(&s.app, "/$/asks/evask1", Some(&b("alice"))).await;
+    let asks_alice = get_as(&s.app, "/api/v1/datasets/evask1/ai/asks", Some(&b("alice"))).await;
     assert_eq!(asks_alice.status, StatusCode::OK, "{}", asks_alice.text());
     assert!(
         asks_alice.text().contains("Secret projected ask answer"),
         "admin must see stored ask answer: {}",
         asks_alice.text()
     );
-    let asks_ra = get_as(&s.app, "/$/asks/evask1", Some(&b("ra"))).await;
+    let asks_ra = get_as(&s.app, "/api/v1/datasets/evask1/ai/asks", Some(&b("ra"))).await;
     assert_eq!(asks_ra.status, StatusCode::OK, "{}", asks_ra.text());
     assert!(
         !asks_ra.text().contains("Secret projected ask answer"),
@@ -3031,7 +3082,7 @@ level = "read"
     let ask_mid = call(
         &s.app,
         "POST",
-        "/evask2/ask",
+        "/api/v1/datasets/evask2/ai/asks",
         &[
             ("authorization", &b("ra")),
             ("content-type", "application/json"),
@@ -3059,7 +3110,7 @@ level = "read"
         ds_ask2.store.managed_generation() > gen_before_ask,
         "mid-ask policy removal must advance managed_generation"
     );
-    let asks_ra_mid = get_as(&s.app, "/$/asks/evask2", Some(&b("ra"))).await;
+    let asks_ra_mid = get_as(&s.app, "/api/v1/datasets/evask2/ai/asks", Some(&b("ra"))).await;
     assert_eq!(asks_ra_mid.status, StatusCode::OK, "{}", asks_ra_mid.text());
     let asks_list = asks_ra_mid.json()["asks"].as_array().unwrap().clone();
     assert_eq!(
@@ -3092,7 +3143,7 @@ level = "read"
     let ask_hist = call(
         &s.app,
         "POST",
-        "/evask_hist/ask",
+        "/api/v1/datasets/evask_hist/ai/asks",
         &[
             ("authorization", &b("evnarrow")),
             ("content-type", "application/json"),
@@ -3117,14 +3168,19 @@ level = "read"
     assert_eq!(ds_hist.store.managed_generation(), gen_hist_before);
 
     // Narrow `evnarrow` from unrestricted to restricted (still covering EVERY graph in
-    // `evask_hist`) and verify `GET /$/asks/evask_hist` withholds the saved answer.
+    // `evask_hist`) and verify `GET /api/v1/datasets/evask_hist/ai/asks` withholds the saved answer.
     s.write_config(&Fixture {
         extra: make_extra(true),
         ..Default::default()
     });
     s.state.auth.as_ref().unwrap().reload().unwrap();
 
-    let asks_narrowed = get_as(&s.app, "/$/asks/evask_hist", Some(&b("evnarrow"))).await;
+    let asks_narrowed = get_as(
+        &s.app,
+        "/api/v1/datasets/evask_hist/ai/asks",
+        Some(&b("evnarrow")),
+    )
+    .await;
     assert_eq!(
         asks_narrowed.status,
         StatusCode::OK,
@@ -3143,7 +3199,7 @@ level = "read"
         asks_narrowed.text()
     );
 
-    // 3. HTTP SSE `GET /evlive/live` must terminate with `access-changed` on same-commit detach
+    // 3. HTTP SSE `GET /api/v1/datasets/evlive/live` must terminate with `access-changed` on same-commit detach
     //    and return a fresh empty `reset` on reconnect with `Last-Event-ID`.
     let ds_live = s.state.attach("evlive", DbType::Memory, None).unwrap();
     ev_api::configure(&ds_live.dataset, &settings, &Control::none()).unwrap();
@@ -3163,7 +3219,7 @@ level = "read"
     let live_commit = ds_live.store.head_commit().seq;
     let live_q =
         format!("SELECT ?o WHERE {{ GRAPH <{ACCEPTED}> {{ <urn:live:s> <http://ex/knows> ?o }} }}");
-    let live_uri = format!("/evlive/live?query={}", enc(&live_q));
+    let live_uri = format!("/api/v1/datasets/evlive/live?query={}", enc(&live_q));
     let resp = s
         .app
         .clone()
@@ -3273,7 +3329,7 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     let r = call_json_auth(
         &s.app,
         "POST",
-        "/$/evidence/ev/projections/reconcile",
+        "/api/v1/datasets/ev/evidence/projections/reconcile",
         None,
         &body,
     )
@@ -3281,10 +3337,22 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
 
     // Non-admin writer (evw) and unauthorized user (bob) are refused.
-    let r = post_json_user(&s.app, "evw", "/$/evidence/ev/projections/reconcile", &body).await;
+    let r = post_json_user(
+        &s.app,
+        "evw",
+        "/api/v1/datasets/ev/evidence/projections/reconcile",
+        &body,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
-    let r = post_json_user(&s.app, "bob", "/$/evidence/ev/projections/reconcile", &body).await;
+    let r = post_json_user(
+        &s.app,
+        "bob",
+        "/api/v1/datasets/ev/evidence/projections/reconcile",
+        &body,
+    )
+    .await;
     assert!(
         matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
         "{}: {}",
@@ -3315,7 +3383,7 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     let r = post_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/projections/reconcile",
+        "/api/v1/datasets/ev/evidence/projections/reconcile",
         &body,
     )
     .await;
@@ -3329,7 +3397,7 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     let r = post_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/projections/reconcile",
+        "/api/v1/datasets/ev/evidence/projections/reconcile",
         &body,
     )
     .await;
@@ -3363,7 +3431,7 @@ async fn projection_reconciliation_branch_admin_and_authority_changed() {
     let r = post_json_user(
         &s.app,
         "devadmin",
-        "/$/evidence/ev/projections/reconcile",
+        "/api/v1/datasets/ev/evidence/projections/reconcile",
         &body,
     )
     .await;
@@ -3377,7 +3445,7 @@ async fn projection_reconciliation_branch_admin_and_authority_changed() {
     let r = post_json_user(
         &s.app,
         "devadmin",
-        "/$/evidence/ev/projections/reconcile?branch=dev",
+        "/api/v1/datasets/ev/evidence/projections/reconcile?branch=dev",
         &body,
     )
     .await;
@@ -3412,7 +3480,7 @@ async fn projection_reconciliation_branch_admin_and_authority_changed() {
     let r = call_json_auth(
         &s.app,
         "POST",
-        "/$/evidence/ev/projections/reconcile",
+        "/api/v1/datasets/ev/evidence/projections/reconcile",
         Some(&bearer(&token)),
         &body,
     )

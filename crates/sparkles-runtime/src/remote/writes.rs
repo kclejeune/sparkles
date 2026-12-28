@@ -28,7 +28,7 @@ fn document(mut response: Response) -> Result<J> {
 
 /// The server's OpenAPI description, `Null` when it serves none.
 fn description(remote: &Remote) -> Result<J> {
-    let response = remote.req(Method::GET, "/$/openapi.json").send()?;
+    let response = remote.req(Method::GET, "/api/v1/openapi.json").send()?;
     if matches!(
         response.status(),
         StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
@@ -140,17 +140,17 @@ pub fn preview_update(
     Ok(admitted)
 }
 
-/// Preview `POST /$/reason/{ds}` with `request` as its body, and return the server's
+/// Preview `POST /api/v1/datasets/{ds}/reasoning` with `request` as its body, and return the server's
 /// preview document. A server that does not advertise the dry run would materialize the
 /// inferences, so nothing is sent to one.
 pub fn preview_reasoning(server: &str, insecure: bool, dataset: &str, request: &J) -> Result<J> {
     let remote = Remote::open(Some(server), insecure)?;
     ensure!(
-        advertises_dry_run(&description(&remote)?, "/$/reason/{ds}"),
+        advertises_dry_run(&description(&remote)?, "/api/v1/datasets/{ds}/reasoning"),
         "server does not advertise reasoning previews"
     );
     let (name, branch) = dataset.split_once('@').unwrap_or((dataset, "main"));
-    let mut path = format!("/$/reason/{}?dryRun=true", ds_path(name));
+    let mut path = format!("/api/v1/datasets/{}/reasoning?dryRun=true", ds_path(name));
     if branch != "main" {
         path.push_str(&format!("&branch={}", ds_path(branch)));
     }

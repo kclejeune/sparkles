@@ -914,7 +914,11 @@ PREFIX ja:     <http://jena.hpl.hp.com/2005/11/Assembler#>
     assert_eq!(p.datasets[1].aggregate_errors, None);
     // serve.sh cannot set a dataset's reading, so the report says how
     assert!(
-        has(&p, Kind::Approximated, "/$/aggregate-errors/a"),
+        has(
+            &p,
+            Kind::Approximated,
+            "/api/v1/datasets/a/settings/aggregate-errors"
+        ),
         "{}",
         p.report.text()
     );

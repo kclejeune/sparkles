@@ -742,7 +742,7 @@ pub fn tick(st: &Arc<AppState>, runtime: &tokio::runtime::Handle) {
     }
 }
 
-/// `POST /$/resources/{id}/versions/{version}/mirror`
+/// `POST /api/v1/server/catalog/resources/{id}/versions/{version}/mirror`
 pub(super) async fn mirror(
     State(st): State<Arc<AppState>>,
     Path((resource, version)): Path<(String, String)>,

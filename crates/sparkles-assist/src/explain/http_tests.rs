@@ -1,4 +1,4 @@
-//! `POST /{ds}/sparql/explain` and `explain_query` against mock providers (C18 A44 to
+//! `POST /api/v1/datasets/{ds}/ai/query-explanations` and `explain_query` against mock providers (C18 A44 to
 //! A47 and A57).
 
 use crate::auth::{Access, Grants, Kind, Level as L, Principal, Restricted, Scheme};
@@ -73,7 +73,7 @@ async fn send(app: &Router, req: Request<Body>) -> (StatusCode, String) {
 }
 
 async fn explain_json(app: &Router, body: Value) -> (StatusCode, Value) {
-    let r = Request::post("/org/sparql/explain")
+    let r = Request::post("/api/v1/datasets/org/ai/query-explanations")
         .header("content-type", "application/json")
         .header("accept", "application/json")
         .body(Body::from(body.to_string()))
@@ -237,7 +237,7 @@ async fn a45_model_text_is_checked_against_the_plan() {
         .unwrap();
     let (s, t) = send(&app, r).await;
     assert_eq!(s, StatusCode::OK, "{t}");
-    let r = Request::post("/org/sparql/explain")
+    let r = Request::post("/api/v1/datasets/org/ai/query-explanations")
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
         .body(Body::from(
@@ -639,9 +639,9 @@ async fn plan_patterns_are_on_every_route_that_returns_a_plan() {
         "?p <http://example.org/name> ?n".to_string(),
         "?p <http://example.org/team> ?t".to_string(),
     ];
-    // GET /{ds}/explain
+    // GET /api/v1/datasets/{ds}/sparql/plan
     let r = Request::get(format!(
-        "/org/explain?query={}",
+        "/api/v1/datasets/org/sparql/plan?query={}",
         form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>()
     ))
     .body(Body::empty())

@@ -6,7 +6,7 @@ use crate::{Paths, op, sref};
 use http::Method;
 
 pub(super) fn branches(p: &mut Paths) {
-    let prefer_async = "`respond-async` runs it as a cancellable task: `202` with the task and `Location: /$/tasks/{id}`.";
+    let prefer_async = "`respond-async` runs it as a cancellable task: `202` with the task and `Location: /api/v1/server/tasks/{id}`.";
     routes! { p, tag = "Branches" => {
         GET "/$/branches/{ds}" => "listBranches", "List branches"
             .doc("The branches the caller may read, `main` first, then by name.")
@@ -52,7 +52,7 @@ pub(super) fn branches(p: &mut Paths) {
         POST "/$/branches/{ds}/{name}/relink" => "relinkBranch", "Relink a branch to main's index"
             .doc("Moves a persistent branch that still links to an upstream's index onto the index of `main`'s current generation. The branch's changes since its start become a sparse overlay on that index, and its id, head, commits, snapshots and state stay as they were. Writes to the branch go on during the relink and are carried into the new generation. A relink never happens on its own, and ordinary compaction still gives a branch an index of its own. Needs admin on the branch. Relinking `main` answers `400 invalid-branch`, and a branch that owns its index or belongs to an in-memory dataset answers `409 not-relinkable`. The body is empty or `{}`.")
             .see("relinking")
-            .hdr_str("Prefer", "`respond-async` runs it as a cancellable task with progress: `202` with the task and `Location: /$/tasks/{id}`. The task's `detail` is the result.")
+            .hdr_str("Prefer", "`respond-async` runs it as a cancellable task with progress: `202` with the task and `Location: /api/v1/server/tasks/{id}`. The task's `detail` is the result.")
             .accepted("Started as a task (`Prefer: respond-async`).", "Task")
             .ok("The relink.", "RelinkResult")
             .errors(&[400, 403, 404, 409, 503]);
@@ -108,7 +108,7 @@ pub(super) fn branches(p: &mut Paths) {
             .errors(&[400, 404, 409, 410, 507]);
 
         POST "/$/merge/{ds}" => "merge", "Merge a branch"
-            .doc("A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /api/v1/datasets/{ds}/change-requests/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` also returns the verdict on a complete candidate. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
+            .doc("A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /api/v1/datasets/{ds}/change-requests/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, for a complete candidate. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
             .see("merges")
             .hdr_str("Prefer", prefer_async)
             .accepted("Started as a task (`Prefer: respond-async`).", "Task")
@@ -1026,7 +1026,7 @@ pub(super) fn auth(p: &mut Paths) {
             .errors(&[429]);
 
         POST "/$/auth/device/{user_code}/approve" => "approveDeviceLogin", "Approve a device login"
-            .doc("Mints the CLI's token. The body may narrow its scope, as for `POST /$/auth/tokens`.")
+            .doc("Mints the CLI's token. The body may narrow its scope, as for `POST /api/v1/auth/tokens`.")
             .json_opt("TokenRequest")
             .ok_inline("Approved.", obj_schema! { "approved": const_val(true), "tokenId": string() })
             .errors(&[400, 429]);
@@ -1036,7 +1036,7 @@ pub(super) fn auth(p: &mut Paths) {
             .errors(&[429]);
 
         POST "/$/auth/cli/authorize" => "authorizeCli", "Approve a browser CLI login"
-            .doc("Mints the CLI's token and issues the one-time code the browser hands to the CLI's loopback listener. The body may narrow the token's scope, as for `POST /$/auth/tokens`.")
+            .doc("Mints the CLI's token and issues the one-time code the browser hands to the CLI's loopback listener. The body may narrow the token's scope, as for `POST /api/v1/auth/tokens`.")
             .json_inline_body(true, "The CLI's listener and PKCE challenge.", all_of([
                 sref("TokenRequest"),
                 obj_schema! {
@@ -1062,7 +1062,7 @@ pub(super) fn auth(p: &mut Paths) {
     }}
 }
 
-/// The facts of a projection, as `POST /$/vector/{ds}/{name}/projection` answers them.
+/// The facts of a projection, as `POST /api/v1/datasets/{ds}/indexes/vector/{name}/projection` answers them.
 fn projection_summary() -> J {
     obj_schema! {
         *"index": string(),

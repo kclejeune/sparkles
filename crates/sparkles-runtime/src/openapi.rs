@@ -28,12 +28,14 @@ fn need_of(route: &str, method: &Method) -> Option<RouteNeed> {
 
 /// The whole document, with `version` as `info.version`.
 pub fn build(version: &str) -> J {
-    let setting_kinds: Vec<&'static str> = crate::settings::KINDS
-        .iter()
-        .chain(&crate::settings::SERVER_KINDS)
-        .map(|kind| kind.name)
+    use crate::http::catalog::CATALOG;
+    let setting_kinds: Vec<&'static str> = CATALOG
+        .dataset_settings
+        .keys()
+        .map(String::as_str)
+        .chain(crate::settings::SERVER_KINDS.iter().map(|kind| kind.name))
         .collect();
-    sparkles_openapi::build(&DocumentInputs {
+    let mut doc = sparkles_openapi::build(&DocumentInputs {
         version,
         setting_kinds: &setting_kinds,
         notify: NotifySpec {
@@ -48,7 +50,113 @@ pub fn build(version: &str) -> J {
         principal_id_pattern: sparkles::branch::PRINCIPAL_ID_PATTERN,
         default_server_admin: ServerPerm::ServerAdmin.as_str(),
         need_of,
-    })
+    });
+    // The schema builders describe wire formats. Bind them by ID so a
+    // compatibility spelling cannot silently acquire another policy.
+    let paths = doc["paths"].take();
+    let sources: std::collections::HashMap<_, _> = paths
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|path| path.as_object().unwrap().values())
+        .map(|op| (op["operationId"].as_str().unwrap(), op))
+        .collect();
+    let mut published = serde_json::Map::new();
+    for b in &CATALOG.bindings {
+        let Some(path) = &b.openapi_path else {
+            continue;
+        };
+        let mut op = sources[b.source.as_deref().unwrap()].clone();
+        let a = &CATALOG.actions[&b.action_id];
+        op["operationId"] = serde_json::json!(b.operation_id);
+        op["x-sparkles-permission"] = a.auth.permission.clone().into();
+        op["x-sparkles-action"] = b.action_id.clone().into();
+        op["x-sparkles-feature"] = b.feature_gate.clone().into();
+        let method = b.method.parse().unwrap();
+        let need = need_of(&b.template, &method);
+        let security = sparkles_openapi::security(need, &method);
+        if security == doc["security"] {
+            op.as_object_mut().unwrap().remove("security");
+        } else {
+            op["security"] = security;
+        }
+        op["x-sparkles-family"] = b.family.clone().into();
+        op["x-sparkles-checks"] = serde_json::json!(a.auth.checks);
+        if b.tier == "experimental" {
+            op["x-sparkles-experimental"] = true.into();
+        }
+        if let Some(repr) = &b.representation {
+            op["x-sparkles-representation"] = repr.clone();
+        }
+        if b.action_id == "updateDataset" {
+            op["summary"] = "Rename a dataset or change its availability".into();
+            op["description"] = "A dataset administrator can set its state. Renaming requires server administration and preserves dataset identity. A grant that covers only one name or an active handle prevents a rename.".into();
+            op["responses"]["200"]["description"] =
+                "The state was set, or the dataset was renamed. A rename returns both names."
+                    .into();
+            op["requestBody"] = serde_json::json!({"required":true,"content":{"application/json":{"schema":{"oneOf":[
+            {"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","minLength":1}}},
+            {"type":"object","additionalProperties":false,"required":["state"],"properties":{"state":{"enum":["active","offline"]}}}
+            ]}}}});
+        }
+        if b.template == crate::http::catalog::SETTINGS {
+            // Keep references inside standard OpenAPI schemas. Each kind
+            // identifies its request and response variants by index.
+            let mut requests = Vec::new();
+            let mut responses = Vec::new();
+            let variant = |variants: &mut Vec<J>, schema: &J| {
+                if schema.is_null() {
+                    return None;
+                }
+                if let Some(index) = variants.iter().position(|v| v == schema) {
+                    return Some(index);
+                }
+                variants.push(schema.clone());
+                Some(variants.len() - 1)
+            };
+            for (kind, spec) in &CATALOG.dataset_settings {
+                if let Some(id) = spec.methods.get(&b.method) {
+                    let wire = &spec.wire[&b.method];
+                    let source = sources[wire["sourceOperationId"].as_str().unwrap()];
+                    // Each kind retains its original success statuses. For example,
+                    // clearing write validation returns an empty 204.
+                    for status in wire["media"]["response"].as_object().unwrap().keys() {
+                        if op["responses"].get(status).is_none() {
+                            op["responses"][status] = source["responses"][status].clone();
+                        }
+                    }
+                    let request = &source["requestBody"]["content"]["application/json"]["schema"];
+                    let response = if spec.layered {
+                        &op["responses"]["200"]["content"]["application/json"]["schema"]
+                    } else {
+                        &source["responses"]["200"]["content"]["application/json"]["schema"]
+                    };
+                    op["x-sparkles-kinds"][kind] = serde_json::json!({
+                        "action": id,
+                        "permission": CATALOG.actions[id].auth.permission,
+                        "feature": spec.feature_gate,
+                        "requestVariant": variant(&mut requests, request),
+                        "responseVariant": variant(&mut responses, response),
+                        "media": wire["media"]
+                    });
+                }
+            }
+            if !requests.is_empty() {
+                op["requestBody"]["content"]["application/json"]["schema"] =
+                    serde_json::json!({"anyOf":requests});
+            }
+            op["responses"]["200"]["content"]["application/json"]["schema"] =
+                serde_json::json!({"anyOf":responses});
+        }
+        let entry = published
+            .entry(path)
+            .or_insert_with(|| serde_json::json!({}));
+        let method = b.method.to_lowercase();
+        assert!(entry.get(&method).is_none(), "duplicate {method} {path}");
+        entry[method] = op;
+    }
+    doc["paths"] = published.into();
+    doc
 }
 
 struct Served {
@@ -138,7 +246,7 @@ mod tests {
         let paths = doc["paths"].as_object().unwrap();
         let mut seen = BTreeSet::new();
         let mut ids = BTreeSet::new();
-        for &(route, methods) in auth::ROUTES {
+        for &(route, ref methods) in auth::ROUTES.iter() {
             if UI_ROUTES.contains(&route) {
                 continue;
             }
@@ -150,7 +258,7 @@ mod tests {
                 .as_object()
                 .unwrap();
             assert!(!operations.is_empty(), "empty {route}");
-            if methods != ["*"] {
+            {
                 assert_eq!(methods.len(), operations.len(), "{route}");
                 assert_eq!(
                     set(methods.iter().copied()),

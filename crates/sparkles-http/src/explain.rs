@@ -1,4 +1,4 @@
-//! `POST /$/reason/{ds}/explain`: why a triple is inferred (spec U10 §3.3, the `why`
+//! `POST /api/v1/datasets/{ds}/reasoning/explain`: why a triple is inferred (spec U10 §3.3, the `why`
 //! mode of F18 §2.1).
 
 use super::{ApiResult, QueryBody, St, blocking, dataset, err, err_code};
@@ -11,7 +11,7 @@ use sparkles::reasoning::explain::{
 };
 use sparkles_runtime::auth::{Endpoint, Principal};
 
-/// `POST /$/reason/{ds}/explain`
+/// `POST /api/v1/datasets/{ds}/reasoning/explain`
 pub(super) async fn explain(
     State(st): St,
     Path(name): Path<String>,

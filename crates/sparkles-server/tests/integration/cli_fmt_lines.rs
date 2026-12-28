@@ -290,7 +290,11 @@ impl Server {
             port,
         };
         let t0 = std::time::Instant::now();
-        while s.request("GET", "/$/ready", "", "").map(|r| r.0) != Some(200) {
+        while s
+            .request("GET", "/api/v1/server/ready", "", "")
+            .map(|r| r.0)
+            != Some(200)
+        {
             assert!(
                 t0.elapsed() < Duration::from_secs(30),
                 "server did not start"
@@ -322,20 +326,25 @@ fn the_endpoint_formats_line_formats() {
     let d = tempfile::tempdir().unwrap();
     let server = Server::start(d.path());
     let (status, body) = server
-        .request("POST", "/$/format", "application/n-quads", L1)
+        .request("POST", "/api/v1/tools/format", "application/n-quads", L1)
         .unwrap();
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, L1_OUT);
     let req = serde_json::json!({ "text": L1, "language": "nquads", "options": { "sort": true } });
     let (status, body) = server
-        .request("POST", "/$/format", "application/json", &req.to_string())
+        .request(
+            "POST",
+            "/api/v1/tools/format",
+            "application/json",
+            &req.to_string(),
+        )
         .unwrap();
     assert_eq!(status, 200, "{body}");
     let j: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(j["text"], L1_SORTED);
     assert_eq!(j["language"], "nquads");
     let (status, body) = server
-        .request("POST", "/$/format", "application/n-triples", BAD)
+        .request("POST", "/api/v1/tools/format", "application/n-triples", BAD)
         .unwrap();
     assert_eq!(status, 400, "{body}");
     let j: serde_json::Value = serde_json::from_str(&body).unwrap();

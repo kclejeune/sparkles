@@ -202,7 +202,7 @@ async fn put(app: &Router, uri: &str, ct: &str, body: &str) -> Resp {
 async fn gql_with(app: &Router, query: &str, params: &str, accept: &str) -> Resp {
     send(
         app,
-        Request::post(format!("/org/graphql{params}"))
+        Request::post(format!("/api/v1/datasets/org/graphql{params}"))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, accept)
             .body(Body::from(json!({ "query": query }).to_string()))
@@ -232,7 +232,13 @@ type Org { name: String population: Integer }
 "#;
 
 async fn install(app: &Router, sdl: &str) -> Resp {
-    put(app, "/$/graphql/org", "application/graphql", sdl).await
+    put(
+        app,
+        "/api/v1/datasets/org/graphql/config",
+        "application/graphql",
+        sdl,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -245,7 +251,7 @@ async fn drafts_installs_and_versions() {
         r.json()["errors"][0]["message"]
             .as_str()
             .unwrap()
-            .contains("/$/graphql/org/draft")
+            .contains("/api/v1/datasets/org/graphql/config/draft")
     );
     // A1: from the guard's shapes, only the enforced name is non-null. A build without
     // SHACL has no guard, so the installs below use the draft of the data.
@@ -253,13 +259,17 @@ async fn drafts_installs_and_versions() {
     let shapes_draft = {
         let r = put(
             &s.app,
-            "/$/validation/org",
+            "/api/v1/datasets/org/settings/validation",
             "application/json",
             &json!({ "mode": "reject", "shapes": { "inline": SHAPES } }).to_string(),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        let r = get(&s.app, "/$/graphql/org/draft?source=shapes").await;
+        let r = get(
+            &s.app,
+            "/api/v1/datasets/org/graphql/config/draft?source=shapes",
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let sdl = &r.body;
         assert!(
@@ -279,7 +289,11 @@ async fn drafts_installs_and_versions() {
         r.body.clone()
     };
     // A2: from the data
-    let r = get(&s.app, "/$/graphql/org/draft?source=observed").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/org/graphql/config/draft?source=observed",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let sdl = &r.body;
     assert!(sdl.contains("name: String @rdf(iri: \"ex:name\")"), "{sdl}");
@@ -290,15 +304,21 @@ async fn drafts_installs_and_versions() {
     assert!(sdl.contains("email: [String!]!"), "{sdl}");
     assert!(sdl.contains("knows: [Person!]!"), "{sdl}");
     assert!(sdl.contains("population: Integer"), "{sdl}");
-    let j = get(&s.app, "/$/graphql/org/draft?source=observed&format=json")
-        .await
-        .json();
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/org/graphql/config/draft?source=observed&format=json",
+    )
+    .await
+    .json();
     assert_eq!(j["source"], "observed");
     assert!(j["types"].as_array().unwrap().len() >= 3);
     #[cfg(not(feature = "shacl"))]
-    let shapes_draft = get(&s.app, "/$/graphql/org/draft?source=observed")
-        .await
-        .body;
+    let shapes_draft = get(
+        &s.app,
+        "/api/v1/datasets/org/graphql/config/draft?source=observed",
+    )
+    .await
+    .body;
     // A3: the shapes draft installs as version 1
     let r = install(&s.app, &shapes_draft).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
@@ -315,12 +335,20 @@ async fn drafts_installs_and_versions() {
     let w = r.json()["warnings"].to_string();
     assert!(w.contains("Person.age"), "{w}");
     // the same configuration again adds no version
-    let again = get(&s.app, "/$/graphql/org").await;
-    let r = put(&s.app, "/$/graphql/org", "application/json", &again.body).await;
+    let again = get(&s.app, "/api/v1/datasets/org/graphql/config").await;
+    let r = put(
+        &s.app,
+        "/api/v1/datasets/org/graphql/config",
+        "application/json",
+        &again.body,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["changed"], false);
     assert_eq!(again.header("etag"), "\"v2\"");
-    let v = get(&s.app, "/$/graphql/org/versions").await.json();
+    let v = get(&s.app, "/api/v1/datasets/org/graphql/config/versions")
+        .await
+        .json();
     assert_eq!(v["versions"].as_array().unwrap().len(), 2);
     // an invalid schema names its line
     let r = install(&s.app, "type Person { name: String }\n type X { y: Nope }").await;
@@ -338,7 +366,7 @@ async fn drafts_installs_and_versions() {
     assert!(root.join("graphql.json").exists());
     let r = send(
         &s.app,
-        Request::delete("/$/graphql/org")
+        Request::delete("/api/v1/datasets/org/graphql/config")
             .body(Body::empty())
             .unwrap(),
     )
@@ -458,19 +486,23 @@ async fn queries_pages_and_status_codes() {
     .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.codes(), ["GRAPHQL_VALIDATION_FAILED"]);
-    let r = get(&s.app, "/org/graphql?query=mutation%20%7B%20x%20%7D").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/org/graphql?query=mutation%20%7B%20x%20%7D",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
     // GET with variables
     let r = get(
         &s.app,
-        "/org/graphql?query=query%20Q(%24id%3A%20ID!)%20%7B%20person(id%3A%20%24id)%20%7B%20name%20%7D%20%7D&variables=%7B%22id%22%3A%22http%3A%2F%2Fexample.org%2Fp03%22%7D",
+        "/api/v1/datasets/org/graphql?query=query%20Q(%24id%3A%20ID!)%20%7B%20person(id%3A%20%24id)%20%7B%20name%20%7D%20%7D&variables=%7B%22id%22%3A%22http%3A%2F%2Fexample.org%2Fp03%22%7D",
     )
     .await;
     assert_eq!(r.json()["data"]["person"]["name"], "Ann", "{}", r.body);
     // a body that is not JSON
     let r = send(
         &s.app,
-        Request::post("/org/graphql")
+        Request::post("/api/v1/datasets/org/graphql")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from("{"))
             .unwrap(),
@@ -490,7 +522,7 @@ async fn queries_pages_and_status_codes() {
             > 20
     );
     // the API schema
-    let r = get(&s.app, "/org/graphql/schema").await;
+    let r = get(&s.app, "/api/v1/datasets/org/graphql/schema").await;
     assert!(r.body.contains("allPerson("), "{}", r.body);
     assert!(!r.body.contains("@rdf"), "{}", r.body);
 }
@@ -599,7 +631,7 @@ async fn a_broken_installed_schema_is_an_internal_error() {
     let app = router(Arc::new(state.unwrap()));
     for r in [
         gql(&app, "{ __typename }").await,
-        get(&app, "/org/graphql/schema").await,
+        get(&app, "/api/v1/datasets/org/graphql/schema").await,
     ] {
         assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
         assert_eq!(r.json()["code"], "internal");
@@ -669,7 +701,7 @@ const GRAPHQL_JSON: &str = super::GRAPHQL_RESPONSE;
 async fn install_writable(app: &Router) {
     let r = put(
         app,
-        "/$/graphql/org",
+        "/api/v1/datasets/org/graphql/config",
         "application/json",
         &json!({ "sdl": SDL, "mutations": {} }).to_string(),
     )
@@ -699,12 +731,12 @@ async fn mutations_over_http() {
     let s = server();
     // off until the configuration has them
     install(&s.app, SDL).await;
-    let r = mutate(&s.app, "/org/graphql", RENAME, &[]).await;
+    let r = mutate(&s.app, "/api/v1/datasets/org/graphql", RENAME, &[]).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
     assert_eq!(r.codes(), ["GRAPHQL_VALIDATION_FAILED"]);
     let r = put(
         &s.app,
-        "/$/graphql/org",
+        "/api/v1/datasets/org/graphql/config",
         "application/json",
         &json!({ "sdl": SDL, "mutations": {} }).to_string(),
     )
@@ -713,7 +745,7 @@ async fn mutations_over_http() {
     let before = head(&s);
     let r = mutate(
         &s.app,
-        "/org/graphql",
+        "/api/v1/datasets/org/graphql",
         r#"mutation {
           createPerson(input: { id: "ex:new", name: "New", worksFor: "ex:o1" }) { id worksFor { name } }
           updatePerson(id: "ex:p01", input: { knows: { add: ["ex:new"] } }) { knows { id } }
@@ -741,13 +773,13 @@ async fn mutations_over_http() {
     // GET never writes
     let r = get(
         &s.app,
-        "/org/graphql?query=mutation%7BdeletePerson(id:%22ex:p03%22)%7D",
+        "/api/v1/datasets/org/graphql?query=mutation%7BdeletePerson(id:%22ex:p03%22)%7D",
     )
     .await;
     assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{}", r.body);
     // a missing node follows the rules of the media type
     let q = r#"mutation { deletePerson(id: "ex:none") }"#;
-    let r = mutate(&s.app, "/org/graphql", q, &[]).await;
+    let r = mutate(&s.app, "/api/v1/datasets/org/graphql", q, &[]).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
     assert_eq!(r.codes(), ["NOT_FOUND"]);
     let r = gql(&s.app, q).await;
@@ -763,7 +795,7 @@ async fn a_rejected_mutation_rolls_back() {
     install_writable(&s.app).await;
     let r = put(
         &s.app,
-        "/$/validation/org",
+        "/api/v1/datasets/org/settings/validation",
         "application/json",
         &json!({ "mode": "reject", "shapes": { "inline": SHAPES } }).to_string(),
     )
@@ -795,7 +827,7 @@ async fn a_rejected_mutation_rolls_back() {
     // the shapes hold for the whole request: a later field can repair an earlier one
     let r = mutate(
         &s.app,
-        "/org/graphql",
+        "/api/v1/datasets/org/graphql",
         r#"mutation {
           a: createPerson(input: { id: "ex:late" }) { name }
           b: updatePerson(id: "ex:late", input: { name: "Late" }) { name }
@@ -824,23 +856,41 @@ async fn mutation_preconditions_and_dry_runs() {
     assert!(!old.is_empty(), "no ETag; the head is {}", tag(&s));
     // a dry run reports and commits nothing
     let before = head(&s);
-    let r = mutate(&s.app, "/org/graphql?dryRun=true", RENAME, &[]).await;
+    let r = mutate(
+        &s.app,
+        "/api/v1/datasets/org/graphql?dryRun=true",
+        RENAME,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.header("sparkles-dry-run"), "true");
     assert_eq!(head(&s), before);
-    let r = mutate(&s.app, "/org/graphql", RENAME, &[("if-match", &old)]).await;
+    let r = mutate(
+        &s.app,
+        "/api/v1/datasets/org/graphql",
+        RENAME,
+        &[("if-match", &old)],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["data"]["updatePerson"]["name"], "Zed");
     // the head has moved, so the same tag is refused
     let q = r#"mutation { deletePerson(id: "ex:p01") }"#;
-    let r = mutate(&s.app, "/org/graphql", q, &[("if-match", &old)]).await;
+    let r = mutate(
+        &s.app,
+        "/api/v1/datasets/org/graphql",
+        q,
+        &[("if-match", &old)],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
     assert_eq!(r.codes(), ["PRECONDITION_FAILED"]);
     assert_eq!(head(&s), before + 1);
     // `If-None-Match` is no precondition of its own, as for an update
     let r = mutate(
         &s.app,
-        "/org/graphql?dryRun=true",
+        "/api/v1/datasets/org/graphql?dryRun=true",
         RENAME,
         &[("if-none-match", "*")],
     )
@@ -849,7 +899,7 @@ async fn mutation_preconditions_and_dry_runs() {
     let now = get(&s.app, "/org/data?default").await.header("etag");
     let r = mutate(
         &s.app,
-        "/org/graphql",
+        "/api/v1/datasets/org/graphql",
         q,
         &[("if-match", "*"), ("if-none-match", &now)],
     )
@@ -857,13 +907,13 @@ async fn mutation_preconditions_and_dry_runs() {
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
     assert_eq!(head(&s), before + 1);
     // a mutation has no past to change
-    let r = mutate(&s.app, "/org/graphql?at=1", q, &[]).await;
+    let r = mutate(&s.app, "/api/v1/datasets/org/graphql?at=1", q, &[]).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     // a result over the limit comes after the commit, so the receipt is kept
     let long = "x".repeat(1_200_000);
     let r = send(
         &s.app,
-        Request::post("/org/graphql?max-result-mb=1")
+        Request::post("/api/v1/datasets/org/graphql?max-result-mb=1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -894,14 +944,20 @@ async fn mutations_stay_on_their_branch() {
     // each branch has a configuration of its own
     let r = put(
         &s.app,
-        "/$/graphql/org?branch=dev",
+        "/api/v1/datasets/org/graphql/config?branch=dev",
         "application/json",
         &json!({ "sdl": SDL, "mutations": {} }).to_string(),
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     let main = head(&s);
-    let r = mutate(&s.app, "/org@dev/graphql", RENAME, &[]).await;
+    let r = mutate(
+        &s.app,
+        "/api/v1/datasets/org/graphql?branch=dev",
+        RENAME,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let j = r.json();
     assert_eq!(j["data"]["updatePerson"]["name"], "Zed", "{j:#}");
@@ -934,7 +990,7 @@ async fn a_branch_renamed_before_publication_refuses_the_mutation() {
         .unwrap();
     let r = put(
         &s.app,
-        "/$/graphql/org?branch=dev",
+        "/api/v1/datasets/org/graphql/config?branch=dev",
         "application/json",
         &json!({ "sdl": SDL, "mutations": {} }).to_string(),
     )
@@ -953,7 +1009,9 @@ async fn a_branch_renamed_before_publication_refuses_the_mutation() {
     });
     acquired.await.unwrap();
     let app = s.app.clone();
-    let request = tokio::spawn(async move { mutate(&app, "/org@dev/graphql", RENAME, &[]).await });
+    let request = tokio::spawn(async move {
+        mutate(&app, "/api/v1/datasets/org/graphql?branch=dev", RENAME, &[]).await
+    });
     until(|| dev.store.writers_waiting() > 0).await;
     let owner = main.clone();
     let renamed =
@@ -975,7 +1033,13 @@ async fn a_branch_renamed_before_publication_refuses_the_mutation() {
     assert_eq!(dev.store.head_commit().seq, before);
 
     // under its new name, the branch takes the write, and the receipt and the headers agree
-    let r = mutate(&s.app, "/org@moved/graphql", RENAME, &[]).await;
+    let r = mutate(
+        &s.app,
+        "/api/v1/datasets/org/graphql?branch=moved",
+        RENAME,
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(
         r.json()["extensions"]["sparkles"]["receipt"]["branch"],
@@ -1005,9 +1069,14 @@ async fn a_read_only_server_refuses_mutations() {
         state,
     };
     let before = head(&s);
-    let r = mutate(&s.app, "/org/graphql", RENAME, &[]).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
-    assert_eq!(r.json()["error"], "server is read-only");
+    let r = mutate(&s.app, "/api/v1/datasets/org/graphql", RENAME, &[]).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(
+        r.json()["errors"][0]["message"],
+        "server is read-only",
+        "{}",
+        r.body
+    );
     assert_eq!(head(&s), before);
     let r = gql(&s.app, "{ allPerson { totalCount } }").await;
     assert_eq!(r.json()["data"]["allPerson"]["totalCount"], 40);
@@ -1036,7 +1105,7 @@ async fn stored_graphql_queries() {
     let doc = "query People($name: String!, $n: Int = 5) { allPerson(first: $n, filter: { name: { eq: $name } }) { totalCount nodes { name knowsConnection(first: 1) { totalCount } } } }";
     let def = json!({ "language": "graphql", "document": doc, "description": "People by name" })
         .to_string();
-    let uri = "/$/queries/org/PeopleNamed";
+    let uri = "/api/v1/datasets/org/stored-queries/PeopleNamed";
     // a definition is checked against the installed schema
     let r = put(&s.app, uri, "application/json", &def).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
@@ -1055,7 +1124,9 @@ async fn stored_graphql_queries() {
     let got = get(&s.app, uri).await;
     // it has no SPARQL form, and the listing keeps it apart from the SPARQL definitions
     assert!(got.json().get("kind").is_none(), "{}", got.body);
-    let listed = get(&s.app, "/$/queries/org").await.json();
+    let listed = get(&s.app, "/api/v1/datasets/org/stored-queries")
+        .await
+        .json();
     assert_eq!(listed["queries"], json!([]), "{listed:#}");
     assert_eq!(listed["graphql"][0]["name"], "PeopleNamed", "{listed:#}");
     assert!(listed["graphql"][0].get("query").is_none());
@@ -1064,14 +1135,18 @@ async fn stored_graphql_queries() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 
     let want = json!({ "allPerson": { "totalCount": 1, "nodes": [{ "name": "Ann", "knowsConnection": { "totalCount": 1 } }] } });
-    let r = get(&s.app, "/org/queries/PeopleNamed?name=Ann&n=2").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/org/stored-queries/PeopleNamed/run?name=Ann&n=2",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["data"], want, "{}", r.body);
     assert_eq!(r.header("sparkles-query-version"), "1");
     assert!(!r.header("sparkles-query-digest").is_empty());
     let r = post(
         &s.app,
-        "/org/queries/PeopleNamed",
+        "/api/v1/datasets/org/stored-queries/PeopleNamed/run",
         json!({ "name": "Ann", "n": 2 }),
     )
     .await;
@@ -1079,7 +1154,7 @@ async fn stored_graphql_queries() {
     let named = |name: &str| json!({ "sparkles": { "storedQuery": name } });
     let r = post(
         &s.app,
-        "/org/graphql",
+        "/api/v1/datasets/org/graphql",
         json!({ "extensions": named("PeopleNamed"), "variables": { "name": "Ann" } }),
     )
     .await;
@@ -1090,7 +1165,7 @@ async fn stored_graphql_queries() {
     let r = get(
         &s.app,
         &format!(
-            "/org/graphql?extensions={}&variables={}",
+            "/api/v1/datasets/org/graphql?extensions={}&variables={}",
             enc(named("PeopleNamed")),
             enc(json!({ "name": "Ann" }))
         ),
@@ -1099,7 +1174,11 @@ async fn stored_graphql_queries() {
     assert_eq!(r.json()["data"], want, "{}", r.body);
     // a missing required variable and an unknown one
     for q in ["", "?name=Ann&other=1", "?name=Ann&n=x"] {
-        let r = get(&s.app, &format!("/org/queries/PeopleNamed{q}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/org/stored-queries/PeopleNamed/run{q}"),
+        )
+        .await;
         assert!(!r.codes().is_empty(), "{q}: {}", r.body);
     }
     for (body, status) in [
@@ -1121,13 +1200,13 @@ async fn stored_graphql_queries() {
             StatusCode::BAD_REQUEST,
         ),
     ] {
-        let r = post(&s.app, "/org/graphql", body).await;
+        let r = post(&s.app, "/api/v1/datasets/org/graphql", body).await;
         assert_eq!(r.status, status, "{}", r.body);
     }
     // a SPARQL definition is not a GraphQL one
     let r = put(
         &s.app,
-        "/$/queries/org/sparql",
+        "/api/v1/datasets/org/stored-queries/sparql",
         "application/json",
         &json!({ "query": "ASK { ?s ?p ?o }" }).to_string(),
     )
@@ -1135,7 +1214,7 @@ async fn stored_graphql_queries() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     let r = post(
         &s.app,
-        "/org/graphql",
+        "/api/v1/datasets/org/graphql",
         json!({ "extensions": named("sparql") }),
     )
     .await;
@@ -1148,18 +1227,23 @@ async fn stored_graphql_queries() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert!(r.body.contains("PeopleNamed"), "{}", r.body);
     assert!(!r.body.contains("sparql"), "{}", r.body);
-    let r = delete(&s.app, "/$/graphql/org").await;
+    let r = delete(&s.app, "/api/v1/datasets/org/graphql/config").await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
-    assert_eq!(get(&s.app, "/$/graphql/org").await.header("etag"), "\"v1\"");
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/org/graphql/config")
+            .await
+            .header("etag"),
+        "\"v1\""
+    );
     let r = put(
         &s.app,
-        "/$/graphql/org?force=true",
+        "/api/v1/datasets/org/graphql/config?force=true",
         "application/graphql",
         &without,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let run = Request::get("/org/queries/PeopleNamed?name=Ann")
+    let run = Request::get("/api/v1/datasets/org/stored-queries/PeopleNamed/run?name=Ann")
         .header(header::ACCEPT, "application/graphql-response+json")
         .body(Body::empty())
         .unwrap();
@@ -1171,15 +1255,19 @@ async fn stored_graphql_queries() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     // the first schema runs it again
     assert_eq!(install(&s.app, SDL).await.status, StatusCode::OK);
-    let r = get(&s.app, "/org/queries/PeopleNamed?name=Ann").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/org/stored-queries/PeopleNamed/run?name=Ann",
+    )
+    .await;
     assert_eq!(r.json()["data"], want, "{}", r.body);
-    let r = delete(&s.app, "/$/graphql/org?force=true").await;
+    let r = delete(&s.app, "/api/v1/datasets/org/graphql/config?force=true").await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
     // both routes answer alike, for either media type
     for accept in ["application/json", "application/graphql-response+json"] {
-        let named = Request::get("/org/queries/PeopleNamed?name=Ann");
+        let named = Request::get("/api/v1/datasets/org/stored-queries/PeopleNamed/run?name=Ann");
         let by_extension = Request::get(format!(
-            "/org/graphql?extensions={}&variables={}",
+            "/api/v1/datasets/org/graphql?extensions={}&variables={}",
             enc(json!({ "sparkles": { "storedQuery": "PeopleNamed" } })),
             enc(json!({ "name": "Ann" }))
         ));
@@ -1198,7 +1286,7 @@ async fn stored_graphql_queries() {
         json!({ "query": "{ __typename }" }),
         json!({}),
     ] {
-        let r = post(&s.app, "/org/graphql", body).await;
+        let r = post(&s.app, "/api/v1/datasets/org/graphql", body).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     }
 }

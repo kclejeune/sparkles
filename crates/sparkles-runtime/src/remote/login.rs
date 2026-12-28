@@ -121,7 +121,7 @@ pub fn web(
     let redirect = format!("http://127.0.0.1:{port}/callback");
     let resp = r
         .http
-        .post(r.url("/$/auth/token"))
+        .post(r.url("/api/v1/auth/token"))
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
@@ -215,7 +215,7 @@ fn wait_for_callback(listener: &std::net::TcpListener, state: &str) -> Result<St
 pub fn device(r: &Remote, label: &str) -> Result<Obtained> {
     let resp = r
         .http
-        .post(r.url("/$/auth/device"))
+        .post(r.url("/api/v1/auth/device"))
         .form(&[("label", label), ("hostname", hostname().as_str())])
         .send()
         .with_context(|| format!("cannot reach {}", r.base))?;
@@ -239,7 +239,7 @@ pub fn device(r: &Remote, label: &str) -> Result<Obtained> {
         std::thread::sleep(Duration::from_secs(interval));
         let resp = r
             .http
-            .post(r.url("/$/auth/token"))
+            .post(r.url("/api/v1/auth/token"))
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ("device_code", device_code),

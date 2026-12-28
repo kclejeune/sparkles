@@ -167,7 +167,13 @@ fn running_lists_queries_with_their_progress() {
     common::assert_exit_code(&out, 0, &args);
     let list: J = serde_json::from_str(&common::stdout(&out)).unwrap();
     assert_eq!(list, running());
-    assert_eq!(s.seen(), ["GET /$/running?dataset=wiki", "GET /$/running"]);
+    assert_eq!(
+        s.seen(),
+        [
+            "GET /api/v1/server/queries?dataset=wiki",
+            "GET /api/v1/server/queries"
+        ]
+    );
 }
 
 #[test]
@@ -183,7 +189,7 @@ fn the_token_reaches_the_server() {
         .unwrap();
     common::assert_exit_code(&out, 0, &["running"]);
     assert_eq!(common::stdout(&out), "no running queries\n");
-    assert_eq!(s.seen(), ["GET /$/running Bearer t0ken"]);
+    assert_eq!(s.seen(), ["GET /api/v1/server/queries Bearer t0ken"]);
 }
 
 #[test]
@@ -217,7 +223,7 @@ fn running_cancel_selects_a_registration_and_reports_refusals() {
     let out = s.run(&[&args[..], &["--format", "json"]].concat());
     let cancelled: J = serde_json::from_str(&common::stdout(&out)).unwrap();
     assert_eq!(cancelled["id"], "q-1");
-    let wanted = "DELETE /$/running/q-1?registration=9%3Aq-1&principal=user%3Abob";
+    let wanted = "DELETE /api/v1/server/queries/q-1?registration=9%3Aq-1&principal=user%3Abob";
     assert_eq!(s.seen(), [wanted, wanted]);
 
     let out = s.run(&["running", "cancel", "q-1"]);

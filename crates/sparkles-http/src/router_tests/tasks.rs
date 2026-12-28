@@ -33,7 +33,17 @@ pub(super) async fn wait_done(st: &AppState, id: &str) -> sparkles_runtime::stat
 }
 
 async fn delete(app: &Router, path: &str) -> Resp {
-    send(app, empty_req("DELETE", path)).await
+    send(
+        app,
+        empty_req(
+            "POST",
+            &format!(
+                "{}/cancel",
+                path.replace("/$/tasks/", "/api/v1/server/tasks/")
+            ),
+        ),
+    )
+    .await
 }
 
 async fn get(app: &Router, path: &str) -> Resp {

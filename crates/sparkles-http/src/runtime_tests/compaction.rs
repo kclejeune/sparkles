@@ -134,12 +134,12 @@ async fn the_scheduler_compacts_when_due_and_not_before() {
     insert(&st, "p", 99, "a");
     tick(&st, Instant::now());
     assert!(compactions(&st).is_empty());
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["state"], "idle", "{j}");
     assert_eq!(j["measures"]["deltaQuads"], 99);
     assert_eq!(j["measures"]["threshold"], 100);
     insert(&st, "p", 1, "b");
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["state"], "due", "{j}");
     assert_eq!(j["triggerKind"], "ratio");
     tick(&st, Instant::now());
@@ -150,7 +150,7 @@ async fn the_scheduler_compacts_when_due_and_not_before() {
     let msg = t.message.unwrap();
     assert!(msg.starts_with("auto: compacted to gen-0003"), "{msg}");
     assert!(msg.contains("writer lock"), "{msg}");
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["policy"]["partial"], "auto", "{j}");
     assert!(
         matches!(j["last"]["mode"].as_str(), Some("full" | "partial")),
@@ -159,7 +159,7 @@ async fn the_scheduler_compacts_when_due_and_not_before() {
     let ds = st.get("p").unwrap();
     assert!(ds.store.snapshot().delta.is_empty());
     tick(&st, Instant::now());
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["state"], "idle", "{j}");
     assert_eq!(j["last"]["automatic"], true);
     assert_eq!(j["last"]["outcome"], "done");
@@ -196,7 +196,7 @@ async fn due_compactions_wait_for_what_needs_the_dataset() {
     wait(&st, &id).await;
     insert(&st, "p", 100, "b");
     tick(&st, Instant::now());
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["state"], "deferred", "{j}");
     assert_eq!(j["deferred"], "min-interval");
     assert_eq!(compactions(&st).len(), 1);
@@ -218,7 +218,7 @@ async fn due_compactions_wait_for_what_needs_the_dataset() {
         Ok("loaded".into())
     });
     tick(&st, later);
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["deferred"], "bulk-load", "{j}");
     // no free task slot: an automatic compaction never queues
     st.task_queue.set_max(1);
@@ -232,7 +232,7 @@ async fn due_compactions_wait_for_what_needs_the_dataset() {
         Ok("done".into())
     });
     tick(&st, later);
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["deferred"], "slots", "{j}");
     assert_eq!(compactions(&st).len(), 1);
     tx.send(()).unwrap();
@@ -249,7 +249,7 @@ async fn the_switches_turn_it_off() {
     insert(&st, "p", 200, "a");
     tick(&st, Instant::now());
     assert!(compactions(&st).is_empty());
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(
         (j["state"].as_str(), j["serverEnabled"].as_bool()),
         (Some("off"), Some(false))
@@ -257,7 +257,13 @@ async fn the_switches_turn_it_off() {
     // the dataset's own switch
     let (_d, st, app) = server(|_| {});
     insert(&st, "p", 200, "a");
-    let (s, j) = send(&app, "PUT", "/$/compaction/p", r#"{"enabled": false}"#).await;
+    let (s, j) = send(
+        &app,
+        "PUT",
+        "/api/v1/datasets/p/settings/compaction",
+        r#"{"enabled": false}"#,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["state"], "off");
     tick(&st, Instant::now());
@@ -267,7 +273,7 @@ async fn the_switches_turn_it_off() {
     assert_eq!(s, StatusCode::ACCEPTED, "{t}");
     let t = wait(&st, t["id"].as_str().unwrap()).await;
     assert!(t.message.unwrap().starts_with("compacted to gen-0003"));
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["last"]["automatic"], false, "{j}");
     assert_eq!(j["automaticRuns"], 0);
     let m = text(&app, "/$/metrics").await;
@@ -277,14 +283,14 @@ async fn the_switches_turn_it_off() {
 #[tokio::test]
 async fn settings_are_set_per_dataset_and_kept() {
     let (dir, st, app) = server(|_| {});
-    let (s, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (s, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(j["own"], json!({}));
     assert_eq!(j["policy"]["minDeltaQuads"], 100);
     let (s, j) = send(
         &app,
         "PUT",
-        "/$/compaction/p",
+        "/api/v1/datasets/p/settings/compaction",
         r#"{"deltaRatio": 0.02, "minDeltaQuads": 5000}"#,
     )
     .await;
@@ -300,10 +306,10 @@ async fn settings_are_set_per_dataset_and_kept() {
         "[]",
         "{",
     ] {
-        let (s, j) = send(&app, "PUT", "/$/compaction/p", body).await;
+        let (s, j) = send(&app, "PUT", "/api/v1/datasets/p/settings/compaction", body).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {j}");
     }
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["own"]["deltaRatio"], 0.02);
     // kept across a restart
     drop(app);
@@ -312,17 +318,17 @@ async fn settings_are_set_per_dataset_and_kept() {
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
     );
     let app = router(st.clone());
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(
         j["own"],
         json!({"deltaRatio": 0.02, "minDeltaQuads": 5000}),
         "{j}"
     );
-    let (s, j) = send(&app, "DELETE", "/$/compaction/p", "").await;
+    let (s, j) = send(&app, "DELETE", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(j["own"], json!({}));
     assert_eq!(j["policy"]["deltaRatio"], 0.05);
-    let (s, _) = send(&app, "GET", "/$/compaction/nope", "").await;
+    let (s, _) = send(&app, "GET", "/api/v1/datasets/nope/settings/compaction", "").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
@@ -332,12 +338,18 @@ async fn a_read_only_server_neither_compacts_nor_changes_settings() {
     insert(&st, "p", 200, "a");
     tick(&st, Instant::now());
     assert!(compactions(&st).is_empty());
-    let (_, j) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, j) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(j["state"], "off");
-    let (s, _) = send(&app, "PUT", "/$/compaction/p", r#"{"enabled": true}"#).await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = send(&app, "DELETE", "/$/compaction/p", "").await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = send(
+        &app,
+        "PUT",
+        "/api/v1/datasets/p/settings/compaction",
+        r#"{"enabled": true}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = send(&app, "DELETE", "/api/v1/datasets/p/settings/compaction", "").await;
+    assert_eq!(s, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -406,7 +418,7 @@ async fn status_and_scheduler_share_the_deletion_adjusted_threshold() {
         st.compaction.policy.delta_ratio = 0.6;
     });
     let ds = st.get("p").unwrap();
-    let (_, before) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, before) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(before["measures"]["threshold"], 8);
     ds.dataset
         .update(
@@ -419,7 +431,7 @@ async fn status_and_scheduler_share_the_deletion_adjusted_threshold() {
         }"#,
         )
         .unwrap();
-    let (_, after) = send(&app, "GET", "/$/compaction/p", "").await;
+    let (_, after) = send(&app, "GET", "/api/v1/datasets/p/settings/compaction", "").await;
     assert_eq!(after["measures"]["threshold"], 5);
     assert_eq!(after["state"], "due");
     tick(&st, Instant::now());

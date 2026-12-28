@@ -1,4 +1,4 @@
-//! `GET /{ds}/diff`: the net quads added and removed between two readable commits.
+//! `GET /api/v1/datasets/{ds}/diff`: the net quads added and removed between two readable commits.
 //!
 //! `from` and `to` take the selectors of `at` (`head`, `N`, `commit:N`,
 //! `time:<RFC 3339>`, `snapshot:NAME`). `to` defaults to the head and `from` to the

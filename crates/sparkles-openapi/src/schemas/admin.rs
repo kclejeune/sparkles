@@ -615,7 +615,7 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
             "retryAt": string(),
             "lastBatch": obj_schema! { *"at": string(), *"inputs": int(), *"ms": num() },
             "config": embedding_config,
-            "local": any_object("For a provider of the local kind, the model's entry of `local` in `GET /$/models`."),
+            "local": any_object("For a provider of the local kind, the model's entry of `local` in `GET /api/v1/server/models`."),
         },
     }};
     put_obj! { put, "VectorStatus", "The vector indexes and the predicates packed without one.", "vector-indexes" => {
@@ -833,7 +833,7 @@ fn validation(put: &mut dyn FnMut(&str, J)) {
     );
 }
 
-/// The quality record: `/$/validation/{ds}/timeline`, `/results` and `/introduced`.
+/// The quality record: `/api/v1/datasets/{ds}/validation/timeline`, `/results` and `/introduced`.
 fn quality(put: &mut dyn FnMut(&str, J)) {
     let language = || string_enum(&["shacl", "shex"]);
     let severities = || {

@@ -2,7 +2,7 @@
 //! server, which the auth layer's own throttles use too.
 //!
 //! Requests fall into four classes by their matched route and method ([`Class`]):
-//! `auth` (everything under `/$/auth/`), `query`, `update` and `admin`; health checks,
+//! `auth` (everything under `/api/v1/auth/`), `query`, `update` and `admin`; health checks,
 //! `/$/metrics`, the UI and cheap admin reads belong to none and are never limited. Each
 //! class (optionally overridden per dataset) has a [`Limit`]: a request rate with a burst,
 //! enforced per client with GCRA (the "virtual scheduling" form of a token bucket, one
@@ -59,9 +59,9 @@ use std::time::{Duration, Instant};
 // ------------------------------------------------------------------- classes ------
 
 /// The kind of request a limit applies to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
 pub enum Class {
-    /// every route under `/$/auth/`
+    /// every route under `/api/v1/auth/`
     Auth,
     /// SPARQL queries, Graph Store reads, explain, SHACL validation, schema and stats
     Query,
@@ -102,7 +102,7 @@ impl Class {
     }
 }
 
-/// The kind of stored definition that a `POST /{ds}/queries/{name}`, or an MCP call of a
+/// The kind of stored definition that a `POST /api/v1/datasets/{ds}/stored-queries/{name}/run`, or an MCP call of a
 /// stored tool, was admitted as. The auth layer or the MCP endpoint resolves the
 /// definition once and puts this in the request's extensions. [`classify_request`]
 /// charges a run that writes as an update, and the run refuses a definition of the other
@@ -137,7 +137,7 @@ pub fn classify(
 ) -> Option<Class> {
     let path = uri.path();
     // unmatched auth paths too, so probing for endpoints is limited like using them
-    if path == "/$/auth" || path.starts_with("/$/auth/") {
+    if path == "/api/v1/auth" || path.starts_with("/api/v1/auth/") {
         return Some(Class::Auth);
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
@@ -149,108 +149,20 @@ pub fn classify(
     }
     // The bounded algorithm admission layer selects Query or Update from the body,
     // once, before the restore guard. Projection management keeps Admin policy.
-    if r == "/$/algo/{ds}/run" && *method == Method::POST {
+    if r == "/api/v1/datasets/{ds}/algorithms/runs" && *method == Method::POST {
         return None;
     }
     if r == "/ld" || r.starts_with("/ld/") || r.starts_with("/ols4/api/") {
         return Some(Class::Query);
     }
-    if r.starts_with("/api/v1/") {
-        return (!read && *method != Method::OPTIONS).then_some(Class::Admin);
-    }
-    if let Some(admin) = r.strip_prefix("/$/") {
-        if admin == "ping" || admin == "metrics" || admin.starts_with("ready") {
-            return None;
-        }
-        // reads that run queries over a dataset, and formatting and linting (cheap,
-        // read-like work)
-        if admin == "format"
-            || admin == "lint"
-            || admin.starts_with("validate/")
-            || admin.starts_with("schema/")
-            || admin == "algo/{ds}/export"
-            || admin == "graph/{ds}/groups"
-            || admin == "graph/{ds}/facets"
-            || admin == "forms/{ds}"
-            || admin == "forms/{ds}/check"
-            || admin == "vector/{ds}/{name}/projection"
-            || admin == "vector-projections/{ds}"
-            || admin.starts_with("stats/")
-            // an export reads every quad of a dataset, as a whole Graph Store read does
-            || admin == "export/{ds}"
-            || admin == "reason/{ds}/diagnostics"
-            || admin == "reason/{ds}/explain"
-            || admin == "reason/{ds}/diff"
-            || admin == "reason/{ds}/justify"
-            || admin == "graphql/{ds}/draft"
-            || admin == "commits/{ds}/timeline"
-            || admin == "validation/{ds}/timeline"
-            || admin == "validation/{ds}/results"
-            || admin == "validation/{ds}/introduced"
-            // a vocabulary header reads graphs of the datasets that hold it
-            || admin == "resources/{id}/header"
-            || admin == "sources/{ds}/manifests/{commit}"
-            // a listing of the kept classification's axioms charges its rows to the
-            // query memory pool
-            || (admin == "ontology/{ds}/axioms"
-                && read
-                && form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
-                    .any(|(k, v)| k == "classification" && v == "kept"))
-            || admin == "ontology/{ds}/doc"
-        {
-            return Some(Class::Query);
-        }
-        if matches!(
-            admin,
-            "forms/{ds}/save"
-                | "sources/{ds}/load"
-                | "sources/{ds}/manifests/{commit}/reload"
-                | "resources/{id}/versions/{version}/bundle/{ds}"
-                | "resources/{id}/mint/{ds}"
-        ) {
-            return Some(Class::Update);
-        }
-        return (!read && *method != Method::OPTIONS).then_some(Class::Admin);
+    if r == "/api/v1/datasets/{ds}/ontology/axioms"
+        && read
+        && form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+            .any(|(k, v)| k == "classification" && v == "kept")
+    {
+        return Some(Class::Query);
     }
     match r {
-        "/{ds}/sparql"
-        | "/{ds}/cypher"
-        | "/{ds}/query"
-        | "/{ds}/get"
-        | "/{ds}/explain"
-        | "/{ds}/check"
-        | "/{ds}/recall"
-        | "/{ds}/memory/link"
-        | "/{ds}/memory/template"
-        | "/{ds}/memory/timeline"
-        | "/{ds}/claims/resolve"
-        | "/{ds}/temporal/select"
-        | "/{ds}/claims/identities"
-        | "/{ds}/claims/dependents"
-        | "/{ds}/sparql/diagnose"
-        | "/{ds}/sparql/diff"
-        | "/{ds}/sparql/explain"
-        | "/{ds}/ask"
-        | "/{ds}/memory/brief"
-        | "/{ds}/shacl"
-        | "/{ds}/shex"
-        | "/{ds}/diff"
-        | "/{ds}/queries/{name}"
-        | "/{ds}/live"
-        | "/{ds}/live/ws"
-        | "/{ds}/graphql"
-        | "/{ds}/graphql/schema" => Some(Class::Query),
-        "/{ds}/update"
-        | "/{ds}/upload"
-        | "/{ds}/facts"
-        | "/{ds}/memory/episode"
-        | "/{ds}/claims"
-        | "/{ds}/claims/review"
-        | "/{ds}/claims/withdraw"
-        | "/{ds}/mappings/{name}/run" => Some(Class::Update),
-        "/{ds}/sources" => Some(if read { Class::Query } else { Class::Update }),
-        "/{ds}/patch" => Some(if read { Class::Query } else { Class::Update }),
-        "/{ds}/data" | "/{ds}/{*graph}" => Some(if read { Class::Query } else { Class::Update }),
         "/{ds}" => {
             let q = uri.query().unwrap_or("");
             let has = |k: &str| form_urlencoded::parse(q.as_bytes()).any(|(a, _)| a == k);
@@ -267,7 +179,7 @@ pub fn classify(
                 Some(Class::Update)
             }
         }
-        _ => None,
+        _ => crate::http::catalog::binding(r, method).and_then(|b| b.rate),
     }
 }
 
@@ -276,8 +188,8 @@ pub fn classify(
 #[doc(hidden)]
 pub fn weight(route: &str) -> u32 {
     match route {
-        // `POST /{ds}/sparql/diff` reads two states and then one of them again
-        "/{ds}/sparql/diff" => 2,
+        // `POST /api/v1/datasets/{ds}/sparql/diff` reads two states and then one of them again
+        "/api/v1/datasets/{ds}/sparql/diff" => 2,
         _ => 1,
     }
 }
@@ -2187,12 +2099,15 @@ where
 
 #[test]
 fn live_transports_share_query_rate_class() {
-    for path in ["/{ds}/live", "/{ds}/live/ws"] {
+    for path in [
+        "/api/v1/datasets/{ds}/live",
+        "/api/v1/datasets/{ds}/live/ws",
+    ] {
         assert!(matches!(
             classify(
                 Some(path),
                 &Method::GET,
-                &"/ds/live/ws".parse().unwrap(),
+                &"/api/v1/datasets/ds/live/ws".parse().unwrap(),
                 &HeaderMap::new()
             ),
             Some(Class::Query)

@@ -129,7 +129,7 @@ pub struct Policy {
     pub session_ttl: i64,
     /// a session unused for this long ends
     pub session_idle: Option<i64>,
-    /// `POST /$/auth/login` accepts `{token}` (`[session] token_login`)
+    /// `POST /api/v1/auth/login` accepts `{token}` (`[session] token_login`)
     pub token_login: bool,
     pub oidc: Option<config::OidcCfg>,
     pub proxy: Option<ProxySettings>,

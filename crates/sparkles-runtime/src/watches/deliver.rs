@@ -173,7 +173,7 @@ fn address(
     Ok(a)
 }
 
-/// Whether matches are mailed to `owner` now, and where (`GET /$/watches`).
+/// Whether matches are mailed to `owner` now, and where (`GET /api/v1/server/watches`).
 pub fn mail_json(st: &AppState, owner: &Owner) -> Value {
     let cfg = crate::notify::settings(st);
     if channels(&cfg).is_empty() {

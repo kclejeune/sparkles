@@ -591,7 +591,11 @@ fn noninteractive_graphrag_accepts_explicit_confirmation_or_submission_only() {
                 .iter()
                 .find(|r| r.line.starts_with("POST "))
                 .unwrap();
-            assert!(submit.line.contains(&format!("/$/graphrag/demo/{action} ")));
+            assert!(
+                submit
+                    .line
+                    .contains(&format!("/api/v1/datasets/demo/ai/graphrag/{action} "))
+            );
             assert_eq!(
                 serde_json::from_slice::<Value>(&submit.body).unwrap()["confirm"],
                 flag == "--confirm"
@@ -678,7 +682,10 @@ fn health_probe_quiet_mode_preserves_status_and_path() {
         let out = run(p.path(), None, &["ping", &probe.url, "--quiet"]);
         assert!(expect(&out, exit).is_empty());
         assert!(out.stdout.is_empty());
-        assert_eq!(probe.finish()[0].line.trim(), "GET /$/ready HTTP/1.1");
+        assert_eq!(
+            probe.finish()[0].line.trim(),
+            "GET /api/v1/server/ready HTTP/1.1"
+        );
     }
 }
 

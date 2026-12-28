@@ -124,7 +124,7 @@ async fn licence_policy_covers_negotiation_rdf_html_and_static_documentation() {
             let response = send(
                 &app,
                 post_json(
-                    "/$/resources",
+                    "/api/v1/server/catalog/resources",
                     json!({
                         "id": id, "kind": "vocabulary", "title": id, "license": terms,
                         "namespaces": [{"prefix": id, "iri": format!("https://example.org/{id}/")}],
@@ -147,7 +147,11 @@ async fn licence_policy_covers_negotiation_rdf_html_and_static_documentation() {
                 "dataset": "z-secondary", "license": "CC-BY-NC-4.0"
             }),
         ] {
-            let response = send(&app, post_json("/$/resources", resource, None)).await;
+            let response = send(
+                &app,
+                post_json("/api/v1/server/catalog/resources", resource, None),
+            )
+            .await;
             assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
         }
         let term = enc("https://example.org/closed/Term");
@@ -170,7 +174,7 @@ async fn licence_policy_covers_negotiation_rdf_html_and_static_documentation() {
                 StatusCode::OK,
             ),
             (
-                "/$/ontology/vocab/doc?download=true".into(),
+                "/api/v1/datasets/vocab/ontology/doc?download=true".into(),
                 "text/html",
                 StatusCode::OK,
             ),
@@ -193,7 +197,7 @@ async fn licence_policy_covers_negotiation_rdf_html_and_static_documentation() {
         for uri in [
             "/ld/ns/open/Term".to_owned(),
             format!(
-                "/$/ontology/vocab/doc?iri={}",
+                "/api/v1/datasets/vocab/ontology/doc?iri={}",
                 enc("https://example.org/open/Term")
             ),
         ] {
@@ -253,7 +257,10 @@ fn linked_data_routes_classify_as_queries_for_rate_limiting() {
         ("/ld/doc", "/ld/doc?iri=http://ex/a"),
         ("/ld/search", "/ld/search?q=anatomy"),
         ("/ld/resources/{id}/doc", "/ld/resources/anatomy/doc"),
-        ("/$/ontology/{ds}/doc", "/$/ontology/anatomy/doc"),
+        (
+            "/api/v1/datasets/{ds}/ontology/doc",
+            "/api/v1/datasets/anatomy/ontology/doc",
+        ),
         ("/ols4/api/search", "/ols4/api/search?q=anatomy"),
         (
             "/ols4/api/ontologies/{id}/terms/{iri}",
@@ -322,7 +329,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     let r = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "slashv",
                 "kind": "vocabulary",
@@ -341,7 +348,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     let r = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "hashv",
                 "kind": "vocabulary",
@@ -559,7 +566,11 @@ async fn version_iri_resolves_to_pinned_snapshot() {
 
     let snap_v1 = send(
         &app,
-        post_json("/$/snapshots/verds", json!({"name": "v1"}), None),
+        post_json(
+            "/api/v1/datasets/verds/snapshots",
+            json!({"name": "v1"}),
+            None,
+        ),
     )
     .await;
     assert_eq!(snap_v1.status, StatusCode::CREATED, "{}", snap_v1.text());
@@ -586,7 +597,11 @@ async fn version_iri_resolves_to_pinned_snapshot() {
 
     let snap_v2 = send(
         &app,
-        post_json("/$/snapshots/verds", json!({"name": "v2"}), None),
+        post_json(
+            "/api/v1/datasets/verds/snapshots",
+            json!({"name": "v2"}),
+            None,
+        ),
     )
     .await;
     assert_eq!(snap_v2.status, StatusCode::CREATED, "{}", snap_v2.text());
@@ -595,7 +610,7 @@ async fn version_iri_resolves_to_pinned_snapshot() {
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "vervocab",
                 "kind": "vocabulary",
@@ -625,7 +640,7 @@ async fn version_iri_resolves_to_pinned_snapshot() {
     let dup = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "other",
                 "kind": "source",
@@ -643,7 +658,7 @@ async fn version_iri_resolves_to_pinned_snapshot() {
     let dcat = send(
         &app,
         get_req(
-            "/$/resources/vervocab?format=ntriples",
+            "/api/v1/server/catalog/resources/vervocab?format=ntriples",
             Some("application/n-triples"),
             None,
         ),
@@ -753,7 +768,7 @@ async fn html_escapes_xss_payloads_and_blocks_unsafe_href_schemes() {
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "xssv",
                 "kind": "vocabulary",
@@ -838,7 +853,7 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "myvocab",
                 "kind": "vocabulary",
@@ -871,7 +886,7 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
     let w3id = send(
         &app,
         get_req(
-            "/$/resources/myvocab/recipes?base=https://rdf.example.org",
+            "/api/v1/server/catalog/resources/myvocab/recipes?base=https://rdf.example.org",
             Some("text/plain"),
             None,
         ),
@@ -915,7 +930,7 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
     let purl_json = send(
         &app,
         get_req(
-            "/$/resources/myvocab/recipes?kind=purl&base=https://rdf.example.org&format=json",
+            "/api/v1/server/catalog/resources/myvocab/recipes?kind=purl&base=https://rdf.example.org&format=json",
             Some("application/json"),
             None,
         ),
@@ -1023,7 +1038,7 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
         let cr = send(
             &app,
             post_json(
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 json!({
                     "id": id,
                     "kind": "vocabulary",
@@ -1038,7 +1053,9 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
         let bad = send(
             &app,
             get_req(
-                &format!("/$/resources/{id}/recipes?base=https://rdf.example.org"),
+                &format!(
+                    "/api/v1/server/catalog/resources/{id}/recipes?base=https://rdf.example.org"
+                ),
                 None,
                 None,
             ),
@@ -1060,7 +1077,7 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
         let bad = send(
             &app,
             get_req(
-                &format!("/$/resources/myvocab/recipes?base={bad_base}"),
+                &format!("/api/v1/server/catalog/resources/myvocab/recipes?base={bad_base}"),
                 None,
                 None,
             ),
@@ -1073,13 +1090,17 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({"id": "src", "kind": "source", "title": "Source"}),
             None,
         ),
     )
     .await;
-    let non_vocab = send(&app, get_req("/$/resources/src/recipes", None, None)).await;
+    let non_vocab = send(
+        &app,
+        get_req("/api/v1/server/catalog/resources/src/recipes", None, None),
+    )
+    .await;
     assert_eq!(non_vocab.status, StatusCode::CONFLICT);
     assert_eq!(non_vocab.json()["code"], "not-a-vocabulary");
 }
@@ -1175,7 +1196,7 @@ datasets = {{ other_ds = "read" }}
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "aclvocab",
                 "kind": "vocabulary",
@@ -1293,7 +1314,11 @@ datasets = {{ other_ds = "read" }}
     // 5. A caller without a catalog grant exports no recipe.
     let non_admin_recipe = send(
         &app,
-        get_req("/$/resources/aclvocab/recipes", None, Some(&pub_auth)),
+        get_req(
+            "/api/v1/server/catalog/resources/aclvocab/recipes",
+            None,
+            Some(&pub_auth),
+        ),
     )
     .await;
     assert_eq!(non_admin_recipe.status, StatusCode::NOT_FOUND);
@@ -1350,7 +1375,7 @@ datasets = {{ other_ds = "read" }}
     let add_ver = send(
         &app,
         post_json(
-            "/$/resources/aclvocab/versions",
+            "/api/v1/server/catalog/resources/aclvocab/versions",
             json!({
                 "version": "1.0",
                 "versionIri": "http://example.org/acl/v1",
@@ -1440,7 +1465,7 @@ datasets = {{ other_ds = "read" }}
     let reg_hv = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "aclhvocab",
                 "kind": "vocabulary",
@@ -1610,7 +1635,7 @@ graphs = ["http://example.org/cold/g"]
         let snap = send(
             &app,
             post_json(
-                "/$/snapshots/cold_ds",
+                "/api/v1/datasets/cold_ds/snapshots",
                 json!({"name": "cold"}),
                 Some(&admin_auth),
             ),
@@ -1638,7 +1663,7 @@ graphs = ["http://example.org/cold/g"]
         let reg = send(
             &app,
             post_json(
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 json!({
                     "id": "coldv",
                     "kind": "vocabulary",
@@ -1796,7 +1821,7 @@ graphs = ["http://example.org/cold/g"]
         let snap = send(
             &setup_app,
             post_json(
-                "/$/snapshots/cold_ds",
+                "/api/v1/datasets/cold_ds/snapshots",
                 json!({"name": "cold"}),
                 Some(&admin_auth),
             ),
@@ -1821,7 +1846,7 @@ graphs = ["http://example.org/cold/g"]
         let reg = send(
             &setup_app,
             post_json(
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 json!({
                     "id": "coldv",
                     "kind": "vocabulary",
@@ -2112,7 +2137,7 @@ async fn multi_dataset_historical_deadline_expiry_propagates_timeout_only_after_
         let snap = send(
             &app,
             post_json(
-                &format!("/$/snapshots/{ds_name}"),
+                &format!("/api/v1/datasets/{ds_name}/snapshots"),
                 json!({"name": "v1"}),
                 None,
             ),
@@ -2139,7 +2164,7 @@ async fn multi_dataset_historical_deadline_expiry_propagates_timeout_only_after_
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "mto",
                 "kind": "vocabulary",
@@ -2310,7 +2335,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
                 let snap = send(
                     &app,
                     post_json(
-                        &format!("/$/snapshots/{ds_name}"),
+                        &format!("/api/v1/datasets/{ds_name}/snapshots"),
                         json!({"name": "v1"}),
                         None,
                     ),
@@ -2361,7 +2386,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
             let reg = send(
                 &app,
                 post_json(
-                    "/$/resources",
+                    "/api/v1/server/catalog/resources",
                     json!({
                         "id": "mdef",
                         "kind": "vocabulary",
@@ -2566,7 +2591,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
             let snap = send(
                 &setup_app,
                 post_json(
-                    &format!("/$/snapshots/{ds_name}"),
+                    &format!("/api/v1/datasets/{ds_name}/snapshots"),
                     json!({"name": "v1"}),
                     None,
                 ),
@@ -2614,7 +2639,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
         let reg = send(
             &setup_app,
             post_json(
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 json!({
                     "id": "mdefm",
                     "kind": "vocabulary",
@@ -2790,7 +2815,7 @@ async fn linked_data_enforces_query_memory_pool_grant_across_blocking() {
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "poolv",
                 "kind": "vocabulary",
@@ -2848,7 +2873,7 @@ async fn html_rendering_enforces_max_result_bytes_during_construction() {
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "hv",
                 "kind": "vocabulary",
@@ -2918,7 +2943,7 @@ async fn html_escaping_expansion_and_response_body_charge_shared_memory_account(
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "escv",
                 "kind": "vocabulary",
@@ -3133,7 +3158,11 @@ async fn historical_snapshot_charge_persists_through_rendering_and_writers_charg
 
         let snap = send(
             &app,
-            post_json("/$/snapshots/snapds", json!({"name": "h1"}), None),
+            post_json(
+                "/api/v1/datasets/snapds/snapshots",
+                json!({"name": "h1"}),
+                None,
+            ),
         )
         .await;
         assert_eq!(snap.status, StatusCode::CREATED, "{}", snap.text());
@@ -3154,7 +3183,7 @@ async fn historical_snapshot_charge_persists_through_rendering_and_writers_charg
         let reg = send(
             &app,
             post_json(
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 json!({
                     "id": "shv",
                     "kind": "vocabulary",
@@ -3348,7 +3377,7 @@ async fn accept_negotiation_combines_headers_checks_params_and_emits_only_offere
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "accv",
                 "kind": "vocabulary",
@@ -3404,7 +3433,11 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
 
     let snap = send(
         &app,
-        post_json("/$/snapshots/hverds", json!({"name": "hv1"}), None),
+        post_json(
+            "/api/v1/datasets/hverds/snapshots",
+            json!({"name": "hv1"}),
+            None,
+        ),
     )
     .await;
     assert_eq!(snap.status, StatusCode::CREATED, "{}", snap.text());
@@ -3412,7 +3445,7 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "hverv",
                 "kind": "vocabulary",
@@ -3471,7 +3504,11 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
     .await;
     send(
         &app,
-        post_json("/$/snapshots/hverds", json!({"name": "sv1"}), None),
+        post_json(
+            "/api/v1/datasets/hverds/snapshots",
+            json!({"name": "sv1"}),
+            None,
+        ),
     )
     .await;
     // Advance head so snapshot:sv1 is historical.
@@ -3488,7 +3525,7 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "sverv",
                 "kind": "vocabulary",
@@ -3552,7 +3589,7 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "limv",
                 "kind": "vocabulary",
@@ -3627,7 +3664,7 @@ async fn multi_dataset_global_cap_enforces_strictest_limit_in_both_orders_and_hi
     for (ds, max_t) in [("mds_hi", 10), ("mds_lo", 2)] {
         let put = send(
             &app,
-            Request::put(format!("/$/describe/{ds}"))
+            Request::put(format!("/api/v1/datasets/{ds}/settings/describe"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(json!({"maxTriples": max_t}).to_string()))
                 .unwrap(),
@@ -3640,7 +3677,7 @@ async fn multi_dataset_global_cap_enforces_strictest_limit_in_both_orders_and_hi
     let reg = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "multiv",
                 "kind": "vocabulary",
@@ -3676,7 +3713,7 @@ async fn multi_dataset_global_cap_enforces_strictest_limit_in_both_orders_and_hi
     for (ds, max_t) in [("mds_hi", 2), ("mds_lo", 10)] {
         let put = send(
             &app,
-            Request::put(format!("/$/describe/{ds}"))
+            Request::put(format!("/api/v1/datasets/{ds}/settings/describe"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(json!({"maxTriples": max_t}).to_string()))
                 .unwrap(),
@@ -3704,7 +3741,7 @@ async fn multi_dataset_global_cap_enforces_strictest_limit_in_both_orders_and_hi
     for ds in ["mds_hi", "mds_lo"] {
         let put = send(
             &app,
-            Request::put(format!("/$/describe/{ds}"))
+            Request::put(format!("/api/v1/datasets/{ds}/settings/describe"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(json!({"maxTriples": 20}).to_string()))
                 .unwrap(),
@@ -3773,7 +3810,11 @@ async fn cross_vocabulary_html_links_do_not_propagate_version_param() {
 
     send(
         &app,
-        post_json("/$/snapshots/xds", json!({"name": "s1"}), None),
+        post_json(
+            "/api/v1/datasets/xds/snapshots",
+            json!({"name": "s1"}),
+            None,
+        ),
     )
     .await;
     // Create a second commit so snapshot:s1 is historical (testing rel="original" stripping version).
@@ -3791,7 +3832,7 @@ async fn cross_vocabulary_html_links_do_not_propagate_version_param() {
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "vocab1",
                 "kind": "vocabulary",
@@ -3807,7 +3848,7 @@ async fn cross_vocabulary_html_links_do_not_propagate_version_param() {
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "vocab2",
                 "kind": "vocabulary",
@@ -3823,7 +3864,7 @@ async fn cross_vocabulary_html_links_do_not_propagate_version_param() {
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "vocab_nested",
                 "kind": "vocabulary",
@@ -4086,13 +4127,17 @@ async fn apache_recipe_round_trips_encoded_version_iri_and_dynamic_encoded_terms
     assert!(put.status.is_success(), "{}", put.text());
     send(
         &app,
-        post_json("/$/snapshots/apds", json!({"name": "v1"}), None),
+        post_json(
+            "/api/v1/datasets/apds/snapshots",
+            json!({"name": "v1"}),
+            None,
+        ),
     )
     .await;
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "apvocab",
                 "kind": "vocabulary",
@@ -4123,7 +4168,7 @@ async fn apache_recipe_round_trips_encoded_version_iri_and_dynamic_encoded_terms
     let recipe = send(
         &app,
         get_req(
-            "/$/resources/apvocab/recipes?kind=w3id&base=https://rdf.example.org",
+            "/api/v1/server/catalog/resources/apvocab/recipes?kind=w3id&base=https://rdf.example.org",
             Some("text/plain"),
             None,
         ),
@@ -4359,7 +4404,7 @@ async fn apache_recipe_round_trips_encoded_version_iri_and_dynamic_encoded_terms
     send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "rootv",
                 "kind": "vocabulary",
@@ -4374,7 +4419,7 @@ async fn apache_recipe_round_trips_encoded_version_iri_and_dynamic_encoded_terms
     let root_rec = send(
         &app,
         get_req(
-            "/$/resources/rootv/recipes?kind=htaccess&base=https://rdf.example.org",
+            "/api/v1/server/catalog/resources/rootv/recipes?kind=htaccess&base=https://rdf.example.org",
             Some("text/plain"),
             None,
         ),
@@ -4489,7 +4534,7 @@ graphs = ["http://example.org/ds/public"]
     let reg_v = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "pubv",
                 "kind": "vocabulary",
@@ -4506,7 +4551,7 @@ graphs = ["http://example.org/ds/public"]
     let reg_d = send(
         &app,
         post_json(
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "my_ds_res",
                 "kind": "dataset",
@@ -4682,7 +4727,11 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
                 };
                 json["namespaces"] = json!([{"prefix": id, "iri": namespace}]);
             }
-            let response = send(app, post_json("/$/resources", json, auth)).await;
+            let response = send(
+                app,
+                post_json("/api/v1/server/catalog/resources", json, auth),
+            )
+            .await;
             assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
         }
     }
@@ -4782,7 +4831,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
         );
         assert!(!focused_static.text().contains("href=\"?iri="));
 
-        let dataset = get(&app, "/$/ontology/vocabulary/doc", None).await;
+        let dataset = get(&app, "/api/v1/datasets/vocabulary/ontology/doc", None).await;
         assert_eq!(dataset.status, StatusCode::OK, "{}", dataset.text());
         assert!(dataset.text().contains("Cardiac default graph"));
         assert!(dataset.text().contains("Private cardiac information"));
@@ -4968,7 +5017,7 @@ endpoints = ["gsp-r"]
         // a reader. Neither a private graph nor protected triples may affect the
         // restricted body, counts or navigation.
         for uri in [
-            "/$/ontology/vocabulary/doc?download=true",
+            "/api/v1/datasets/vocabulary/ontology/doc?download=true",
             "/ld/resources/anatomy/doc",
             "/ols4/api/search?q=hidden+myocardium&queryFields=description",
             "/ld/search?q=cardiac&mode=lexical",
@@ -4981,7 +5030,7 @@ endpoints = ["gsp-r"]
             assert_eq!(restricted.header(export::WARNING_HEADER), None);
             if matches!(
                 uri,
-                "/$/ontology/vocabulary/doc?download=true"
+                "/api/v1/datasets/vocabulary/ontology/doc?download=true"
                     | "/ols4/api/ontologies"
                     | "/ld/search?q=cardiac&mode=lexical"
             ) {
@@ -5050,7 +5099,7 @@ endpoints = ["gsp-r"]
             let list = get(&app, "/ols4/api/ontologies", auth).await;
             assert_eq!(list.status, StatusCode::OK, "{}", list.text());
             assert_eq!(list.json()["_embedded"]["ontologies"], json!([]));
-            let doc = get(&app, "/$/ontology/vocabulary/doc", auth).await;
+            let doc = get(&app, "/api/v1/datasets/vocabulary/ontology/doc", auth).await;
             assert_eq!(doc.status, StatusCode::NOT_FOUND, "{}", doc.text());
         }
         let response = get(&app, "/ld/search?q=cardiac&mode=lexical", Some(&reader)).await;
@@ -5174,7 +5223,7 @@ endpoints = ["gsp-r"]
         let app = crate::router(Arc::new(st));
         register(&app, None).await;
         for uri in [
-            "/$/ontology/vocabulary/doc?download=true",
+            "/api/v1/datasets/vocabulary/ontology/doc?download=true",
             "/ols4/api/ontologies",
             "/ld/search?q=cardiac",
         ] {

@@ -1,6 +1,6 @@
 //! The MCP tools and HTTP routes of C18 Phase 1: `share_query`, `why_empty`, the terms
-//! list of `check_query`, and `/{ds}/check`, `/{ds}/recall` and
-//! `/{ds}/sparql/diagnose`, with the acceptance examples A1 to A4.
+//! list of `check_query`, and `/api/v1/datasets/{ds}/sparql/check`, `/api/v1/datasets/{ds}/memory/recall` and
+//! `/api/v1/datasets/{ds}/sparql/diagnose`, with the acceptance examples A1 to A4.
 
 use super::*;
 use base64::Engine;
@@ -523,7 +523,7 @@ async fn post_with_headers(
     )
 }
 
-/// `/{ds}/check`, `/{ds}/recall` and `/{ds}/sparql/diagnose` run the tools.
+/// `/api/v1/datasets/{ds}/sparql/check`, `/api/v1/datasets/{ds}/memory/recall` and `/api/v1/datasets/{ds}/sparql/diagnose` run the tools.
 #[tokio::test(flavor = "multi_thread")]
 async fn http_routes() {
     let server = org(McpConfig::default());
@@ -531,7 +531,7 @@ async fn http_routes() {
     let q = format!("{PREFIXES}SELECT ?p {{ ?p a ex:Person ; foaf:name \"Ana Lima\" }}");
     let (s, v) = post(
         &app,
-        "/org/check",
+        "/api/v1/datasets/org/sparql/check",
         &json!({"query": q, "terms": true}).to_string(),
     )
     .await;
@@ -540,7 +540,7 @@ async fn http_routes() {
     assert!(v["terms"].as_array().unwrap().len() >= 2, "{v}");
     let (s, v) = post(
         &app,
-        "/org/sparql/diagnose",
+        "/api/v1/datasets/org/sparql/diagnose",
         &json!({"query": q}).to_string(),
     )
     .await;
@@ -548,7 +548,7 @@ async fn http_routes() {
     assert_eq!(v["first"]["text"], "?p foaf:name \"Ana Lima\"", "{v}");
     let (s, v) = post(
         &app,
-        "/org/recall",
+        "/api/v1/datasets/org/memory/recall",
         &json!({"seeds": ["http://example.org/resource/ana"]}).to_string(),
     )
     .await;
@@ -557,14 +557,14 @@ async fn http_routes() {
     // the body never names the dataset, recall is always JSON
     let (s, v) = post(
         &app,
-        "/org/check",
+        "/api/v1/datasets/org/sparql/check",
         &json!({"query": q, "dataset": "x"}).to_string(),
     )
     .await;
     assert_eq!((s, v["code"].clone()), (400, json!("bad-argument")));
     let (s, _) = post(
         &app,
-        "/org/recall",
+        "/api/v1/datasets/org/memory/recall",
         &json!({"seeds": ["http://example.org/resource/ana"], "format": "text"}).to_string(),
     )
     .await;
@@ -572,26 +572,31 @@ async fn http_routes() {
     // tool errors keep their code and status
     let (s, v) = post(
         &app,
-        "/org/sparql/diagnose",
+        "/api/v1/datasets/org/sparql/diagnose",
         &json!({"query": "DELETE WHERE { ?s ?p ?o }"}).to_string(),
     )
     .await;
     assert_eq!((s, v["code"].clone()), (400, json!("not-a-query")), "{v}");
-    let (s, v) = post(&app, "/org/check", "[1]").await;
+    let (s, v) = post(&app, "/api/v1/datasets/org/sparql/check", "[1]").await;
     assert_eq!(s, 400, "{v}");
-    let (s, _) = post(&app, "/nope/check", &json!({"query": q}).to_string()).await;
+    let (s, _) = post(
+        &app,
+        "/api/v1/datasets/nope/sparql/check",
+        &json!({"query": q}).to_string(),
+    )
+    .await;
     assert_eq!(s, 404);
     // another branch is refused
     let (s, v) = post(
         &app,
-        "/org/check?branch=dev",
+        "/api/v1/datasets/org/sparql/check?branch=dev",
         &json!({"query": q}).to_string(),
     )
     .await;
     assert_eq!(s, 400, "{v}");
 }
 
-/// Item 1770: `POST /{ds}/recall` reads the branch the request chose, so a fact that only
+/// Item 1770: `POST /api/v1/datasets/{ds}/memory/recall` reads the branch the request chose, so a fact that only
 /// the branch holds is returned there and not on `main`. This is an open server, where no
 /// authorization layer puts the principal on the branch. A result names the branch that
 /// served it in the headers.
@@ -632,9 +637,15 @@ async fn recall_route_reads_the_chosen_branch() {
         named.to_string()
     };
     for (path, body) in [
-        ("/org/recall", body.to_string()),
-        ("/org/recall?branch=main", body.to_string()),
-        ("/org/recall?branch=main", naming("main")),
+        ("/api/v1/datasets/org/memory/recall", body.to_string()),
+        (
+            "/api/v1/datasets/org/memory/recall?branch=main",
+            body.to_string(),
+        ),
+        (
+            "/api/v1/datasets/org/memory/recall?branch=main",
+            naming("main"),
+        ),
     ] {
         let (s, h, v) = post_with_headers(&app, path, &body).await;
         assert_eq!(s, 200, "{path}: {v}");
@@ -644,10 +655,19 @@ async fn recall_route_reads_the_chosen_branch() {
     // the path form, the parameter and the body name a branch alike, and the body may
     // repeat the branch of the request
     for (path, body) in [
-        ("/org/recall?branch=dev", body.to_string()),
-        ("/org@dev/recall", body.to_string()),
-        ("/org/recall", naming("dev")),
-        ("/org/recall?branch=dev", naming("dev")),
+        (
+            "/api/v1/datasets/org/memory/recall?branch=dev",
+            body.to_string(),
+        ),
+        (
+            "/api/v1/datasets/org/memory/recall?branch=dev",
+            body.to_string(),
+        ),
+        ("/api/v1/datasets/org/memory/recall", naming("dev")),
+        (
+            "/api/v1/datasets/org/memory/recall?branch=dev",
+            naming("dev"),
+        ),
     ] {
         let (s, h, v) = post_with_headers(&app, path, &body).await;
         assert_eq!(s, 200, "{path}: {v}");
@@ -655,9 +675,9 @@ async fn recall_route_reads_the_chosen_branch() {
         assert_eq!(served(&h), on_dev, "{path}");
     }
     for (path, other) in [
-        ("/org/recall?branch=dev", "main"),
-        ("/org/recall?branch=main", "dev"),
-        ("/org@main/recall", "dev"),
+        ("/api/v1/datasets/org/memory/recall?branch=dev", "main"),
+        ("/api/v1/datasets/org/memory/recall?branch=main", "dev"),
+        ("/api/v1/datasets/org/memory/recall?branch=main", "dev"),
     ] {
         let (s, h, v) = post_with_headers(&app, path, &naming(other)).await;
         assert_eq!(
@@ -668,9 +688,15 @@ async fn recall_route_reads_the_chosen_branch() {
         assert_eq!(served(&h), [None, None], "{path}");
     }
     for (path, body) in [
-        ("/org/recall?branch=nope", body.to_string()),
-        ("/org@nope/recall", body.to_string()),
-        ("/org/recall", naming("nope")),
+        (
+            "/api/v1/datasets/org/memory/recall?branch=nope",
+            body.to_string(),
+        ),
+        (
+            "/api/v1/datasets/org/memory/recall?branch=nope",
+            body.to_string(),
+        ),
+        ("/api/v1/datasets/org/memory/recall", naming("nope")),
     ] {
         let (s, h, v) = post_with_headers(&app, path, &body).await;
         assert_eq!(

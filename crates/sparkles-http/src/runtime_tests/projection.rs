@@ -143,7 +143,7 @@ fn post(uri: &str, body: &str) -> Request<Body> {
 
 async fn wait_task(app: &Router, id: &str) -> J {
     for _ in 0..1000 {
-        let (_, t) = json_of(app, get(&format!("/$/tasks/{id}"))).await;
+        let (_, t) = json_of(app, get(&format!("/api/v1/server/tasks/{id}"))).await;
         if t["state"] != "running" && t["state"] != "queued" {
             return t;
         }
@@ -156,7 +156,7 @@ async fn wait_task(app: &Router, id: &str) -> J {
 async fn index(s: &Server, name: &str, p: &str) {
     let (st, j) = json_of(
         &s.app,
-        Request::put(format!("/$/vector/d/{name}"))
+        Request::put(format!("/api/v1/datasets/d/indexes/vector/{name}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(format!(
                 r#"{{"predicate":"{EX}{p}","dimension":{DIM},"metric":"euclidean","hnsw":{{"m":8}},"exactThreshold":0}}"#
@@ -188,14 +188,22 @@ fn points(j: &J) -> Vec<(String, f64, f64, Option<u64>)> {
 #[tokio::test]
 async fn pca_places_the_three_classes_apart() {
     let s = server(300).await;
-    let (st, sum) = json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    let (st, sum) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{sum}");
     assert_eq!(sum["method"], "pca");
     assert_eq!(sum["entities"], 900);
     // a0 has two vectors and one point
     assert_eq!(sum["vectors"], 901);
     assert_eq!(sum["stale"], false);
-    let (st, j) = json_of(&s.app, get("/$/vector/d/e/projection")).await;
+    let (st, j) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{j}");
     let classes: Vec<String> = j["classes"]
         .as_array()
@@ -254,9 +262,17 @@ async fn pca_places_the_three_classes_apart() {
 #[tokio::test]
 async fn density_regions_limits_and_colours() {
     let s = server(300).await;
-    let (st, _) = json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    let (st, _) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (_, all) = json_of(&s.app, get("/$/vector/d/e/projection")).await;
+    let (_, all) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection"),
+    )
+    .await;
     let d = &all["density"];
     assert_eq!(d["size"], 256);
     let raw = base64::engine::general_purpose::STANDARD
@@ -280,7 +296,9 @@ async fn density_regions_limits_and_colours() {
     let bbox = format!("{x0},{y0},{mid},{y1}");
     let (_, half) = json_of(
         &s.app,
-        get(&format!("/$/vector/d/e/projection?bbox={bbox}")),
+        get(&format!(
+            "/api/v1/datasets/d/indexes/vector/e/projection?bbox={bbox}"
+        )),
     )
     .await;
     let inside = points(&half);
@@ -290,12 +308,18 @@ async fn density_regions_limits_and_colours() {
     );
     let expected = points(&all).iter().filter(|p| p.1 <= mid).count();
     assert_eq!(half["region"]["total"].as_u64().unwrap() as usize, expected);
-    let (_, few) = json_of(&s.app, get("/$/vector/d/e/projection?limit=50")).await;
+    let (_, few) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection?limit=50"),
+    )
+    .await;
     assert_eq!(few["region"]["shown"], 50);
     assert_eq!(few["region"]["sampled"], true);
     let (_, few_half) = json_of(
         &s.app,
-        get(&format!("/$/vector/d/e/projection?limit=50&bbox={bbox}")),
+        get(&format!(
+            "/api/v1/datasets/d/indexes/vector/e/projection?limit=50&bbox={bbox}"
+        )),
     )
     .await;
     let shown: std::collections::BTreeSet<String> =
@@ -306,7 +330,9 @@ async fn density_regions_limits_and_colours() {
     // colour by a predicate
     let (_, col) = json_of(
         &s.app,
-        get(&format!("/$/vector/d/e/projection?colour={EX}group")),
+        get(&format!(
+            "/api/v1/datasets/d/indexes/vector/e/projection?colour={EX}group"
+        )),
     )
     .await;
     let values = col["colour"]["values"].as_array().unwrap();
@@ -325,11 +351,19 @@ async fn density_regions_limits_and_colours() {
 #[tokio::test]
 async fn the_binary_format_matches_the_json() {
     let s = server(50).await;
-    json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
-    let (_, j) = json_of(&s.app, get("/$/vector/d/e/projection?limit=40")).await;
+    json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
+    let (_, j) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection?limit=40"),
+    )
+    .await;
     let (st, b, ct) = send(
         &s.app,
-        Request::get("/$/vector/d/e/projection?limit=40")
+        Request::get("/api/v1/datasets/d/indexes/vector/e/projection?limit=40")
             .header(header::ACCEPT, "application/x-sparkles-points")
             .body(Body::empty())
             .unwrap(),
@@ -366,7 +400,11 @@ async fn the_binary_format_matches_the_json() {
 #[tokio::test]
 async fn a_commit_makes_the_projection_stale() {
     let s = server(30).await;
-    json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     let ds = s.state.get("d").unwrap();
     ds.store
         .load(&[Source::from_bytes(
@@ -375,9 +413,17 @@ async fn a_commit_makes_the_projection_stale() {
             None,
         )])
         .unwrap();
-    let (_, j) = json_of(&s.app, get("/$/vector/d/e/projection")).await;
+    let (_, j) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection"),
+    )
+    .await;
     assert_eq!(j["stale"], true);
-    let (_, sum) = json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    let (_, sum) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     assert_eq!(sum["stale"], false);
 }
 
@@ -389,7 +435,7 @@ async fn the_neighbour_layout_is_a_task_and_repeats_with_its_seed() {
         let (st, b, _) = send(
             &s.app,
             post(
-                "/$/vector/d/e/projection?method=neighbours",
+                "/api/v1/datasets/d/indexes/vector/e/projection?method=neighbours",
                 r#"{"seed": 7, "iterations": 30}"#,
             ),
         )
@@ -399,14 +445,22 @@ async fn the_neighbour_layout_is_a_task_and_repeats_with_its_seed() {
         assert_eq!(task["kind"], "vector-projection");
         let t = wait_task(&s.app, task["id"].as_str().unwrap()).await;
         assert_eq!(t["state"], "done", "{t}");
-        let (st, j) = json_of(&s.app, get("/$/vector/d/e/projection?method=neighbours")).await;
+        let (st, j) = json_of(
+            &s.app,
+            get("/api/v1/datasets/d/indexes/vector/e/projection?method=neighbours"),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{j}");
         assert_eq!(j["method"], "neighbours");
         runs.push(points(&j));
     }
     assert_eq!(runs[0], runs[1]);
     // the PCA is kept apart from the layout
-    let (st, _) = json_of(&s.app, get("/$/vector/d/e/projection?method=pca")).await;
+    let (st, _) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection?method=pca"),
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
@@ -439,14 +493,29 @@ async fn the_server_keeps_four_projections() {
         index(&s, name, &format!("{name}emb")).await;
     }
     for name in ["e", "f", "g", "h", "i"] {
-        let (st, j) = json_of(&s.app, post(&format!("/$/vector/d/{name}/projection"), "")).await;
+        let (st, j) = json_of(
+            &s.app,
+            post(
+                &format!("/api/v1/datasets/d/indexes/vector/{name}/projection"),
+                "",
+            ),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{name}: {j}");
     }
     assert_eq!(sparkles_runtime::projection::kept(&s.state).0, 4);
     // the least recently used, e, went first
-    let (st, _) = json_of(&s.app, get("/$/vector/d/e/projection")).await;
+    let (st, _) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection"),
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    let (st, _) = json_of(&s.app, get("/$/vector/d/i/projection")).await;
+    let (st, _) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/i/projection"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let metrics = send(&s.app, get("/$/metrics")).await;
     let text = String::from_utf8_lossy(&metrics.1).to_string();
@@ -456,25 +525,50 @@ async fn the_server_keeps_four_projections() {
 #[tokio::test]
 async fn requests_are_checked() {
     let s = server(20).await;
-    let (st, j) = json_of(&s.app, get("/$/vector/d/e/projection")).await;
+    let (st, j) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection"),
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert!(j.to_string().contains("POST"), "{j}");
     for (req, why) in [
-        (post("/$/vector/d/nope/projection", ""), "no vector index"),
-        (post("/$/vector/d/e/projection?method=umap", ""), "method"),
         (
-            post("/$/vector/d/e/projection", r#"{"sample": 0}"#),
+            post("/api/v1/datasets/d/indexes/vector/nope/projection", ""),
+            "no vector index",
+        ),
+        (
+            post(
+                "/api/v1/datasets/d/indexes/vector/e/projection?method=umap",
+                "",
+            ),
+            "method",
+        ),
+        (
+            post(
+                "/api/v1/datasets/d/indexes/vector/e/projection",
+                r#"{"sample": 0}"#,
+            ),
             "sample",
         ),
         (
-            post("/$/vector/d/e/projection", r#"{"iterations": 5000}"#),
+            post(
+                "/api/v1/datasets/d/indexes/vector/e/projection",
+                r#"{"iterations": 5000}"#,
+            ),
             "iterations",
         ),
         (
-            post("/$/vector/d/e/projection", r#"{"colour": 1}"#),
+            post(
+                "/api/v1/datasets/d/indexes/vector/e/projection",
+                r#"{"colour": 1}"#,
+            ),
             "unknown member",
         ),
-        (post("/$/vector/d/e/projection", "[1]"), "object"),
+        (
+            post("/api/v1/datasets/d/indexes/vector/e/projection", "[1]"),
+            "object",
+        ),
     ] {
         let (st, j) = json_of(&s.app, req).await;
         assert!(
@@ -483,12 +577,28 @@ async fn requests_are_checked() {
         );
         assert!(j.to_string().contains(why), "{why}: {j}");
     }
-    json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     for (uri, why) in [
-        ("/$/vector/d/e/projection?bbox=1,2,3", "bbox"),
-        ("/$/vector/d/e/projection?bbox=3,0,1,1", "bbox"),
-        ("/$/vector/d/e/projection?limit=60000", "limit"),
-        ("/$/vector/d/e/projection?colour=not%20an%20iri", "colour"),
+        (
+            "/api/v1/datasets/d/indexes/vector/e/projection?bbox=1,2,3",
+            "bbox",
+        ),
+        (
+            "/api/v1/datasets/d/indexes/vector/e/projection?bbox=3,0,1,1",
+            "bbox",
+        ),
+        (
+            "/api/v1/datasets/d/indexes/vector/e/projection?limit=60000",
+            "limit",
+        ),
+        (
+            "/api/v1/datasets/d/indexes/vector/e/projection?colour=not%20an%20iri",
+            "colour",
+        ),
     ] {
         let (st, j) = json_of(&s.app, get(uri)).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}: {j}");
@@ -506,14 +616,14 @@ async fn the_listing_names_the_methods_of_each_index() {
         format!(r#"{{"predicate":"{EX}other","dimension":{DIM},"metric":"cosine","hnsw":false}}"#);
     let (st, j) = json_of(
         &s.app,
-        Request::put("/$/vector/d/flat")
+        Request::put("/api/v1/datasets/d/indexes/vector/flat")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(flat))
             .unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{j}");
-    let (st, listed) = json_of(&s.app, get("/$/vector-projections/d")).await;
+    let (st, listed) = json_of(&s.app, get("/api/v1/datasets/d/indexes/vector-projections")).await;
     assert_eq!(st, StatusCode::OK, "{listed}");
     let methods: BTreeMap<&str, &J> = listed["indexes"]
         .as_array()
@@ -529,13 +639,17 @@ async fn the_listing_names_the_methods_of_each_index() {
 #[tokio::test]
 async fn the_listing_names_the_indexes_of_the_chosen_branch() {
     let s = server_with(5, DbType::Persistent, None).await;
-    let (st, j) = json_of(&s.app, post("/$/branches/d", r#"{"name":"dev"}"#)).await;
+    let (st, j) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/branches", r#"{"name":"dev"}"#),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{j}");
     let only_dev =
         format!(r#"{{"predicate":"{EX}other","dimension":{DIM},"metric":"cosine","hnsw":false}}"#);
     let (st, j) = json_of(
         &s.app,
-        Request::put("/$/vector/d/only-dev?branch=dev")
+        Request::put("/api/v1/datasets/d/indexes/vector/only-dev?branch=dev")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(only_dev))
             .unwrap(),
@@ -547,7 +661,7 @@ async fn the_listing_names_the_indexes_of_the_chosen_branch() {
         ("?branch=main", vec!["e"]),
         ("?branch=dev", vec!["e", "only-dev"]),
     ] {
-        let uri = format!("/$/vector-projections/d{query}");
+        let uri = format!("/api/v1/datasets/d/indexes/vector-projections{query}");
         let (st, listed) = json_of(&s.app, get(&uri)).await;
         assert_eq!(st, StatusCode::OK, "{uri}: {listed}");
         let names: Vec<&str> = listed["indexes"]
@@ -558,7 +672,11 @@ async fn the_listing_names_the_indexes_of_the_chosen_branch() {
             .collect();
         assert_eq!(names, want, "{uri}");
     }
-    let (st, j) = json_of(&s.app, get("/$/vector-projections/d?branch=none")).await;
+    let (st, j) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector-projections?branch=none"),
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{j}");
 }
 
@@ -566,19 +684,34 @@ async fn the_listing_names_the_indexes_of_the_chosen_branch() {
 #[tokio::test]
 async fn a_branch_keeps_its_projection() {
     let s = server_with(20, DbType::Persistent, None).await;
-    let (st, j) = json_of(&s.app, post("/$/branches/d", r#"{"name":"dev"}"#)).await;
+    let (st, j) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/branches", r#"{"name":"dev"}"#),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{j}");
     // the branch builds its own copy of the index, so wait until it answers
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let (st, j) = loop {
-        let (st, j) = json_of(&s.app, post("/$/vector/d/e/projection?branch=dev", "")).await;
+        let (st, j) = json_of(
+            &s.app,
+            post(
+                "/api/v1/datasets/d/indexes/vector/e/projection?branch=dev",
+                "",
+            ),
+        )
+        .await;
         if !j.to_string().contains("still being built") || std::time::Instant::now() > deadline {
             break (st, j);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
     assert_eq!(st, StatusCode::OK, "{j}");
-    let (st, j) = json_of(&s.app, get("/$/vector/d/e/projection?branch=dev")).await;
+    let (st, j) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection?branch=dev"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{j}");
     assert_eq!(j["entities"], 60);
 }
@@ -588,11 +721,15 @@ async fn a_branch_keeps_its_projection() {
 #[tokio::test]
 async fn a_replaced_index_forgets_its_projection() {
     let s = server(20).await;
-    let (st, _) = json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    let (st, _) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let (st, j) = json_of(
         &s.app,
-        Request::put("/$/vector/d/e")
+        Request::put("/api/v1/datasets/d/indexes/vector/e")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(format!(
                 r#"{{"predicate":"{EX}emb","dimension":{DIM},"metric":"cosine","hnsw":{{"m":8}},"exactThreshold":0}}"#
@@ -603,7 +740,11 @@ async fn a_replaced_index_forgets_its_projection() {
     assert!(st.is_success(), "{j}");
     let t = wait_task(&s.app, j["task"]["id"].as_str().unwrap()).await;
     assert_eq!(t["state"], "done", "{t}");
-    let (st, j) = json_of(&s.app, get("/$/vector/d/e/projection")).await;
+    let (st, j) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection"),
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{j}");
 }
 
@@ -628,7 +769,11 @@ async fn an_index_built_before_its_vectors_projects_them() {
             None,
         )])
         .unwrap();
-    let (st, j) = json_of(&s.app, post("/$/vector/d/late/projection", "")).await;
+    let (st, j) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/late/projection", ""),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{j}");
     assert_eq!(j["entities"], 1);
 }
@@ -640,14 +785,21 @@ async fn the_memory_pool_pays_for_projections() {
     // 6,000 vectors need about 1.4 MB to compute, more than the whole pool
     let s = server_with(2000, DbType::Mem, Some(1 << 20)).await;
     let pool = s.state.catalog.pool().unwrap().clone();
-    let (st, j) = json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    let (st, j) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE, "{j}");
     assert_eq!(pool.granted(), 0);
     // a neighbour layout's task takes its grant once it runs, after the request's
     // admission grant is gone, and fails before it reads a vector
     let (st, j) = json_of(
         &s.app,
-        post("/$/vector/d/e/projection?method=neighbours", ""),
+        post(
+            "/api/v1/datasets/d/indexes/vector/e/projection?method=neighbours",
+            "",
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{j}");
@@ -657,7 +809,11 @@ async fn the_memory_pool_pays_for_projections() {
     // a kept projection holds a grant until it is dropped
     let s = server_with(200, DbType::Mem, Some(64 << 20)).await;
     let pool = s.state.catalog.pool().unwrap().clone();
-    let (st, j) = json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    let (st, j) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{j}");
     assert!(pool.granted() >= j["bytes"].as_u64().unwrap());
     assert!(
@@ -673,7 +829,7 @@ async fn the_memory_pool_pays_for_projections() {
 async fn a_layout_leaves_room_for_the_next_admission() {
     let s = server_with(20, DbType::Mem, Some(16 << 20)).await;
     let pool = s.state.catalog.pool().unwrap().clone();
-    let uri = "/$/vector/d/e/projection?method=neighbours";
+    let uri = "/api/v1/datasets/d/indexes/vector/e/projection?method=neighbours";
     let (st, j) = json_of(&s.app, post(uri, "")).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{j}");
     let t = wait_task(&s.app, j["id"].as_str().unwrap()).await;
@@ -691,13 +847,20 @@ async fn a_small_layout_runs_in_a_small_pool() {
     let s = server_with(667, DbType::Mem, Some(20 << 20)).await;
     let (st, j) = json_of(
         &s.app,
-        post("/$/vector/d/e/projection?method=neighbours", ""),
+        post(
+            "/api/v1/datasets/d/indexes/vector/e/projection?method=neighbours",
+            "",
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{j}");
     let t = wait_task(&s.app, j["id"].as_str().unwrap()).await;
     assert_eq!(t["state"], "done", "{t}");
-    let (st, j) = json_of(&s.app, get("/$/vector/d/e/projection?limit=1")).await;
+    let (st, j) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection?limit=1"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{j}");
 }
 
@@ -724,7 +887,7 @@ async fn the_pca_workspace_counts_against_the_pool() {
         .unwrap();
     let (st, j) = json_of(
         &s.app,
-        Request::put("/$/vector/d/big")
+        Request::put("/api/v1/datasets/d/indexes/vector/big")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(format!(
                 r#"{{"predicate":"{EX}big","dimension":{dim},"metric":"euclidean","hnsw":false}}"#
@@ -737,7 +900,10 @@ async fn the_pca_workspace_counts_against_the_pool() {
     assert_eq!(t["state"], "done", "{t}");
     let (st, j) = json_of(
         &s.app,
-        post("/$/vector/d/big/projection", r#"{"sample": 1}"#),
+        post(
+            "/api/v1/datasets/d/indexes/vector/big/projection",
+            r#"{"sample": 1}"#,
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE, "{j}");
@@ -800,7 +966,7 @@ async fn a_projection_outlives_a_restart() {
         state,
     };
     index(&s, "e", "emb").await;
-    let (st, listed) = json_of(&s.app, get("/$/vector-projections/d")).await;
+    let (st, listed) = json_of(&s.app, get("/api/v1/datasets/d/indexes/vector-projections")).await;
     assert_eq!(st, StatusCode::OK, "{listed}");
     assert_eq!(listed["limited"], false);
     assert_eq!(listed["indexes"][0]["name"], "e");
@@ -809,14 +975,23 @@ async fn a_projection_outlives_a_restart() {
         listed["indexes"][0]["methods"],
         json!(["pca", "neighbours"])
     );
-    let (st, j) = json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    let (st, j) = json_of(
+        &s.app,
+        post("/api/v1/datasets/d/indexes/vector/e/projection", ""),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{j}");
-    let (_, mut before) = json_of(&s.app, get("/$/vector/d/e/projection")).await;
+    let (_, mut before) = json_of(
+        &s.app,
+        get("/api/v1/datasets/d/indexes/vector/e/projection"),
+    )
+    .await;
     drop(s);
 
     let (app, state) = open();
     assert_eq!(sparkles_runtime::projection::kept(&state).0, 0);
-    let (st, mut after) = json_of(&app, get("/$/vector/d/e/projection")).await;
+    let (st, mut after) =
+        json_of(&app, get("/api/v1/datasets/d/indexes/vector/e/projection")).await;
     assert_eq!(st, StatusCode::OK, "{after}");
     // a float in a JSON header need not come back to its last bit
     let built = |j: &mut J| j.as_object_mut().unwrap().remove("builtMs").unwrap();
@@ -829,6 +1004,6 @@ async fn a_projection_outlives_a_restart() {
     drop(app);
     drop(state);
     let (app, _state) = open();
-    let (st, j) = json_of(&app, get("/$/vector/d/e/projection")).await;
+    let (st, j) = json_of(&app, get("/api/v1/datasets/d/indexes/vector/e/projection")).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{j}");
 }

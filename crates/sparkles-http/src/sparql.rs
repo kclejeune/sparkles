@@ -83,6 +83,12 @@ pub(super) async fn dataset_root(
     if form {
         params.extend_form(&body);
     }
+    if (params.has("query") || query) && (params.has("update") || update) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "query and update cannot be combined",
+        ));
+    }
     if params.has("query") || ct == "application/sparql-query" {
         if form && (body.len() as u64) > l.max_query_body_bytes.unwrap_or(u64::MAX) {
             return Err(err(
@@ -646,7 +652,7 @@ pub(super) async fn update_endpoint(
     UpdateBody(body): UpdateBody,
 ) -> ApiResult {
     if st.read_only && !st.allow_dry_runs {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let mut params = Params::from_query(&uri);
@@ -1025,7 +1031,7 @@ async fn execute_update_with_mode(
     // a write that names the state it expects keeps the branch name through publication
     let reviewed_source = branches::conditional_write(&ds, &mut opts.write);
     if st.read_only && opts.write.dry_run.is_none() {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let wanted = receipt_wanted(&params, &headers);
     let timeout = opts.timeout;

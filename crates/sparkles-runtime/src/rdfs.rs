@@ -3,7 +3,7 @@
 //! (see [`sparkles::sparql::rdfs`]).
 //!
 //! The schema is a graph of the dataset, read in the state each query sees, or an RDF
-//! document given once, whose closed schema triples are kept. `/$/rdfs/{ds}` reports,
+//! document given once, whose closed schema triples are kept. `/api/v1/datasets/{ds}/settings/rdfs` reports,
 //! sets and removes the setting, and `serve --rdfs NAME=FILE` sets it at startup. A
 //! persistent dataset keeps it in `rdfs.json`, with an uploaded schema in
 //! `rdfs-schema.nt`.
@@ -70,7 +70,7 @@ pub fn info_json(ds: &Dataset) -> J {
     }
 }
 
-/// `GET /$/rdfs/{ds}`: the setting and the schema it gives at the head.
+/// `GET /api/v1/datasets/{ds}/settings/rdfs`: the setting and the schema it gives at the head.
 fn status(ds: &Dataset) -> ApiResult<J> {
     let Some(r) = ds.dataset.reasoning().rdfs().get() else {
         return Ok(json!({ "enabled": false }));
@@ -100,7 +100,7 @@ async fn get_rdfs(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>>
     Ok(Json(status(&ds)?))
 }
 
-/// `PUT /$/rdfs/{ds}`: `{"graph": IRI | "default"}`, or a schema as an RDF document
+/// `PUT /api/v1/datasets/{ds}/settings/rdfs`: `{"graph": IRI | "default"}`, or a schema as an RDF document
 /// (Turtle, N-Triples, RDF/XML, JSON-LD, TriG, N-Quads by `Content-Type`).
 async fn put_rdfs(
     State(st): St,
@@ -109,7 +109,7 @@ async fn put_rdfs(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let ct = headers
@@ -145,10 +145,10 @@ async fn put_rdfs(
     Ok(Json(status(&ds)?))
 }
 
-/// `DELETE /$/rdfs/{ds}`.
+/// `DELETE /api/v1/datasets/{ds}/settings/rdfs`.
 async fn delete_rdfs(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     set(&ds, None).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
@@ -157,7 +157,7 @@ async fn delete_rdfs(State(st): St, Path(name): Path<String>) -> ApiResult<Json<
 
 pub fn routes() -> Router<Arc<crate::state::AppState>> {
     Router::new().route(
-        "/$/rdfs/{ds}",
+        "/api/v1/datasets/{ds}/settings/rdfs",
         get(get_rdfs).put(put_rdfs).delete(delete_rdfs),
     )
 }

@@ -1,9 +1,9 @@
-//! Durable jobs over HTTP (spec C26 §6): `GET` and `PUT /$/jobs/{ds}/settings` read
-//! and record a dataset's jobs settings, `POST /$/jobs/{ds}` submits a run with an
-//! idempotency key, `GET /$/jobs/{ds}` and `GET /$/jobs/{ds}/{id}` inspect visible runs,
-//! `POST /$/jobs/{ds}/claim` leases one eligible run to the calling worker, and the
-//! `renew`, `publish`, `fail`, `cancel` and `retry` routes under `/$/jobs/{ds}/{id}` move
-//! a run through its states. `POST /$/jobs/{ds}/recover` resumes selected work of a
+//! Durable jobs over HTTP (spec C26 §6): `GET` and `PUT /api/v1/datasets/{ds}/settings/jobs` read
+//! and record a dataset's jobs settings, `POST /api/v1/datasets/{ds}/jobs` submits a run with an
+//! idempotency key, `GET /api/v1/datasets/{ds}/jobs` and `GET /api/v1/datasets/{ds}/jobs/{id}` inspect visible runs,
+//! `POST /api/v1/datasets/{ds}/jobs/claim` leases one eligible run to the calling worker, and the
+//! `renew`, `publish`, `fail`, `cancel` and `retry` routes under `/api/v1/datasets/{ds}/jobs/{id}` move
+//! a run through its states. `POST /api/v1/datasets/{ds}/jobs/recover` resumes selected work of a
 //! restored dataset that its jobs recovery paused (spec C26 §7.3).
 //!
 //! Authorization (the route table in `auth/routes.rs`): the settings and the recovery
@@ -46,32 +46,38 @@ const MAX_BODY_BYTES: usize = 16 << 20;
 
 pub fn routes() -> Router<Arc<AppState>> {
     classify_routes(Router::new())
-        .route("/$/jobs/{ds}/settings", get(get_settings).put(put_settings))
-        .route("/$/jobs/{ds}", get(list).post(submit))
-        .route("/$/jobs/{ds}/claim", post(claim))
-        .route("/$/jobs/{ds}/recover", post(recover))
-        .route("/$/jobs/{ds}/deliveries", get(deliveries))
-        .route("/$/jobs/{ds}/deliveries/{id}", post(resolve_delivery))
-        .route("/$/jobs/{ds}/recurring", get(recurring))
         .route(
-            "/$/jobs/{ds}/recurring/{name}",
+            "/api/v1/datasets/{ds}/settings/jobs",
+            get(get_settings).put(put_settings),
+        )
+        .route("/api/v1/datasets/{ds}/jobs", get(list).post(submit))
+        .route("/api/v1/datasets/{ds}/jobs/claim", post(claim))
+        .route("/api/v1/datasets/{ds}/jobs/recover", post(recover))
+        .route("/api/v1/datasets/{ds}/jobs/deliveries", get(deliveries))
+        .route(
+            "/api/v1/datasets/{ds}/jobs/deliveries/{id}",
+            post(resolve_delivery),
+        )
+        .route("/api/v1/datasets/{ds}/jobs/recurring", get(recurring))
+        .route(
+            "/api/v1/datasets/{ds}/jobs/recurring/{name}",
             put(put_recurring)
                 .post(pause_recurring)
                 .delete(delete_recurring),
         )
-        .route("/$/jobs/{ds}/{id}", get(get_run))
-        .route("/$/jobs/{ds}/{id}/renew", post(renew))
-        .route("/$/jobs/{ds}/{id}/publish", post(publish))
-        .route("/$/jobs/{ds}/{id}/fail", post(fail))
-        .route("/$/jobs/{ds}/{id}/cancel", post(cancel))
-        .route("/$/jobs/{ds}/{id}/retry", post(retry))
+        .route("/api/v1/datasets/{ds}/jobs/{id}", get(get_run))
+        .route("/api/v1/datasets/{ds}/jobs/{id}/renew", post(renew))
+        .route("/api/v1/datasets/{ds}/jobs/{id}/publish", post(publish))
+        .route("/api/v1/datasets/{ds}/jobs/{id}/fail", post(fail))
+        .route("/api/v1/datasets/{ds}/jobs/{id}/cancel", post(cancel))
+        .route("/api/v1/datasets/{ds}/jobs/{id}/retry", post(retry))
 }
 
 /// The routes of the automatic classification, which needs the `ontology` feature.
 fn classify_routes(r: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     #[cfg(feature = "ontology")]
     let r = r.route(
-        "/$/ontology/{ds}/auto",
+        "/api/v1/datasets/{ds}/settings/ontology-auto",
         get(classify::get_auto)
             .put(classify::put_auto)
             .delete(classify::delete_auto),
@@ -222,7 +228,7 @@ fn lease(headers: &HeaderMap) -> ApiResult<String> {
 
 fn writable(st: &AppState) -> ApiResult<()> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     Ok(())
 }
@@ -361,7 +367,7 @@ async fn submit(
             .submit_when(&submission, &c, has_durable_identity(&p), &fence)?)
     })
     .await?;
-    let location = format!("/$/jobs/{name}/{}", s.run);
+    let location = format!("/api/v1/datasets/{name}/jobs/{}", s.run);
     let status = if s.replayed {
         StatusCode::OK
     } else {
@@ -770,7 +776,7 @@ async fn retry(
         )?)
     })
     .await?;
-    let location = format!("/$/jobs/{name}/{}", s.run);
+    let location = format!("/api/v1/datasets/{name}/jobs/{}", s.run);
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, location)],
@@ -1272,7 +1278,7 @@ mod tests {
         check("JobRuns", &last);
         assert!(last.get("nextCursor").is_none());
         assert_ne!(first["runs"][0]["id"], last["runs"][0]["id"]);
-        let list = &doc["paths"]["/$/jobs/{ds}"]["get"];
+        let list = &doc["paths"]["/api/v1/datasets/{ds}/jobs"]["get"];
         assert!(
             list["parameters"]
                 .as_array()

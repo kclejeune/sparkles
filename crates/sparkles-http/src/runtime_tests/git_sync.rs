@@ -190,7 +190,7 @@ async fn put_config(app: &Router, remotes: J) -> (StatusCode, J) {
     let (s, j, _) = call(
         app,
         "PUT",
-        "/$/git-sync/vocab/config",
+        "/api/v1/datasets/vocab/settings/git-sync",
         &[],
         body.into_bytes(),
     )
@@ -201,15 +201,22 @@ async fn put_config(app: &Router, remotes: J) -> (StatusCode, J) {
 /// Astra r2 12: a real response body matches the OpenAPI document's schema.
 fn matches_document(method: &str, path: &str, status: &str, body: &J) {
     let doc = sparkles_runtime::openapi::build("test");
-    let schema =
-        &doc["paths"][path][method]["responses"][status]["content"]["application/json"]["schema"];
+    let schema = if path == "/api/v1/datasets/{ds}/settings/git-sync" {
+        let op = &doc["paths"][sparkles_runtime::http::catalog::SETTINGS][method];
+        let variant = op["x-sparkles-kinds"]["git-sync"]["responseVariant"]
+            .as_u64()
+            .unwrap();
+        &op["responses"][status]["content"]["application/json"]["schema"]["anyOf"][variant as usize]
+    } else {
+        &doc["paths"][path][method]["responses"][status]["content"]["application/json"]["schema"]
+    };
     assert!(!schema.is_null(), "{method} {path} {status} has no schema");
     if let Some(why) = sparkles_openapi::mismatch(&doc, schema, body, "body") {
         panic!("{method} {path} {status}: {why}\n{body}");
     }
 }
 
-const WEBHOOK: &str = "/$/git-sync/{ds}/webhook/{remote}";
+const WEBHOOK: &str = "/api/v1/datasets/{ds}/git-sync/webhook/{remote}";
 
 fn github_headers(body: &[u8], delivery: &str) -> Vec<(&'static str, String)> {
     let mac = hmac_sha256(SECRET.as_bytes(), body);
@@ -234,7 +241,7 @@ async fn push(
     call(
         app,
         "POST",
-        &format!("/$/git-sync/vocab/webhook/{remote}"),
+        &format!("/api/v1/datasets/vocab/git-sync/webhook/{remote}"),
         &h,
         body,
     )
@@ -363,9 +370,9 @@ async fn webhook_and_sync_end_to_end_over_http() {
         ("x-hub-signature-256", format!("sha256={}", "0".repeat(64))),
     ];
     for uri in [
-        "/$/git-sync/vocab/webhook/origin",
-        "/$/git-sync/vocab/webhook/nope",
-        "/$/git-sync/nope/webhook/origin",
+        "/api/v1/datasets/vocab/git-sync/webhook/origin",
+        "/api/v1/datasets/vocab/git-sync/webhook/nope",
+        "/api/v1/datasets/nope/git-sync/webhook/origin",
     ] {
         let (s, j, _) = call(&srv.app, "POST", uri, &bad, body.clone()).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
@@ -395,10 +402,22 @@ async fn webhook_and_sync_end_to_end_over_http() {
     nulled["targetBranch"] = J::Null;
     let (s, saved) = put_config(&srv.app, json!({ "origin": nulled })).await;
     assert_eq!(s, StatusCode::OK, "{saved}");
-    let (s, got, _) = call(&srv.app, "GET", "/$/git-sync/vocab/config", &[], Vec::new()).await;
+    let (s, got, _) = call(
+        &srv.app,
+        "GET",
+        "/api/v1/datasets/vocab/settings/git-sync",
+        &[],
+        Vec::new(),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert!(got["remotes"]["origin"]["targetBranch"].is_null(), "{got}");
-    matches_document("get", "/$/git-sync/{ds}/config", "200", &got);
+    matches_document(
+        "get",
+        "/api/v1/datasets/{ds}/settings/git-sync",
+        "200",
+        &got,
+    );
 
     spawn(&srv.state);
     let run = wait_run(&srv.app, &loc).await;
@@ -426,7 +445,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, j, _) = call(
         &srv.app,
         "GET",
-        "/$/branches/vocab/git%2Forigin%2Fmain",
+        "/api/v1/datasets/vocab/branches/git%2Forigin%2Fmain",
         &[],
         Vec::new(),
     )
@@ -436,7 +455,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, _, _) = call(
         &srv.app,
         "POST",
-        "/$/branches/vocab",
+        "/api/v1/datasets/vocab/branches",
         &[],
         json!({"name": "git/origin/evil"}).to_string().into_bytes(),
     )
@@ -450,7 +469,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, j, _) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/webhook/origin",
+        "/api/v1/datasets/vocab/git-sync/webhook/origin",
         &h,
         ping,
     )
@@ -464,7 +483,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, j, _) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/webhook/origin",
+        "/api/v1/datasets/vocab/git-sync/webhook/origin",
         &h,
         not_push.clone(),
     )
@@ -480,7 +499,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, j, _) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/webhook/origin",
+        "/api/v1/datasets/vocab/git-sync/webhook/origin",
         &h,
         not_push,
     )
@@ -497,7 +516,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, j, _) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/webhook/origin",
+        "/api/v1/datasets/vocab/git-sync/webhook/origin",
         &h,
         other,
     )
@@ -515,7 +534,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, j, loc) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/remotes/origin/sync",
+        "/api/v1/datasets/vocab/git-sync/remotes/origin/sync",
         &[],
         body.clone(),
     )
@@ -524,7 +543,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, j2, _) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/remotes/origin/sync",
+        "/api/v1/datasets/vocab/git-sync/remotes/origin/sync",
         &[],
         body,
     )
@@ -541,7 +560,7 @@ async fn webhook_and_sync_end_to_end_over_http() {
     let (s, _, _) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/remotes/origin/sync",
+        "/api/v1/datasets/vocab/git-sync/remotes/origin/sync",
         &[],
         json!({"mergePolicy": "merge"}).to_string().into_bytes(),
     )
@@ -573,7 +592,7 @@ async fn generic_jobs_routes_refuse_git_import_runs() {
     let (s, j, _) = call(
         &srv.app,
         "POST",
-        "/$/jobs/vocab",
+        "/api/v1/datasets/vocab/jobs",
         &[],
         sub.to_string().into_bytes(),
     )
@@ -582,7 +601,7 @@ async fn generic_jobs_routes_refuse_git_import_runs() {
     let (s, _, _) = call(
         &srv.app,
         "POST",
-        "/$/jobs/vocab/claim",
+        "/api/v1/datasets/vocab/jobs/claim",
         &[],
         json!({}).to_string().into_bytes(),
     )
@@ -591,7 +610,7 @@ async fn generic_jobs_routes_refuse_git_import_runs() {
     let (s, _, _) = call(
         &srv.app,
         "POST",
-        "/$/jobs/vocab/claim",
+        "/api/v1/datasets/vocab/jobs/claim",
         &[],
         json!({"definitions": ["git-sync"]})
             .to_string()
@@ -607,7 +626,7 @@ async fn generic_jobs_routes_refuse_git_import_runs() {
     let (s, _, _) = call(
         &srv.app,
         "POST",
-        &format!("/$/jobs/vocab/{run_id}/retry"),
+        &format!("/api/v1/datasets/vocab/jobs/{run_id}/retry"),
         &[],
         json!({"idempotencyKey": "again"}).to_string().into_bytes(),
     )
@@ -622,14 +641,21 @@ async fn generic_jobs_routes_refuse_git_import_runs() {
     let (s, j, _) = call(
         &srv.app,
         "PUT",
-        "/$/jobs/vocab/recurring/sneaky",
+        "/api/v1/datasets/vocab/jobs/recurring/sneaky",
         &[],
         recurring.to_string().into_bytes(),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
     // and the settings cannot reopen the definition to other principals
-    let (s, settings, _) = call(&srv.app, "GET", "/$/jobs/vocab/settings", &[], Vec::new()).await;
+    let (s, settings, _) = call(
+        &srv.app,
+        "GET",
+        "/api/v1/datasets/vocab/settings/jobs",
+        &[],
+        Vec::new(),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     let mut opened = settings["settings"].clone();
     opened["definitions"]["git-sync"]["submitters"] = json!([]);
@@ -637,7 +663,7 @@ async fn generic_jobs_routes_refuse_git_import_runs() {
     let (s, j, _) = call(
         &srv.app,
         "PUT",
-        "/$/jobs/vocab/settings",
+        "/api/v1/datasets/vocab/settings/jobs",
         &[],
         opened.to_string().into_bytes(),
     )
@@ -706,7 +732,14 @@ async fn repository_policy_diagnostics_and_two_definitions() {
     fs::write(&path, br#"{"formatVersion": 2, "remotes": {}}"#).unwrap();
     let (s, j) = put_config(&srv.app, json!({})).await;
     assert_eq!(s, StatusCode::CONFLICT, "{j}");
-    let (s, _, _) = call(&srv.app, "GET", "/$/git-sync/vocab/config", &[], Vec::new()).await;
+    let (s, _, _) = call(
+        &srv.app,
+        "GET",
+        "/api/v1/datasets/vocab/settings/git-sync",
+        &[],
+        Vec::new(),
+    )
+    .await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
     // and a config that would exceed the limit once saved is refused
     fs::remove_file(&path).unwrap();
@@ -737,7 +770,7 @@ async fn repository_policy_diagnostics_and_two_definitions() {
     let (s, j, _) = call(
         &srv.app,
         "PUT",
-        "/$/git-sync/vocab/config",
+        "/api/v1/datasets/vocab/settings/git-sync",
         &[],
         compact.into_bytes(),
     )
@@ -836,7 +869,7 @@ datasets = {{ vocab = "write" }}
     let (s, j, _) = call(
         &srv.app,
         "PUT",
-        "/$/git-sync/vocab/config",
+        "/api/v1/datasets/vocab/settings/git-sync",
         &basic("admin"),
         body.into_bytes(),
     )
@@ -846,7 +879,7 @@ datasets = {{ vocab = "write" }}
         let (s, j, _) = call(
             &srv.app,
             "POST",
-            "/$/git-sync/vocab/remotes/origin/sync",
+            "/api/v1/datasets/vocab/git-sync/remotes/origin/sync",
             &basic(user),
             Vec::new(),
         )
@@ -859,7 +892,7 @@ datasets = {{ vocab = "write" }}
     let (s, j, loc) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/remotes/origin/sync",
+        "/api/v1/datasets/vocab/git-sync/remotes/origin/sync",
         &basic("full"),
         Vec::new(),
     )
@@ -868,7 +901,7 @@ datasets = {{ vocab = "write" }}
     // Astra r2 11: the requester reads the run, and another writer does not
     let loc = loc.unwrap();
     assert!(
-        loc.starts_with("/$/git-sync/vocab/remotes/origin/runs/"),
+        loc.starts_with("/api/v1/datasets/vocab/git-sync/remotes/origin/runs/"),
         "{loc}"
     );
     let (s, run, _) = call(&srv.app, "GET", &loc, &basic("full"), Vec::new()).await;
@@ -891,7 +924,7 @@ datasets = {{ vocab = "write" }}
     let (s, hook, _) = push(&srv.app, "origin", &head, "r3-admin").await;
     assert_eq!(s, StatusCode::ACCEPTED, "{hook}");
     let hook_run = format!(
-        "/$/git-sync/vocab/remotes/origin/runs/{}?ref=refs/heads/main",
+        "/api/v1/datasets/vocab/git-sync/remotes/origin/runs/{}?ref=refs/heads/main",
         hook["run"].as_str().unwrap()
     );
     let (s, j, _) = call(&srv.app, "GET", &hook_run, &basic("admin"), Vec::new()).await;
@@ -901,7 +934,7 @@ datasets = {{ vocab = "write" }}
     let (s, j, _) = call(
         &srv.app,
         "PUT",
-        "/$/git-sync/vocab/config",
+        "/api/v1/datasets/vocab/settings/git-sync",
         &basic("mainadmin"),
         body.into_bytes(),
     )
@@ -921,7 +954,7 @@ async fn the_lease_hook_renews_and_checks_without_writing() {
     let (s, j, _) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/remotes/origin/sync",
+        "/api/v1/datasets/vocab/git-sync/remotes/origin/sync",
         &[],
         Vec::new(),
     )
@@ -1036,7 +1069,7 @@ async fn webhook_limit_is_per_remote_and_only_queued_deliveries_of_one_ref_coale
     let (s, _, dev_loc) = call(
         &srv.app,
         "POST",
-        "/$/git-sync/vocab/webhook/origin",
+        "/api/v1/datasets/vocab/git-sync/webhook/origin",
         &github_headers(&dev, "dev"),
         dev,
     )

@@ -143,7 +143,7 @@ fn explaining(put: &mut dyn FnMut(&str, J)) {
     }};
 }
 
-/// `POST /$/ingest/{ds}` and its tasks (C18 Phase 4).
+/// `POST /api/v1/datasets/{ds}/ai/ingestions` and its tasks (C18 Phase 4).
 fn ingestion(put: &mut dyn FnMut(&str, J)) {
     let a = "ingestion";
     let options = props! {
@@ -891,7 +891,7 @@ fn review(put: &mut dyn FnMut(&str, J)) {
     }};
 }
 
-/// `POST /{ds}/facts` and `POST /{ds}/memory/brief` (C18 Phase 3m-a).
+/// `POST /api/v1/datasets/{ds}/memory/facts` and `POST /api/v1/datasets/{ds}/memory/brief` (C18 Phase 3m-a).
 fn imports(put: &mut dyn FnMut(&str, J)) {
     let a = "importing-agent-memory";
     let fact = closed_schema! {

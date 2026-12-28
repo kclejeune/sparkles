@@ -56,7 +56,7 @@ pub fn write_options_with_dry_run(
     };
     let preview = dry_run_ctx::parse_with_mode(st, params, headers, dry_run)?;
     if st.read_only && (!st.allow_dry_runs || preview.is_none()) {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     Ok(WriteOptions {
         bypass_validation: bypass,

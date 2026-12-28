@@ -31,7 +31,7 @@ pub(super) async fn text_status(
     }))
 }
 
-/// `PUT /$/text/{ds}`: enable (or reconfigure) full-text search; the body is the
+/// `PUT /api/v1/datasets/{ds}/indexes/text`: enable (or reconfigure) full-text search; the body is the
 /// configuration (empty: defaults). The index is built in a background task.
 #[cfg(feature = "text")]
 pub(super) async fn text_enable(
@@ -40,7 +40,7 @@ pub(super) async fn text_enable(
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let cfg: sparkles::text::TextConfig = if body.iter().all(u8::is_ascii_whitespace) {
@@ -58,7 +58,7 @@ pub(super) async fn text_enable(
         })?;
         Ok(format!("full-text index: {} documents", s.docs))
     });
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(sparkles_runtime::http::tasks_ctx::accepted(task))
 }
 
 /// Start a build task of the index of `ds`, which the grants on its branch cover.
@@ -95,7 +95,7 @@ fn build_text(
 #[cfg(feature = "text")]
 pub(super) async fn text_disable(State(st): St, Path(name): Path<String>) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {
@@ -108,7 +108,7 @@ pub(super) async fn text_disable(State(st): St, Path(name): Path<String>) -> Api
 #[cfg(feature = "text")]
 pub(super) async fn text_rebuild(State(st): St, Path(name): Path<String>) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     ds.store
@@ -127,10 +127,10 @@ pub(super) async fn text_rebuild(State(st): St, Path(name): Path<String>) -> Api
         })?;
         Ok(format!("full-text index: {} documents", s.docs))
     });
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(sparkles_runtime::http::tasks_ctx::accepted(task))
 }
 
-/// `GET` or `POST /{ds}/text?q=&predicate=&lang=&graph=&limit=&highlight=`: the best hits
+/// `GET` or `POST /api/v1/datasets/{ds}/search/text?q=&predicate=&lang=&graph=&limit=&highlight=`: the best hits
 /// of a `text:query`, each with its subject, score, literal, predicate and graph, and,
 /// unless `highlight=false`, an HTML snippet of the literal with the matches in `<mark>`.
 #[cfg(feature = "text")]

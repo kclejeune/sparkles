@@ -30,7 +30,7 @@ fn pause(
 async fn start(app: &Router, uri: &str) -> String {
     let r = send(app, empty_req("POST", uri)).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
-    format!("/$/tasks/{}", r.json()["id"].as_str().unwrap())
+    format!("/api/v1/server/tasks/{}", r.json()["id"].as_str().unwrap())
 }
 
 async fn terminal(app: &Router, path: &str, state: &str) -> J {
@@ -51,7 +51,9 @@ async fn terminal(app: &Router, path: &str, state: &str) -> J {
     assert!(task["finishedAt"].is_string());
     assert_eq!(task["finished"], task["finishedAt"]);
     assert_eq!(
-        send(app, empty_req("DELETE", path)).await.status,
+        send(app, empty_req("POST", &format!("{path}/cancel")))
+            .await
+            .status,
         StatusCode::CONFLICT
     );
     assert_eq!(get_json(app, path).await, task);
@@ -76,7 +78,7 @@ async fn accepted_backup_cancellation_prevents_publication() {
     let staged = files(&dir);
     assert_eq!(staged.len(), 1);
     assert!(staged[0].metadata().unwrap().len() > 0);
-    let cancel = send(&s.app, empty_req("DELETE", &path)).await;
+    let cancel = send(&s.app, empty_req("POST", &format!("{path}/cancel"))).await;
     drop(release);
     assert_eq!(cancel.status, StatusCode::ACCEPTED);
     terminal(&s.app, &path, "cancelled").await;
@@ -248,7 +250,7 @@ async fn copied_catalog_reclaims_only_abandoned_backups() {
     assert_eq!(published[0].extension().unwrap(), "nq");
 }
 
-const CLONE: &str = "/$/datasets/ds/clone?name=copy";
+const CLONE: &str = "/api/v1/datasets/ds/clone?name=copy";
 const COMPACT: &str = "/$/compact/ds";
 
 #[tokio::test]
@@ -272,7 +274,9 @@ async fn cancel_a_built_compaction_and_withdraw_a_queued_clone() {
         StatusCode::CONFLICT
     );
     assert_eq!(
-        send(&s.app, empty_req("DELETE", &queued)).await.status,
+        send(&s.app, empty_req("POST", &format!("{queued}/cancel")))
+            .await
+            .status,
         StatusCode::ACCEPTED
     );
     let withdrawn = terminal(&s.app, &queued, "cancelled").await;
@@ -282,7 +286,7 @@ async fn cancel_a_built_compaction_and_withdraw_a_queued_clone() {
     // Reusing the reservation must work even while the only worker is occupied.
     let retry = start(&s.app, CLONE).await;
     assert_ne!(retry, queued);
-    let cancel = send(&s.app, empty_req("DELETE", &compact)).await;
+    let cancel = send(&s.app, empty_req("POST", &format!("{compact}/cancel"))).await;
     drop(release);
     assert_eq!(cancel.status, StatusCode::ACCEPTED);
     terminal(&s.app, &compact, "cancelled").await;
@@ -307,7 +311,11 @@ async fn cancelled_clone_discards_staging_and_releases_the_catalog() {
     let s = server_with_type(DbType::Persistent);
     // Copy a real control keyspace so the hook runs after the generation is written.
     let settings = r#"{"format":1,"profile":1,"enabled":true,"definitions":{}}"#;
-    let result = send(&s.app, json_req("PUT", "/$/jobs/ds/settings", settings)).await;
+    let result = send(
+        &s.app,
+        json_req("PUT", "/api/v1/datasets/ds/settings/jobs", settings),
+    )
+    .await;
     assert_eq!(result.status, StatusCode::OK, "{}", result.text());
     let (ready, release) = pause(&s.state, "clone-control-copied");
     let clone = start(&s.app, &format!("{CLONE}&jobs=copy")).await;
@@ -324,7 +332,7 @@ async fn cancelled_clone_discards_staging_and_releases_the_catalog() {
         .unwrap();
     assert!(staged.join("gen-0001").is_dir());
     assert_eq!(get_json(&s.app, &clone).await["state"], "running");
-    let cancel = send(&s.app, empty_req("DELETE", &clone)).await;
+    let cancel = send(&s.app, empty_req("POST", &format!("{clone}/cancel"))).await;
     drop(release);
     assert_eq!(cancel.status, StatusCode::ACCEPTED);
     terminal(&s.app, &clone, "cancelled").await;
@@ -394,8 +402,8 @@ async fn disconnect_cancels_a_listed_upload_and_releases_the_writer() {
     assert_eq!(list[0]["kind"], "load");
     assert_eq!(list[0]["state"], "running");
     assert_eq!(list[0]["cancellable"], false);
-    let path = format!("/$/tasks/{}", list[0]["id"].as_str().unwrap());
-    // Uploads are cancelled by dropping the request, not by DELETE.
+    let path = format!("/api/v1/server/tasks/{}", list[0]["id"].as_str().unwrap());
+    // Uploads are cancelled by dropping the request, not through the task cancellation endpoint.
     drop(request);
     drop(release);
     drop(done);
@@ -411,19 +419,21 @@ async fn disconnect_cancels_a_listed_upload_and_releases_the_writer() {
 async fn withdrawing_an_unread_export_returns_its_only_slot() {
     let s = server_with_type(DbType::Persistent);
     s.state.exports.set_max(1);
-    let export = || empty_req("GET", "/$/export/ds");
+    let export = || empty_req("GET", "/api/v1/datasets/ds/archive");
     let response = s.app.clone().oneshot(export()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let tasks = get_json(&s.app, "/$/tasks").await;
     assert_eq!(tasks[0]["kind"], "export");
     assert_eq!(tasks[0]["state"], "running");
-    let path = format!("/$/tasks/{}", tasks[0]["id"].as_str().unwrap());
+    let path = format!("/api/v1/server/tasks/{}", tasks[0]["id"].as_str().unwrap());
     assert_eq!(
         send(&s.app, export()).await.status,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
-        send(&s.app, empty_req("DELETE", &path)).await.status,
+        send(&s.app, empty_req("POST", &format!("{path}/cancel")))
+            .await
+            .status,
         StatusCode::ACCEPTED
     );
     terminal(&s.app, &path, "cancelled").await;

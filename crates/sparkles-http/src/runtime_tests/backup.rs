@@ -277,7 +277,7 @@ async fn a_locked_source_is_busy_without_naming_its_directory() {
     let task =
         s.st.start_task("backup-create", "ds", move |_| Err(locked().into()));
     assert_eq!(wait_task(&s.st, &task.id).await.state, "failed");
-    let r = get(&s.app, &format!("/$/tasks/{}", task.id)).await;
+    let r = get(&s.app, &format!("/api/v1/server/tasks/{}", task.id)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.body.to_string().contains("dataset-busy: "), "{}", r.body);
     public(&r.body.to_string());
@@ -292,7 +292,7 @@ async fn without_backups_the_routes_are_not_implemented() {
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
     );
     let app = router(st);
-    let r = get(&app, "/$/repositories").await;
+    let r = get(&app, "/api/v1/server/backups/repositories").await;
     expect(&r, StatusCode::NOT_IMPLEMENTED, "not-implemented");
     let r = get(&app, "/api/v1/datasets/ds/backups").await;
     expect(&r, StatusCode::NOT_IMPLEMENTED, "not-implemented");
@@ -307,7 +307,7 @@ async fn repositories_are_listed_with_their_source_and_policies() {
         ),
         ..Default::default()
     });
-    let r = get(&s.app, "/$/repositories").await;
+    let r = get(&s.app, "/api/v1/server/backups/repositories").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let list = r.body["repositories"].as_array().unwrap();
     assert_eq!(list.len(), 2);
@@ -322,19 +322,19 @@ async fn repositories_are_listed_with_their_source_and_policies() {
     assert_eq!(local["policies"], json!(["nightly"]));
     assert!(local["id"].is_null() && local["stats"].is_null() && local["lastGc"].is_null());
     assert_eq!(local["status"]["reachable"], false);
-    let r = get(&s.app, "/$/repositories/local").await;
+    let r = get(&s.app, "/api/v1/server/backups/repositories/local").await;
     assert_eq!(r.body["path"], "/srv/r");
-    let r = get(&s.app, "/$/repositories/none").await;
+    let r = get(&s.app, "/api/v1/server/backups/repositories/none").await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-repository");
     for (m, uri) in [
-        ("PUT", "/$/repositories/none"),
-        ("DELETE", "/$/repositories/none"),
-        ("POST", "/$/repositories/none/test"),
-        ("POST", "/$/repositories/none/verify"),
-        ("GET", "/$/repositories/none/backups"),
-        ("POST", "/$/repositories/none/gc"),
-        ("GET", "/$/repositories/none/locks"),
-        ("DELETE", "/$/repositories/none/locks/x"),
+        ("PUT", "/api/v1/server/backups/repositories/none"),
+        ("DELETE", "/api/v1/server/backups/repositories/none"),
+        ("POST", "/api/v1/server/backups/repositories/none/test"),
+        ("POST", "/api/v1/server/backups/repositories/none/verify"),
+        ("GET", "/api/v1/server/backups/repositories/none/backups"),
+        ("POST", "/api/v1/server/backups/repositories/none/gc"),
+        ("GET", "/api/v1/server/backups/repositories/none/locks"),
+        ("DELETE", "/api/v1/server/backups/repositories/none/locks/x"),
     ] {
         let body = if m == "PUT" {
             fs_repo("none", "/x")
@@ -352,11 +352,26 @@ async fn registrations_are_checked_before_any_repository_is_touched() {
         repos: vec![fs_repo("local", "/srv/r")],
         ..Default::default()
     });
-    let r = post(&s.app, "/$/repositories", fs_repo("Bad Name", "/srv/x")).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories",
+        fs_repo("Bad Name", "/srv/x"),
+    )
+    .await;
     expect(&r, StatusCode::BAD_REQUEST, "invalid-name");
-    let r = post(&s.app, "/$/repositories", fs_repo("local", "/srv/x")).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories",
+        fs_repo("local", "/srv/x"),
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-exists");
-    let r = post(&s.app, "/$/repositories", fs_repo("again", "/srv/r")).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories",
+        fs_repo("again", "/srv/r"),
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-exists");
     assert!(
         r.body["error"].as_str().unwrap().contains("local"),
@@ -365,14 +380,14 @@ async fn registrations_are_checked_before_any_repository_is_touched() {
     );
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         json!({"name": "m", "type": "memory"}),
     )
     .await;
     expect(&r, StatusCode::BAD_REQUEST, "invalid-config");
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         json!({"name": "x", "type": "ftp"}),
     )
     .await;
@@ -381,7 +396,7 @@ async fn registrations_are_checked_before_any_repository_is_touched() {
     let r = call(
         &s.app,
         "POST",
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         None,
         J::String("{not json".into()),
     )
@@ -411,7 +426,7 @@ async fn encryption_requests_never_register_or_replace_plaintext_repositories() 
     ] {
         let mut body = fs_repo("secure", untouched.to_str().unwrap());
         body["encryption"] = encryption.clone();
-        let response = post(&s.app, "/$/repositories", body).await;
+        let response = post(&s.app, "/api/v1/server/backups/repositories", body).await;
         expect(&response, StatusCode::BAD_REQUEST, "invalid-config");
         assert!(
             !response
@@ -425,7 +440,14 @@ async fn encryption_requests_never_register_or_replace_plaintext_repositories() 
         let mut body = fs_repo("local", "/srv/r");
         body["readonly"] = J::Bool(true);
         body["encryption"] = encryption;
-        let response = call(&s.app, "PUT", "/$/repositories/local", None, body).await;
+        let response = call(
+            &s.app,
+            "PUT",
+            "/api/v1/server/backups/repositories/local",
+            None,
+            body,
+        )
+        .await;
         expect(&response, StatusCode::BAD_REQUEST, "invalid-config");
         assert!(
             !response
@@ -446,17 +468,23 @@ async fn malformed_bodies_are_invalid_requests() {
         ..Default::default()
     });
     for (method, uri) in [
-        ("POST", "/$/repositories"),
-        ("PUT", "/$/repositories/local"),
-        ("POST", "/$/repositories/local/protected/good/check"),
-        ("POST", "/$/repositories/local/protected/good/restore"),
-        ("POST", "/$/repositories/local/verify"),
-        ("POST", "/$/repositories/local/gc"),
+        ("POST", "/api/v1/server/backups/repositories"),
+        ("PUT", "/api/v1/server/backups/repositories/local"),
+        (
+            "POST",
+            "/api/v1/server/backups/repositories/local/protected/good/check",
+        ),
+        (
+            "POST",
+            "/api/v1/server/backups/repositories/local/protected/good/restore",
+        ),
+        ("POST", "/api/v1/server/backups/repositories/local/verify"),
+        ("POST", "/api/v1/server/backups/repositories/local/gc"),
         ("POST", "/api/v1/datasets/ds/backups"),
         ("POST", "/api/v1/datasets/ds/backups/local/b1/restore"),
         ("POST", "/api/v1/datasets/ds/backups/local/b1/verify"),
-        ("POST", "/$/backup-policies"),
-        ("POST", "/$/backup-policies/preview"),
+        ("POST", "/api/v1/server/backups/policies"),
+        ("POST", "/api/v1/server/backups/policies/preview"),
     ] {
         let req = Request::builder()
             .method(method)
@@ -484,9 +512,21 @@ async fn a_read_only_server_changes_no_registration_and_restores_nothing() {
         ..Default::default()
     });
     for (m, uri, body) in [
-        ("POST", "/$/repositories", fs_repo("other", "/srv/o")),
-        ("PUT", "/$/repositories/local", fs_repo("local", "/srv/r")),
-        ("DELETE", "/$/repositories/local", J::Null),
+        (
+            "POST",
+            "/api/v1/server/backups/repositories",
+            fs_repo("other", "/srv/o"),
+        ),
+        (
+            "PUT",
+            "/api/v1/server/backups/repositories/local",
+            fs_repo("local", "/srv/r"),
+        ),
+        (
+            "DELETE",
+            "/api/v1/server/backups/repositories/local",
+            J::Null,
+        ),
         (
             "POST",
             "/api/v1/datasets/ds/backups/local/b1/restore",
@@ -494,7 +534,7 @@ async fn a_read_only_server_changes_no_registration_and_restores_nothing() {
         ),
         (
             "POST",
-            "/$/repositories/local/protected/b1/restore",
+            "/api/v1/server/backups/repositories/local/protected/b1/restore",
             json!({}),
         ),
     ] {
@@ -520,15 +560,27 @@ async fn config_repositories_are_read_only_through_the_api() {
     let r = call(
         &s.app,
         "PUT",
-        "/$/repositories/cfg",
+        "/api/v1/server/backups/repositories/cfg",
         None,
         fs_repo("cfg", "/srv/c"),
     )
     .await;
-    expect(&r, StatusCode::CONFLICT, "read-only-config");
-    let r = call(&s.app, "DELETE", "/$/repositories/cfg", None, J::Null).await;
-    expect(&r, StatusCode::CONFLICT, "read-only-config");
-    let r = post(&s.app, "/$/repositories", fs_repo("cfg", "/srv/other")).await;
+    expect(&r, StatusCode::CONFLICT, "locked-by-config");
+    let r = call(
+        &s.app,
+        "DELETE",
+        "/api/v1/server/backups/repositories/cfg",
+        None,
+        J::Null,
+    )
+    .await;
+    expect(&r, StatusCode::CONFLICT, "locked-by-config");
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories",
+        fs_repo("cfg", "/srv/other"),
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-exists");
 }
 
@@ -541,7 +593,14 @@ async fn unregistering_waits_for_policies_and_tasks() {
         ),
         ..Default::default()
     });
-    let r = call(&s.app, "DELETE", "/$/repositories/used", None, J::Null).await;
+    let r = call(
+        &s.app,
+        "DELETE",
+        "/api/v1/server/backups/repositories/used",
+        None,
+        J::Null,
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-in-use");
     assert_eq!(r.body["policies"], json!(["nightly"]));
     let claim = s
@@ -554,11 +613,25 @@ async fn unregistering_waits_for_policies_and_tasks() {
             },
         )
         .unwrap();
-    let r = call(&s.app, "DELETE", "/$/repositories/local", None, J::Null).await;
+    let r = call(
+        &s.app,
+        "DELETE",
+        "/api/v1/server/backups/repositories/local",
+        None,
+        J::Null,
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-in-use");
     assert_eq!(r.body["task"], "42");
     drop(claim);
-    let r = call(&s.app, "DELETE", "/$/repositories/local", None, J::Null).await;
+    let r = call(
+        &s.app,
+        "DELETE",
+        "/api/v1/server/backups/repositories/local",
+        None,
+        J::Null,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
     let saved = std::fs::read_to_string(
         s.dir
@@ -571,7 +644,7 @@ async fn unregistering_waits_for_policies_and_tasks() {
         !saved.contains("/srv/r") && saved.contains("/srv/u"),
         "{saved}"
     );
-    let r = get(&s.app, "/$/repositories/local").await;
+    let r = get(&s.app, "/api/v1/server/backups/repositories/local").await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-repository");
 }
 
@@ -584,7 +657,7 @@ async fn a_changed_location_is_refused() {
     let r = call(
         &s.app,
         "PUT",
-        "/$/repositories/local",
+        "/api/v1/server/backups/repositories/local",
         None,
         fs_repo("local", "/srv/elsewhere"),
     )
@@ -593,7 +666,7 @@ async fn a_changed_location_is_refused() {
     let r = call(
         &s.app,
         "PUT",
-        "/$/repositories/local",
+        "/api/v1/server/backups/repositories/local",
         None,
         fs_repo("renamed", "/srv/r"),
     )
@@ -661,12 +734,17 @@ async fn backup_requests_are_checked_in_order() {
     expect(&r, StatusCode::CONFLICT, "backup-in-progress");
     assert_eq!(r.body["task"], "17");
     // GC and lock breaking write: not on read-only repositories
-    let r = post(&s.app, "/$/repositories/ro/gc", json!({})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories/ro/gc",
+        json!({}),
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-read-only");
     let r = call(
         &s.app,
         "DELETE",
-        "/$/repositories/ro/locks/x",
+        "/api/v1/server/backups/repositories/ro/locks/x",
         None,
         J::Null,
     )
@@ -683,14 +761,14 @@ async fn backup_requests_are_checked_in_order() {
     expect(&r, StatusCode::CONFLICT, "repository-read-only");
     let r = post(
         &s.app,
-        "/$/repositories/local/gc",
+        "/api/v1/server/backups/repositories/local/gc",
         json!({"graceHours": -1}),
     )
     .await;
     expect(&r, StatusCode::BAD_REQUEST, "invalid-request");
     let r = post(
         &s.app,
-        "/$/repositories/local/verify",
+        "/api/v1/server/backups/repositories/local/verify",
         json!({"level": "restore"}),
     )
     .await;
@@ -860,7 +938,14 @@ async fn tasks_queue_for_slots_and_can_be_cancelled_while_queued() {
     rx.await.unwrap();
     assert_eq!(task_state_of(&s.st, &q2), "queued");
     // a queued task is cancelled without ever running
-    let r = call(&s.app, "DELETE", &format!("/$/tasks/{q2}"), None, J::Null).await;
+    let r = call(
+        &s.app,
+        "POST",
+        &format!("/api/v1/server/tasks/{q2}/cancel"),
+        None,
+        J::Null,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
     assert_eq!(wait_task(&s.st, &q2).await.state, "cancelled");
     // the running one ends: the queued one runs
@@ -1055,7 +1140,14 @@ async fn permissions_follow_the_route_table_and_the_handlers() {
     });
     let app = &s.app;
     // carol administers wiki*: names and types only
-    let r = call(app, "GET", "/$/repositories", Some("carol"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        Some("carol"),
+        J::Null,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(
         r.body["repositories"],
@@ -1064,14 +1156,21 @@ async fn permissions_follow_the_route_table_and_the_handlers() {
     let r = call(
         app,
         "POST",
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         Some("carol"),
         fs_repo("x", "/srv/x"),
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     // dave reads wiki: no repositories, but wiki's backups
-    let r = call(app, "GET", "/$/repositories", Some("dave"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        Some("dave"),
+        J::Null,
+    )
+    .await;
     assert_eq!(r.body["repositories"], json!([]));
     let r = call(
         app,
@@ -1101,12 +1200,19 @@ async fn permissions_follow_the_route_table_and_the_handlers() {
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // alice sees everything
-    let r = call(app, "GET", "/$/repositories", Some("alice"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        Some("alice"),
+        J::Null,
+    )
+    .await;
     assert_eq!(r.body["repositories"][0]["path"], "/srv/r");
     let r = call(
         app,
         "POST",
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         Some("alice"),
         fs_repo("Bad", "/srv/x"),
     )
@@ -1139,7 +1245,7 @@ async fn with_local_opts(read_only_repo: bool, o: Opts) -> (Srv, tempfile::TempD
     let repo = tempfile::tempdir().unwrap();
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         json!({"name": "local", "type": "fs", "path": repo.path(), "readonly": read_only_repo}),
     )
     .await;
@@ -1161,7 +1267,7 @@ fn update(s: &Srv, ds: &str, u: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_register_and_test() {
     let (s, repo) = with_local(false).await;
-    let r = get(&s.app, "/$/repositories/local").await;
+    let r = get(&s.app, "/api/v1/server/backups/repositories/local").await;
     assert_eq!(r.body["status"]["reachable"], true, "{}", r.body);
     let marker: J =
         serde_json::from_slice(&std::fs::read(repo.path().join("sparkles-repo.json")).unwrap())
@@ -1169,7 +1275,7 @@ async fn e2e_register_and_test() {
     assert_eq!(marker["format"], 1);
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         json!({"name": "local2", "type": "fs", "path": repo.path()}),
     )
     .await;
@@ -1178,22 +1284,32 @@ async fn e2e_register_and_test() {
     std::fs::write(junk.path().join("x"), b"x").unwrap();
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         json!({"name": "junk", "type": "fs", "path": junk.path()}),
     )
     .await;
     expect(&r, StatusCode::CONFLICT, "not-a-repository");
-    let r = post(&s.app, "/$/repositories", fs_repo("rel", "relative/dir")).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories",
+        fs_repo("rel", "relative/dir"),
+    )
+    .await;
     expect(&r, StatusCode::BAD_REQUEST, "invalid-config");
     let inside = s.dir.path().join("inside");
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         json!({"name": "inside", "type": "fs", "path": inside}),
     )
     .await;
     expect(&r, StatusCode::BAD_REQUEST, "invalid-config");
-    let r = post(&s.app, "/$/repositories/local/test", J::Null).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories/local/test",
+        J::Null,
+    )
+    .await;
     assert_eq!(r.body["ok"], true);
     assert_eq!(r.body["conditionalWrites"], true);
 }
@@ -1211,7 +1327,7 @@ async fn e2e_backup_restore_delete_and_metrics() {
     .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
     assert_eq!(
-        r.headers.get("location").unwrap(),
+        r.headers.get("content-location").unwrap(),
         "/api/v1/datasets/ds/backups/local/b1"
     );
     let t = wait_task(&s.st, r.body["id"].as_str().unwrap()).await;
@@ -1294,7 +1410,7 @@ async fn e2e_backup_restore_delete_and_metrics() {
     let rows = r.body["results"]["bindings"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{}", r.body);
     assert_eq!(rows[0]["s"]["value"], "urn:b");
-    let r = get(&s.app, "/$/commits/ds-r").await;
+    let r = get(&s.app, "/api/v1/datasets/ds-r/commits").await;
     let seqs: Vec<u64> = r.body["commits"]
         .as_array()
         .unwrap()
@@ -1374,7 +1490,7 @@ async fn e2e_backup_restore_delete_and_metrics() {
     )
     .await;
     assert_eq!(t.detail.unwrap()["status"], "ok");
-    let r = get(&s.app, "/$/repositories/local/backups").await;
+    let r = get(&s.app, "/api/v1/server/backups/repositories/local/backups").await;
     assert_eq!(r.body["backups"][0]["verified"]["level"], "data");
     // the name can be used again
     let t = run(
@@ -1424,14 +1540,14 @@ async fn repository_backup_applies_licence_policy_before_upload() {
         let dir = tempfile::tempdir().unwrap();
         let repo = post(
             &s.app,
-            "/$/repositories",
+            "/api/v1/server/backups/repositories",
             json!({"name": "local", "type": "fs", "path": dir.path()}),
         )
         .await;
         assert_eq!(repo.status, StatusCode::CREATED, "{}", repo.body);
         let registered = post(
             &s.app,
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             json!({
                 "id": "backup-data", "kind": "dataset", "title": "Backup licence fixture",
                 "dataset": "ds", "license": terms,
@@ -1495,7 +1611,7 @@ async fn e2e_in_memory_datasets_back_up_and_restore() {
         let r = call(
             &s.app,
             "PUT",
-            "/$/validation/mem",
+            "/api/v1/datasets/mem/settings/validation",
             None,
             json!({"mode": "reject", "shapes": {"inline": shapes}}),
         )
@@ -1581,7 +1697,7 @@ async fn e2e_in_memory_datasets_back_up_and_restore() {
     );
     #[cfg(feature = "shacl")]
     {
-        let r = get(&s.app, "/$/validation/mem-r").await;
+        let r = get(&s.app, "/api/v1/datasets/mem-r/settings/validation").await;
         assert_eq!(r.body["config"]["mode"], "reject", "{}", r.body);
         let u = "INSERT DATA { <urn:bad> a <urn:T> }";
         let r = sparkles::sparql::update::update(&restored.store, u, &QueryOptions::default());
@@ -1624,9 +1740,18 @@ async fn e2e_cancel_and_conflicts() {
             None,
         )])
         .unwrap();
-    let mut cfg = get(&s.app, "/$/repositories/local").await.body;
+    let mut cfg = get(&s.app, "/api/v1/server/backups/repositories/local")
+        .await
+        .body;
     cfg["maxUploadBytesPerSec"] = json!(1_048_576);
-    let r = call(&s.app, "PUT", "/$/repositories/local", None, cfg).await;
+    let r = call(
+        &s.app,
+        "PUT",
+        "/api/v1/server/backups/repositories/local",
+        None,
+        cfg,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let r = post(
         &s.app,
@@ -1654,7 +1779,14 @@ async fn e2e_cancel_and_conflicts() {
         assert!(t0.elapsed() < Duration::from_secs(30), "no upload progress");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let r = call(&s.app, "DELETE", &format!("/$/tasks/{id}"), None, J::Null).await;
+    let r = call(
+        &s.app,
+        "POST",
+        &format!("/api/v1/server/tasks/{id}/cancel"),
+        None,
+        J::Null,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
     assert_eq!(wait_task(&s.st, &id).await.state, "cancelled");
     let r = get(&s.app, "/api/v1/datasets/ds/backups/local/b3").await;
@@ -1710,7 +1842,11 @@ async fn e2e_disaster_recovery_from_a_read_only_repository() {
     });
     start(&b.st, &Handle::current());
     b.st.delete("ds").unwrap();
-    let r = get(&b.app, "/$/repositories/local/backups?dataset=ds").await;
+    let r = get(
+        &b.app,
+        "/api/v1/server/backups/repositories/local/backups?dataset=ds",
+    )
+    .await;
     let names: Vec<&str> = r.body["backups"]
         .as_array()
         .unwrap()
@@ -1801,7 +1937,7 @@ async fn e2e_damaged_blobs_fail_verifications_and_restores() {
     assert_eq!(d["backups"][0]["missing"], json!([id]));
     let t = run(
         &s,
-        "/$/repositories/local/verify",
+        "/api/v1/server/backups/repositories/local/verify",
         json!({"level": "exists"}),
     )
     .await;
@@ -1935,21 +2071,26 @@ async fn e2e_gc_collects_the_blobs_of_deleted_backups() {
     delete_ds_backup(&s, "b2").await;
     let t = run(
         &s,
-        "/$/repositories/local/gc",
+        "/api/v1/server/backups/repositories/local/gc",
         json!({"dryRun": true, "graceHours": 0}),
     )
     .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
     let dry = t.detail.unwrap();
     assert!(dry["candidates"].as_u64().unwrap() > 0, "{dry}");
-    let r = get(&s.app, "/$/repositories/local").await;
+    let r = get(&s.app, "/api/v1/server/backups/repositories/local").await;
     assert!(r.body["lastGc"].is_null(), "{}", r.body);
-    let t = run(&s, "/$/repositories/local/gc", json!({"graceHours": 0})).await;
+    let t = run(
+        &s,
+        "/api/v1/server/backups/repositories/local/gc",
+        json!({"graceHours": 0}),
+    )
+    .await;
     let real = t.detail.unwrap();
     assert_eq!(real["deleted"], dry["candidates"], "{real}");
     assert_eq!(real["deletedBytes"], dry["deletedBytes"], "{real}");
     assert_eq!(real["storedBytesAfter"], dry["storedBytesAfter"], "{real}");
-    let r = get(&s.app, "/$/repositories/local").await;
+    let r = get(&s.app, "/api/v1/server/backups/repositories/local").await;
     assert_eq!(r.body["lastGc"]["deleted"], real["deleted"], "{}", r.body);
     let t = run(
         &s,
@@ -1971,7 +2112,12 @@ async fn e2e_gc_collects_the_blobs_of_deleted_backups() {
     update(&s, "ds", "INSERT DATA { <urn:d> <urn:p> 4 }");
     backup_ds(&s, "b5").await;
     delete_ds_backup(&s, "b5").await;
-    let t = run(&s, "/$/repositories/local/gc", json!({})).await;
+    let t = run(
+        &s,
+        "/api/v1/server/backups/repositories/local/gc",
+        json!({}),
+    )
+    .await;
     let d = t.detail.unwrap();
     assert!(d["keptYoung"].as_u64().unwrap() >= 1, "{d}");
     assert_eq!(d["deleted"], 0, "{d}");
@@ -2040,13 +2186,13 @@ async fn api_registrations_name_credential_sources_and_honour_the_outbound_polic
         json!({"source": "file", "path": "/etc/shadow"}),
         json!({"source": "default"}),
     ] {
-        let r = post(&s.app, "/$/repositories", s3(&local, c)).await;
+        let r = post(&s.app, "/api/v1/server/backups/repositories", s3(&local, c)).await;
         expect(&r, StatusCode::BAD_REQUEST, "invalid-config");
         assert_eq!(r.body["field"], "credentials", "{}", r.body);
     }
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         s3(&local, json!({"source": "named", "name": "nope"})),
     )
     .await;
@@ -2054,7 +2200,7 @@ async fn api_registrations_name_credential_sources_and_honour_the_outbound_polic
     assert_eq!(r.body["field"], "credentials.name");
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         json!({"name": "g", "type": "gcs", "bucket": "b"}),
     )
     .await;
@@ -2067,7 +2213,12 @@ async fn api_registrations_name_credential_sources_and_honour_the_outbound_polic
         "http://169.254.169.254".to_string(),
         "http://[::ffff:127.0.0.1]:9000".to_string(),
     ] {
-        let r = post(&s.app, "/$/repositories", s3(&e, named.clone())).await;
+        let r = post(
+            &s.app,
+            "/api/v1/server/backups/repositories",
+            s3(&e, named.clone()),
+        )
+        .await;
         expect(&r, StatusCode::BAD_REQUEST, "invalid-config");
         assert!(
             r.body["error"]
@@ -2079,7 +2230,9 @@ async fn api_registrations_name_credential_sources_and_honour_the_outbound_polic
         );
     }
     assert_eq!(
-        get(&s.app, "/$/repositories").await.body["repositories"]
+        get(&s.app, "/api/v1/server/backups/repositories")
+            .await
+            .body["repositories"]
             .as_array()
             .unwrap()
             .len(),
@@ -2090,14 +2243,24 @@ async fn api_registrations_name_credential_sources_and_honour_the_outbound_polic
         allow_private: true,
         ..Default::default()
     };
-    let r = post(&s.app, "/$/repositories", s3(&local, named.clone())).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories",
+        s3(&local, named.clone()),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     assert_eq!(r.body["credentials"], named);
     assert_eq!(r.body["test"]["ok"], false, "{}", r.body);
     let text = r.body.to_string();
     assert!(text.contains("AccessDenied"), "{text}");
     assert!(!text.contains("internal-secret-123"), "{text}");
-    let r = post(&s.app, "/$/repositories/lab/test", J::Null).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories/lab/test",
+        J::Null,
+    )
+    .await;
     assert!(
         !r.body.to_string().contains("internal-secret-123"),
         "{}",
@@ -2108,14 +2271,33 @@ async fn api_registrations_name_credential_sources_and_honour_the_outbound_polic
         &local,
         json!({"source": "env", "accessKeyIdVar": "A", "secretAccessKeyVar": "B"}),
     );
-    let r = call(&s.app, "PUT", "/$/repositories/lab", None, changed.clone()).await;
+    let r = call(
+        &s.app,
+        "PUT",
+        "/api/v1/server/backups/repositories/lab",
+        None,
+        changed.clone(),
+    )
+    .await;
     expect(&r, StatusCode::BAD_REQUEST, "invalid-config");
     changed["credentials"] = named.clone();
     changed["maxConcurrency"] = json!(2);
-    let r = call(&s.app, "PUT", "/$/repositories/lab", None, changed).await;
+    let r = call(
+        &s.app,
+        "PUT",
+        "/api/v1/server/backups/repositories/lab",
+        None,
+        changed,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     // an entry with ambient credentials from before is not opened
-    let r = post(&s.app, "/$/repositories/old/test", J::Null).await;
+    let r = post(
+        &s.app,
+        "/api/v1/server/backups/repositories/old/test",
+        J::Null,
+    )
+    .await;
     assert_eq!(r.body["ok"], false);
     assert!(
         r.body.to_string().contains("credential source"),
@@ -2134,7 +2316,7 @@ async fn fs_repositories_stay_out_of_the_servers_directories_and_under_the_api_r
         std::os::unix::fs::symlink(s.dir.path(), outside.path().join("link")).unwrap();
         let r = post(
             &s.app,
-            "/$/repositories",
+            "/api/v1/server/backups/repositories",
             fs_repo("sneaky", &format!("{}/link/repo", outside.path().display())),
         )
         .await;
@@ -2142,7 +2324,7 @@ async fn fs_repositories_stay_out_of_the_servers_directories_and_under_the_api_r
     }
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         fs_repo("dots", &format!("{}/x/../../y", outside.path().display())),
     )
     .await;
@@ -2159,7 +2341,7 @@ async fn fs_repositories_stay_out_of_the_servers_directories_and_under_the_api_r
     );
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         fs_repo("elsewhere", &format!("{}/else", outside.path().display())),
     )
     .await;
@@ -2167,7 +2349,7 @@ async fn fs_repositories_stay_out_of_the_servers_directories_and_under_the_api_r
     assert_eq!(r.body["field"], "path");
     let r = post(
         &s.app,
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         fs_repo("inside", &format!("{}/r1", root.display())),
     )
     .await;
@@ -2251,8 +2433,11 @@ async fn backup_tasks_beyond_the_queue_are_refused() {
             "/api/v1/datasets/ds/backups",
             json!({"repository": "local"}),
         ),
-        ("/$/repositories/local/gc", json!({})),
-        ("/$/repositories/local/verify", json!({})),
+        ("/api/v1/server/backups/repositories/local/gc", json!({})),
+        (
+            "/api/v1/server/backups/repositories/local/verify",
+            json!({}),
+        ),
     ] {
         let r = post(&s.app, uri, body).await;
         expect(&r, StatusCode::SERVICE_UNAVAILABLE, "too-many-tasks");
@@ -2294,23 +2479,44 @@ async fn e2e_permissions_and_lineage() {
     let r = call(
         app,
         "POST",
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         Some("alice"),
         json!({"name": "local", "type": "fs", "path": repo.path()}),
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     // anonymous callers and callers without admin anywhere see no repositories
-    let r = call(app, "GET", "/$/repositories", None, J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        None,
+        J::Null,
+    )
+    .await;
     assert!(
         r.status == StatusCode::UNAUTHORIZED || r.body["repositories"] == json!([]),
         "{} {}",
         r.status,
         r.body
     );
-    let r = call(app, "GET", "/$/repositories", Some("dave"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        Some("dave"),
+        J::Null,
+    )
+    .await;
     assert_eq!(r.body["repositories"], json!([]));
-    let r = call(app, "GET", "/$/repositories", Some("carol"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/server/backups/repositories",
+        Some("carol"),
+        J::Null,
+    )
+    .await;
     assert_eq!(
         r.body["repositories"],
         json!([{"name": "local", "type": "fs", "readonly": false, "reachable": true}])
@@ -2395,8 +2601,8 @@ async fn e2e_permissions_and_lineage() {
     let id = slow.body["id"].as_str().unwrap().to_string();
     let r = call(
         app,
-        "DELETE",
-        &format!("/$/tasks/{id}"),
+        "POST",
+        &format!("/api/v1/server/tasks/{id}/cancel"),
         Some("dave"),
         J::Null,
     )
@@ -2514,7 +2720,7 @@ async fn dataset_admins_see_no_absolute_paths() {
     let r = call(
         app,
         "POST",
-        "/$/repositories?verify=false",
+        "/api/v1/server/backups/repositories?verify=false",
         Some("alice"),
         json!({"name": "gone", "type": "fs", "path": path}),
     )
@@ -2564,7 +2770,7 @@ async fn dataset_admins_see_no_absolute_paths() {
     let r = call(
         app,
         "GET",
-        &format!("/$/tasks/{id}"),
+        &format!("/api/v1/server/tasks/{id}"),
         Some("carol"),
         J::Null,
     )
@@ -2573,7 +2779,7 @@ async fn dataset_admins_see_no_absolute_paths() {
     let r = call(
         app,
         "GET",
-        &format!("/$/tasks/{id}"),
+        &format!("/api/v1/server/tasks/{id}"),
         Some("alice"),
         J::Null,
     )
@@ -2598,7 +2804,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let r = call(
         &s.app,
         "POST",
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         Some("alice"),
         json!({"name":"local", "type":"fs", "path":repo.path()}),
     )
@@ -2622,7 +2828,19 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     )
     .await;
     assert_eq!(created.status, StatusCode::ACCEPTED);
-    let location = created.headers.get("location").unwrap().to_str().unwrap();
+    assert_eq!(
+        created.headers["location"],
+        format!(
+            "/api/v1/server/tasks/{}",
+            created.body["id"].as_str().unwrap()
+        )
+    );
+    let location = created
+        .headers
+        .get("content-location")
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_eq!(
         location,
         "/api/v1/datasets/wiki/backups/local/branch?branch=work"
@@ -2724,7 +2942,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
         assert_eq!(task.state, "done", "{:?}", task.message);
         assert_eq!(task.dataset_id, Some(owner));
         assert_eq!(task.branches, [("work".to_string(), branch)]);
-        let uri = format!("/$/tasks/{}", task.id);
+        let uri = format!("/api/v1/server/tasks/{}", task.id);
         for (user, status) in [
             ("alice", StatusCode::OK),
             ("dave", StatusCode::NOT_FOUND),
@@ -2894,7 +3112,7 @@ async fn failing_repository() -> (Srv, tempfile::TempDir, PathBuf) {
     s.b().refreshes.report_to(&s.st);
     let r = post(
         &s.app,
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         json!({"name": "p", "repository": "gone", "schedule": "0 3 * * *",
                "datasets": ["ds", "wiki"]}),
     )
@@ -3021,7 +3239,15 @@ async fn refresh_failures_are_counted_in_order_and_swept() {
         json!({"repository": "gone", "schedule": "0 3 * * *", "datasets": ["ds"],
                "enabled": enabled})
     };
-    let put = |enabled: bool| call(&s.app, "PUT", "/$/backup-policies/p", None, policy(enabled));
+    let put = |enabled: bool| {
+        call(
+            &s.app,
+            "PUT",
+            "/api/v1/server/backups/policies/p",
+            None,
+            policy(enabled),
+        )
+    };
     assert_eq!(put(false).await.status, StatusCode::OK);
     check(25);
     assert_eq!(refresh_events(&s.st), none);
@@ -3189,11 +3415,11 @@ async fn a_failed_run_refreshes_the_repository() {
     backup_ds(&s, "b1").await;
     for (uri, body) in [
         (
-            "/$/repositories/local/backups",
+            "/api/v1/server/backups/repositories/local/backups",
             json!({"datasets": ["ds", "wiki"], "name": "r1"}),
         ),
         (
-            "/$/server/backups",
+            "/api/v1/server/backups",
             json!({"repository": "local", "datasets": ["ds", "wiki"], "name": "r2"}),
         ),
     ] {
@@ -3259,7 +3485,7 @@ async fn a_failed_verification_notifies() {
     condition(&s.st, key, true).await;
     let t = run(
         &s,
-        "/$/repositories/local/verify",
+        "/api/v1/server/backups/repositories/local/verify",
         json!({"level": "exists"}),
     )
     .await;
@@ -3291,7 +3517,7 @@ async fn a_failed_verification_notifies() {
     delete_ds_backup(&s, "b1").await;
     let t = run(
         &s,
-        "/$/repositories/local/verify",
+        "/api/v1/server/backups/repositories/local/verify",
         json!({"level": "exists"}),
     )
     .await;
@@ -3334,20 +3560,30 @@ async fn a_failed_gc_notifies() {
         eprintln!("writes to a read-only directory succeed here (root?): skipped");
         return;
     }
-    let t = run(&s, "/$/repositories/local/gc", json!({"graceHours": 0})).await;
+    let t = run(
+        &s,
+        "/api/v1/server/backups/repositories/local/gc",
+        json!({"graceHours": 0}),
+    )
+    .await;
     freeze(repo.path(), false);
     assert_eq!(t.state, "failed", "{:?}", t.message);
     condition(&s.st, key, true).await;
     // a dry run does not sweep, so it clears nothing
     let t = run(
         &s,
-        "/$/repositories/local/gc",
+        "/api/v1/server/backups/repositories/local/gc",
         json!({"graceHours": 0, "dryRun": true}),
     )
     .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
     assert!(sparkles_runtime::notify::is_active(&s.st, key));
-    let t = run(&s, "/$/repositories/local/gc", json!({"graceHours": 0})).await;
+    let t = run(
+        &s,
+        "/api/v1/server/backups/repositories/local/gc",
+        json!({"graceHours": 0}),
+    )
+    .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
     condition(&s.st, key, false).await;
     assert_eq!(notified(&s.st, "backup.gc.failed", 1).await.len(), 1);
@@ -3383,7 +3619,7 @@ async fn verification_conditions_follow_scope_and_deletion() {
         if !listable {
             let t = run(
                 &s,
-                "/$/repositories/local/verify",
+                "/api/v1/server/backups/repositories/local/verify",
                 json!({"level": "exists"}),
             )
             .await;
@@ -3405,7 +3641,7 @@ async fn verification_conditions_follow_scope_and_deletion() {
     };
     let t = run(
         &s,
-        "/$/repositories/local/verify",
+        "/api/v1/server/backups/repositories/local/verify",
         json!({"level": "exists"}),
     )
     .await;
@@ -3428,7 +3664,12 @@ async fn verification_conditions_follow_scope_and_deletion() {
     condition(&s.st, key, true).await;
     std::fs::write(&file, &saved).unwrap();
     delete_ds_backup(&s, "b1").await;
-    let t = run(&s, "/$/repositories/local/verify", json!({"level": "data"})).await;
+    let t = run(
+        &s,
+        "/api/v1/server/backups/repositories/local/verify",
+        json!({"level": "data"}),
+    )
+    .await;
     assert_ne!(t.detail.unwrap()["status"], "error");
     condition(&s.st, key, false).await;
     #[cfg(unix)]
@@ -4040,14 +4281,14 @@ async fn protected_inventory_recovers_pinned_objects_only() {
         .registry
         .replace_config(&config::ConfigFile::parse(&fixture.config).unwrap())
         .unwrap();
-    let path = "/$/repositories/test/protected/good";
+    let path = "/api/v1/server/backups/repositories/test/protected/good";
     let check = format!("{path}/check");
     let restore = format!("{path}/restore");
     expect(
         &call(
             &s.app,
             "GET",
-            "/$/repositories/test/protected/absent",
+            "/api/v1/server/backups/repositories/test/protected/absent",
             admin,
             J::Null,
         )
@@ -4116,7 +4357,7 @@ async fn protected_inventory_requires_server_admin_before_reading_input() {
         ..Default::default()
     });
     for (method, suffix) in [("GET", ""), ("POST", "/check"), ("POST", "/restore")] {
-        let path = format!("/$/repositories/test/protected/good{suffix}");
+        let path = format!("/api/v1/server/backups/repositories/test/protected/good{suffix}");
         for user in [None, Some("dave"), Some("carol")] {
             let r = call(&s.app, method, &path, user, json!({})).await;
             assert!(
@@ -4132,7 +4373,7 @@ async fn protected_inventory_requires_server_admin_before_reading_input() {
 async fn protected_inventory_limits_request_bytes_before_parsing() {
     let s = server(Opts::default());
     for suffix in ["check", "restore"] {
-        let uri = format!("/$/repositories/test/protected/good/{suffix}");
+        let uri = format!("/api/v1/server/backups/repositories/test/protected/good/{suffix}");
         let response = post(&s.app, &uri, J::Null).await;
         assert_eq!(response.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let response = post(&s.app, &uri, json!("x".repeat(16 << 20))).await;

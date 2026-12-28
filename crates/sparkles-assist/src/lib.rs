@@ -1,6 +1,6 @@
 //! AI and assistant subsystems for Sparkles: document ingestion (`/$/ingest`,
-//! `sparkles ingest`), natural-language Ask (`/{ds}/ask`, `sparkles ask`), query plan
-//! explanations (`/{ds}/sparql/explain`), and unified GraphRAG community summarization
+//! `sparkles ingest`), natural-language Ask (`/api/v1/datasets/{ds}/ai/asks`, `sparkles ask`), query plan
+//! explanations (`/api/v1/datasets/{ds}/ai/query-explanations`), and unified GraphRAG community summarization
 //! (`/$/graphrag`, `sparkles graphrag`).
 
 // The proof that a request extension holding the server's state is `Send` descends through
@@ -213,7 +213,7 @@ mod integration_hook_tests {
         };
         let (s, _) = send(
             "PUT",
-            "/$/ingest/slurp/profiles/notes",
+            "/api/v1/datasets/slurp/ai/ingestions/profiles/notes",
             Some(json!({"language": "en"})),
         )
         .await;

@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 const MEDIA: &str = "application/ld+json";
-const SAVED_QUERY: &str = "/{ds}/queries/{name}";
+const SAVED_QUERY: &str = "/api/v1/datasets/{ds}/stored-queries/{name}/run";
 const NS: &str = "http://www.w3.org/ns/json-ld#";
 
 /// The budgets that hold for a response, which a route leaves in the response's extensions

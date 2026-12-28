@@ -67,20 +67,19 @@ pub(super) async fn shacl(
             "storedBlankNodes needs RDF with explicit blank labels, not SHACLC",
         ));
     }
-    let guard_shapes =
-        match source.as_deref() {
-            None => None,
-            Some("guard") => {
-                if params.has("graph") {
-                    return Err(err(
-                        StatusCode::BAD_REQUEST,
-                        "shapes=guard validates the guard's data graph: leave out graph",
-                    ));
-                }
-                match ds.validation.read().as_ref() {
+    let guard_shapes = match source.as_deref() {
+        None => None,
+        Some("guard") => {
+            if params.has("graph") {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "shapes=guard validates the guard's data graph: leave out graph",
+                ));
+            }
+            match ds.validation.read().as_ref() {
                 Some(g) => Some(g.shacl().cloned().ok_or_else(|| {
                     err(StatusCode::BAD_REQUEST, format!(
-                            "the write-time guard of /{} validates ShEx: use /{}/shex?schema=guard",
+                            "the write-time guard of /{} validates ShEx: use /api/v1/datasets/{}/validation/shex?schema=guard",
                             ds.name, ds.name
                         ))
                 })?),
@@ -91,17 +90,17 @@ pub(super) async fn shacl(
                     ));
                 }
             }
-            }
-            Some(iri) => {
-                oxrdf::NamedNode::new(iri).map_err(|e| {
-                    err(
-                        StatusCode::BAD_REQUEST,
-                        format!("invalid shapes '{iri}' (guard or a graph IRI): {e}"),
-                    )
-                })?;
-                None
-            }
-        };
+        }
+        Some(iri) => {
+            oxrdf::NamedNode::new(iri).map_err(|e| {
+                err(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid shapes '{iri}' (guard or a graph IRI): {e}"),
+                )
+            })?;
+            None
+        }
+    };
     let shapes_graph = source.filter(|s| s != "guard");
     let graph = GraphParam::parse(params.get("graph").unwrap_or("default"))
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
@@ -278,7 +277,7 @@ pub(super) async fn shacl(
 }
 
 /// The most focus nodes one validation request may name (`target` of `/{ds}/shacl`, the
-/// associations of a `/{ds}/shex` shape map under `schema=guard`).
+/// associations of a `/api/v1/datasets/{ds}/validation/shex` shape map under `schema=guard`).
 #[cfg_attr(not(any(feature = "shacl", feature = "shex")), allow(dead_code))]
 pub const MAX_FOCUS_NODES: usize = 1000;
 
@@ -320,7 +319,7 @@ pub(super) fn shacl_target(
         })
 }
 
-/// `GET /$/skos/shapes`: the built-in SKOS shapes as Turtle (`sparkles::skos`).
+/// `GET /api/v1/tools/skos/shapes`: the built-in SKOS shapes as Turtle (`sparkles::skos`).
 pub(super) async fn skos_shapes() -> Response {
     (
         [

@@ -79,7 +79,7 @@ async fn the_server_limit_bounds_runs_and_requests_may_lower_it() {
     // a request above the server's limit is refused before any work
     let (status, text) = post(
         &app,
-        "/$/reason/r",
+        "/api/v1/datasets/r/reasoning",
         "application/json",
         r#"{"profile":"owl-rl","maxInferred":1001}"#,
     )
@@ -87,17 +87,29 @@ async fn the_server_limit_bounds_runs_and_requests_may_lower_it() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(text.contains("--reason-max-inferred"), "{text}");
     for bad in [r#"{"maxInferred":0}"#, r#"{"maxInferred":"9"}"#] {
-        let (status, text) = post(&app, "/$/reason/r", "application/json", bad).await;
+        let (status, text) = post(
+            &app,
+            "/api/v1/datasets/r/reasoning",
+            "application/json",
+            bad,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {text}");
     }
-    let (status, text) = post(&app, "/$/reason/r?maxInferred=-1", "application/json", "").await;
+    let (status, text) = post(
+        &app,
+        "/api/v1/datasets/r/reasoning?maxInferred=-1",
+        "application/json",
+        "",
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     // a request's lower limit fails the run with the limit and how to raise it
     let head = st.get("r").unwrap().store.snapshot().commit;
     let t = reason(
         &st,
         &app,
-        "/$/reason/r",
+        "/api/v1/datasets/r/reasoning",
         r#"{"profile":"owl-rl","maxInferred":3}"#,
     )
     .await;
@@ -112,7 +124,13 @@ async fn the_server_limit_bounds_runs_and_requests_may_lower_it() {
     assert_eq!(detail["maxInferred"], 3, "{detail}");
     assert_eq!(st.get("r").unwrap().store.snapshot().commit, head);
     // a form field and a query parameter set it as well
-    let t = reason(&st, &app, "/$/reason/r", "profile=owl-rl&maxInferred=2").await;
+    let t = reason(
+        &st,
+        &app,
+        "/api/v1/datasets/r/reasoning",
+        "profile=owl-rl&maxInferred=2",
+    )
+    .await;
     assert_eq!(t.state, "failed", "{t:?}");
     assert!(
         t.message
@@ -120,7 +138,13 @@ async fn the_server_limit_bounds_runs_and_requests_may_lower_it() {
             .contains("limit of 2 inferred"),
         "the form field applies"
     );
-    let t = reason(&st, &app, "/$/reason/r?maxInferred=1", "profile=owl-rl").await;
+    let t = reason(
+        &st,
+        &app,
+        "/api/v1/datasets/r/reasoning?maxInferred=1",
+        "profile=owl-rl",
+    )
+    .await;
     assert_eq!(t.state, "failed", "{t:?}");
     assert!(
         t.message
@@ -129,7 +153,13 @@ async fn the_server_limit_bounds_runs_and_requests_may_lower_it() {
         "the query parameter applies"
     );
     // within the server's limit the run succeeds
-    let t = reason(&st, &app, "/$/reason/r", r#"{"profile":"owl-rl"}"#).await;
+    let t = reason(
+        &st,
+        &app,
+        "/api/v1/datasets/r/reasoning",
+        r#"{"profile":"owl-rl"}"#,
+    )
+    .await;
     assert_eq!(t.state, "done", "{t:?}");
 }
 
@@ -138,7 +168,13 @@ async fn the_server_limit_fails_a_run_without_a_request_limit() {
     let (_d, st, app) = server(4);
     let (status, text) = post(&app, "/r/update", "application/sparql-update", CHAIN).await;
     assert_eq!(status, StatusCode::OK, "{text}");
-    let t = reason(&st, &app, "/$/reason/r", r#"{"profile":"owl-rl"}"#).await;
+    let t = reason(
+        &st,
+        &app,
+        "/api/v1/datasets/r/reasoning",
+        r#"{"profile":"owl-rl"}"#,
+    )
+    .await;
     assert_eq!(t.state, "failed", "{t:?}");
     assert!(
         t.message

@@ -850,7 +850,7 @@ mod remote {
             assert!(
                 requests
                     .iter()
-                    .all(|r| r.line.starts_with("GET /$/openapi.json ")),
+                    .all(|r| r.line.starts_with("GET /api/v1/openapi.json ")),
                 "{requests:?}"
             );
         }
@@ -963,7 +963,7 @@ mod remote {
         expect(&preview(&probe), 1);
         let req = probe.finish();
         assert_eq!(req.len(), 1);
-        assert!(req[0].line.starts_with("GET /$/openapi.json "));
+        assert!(req[0].line.starts_with("GET /api/v1/openapi.json "));
         let probe = HttpProbe::responses(
             |i| {
                 Some(if i == 0 {

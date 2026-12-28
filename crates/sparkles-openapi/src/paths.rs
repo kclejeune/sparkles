@@ -107,7 +107,7 @@ pub(super) fn progress_header(o: Op) -> Op {
     o.header(
         "Sparkles-Progress",
         boolean(),
-        "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`.",
+        "`true` makes the query report its operators while it runs, at `GET /api/v1/server/queries/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`.",
     )
 }
 
@@ -298,7 +298,7 @@ pub(super) fn license_warning() -> J {
 pub(super) fn license_task(o: Op) -> Op {
     o.json_h(
         "202",
-        "The task was started. Follow it at `/$/tasks/{id}`.",
+        "The task was started. Follow it at `/api/v1/server/tasks/{id}`.",
         "Task",
         headers! {
             "Location" => "Where to follow the result.",
@@ -353,7 +353,7 @@ pub(super) fn shared_responses() -> Map<String, J> {
     m.insert(
         "TaskStarted".into(),
         props! {
-            "description": "The task was started. Follow it at `/$/tasks/{id}`.".into(),
+            "description": "The task was started. Follow it at `/api/v1/server/tasks/{id}`.".into(),
             "headers": headers! { "Location" => "Where to follow the result." },
             "content": json_media(sref("Task")),
         },
@@ -646,7 +646,7 @@ fn protocol(p: &mut Paths) {
     post_body.insert("application/rdf-patch".into(), text());
     post_body.insert("application/rdf-patch+thrift".into(), binary());
     let o = op(POST, "/{ds}", "datasetPost", "SPARQL", "Query, update or add data")
-        .doc("A query (`application/sparql-query`, or a form with `query`), an update (`application/sparql-update`, or a form with `update`), an RDF Patch (`application/rdf-patch` or `application/rdf-patch+thrift`, as `/{ds}/patch`), or else a Graph Store POST of the RDF body. A form with neither is refused.")
+        .doc("A query (`application/sparql-query`, or a form with `query`), an update (`application/sparql-update`, or a form with `update`), an RDF Patch (`application/rdf-patch` or `application/rdf-patch+thrift`, as `/api/v1/datasets/{ds}/patch`), or else a Graph Store POST of the RDF body. A form with neither is refused.")
         .see("per-dataset-sparql-protocol-fuseki-compatible")
         .params(&["gspGraph", "gspDefault", "ifMatch", "ifNoneMatch"])
         .body(true, "A query, an update or RDF data.", J::Object(post_body));
@@ -852,7 +852,7 @@ fn protocol(p: &mut Paths) {
 
     routes! { p, tag = "Validation" => {
         POST "/{ds}/shacl" => "shacl", "Validate with SHACL"
-            .doc("Validates a data graph of the dataset against the shapes graph in the body, as Fuseki's `/{ds}/shacl` does. The report answers `200` whether or not the data conforms. With `shapes=guard` or `shapes=<graph IRI>` the shapes come from the write-time guard or from a graph of the dataset, and the body is empty or a form of further parameters. A named source with any other body is a `400`.")
+            .doc("Validates a data graph of the dataset against the shapes graph in the body, as Fuseki's `/api/v1/datasets/{ds}/validation/shacl` does. The report answers `200` whether or not the data conforms. With `shapes=guard` or `shapes=<graph IRI>` the shapes come from the write-time guard or from a graph of the dataset, and the body is empty or a form of further parameters. A named source with any other body is a `400`.")
             .see("shacl-validation")
             .param("graphSel")
             .query("target", strings().max_items(1000), "Validate these nodes against the shapes whose targets select them. Each is an IRI, a prefixed name or a blank node label, and the parameter may repeat up to 1,000 times.")
@@ -889,7 +889,7 @@ fn protocol(p: &mut Paths) {
 
     p.add(
         op(GET, "/{ds}/prefixes", "getPrefixes", "Datasets", "Read prefixes")
-            .doc("Fuseki's prefixes service on the stored prefixes, the runtime layer of the `prefixes` settings kind: `prefix=p` returns one binding (`404` if unbound), `uri=u` the prefixes of an IRI, and neither all of them. Declared and well-known prefixes are at `/$/prefixes/{ds}`.")
+            .doc("Fuseki's prefixes service on the stored prefixes, the runtime layer of the `prefixes` settings kind: `prefix=p` returns one binding (`404` if unbound), `uri=u` the prefixes of an IRI, and neither all of them. Declared and well-known prefixes are at `/api/v1/datasets/{ds}/settings/prefixes`.")
             .see("datasets-admin")
             .q_str("prefix", "A prefix name.")
             .q_str("uri", "A namespace IRI.")

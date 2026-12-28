@@ -179,7 +179,7 @@ fn list_parameters_from_the_command_line() {
 }
 
 /// A stored query runs with the dataset's DESCRIBE setting and RDFS on read, as
-/// `/{ds}/queries/{name}` does.
+/// `/api/v1/datasets/{ds}/stored-queries/{name}/run` does.
 #[test]
 fn runs_follow_the_dataset_settings() {
     let dir = setup();

@@ -1,7 +1,7 @@
 //! One ingestion, as its caller (spec C18 §7): conversion, registration on the review
 //! branch, the estimate and its confirmation, extraction, linking and the proposals.
 //!
-//! The same [`run`] serves `POST /$/ingest/{ds}`, which runs it as a task and reports
+//! The same [`run`] serves `POST /api/v1/datasets/{ds}/ai/ingestions`, which runs it as a task and reports
 //! its progress, and `sparkles ingest`. A document that cannot be converted, such as a
 //! PDF that needs OCR on a server without it, ends the run before anything is written:
 //! no branch, no source.

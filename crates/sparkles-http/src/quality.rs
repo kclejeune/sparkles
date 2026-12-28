@@ -1,5 +1,5 @@
 //! The quality record of write-time validation (spec U07): the results each validated
-//! commit introduced and resolved (`/$/validation/{ds}/timeline`), those of a recorded
+//! commit introduced and resolved (`/api/v1/datasets/{ds}/validation/timeline`), those of a recorded
 //! commit with the commits that introduced them (`…/results`), the validation of commits
 //! before the record (`…/backfill`), and the search for the introducing commit of a
 //! result older than it (`…/introduced`).
@@ -376,7 +376,7 @@ fn limit(params: &Params, default: usize, max: usize) -> ApiResult<usize> {
     })
 }
 
-/// `GET /$/validation/{ds}/timeline`.
+/// `GET /api/v1/datasets/{ds}/validation/timeline`.
 pub(super) async fn timeline(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
@@ -470,7 +470,7 @@ impl Introducing {
     }
 }
 
-/// `GET /$/validation/{ds}/results`, and `POST` with the parameters as a form.
+/// `GET /api/v1/datasets/{ds}/validation/results`, and `POST` with the parameters as a form.
 pub(super) async fn results(
     State(st): St,
     Path(name): Path<String>,
@@ -632,7 +632,10 @@ pub(super) async fn results(
 fn accepted(task: sparkles_runtime::state::Task) -> Response {
     (
         StatusCode::ACCEPTED,
-        [(header::LOCATION, format!("/$/tasks/{}", task.id))],
+        [(
+            header::LOCATION,
+            format!("/api/v1/server/tasks/{}", task.id),
+        )],
         Json(task),
     )
         .into_response()
@@ -775,14 +778,14 @@ fn body_of<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON: {e}")))
 }
 
-/// `POST /$/validation/{ds}/backfill`: validate the readable commits before the record.
+/// `POST /api/v1/datasets/{ds}/validation/backfill`: validate the readable commits before the record.
 pub(super) async fn backfill(
     State(st): St,
     Path(name): Path<String>,
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let b: BackfillBody = body_of(&body)?;
@@ -1006,7 +1009,7 @@ fn term(s: &str) -> Option<oxrdf::Term> {
     s.parse().ok()
 }
 
-/// `POST /$/validation/{ds}/introduced`: the commits that introduced results of the head.
+/// `POST /api/v1/datasets/{ds}/validation/introduced`: the commits that introduced results of the head.
 pub(super) async fn introduced(
     State(st): St,
     Path(name): Path<String>,

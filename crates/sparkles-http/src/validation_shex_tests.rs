@@ -1,4 +1,4 @@
-//! Write-time ShEx validation over HTTP: `/$/validation/{ds}` with `"language":
+//! Write-time ShEx validation over HTTP: `/api/v1/datasets/{ds}/settings/validation` with `"language":
 //! "shex"`, 422 rejections with ShEx results, the `Sparkles-Validation` header, metrics,
 //! imports, switching languages and reopening.
 
@@ -110,7 +110,7 @@ async fn put_config(app: &Router, cfg: &J) -> Resp {
         app,
         req(
             "PUT",
-            "/$/validation/v",
+            "/api/v1/datasets/v/settings/validation",
             "application/json",
             &cfg.to_string(),
         ),
@@ -145,7 +145,12 @@ async fn reject_mode_over_http() {
         j["validation"]["results"][0]["node"]["value"],
         "http://ex.org/carol"
     );
-    assert_eq!(get(&app, "/$/validation/v").await.json()["config"], J::Null);
+    assert_eq!(
+        get(&app, "/api/v1/datasets/v/settings/validation")
+            .await
+            .json()["config"],
+        J::Null
+    );
 
     fix_carol(&app).await;
     let r = put_config(&app, &shex(SCHEMA, MAP)).await;
@@ -222,7 +227,9 @@ async fn reject_mode_over_http() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.header("sparkles-validation").contains("status=passed"));
 
-    let s = get(&app, "/$/validation/v").await.json();
+    let s = get(&app, "/api/v1/datasets/v/settings/validation")
+        .await
+        .json();
     assert_eq!(s["language"], "shex");
     assert_eq!(s["status"]["counters"]["rejected"], 2);
     assert_eq!(s["status"]["counters"]["skipped"], 1);
@@ -239,7 +246,9 @@ async fn reject_mode_over_http() {
     let r = update(&app, "INSERT DATA { ex:fay a ex:Person }").await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
     assert_eq!(
-        get(&app, "/$/validation/v").await.json()["language"],
+        get(&app, "/api/v1/datasets/v/settings/validation")
+            .await
+            .json()["language"],
         "shex"
     );
 }
@@ -271,7 +280,12 @@ async fn unusable_configurations_are_400() {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{cfg}: {}", r.text());
         assert!(r.text().contains(msg), "{cfg}: {}", r.text());
     }
-    assert_eq!(get(&app, "/$/validation/v").await.json()["config"], J::Null);
+    assert_eq!(
+        get(&app, "/api/v1/datasets/v/settings/validation")
+            .await
+            .json()["config"],
+        J::Null
+    );
 }
 
 /// Imports resolve from `--load-dir` (relative IRIs against it); a file outside it, or
@@ -369,7 +383,7 @@ async fn switching_languages() {
 
     let r = send(
         &app,
-        Request::delete("/$/validation/v")
+        Request::delete("/api/v1/datasets/v/settings/validation")
             .body(Body::empty())
             .unwrap(),
     )
@@ -382,7 +396,12 @@ async fn switching_languages() {
     drop(st);
     let st = state(dir.path(), |_| {});
     let app = router(st.clone());
-    assert_eq!(get(&app, "/$/validation/v").await.json()["config"], J::Null);
+    assert_eq!(
+        get(&app, "/api/v1/datasets/v/settings/validation")
+            .await
+            .json()["config"],
+        J::Null
+    );
     let r = update(&app, "INSERT DATA { ex:dave a ex:Person }").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
@@ -407,7 +426,9 @@ async fn schema_in_a_graph() {
         "shapeMap": MAP});
     let r = put_config(&app, &cfg).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let j = get(&app, "/$/validation/v").await.json();
+    let j = get(&app, "/api/v1/datasets/v/settings/validation")
+        .await
+        .json();
     assert_eq!(j["config"]["schema"]["graphs"], json!(["urn:x:schema"]));
     assert!(!dir.path().join("v").join(SHEX_SCHEMA_SHEXC_FILE).exists());
     // people may now be 250
@@ -440,7 +461,9 @@ async fn schema_in_a_graph() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let j = get(&app, "/$/validation/v").await.json();
+    let j = get(&app, "/api/v1/datasets/v/settings/validation")
+        .await
+        .json();
     assert_eq!(
         j["config"]["schema"]["graphs"],
         json!(["urn:x:schema"]),
@@ -472,7 +495,10 @@ async fn legacy_copy_is_upgraded_by_a_formatless_keep_source_put() {
 
     let st = state(dir.path(), |_| {});
     let app = router(st.clone());
-    let config = get(&app, "/$/validation/v").await.json()["config"].clone();
+    let config = get(&app, "/api/v1/datasets/v/settings/validation")
+        .await
+        .json()["config"]
+        .clone();
     assert_eq!(config["format"], 2);
     let keep = json!({"language": "shex", "mode": "warn", "schema": config["schema"],
         "shapeMap": config["shapeMap"]});
@@ -508,7 +534,9 @@ async fn combined_guards_return_ordered_reports_and_keep_both_validation_routes(
     edited["guards"][1]["baseline"] = json!("grandfather");
     let r = put_config(&app, &edited).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let status = get(&app, "/$/validation/v").await.json();
+    let status = get(&app, "/api/v1/datasets/v/settings/validation")
+        .await
+        .json();
     let guards = &status["config"]["guards"];
     assert_eq!(guards[0]["mode"], "warn");
     assert_ne!(guards[0]["baseline"], "grandfather");
@@ -553,7 +581,7 @@ async fn combined_guards_return_ordered_reports_and_keep_both_validation_routes(
 
     for uri in [
         "/v/shacl?shapes=guard&format=json",
-        "/v/shex?schema=guard&node=%3Chttp%3A%2F%2Fex.org%2Falice%3E",
+        "/api/v1/datasets/v/validation/shex?schema=guard&node=%3Chttp%3A%2F%2Fex.org%2Falice%3E",
     ] {
         let r = send(&app, Request::post(uri).body(Body::empty()).unwrap()).await;
         assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());

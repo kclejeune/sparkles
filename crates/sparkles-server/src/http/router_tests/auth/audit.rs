@@ -56,7 +56,7 @@ fn item62_audit_http_lifecycle_uses_actual_ids_and_selected_commit() {
             let created = mutate(
                 &s,
                 "POST",
-                "/$/branches/audit-source",
+                "/api/v1/datasets/audit-source/branches",
                 r#"{"name":"review","note":"private-note-must-not-be-audited"}"#,
                 "audit-branch-create",
             )
@@ -66,7 +66,7 @@ fn item62_audit_http_lifecycle_uses_actual_ids_and_selected_commit() {
             let deleted = mutate(
                 &s,
                 "DELETE",
-                "/$/branches/audit-source/review",
+                "/api/v1/datasets/audit-source/branches/review",
                 "",
                 "audit-branch-delete",
             )
@@ -75,7 +75,7 @@ fn item62_audit_http_lifecycle_uses_actual_ids_and_selected_commit() {
             let cloned = mutate(
                 &s,
                 "POST",
-                "/$/datasets/audit-source/clone",
+                "/api/v1/datasets/audit-source/clone",
                 r#"{"name":"audit-copy","at":"1"}"#,
                 "audit-clone",
             )
@@ -211,7 +211,7 @@ fn item62_audit_queued_clone_cancellation_has_one_failure_and_no_publication() {
             let cloned = mutate(
                 &s,
                 "POST",
-                "/$/datasets/wiki/clone",
+                "/api/v1/datasets/wiki/clone",
                 r#"{"name":"audit-cancel"}"#,
                 "audit-queued-clone",
             )
@@ -367,7 +367,7 @@ fn item62_audit_authorized_branch_validation_failure_is_owned_by_handler() {
             let response = mutate(
                 &s,
                 "POST",
-                "/$/branches/wiki",
+                "/api/v1/datasets/wiki/branches",
                 r#"{"name":"audit-invalid","at":"commit:private-invalid-selector"}"#,
                 "audit-branch-validation",
             )

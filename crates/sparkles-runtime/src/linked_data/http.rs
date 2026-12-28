@@ -7,7 +7,7 @@
 //!   answering `200 OK` with `Vary: Accept`, `Link` alternates and bounded HTML or RDF.
 //! * `GET /ld/ns/{prefix}` and `GET /ld/ns/{prefix}/{*local}` — Path-based resolution
 //!   under a hosted namespace prefix, applying the same 303/200 and ACL rules as `/ld`.
-//! * `GET /$/resources/{id}/recipes` (wired in `resources::http`) — Server-admin export
+//! * `GET /api/v1/server/catalog/resources/{id}/recipes` (wired in `resources::http`) — Server-admin export
 //!   of PURL / w3id Apache `.htaccess` redirection recipes.
 
 use super::{
@@ -41,7 +41,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/ld/doc", get(document))
         .route("/ld/search", get(catalog_search))
         .route("/ld/resources/{id}/doc", get(resource_document))
-        .route("/$/ontology/{ds}/doc", get(ontology_document))
+        .route("/api/v1/datasets/{ds}/ontology/doc", get(ontology_document))
         .route("/ols4/api", get(ols_root))
         .route("/ols4/api/search", get(ols_search))
         .route("/ols4/api/select", get(ols_search))
@@ -553,7 +553,7 @@ fn default_base_url(st: &AppState, headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-/// `GET /$/resources/{id}/recipes`: export PURL or w3id redirection rules for a hosted
+/// `GET /api/v1/server/catalog/resources/{id}/recipes`: export PURL or w3id redirection rules for a hosted
 /// vocabulary resource that the caller's catalog grants show.
 pub async fn recipes(
     State(st): St,

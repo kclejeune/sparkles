@@ -469,7 +469,7 @@ fn query_entity(params: &Params) -> ApiResult<String> {
     )
 }
 
-/// `GET /$/ontology/{ds}/coedit/presence?entity=IRI[&graph=GRAPH]`:
+/// `GET /api/v1/datasets/{ds}/ontology/coedit/presence?entity=IRI[&graph=GRAPH]`:
 /// list active co-editors on one entity in a dataset/branch/graph.
 pub(crate) async fn presence_get(
     State(st): St,
@@ -495,7 +495,7 @@ pub(crate) async fn presence_get(
     .into_response())
 }
 
-/// `POST /$/ontology/{ds}/coedit/presence`:
+/// `POST /api/v1/datasets/{ds}/ontology/coedit/presence`:
 /// join or refresh presence on one entity in a dataset/branch/graph.
 pub(crate) async fn presence_post(
     State(st): St,
@@ -569,7 +569,7 @@ pub(crate) async fn presence_post(
     .into_response())
 }
 
-/// `DELETE /$/ontology/{ds}/coedit/presence?entity=IRI&sessionId=ID[&graph=GRAPH]`:
+/// `DELETE /api/v1/datasets/{ds}/ontology/coedit/presence?entity=IRI&sessionId=ID[&graph=GRAPH]`:
 /// remove an active presence session.
 pub(crate) async fn presence_delete(
     State(st): St,
@@ -941,7 +941,7 @@ enum Recomputed {
     Stopped,
 }
 
-/// `GET /$/ontology/{ds}/coedit/stream?entity=IRI[&graph=GRAPH][&sessionId=ID]`:
+/// `GET /api/v1/datasets/{ds}/ontology/coedit/stream?entity=IRI[&graph=GRAPH][&sessionId=ID]`:
 /// SSE stream of presence changes and committed entity-axiom deltas.
 pub(crate) async fn stream(
     State(st): St,
@@ -1011,7 +1011,7 @@ pub(crate) async fn stream(
 }
 
 // ---------------------------------------------------------------------------
-// Concurrent axiom-level merge on `POST /$/ontology/{ds}/axioms`
+// Concurrent axiom-level merge on `POST /api/v1/datasets/{ds}/ontology/axioms`
 // ---------------------------------------------------------------------------
 
 /// One deterministic conflict reported when a concurrent edit touches the same axiom or

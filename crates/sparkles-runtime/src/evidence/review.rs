@@ -1,19 +1,19 @@
-//! `POST /{ds}/claims/review` and `POST /{ds}/claims/withdraw` (spec C25 §5 and §6):
+//! `POST /api/v1/datasets/{ds}/claims/review` and `POST /api/v1/datasets/{ds}/claims/withdraw` (spec C25 §5 and §6):
 //! review decisions with their accepted projections, and claim withdrawals.
 //!
 //! Authorization: `write` on `{ds}` (or the branch) through the update endpoint (the
 //! route table in `auth/routes.rs`). A review needs update and read grants on its
 //! policy's decisions, supports and output graphs and read access to each target and,
-//! for an acceptance, to the target's evidence, decided as `POST /{ds}/claims/resolve`
+//! for an acceptance, to the target's evidence, decided as `POST /api/v1/datasets/{ds}/claims/resolve`
 //! decides it. A withdrawal needs update grants on each claim's graph and on the output
 //! graph, and read grants on the decisions, supports and output graphs, of every review
 //! policy. A review under a matching policy decides identity proposals and needs the
 //! same grants on the policy's decisions, maps and output graphs. `POST
-//! /{ds}/claims/identities` reads a resolution map and needs `read` through the query
+//! /api/v1/datasets/{ds}/claims/identities` reads a resolution map and needs `read` through the query
 //! endpoint and read grants on the policy's graphs. A record the caller cannot read
 //! answers
 //! as a missing one. The caller's credential is checked again right before the commit
-//! publishes, as for `POST /{ds}/claims`.
+//! publishes, as for `POST /api/v1/datasets/{ds}/claims`.
 
 use super::claims::{CallerFence, principal_iri};
 use super::{bad, field_err, named, policy};
@@ -149,7 +149,7 @@ fn body_of<T: serde::de::DeserializeOwned>(
     what: &str,
 ) -> ApiResult<T> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     if bytes.len() > MAX_BYTES {
         return Err(err(
@@ -160,7 +160,7 @@ fn body_of<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(bytes).map_err(|e| invalid(what, e))
 }
 
-/// `POST /{ds}/claims/review`: append decisions under one review policy. `200` with the
+/// `POST /api/v1/datasets/{ds}/claims/review`: append decisions under one review policy. `200` with the
 /// operation, its decisions and what changed, committed, replayed or previewed. `400`
 /// for a malformed request or an unknown policy, `403` for a graph the caller may not
 /// update or read, `409` for `policy-changed`, `head-changed`, `target-changed`,
@@ -215,7 +215,7 @@ pub(super) fn review_now(
     Ok(out)
 }
 
-/// `POST /{ds}/claims/withdraw`: withdraw claim occurrences. `200` with the operation,
+/// `POST /api/v1/datasets/{ds}/claims/withdraw`: withdraw claim occurrences. `200` with the operation,
 /// each withdrawal and what changed. `400` for a malformed request, `403` for a graph
 /// the caller may not update or read, `409` for `head-changed`, `target-changed` and
 /// `idempotency-conflict`, `422` for an unavailable claim, and `503` for
@@ -284,7 +284,7 @@ struct RebuildIdentitiesRequest {
     message: Option<String>,
 }
 
-/// `POST /$/evidence/{ds}/identities/rebuild`: rebuild a matching policy's resolution map
+/// `POST /api/v1/datasets/{ds}/evidence/identities/rebuild`: rebuild a matching policy's resolution map
 /// in the current boundary, rewriting the output graph atomically and recording the new
 /// protections and boundary in a fresh map revision. Needs unrestricted `admin` on `{ds}`.
 pub(super) async fn rebuild_identities(
@@ -350,7 +350,7 @@ pub(super) fn rebuild_identities_now(
     Ok(out)
 }
 
-/// `POST /{ds}/claims/identities`: what the current resolution map of a matching
+/// `POST /api/v1/datasets/{ds}/claims/identities`: what the current resolution map of a matching
 /// policy selects for each entity. `200` with the map's revision and, for each entity,
 /// its representative, its cluster's members and the accepted decisions that join it.
 /// `400` for a malformed request or an unknown policy, `403` for a graph of the policy
@@ -426,7 +426,7 @@ struct DependentsRequest {
     transitive: bool,
 }
 
-/// `POST /{ds}/claims/dependents`: the authenticated assessments in the proposal graphs
+/// `POST /api/v1/datasets/{ds}/claims/dependents`: the authenticated assessments in the proposal graphs
 /// the caller can read whose `ev:target` or `prov:used` names one of the changed record
 /// identities, and the community reports in guarded reports graphs proven for the caller
 /// (C22 §6) whose generating activity recorded `prov:used` for one of them (including
@@ -525,7 +525,7 @@ struct ReconcileProjectionRequest {
     message: Option<String>,
 }
 
-/// `POST /$/evidence/{ds}/projections/reconcile`: administered reconciliation of a
+/// `POST /api/v1/datasets/{ds}/evidence/projections/reconcile`: administered reconciliation of a
 /// review policy's accepted projection after a changed protection. Rebuilds the output
 /// graph from the live authenticated supports it vouches for (or empties it when none
 /// vouch) and records the current protections in a fresh `ev:Projection` record, or

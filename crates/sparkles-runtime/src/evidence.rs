@@ -1,12 +1,12 @@
 //! Evidence-profile settings and source holds in the server (spec C25 §3 and §7):
-//! `GET` and `PUT /$/evidence/{ds}/settings` read and record a dataset's evidence
-//! settings, `POST /$/evidence/{ds}/detach` stops protecting one graph of their roles,
-//! `POST /$/evidence/{ds}/projections/reconcile` rebuilds a review policy's accepted
-//! projection after a changed protection, and `GET` and `POST /$/evidence/{ds}/holds`
-//! and `DELETE /$/evidence/{ds}/holds/{id}` list, acquire and release durable source
+//! `GET` and `PUT /api/v1/datasets/{ds}/settings/evidence` read and record a dataset's evidence
+//! settings, `POST /api/v1/datasets/{ds}/evidence/detach` stops protecting one graph of their roles,
+//! `POST /api/v1/datasets/{ds}/evidence/projections/reconcile` rebuilds a review policy's accepted
+//! projection after a changed protection, and `GET` and `POST /api/v1/datasets/{ds}/evidence/holds`
+//! and `DELETE /api/v1/datasets/{ds}/evidence/holds/{id}` list, acquire and release durable source
 //! holds.
-//! `POST /{ds}/claims/resolve` verifies evidence references at their exact retained
-//! views and records by their publication origin, and `POST /{ds}/claims` publishes
+//! `POST /api/v1/datasets/{ds}/claims/resolve` verifies evidence references at their exact retained
+//! views and records by their publication origin, and `POST /api/v1/datasets/{ds}/claims` publishes
 //! authenticated claim proposals (see [`claims`]).
 //!
 //! Authorization (the route table in `auth/routes.rs`): every `/$/evidence` route needs
@@ -35,25 +35,42 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/evidence/{ds}/settings", get(get_settings))
-        .route("/$/evidence/{ds}/detach", post(detach))
+        .route("/api/v1/datasets/{ds}/evidence/detach", post(detach))
         .route(
-            "/$/evidence/{ds}/identities/rebuild",
+            "/api/v1/datasets/{ds}/evidence/identities/rebuild",
             post(review::rebuild_identities),
         )
-        .route("/$/evidence/{ds}/reauthenticate", post(reauthenticate))
         .route(
-            "/$/evidence/{ds}/projections/reconcile",
+            "/api/v1/datasets/{ds}/evidence/reauthenticate",
+            post(reauthenticate),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/evidence/projections/reconcile",
             post(review::reconcile_projection),
         )
-        .route("/$/evidence/{ds}/holds", get(list_holds).post(acquire_hold))
-        .route("/$/evidence/{ds}/holds/{id}", delete(release_hold))
-        .route("/{ds}/claims/resolve", post(resolve))
-        .route("/{ds}/claims", post(claims::propose))
-        .route("/{ds}/claims/review", post(review::review))
-        .route("/{ds}/claims/withdraw", post(review::withdraw))
-        .route("/{ds}/claims/identities", post(review::identities))
-        .route("/{ds}/claims/dependents", post(review::dependents))
+        .route(
+            "/api/v1/datasets/{ds}/evidence/holds",
+            get(list_holds).post(acquire_hold),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/evidence/holds/{id}",
+            delete(release_hold),
+        )
+        .route("/api/v1/datasets/{ds}/claims/resolve", post(resolve))
+        .route("/api/v1/datasets/{ds}/claims", post(claims::propose))
+        .route("/api/v1/datasets/{ds}/claims/review", post(review::review))
+        .route(
+            "/api/v1/datasets/{ds}/claims/withdraw",
+            post(review::withdraw),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/claims/identities",
+            post(review::identities),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/claims/dependents",
+            post(review::dependents),
+        )
 }
 
 mod claims;
@@ -69,11 +86,7 @@ fn body(status: SettingsStatus) -> ApiResult<Json<J>> {
     Ok(Json(sparkles::evidence::wire::settings_body(status)?))
 }
 
-/// `GET /$/evidence/{ds}/settings`: the recorded settings, or the disabled defaults.
-async fn get_settings(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
-    let ds = dataset(&st, &name)?;
-    blocking(move || body(sparkles::evidence::settings(&ds.dataset)?)).await
-}
+/// `GET /api/v1/datasets/{ds}/settings/evidence`: the recorded settings, or the disabled defaults.
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +94,7 @@ struct Detach {
     graph: String,
 }
 
-/// `POST /$/evidence/{ds}/detach` with `{"graph": IRI}`: ordinary writes can change the
+/// `POST /api/v1/datasets/{ds}/evidence/detach` with `{"graph": IRI}`: ordinary writes can change the
 /// graph until the settings are recorded again. Refused with `409 locked-by-config` when
 /// `serve --settings` locks evidence enabled and locks a role or policy requiring `graph`.
 async fn detach(
@@ -90,7 +103,7 @@ async fn detach(
     AdminBody(bytes): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let request: Detach = serde_json::from_slice(&bytes).map_err(|e| {
         err(
@@ -131,7 +144,7 @@ struct ReauthenticateRecordJson {
     record_digest: Option<String>,
 }
 
-/// `POST /$/evidence/{ds}/reauthenticate`: verify records written under an earlier
+/// `POST /api/v1/datasets/{ds}/evidence/reauthenticate`: verify records written under an earlier
 /// protection nonce in a protected evidence record graph against their retained
 /// configuration-bound publication views and recorded digests, and mark the vouched
 /// records under the graph's current protection nonce.
@@ -142,7 +155,7 @@ async fn reauthenticate(
     body: axum::body::Body,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let bytes = crate::http::read_admin_body_capped(
         body,
@@ -341,7 +354,7 @@ struct ListHolds {
     limit: Option<usize>,
 }
 
-/// `GET /$/evidence/{ds}/holds`: the evidence holds by id, a page at a time.
+/// `GET /api/v1/datasets/{ds}/evidence/holds`: the evidence holds by id, a page at a time.
 async fn list_holds(
     State(st): St,
     Path(name): Path<String>,
@@ -407,7 +420,7 @@ struct Acquire {
     commits: Vec<HeldCommitJson>,
 }
 
-/// `POST /$/evidence/{ds}/holds` with `{"id"?, "commits": [{"branch" | "branchId",
+/// `POST /api/v1/datasets/{ds}/evidence/holds` with `{"id"?, "commits": [{"branch" | "branchId",
 /// "commit"}]}`: keep the commits readable. `201` with a new hold, `200` with the
 /// existing one of the same id and commits.
 async fn acquire_hold(
@@ -418,7 +431,7 @@ async fn acquire_hold(
 ) -> ApiResult {
     admin_everywhere(&p, &name)?;
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let request: Acquire = serde_json::from_slice(&bytes).map_err(|e| {
         err(
@@ -483,7 +496,7 @@ async fn acquire_hold(
     .await
 }
 
-/// `DELETE /$/evidence/{ds}/holds/{id}`: release the hold; `204`, or `404` when the
+/// `DELETE /api/v1/datasets/{ds}/evidence/holds/{id}`: release the hold; `204`, or `404` when the
 /// dataset has no evidence hold of that id.
 async fn release_hold(
     State(st): St,
@@ -492,7 +505,7 @@ async fn release_hold(
 ) -> ApiResult {
     admin_everywhere(&p, &name)?;
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let id: uuid::Uuid = id
         .parse()
@@ -592,7 +605,7 @@ fn parse_references(request: ResolveRequest) -> ApiResult<Vec<(String, Reference
     Ok(out)
 }
 
-/// `POST /{ds}/claims/resolve` with `{"references": [{"key", "storedFact" | "record"}]}`:
+/// `POST /api/v1/datasets/{ds}/claims/resolve` with `{"references": [{"key", "storedFact" | "record"}]}`:
 /// verify each reference in order. `200` with every verified reference, or the first
 /// reference that does not verify with its code: `422` for `evidence-unavailable`,
 /// `incomplete-evidence`, `unanchored-evidence`, `span-mismatch` and
@@ -920,7 +933,7 @@ pub fn execute(
             "propose" | "review" | "withdraw" | "rebuild-identities"
         )
     {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let main = crate::http::main_dataset(&st, &name)?;
     if matches!(

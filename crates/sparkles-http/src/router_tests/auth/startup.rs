@@ -103,7 +103,7 @@ async fn startup_states_follow_the_callers_access() {
     // anonymous callers and readers of other datasets learn nothing of bad or slow
     for who in [None, Some(bearer(&tok(READER_A)))] {
         let who = who.as_deref();
-        let r = get_as(&app, "/$/ready", who).await;
+        let r = get_as(&app, "/api/v1/server/ready", who).await;
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
         let seen = names(&r);
         assert!(
@@ -113,8 +113,8 @@ async fn startup_states_follow_the_callers_access() {
         for path in [
             "/bad/sparql?query=ASK%7B%7D",
             "/slow/sparql?query=ASK%7B%7D",
-            "/$/ready/bad",
-            "/$/ready/slow",
+            "/api/v1/datasets/bad/ready",
+            "/api/v1/datasets/slow/ready",
         ] {
             let r = get_as(&app, path, who).await;
             // anonymous callers are asked to sign in, signed-in ones see no dataset
@@ -136,7 +136,7 @@ async fn startup_states_follow_the_callers_access() {
 
     // a reader of both sees their states, and a redacted reason
     let rb = bearer(&tok(READER_B));
-    let r = get_as(&app, "/$/ready", Some(&rb)).await;
+    let r = get_as(&app, "/api/v1/server/ready", Some(&rb)).await;
     let ready = r.json();
     let bad = ready["datasets"]
         .as_array()
@@ -158,7 +158,7 @@ async fn startup_states_follow_the_callers_access() {
     let r = get_as(&app, "/slow/sparql?query=ASK%7B%7D", Some(&rb)).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.json()["code"], "dataset-opening");
-    let r = get_as(&app, "/$/ready/slow", Some(&rb)).await;
+    let r = get_as(&app, "/api/v1/datasets/slow/ready", Some(&rb)).await;
     assert_eq!(r.json()["datasets"][0]["state"], "opening", "{}", r.text());
     // a write needs more than read: forbidden, as for an open dataset
     let r = update_as(&app, "slow", &rb, "INSERT DATA { <urn:a> <urn:b> 1 }").await;
@@ -174,7 +174,7 @@ async fn startup_states_follow_the_callers_access() {
     );
 
     // a server administrator reads the whole reason
-    let r = get_as(&app, "/$/ready", Some(&b("alice"))).await;
+    let r = get_as(&app, "/api/v1/server/ready", Some(&b("alice"))).await;
     let ready = r.json();
     let bad = ready["datasets"]
         .as_array()
@@ -209,8 +209,8 @@ async fn startup_states_follow_the_callers_access() {
         .on_progress(move || pause("slow"));
     gate.release("slow");
     replay.wait_entered("slow");
-    let full = get_as(&app, "/$/ready/slow", Some(&rb)).await;
-    let limited = get_as(&app, "/$/ready/slow", Some(&b("limited"))).await;
+    let full = get_as(&app, "/api/v1/datasets/slow/ready", Some(&rb)).await;
+    let limited = get_as(&app, "/api/v1/datasets/slow/ready", Some(&b("limited"))).await;
     replay.release("slow");
     opening.stop_and_join();
     assert_eq!(full.json()["datasets"][0]["replay"]["totalBytes"], 3 << 20);
@@ -248,9 +248,9 @@ datasets = {{ degraded = "read" }}
     let a = bearer(&tok(READER_A));
     let reader = bearer(&tok(READER_B));
     for path in [
-        "/$/ready/degraded",
+        "/api/v1/datasets/degraded/ready",
         "/$/datasets/degraded",
-        "/$/vector/degraded",
+        "/api/v1/datasets/degraded/indexes/vector",
     ] {
         let r = get_as(&s.app, path, Some(&a)).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{path} {}", r.text());
@@ -264,7 +264,7 @@ datasets = {{ degraded = "read" }}
         let r = get_as(&s.app, path, Some(&b("alice"))).await;
         assert!(r.text().contains("98765"), "{path} {}", r.text());
     }
-    for path in ["/$/ready", "/$/server", "/$/datasets"] {
+    for path in ["/api/v1/server/ready", "/$/server", "/$/datasets"] {
         let r = get_as(&s.app, path, Some(&a)).await;
         assert!(!names(&r).contains(&"degraded".to_string()));
         let r = get_as(&s.app, path, Some(&reader)).await;

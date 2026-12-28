@@ -984,7 +984,7 @@ impl Converter<'_> {
                     format!("dataset /{}", d.name),
                     format!(
                         "aggregateErrors {m}: set it once the server runs with PUT \
-                         /$/aggregate-errors/{} and the body {{\"mode\": \"{m}\"}}",
+                         /api/v1/datasets/{}/settings/aggregate-errors and the body {{\"mode\": \"{m}\"}}",
                         d.name
                     ),
                 );

@@ -1,5 +1,5 @@
 //! View-only algorithm runs (spec U10 §3.2): the `nodes`, `keep`, `async` and `top`
-//! members of a `POST /$/algo/{ds}/run` request without a `write` part.
+//! members of a `POST /api/v1/datasets/{ds}/algorithms/runs` request without a `write` part.
 //!
 //! Such a run computes the whole result under the caller's view at the state the request
 //! reads, and answers with the rows of the listed `nodes` only, the size of each
@@ -1210,7 +1210,15 @@ fn task_answer(task: &sparkles_runtime::state::Task, joined: bool) -> Response {
     if let Some(o) = j.as_object_mut() {
         o.insert("joined".into(), joined.into());
     }
-    (StatusCode::ACCEPTED, Json(j)).into_response()
+    (
+        StatusCode::ACCEPTED,
+        [(
+            axum::http::header::LOCATION,
+            format!("/api/v1/server/tasks/{}", task.id),
+        )],
+        Json(j),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

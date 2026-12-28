@@ -1,6 +1,6 @@
 //! What waits for review in agent memory, counted cheaply enough to report all the time:
 //! the metrics `sparkles_memory_review_pending` and `sparkles_memory_review_oldest_seconds`,
-//! the `review` member of `GET /$/memory/{ds}/maintenance`, the review lines of the brief
+//! the `review` member of `GET /api/v1/datasets/{ds}/memory/maintenance`, the review lines of the brief
 //! and the `sparkles://{ds}/memory/review` resource.
 //!
 //! The counts follow the inbox (§8.9). A session fact is open while `main` asserts it

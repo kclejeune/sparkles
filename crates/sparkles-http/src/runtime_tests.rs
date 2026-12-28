@@ -30,7 +30,7 @@ mod outbound;
 mod projection;
 mod ratelimit;
 mod rdfs;
-mod replication;
+pub(crate) mod replication;
 mod resources;
 mod scheme;
 mod settings;

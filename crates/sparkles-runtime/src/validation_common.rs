@@ -104,7 +104,7 @@ pub fn max_results(limits: &crate::state::Limits) -> Option<usize> {
     Some(usize::try_from(n).unwrap_or(usize::MAX).max(1))
 }
 
-/// The thread pool of `/{ds}/shacl` and `/{ds}/shex` validations: half the cores,
+/// The thread pool of `/{ds}/shacl` and `/api/v1/datasets/{ds}/validation/shex` validations: half the cores,
 /// shared by all requests, so validations never take every core from queries.
 pub fn validation_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
     static POOL: std::sync::OnceLock<Option<std::sync::Arc<rayon::ThreadPool>>> =

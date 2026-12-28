@@ -1,24 +1,36 @@
-use http::Method;
 use serde_json::Value as J;
-use sparkles_openapi::{
-    DocumentInputs, NotifySpec, RouteNeed, build, evidence_schemas, openapi_path, to_json,
-};
+use sparkles_openapi::{DocumentInputs, NotifySpec, build, evidence_schemas, to_json};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const SETTING_KINDS: &[&str] = &[
-    "gate",
+    "aggregate-errors",
     "assistant",
-    "memory",
-    "ingest",
-    "prefixes",
-    "graphrag",
-    "temporal",
-    "paths",
-    "forms",
-    "evidence",
-    "index",
     "backup",
+    "compaction",
+    "cypher",
+    "describe",
+    "evidence",
+    "forms",
+    "gate",
+    "git-sync",
+    "graphrag",
+    "index",
+    "ingest",
+    "jobs",
+    "memory",
+    "ontology-auto",
+    "paths",
+    "prefixes",
+    "quota",
+    "rdfs",
+    "reason-auto",
+    "reason-query",
+    "replication",
+    "retention",
+    "service-cache",
+    "temporal",
+    "validation",
     "models",
     "notifications",
     "connections",
@@ -55,50 +67,6 @@ fn checked_in_text() -> &'static str {
 fn checked_in_doc() -> &'static J {
     static DOC: OnceLock<J> = OnceLock::new();
     DOC.get_or_init(|| serde_json::from_str(checked_in_text()).expect("parse docs/openapi.json"))
-}
-
-fn perm_table() -> &'static BTreeMap<(String, String), Option<RouteNeed>> {
-    static TABLE: OnceLock<BTreeMap<(String, String), Option<RouteNeed>>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut map = BTreeMap::new();
-        for (path, item) in checked_in_doc()["paths"].as_object().unwrap() {
-            for (method, op) in item.as_object().unwrap() {
-                let perm = op["x-sparkles-permission"].as_str().unwrap();
-                let need = match perm {
-                    "public" => Some(RouteNeed::Public),
-                    "any caller" => Some(RouteNeed::Caller),
-                    "signed in" => Some(RouteNeed::Authed),
-                    "web session" => Some(RouteNeed::Interactive),
-                    "read" => Some(RouteNeed::Dataset("read")),
-                    "write" => Some(RouteNeed::Dataset("write")),
-                    "admin" => Some(RouteNeed::Dataset("admin")),
-                    "metrics" => Some(RouteNeed::Server("metrics")),
-                    "server-admin" => Some(RouteNeed::Server("server-admin")),
-                    "read or write, by operation" => {
-                        let allows_anon =
-                            op.get("security").and_then(J::as_array).is_some_and(|a| {
-                                a.first().is_some_and(|v| v == &serde_json::json!({}))
-                            });
-                        if allows_anon {
-                            Some(RouteNeed::Caller)
-                        } else if method == "get" || method == "head" {
-                            Some(RouteNeed::Dataset("read"))
-                        } else {
-                            Some(RouteNeed::Dataset("write"))
-                        }
-                    }
-                    other => panic!("unexpected permission {other:?} on {method} {path}"),
-                };
-                map.insert((path.clone(), method.clone()), need);
-            }
-        }
-        map
-    })
-}
-
-fn need_of(route: &str, method: &Method) -> Option<RouteNeed> {
-    let key = (openapi_path(route), method.as_str().to_ascii_lowercase());
-    perm_table().get(&key).copied().flatten()
 }
 
 fn first_diff(expected: &J, actual: &J, path: &str) -> Option<String> {
@@ -146,8 +114,10 @@ fn first_diff(expected: &J, actual: &J, path: &str) -> Option<String> {
 }
 
 #[test]
-fn openapi_document_matches_checked_in_spec_byte_for_byte() {
-    let doc = build(&DocumentInputs {
+fn schema_builder_matches_published_components_and_operation_sources() {
+    // The runtime binds these sources to public paths and supplies authorization.
+    // Its operation_bindings_are_unique_and_authorized test checks the final bytes.
+    let mut doc = build(&DocumentInputs {
         version: "0.0.0",
         setting_kinds: SETTING_KINDS,
         notify: NotifySpec {
@@ -161,16 +131,42 @@ fn openapi_document_matches_checked_in_spec_byte_for_byte() {
         max_handoff_recipients: 16,
         principal_id_pattern: PRINCIPAL_ID_PATTERN,
         default_server_admin: "server-admin",
-        need_of,
+        need_of: |_, _| None,
     });
-    if let Some(diff) = first_diff(checked_in_doc(), &doc, "") {
+    let mut expected = checked_in_doc().clone();
+    let published = expected.as_object_mut().unwrap().remove("paths").unwrap();
+    let paths = doc.as_object_mut().unwrap().remove("paths").unwrap();
+    if let Some(diff) = first_diff(&expected, &doc, "") {
         panic!("OpenAPI JSON diverged from docs/openapi.json:\n{diff}");
     }
-    assert_eq!(
-        to_json(&doc),
-        checked_in_text(),
-        "pretty-printed OpenAPI JSON bytes diverged from docs/openapi.json"
-    );
+    assert_eq!(to_json(&doc), to_json(&expected));
+    let mut sources = BTreeMap::new();
+    for path in paths.as_object().unwrap().values() {
+        for op in path.as_object().unwrap().values() {
+            let id = op["operationId"].as_str().unwrap();
+            assert!(sources.insert(id, op).is_none(), "duplicate source {id}");
+        }
+    }
+    let catalog: J = serde_json::from_str(include_str!(
+        "../../sparkles-runtime/src/http/operations.json"
+    ))
+    .unwrap();
+    for binding in catalog["bindings"].as_array().unwrap() {
+        let Some(path) = binding["openapiPath"].as_str() else {
+            continue;
+        };
+        let method = binding["method"].as_str().unwrap().to_ascii_lowercase();
+        let operation = &published[path][&method];
+        let source = sources[binding["source"].as_str().unwrap()];
+        assert_eq!(
+            operation["operationId"], binding["operationId"],
+            "{method} {path}"
+        );
+        assert_eq!(
+            operation["parameters"], source["parameters"],
+            "{method} {path}"
+        );
+    }
 }
 
 #[test]
@@ -193,10 +189,15 @@ fn evidence_schemas_match_document() {
 #[test]
 fn query_and_explain_share_sparse_inference_parameters() {
     let doc = checked_in_doc();
-    for path in ["/{ds}/sparql", "/{ds}/explain", "/{ds}/queries/{name}"] {
+    for path in [
+        "/{ds}/sparql",
+        "/api/v1/datasets/{ds}/sparql",
+        "/api/v1/datasets/{ds}/sparql/plan",
+        "/api/v1/datasets/{ds}/stored-queries/{name}/run",
+    ] {
         for method in ["get", "post"] {
             let params = doc["paths"][path][method]["parameters"].as_array().unwrap();
-            let mode = if path == "/{ds}/sparql" {
+            let mode = if path.ends_with("/sparql") {
                 "queryReasoning"
             } else {
                 "queryReasoningCompat"

@@ -1,10 +1,10 @@
-//! `POST /$/geo/convert`: geometry literals as CRS84 GeoJSON, one result per literal in
+//! `POST /api/v1/tools/geo/convert`: geometry literals as CRS84 GeoJSON, one result per literal in
 //! request order, errors per item; bad bodies and oversized requests are refused.
 
 use super::*;
 
 fn convert(body: &str) -> Request<Body> {
-    json_req("POST", "/$/geo/convert", body)
+    json_req("POST", "/api/v1/tools/geo/convert", body)
 }
 
 #[tokio::test]

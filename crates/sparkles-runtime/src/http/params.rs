@@ -276,7 +276,7 @@ pub struct RequestDeadline {
 impl RequestDeadline {
     /// The deadline of a request that arrives now, for the routes that have one.
     pub(crate) fn of(st: &AppState, route: Option<&str>, uri: &Uri) -> Option<RequestDeadline> {
-        if route != Some("/$/export/{ds}") {
+        if route != Some("/api/v1/datasets/{ds}/archive") {
             return None;
         }
         let timeout = timeout_param(st, &Params::from_query(uri));

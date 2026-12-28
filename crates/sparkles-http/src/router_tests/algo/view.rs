@@ -1,5 +1,5 @@
 //! View-only runs (spec U10 §3.2): `nodes`, `keep`, `async` and `top` on
-//! `POST /$/algo/{ds}/run`.
+//! `POST /api/v1/datasets/{ds}/algorithms/runs`.
 
 use super::*;
 use crate::algo::view;
@@ -8,8 +8,8 @@ use serde_json::json;
 /// The run route of `ds`, which may carry a query string such as `g?branch=dev`.
 fn run_path(ds: &str) -> String {
     match ds.split_once('?') {
-        Some((d, q)) => format!("/$/algo/{d}/run?{q}"),
-        None => format!("/$/algo/{ds}/run"),
+        Some((d, q)) => format!("/api/v1/datasets/{d}/algorithms/runs?{q}"),
+        None => format!("/api/v1/datasets/{ds}/algorithms/runs"),
     }
 }
 
@@ -189,7 +189,7 @@ async fn background_runs_are_joined_cancelled_and_kept() {
     // cancelled, it keeps nothing
     let r = send(
         &s.app,
-        Request::delete(format!("/$/tasks/{id}"))
+        Request::post(format!("/api/v1/server/tasks/{id}/cancel"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -225,11 +225,12 @@ async fn background_runs_are_joined_cancelled_and_kept() {
     assert_eq!(st, StatusCode::OK, "{j}");
     assert_eq!(j["run"]["cached"], true);
     assert_eq!(j["results"]["bindings"][0]["communitySize"]["value"], "2");
-    // the UI reads a finished run at its commit, which is the head here
+    // Only projection export accepts a historical selector. A run must
+    // reject it even when its result is already cached at that head.
     let at = format!("paused?at=commit:{}", detail["commit"]);
     let (st, j) = run(&s, &at, &sync).await;
-    assert_eq!(st, StatusCode::OK, "{j}");
-    assert_eq!(j["run"]["cached"], true, "{j}");
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{j}");
+    assert_eq!(j["error"], "this operation does not take at");
 }
 
 #[tokio::test]
@@ -237,7 +238,7 @@ async fn a_branch_has_its_own_kept_results_and_refuses_write_back() {
     let s = algo_server();
     let r = send(
         &s.app,
-        json_req("POST", "/$/branches/g", r#"{"name": "dev"}"#),
+        json_req("POST", "/api/v1/datasets/g/branches", r#"{"name": "dev"}"#),
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
@@ -301,7 +302,7 @@ async fn a_queued_run_cancelled_before_it_starts_leaves_the_running_list() {
     assert!(view::running_ids(branch).contains(&id));
     let r = send(
         &s.app,
-        Request::delete(format!("/$/tasks/{id}"))
+        Request::post(format!("/api/v1/server/tasks/{id}/cancel"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -553,7 +554,7 @@ async fn a_run_cancelled_after_it_computed_keeps_nothing() {
     }
     let r = send(
         &s.app,
-        Request::delete(format!("/$/tasks/{id}"))
+        Request::post(format!("/api/v1/server/tasks/{id}/cancel"))
             .body(Body::empty())
             .unwrap(),
     )

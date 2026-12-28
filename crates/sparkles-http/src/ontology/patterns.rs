@@ -1,10 +1,10 @@
 //! Pattern-based OWL 2 axiom generation over HTTP (spec U12, roadmap item 623):
 //!
-//! - `POST /$/ontology/{ds}/patterns/preview`: parse CSV/TSV rows and a declarative
+//! - `POST /api/v1/datasets/{ds}/ontology/patterns/preview`: parse CSV/TSV rows and a declarative
 //!   ROBOT-template or DOSDP/Cellfie pattern specification against the ontology's
 //!   vocabulary and prefixes, returning generated axioms, diff counts against the open
 //!   ontology, estimated RDF triple count, auto-declarations, and per-row diagnostics.
-//! - `POST /$/ontology/{ds}/patterns/apply`: evaluate the same specification under the
+//! - `POST /api/v1/datasets/{ds}/ontology/patterns/apply`: evaluate the same specification under the
 //!   writer lock against the head snapshot and commit all generated axioms in one atomic
 //!   ontology edit, with dataset write authorization, protected-branch enforcement,
 //!   `If-Match` preconditions (including import-target digest parity), and `dryRun=true`
@@ -1047,7 +1047,7 @@ fn pattern_errors_response(result: &PatternResult, max_response_bytes: usize) ->
     (StatusCode::UNPROCESSABLE_ENTITY, Json(err_body)).into_response()
 }
 
-/// `POST /$/ontology/{ds}/patterns/preview`: parse spreadsheet rows and a pattern
+/// `POST /api/v1/datasets/{ds}/ontology/patterns/preview`: parse spreadsheet rows and a pattern
 /// specification against the ontology, returning generated axioms, diff counts, estimated
 /// triples, auto-declarations and per-row diagnostics without modifying the dataset.
 pub async fn preview(
@@ -1285,7 +1285,7 @@ enum ApplyBuildError {
     Ontology(Error),
 }
 
-/// `POST /$/ontology/{ds}/patterns/apply`: evaluate spreadsheet rows and a pattern
+/// `POST /api/v1/datasets/{ds}/ontology/patterns/apply`: evaluate spreadsheet rows and a pattern
 /// specification under the writer lock and commit all generated axioms in one atomic
 /// commit, honoring write authorization, protected branches, `If-Match` preconditions
 /// (with import-target and dataset-prefix digest parity), projected triple limits, and
@@ -1299,7 +1299,7 @@ pub async fn apply(
     bytes: Bytes,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);

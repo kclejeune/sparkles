@@ -232,7 +232,9 @@ async fn test_send_signs_the_webhook() {
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["effective"]["enabled"], false);
-    let (s, v) = f.send("POST", "/$/notifications/test/hook", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/hook", None)
+        .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["result"], "ok");
     let got = rx.got();
@@ -262,10 +264,12 @@ async fn test_send_signs_the_webhook() {
         Utc::now(),
     );
     assert_eq!(r, Raised::Disabled);
-    let (s, v) = f.send("POST", "/$/notifications/test/nope", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/nope", None)
+        .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     // A10: no answer holds the secret's value
-    let (_, v) = f.send("GET", "/$/notifications", None).await;
+    let (_, v) = f.send("GET", "/api/v1/server/notifications", None).await;
     assert!(!v.to_string().contains("MfKQ9r8"), "{v}");
     let (_, v) = f.send("GET", "/api/v1/server/secrets", None).await;
     assert_eq!(v["secrets"][0]["channels"], json!(["hook"]), "{v}");
@@ -374,7 +378,9 @@ async fn the_outbound_policy_refuses_private_channels() {
             .unwrap()
             .contains("loopback")
     );
-    let (s, v) = f.send("POST", "/$/notifications/test/hook", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/hook", None)
+        .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY);
     assert_eq!(v["code"], "outbound-refused");
     assert!(rx.got().is_empty());
@@ -409,7 +415,7 @@ async fn ntfy_publishes_json() {
     assert_eq!(m["priority"], 4);
     assert_eq!(m["tags"], json!(["warning", "db"]));
     assert_eq!(m["click"], "https://sparkles.example.org/ui/server");
-    let (_, v) = f.send("GET", "/$/notifications", None).await;
+    let (_, v) = f.send("GET", "/api/v1/server/notifications", None).await;
     assert!(!v.to_string().contains("tk_secretvalue"));
 }
 
@@ -784,7 +790,7 @@ impl Drop for Stalled {
     }
 }
 
-/// The channel's entry in `GET /$/notifications`.
+/// The channel's entry in `GET /api/v1/server/notifications`.
 fn channel_of(v: &Value, name: &str) -> Value {
     v["channels"]
         .as_array()
@@ -1385,7 +1391,7 @@ async fn email_is_submitted_over_starttls() {
     );
     assert!(m.data.contains("Event: backup.failed\r\n"));
     assert!(m.data.contains("\"x\": 1"), "{}", m.data);
-    let (_, v) = f.send("GET", "/$/notifications", None).await;
+    let (_, v) = f.send("GET", "/api/v1/server/notifications", None).await;
     assert!(!v.to_string().contains("s3cret-smtp-pass"), "{v}");
     let (_, v) = f
         .send("GET", "/api/v1/server/settings/notifications", None)
@@ -1409,10 +1415,14 @@ async fn email_over_implicit_tls_retries_a_4xx() {
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     // the test send has one attempt, so the 451 fails it
-    let (s, v) = f.send("POST", "/$/notifications/test/mail", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/mail", None)
+        .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert!(v.to_string().contains("SMTP 451"), "{v}");
-    let (s, v) = f.send("POST", "/$/notifications/test/mail", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/mail", None)
+        .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["result"], "ok");
     assert_eq!(v["status"], 250);
@@ -1485,7 +1495,9 @@ async fn email_never_goes_out_in_the_clear() {
     f.secret("smtp", "s3cret-smtp-pass");
     f.patch(json!({"channels": {"mail": email_channel(plain.port, "starttls")}}))
         .await;
-    let (s, v) = f.send("POST", "/$/notifications/test/mail", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/mail", None)
+        .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert!(v.to_string().contains("does not offer STARTTLS"), "{v}");
     let got = plain.wait(1);
@@ -1502,7 +1514,9 @@ async fn email_never_goes_out_in_the_clear() {
     f.secret("smtp", "s3cret-smtp-pass");
     f.patch(json!({"channels": {"mail": email_channel(tls.port, "starttls")}}))
         .await;
-    let (s, v) = f.send("POST", "/$/notifications/test/mail", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/mail", None)
+        .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert!(v.to_string().contains("TLS"), "{v}");
     assert!(
@@ -1520,7 +1534,9 @@ async fn the_outbound_policy_refuses_a_private_mail_server() {
     f.secret("smtp", "s3cret-smtp-pass");
     f.patch(json!({"channels": {"mail": email_channel(smtp.port, "starttls")}}))
         .await;
-    let (s, v) = f.send("POST", "/$/notifications/test/mail", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/mail", None)
+        .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert_eq!(v["code"], "outbound-refused");
     assert!(smtp.got().is_empty());
@@ -1555,7 +1571,7 @@ async fn the_email_channel_settings_are_checked() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     let (s, v) = f.patch(json!({"channels": {"mail": base}})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (_, v) = f.send("GET", "/$/notifications", None).await;
+    let (_, v) = f.send("GET", "/api/v1/server/notifications", None).await;
     assert_eq!(
         channel_of(&v, "mail")["target"],
         "127.0.0.1 port 587 (starttls) to ops@example.org, oncall@example.org"
@@ -1609,13 +1625,15 @@ async fn a_failed_email_login_quotes_nothing_secret() {
     f.secret("smtp", "pw");
     f.patch(json!({"channels": {"mail": email_channel(smtp.port, "tls")}}))
         .await;
-    let (s, v) = f.send("POST", "/$/notifications/test/mail", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/mail", None)
+        .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     let token = base64::engine::general_purpose::STANDARD.encode("\0sparkles\0pw");
     let text = v.to_string();
     assert!(text.contains("SMTP 535: authentication failed"), "{text}");
     assert!(!text.contains(&token), "{text}");
-    let (_, v) = f.send("GET", "/$/notifications", None).await;
+    let (_, v) = f.send("GET", "/api/v1/server/notifications", None).await;
     assert!(!v.to_string().contains(&token), "{v}");
     assert!(!v.to_string().contains("\\u0000pw"), "{v}");
     assert_eq!(
@@ -1643,7 +1661,9 @@ async fn a_trickling_mail_server_times_out() {
     }))
     .await;
     let t = Instant::now();
-    let (s, v) = f.send("POST", "/$/notifications/test/mail", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/mail", None)
+        .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert!(v.to_string().contains("in time"), "{v}");
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
@@ -1669,7 +1689,9 @@ async fn email_accepts_forwarding_and_long_credentials() {
     c["username"] = user.clone().into();
     let (s, v) = f.patch(json!({"channels": {"mail": c}})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (s, v) = f.send("POST", "/$/notifications/test/mail", None).await;
+    let (s, v) = f
+        .send("POST", "/api/v1/server/notifications/test/mail", None)
+        .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let m = &smtp.wait(1)[0];
     assert_eq!(

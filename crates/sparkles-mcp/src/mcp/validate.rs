@@ -1,6 +1,6 @@
 //! The validation tools: `validate_shacl` (a SHACL shapes graph in Turtle or SHACLC) and
 //! `validate_shex` (a ShEx schema with a shape map). Both validate one snapshot of a
-//! dataset's data graph, as `/{ds}/shacl` and `/{ds}/shex` do, and answer counts plus
+//! dataset's data graph, as `/{ds}/shacl` and `/api/v1/datasets/{ds}/validation/shex` do, and answer counts plus
 //! the first `maxResults` results in compact terms. Neither writes, fetches imports or
 //! runs SERVICE (not in SHACL-SPARQL constraints, not in ShEx `SPARQL` selectors).
 

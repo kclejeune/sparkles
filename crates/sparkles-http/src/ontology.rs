@@ -1,14 +1,14 @@
 //! The OWL 2 ontology of a dataset over HTTP (spec F21 §2.4): the summary
-//! `GET /$/ontology/{ds}`, the axioms `GET /$/ontology/{ds}/axioms`, the entities
-//! `GET /$/ontology/{ds}/entities` and `GET /$/ontology/{ds}/entity`, the removal of an
-//! entity `DELETE /$/ontology/{ds}/entity`, the profile checks
-//! `POST /$/ontology/{ds}/check`, edits `POST /$/ontology/{ds}/axioms` and the diff of
-//! the axioms of two commits `GET /$/ontology/{ds}/diff`, the OWL 2 EL
-//! classification `POST /$/ontology/{ds}/classify` (spec F24), the entity search
-//! `GET /$/ontology/{ds}/search` (item 616), the locality modules
-//! `POST /$/ontology/{ds}/module` (item 1731), the closed-world SHACL shapes of the axioms
-//! `POST /$/ontology/{ds}/guards` (item 1330), and the Manchester reader
-//! `POST /$/ontology/{ds}/parse` and DL queries `POST /$/ontology/{ds}/dl-query`
+//! `GET /api/v1/datasets/{ds}/ontology`, the axioms `GET /api/v1/datasets/{ds}/ontology/axioms`, the entities
+//! `GET /api/v1/datasets/{ds}/ontology/entities` and `GET /api/v1/datasets/{ds}/ontology/entity`, the removal of an
+//! entity `DELETE /api/v1/datasets/{ds}/ontology/entity`, the profile checks
+//! `POST /api/v1/datasets/{ds}/ontology/check`, edits `POST /api/v1/datasets/{ds}/ontology/axioms` and the diff of
+//! the axioms of two commits `GET /api/v1/datasets/{ds}/ontology/diff`, the OWL 2 EL
+//! classification `POST /api/v1/datasets/{ds}/ontology/classify` (spec F24), the entity search
+//! `GET /api/v1/datasets/{ds}/ontology/search` (item 616), the locality modules
+//! `POST /api/v1/datasets/{ds}/ontology/module` (item 1731), the closed-world SHACL shapes of the axioms
+//! `POST /api/v1/datasets/{ds}/ontology/guards` (item 1330), and the Manchester reader
+//! `POST /api/v1/datasets/{ds}/ontology/parse` and DL queries `POST /api/v1/datasets/{ds}/ontology/dl-query`
 //! (spec U12). The library
 //! reads, checks and edits (`sparkles::handles::ontology`); these handlers parse the
 //! request and apply the caller's grants through [`CallerContext`].
@@ -352,7 +352,7 @@ fn ontology_error(e: Error) -> ApiError {
     }
 }
 
-/// `GET /$/ontology/{ds}`: the header, the counts of entities and axioms, the graphs
+/// `GET /api/v1/datasets/{ds}/ontology`: the header, the counts of entities and axioms, the graphs
 /// read and the unmapped triples. `view=head` answers the header, the entity counts, the
 /// graphs and the imports alone, from bounded reads (roadmap item 735).
 pub(super) async fn summary(
@@ -459,7 +459,7 @@ pub(super) async fn summary(
     .await
 }
 
-/// `GET /$/ontology/{ds}/axioms`: the axioms with a type in `type` and mentioning
+/// `GET /api/v1/datasets/{ds}/ontology/axioms`: the axioms with a type in `type` and mentioning
 /// `about`, one page at a time (`limit`, `offset`), as JSON or as a functional-style
 /// document (`format=ofn`). `assertions=true` adds the assertions the store holds.
 pub(super) async fn axioms(
@@ -679,7 +679,7 @@ fn number_param(
     }
 }
 
-/// `GET /$/ontology/{ds}/entities`: the entities the ontology declares or, in a lenient
+/// `GET /api/v1/datasets/{ds}/ontology/entities`: the entities the ontology declares or, in a lenient
 /// read, types by use, of the kinds in `kind` (all by default), one page at a time.
 pub(super) async fn entities(
     State(st): St,
@@ -713,7 +713,7 @@ pub(super) async fn entities(
     .await
 }
 
-/// `GET /$/ontology/{ds}/entity`: what the ontology says about the entity `iri`: its
+/// `GET /api/v1/datasets/{ds}/ontology/entity`: what the ontology says about the entity `iri`: its
 /// kinds, labels and annotations, and for each kind its superclasses, domains, ranges,
 /// types and the other accessors of spec F21 §2.1. `assertions=true` also streams the
 /// instances of a class and the types and property assertions of an individual from the
@@ -867,7 +867,7 @@ fn no_store(answer: ApiResult) -> ApiResult {
     Ok(response)
 }
 
-/// `POST /$/ontology/{ds}/check`: one report per profile in `profiles` (`dl` when
+/// `POST /api/v1/datasets/{ds}/ontology/check`: one report per profile in `profiles` (`dl` when
 /// none), over the terminology and, unless `assertions` is false, the assertions.
 pub(super) async fn check(
     State(st): St,
@@ -971,7 +971,7 @@ pub(super) async fn check(
     .await
 }
 
-/// `POST /$/ontology/{ds}/parse`: read Manchester `text` against the ontology (spec
+/// `POST /api/v1/datasets/{ds}/ontology/parse`: read Manchester `text` against the ontology (spec
 /// U12), as `as` says: a class expression (the default), a data range, an individual,
 /// a literal or an axiom. The answer has the value in its JSON form, in functional-style
 /// syntax and as the Manchester renderer writes it back. Text that does not parse is a
@@ -1047,7 +1047,7 @@ pub(super) async fn parse(
     .await
 }
 
-/// `POST /$/ontology/{ds}/dl-query`: a DL query (spec U12). `expression` is a class
+/// `POST /api/v1/datasets/{ds}/ontology/dl-query`: a DL query (spec U12). `expression` is a class
 /// expression in Manchester syntax, in functional-style syntax with
 /// `syntax: "functional"`, or in its JSON form. `reasoning` is `auto` (the default),
 /// `el` or `rl`, `answers` lists the answers wanted (every one by default), and `limit`
@@ -1108,7 +1108,7 @@ pub(super) async fn dl_query(
     .await
 }
 
-/// `POST /$/ontology/{ds}/module`: the locality module of the entities `seed` names
+/// `POST /api/v1/datasets/{ds}/ontology/module`: the locality module of the entities `seed` names
 /// (spec F24). `kind` is `star` (the default), `bot` or `top`, `assertions` false reads
 /// the terminology alone, `annotations` adds the annotation assertions about the module's
 /// entities, and a module of more than `maxAxioms` axioms is refused rather than cut.
@@ -1155,10 +1155,10 @@ pub(super) async fn module(
     .await
 }
 
-/// `POST /$/ontology/{ds}/guards`: the terminology as closed-world SHACL shapes in Turtle
+/// `POST /api/v1/datasets/{ds}/ontology/guards`: the terminology as closed-world SHACL shapes in Turtle
 /// (spec F21). `severity` is `violation` (the default), `warning` or `info`, and an
 /// ontology that compiles to more than `maxShapes` shapes is refused. Nothing is
-/// installed. `PUT /$/validation/{ds}` takes the shapes as a write guard.
+/// installed. `PUT /api/v1/datasets/{ds}/settings/validation` takes the shapes as a write guard.
 pub(super) async fn guards(
     State(st): St,
     Path(name): Path<String>,
@@ -1241,7 +1241,7 @@ fn coedit_scope(named: &[GraphRef], target: Option<&GraphRef>) -> Vec<GraphRef> 
     out
 }
 
-/// `POST /$/ontology/{ds}/axioms`: add and remove axioms in one commit. Takes the
+/// `POST /api/v1/datasets/{ds}/ontology/axioms`: add and remove axioms in one commit. Takes the
 /// write parameters of the other write routes (`dryRun`, `receipt`, the commit
 /// message header) and `If-Match` with the summary's tag.
 pub(super) async fn edit(
@@ -1253,7 +1253,7 @@ pub(super) async fn edit(
     bytes: Bytes,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
@@ -1611,7 +1611,7 @@ pub(super) async fn edit(
     .map_err(|e| with_timeout(e, timeout))
 }
 
-/// `DELETE /$/ontology/{ds}/entity?iri=IRI`: remove an entity in one commit, with its
+/// `DELETE /api/v1/datasets/{ds}/ontology/entity?iri=IRI`: remove an entity in one commit, with its
 /// declarations, the axioms that mention it and the assertions about it in the graphs
 /// read (spec F21 §5.3). Takes the write parameters of the other write routes (`dryRun`,
 /// `receipt`, the commit message header or `message`) and `If-Match` with the summary's
@@ -1624,7 +1624,7 @@ pub(super) async fn remove_entity(
     headers: HeaderMap,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
@@ -1711,7 +1711,7 @@ pub(super) async fn remove_entity(
     .map_err(|e| with_timeout(e, timeout))
 }
 
-/// `GET /$/ontology/{ds}/diff?from=&to=`: the axioms that differ between two commits
+/// `GET /api/v1/datasets/{ds}/ontology/diff?from=&to=`: the axioms that differ between two commits
 /// (`to` is the head by default), read as the summary reads the ontology, with the
 /// assertions that the changed triples carry when `assertions=true`. `format=text`
 /// answers `+ axiom` and `- axiom` lines. `limit` caps each side (1,000 by default).
@@ -1877,7 +1877,7 @@ fn accept_languages(headers: &HeaderMap) -> Vec<String> {
     tags.into_iter().map(|(_, _, t)| t).collect()
 }
 
-/// `GET /$/ontology/{ds}/search`: the entities whose labels, synonyms, short forms or
+/// `GET /api/v1/datasets/{ds}/ontology/search`: the entities whose labels, synonyms, short forms or
 /// definitions match `q`, ranked for typeahead with typo tolerance, from the branch's
 /// entity index (`kind`, `lang` or `Accept-Language`, `limit`, `offset`, `fuzzy`,
 /// `definitions`, and the graphs of the ontology read).
@@ -2059,7 +2059,7 @@ fn browse_tagged(
     }
 }
 
-/// `GET /$/ontology/{ds}/hierarchy`: one level of the class, property or concept
+/// `GET /api/v1/datasets/{ds}/ontology/hierarchy`: one level of the class, property or concept
 /// hierarchy (item 607): the children of `iri`, or the roots, a page at a time
 /// (`limit`, `offset`), with their own numbers of children and parents, and the
 /// ancestors of `iri` with `ancestors=true`. `kind`, `scheme`, `deprecated` and `lang`
@@ -2325,7 +2325,7 @@ pub(super) async fn kept_classification(
     Ok(response)
 }
 
-/// The download formats of `GET /$/ontology/{ds}/term`.
+/// The download formats of `GET /api/v1/datasets/{ds}/ontology/term`.
 fn term_format(f: &str) -> ApiResult<Option<(oxrdfio::RdfFormat, &'static str, &'static str)>> {
     use oxrdfio::RdfFormat;
     Ok(Some(match f {
@@ -2387,7 +2387,7 @@ fn download_name(t: &onto::browse::TermPage, ext: &str) -> String {
     )
 }
 
-/// `GET /$/ontology/{ds}/term?iri=IRI`: what the graphs read say about one entity
+/// `GET /api/v1/datasets/{ds}/ontology/term?iri=IRI`: what the graphs read say about one entity
 /// without reading the whole ontology: its statements with their annotations, the
 /// axioms they map to, the axioms of other entities that mention it, the statements
 /// that point at it, and the labels of every IRI used. `format` downloads the triples
@@ -2490,7 +2490,7 @@ mod external;
 #[cfg(test)]
 mod tests;
 
-/// `POST /$/ontology/{ds}/classify`: the OWL 2 EL classification of the ontology (spec
+/// `POST /api/v1/datasets/{ds}/ontology/classify`: the OWL 2 EL classification of the ontology (spec
 /// F24), with the members of the ontology read and `assertions` (true by default),
 /// `about`, `nodes`,
 /// `limit`, `offset`, `threads`, `partial` and `expansion`. `target` writes the taxonomy
@@ -2750,7 +2750,7 @@ pub(super) async fn classify(
         return Ok(denied);
     }
     if writes && st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let endpoint = if writes {
         Endpoint::Update

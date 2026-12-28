@@ -181,7 +181,7 @@ impl ReplicationFailure {
     }
 }
 
-/// Snapshot of follower status for `/api/v1/datasets/{ds}/replication`, `/$/ready/{ds}`, and headers.
+/// Snapshot of follower status for `/api/v1/datasets/{ds}/replication`, `/api/v1/datasets/{ds}/ready`, and headers.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowerSnapshot {
@@ -847,7 +847,7 @@ impl ReplicationMetrics {
     }
 }
 
-/// Readiness view for one dataset, consumed by `/$/ready` and `/$/ready/{ds}`.
+/// Readiness view for one dataset, consumed by `/api/v1/server/ready` and `/api/v1/datasets/{ds}/ready`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetReplicationReadiness {
@@ -1188,7 +1188,7 @@ impl ReplicationManager {
         self.followers.read().get(ds).cloned()
     }
 
-    /// Evaluate a dataset's replication readiness for `/$/ready` and `/$/ready/{ds}`.
+    /// Evaluate a dataset's replication readiness for `/api/v1/server/ready` and `/api/v1/datasets/{ds}/ready`.
     pub fn dataset_readiness(
         &self,
         ds: &str,
@@ -1981,9 +1981,9 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/v1/datasets/{ds}/replication/reseed",
             post(admin::reseed),
         )
-        .route("/$/health/primary", get(admin::health_primary))
-        .route("/$/health/replica", get(admin::health_replica))
-        .route("/$/health/read", get(admin::health_read))
+        .route("/api/v1/server/health/primary", get(admin::health_primary))
+        .route("/api/v1/server/health/replica", get(admin::health_replica))
+        .route("/api/v1/server/health/read", get(admin::health_read))
 }
 
 #[cfg(test)]

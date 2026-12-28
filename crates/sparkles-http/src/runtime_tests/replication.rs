@@ -22,6 +22,40 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
+/// Supply the verified identity that the TLS transport attaches to peer
+/// requests. The separate handshake tests exercise the real listener.
+fn install_peer(st: &AppState) -> sparkles_runtime::auth::Peer {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    use sparkles_runtime::sparkles_tls::client_auth::{
+        ClientAuth, ClientAuthOptions, VerifiedCert,
+    };
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkles-runtime/src/tls/testdata/mtls");
+    let ca = ClientAuth::open(
+        ClientAuthOptions::new(dir.join("ca.pem")),
+        sparkles_runtime::sparkles_tls::Profile::default().provider(),
+    )
+    .unwrap();
+    let leaf = CertificateDer::from_pem_file(dir.join("client-cert.pem")).unwrap();
+    let cert = VerifiedCert::new(&[leaf], ca).unwrap();
+    assert!(cert.valid());
+    st.replication
+        .peers
+        .replace_inline(vec![sparkles_runtime::replication::config::StaticPeer {
+            node_id: "test-peer".to_string(),
+            role: "replica".to_string(),
+            leaf_spki_sha256: sparkles::replication::hex_encode(&cert.cert.spki_sha256),
+            datasets: vec![],
+        }])
+        .unwrap();
+    sparkles_runtime::auth::Peer::Tls("127.0.0.1:443".parse().unwrap(), Some(cert))
+}
+
+pub(crate) fn peer_router(st: Arc<AppState>) -> axum::Router {
+    let peer = install_peer(&st);
+    crate::router(st).layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+}
+
 struct TestServer {
     pub st: Arc<AppState>,
     pub url: String,
@@ -86,7 +120,7 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}");
-        let app = crate::router(st.clone());
+        let app = peer_router(st.clone());
         let handle = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -586,7 +620,7 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
     // Verify health endpoints.
     assert_eq!(
         client
-            .get(format!("{}/$/health/primary", primary.url))
+            .get(format!("{}/api/v1/server/health/primary", primary.url))
             .send()
             .await
             .unwrap()
@@ -595,7 +629,7 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
     );
     assert_eq!(
         client
-            .get(format!("{}/$/health/primary", replica.url))
+            .get(format!("{}/api/v1/server/health/primary", replica.url))
             .send()
             .await
             .unwrap()
@@ -604,7 +638,7 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
     );
     assert_eq!(
         client
-            .get(format!("{}/$/health/replica", replica.url))
+            .get(format!("{}/api/v1/server/health/replica", replica.url))
             .send()
             .await
             .unwrap()
@@ -613,7 +647,7 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
     );
     assert_eq!(
         client
-            .get(format!("{}/$/health/read", replica.url))
+            .get(format!("{}/api/v1/server/health/read", replica.url))
             .send()
             .await
             .unwrap()
@@ -621,7 +655,7 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
         200
     );
 
-    // R4: Write & followed-settings mutations on replica return 403 read-replica with primary URL.
+    // R4: Write & followed-settings mutations on replica return 409 read-replica with primary URL.
     let w_resp = sparql_update(
         &client,
         &replica.url,
@@ -629,7 +663,7 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
         "INSERT DATA { <http://example.org/bad> <http://example.org/p> \"x\" }",
     )
     .await;
-    assert_eq!(w_resp.status(), 403);
+    assert_eq!(w_resp.status(), 409);
     let w_body = resp_json(w_resp).await;
     assert_eq!(w_body["code"], "read-replica");
     assert_eq!(w_body["primary"], primary.url);
@@ -640,7 +674,7 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
         &json!({ "prefix": "bad", "uri": "http://bad.example/" }),
     )
     .await;
-    assert_eq!(pref_refused.status(), 403);
+    assert_eq!(pref_refused.status(), 409);
     let pref_body = resp_json(pref_refused).await;
     assert_eq!(pref_body["code"], "read-replica");
 
@@ -652,7 +686,7 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
         .send()
         .await
         .unwrap();
-    assert_eq!(gsp_refused.status(), 403);
+    assert_eq!(gsp_refused.status(), 409);
     assert_eq!(resp_json(gsp_refused).await["code"], "read-replica");
 
     let patch_refused = client
@@ -662,25 +696,28 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
         .send()
         .await
         .unwrap();
-    assert_eq!(patch_refused.status(), 403);
+    assert_eq!(patch_refused.status(), 409);
     assert_eq!(resp_json(patch_refused).await["code"], "read-replica");
 
     let reason_refused = client
-        .post(format!("{}/$/reason/ds", replica.url))
+        .post(format!("{}/api/v1/datasets/ds/reasoning", replica.url))
         .send()
         .await
         .unwrap();
-    assert_eq!(reason_refused.status(), 403);
+    assert_eq!(reason_refused.status(), 409);
     assert_eq!(resp_json(reason_refused).await["code"], "read-replica");
 
     let sq_refused = client
-        .put(format!("{}/$/queries/ds/local_bad", replica.url))
+        .put(format!(
+            "{}/api/v1/datasets/ds/stored-queries/local_bad",
+            replica.url
+        ))
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&json!({ "query": "SELECT * WHERE { ?s ?p ?o }" })).unwrap())
         .send()
         .await
         .unwrap();
-    assert_eq!(sq_refused.status(), 403);
+    assert_eq!(sq_refused.status(), 409);
     assert_eq!(resp_json(sq_refused).await["code"], "read-replica");
 
     // R2: Write commit 3 on primary and query replica with minCommit=3 (waits & sees new data!).
@@ -801,7 +838,10 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
     assert!(add_live_pref.status().is_success());
 
     let put_sq = client
-        .put(format!("{}/$/queries/ds/count_all", primary.url))
+        .put(format!(
+            "{}/api/v1/datasets/ds/stored-queries/count_all",
+            primary.url
+        ))
         .header("content-type", "application/json")
         .body(
             serde_json::to_vec(&json!({
@@ -822,14 +862,20 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
     loop {
         let pr = resp_json(
             client
-                .get(format!("{}/$/prefixes/ds", replica.url))
+                .get(format!(
+                    "{}/api/v1/datasets/ds/settings/prefixes",
+                    replica.url
+                ))
                 .send()
                 .await
                 .unwrap(),
         )
         .await;
         let sq_run = client
-            .get(format!("{}/ds/queries/count_all", replica.url))
+            .get(format!(
+                "{}/api/v1/datasets/ds/stored-queries/count_all/run",
+                replica.url
+            ))
             .header("accept", "application/sparql-results+json")
             .send()
             .await
@@ -864,7 +910,10 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
     );
     assert!(
         client
-            .delete(format!("{}/$/queries/ds/count_all", primary.url))
+            .delete(format!(
+                "{}/api/v1/datasets/ds/stored-queries/count_all",
+                primary.url
+            ))
             .send()
             .await
             .unwrap()
@@ -875,14 +924,20 @@ async fn r1_to_r4_and_r14a_bootstrap_stream_min_commit_fencing_and_settings_sync
     loop {
         let pr = resp_json(
             client
-                .get(format!("{}/$/prefixes/ds", replica.url))
+                .get(format!(
+                    "{}/api/v1/datasets/ds/settings/prefixes",
+                    replica.url
+                ))
                 .send()
                 .await
                 .unwrap(),
         )
         .await;
         let sq_run = client
-            .get(format!("{}/ds/queries/count_all", replica.url))
+            .get(format!(
+                "{}/api/v1/datasets/ds/stored-queries/count_all/run",
+                replica.url
+            ))
             .send()
             .await
             .unwrap();
@@ -1298,7 +1353,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
         .is_success()
     );
 
-    // Demote old primary -> refuses writes with 403 demoted.
+    // Demote old primary -> refuses writes with 409 demoted.
     let dem = client
         .post(format!(
             "{}/api/v1/datasets/ds/replication/demote",
@@ -1315,7 +1370,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
         "INSERT DATA { <http://example.org/x> <http://example.org/p> \"x\" }",
     )
     .await;
-    assert_eq!(w_dem.status(), 403);
+    assert_eq!(w_dem.status(), 409);
     assert_eq!(resp_json(w_dem).await["code"], "demoted");
 
     // Promote r1 at seq 1 -> new datasetId, forkedFrom { id: orig_id, seq: 1 }, accepts writes.
@@ -1418,9 +1473,9 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // R10: Diverged replica returns 503 on `/$/ready/ds`, increments diverged metric, and keeps serving reads!
+    // R10: Diverged replica returns 503 on `/api/v1/datasets/ds/ready`, increments diverged metric, and keeps serving reads!
     let ready_div = client
-        .get(format!("{}/$/ready/ds", primary.url))
+        .get(format!("{}/api/v1/datasets/ds/ready", primary.url))
         .send()
         .await
         .unwrap();
@@ -1459,7 +1514,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
         .unwrap();
     assert_eq!(reseed.status(), 200);
     let ready_ok = client
-        .get(format!("{}/$/ready/ds", primary.url))
+        .get(format!("{}/api/v1/datasets/ds/ready", primary.url))
         .send()
         .await
         .unwrap();
@@ -1647,7 +1702,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
 
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r.url))
             .send()
             .await
             .unwrap()
@@ -1667,7 +1722,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     assert_eq!(snap.primary_head, None);
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r.url))
             .send()
             .await
             .unwrap()
@@ -1681,7 +1736,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     assert_eq!(snap_60.state, "following");
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r.url))
             .send()
             .await
             .unwrap()
@@ -1695,7 +1750,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     assert_eq!(snap_65.primary_head, None);
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r.url))
             .send()
             .await
             .unwrap()
@@ -1704,7 +1759,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     );
 
     // Live disconnect proof (P2-8 / R16): restore live following with 1s max_contact_age,
-    // stop the real primary, and verify `/$/ready/ds`, `/api/v1/datasets/ds/replication`, and `/$/metrics`
+    // stop the real primary, and verify `/api/v1/datasets/ds/ready`, `/api/v1/datasets/ds/replication`, and `/$/metrics`
     // transition to disconnected organically without manual timestamp edits!
     fh.spec.write().max_contact_age_seconds = Some(1);
     *fh.paused.lock() = false;
@@ -1713,7 +1768,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     fh.wake.notify_one();
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r.url))
             .send()
             .await
             .unwrap()
@@ -1726,7 +1781,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
         let ready = client
-            .get(format!("{}/$/ready/ds", r.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r.url))
             .send()
             .await
             .unwrap();
@@ -1759,7 +1814,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "live disconnect did not drain /$/ready/ds to 503 within 6s"
+            "live disconnect did not drain /api/v1/datasets/ds/ready to 503 within 6s"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2365,6 +2420,8 @@ async fn p1_8_persisted_promoted_and_demoted_roles_honored_on_restart_and_sighup
         assert!(r2.st.replication.follower("ds").is_none());
         // SIGHUP reload must ALSO keep it Primary!
         r2.st.replication.reload_on_sighup(&r2.st).await;
+        // The scenario reloads an empty roster. Restore the test transport's peer.
+        install_peer(&r2.st);
         assert!(r2.st.replication.follower("ds").is_none());
         let w = sparql_update(
             &client,
@@ -2407,7 +2464,7 @@ async fn p1_8_persisted_promoted_and_demoted_roles_honored_on_restart_and_sighup
         "INSERT DATA { <http://example.org/s3> <http://example.org/p> \"bad\" }",
     )
     .await;
-    assert_eq!(w_dem.status(), 403);
+    assert_eq!(w_dem.status(), 409);
     assert_eq!(resp_json(w_dem).await["code"], "demoted");
 }
 
@@ -2799,7 +2856,7 @@ async fn r9_f05_backup_bootstrap_verifies_identity_and_streams_suffix() {
 
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p_url = format!("http://{}", tcp.local_addr().unwrap());
-    let app = crate::router(p_st.clone());
+    let app = peer_router(p_st.clone());
     let p_handle = tokio::spawn(async move {
         let _ = axum::serve(
             tcp,
@@ -2916,7 +2973,7 @@ async fn r9_f05_backup_bootstrap_verifies_identity_and_streams_suffix() {
     let r1_st = Arc::new(r1_st);
     let r1_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let r1_url = format!("http://{}", r1_tcp.local_addr().unwrap());
-    let r1_app = crate::router(r1_st.clone());
+    let r1_app = peer_router(r1_st.clone());
     let r1_handle = tokio::spawn(async move {
         let _ = axum::serve(
             r1_tcp,
@@ -2971,7 +3028,7 @@ async fn r9_f05_backup_bootstrap_verifies_identity_and_streams_suffix() {
     let r2_st = Arc::new(r2_st);
     let r2_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let r2_url = format!("http://{}", r2_tcp.local_addr().unwrap());
-    let r2_app = crate::router(r2_st.clone());
+    let r2_app = peer_router(r2_st.clone());
     let r2_handle = tokio::spawn(async move {
         let _ = axum::serve(
             r2_tcp,
@@ -4378,7 +4435,7 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
         );
         assert_eq!(
             client
-                .get(format!("{}/$/ready/ds", replica.url))
+                .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
                 .send()
                 .await
                 .unwrap()
@@ -4608,7 +4665,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     let contact_before = *fh.last_contact_boottime_ms.lock();
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -4644,7 +4701,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     assert!(st_mid["lagMs"].is_u64());
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -4703,7 +4760,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     assert_eq!(st_after["state"], "following");
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -4716,7 +4773,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
 
 /// P2-3: `POST /{ds}` with `application/x-www-form-urlencoded` classifies `update=` vs `query=`
 /// AFTER decoding the form body: primary form updates never wait on `minCommit`, form queries
-/// enforce `minCommit`, and replica form updates are fenced with `403 read-replica`.
+/// enforce `minCommit`, and replica form updates are fenced with `409 read-replica`.
 #[tokio::test]
 async fn p2_3_form_encoded_post_classifies_update_vs_query_after_decoding() {
     let p_dir = TempDir::new().unwrap();
@@ -4794,7 +4851,7 @@ async fn p2_3_form_encoded_post_classifies_update_vs_query_after_decoding() {
     let q_body = resp_json(q_resp).await;
     assert_eq!(q_body["code"], "commit-not-visible");
 
-    // 3. Replica form-encoded SPARQL UPDATE MUST be fenced with `403 read-replica`.
+    // 3. Replica form-encoded SPARQL UPDATE MUST be fenced with `409 read-replica`.
     let rep_upd = client
         .post(format!("{}/ds", replica.url))
         .header("content-type", "application/x-www-form-urlencoded")
@@ -4802,13 +4859,13 @@ async fn p2_3_form_encoded_post_classifies_update_vs_query_after_decoding() {
         .send()
         .await
         .unwrap();
-    assert_eq!(rep_upd.status(), 403);
+    assert_eq!(rep_upd.status(), 409);
     let rep_body = resp_json(rep_upd).await;
     assert_eq!(rep_body["code"], "read-replica");
 }
 
 /// P2-6 / R1: 1,000-commit compacted fixture with full bootstrap equivalence (dump,
-/// `GET /$/commits/ds?limit=50` modulo `generation`, and `Sparkles-Dataset-Id`).
+/// `GET /api/v1/datasets/ds/commits?limit=50` modulo `generation`, and `Sparkles-Dataset-Id`).
 #[tokio::test]
 async fn r1_thousand_commit_compacted_bootstrap_equivalence() {
     let p_dir = TempDir::new().unwrap();
@@ -4856,7 +4913,7 @@ async fn r1_thousand_commit_compacted_bootstrap_equivalence() {
 
     // Ready endpoint returns 200.
     let ready = client
-        .get(format!("{}/$/ready/ds", replica.url))
+        .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
         .send()
         .await
         .unwrap();
@@ -4884,10 +4941,13 @@ async fn r1_thousand_commit_compacted_bootstrap_equivalence() {
     assert_eq!(p_dump.len(), 1_000);
     assert_eq!(r_dump, p_dump);
 
-    // `GET /$/commits/ds?limit=50` matches on both except `generation`.
+    // `GET /api/v1/datasets/ds/commits?limit=50` matches on both except `generation`.
     let mut p_commits = resp_json(
         client
-            .get(format!("{}/$/commits/ds?limit=50", primary.url))
+            .get(format!(
+                "{}/api/v1/datasets/ds/commits?limit=50",
+                primary.url
+            ))
             .send()
             .await
             .unwrap(),
@@ -4895,7 +4955,10 @@ async fn r1_thousand_commit_compacted_bootstrap_equivalence() {
     .await;
     let mut r_commits = resp_json(
         client
-            .get(format!("{}/$/commits/ds?limit=50", replica.url))
+            .get(format!(
+                "{}/api/v1/datasets/ds/commits?limit=50",
+                replica.url
+            ))
             .send()
             .await
             .unwrap(),
@@ -5750,7 +5813,7 @@ async fn r6_independent_compaction_policies_match_historical_snapshots() {
 
 /// P2-2 / R16: With `P` taking real sustained writes while `R` is paused (zero manual
 /// `note_contact` injection), `R`'s paused loop observes real `primaryHead`, `lagCommits`,
-/// `lagMs`, `/$/ready/ds` (`503`), and Prometheus `sparkles_replication_lag_commits` /
+/// `lagMs`, `/api/v1/datasets/ds/ready` (`503`), and Prometheus `sparkles_replication_lag_commits` /
 /// `sparkles_replication_lag_seconds`. Resuming triggers real unpaused `max_lag_commits`
 /// `503` while catching up, then drains back to `0` lag and `200` readiness.
 #[tokio::test]
@@ -5801,7 +5864,7 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
     // Caught up -> ready 200 and metric lag == 0.
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -5913,7 +5976,7 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
     // Readiness is 503 while paused, and Prometheus lag gauges match real observed lag.
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -5977,7 +6040,7 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
         .expect_arrived(Duration::from_secs(15), "R16 apply-batch catch-up barrier")
         .await;
 
-    // While unpaused and catching up with real lag > 10, `/$/ready/ds` MUST return 503
+    // While unpaused and catching up with real lag > 10, `/api/v1/datasets/ds/ready` MUST return 503
     // specifically because of the `max_lag_commits` threshold (not because it is paused).
     let replica_ds = replica.st.get("ds").unwrap();
     let (is_ready_mid, reason_mid) = fh.is_ready(
@@ -5994,7 +6057,7 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
     );
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -6010,7 +6073,7 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
     assert_eq!(st_done["lagMs"], 0);
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -6352,7 +6415,7 @@ async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
 }
 
 /// P2-1: A stale same-UUID status probe while paused must NEVER erase previously validated
-/// lag or refresh contact, so resuming into a failing `410` capture path keeps `/$/ready/ds`
+/// lag or refresh contact, so resuming into a failing `410` capture path keeps `/api/v1/datasets/ds/ready`
 /// at `503` instead of turning green.
 #[tokio::test]
 async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_after_resume() {
@@ -6466,7 +6529,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     assert!(lag_since_before.is_some());
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -6516,7 +6579,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     assert!(st_paused["lagMs"].is_u64());
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -6539,7 +6602,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     );
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -6570,7 +6633,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     assert!(st_after["lagMs"].is_u64());
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -7186,7 +7249,7 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
 
 /// P2-1: A live SIGHUP repoint to a promoted primary whose head is behind the old primary's
 /// previously observed head must reset monotonic lag/contact state upon lineage adoption so
-/// the caught-up replica reports `lagCommits == 0`, `lagMs == 0`, and `/$/ready/ds == 200`.
+/// the caught-up replica reports `lagCommits == 0`, `lagMs == 0`, and `/api/v1/datasets/ds/ready == 200`.
 #[tokio::test]
 async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness() {
     let p1_dir = TempDir::new().unwrap();
@@ -7323,7 +7386,7 @@ async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness(
     );
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r2.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r2.url))
             .send()
             .await
             .unwrap()
@@ -7341,6 +7404,8 @@ async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness(
     )
     .unwrap();
     r2.st.replication.reload_on_sighup(&r2.st).await;
+    // The scenario reloads an empty roster. Restore the test transport's peer.
+    install_peer(&r2.st);
 
     // R2 must adopt D2, apply commit 11, clear the old D1 head 50, publish verified contact
     // + `following` state, and become ready (200 OK). Wait for identity + applied commit +
@@ -7379,7 +7444,7 @@ async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness(
     assert_eq!(st_done["state"], "following");
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r2.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r2.url))
             .send()
             .await
             .unwrap()
@@ -7995,7 +8060,7 @@ async fn cascade_history_gone_410_handoff_superseded_returns_503_not_410() {
 
 /// P2-2 (r6): Immediately after `adopt_lineage` publishes a new dataset UUID (even while the
 /// blocking worker is parked before `reset_observations()`, catalog save, and the first
-/// verified poll of the new lineage), `/$/ready/{ds}` must return 503 and `/api/v1/datasets/{ds}/replication`
+/// verified poll of the new lineage), `/api/v1/datasets/{ds}/ready` must return 503 and `/api/v1/datasets/{ds}/replication`
 /// must not expose the previous lineage's verified contact or primaryHead under the new UUID.
 #[tokio::test]
 async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_poll() {
@@ -8078,7 +8143,7 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
     }
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r2.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r2.url))
             .send()
             .await
             .unwrap()
@@ -8130,6 +8195,8 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
     )
     .unwrap();
     r2.st.replication.reload_on_sighup(&r2.st).await;
+    // The scenario reloads an empty roster. Restore the test transport's peer.
+    install_peer(&r2.st);
 
     barrier
         .expect_arrived(Duration::from_secs(15), "after-adopt-lineage hook")
@@ -8141,7 +8208,7 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
         d2_id
     );
     let ready_during = client
-        .get(format!("{}/$/ready/ds", r2.url))
+        .get(format!("{}/api/v1/datasets/ds/ready", r2.url))
         .send()
         .await
         .unwrap();
@@ -8199,7 +8266,7 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
     assert_eq!(st_done["lagMs"], 0);
     assert_eq!(
         client
-            .get(format!("{}/$/ready/ds", r2.url))
+            .get(format!("{}/api/v1/datasets/ds/ready", r2.url))
             .send()
             .await
             .unwrap()
@@ -8211,7 +8278,7 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
 /// P1 regression: managed quiescent (paused and diverged) replicas must refuse `DELETE`
 /// and `rename` with `409 Conflict` while a follower is registered, and succeed cleanly
 /// once the follower is removed (via demote or promote), leaving no stale follower and
-/// keeping `/$/ready` healthy.
+/// keeping `/api/v1/server/ready` healthy.
 #[tokio::test]
 async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_removed() {
     let p_dir = TempDir::new().unwrap();
@@ -8278,7 +8345,7 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
         "deleting a paused replica with a registered follower must return 409 Conflict"
     );
     let ren_paused = client
-        .post(format!("{}/$/datasets/ds/rename", replica.url))
+        .patch(format!("{}/api/v1/datasets/ds", replica.url))
         .header("content-type", "application/json")
         .body(json!({ "name": "ds_renamed" }).to_string())
         .send()
@@ -8298,7 +8365,7 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     // Also refuse renaming another dataset onto a target alias that already has a follower.
     replica.st.create("other", DbType::Persistent).unwrap();
     let ren_onto_follower = client
-        .post(format!("{}/$/datasets/other/rename", replica.url))
+        .patch(format!("{}/api/v1/datasets/other", replica.url))
         .header("content-type", "application/json")
         .body(json!({ "name": "ds" }).to_string())
         .send()
@@ -8332,7 +8399,7 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
         "deleting a diverged replica with a registered follower must return 409 Conflict"
     );
     let ren_diverged = client
-        .post(format!("{}/$/datasets/ds/rename", replica.url))
+        .patch(format!("{}/api/v1/datasets/ds", replica.url))
         .header("content-type", "application/json")
         .body(json!({ "name": "ds_renamed" }).to_string())
         .send()
@@ -8361,7 +8428,7 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     assert!(replica.st.replication.follower("ds").is_none());
 
     let ren_ok = client
-        .post(format!("{}/$/datasets/ds/rename", replica.url))
+        .patch(format!("{}/api/v1/datasets/ds", replica.url))
         .header("content-type", "application/json")
         .body(json!({ "name": "ds_renamed" }).to_string())
         .send()
@@ -8380,7 +8447,7 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     assert!(replica.st.replication.follower("ds_renamed").is_none());
     assert_eq!(
         client
-            .get(format!("{}/$/ready", replica.url))
+            .get(format!("{}/api/v1/server/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -8400,7 +8467,7 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     ));
     assert_eq!(
         client
-            .get(format!("{}/$/ready", replica.url))
+            .get(format!("{}/api/v1/server/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -8408,7 +8475,7 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
         200
     );
 
-    // 4. Promote removes the follower on `ds_p`; delete then succeeds and `/$/ready` stays 200.
+    // 4. Promote removes the follower on `ds_p`; delete then succeeds and `/api/v1/server/ready` stays 200.
     assert_eq!(
         client
             .post(format!(
@@ -8455,7 +8522,7 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     assert!(replica.st.replication.follower("ds_p").is_none());
     assert_eq!(
         client
-            .get(format!("{}/$/ready", replica.url))
+            .get(format!("{}/api/v1/server/ready", replica.url))
             .send()
             .await
             .unwrap()
@@ -8973,7 +9040,7 @@ async fn follow_rejects_invalid_and_dollar_prefixed_aliases_before_registering()
 }
 
 /// P1 regression: with a 1-thread Tokio blocking pool, concurrent `DELETE /$/datasets/{ds}`
-/// and `POST /$/datasets/{ds}/rename` requests arriving while a replication role transition
+/// and `POST /api/v1/datasets/{ds}` requests arriving while a replication role transition
 /// (`promote` with catch-up wait) holds the dataset's role lock and still needs to dispatch
 /// blocking work must return `409 Conflict` immediately rather than exhausting the blocking
 /// pool and deadlocking the role transition. Direct contended calls on a `current_thread`
@@ -9080,12 +9147,12 @@ fn catalog_delete_and_rename_do_not_exhaust_blocking_pool_during_role_transition
             .delete(format!("{}/$/datasets/ds", replica.url))
             .send();
         let ren_src_fut = client
-            .post(format!("{}/$/datasets/ds/rename", replica.url))
+            .patch(format!("{}/api/v1/datasets/ds", replica.url))
             .header("content-type", "application/json")
             .body(json!({ "name": "ds_renamed" }).to_string())
             .send();
         let ren_dst_fut = client
-            .post(format!("{}/$/datasets/other/rename", replica.url))
+            .patch(format!("{}/api/v1/datasets/other", replica.url))
             .header("content-type", "application/json")
             .body(json!({ "name": "ds" }).to_string())
             .send();
@@ -9099,8 +9166,8 @@ fn catalog_delete_and_rename_do_not_exhaust_blocking_pool_during_role_transition
 
         for (label, resp) in [
             ("DELETE /$/datasets/ds", del_resp.unwrap()),
-            ("POST /$/datasets/ds/rename", ren_src_resp.unwrap()),
-            ("POST /$/datasets/other/rename -> ds", ren_dst_resp.unwrap()),
+            ("POST /api/v1/datasets/ds", ren_src_resp.unwrap()),
+            ("POST /api/v1/datasets/other -> ds", ren_dst_resp.unwrap()),
         ] {
             let status = resp.status();
             let body = resp.text().await.unwrap();

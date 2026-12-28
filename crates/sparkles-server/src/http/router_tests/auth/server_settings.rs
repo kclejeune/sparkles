@@ -88,7 +88,7 @@ async fn a11_a12_server_admins_change_models_and_keys() {
         let r = call(
             &s.app,
             "POST",
-            "/wiki/ask",
+            "/api/v1/datasets/wiki/ai/asks",
             &[
                 ("authorization", &carol),
                 ("content-type", "application/json"),
@@ -110,7 +110,7 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     for uri in [
         "/api/v1/server/secrets",
         "/api/v1/server/settings/models",
-        "/$/models",
+        "/api/v1/server/models",
         "/api/v1/server/settings",
     ] {
         let r = get_as(&s.app, uri, Some(&alice)).await;

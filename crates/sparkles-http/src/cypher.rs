@@ -1,5 +1,5 @@
-//! Read-only openCypher (F01): `GET` and `POST /{ds}/cypher` run one query, and
-//! `/$/cypher/{ds}` holds the dataset's settings (`cypher.json`). A query runs with the
+//! Read-only openCypher (F01): `GET` and `POST /api/v1/datasets/{ds}/cypher` run one query, and
+//! `/api/v1/datasets/{ds}/settings/cypher` holds the dataset's settings (`cypher.json`). A query runs with the
 //! options `/{ds}/sparql` would build for the caller, so graph views, protections of
 //! triples and budgets apply to the names it resolves, its rows and the properties of
 //! the nodes it returns.
@@ -27,8 +27,11 @@ use std::time::Instant;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/{ds}/cypher", get(run).post(run))
-        .route("/$/cypher/{ds}", get(get_settings).put(put_settings))
+        .route("/api/v1/datasets/{ds}/cypher", get(run).post(run))
+        .route(
+            "/api/v1/datasets/{ds}/settings/cypher",
+            get(get_settings).put(put_settings),
+        )
 }
 
 /// The request parameters a JSON body may hold beside the query and its parameters.
@@ -214,7 +217,7 @@ fn options(st: &AppState, params: &Params) -> ApiResult<Options> {
     })
 }
 
-/// `GET` or `POST /{ds}/cypher`.
+/// `GET` or `POST /api/v1/datasets/{ds}/cypher`.
 async fn run(
     st: St,
     Path(ds_name): Path<String>,
@@ -383,13 +386,13 @@ fn settings_json(ds: &sparkles_runtime::state::Dataset) -> J {
     serde_json::to_value(&*ds.dataset.cypher().settings()).unwrap_or_default()
 }
 
-/// `GET /$/cypher/{ds}`: the settings in effect.
+/// `GET /api/v1/datasets/{ds}/settings/cypher`: the settings in effect.
 async fn get_settings(st: St, Path(ds_name): Path<String>) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &ds_name)?;
     Ok(Json(settings_json(&ds)))
 }
 
-/// `PUT /$/cypher/{ds}`: replace the settings. A member the body leaves out takes its
+/// `PUT /api/v1/datasets/{ds}/settings/cypher`: replace the settings. A member the body leaves out takes its
 /// default.
 async fn put_settings(
     st: St,
@@ -397,7 +400,7 @@ async fn put_settings(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let settings: Settings =

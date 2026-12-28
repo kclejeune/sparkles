@@ -69,13 +69,17 @@ async fn rdfs_setting_answers_queries_and_persists() {
         )])
         .unwrap();
     let app = crate::router(st.clone());
-    let (s, j) = call(&app, get("/$/rdfs/d")).await;
+    let (s, j) = call(&app, get("/api/v1/datasets/d/settings/rdfs")).await;
     assert_eq!((s, &j["enabled"]), (StatusCode::OK, &J::Bool(false)));
     let (_, j) = call(&app, get(ANIMALS)).await;
     assert_eq!(rows(&j), 0);
 
     // an uploaded schema
-    let (s, j) = call(&app, put("/$/rdfs/d", "text/turtle", SCHEMA)).await;
+    let (s, j) = call(
+        &app,
+        put("/api/v1/datasets/d/settings/rdfs", "text/turtle", SCHEMA),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["source"], "upload");
     assert_eq!(j["schema"]["classesWithSuperclasses"], 1);
@@ -100,7 +104,7 @@ async fn rdfs_setting_answers_queries_and_persists() {
     let (s, j) = call(
         &app,
         put(
-            "/$/rdfs/d",
+            "/api/v1/datasets/d/settings/rdfs",
             "application/json",
             r#"{"graph": "http://ex.org/schema"}"#,
         ),
@@ -124,13 +128,23 @@ async fn rdfs_setting_answers_queries_and_persists() {
     // errors, then removal
     let (s, _) = call(
         &app,
-        put("/$/rdfs/d", "application/json", r#"{"graph": 1}"#),
+        put(
+            "/api/v1/datasets/d/settings/rdfs",
+            "application/json",
+            r#"{"graph": 1}"#,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _) = call(&app, put("/$/rdfs/d", "text/x-unknown", "x")).await;
+    let (s, _) = call(
+        &app,
+        put("/api/v1/datasets/d/settings/rdfs", "text/x-unknown", "x"),
+    )
+    .await;
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    let req = Request::delete("/$/rdfs/d").body(Body::empty()).unwrap();
+    let req = Request::delete("/api/v1/datasets/d/settings/rdfs")
+        .body(Body::empty())
+        .unwrap();
     let (s, j) = call(&app, req).await;
     assert_eq!((s, &j["enabled"]), (StatusCode::OK, &J::Bool(false)));
     let (_, j) = call(&app, get(ANIMALS)).await;

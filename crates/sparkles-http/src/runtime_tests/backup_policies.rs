@@ -458,7 +458,9 @@ fn nightly() -> J {
 #[tokio::test]
 async fn policies_are_created_shown_changed_and_removed() {
     let s = setup("2026-09-30T12:05:00Z");
-    let (st, j) = s.call("POST", "/$/backup-policies", Some(nightly())).await;
+    let (st, j) = s
+        .call("POST", "/api/v1/server/backups/policies", Some(nightly()))
+        .await;
     assert_eq!(st, StatusCode::CREATED, "{j}");
     assert_eq!(j["name"], "nightly");
     assert_eq!(j["source"], "api");
@@ -474,10 +476,12 @@ async fn policies_are_created_shown_changed_and_removed() {
     assert_eq!(saved[0].retention.min_count, 7);
     assert!(s.backup_dir().join("policy-state.json").exists());
 
-    let (st, j) = s.call("GET", "/$/backup-policies", None).await;
+    let (st, j) = s.call("GET", "/api/v1/server/backups/policies", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(j["policies"][0]["name"], "nightly");
-    let (st, j) = s.call("GET", "/$/backup-policies/nightly", None).await;
+    let (st, j) = s
+        .call("GET", "/api/v1/server/backups/policies/nightly", None)
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(j["retention"]["maxCount"], 60);
 
@@ -487,7 +491,11 @@ async fn policies_are_created_shown_changed_and_removed() {
     changed["schedule"] = "every 6h".into();
     changed["enabled"] = false.into();
     let (st, j) = s
-        .call("PUT", "/$/backup-policies/nightly", Some(changed.clone()))
+        .call(
+            "PUT",
+            "/api/v1/server/backups/policies/nightly",
+            Some(changed.clone()),
+        )
         .await;
     assert_eq!(st, StatusCode::OK, "{j}");
     assert_eq!(j["schedule"], "every 6h");
@@ -495,7 +503,11 @@ async fn policies_are_created_shown_changed_and_removed() {
     assert_eq!(j["state"]["lastScheduledFor"], "2026-09-30T12:00:00.000Z");
     changed["name"] = "other".into();
     let (st, j) = s
-        .call("PUT", "/$/backup-policies/nightly", Some(changed))
+        .call(
+            "PUT",
+            "/api/v1/server/backups/policies/nightly",
+            Some(changed),
+        )
         .await;
     assert_eq!(
         (st, j["code"].as_str()),
@@ -506,20 +518,24 @@ async fn policies_are_created_shown_changed_and_removed() {
         "every 6h"
     );
 
-    let (st, _) = s.call("DELETE", "/$/backup-policies/nightly", None).await;
+    let (st, _) = s
+        .call("DELETE", "/api/v1/server/backups/policies/nightly", None)
+        .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
-    let (st, j) = s.call("GET", "/$/backup-policies/nightly", None).await;
+    let (st, j) = s
+        .call("GET", "/api/v1/server/backups/policies/nightly", None)
+        .await;
     assert_eq!(
         (st, j["code"].as_str()),
         (StatusCode::NOT_FOUND, Some("no-such-policy"))
     );
     assert!(read_api_policies(&s.backup_dir()).unwrap().is_empty());
     for (m, path) in [
-        ("PUT", "/$/backup-policies/nope"),
-        ("DELETE", "/$/backup-policies/nope"),
-        ("POST", "/$/backup-policies/nope/run"),
-        ("POST", "/$/backup-policies/nope/retention"),
-        ("GET", "/$/backup-policies/nope/runs"),
+        ("PUT", "/api/v1/server/backups/policies/nope"),
+        ("DELETE", "/api/v1/server/backups/policies/nope"),
+        ("POST", "/api/v1/server/backups/policies/nope/run"),
+        ("POST", "/api/v1/server/backups/policies/nope/retention"),
+        ("GET", "/api/v1/server/backups/policies/nope/runs"),
     ] {
         let (st, j) = s.call(m, path, Some(nightly())).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{m} {path}");
@@ -602,12 +618,18 @@ async fn bad_policies_are_refused() {
         for (k, v) in patch.as_object().unwrap() {
             p[k] = v.clone();
         }
-        let (st, j) = s.call("POST", "/$/backup-policies", Some(p.clone())).await;
+        let (st, j) = s
+            .call("POST", "/api/v1/server/backups/policies", Some(p.clone()))
+            .await;
         assert_eq!((st, j["code"].as_str()), (status, Some(code)), "{p}: {j}");
     }
-    let (st, _) = s.call("POST", "/$/backup-policies", Some(nightly())).await;
+    let (st, _) = s
+        .call("POST", "/api/v1/server/backups/policies", Some(nightly()))
+        .await;
     assert_eq!(st, StatusCode::CREATED);
-    let (st, j) = s.call("POST", "/$/backup-policies", Some(nightly())).await;
+    let (st, j) = s
+        .call("POST", "/api/v1/server/backups/policies", Some(nightly()))
+        .await;
     assert_eq!(
         (st, j["code"].as_str()),
         (StatusCode::CONFLICT, Some("policy-exists"))
@@ -627,20 +649,26 @@ async fn a_dataset_rename_rewrites_exact_policy_names_and_respects_the_config_fi
     glob["name"] = "globbed".into();
     glob["datasets"] = json!(["wi*"]);
     for p in [exact, glob] {
-        let (st, j) = s.call("POST", "/$/backup-policies", Some(p)).await;
+        let (st, j) = s
+            .call("POST", "/api/v1/server/backups/policies", Some(p))
+            .await;
         assert_eq!(st, StatusCode::CREATED, "{j}");
     }
     let (st, j) = s
         .call(
-            "POST",
-            "/$/datasets/wiki/rename",
+            "PATCH",
+            "/api/v1/datasets/wiki",
             Some(json!({"name": "docs"})),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{j}");
-    let (_, j) = s.call("GET", "/$/backup-policies/nightly", None).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/server/backups/policies/nightly", None)
+        .await;
     assert_eq!(j["datasets"], json!(["docs", "other"]));
-    let (_, j) = s.call("GET", "/$/backup-policies/globbed", None).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/server/backups/policies/globbed", None)
+        .await;
     assert_eq!(j["datasets"], json!(["wi*"]));
     let saved = read_api_policies(&s.backup_dir()).unwrap();
     assert_eq!(saved[1].datasets, ["docs", "other"]);
@@ -657,8 +685,8 @@ async fn a_dataset_rename_rewrites_exact_policy_names_and_respects_the_config_fi
     );
     let (st, j) = s
         .call(
-            "POST",
-            "/$/datasets/docs/rename",
+            "PATCH",
+            "/api/v1/datasets/docs",
             Some(json!({"name": "wiki"})),
         )
         .await;
@@ -678,22 +706,28 @@ async fn config_file_policies_are_read_only() {
             source: ConfigSource::Config,
         },
     );
-    let (st, j) = s.call("GET", "/$/backup-policies/nightly", None).await;
+    let (st, j) = s
+        .call("GET", "/api/v1/server/backups/policies/nightly", None)
+        .await;
     assert_eq!((st, j["source"].as_str()), (StatusCode::OK, Some("config")));
     for m in ["PUT", "DELETE"] {
         let (st, j) = s
-            .call(m, "/$/backup-policies/nightly", Some(nightly()))
+            .call(
+                m,
+                "/api/v1/server/backups/policies/nightly",
+                Some(nightly()),
+            )
             .await;
         assert_eq!(
             (st, j["code"].as_str()),
-            (StatusCode::CONFLICT, Some("read-only-config")),
+            (StatusCode::CONFLICT, Some("locked-by-config")),
             "{m}"
         );
     }
     // and never written to policies.json
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(json!({"name": "hourly", "repository": "local", "schedule": "0 * * * *"})),
     )
     .await;
@@ -707,7 +741,9 @@ async fn config_file_policies_are_read_only() {
 #[tokio::test]
 async fn read_only_servers_refuse_policy_changes() {
     let s = setup_with("2026-09-30T12:05:00Z", tempfile::tempdir().unwrap(), true);
-    let (st, j) = s.call("POST", "/$/backup-policies", Some(nightly())).await;
+    let (st, j) = s
+        .call("POST", "/api/v1/server/backups/policies", Some(nightly()))
+        .await;
     assert_eq!(
         (st, j["code"].as_str()),
         (StatusCode::CONFLICT, Some("server-read-only"))
@@ -716,7 +752,7 @@ async fn read_only_servers_refuse_policy_changes() {
     let (st, _) = s
         .call(
             "POST",
-            "/$/backup-policies/preview",
+            "/api/v1/server/backups/policies/preview",
             Some(json!({"schedule": "every 6h"})),
         )
         .await;
@@ -730,7 +766,7 @@ async fn preview() {
     let (st, j) = s
         .call(
             "POST",
-            "/$/backup-policies/preview",
+            "/api/v1/server/backups/policies/preview",
             Some(json!({"schedule": "30 2 * * *", "timezone": "Europe/Berlin", "count": 3,
                         "nameTemplate": "{policy}-{dataset}-{date:%Y%m%d-%H%M}", "dataset": "foaf"})),
         )
@@ -750,7 +786,7 @@ async fn preview() {
     let (_, j) = s
         .call(
             "POST",
-            "/$/backup-policies/preview",
+            "/api/v1/server/backups/policies/preview",
             Some(json!({"schedule": "30 2 * * *", "timezone": "Europe/Berlin", "count": 2})),
         )
         .await;
@@ -763,7 +799,7 @@ async fn preview() {
     let (_, j) = s
         .call(
             "POST",
-            "/$/backup-policies/preview",
+            "/api/v1/server/backups/policies/preview",
             Some(json!({"schedule": "every 6h", "timezone": "America/New_York"})),
         )
         .await;
@@ -788,7 +824,11 @@ async fn preview() {
         (json!({"timezone": "UTC"}), "invalid-request"),
     ] {
         let (st, j) = s
-            .call("POST", "/$/backup-policies/preview", Some(body.clone()))
+            .call(
+                "POST",
+                "/api/v1/server/backups/policies/preview",
+                Some(body.clone()),
+            )
             .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(j["code"], code, "{body}: {j}");
@@ -803,7 +843,7 @@ async fn scheduled_and_manual_runs() {
     let (st, j) = s
         .call(
             "POST",
-            "/$/backup-policies",
+            "/api/v1/server/backups/policies",
             Some(json!({"name": "p", "repository": "local", "schedule": "*/10 * * * *"})),
         )
         .await;
@@ -857,7 +897,9 @@ async fn scheduled_and_manual_runs() {
     assert!(s.b().policies.running_task("p").is_none());
 
     s.clock.set("2026-09-30T12:12:00Z");
-    let (st, task) = s.call("POST", "/$/backup-policies/p/run", None).await;
+    let (st, task) = s
+        .call("POST", "/api/v1/server/backups/policies/p/run", None)
+        .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{task}");
     assert_eq!(task["kind"], "backup-policy");
     assert_eq!(task["cancellable"], true);
@@ -871,17 +913,25 @@ async fn scheduled_and_manual_runs() {
             .names()
             .contains(&"p-ds-20260930t121200z".to_string())
     );
-    let (_, j) = s.call("GET", "/$/backup-policies/p", None).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/server/backups/policies/p", None)
+        .await;
     assert_eq!(j["state"]["nextRun"], "2026-09-30T12:20:00.000Z");
     assert_eq!(j["state"]["lastScheduledFor"], "2026-09-30T12:10:00.000Z");
     assert_eq!(j["state"]["lastRun"]["trigger"], "manual");
     assert_eq!(j["state"]["lastSuccess"], "2026-09-30T12:12:00.000Z");
     let (_, j) = s
-        .call("GET", "/$/backup-policies/p/runs?limit=1", None)
+        .call(
+            "GET",
+            "/api/v1/server/backups/policies/p/runs?limit=1",
+            None,
+        )
         .await;
     assert_eq!(j["runs"].as_array().unwrap().len(), 1);
     assert_eq!(j["runs"][0]["trigger"], "manual");
-    let (_, j) = s.call("GET", "/$/backup-policies/p/runs", None).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/server/backups/policies/p/runs", None)
+        .await;
     assert_eq!(j["runs"][1]["trigger"], "schedule");
 }
 
@@ -999,19 +1049,25 @@ async fn overlapping_runs_are_skipped() {
     let s = setup("2026-09-30T12:05:00Z");
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(json!({"name": "p", "repository": "local", "schedule": "*/10 * * * *"})),
     )
     .await;
     *s.fake.hold.lock() = true;
-    let (st, task) = s.call("POST", "/$/backup-policies/p/run", None).await;
+    let (st, task) = s
+        .call("POST", "/api/v1/server/backups/policies/p/run", None)
+        .await;
     assert_eq!(st, StatusCode::ACCEPTED);
     let id = task["id"].as_str().unwrap().to_string();
-    let (st, j) = s.call("POST", "/$/backup-policies/p/run", None).await;
+    let (st, j) = s
+        .call("POST", "/api/v1/server/backups/policies/p/run", None)
+        .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(j["code"], "policy-running");
     assert_eq!(j["task"], id.as_str());
-    let (_, j) = s.call("GET", "/$/backup-policies/p", None).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/server/backups/policies/p", None)
+        .await;
     assert_eq!(j["state"]["runningTask"], id.as_str());
     // the 12:10 instant comes while it runs
     s.clock.set("2026-09-30T12:10:00Z");
@@ -1028,7 +1084,9 @@ async fn overlapping_runs_are_skipped() {
     let task = s.wait(&id);
     assert_eq!(task.state, "done");
     assert_eq!(s.runs("p").len(), 2);
-    let (_, j) = s.call("GET", "/$/backup-policies/p", None).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/server/backups/policies/p", None)
+        .await;
     assert!(j["state"]["runningTask"].is_null());
     // skipped runs do not count as failures
     assert_eq!(j["state"]["consecutiveFailures"], 0);
@@ -1042,7 +1100,7 @@ async fn runs_beyond_the_task_queue_are_refused_or_skipped() {
     let s = setup("2026-09-30T12:05:00Z");
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(json!({"name": "p", "repository": "local", "schedule": "*/10 * * * *"})),
     )
     .await;
@@ -1050,7 +1108,9 @@ async fn runs_beyond_the_task_queue_are_refused_or_skipped() {
     let held: Vec<_> = (0..b.max_tasks * (1 + sparkles_runtime::backup::QUEUE_PER_SLOT))
         .map(|_| b.admit().unwrap())
         .collect();
-    let (st, j) = s.call("POST", "/$/backup-policies/p/run", None).await;
+    let (st, j) = s
+        .call("POST", "/api/v1/server/backups/policies/p/run", None)
+        .await;
     assert_eq!(
         (st, j["code"].as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("too-many-tasks")),
@@ -1097,7 +1157,9 @@ async fn read_only_servers_run_no_policies() {
             source: ConfigSource::Config,
         },
     );
-    let (st, j) = s.call("POST", "/$/backup-policies/p/run", None).await;
+    let (st, j) = s
+        .call("POST", "/api/v1/server/backups/policies/p/run", None)
+        .await;
     assert_eq!(
         (st, j["code"].as_str()),
         (StatusCode::CONFLICT, Some("server-read-only")),
@@ -1118,7 +1180,7 @@ async fn retention_route() {
     let s = setup("2026-09-30T12:00:00Z");
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(
             json!({"name": "p", "repository": "local", "schedule": "0 3 * * *",
                     "retention": {"minCount": 2, "maxCount": 3, "expireAfter": "2d"}}),
@@ -1152,7 +1214,11 @@ async fn retention_route() {
             .collect()
     };
     let (st, j) = s
-        .call("POST", "/$/backup-policies/p/retention?dryRun=true", None)
+        .call(
+            "POST",
+            "/api/v1/server/backups/policies/p/retention?dryRun=true",
+            None,
+        )
         .await;
     assert_eq!(st, StatusCode::OK, "{j}");
     assert_eq!(j["dryRun"], true);
@@ -1162,13 +1228,17 @@ async fn retention_route() {
     assert_eq!(s.fake.names().len(), 6);
     // a backup a restore uses is kept this time
     s.fake.busy.lock().insert("d5".into());
-    let (st, j) = s.call("POST", "/$/backup-policies/p/retention", None).await;
+    let (st, j) = s
+        .call("POST", "/api/v1/server/backups/policies/p/retention", None)
+        .await;
     assert_eq!(st, StatusCode::OK, "{j}");
     assert_eq!(j["dryRun"], false);
     assert_eq!(names(&j["delete"]), ["d3", "d4"]);
     assert_eq!(s.fake.names(), ["d0.5", "d1", "d5", "manual"]);
     s.fake.busy.lock().clear();
-    let (_, j) = s.call("POST", "/$/backup-policies/p/retention", None).await;
+    let (_, j) = s
+        .call("POST", "/api/v1/server/backups/policies/p/retention", None)
+        .await;
     assert_eq!(names(&j["delete"]), ["d5"]);
     assert_eq!(s.fake.names(), ["d0.5", "d1", "manual"]);
 }
@@ -1178,7 +1248,7 @@ async fn runs_apply_retention_and_collect_once_a_day() {
     let s = setup("2026-09-30T12:00:00Z");
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(
             json!({"name": "p", "repository": "local", "schedule": "0 3 * * *",
                     "datasets": ["d*"], "retention": {"minCount": 1, "maxCount": 1},
@@ -1226,7 +1296,7 @@ async fn failures_names_and_unchanged_datasets() {
     let s = setup("2026-09-30T12:00:00Z");
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(
             json!({"name": "p", "repository": "local", "schedule": "0 3 * * *",
                     "nameTemplate": "{policy}-{dataset}", "skipUnchanged": true}),
@@ -1265,7 +1335,9 @@ async fn failures_names_and_unchanged_datasets() {
     assert_eq!(by("ds").backup.as_deref(), Some("p-ds-2"));
     assert_eq!(by("ds2").result, DatasetRunResult::Failed);
     assert_eq!(by("ds2").reason.as_deref(), Some("the bucket is on fire"));
-    let (_, j) = s.call("GET", "/$/backup-policies/p", None).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/server/backups/policies/p", None)
+        .await;
     assert_eq!(j["state"]["consecutiveFailures"], 1);
     assert!(j["state"]["lastSuccess"].is_null());
 
@@ -1290,7 +1362,9 @@ async fn failures_names_and_unchanged_datasets() {
     assert_eq!(run.result, RunResult::Ok);
     let ds = run.datasets.iter().find(|d| d.dataset == "ds").unwrap();
     assert_eq!(ds.reason.as_deref(), Some("unchanged"));
-    let (_, j) = s.call("GET", "/$/backup-policies/p", None).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/server/backups/policies/p", None)
+        .await;
     assert_eq!(j["state"]["consecutiveFailures"], 0);
     assert_eq!(j["state"]["lastSuccess"], "2026-09-30T12:30:00.000Z");
     let mut metrics = String::new();
@@ -1306,7 +1380,7 @@ async fn cancelling_a_run() {
     let s = setup("2026-09-30T12:00:00Z");
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(json!({"name": "p", "repository": "local", "schedule": "0 3 * * *"})),
     )
     .await;
@@ -1340,7 +1414,7 @@ async fn a_policy_disabled_mid_run_stops() {
     let s = setup("2026-09-30T12:00:00Z");
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(json!({"name": "p", "repository": "local", "schedule": "0 3 * * *"})),
     )
     .await;
@@ -1450,21 +1524,21 @@ async fn end_to_end_policy_run() {
     let repo = tempfile::tempdir().unwrap();
     let (st_, j) = call(
         "POST",
-        "/$/repositories",
+        "/api/v1/server/backups/repositories",
         json!({"name": "mem", "type": "fs", "path": repo.path()}),
     )
     .await;
     assert_eq!(st_, StatusCode::CREATED, "{j}");
     let (st_, j) = call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         json!({"name": "p", "repository": "mem", "schedule": "every 1h",
                "retention": {"maxCount": 1}}),
     )
     .await;
     assert_eq!(st_, StatusCode::CREATED, "{j}");
     for _ in 0..2 {
-        let (st_, task) = call("POST", "/$/backup-policies/p/run", J::Null).await;
+        let (st_, task) = call("POST", "/api/v1/server/backups/policies/p/run", J::Null).await;
         assert_eq!(st_, StatusCode::ACCEPTED, "{task}");
         let id = task["id"].as_str().unwrap().to_string();
         loop {
@@ -1483,7 +1557,12 @@ async fn end_to_end_policy_run() {
         }
         std::thread::sleep(Duration::from_millis(1100));
     }
-    let (_, j) = call("GET", "/$/repositories/mem/backups?policy=p", J::Null).await;
+    let (_, j) = call(
+        "GET",
+        "/api/v1/server/backups/repositories/mem/backups?policy=p",
+        J::Null,
+    )
+    .await;
     assert_eq!(j["backups"].as_array().unwrap().len(), 1, "{j}");
 }
 
@@ -1552,7 +1631,7 @@ async fn a_gc_that_cannot_start_notifies() {
     );
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(
             json!({"name": "p", "repository": "local", "schedule": "0 3 * * *",
                     "datasets": ["d*"], "retention": {"minCount": 1, "maxCount": 1},
@@ -1612,7 +1691,7 @@ async fn an_overdue_policy_notifies_until_it_succeeds() {
     );
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(json!({"name": "p", "repository": "local", "schedule": "*/10 * * * *"})),
     )
     .await;
@@ -1663,7 +1742,9 @@ async fn an_overdue_policy_notifies_until_it_succeeds() {
     s.fake.failing.lock().insert("ds".to_string());
     manual(&s);
     assert!(active(&s, "backup.failed/p"));
-    let (st, _) = s.call("DELETE", "/$/backup-policies/p", None).await;
+    let (st, _) = s
+        .call("DELETE", "/api/v1/server/backups/policies/p", None)
+        .await;
     assert!(st.is_success(), "{st}");
     sched.step(&s.st, s.clock.now());
     assert!(
@@ -1704,7 +1785,11 @@ async fn a_policy_whose_runs_never_start_is_overdue() {
             .map(|e| e.since.clone())
     };
     let (st, j) = s
-        .call("POST", "/$/backup-policies", policy("*/10 * * * *", true))
+        .call(
+            "POST",
+            "/api/v1/server/backups/policies",
+            policy("*/10 * * * *", true),
+        )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{j}");
     assert_eq!(since(&s).as_deref(), Some("2026-09-30T12:05:00.000Z"));
@@ -1734,25 +1819,37 @@ async fn a_policy_whose_runs_never_start_is_overdue() {
     // an edit that keeps the schedule keeps the count
     s.call(
         "PUT",
-        "/$/backup-policies/p",
+        "/api/v1/server/backups/policies/p",
         Some(json!({"repository": "local", "schedule": "*/10 * * * *", "skipUnchanged": true})),
     )
     .await;
     assert_eq!(since(&s).as_deref(), Some("2026-09-30T12:05:00.000Z"));
     assert!(step(&s, "2026-09-30T12:22:00Z"));
     // a disabled policy is not overdue, and starts over once it is enabled
-    s.call("PUT", "/$/backup-policies/p", policy("*/10 * * * *", false))
-        .await;
+    s.call(
+        "PUT",
+        "/api/v1/server/backups/policies/p",
+        policy("*/10 * * * *", false),
+    )
+    .await;
     assert_eq!(since(&s), None);
     assert!(!step(&s, "2026-09-30T13:00:00Z"));
-    s.call("PUT", "/$/backup-policies/p", policy("*/10 * * * *", true))
-        .await;
+    s.call(
+        "PUT",
+        "/api/v1/server/backups/policies/p",
+        policy("*/10 * * * *", true),
+    )
+    .await;
     assert_eq!(since(&s).as_deref(), Some("2026-09-30T13:00:00.000Z"));
     assert!(!step(&s, "2026-09-30T13:20:00Z"));
     assert!(step(&s, "2026-09-30T13:21:00Z"));
     // another schedule starts the count again
-    s.call("PUT", "/$/backup-policies/p", policy("0 * * * *", true))
-        .await;
+    s.call(
+        "PUT",
+        "/api/v1/server/backups/policies/p",
+        policy("0 * * * *", true),
+    )
+    .await;
     assert_eq!(since(&s).as_deref(), Some("2026-09-30T13:21:00.000Z"));
     assert!(!step(&s, "2026-09-30T15:00:00Z"));
     assert!(step(&s, "2026-09-30T15:01:00Z"));
@@ -2009,7 +2106,7 @@ async fn a_weekday_policy_is_not_overdue_over_the_weekend() {
     );
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(json!({"name": "w", "repository": "local", "schedule": "0 * * * 1-5", "timezone": "UTC"})),
     )
     .await;
@@ -2055,7 +2152,7 @@ async fn a_failed_retention_notifies() {
     );
     s.call(
         "POST",
-        "/$/backup-policies",
+        "/api/v1/server/backups/policies",
         Some(
             json!({"name": "p", "repository": "local", "schedule": "0 3 * * *",
                     "datasets": ["d*"], "retention": {"minCount": 1, "maxCount": 1}}),

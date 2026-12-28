@@ -113,7 +113,7 @@ async fn summary_shape() {
            ex:D rdfs:subClassOf ex:D . ex:x a ex:C ; ex:name "x" .
            ex:O a owl:Ontology ; rdfs:label "Test" ."#,
     );
-    let j = ok(&s.app, "/$/schema/t").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema").await;
     assert_eq!(j["schemaFormat"], 1);
     assert_eq!(j["dataset"], "t");
     assert!(j["snapshot"]["version"].is_u64());
@@ -149,10 +149,10 @@ async fn summary_shape() {
     assert_eq!(j["ontology"][0]["labels"][0]["value"], "Test");
 
     // served from the cached report until the data changes
-    let again = ok(&s.app, "/$/schema/t").await;
+    let again = ok(&s.app, "/api/v1/datasets/t/schema").await;
     assert_eq!(again["snapshot"]["computedAt"], j["snapshot"]["computedAt"]);
     update(&s.app, "INSERT DATA { ex:y a ex:C }").await;
-    let after = ok(&s.app, "/$/schema/t").await;
+    let after = ok(&s.app, "/api/v1/datasets/t/schema").await;
     assert!(after["snapshot"]["version"].as_u64() > j["snapshot"]["version"].as_u64());
     assert_eq!(
         find(&after["classes"], "http://ex.org/C")["observed"]["instances"],
@@ -166,18 +166,18 @@ async fn pagination() {
         .map(|i| format!("ex:i{i} a ex:C{i:04} .\n"))
         .collect();
     let s = server(&data);
-    let p1 = ok(&s.app, "/$/schema/t/classes?limit=1000").await;
+    let p1 = ok(&s.app, "/api/v1/datasets/t/schema/classes?limit=1000").await;
     assert_eq!((iris(&p1).len(), p1["total"].as_u64()), (1000, Some(2500)));
     let next = p1["next"].as_str().unwrap().to_string();
     let p2 = ok(
         &s.app,
-        &format!("/$/schema/t/classes?limit=1000&cursor={next}"),
+        &format!("/api/v1/datasets/t/schema/classes?limit=1000&cursor={next}"),
     )
     .await;
     let p3 = ok(
         &s.app,
         &format!(
-            "/$/schema/t/classes?limit=1000&cursor={}",
+            "/api/v1/datasets/t/schema/classes?limit=1000&cursor={}",
             p2["next"].as_str().unwrap()
         ),
     )
@@ -191,7 +191,7 @@ async fn pagination() {
     assert_eq!(all, expected);
 
     // the summary's first pages use the same limit
-    let sum = ok(&s.app, "/$/schema/t?limit=3").await;
+    let sum = ok(&s.app, "/api/v1/datasets/t/schema?limit=3").await;
     assert_eq!(iris(&sum["classes"]).len(), 3);
     assert!(sum["predicates"]["next"].is_null());
 
@@ -199,22 +199,22 @@ async fn pagination() {
     update(&s.app, "INSERT DATA { ex:q a ex:C9999 }").await;
     let old = ok(
         &s.app,
-        &format!("/$/schema/t/classes?limit=1000&cursor={next}"),
+        &format!("/api/v1/datasets/t/schema/classes?limit=1000&cursor={next}"),
     )
     .await;
     assert_eq!(old["total"], 2500);
     assert_eq!(iris(&old), iris(&p2));
     // once a report of the new snapshot replaces it, the old cursor is stale
-    let fresh = ok(&s.app, "/$/schema/t/classes?limit=1").await;
+    let fresh = ok(&s.app, "/api/v1/datasets/t/schema/classes?limit=1").await;
     assert_eq!(fresh["total"], 2501);
     // unless the change log rebuilds its snapshot
     let rebuilt = ok(
         &s.app,
-        &format!("/$/schema/t/classes?limit=1000&cursor={next}"),
+        &format!("/api/v1/datasets/t/schema/classes?limit=1000&cursor={next}"),
     )
     .await;
     assert_eq!(iris(&rebuilt), iris(&p2));
-    let (status, _) = get(&s.app, "/$/schema/t/classes?limit=1").await;
+    let (status, _) = get(&s.app, "/api/v1/datasets/t/schema/classes?limit=1").await;
     assert_eq!(status, StatusCode::OK);
     s.state
         .get("t")
@@ -227,7 +227,7 @@ async fn pagination() {
         .unwrap();
     let (status, j) = get(
         &s.app,
-        &format!("/$/schema/t/classes?limit=1000&cursor={next}"),
+        &format!("/api/v1/datasets/t/schema/classes?limit=1000&cursor={next}"),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{j}");
@@ -242,7 +242,7 @@ async fn pagination() {
     let (status, _) = get(
         &s.app,
         &format!(
-            "/$/schema/t/classes?graph=union&cursor={}",
+            "/api/v1/datasets/t/schema/classes?graph=union&cursor={}",
             fresh["next"].as_str().unwrap()
         ),
     )
@@ -257,25 +257,49 @@ async fn errors() {
         .collect();
     let s = server(&data);
     let cases = [
-        ("/$/schema/nope", StatusCode::NOT_FOUND),
+        ("/api/v1/datasets/nope/schema", StatusCode::NOT_FOUND),
         (
-            "/$/schema/t?graph=http%3A%2F%2Fex.org%2Fmissing",
+            "/api/v1/datasets/t/schema?graph=http%3A%2F%2Fex.org%2Fmissing",
             StatusCode::NOT_FOUND,
         ),
         (
-            "/$/schema/t?declaredGraph=http%3A%2F%2Fex.org%2Fmissing",
+            "/api/v1/datasets/t/schema?declaredGraph=http%3A%2F%2Fex.org%2Fmissing",
             StatusCode::NOT_FOUND,
         ),
-        ("/$/schema/t/classes?limit=0", StatusCode::BAD_REQUEST),
-        ("/$/schema/t/classes?limit=10001", StatusCode::BAD_REQUEST),
-        ("/$/schema/t/classes?limit=ten", StatusCode::BAD_REQUEST),
-        ("/$/schema/t?graph=not%20an%20iri", StatusCode::BAD_REQUEST),
-        ("/$/schema/t?reasoning=maybe", StatusCode::BAD_REQUEST),
-        ("/$/schema/t?declared=some", StatusCode::BAD_REQUEST),
-        ("/$/schema/t?timeout=-1", StatusCode::BAD_REQUEST),
-        ("/$/schema/t/predicates?cursor=%%%", StatusCode::BAD_REQUEST),
         (
-            "/$/schema/t/predicates?cursor=eyJ4IjoxfQ",
+            "/api/v1/datasets/t/schema/classes?limit=0",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema/classes?limit=10001",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema/classes?limit=ten",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema?graph=not%20an%20iri",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema?reasoning=maybe",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema?declared=some",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema?timeout=-1",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema/predicates?cursor=%%%",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema/predicates?cursor=eyJ4IjoxfQ",
             StatusCode::BAD_REQUEST,
         ),
     ];
@@ -284,7 +308,7 @@ async fn errors() {
         assert_eq!(status, want, "{path}: {j}");
         assert!(j["error"].is_string(), "{path}: {j}");
     }
-    let (status, j) = get(&s.app, "/$/schema/t?timeout=0.000001").await;
+    let (status, j) = get(&s.app, "/api/v1/datasets/t/schema?timeout=0.000001").await;
     assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{j}");
     let msg = j["error"].as_str().unwrap();
     assert!(
@@ -294,7 +318,10 @@ async fn errors() {
     // named graphs by IRI, Jena's special names
     let (status, _) = get(
         &s.app,
-        &format!("/$/schema/t?graph={}", enc("urn:x-arq:UnionGraph")),
+        &format!(
+            "/api/v1/datasets/t/schema?graph={}",
+            enc("urn:x-arq:UnionGraph")
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -304,7 +331,7 @@ async fn errors() {
 async fn entry_cap() {
     let data: String = (0..11).map(|i| format!("ex:i a ex:C{i} .\n")).collect();
     let s = server_with(&data, |st| st.schema_max_entries = 10);
-    let (status, j) = get(&s.app, "/$/schema/t").await;
+    let (status, j) = get(&s.app, "/api/v1/datasets/t/schema").await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{j}");
     assert_eq!(j["error"], "dataset has 11 classes (limit 10)");
 }
@@ -315,14 +342,14 @@ async fn named_graphs_and_read_only() {
         "ex:x a ex:P . ex:g1 { ex:y a ex:P . ex:x a ex:P . } ex:onto { ex:P a owl:Class ; rdfs:label \"Person\" . }",
         |st| st.read_only = true,
     );
-    let j = ok(&s.app, "/$/schema/t/classes").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema/classes").await;
     let p = find(&j, "http://ex.org/P");
     assert_eq!(p["observed"]["instances"], 1);
     assert_eq!(p["declared"]["types"], serde_json::json!([]));
     let j = ok(
         &s.app,
         &format!(
-            "/$/schema/t/classes?graph=union&declaredGraph={}",
+            "/api/v1/datasets/t/schema/classes?graph=union&declaredGraph={}",
             enc("http://ex.org/onto")
         ),
     )
@@ -336,7 +363,10 @@ async fn named_graphs_and_read_only() {
     assert_eq!(p["declared"]["labels"][0]["value"], "Person");
     let j = ok(
         &s.app,
-        &format!("/$/schema/t/classes?graph={}", enc("<http://ex.org/g1>")),
+        &format!(
+            "/api/v1/datasets/t/schema/classes?graph={}",
+            enc("<http://ex.org/g1>")
+        ),
     )
     .await;
     assert_eq!(find(&j, "http://ex.org/P")["observed"]["instances"], 2);
@@ -349,7 +379,7 @@ async fn inferences_follow_the_reasoning_parameter() {
          <urn:x-sparkles:inferred> { ex:x a ex:B . ex:C rdfs:subClassOf rdfs:Resource . }",
     );
     // no reasoning status yet: inferences are off by default
-    let j = ok(&s.app, "/$/schema/t").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema").await;
     assert_eq!(j["selection"]["reasoning"], false);
     assert_eq!(
         find(&j["classes"], "http://ex.org/B")["observed"]["instances"],
@@ -365,7 +395,7 @@ async fn inferences_follow_the_reasoning_parameter() {
             ..Default::default()
         }))
         .unwrap();
-    let j = ok(&s.app, "/$/schema/t").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema").await;
     assert_eq!(j["selection"]["reasoning"], true);
     assert_eq!(
         find(&j["classes"], "http://ex.org/B")["observed"]["instances"],
@@ -376,12 +406,12 @@ async fn inferences_follow_the_reasoning_parameter() {
         c["declared"]["superClasses"],
         serde_json::json!(["http://ex.org/B"])
     );
-    let j = ok(&s.app, "/$/schema/t?reasoning=false").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema?reasoning=false").await;
     assert_eq!(
         find(&j["classes"], "http://ex.org/B")["observed"]["instances"],
         0
     );
-    let j = ok(&s.app, "/$/schema/t?declared=all").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema?declared=all").await;
     let c = find(&j["classes"], "http://ex.org/C");
     assert_eq!(c["declared"]["superClasses"].as_array().unwrap().len(), 2);
 }
@@ -450,9 +480,9 @@ async fn void_by_content_negotiation() {
            ex:bob a ex:Person ."#,
     );
     // JSON first: the cached report has no term totals, and VoID computes them
-    let j = ok(&s.app, "/$/schema/t").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema").await;
     assert!(j["totals"].get("distinctSubjects").is_none());
-    let (status, ct, text) = get_accept(&s.app, "/$/schema/t", "text/turtle").await;
+    let (status, ct, text) = get_accept(&s.app, "/api/v1/datasets/t/schema", "text/turtle").await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(ct.starts_with("text/turtle"), "{ct}");
     assert!(text.contains("@prefix void:"), "{text}");
@@ -479,26 +509,31 @@ async fn void_by_content_negotiation() {
     // the declarations follow, unless left out
     let label = "http://www.w3.org/2000/01/rdf-schema#label";
     assert!(g.iter().any(|t| t.predicate.as_str() == label), "{text}");
-    let (_, _, text) = get_accept(&s.app, "/$/schema/t?declarations=false", "text/turtle").await;
+    let (_, _, text) = get_accept(
+        &s.app,
+        "/api/v1/datasets/t/schema?declarations=false",
+        "text/turtle",
+    )
+    .await;
     let (g, numbers) = void_numbers(&text, oxrdfio::RdfFormat::Turtle);
     assert_eq!(numbers, expected);
     assert!(!g.iter().any(|t| t.predicate.as_str() == label), "{text}");
     // the other syntaxes, by Accept or format=
     for (path, accept, ct, format) in [
         (
-            "/$/schema/t",
+            "/api/v1/datasets/t/schema",
             "application/n-triples",
             "application/n-triples",
             oxrdfio::RdfFormat::NTriples,
         ),
         (
-            "/$/schema/t",
+            "/api/v1/datasets/t/schema",
             "application/rdf+xml;q=0.9, application/json;q=0.5",
             "application/rdf+xml",
             oxrdfio::RdfFormat::RdfXml,
         ),
         (
-            "/$/schema/t?format=nquads",
+            "/api/v1/datasets/t/schema?format=nquads",
             "*/*",
             "application/n-quads",
             oxrdfio::RdfFormat::NQuads,
@@ -511,9 +546,9 @@ async fn void_by_content_negotiation() {
     }
     // JSON stays the default, and the JSON document has no term totals
     for (path, accept) in [
-        ("/$/schema/t", "*/*"),
-        ("/$/schema/t", "application/json"),
-        ("/$/schema/t?format=json", "text/turtle"),
+        ("/api/v1/datasets/t/schema", "*/*"),
+        ("/api/v1/datasets/t/schema", "application/json"),
+        ("/api/v1/datasets/t/schema?format=json", "text/turtle"),
     ] {
         let (status, ct, text) = get_accept(&s.app, path, accept).await;
         assert_eq!(status, StatusCode::OK);
@@ -523,8 +558,8 @@ async fn void_by_content_negotiation() {
         assert!(j["totals"].get("distinctSubjects").is_none(), "{text}");
     }
     for path in [
-        "/$/schema/t?format=csv",
-        "/$/schema/t?format=turtle&declarations=maybe",
+        "/api/v1/datasets/t/schema?format=csv",
+        "/api/v1/datasets/t/schema?format=turtle&declarations=maybe",
     ] {
         let (status, _, text) = get_accept(&s.app, path, "*/*").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {text}");
@@ -557,7 +592,7 @@ async fn send(app: &Router, req: Request<Body>) -> (StatusCode, String, String) 
 #[tokio::test]
 async fn drafted_shapes() {
     let s = server(DRAFT_DATA);
-    let j = ok(&s.app, "/$/schema/t/shapes").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema/shapes").await;
     assert_eq!(j["draftFormat"], 2);
     assert_eq!(j["selection"]["graph"], "default");
     assert_eq!(j["options"]["support"], 1.0);
@@ -600,7 +635,11 @@ async fn drafted_shapes() {
         .find(|c| c["component"] == "maxCount")
         .unwrap();
     assert_eq!(max["excluded"], 1);
-    let j = ok(&s.app, "/$/schema/t/shapes?support=0.75&closed=true").await;
+    let j = ok(
+        &s.app,
+        "/api/v1/datasets/t/schema/shapes?support=0.75&closed=true",
+    )
+    .await;
     assert!(
         j["shacl"]
             .as_str()
@@ -614,32 +653,37 @@ async fn drafted_shapes() {
     // Turtle, SHACLC and ShExC by format= or Accept
     for (path, accept, ct, needle) in [
         (
-            "/$/schema/t/shapes?format=shaclc",
+            "/api/v1/datasets/t/schema/shapes?format=shaclc",
             "*/*",
             "text/shaclc",
             "shape shape:",
         ),
         (
-            "/$/schema/t/shapes",
+            "/api/v1/datasets/t/schema/shapes",
             "text/shaclc",
             "text/shaclc",
             "shape shape:",
         ),
         (
-            "/$/schema/t/shapes?format=turtle",
+            "/api/v1/datasets/t/schema/shapes?format=turtle",
             "*/*",
             "text/turtle",
             "a sh:NodeShape",
         ),
         (
-            "/$/schema/t/shapes",
+            "/api/v1/datasets/t/schema/shapes",
             "text/turtle",
             "text/turtle",
             "a sh:NodeShape",
         ),
-        ("/$/schema/t/shapes", "text/shex", "text/shex", "PREFIX ex:"),
         (
-            "/$/schema/t/shapes?format=shexc",
+            "/api/v1/datasets/t/schema/shapes",
+            "text/shex",
+            "text/shex",
+            "PREFIX ex:",
+        ),
+        (
+            "/api/v1/datasets/t/schema/shapes?format=shexc",
             "*/*",
             "text/shex",
             "PREFIX ex:",
@@ -655,7 +699,12 @@ async fn drafted_shapes() {
     // validate with SHACL
     #[cfg(feature = "shacl")]
     {
-        let (_, _, turtle) = get_accept(&s.app, "/$/schema/t/shapes?format=turtle", "*/*").await;
+        let (_, _, turtle) = get_accept(
+            &s.app,
+            "/api/v1/datasets/t/schema/shapes?format=turtle",
+            "*/*",
+        )
+        .await;
         let (status, _, report) = send(
             &s.app,
             Request::post("/t/shacl")
@@ -673,7 +722,7 @@ async fn drafted_shapes() {
         });
         let (status, _, text) = send(
             &s.app,
-            Request::put("/$/validation/t")
+            Request::put("/api/v1/datasets/t/settings/validation")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -684,7 +733,12 @@ async fn drafted_shapes() {
         assert_eq!(j["status"]["baseline"]["conforms"], true, "{j}");
 
         // and so does the SHACLC draft
-        let (_, _, compact) = get_accept(&s.app, "/$/schema/t/shapes?format=shaclc", "*/*").await;
+        let (_, _, compact) = get_accept(
+            &s.app,
+            "/api/v1/datasets/t/schema/shapes?format=shaclc",
+            "*/*",
+        )
+        .await;
         let (status, _, report) = send(
             &s.app,
             Request::post("/t/shacl")
@@ -703,7 +757,7 @@ async fn drafted_shapes() {
         });
         let (status, _, text) = send(
             &s.app,
-            Request::put("/$/validation/t")
+            Request::put("/api/v1/datasets/t/settings/validation")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -715,31 +769,37 @@ async fn drafted_shapes() {
     }
 
     // the union graph includes the named graph's person
-    let j = ok(&s.app, "/$/schema/t/shapes?graph=union").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema/shapes?graph=union").await;
     assert_eq!(j["shapes"][2]["instances"], 5);
     let j = ok(
         &s.app,
-        &format!("/$/schema/t/shapes?class={}", enc("http://ex.org/Org")),
+        &format!(
+            "/api/v1/datasets/t/schema/shapes?class={}",
+            enc("http://ex.org/Org")
+        ),
     )
     .await;
     assert_eq!(j["shapes"].as_array().unwrap().len(), 1);
 
     for path in [
-        "/$/schema/t/shapes?support=0",
-        "/$/schema/t/shapes?support=1.5",
-        "/$/schema/t/shapes?support=x",
-        "/$/schema/t/shapes?maxIn=x",
-        "/$/schema/t/shapes?maxIn=65",
-        "/$/schema/t/shapes?closed=maybe",
-        "/$/schema/t/shapes?format=csv",
-        "/$/schema/t/shapes?class=not%20an%20iri",
+        "/api/v1/datasets/t/schema/shapes?support=0",
+        "/api/v1/datasets/t/schema/shapes?support=1.5",
+        "/api/v1/datasets/t/schema/shapes?support=x",
+        "/api/v1/datasets/t/schema/shapes?maxIn=x",
+        "/api/v1/datasets/t/schema/shapes?maxIn=65",
+        "/api/v1/datasets/t/schema/shapes?closed=maybe",
+        "/api/v1/datasets/t/schema/shapes?format=csv",
+        "/api/v1/datasets/t/schema/shapes?class=not%20an%20iri",
     ] {
         let (status, _, text) = get_accept(&s.app, path, "*/*").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {text}");
     }
     let (status, _, _) = get_accept(
         &s.app,
-        &format!("/$/schema/t/shapes?graph={}", enc("http://ex.org/missing")),
+        &format!(
+            "/api/v1/datasets/t/schema/shapes?graph={}",
+            enc("http://ex.org/missing")
+        ),
         "*/*",
     )
     .await;
@@ -752,7 +812,11 @@ async fn subject_classes_on_request() {
         r#"ex:a a ex:Person ; ex:name "A" . ex:b a ex:Person, ex:Agent ; ex:name "B", "B2" .
            ex:o a ex:Org ; ex:name "O" . ex:u ex:name "U" ."#,
     );
-    let j = ok(&s.app, "/$/schema/t/predicates?detail=subjectClasses").await;
+    let j = ok(
+        &s.app,
+        "/api/v1/datasets/t/schema/predicates?detail=subjectClasses",
+    )
+    .await;
     let name = &find(&j, "http://ex.org/name")["observed"];
     assert_eq!(
         name["subjectClasses"],
@@ -766,10 +830,10 @@ async fn subject_classes_on_request() {
         name["untypedSubjects"],
         serde_json::json!({"triples": 1, "subjects": 1})
     );
-    let j = ok(&s.app, "/$/schema/t?detail=subjectClasses").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema?detail=subjectClasses").await;
     assert!(find(&j["predicates"], "http://ex.org/name")["observed"]["subjectClasses"].is_array());
     // without the detail, the report has no subject classes, even right after one with
-    let j = ok(&s.app, "/$/schema/t/predicates").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema/predicates").await;
     assert!(
         find(&j, "http://ex.org/name")["observed"]
             .get("subjectClasses")
@@ -778,17 +842,17 @@ async fn subject_classes_on_request() {
     // a cursor of a listing with the detail does not continue one without
     let j = ok(
         &s.app,
-        "/$/schema/t/predicates?detail=subjectClasses&limit=1",
+        "/api/v1/datasets/t/schema/predicates?detail=subjectClasses&limit=1",
     )
     .await;
     let next = j["next"].as_str().unwrap();
     let (status, _) = get(
         &s.app,
-        &format!("/$/schema/t/predicates?limit=1&cursor={next}"),
+        &format!("/api/v1/datasets/t/schema/predicates?limit=1&cursor={next}"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = get(&s.app, "/$/schema/t?detail=everything").await;
+    let (status, _) = get(&s.app, "/api/v1/datasets/t/schema?detail=everything").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
@@ -811,11 +875,15 @@ async fn constraints_layer() {
     let s = server(SHAPES_DATA);
     let shapes = enc("http://ex.org/shapes");
     // no guard and no shapes= : no layer
-    let j = ok(&s.app, "/$/schema/t").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema").await;
     assert!(j.get("constraints").is_none(), "{j}");
 
     // a shapes graph, validated on request only
-    let j = ok(&s.app, &format!("/$/schema/t?shapes={shapes}")).await;
+    let j = ok(
+        &s.app,
+        &format!("/api/v1/datasets/t/schema?shapes={shapes}"),
+    )
+    .await;
     let src = &j["constraints"]["sources"][0];
     assert_eq!(src["kind"], "graphs");
     assert_eq!(src["graphs"], serde_json::json!(["http://ex.org/shapes"]));
@@ -836,26 +904,39 @@ async fn constraints_layer() {
     assert_eq!(observed["maxPerSubject"], 1);
     assert!(observed.get("minCount").is_none());
     // the layer alone
-    let c = ok(&s.app, &format!("/$/schema/t/constraints?shapes={shapes}")).await;
+    let c = ok(
+        &s.app,
+        &format!("/api/v1/datasets/t/schema/constraints?shapes={shapes}"),
+    )
+    .await;
     assert_eq!(c["constraints"], j["constraints"]);
     assert_eq!(c["dataset"], "t");
-    let c = ok(&s.app, "/$/schema/t/constraints").await;
+    let c = ok(&s.app, "/api/v1/datasets/t/schema/constraints").await;
     assert_eq!(c["constraints"]["sources"], serde_json::json!([]));
 
     for (path, want) in [
-        ("/$/schema/t?shapes=guard", StatusCode::NOT_FOUND),
         (
-            "/$/schema/t/constraints?shapes=guard",
+            "/api/v1/datasets/t/schema?shapes=guard",
             StatusCode::NOT_FOUND,
         ),
-        ("/$/schema/t?shapes=union", StatusCode::BAD_REQUEST),
         (
-            "/$/schema/t?shapes=none&shapes=guard",
+            "/api/v1/datasets/t/schema/constraints?shapes=guard",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/v1/datasets/t/schema?shapes=union",
             StatusCode::BAD_REQUEST,
         ),
-        ("/$/schema/t?shapes=not%20an%20iri", StatusCode::BAD_REQUEST),
         (
-            "/$/schema/t?shapes=http%3A%2F%2Fex.org%2Fmissing",
+            "/api/v1/datasets/t/schema?shapes=none&shapes=guard",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema?shapes=not%20an%20iri",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/datasets/t/schema?shapes=http%3A%2F%2Fex.org%2Fmissing",
             StatusCode::NOT_FOUND,
         ),
     ] {
@@ -870,14 +951,14 @@ async fn constraints_layer() {
     });
     let (status, _, text) = send(
         &s.app,
-        Request::put("/$/validation/t")
+        Request::put("/api/v1/datasets/t/settings/validation")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
-    let j = ok(&s.app, "/$/schema/t").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema").await;
     let src = &j["constraints"]["sources"][0];
     assert_eq!(src["kind"], "guard");
     assert_eq!(src["mode"], "reject");
@@ -888,7 +969,11 @@ async fn constraints_layer() {
     assert_eq!(props[1]["path"], "http://ex.org/nick");
     assert_eq!(props[1]["enforcement"], "warn-on-write");
     // both sources, and none
-    let j = ok(&s.app, &format!("/$/schema/t?shapes=guard&shapes={shapes}")).await;
+    let j = ok(
+        &s.app,
+        &format!("/api/v1/datasets/t/schema?shapes=guard&shapes={shapes}"),
+    )
+    .await;
     let kinds: Vec<&str> = j["constraints"]["sources"]
         .as_array()
         .unwrap()
@@ -896,7 +981,7 @@ async fn constraints_layer() {
         .map(|s| s["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, ["guard", "graphs"]);
-    let j = ok(&s.app, "/$/schema/t?shapes=none").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema?shapes=none").await;
     assert!(j.get("constraints").is_none(), "{j}");
 }
 
@@ -935,7 +1020,10 @@ async fn reports_are_updated_from_changes() {
             "INSERT DATA { ex:a a ex:C ; ex:p 1, \"x\"@en . ex:C <http://www.w3.org/2000/01/rdf-schema#label> \"C\" }",
         )
         .await;
-        for path in ["/$/schema/t", "/$/schema/t?graph=union&reasoning=false"] {
+        for path in [
+            "/api/v1/datasets/t/schema",
+            "/api/v1/datasets/t/schema?graph=union&reasoning=false",
+        ] {
             let (_, how) = summary_with_header(&app, path).await;
             assert_eq!(how, "full", "{kind:?} {path}");
             let (_, how) = summary_with_header(&app, path).await;
@@ -994,7 +1082,7 @@ async fn profiles_of_classes() {
     let s = server(
         "ex:a a ex:P ; ex:name \"A\" ; ex:knows ex:b . ex:b a ex:P ; ex:name \"B\", \"Bee\" .",
     );
-    let j = ok(&s.app, "/$/schema/t/profiles").await;
+    let j = ok(&s.app, "/api/v1/datasets/t/schema/profiles").await;
     assert_eq!(j["profileFormat"], 1);
     let p = &j["classes"][0];
     assert_eq!(p["class"], "http://ex.org/P");
@@ -1014,7 +1102,7 @@ async fn profiles_of_classes() {
     let j = ok(
         &s.app,
         &format!(
-            "/$/schema/t/profiles?class={}&class={}",
+            "/api/v1/datasets/t/schema/profiles?class={}&class={}",
             enc("http://ex.org/P"),
             enc("<http://ex.org/None>")
         ),
@@ -1022,9 +1110,17 @@ async fn profiles_of_classes() {
     .await;
     assert_eq!(j["classes"].as_array().unwrap().len(), 2);
     assert_eq!(j["classes"][0]["instances"], 0);
-    let (status, _) = get(&s.app, "/$/schema/t/profiles?class=not%20an%20iri").await;
+    let (status, _) = get(
+        &s.app,
+        "/api/v1/datasets/t/schema/profiles?class=not%20an%20iri",
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = get(&s.app, "/$/schema/t/profiles?graph=http://ex.org/none").await;
+    let (status, _) = get(
+        &s.app,
+        "/api/v1/datasets/t/schema/profiles?graph=http://ex.org/none",
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -1039,7 +1135,11 @@ async fn diff_between_commits() {
     update(&app, "INSERT DATA { ex:a a ex:P ; ex:p 1 }").await;
     let first = ds.store.head_commit().seq;
     update(&app, "INSERT DATA { ex:b a ex:P, ex:Q ; ex:p \"x\" }").await;
-    let j = ok(&app, &format!("/$/schema/t/diff?from=commit:{first}")).await;
+    let j = ok(
+        &app,
+        &format!("/api/v1/datasets/t/schema/diff?from=commit:{first}"),
+    )
+    .await;
     assert_eq!(j["diffFormat"], 1);
     assert_eq!(j["from"]["commit"], first);
     assert_eq!(j["to"]["commit"], first + 1);
@@ -1054,7 +1154,7 @@ async fn diff_between_commits() {
     // the same diff as text, and an empty one
     let (status, ctype, text) = get_accept(
         &app,
-        &format!("/$/schema/t/diff?from=commit:{first}&format=text"),
+        &format!("/api/v1/datasets/t/schema/diff?from=commit:{first}&format=text"),
         "*/*",
     )
     .await;
@@ -1066,7 +1166,7 @@ async fn diff_between_commits() {
     );
     let j = ok(
         &app,
-        &format!("/$/schema/t/diff?from=commit:{first}&to=commit:{first}"),
+        &format!("/api/v1/datasets/t/schema/diff?from=commit:{first}&to=commit:{first}"),
     )
     .await;
     assert_eq!(j["report"], serde_json::json!([]));
@@ -1078,7 +1178,7 @@ async fn diff_between_commits() {
         ("?from=commit:1&at=commit:1", StatusCode::BAD_REQUEST),
         ("?from=commit:99", StatusCode::NOT_FOUND),
     ] {
-        let (status, j) = get(&app, &format!("/$/schema/t/diff{q}")).await;
+        let (status, j) = get(&app, &format!("/api/v1/datasets/t/schema/diff{q}")).await;
         assert_eq!(status, code, "{q}: {j}");
     }
 }

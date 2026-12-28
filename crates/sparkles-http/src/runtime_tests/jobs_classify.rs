@@ -81,7 +81,7 @@ async fn served() -> (tempfile::TempDir, Arc<AppState>, axum::Router, Arc<Datase
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/jobs/d/settings",
+        "/api/v1/datasets/d/settings/jobs",
         Some(json!({
             "format": 1, "profile": 1, "enabled": true,
             "definitions": {
@@ -103,7 +103,7 @@ async fn a_submitted_classification_runs_on_the_builtin_worker_alone() {
     let (s, j) = call(
         &app,
         "POST",
-        "/$/jobs/d",
+        "/api/v1/datasets/d/jobs",
         Some(
             json!({"definition": "classify", "idempotencyKey": "k1", "payload": {"elOnly": false}}),
         ),
@@ -113,13 +113,19 @@ async fn a_submitted_classification_runs_on_the_builtin_worker_alone() {
     let (s, j) = call(
         &app,
         "POST",
-        "/$/jobs/d",
+        "/api/v1/datasets/d/jobs",
         Some(json!({"definition": "classify", "idempotencyKey": "k2", "payload": {"graph": [TAXONOMY]}})),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
     // an external worker never claims a classify run
-    let (s, _) = call(&app, "POST", "/$/jobs/d/claim", Some(json!({}))).await;
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/v1/datasets/d/jobs/claim",
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let st2 = st.clone();
     let ds2 = ds.clone();
@@ -148,13 +154,19 @@ async fn a_submitted_classification_runs_on_the_builtin_worker_alone() {
 #[tokio::test]
 async fn automatic_classification_debounces_and_coalesces_commits() {
     let (_dir, st, app, ds) = served().await;
-    let (s, j) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    let (s, j) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["enabled"], false);
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true, "definition": "collect"})),
     )
     .await;
@@ -162,7 +174,7 @@ async fn automatic_classification_debounces_and_coalesces_commits() {
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true, "debounceSeconds": 10, "maxDelaySeconds": 30, "unknown": 1})),
     )
     .await;
@@ -170,7 +182,7 @@ async fn automatic_classification_debounces_and_coalesces_commits() {
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true, "debounceSeconds": 10, "maxDelaySeconds": 30})),
     )
     .await;
@@ -217,11 +229,23 @@ async fn automatic_classification_debounces_and_coalesces_commits() {
     })
     .await
     .unwrap();
-    let (s, j) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    let (s, j) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["enabled"], true);
     assert!(j["classified"]["commit"].is_u64(), "{j}");
-    let (s, j) = call(&app, "DELETE", "/$/ontology/d/auto", None).await;
+    let (s, j) = call(
+        &app,
+        "DELETE",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["enabled"], false);
     let before = runs(&ds).len();
@@ -309,12 +333,30 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
         }
     };
     let submission = |key: &str| json!({"definition": "classify", "idempotencyKey": key});
-    let (s, j) = as_user("narrow", "POST", "/$/jobs/d", Some(submission("n"))).await;
+    let (s, j) = as_user(
+        "narrow",
+        "POST",
+        "/api/v1/datasets/d/jobs",
+        Some(submission("n")),
+    )
+    .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
     // a submitter who reads every graph but does not write the taxonomy's graph
-    let (s, j) = as_user("split", "POST", "/$/jobs/d", Some(submission("s"))).await;
+    let (s, j) = as_user(
+        "split",
+        "POST",
+        "/api/v1/datasets/d/jobs",
+        Some(submission("s")),
+    )
+    .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
-    let (s, j) = as_user("full", "POST", "/$/jobs/d", Some(submission("f"))).await;
+    let (s, j) = as_user(
+        "full",
+        "POST",
+        "/api/v1/datasets/d/jobs",
+        Some(submission("f")),
+    )
+    .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{j}");
     // the same submitter through the library, whose write grant the claim checks
     let split = Caller::admin(oxrdf::NamedNode::new_unchecked(
@@ -380,14 +422,26 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
     };
     sparkles_runtime::assist::write_file(&st, &ds, FILE, &serde_json::to_value(&setting).unwrap())
         .unwrap();
-    let (s, j) = as_user("narrow", "GET", "/$/ontology/d/auto", None).await;
+    let (s, j) = as_user(
+        "narrow",
+        "GET",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["enabled"], true);
     assert!(
         j.get("payload").is_none() && j.get("classified").is_none(),
         "{j}"
     );
-    let (s, j) = as_user("full", "GET", "/$/ontology/d/auto", None).await;
+    let (s, j) = as_user(
+        "full",
+        "GET",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["payload"]["graph"][0], "urn:private");
     assert!(j["classified"]["commit"].is_u64(), "{j}");
@@ -413,7 +467,7 @@ async fn put_settings(app: &axum::Router, extra: J) {
     for (k, v) in extra.as_object().unwrap() {
         body[k] = v.clone();
     }
-    let (s, j) = call(app, "PUT", "/$/jobs/d/settings", Some(body)).await;
+    let (s, j) = call(app, "PUT", "/api/v1/datasets/d/settings/jobs", Some(body)).await;
     assert_eq!(s, StatusCode::OK, "{j}");
 }
 
@@ -431,7 +485,7 @@ async fn a_refused_automatic_submission_is_tried_again() {
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true, "debounceSeconds": 1})),
     )
     .await;
@@ -471,7 +525,7 @@ async fn a_changed_setting_classifies_the_head_again() {
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true, "debounceSeconds": 1})),
     )
     .await;
@@ -496,7 +550,7 @@ async fn a_changed_setting_classifies_the_head_again() {
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true, "debounceSeconds": 1, "payload": {"elOnly": true}})),
     )
     .await;
@@ -542,13 +596,19 @@ async fn the_status_names_an_empty_payload_as_an_object() {
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true})),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["payload"], json!({}), "{j}");
-    let (s, j) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    let (s, j) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["payload"], json!({}), "{j}");
 }
@@ -607,7 +667,7 @@ async fn waiting_finds_an_older_due_retry_and_skips_fenced_runs() {
     let (s, j) = call(
         &app2,
         "PUT",
-        "/$/jobs/d/settings",
+        "/api/v1/datasets/d/settings/jobs",
         Some(json!({
             "format": 1, "profile": 1, "enabled": true,
             "definitions": {
@@ -680,7 +740,7 @@ async fn put_definitions(app: &axum::Router, definitions: J) {
     let (s, j) = call(
         app,
         "PUT",
-        "/$/jobs/d/settings",
+        "/api/v1/datasets/d/settings/jobs",
         Some(json!({"format": 1, "profile": 1, "enabled": true, "definitions": definitions})),
     )
     .await;
@@ -688,7 +748,13 @@ async fn put_definitions(app: &axum::Router, definitions: J) {
 }
 
 async fn put_auto(app: &axum::Router, body: J) {
-    let (s, j) = call(app, "PUT", "/$/ontology/d/auto", Some(body)).await;
+    let (s, j) = call(
+        app,
+        "PUT",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        Some(body),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
 }
 
@@ -794,13 +860,19 @@ async fn the_status_leaves_out_null_payload_members() {
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true, "payload": {"elOnly": null, "threads": 2}})),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["payload"], json!({"threads": 2}), "{j}");
-    let (s, j) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    let (s, j) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["payload"], json!({"threads": 2}), "{j}");
 }
@@ -953,7 +1025,7 @@ async fn two_setting_changes_between_ticks_classify_again() {
     let (s, j) = call(
         &app,
         "PUT",
-        "/$/ontology/d/auto",
+        "/api/v1/datasets/d/settings/ontology-auto",
         Some(json!({"enabled": true, "activation": "x"})),
     )
     .await;
@@ -1052,7 +1124,13 @@ async fn auto_classify_status_preserves_stored_checkpoint_assertions() {
         let run = jobs.get(claimed.run, &worker).unwrap().unwrap();
         assert_eq!(run.state, RunState::Succeeded);
 
-        let (status, body) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+        let (status, body) = call(
+            &app,
+            "GET",
+            "/api/v1/datasets/d/settings/ontology-auto",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["classified"], checkpoint);
     }
@@ -1104,9 +1182,11 @@ async fn automatic_classification_skips_redundant_run_after_restart_when_kept_re
 
         // Kept classification HTTP read serves immediately without reclassifying.
         let uri = if with_graph {
-            format!("/$/ontology/d/classification?assertions=true&at=commit:{classified_commit}")
+            format!(
+                "/api/v1/datasets/d/ontology/classification?assertions=true&at=commit:{classified_commit}"
+            )
         } else {
-            "/$/ontology/d/classification?assertions=true".to_string()
+            "/api/v1/datasets/d/ontology/classification?assertions=true".to_string()
         };
         let (s, j) = call(&app2, "GET", &uri, None).await;
         assert_eq!(s, StatusCode::OK, "{j}");
@@ -1138,7 +1218,13 @@ async fn durable_and_automatic_classification_keeps_and_updates_assertions() {
 
     // First automatic run classifies with assertions=true, keeps the (true, false) slot,
     // and reports assertions=true & retained=true in its checkpoint.
-    let (s, auto_status) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    let (s, auto_status) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{auto_status}");
     assert_eq!(auto_status["classified"]["assertions"], true);
     assert_eq!(auto_status["classified"]["retained"], true);
@@ -1151,7 +1237,7 @@ async fn durable_and_automatic_classification_keeps_and_updates_assertions() {
     let (s_tbox, j_tbox) = call(
         &app,
         "GET",
-        &format!("/$/ontology/d/classification?at=commit:{classified_commit}"),
+        &format!("/api/v1/datasets/d/ontology/classification?at=commit:{classified_commit}"),
         None,
     )
     .await;
@@ -1160,7 +1246,7 @@ async fn durable_and_automatic_classification_keeps_and_updates_assertions() {
     let (s_abox, j_abox) = call(
         &app,
         "GET",
-        &format!("/$/ontology/d/classification?assertions=true&at=commit:{classified_commit}"),
+        &format!("/api/v1/datasets/d/ontology/classification?assertions=true&at=commit:{classified_commit}"),
         None,
     )
     .await;
@@ -1177,7 +1263,13 @@ async fn durable_and_automatic_classification_keeps_and_updates_assertions() {
         )
         .unwrap();
     ticks(&st, &ds, &pending, t0, 3, 6, true).await;
-    let (s2, auto_status2) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    let (s2, auto_status2) = call(
+        &app,
+        "GET",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s2, StatusCode::OK, "{auto_status2}");
     assert_eq!(auto_status2["classified"]["assertions"], true);
     assert_eq!(auto_status2["classified"]["retained"], true);
@@ -1244,7 +1336,13 @@ async fn r1_p2_9_re_enabling_same_definition_and_payload_runs_again() {
     assert_eq!(ds.store.head_commit().seq, head);
 
     // Disable automatic classification and run a tick so the in-memory `Pending` entry clears.
-    let (s, j) = call(&app, "DELETE", "/$/ontology/d/auto", None).await;
+    let (s, j) = call(
+        &app,
+        "DELETE",
+        "/api/v1/datasets/d/settings/ontology-auto",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{j}");
     ticks(&st, &ds, &pending, t0, 10, 11, false).await;
 

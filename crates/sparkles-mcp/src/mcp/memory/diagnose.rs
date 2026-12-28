@@ -1,4 +1,4 @@
-//! `why_empty` and `POST /{ds}/sparql/diagnose` (C18 §9.2): why a query has no
+//! `why_empty` and `POST /api/v1/datasets/{ds}/sparql/diagnose` (C18 §9.2): why a query has no
 //! solutions in the caller's view.
 //!
 //! The query's required part is cut into steps in the order it is written: each

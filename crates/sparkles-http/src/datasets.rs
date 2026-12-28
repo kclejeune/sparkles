@@ -30,7 +30,7 @@ fn dataset_info(st: &AppState, ds: &Dataset) -> J {
     }
     #[cfg(feature = "shex")]
     {
-        endpoints["shex"] = format!("/{n}/shex").into();
+        endpoints["shex"] = format!("/api/v1/datasets/{n}/validation/shex").into();
     }
     let head = ds.store.head_commit();
     let mut info = json!({
@@ -142,6 +142,7 @@ pub(super) async fn server_info(
         "startDateTime": st.started_at,
         "uptime": uptime_secs(&st),
         "readOnly": st.read_only,
+        "locked":sparkles_runtime::http::policy::locked(&st),
         "datasets": visible_datasets(&st, &p),
         "auth": sparkles_runtime::auth::server_json(&st),
         // the UI's pages name its origins in their CSP anyway
@@ -149,17 +150,18 @@ pub(super) async fn server_info(
         // typed operations a client discovers before using them (spec C25 §5): a
         // client of claims never falls back to an asserting endpoint without them
         "capabilities": {
+            "config":sparkles_runtime::http::policy::capabilities(&st),
             "claims": {
                 "profiles": [1],
-                "propose": "/{ds}/claims",
-                "resolve": "/{ds}/claims/resolve",
-                "review": "/{ds}/claims/review",
-                "withdraw": "/{ds}/claims/withdraw",
+                "propose": "/api/v1/datasets/{ds}/claims",
+                "resolve": "/api/v1/datasets/{ds}/claims/resolve",
+                "review": "/api/v1/datasets/{ds}/claims/review",
+                "withdraw": "/api/v1/datasets/{ds}/claims/withdraw",
                 // identity proposals are reviewed through `review` under a matching
                 // policy, and their resolution maps are read here
-                "identities": "/{ds}/claims/identities",
+                "identities": "/api/v1/datasets/{ds}/claims/identities",
                 // the assessments that depend on changed evidence records
-                "dependents": "/{ds}/claims/dependents",
+                "dependents": "/api/v1/datasets/{ds}/claims/dependents",
             },
         },
     });
@@ -209,7 +211,7 @@ pub(super) async fn server_info(
     Json(doc)
 }
 
-/// `GET /$/server/memory`: the query memory pool, the shared caches and their bytes per
+/// `GET /api/v1/server/memory`: the query memory pool, the shared caches and their bytes per
 /// dataset (permission `metrics`).
 pub(super) async fn server_memory(State(st): St) -> Json<J> {
     Json(sparkles_runtime::server_memory::report(&st))
@@ -280,9 +282,6 @@ async fn create_dataset_inner(
     attempted: &mut Option<String>,
     dispatched: &mut bool,
 ) -> ApiResult {
-    if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
-    }
     let mut params = Params::from_query(&uri);
     let ct = content_type(&headers);
     // Fuseki: parameters first, then a service description (an assembler) in an RDF
@@ -303,7 +302,14 @@ async fn create_dataset_inner(
             )
         })?),
     };
-    let dry_run = params.get("dryRun").is_some_and(truthy);
+    let dry_run = params
+        .get("dryRun")
+        .map(|v| dry_run::flag(v, "dryRun"))
+        .transpose()?
+        .unwrap_or(false);
+    if st.read_only && !(st.allow_dry_runs && dry_run) {
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
+    }
     if dry_run && assembler.is_none() {
         return Err(err(
             StatusCode::BAD_REQUEST,
@@ -520,17 +526,22 @@ async fn create_dataset_inner(
         info["report"] = json!(report.items);
         return Ok((StatusCode::CREATED, Json(info)).into_response());
     };
+    let location = if uri.path().starts_with("/api/v1/") {
+        format!("/api/v1/server/tasks/{}", task.id)
+    } else {
+        format!("/$/tasks/{}", task.id)
+    };
     let mut body = json!(task);
     body["report"] = json!(report.items);
     Ok((
         StatusCode::ACCEPTED,
-        [(header::LOCATION, format!("/$/datasets/{}", ds.name))],
+        [(header::LOCATION, location)],
         Json(body),
     )
         .into_response())
 }
 
-/// `POST /$/datasets/{ds}/clone?name=NEW[&inferences=copy|drop]` (query, form or JSON
+/// `POST /api/v1/datasets/{ds}/clone?name=NEW[&inferences=copy|drop]` (query, form or JSON
 /// body): copy one snapshot of the dataset into a new persistent dataset, as a task.
 pub(super) async fn clone_dataset(
     State(st): St,
@@ -541,7 +552,7 @@ pub(super) async fn clone_dataset(
     body: axum::body::Body,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     if content_type(&headers) == sparkles::cloning::ARCHIVE_MEDIA_TYPE {
         let params = Params::from_query(&uri);
@@ -607,7 +618,7 @@ async fn clone_dataset_inner(
     actor: &sparkles_runtime::audit::Actor,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let src = dataset(&st, &source)?;
     let mut params = Params::from_query(&uri);
@@ -803,7 +814,7 @@ async fn clone_dataset_inner(
             src.name, rep.forked_from.seq, rep.quads
         ))
     });
-    let location = format!("/$/datasets/{name}");
+    let location = format!("/api/v1/server/tasks/{}", task.id);
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, location)],
@@ -815,13 +826,44 @@ async fn clone_dataset_inner(
 pub(super) async fn rename_dataset(
     State(st): St,
     Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
     AdminBody(body): AdminBody,
 ) -> ApiResult {
-    if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum Change {
+        Name(String),
+        State(String),
     }
-    let value: J =
+    let change: Change =
         serde_json::from_slice(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let target = match change {
+        Change::State(state) => {
+            let uri = match state.as_str() {
+                "active" => "/?state=active",
+                "offline" => "/?state=offline",
+                _ => return Err(err(StatusCode::BAD_REQUEST, "invalid dataset state")),
+            };
+            let _lease = st.catalog.get_for_request(&name).map_err(|_| {
+                err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "dataset restore in progress",
+                )
+            })?;
+            return fuseki::set_state(State(st), Path(name), uri.parse().unwrap()).await;
+        }
+        Change::Name(target) => target,
+    };
+    if !p.has(ServerPerm::ServerAdmin) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "server-admin permission required",
+        ));
+    }
+    if st.read_only {
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
+    }
+    let value = json!({"name":target});
     let target = value["name"]
         .as_str()
         .filter(|n| sparkles_runtime::state::valid_name(n))
@@ -859,7 +901,7 @@ pub(super) async fn rename_dataset(
     })
     .await?;
     Ok((
-        [(header::LOCATION, format!("/$/datasets/{target}"))],
+        [(header::LOCATION, format!("/api/v1/datasets/{target}"))],
         Json(json!({"name": target, "renamedFrom": name})),
     )
         .into_response())
@@ -886,7 +928,7 @@ async fn delete_dataset_inner(
     dispatched: &mut bool,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     // the operator declared it on the command line, and the next start would attach it
     // again (spec C19 §5.1)
@@ -970,7 +1012,7 @@ pub(super) async fn stats(
     .await
 }
 
-/// `POST /$/cache/clear/{ds}` (extension): drop the dataset's cached query results and
+/// `POST /api/v1/datasets/{ds}/cache/evictions` (extension): drop the dataset's cached query results and
 /// its cached remote SERVICE results.
 pub(super) async fn clear_cache(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &name)?;
@@ -985,14 +1027,6 @@ pub(super) async fn clear_cache(State(st): St, Path(name): Path<String>) -> ApiR
         "serviceCleared": s_entries,
         "serviceBytes": s_bytes,
     })))
-}
-
-pub(super) async fn prefixes(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
-    let ds = dataset(&st, &name)?;
-    // the effective prefixes: well-known, declared and runtime (spec C20 §5)
-    Ok(Json(
-        json!({ "prefixes": sparkles_runtime::settings::prefixes::effective(&st, &ds) }),
-    ))
 }
 
 /// `/{ds}/prefixes`, after Fuseki's prefixes service, on the runtime layer of the
@@ -1029,7 +1063,7 @@ pub(super) async fn dataset_prefixes(
     let prefix = params.get("prefix").map(str::to_string);
     let iri = params.get("uri").map(str::to_string);
     if method != Method::GET && method != Method::HEAD && st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let missing = |what: &str| {
         err(
@@ -1092,7 +1126,7 @@ pub(super) async fn dataset_prefixes(
 /// `deleteOld=false` is refused.
 pub(super) async fn compact(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     match Params::from_query(&uri).get("deleteOld") {
@@ -1110,7 +1144,16 @@ pub(super) async fn compact(State(st): St, Path(name): Path<String>, uri: Uri) -
     }
     task_start_check(&st, Some("compact"), &name)?;
     let task = sparkles_runtime::compaction::start_compaction(&st, ds, None);
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    if uri.path().starts_with("/api/v1/") {
+        Ok(sparkles_runtime::http::tasks_ctx::accepted(task))
+    } else {
+        Ok((
+            StatusCode::ACCEPTED,
+            [(header::LOCATION, format!("/$/tasks/{}", task.id))],
+            Json(task),
+        )
+            .into_response())
+    }
 }
 
 /// The body of an archive export. It ends cleanly only for a task that ended as done, so
@@ -1298,7 +1341,7 @@ async fn remote_archive(
     url.path_segments_mut()
         .map_err(|_| invalid())?
         .pop()
-        .extend(["$", "export", &dataset]);
+        .extend(["api", "v1", "datasets", &dataset, "archive"]);
     if let Some(branch) = remote.branch {
         url.query_pairs_mut().append_pair("branch", &branch);
     }
@@ -1550,7 +1593,10 @@ async fn transfer(
     }
     Ok((
         StatusCode::ACCEPTED,
-        [(header::LOCATION, format!("/$/tasks/{}", task.id))],
+        [(
+            header::LOCATION,
+            format!("/api/v1/server/tasks/{}", task.id),
+        )],
         Json(task),
     )
         .into_response())

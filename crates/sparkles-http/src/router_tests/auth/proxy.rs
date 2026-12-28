@@ -25,7 +25,7 @@ const DAVE: [(&str, &str); 2] = [
 #[tokio::test]
 async fn trusted_peer_headers_authenticate() {
     let s = proxy_server();
-    let who = call_from(&s.app, trusted(), "GET", "/$/whoami", &DAVE, "").await;
+    let who = call_from(&s.app, trusted(), "GET", "/api/v1/auth/me", &DAVE, "").await;
     assert_eq!(who.status, StatusCode::OK);
     let w = who.json();
     assert_eq!(w["principal"]["kind"], "proxy");
@@ -51,7 +51,7 @@ async fn trusted_peer_headers_authenticate() {
         &s.app,
         trusted(),
         "POST",
-        "/$/auth/logout",
+        "/api/v1/auth/logout",
         &[
             ("remote-user", "dave"),
             ("remote-groups", "sparkles"),
@@ -68,10 +68,12 @@ async fn untrusted_peers_are_ignored() {
     let s = proxy_server();
     let r = call(&s.app, "GET", &format!("/wiki{ASK}"), &DAVE, "").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    let who = call(&s.app, "GET", "/$/whoami", &DAVE, "").await.json();
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &DAVE, "")
+        .await
+        .json();
     assert_eq!(who["principal"]["kind"], "anonymous");
     assert!(metric(&s.app, "sparkles_auth_untrusted_proxy_headers_total").await >= 2);
-    let unix = call_from(&s.app, Peer::Unix, "GET", "/$/whoami", &DAVE, "")
+    let unix = call_from(&s.app, Peer::Unix, "GET", "/api/v1/auth/me", &DAVE, "")
         .await
         .json();
     assert_eq!(unix["principal"]["kind"], "proxy");
@@ -80,7 +82,7 @@ async fn untrusted_peers_are_ignored() {
         .app
         .clone()
         .oneshot(
-            Request::get("/$/whoami")
+            Request::get("/api/v1/auth/me")
                 .header("remote-user", "dave")
                 .header("remote-groups", "sparkles")
                 .body(Body::empty())
@@ -117,14 +119,14 @@ async fn admission_and_precedence() {
     let mut h = DAVE.to_vec();
     let bob = b("bob");
     h.push(("authorization", &bob));
-    let who = call_from(&s.app, trusted(), "GET", "/$/whoami", &h, "")
+    let who = call_from(&s.app, trusted(), "GET", "/api/v1/auth/me", &h, "")
         .await
         .json();
     assert_eq!(who["principal"]["name"], "bob");
     assert_eq!(who["principal"]["kind"], "user");
     // a user header that is not visible ASCII is ignored
     let odd = [("remote-user", "a b"), ("remote-groups", "sparkles")];
-    let who = call_from(&s.app, trusted(), "GET", "/$/whoami", &odd, "")
+    let who = call_from(&s.app, trusted(), "GET", "/api/v1/auth/me", &odd, "")
         .await
         .json();
     assert_eq!(who["principal"]["kind"], "anonymous");
@@ -169,7 +171,7 @@ async fn alice_logs_in(
     ];
     h.extend(proto.map(|p| ("x-forwarded-proto", p)));
     let body = r#"{"user":"alice","password":"alice-pw"}"#;
-    let r = call_from(&s.app, peer, "POST", "/$/auth/login", &h, body).await;
+    let r = call_from(&s.app, peer, "POST", "/api/v1/auth/login", &h, body).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     (
         r.set_cookie("sparkles_session").unwrap(),
@@ -203,7 +205,7 @@ async fn the_public_url_or_the_connection_secures_cookies() {
         // the same connection finds the cookie again
         let mut h = vec![("host", "localhost"), ("cookie", cookie.as_str())];
         h.extend(proto.map(|p| ("x-forwarded-proto", p)));
-        let who = call_from(&s.app, peer, "GET", "/$/whoami", &h, "").await;
+        let who = call_from(&s.app, peer, "GET", "/api/v1/auth/me", &h, "").await;
         assert_eq!(who.json()["principal"]["name"], "alice", "{case}");
     }
 }
@@ -277,7 +279,7 @@ async fn local_proxy_headers_need_a_known_host() {
         async move {
             let mut h = DAVE.to_vec();
             h.push(("host", host));
-            call_from(&app, peer, "GET", "/$/whoami", &h, "").await
+            call_from(&app, peer, "GET", "/api/v1/auth/me", &h, "").await
         }
     };
     // a page that rebinds its name to the server sends its own Host: refused
@@ -299,7 +301,7 @@ async fn local_proxy_headers_need_a_known_host() {
     }
     // without identity headers any Host is answered, as with auth before
     let h = [("host", "evil.example")];
-    let r = call_from(&s.app, trusted(), "GET", "/$/whoami", &h, "").await;
+    let r = call_from(&s.app, trusted(), "GET", "/api/v1/auth/me", &h, "").await;
     assert_eq!(r.status, StatusCode::OK);
     // the startup warning: no host name of its own (no public URL, no --public-host)
     assert!(sparkles_runtime::auth::proxy_host_warning(&s.state, false).is_none());

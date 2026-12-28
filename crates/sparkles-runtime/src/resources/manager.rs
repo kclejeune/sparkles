@@ -22,42 +22,65 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/source-grants", get(read_grants).put(write_grants))
-        .route("/$/sources", get(sources))
-        .route("/$/sources/storage", get(super::usage::storage))
-        .route("/$/sources/plan", post(plan))
-        .route("/$/sources/harvest", post(harvest))
-        .route("/$/sources/{ds}/load", post(execute))
-        .route("/$/sources/{ds}/manifests/{commit}", get(manifest))
-        .route("/$/sources/{ds}/manifests/{commit}/reload", post(reload))
         .route(
-            "/$/resources/{id}/versions/{version}/recipe",
+            "/api/v1/server/catalog/grants",
+            get(read_grants).put(write_grants),
+        )
+        .route("/api/v1/server/catalog/sources", get(sources))
+        .route(
+            "/api/v1/server/catalog/sources/storage",
+            get(super::usage::storage),
+        )
+        .route("/api/v1/server/catalog/sources/plan", post(plan))
+        .route("/api/v1/server/catalog/sources/harvest", post(harvest))
+        .route("/api/v1/datasets/{ds}/catalog/load", post(execute))
+        .route(
+            "/api/v1/datasets/{ds}/catalog/manifests/{commit}",
+            get(manifest),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/catalog/manifests/{commit}/reload",
+            post(reload),
+        )
+        .route(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/recipe",
             get(get_recipe),
         )
         .route(
-            "/$/resources/{id}/versions/{version}/lock",
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/lock",
             get(lock).post(check_lock),
         )
         .route(
-            "/$/resources/{id}/versions/{version}/bundle/{ds}",
+            "/api/v1/datasets/{ds}/catalog/resources/{id}/versions/{version}/bundle",
             post(bundle),
         )
         .route(
-            "/$/resources/{id}/versions/{version}/lock/propose/{ds}",
+            "/api/v1/datasets/{ds}/catalog/resources/{id}/versions/{version}/lock/propose",
             post(propose_lock),
         )
-        .route("/$/resources/{id}/mint/{ds}", post(mint_iri))
+        .route(
+            "/api/v1/datasets/{ds}/catalog/resources/{id}/mint",
+            post(mint_iri),
+        )
 }
 
 pub async fn no_store(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let private = path == "/mcp"
-        || ["/$/sources", "/$/resources", "/$/source-grants"]
-            .into_iter()
-            .any(|root| {
-                path.strip_prefix(root)
-                    .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-            });
+        || path.strip_prefix("/api/v1/datasets/").is_some_and(|rest| {
+            rest.split_once('/')
+                .is_some_and(|(_, path)| path.starts_with("catalog/"))
+        })
+        || [
+            "/api/v1/server/catalog/sources",
+            "/api/v1/server/catalog/resources",
+            "/api/v1/server/catalog/grants",
+        ]
+        .into_iter()
+        .any(|root| {
+            path.strip_prefix(root)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        });
     let mut response = next.run(req).await;
     if private {
         response
@@ -210,7 +233,7 @@ fn grants_error(e: super::Error) -> crate::http::ApiError {
     }
 }
 
-/// `GET /$/source-grants`
+/// `GET /api/v1/server/catalog/grants`
 async fn read_grants(State(st): St) -> ApiResult {
     st.resources
         .grants
@@ -219,7 +242,7 @@ async fn read_grants(State(st): St) -> ApiResult {
         .map_err(grants_error)
 }
 
-/// `PUT /$/source-grants`: replace every grant. The change advances the access
+/// `PUT /api/v1/server/catalog/grants`: replace every grant. The change advances the access
 /// generation, so a load or a task that was authorized before it cannot publish.
 async fn write_grants(
     State(st): St,
@@ -340,7 +363,7 @@ async fn load_into(
             let opts = progress.options(deadline);
             load::execute_with(&state, &ds, &p, recipe, previous, opts, progress, None)
         })?;
-        Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+        Ok(crate::http::tasks_ctx::accepted(task))
     })
     .await
 }
@@ -391,7 +414,7 @@ async fn reload(
 
 async fn bundle(
     State(st): St,
-    Path((resource, version, name)): Path<(String, String, String)>,
+    Path((name, resource, version)): Path<(String, String, String)>,
     Extension(p): Extension<Principal>,
     uri: Uri,
     headers: HeaderMap,
@@ -407,7 +430,7 @@ async fn bundle(
 
 async fn mint_iri(
     State(st): St,
-    Path((id, name)): Path<(String, String)>,
+    Path((name, id)): Path<(String, String)>,
     Extension(p): Extension<Principal>,
     uri: Uri,
     headers: HeaderMap,
@@ -424,7 +447,7 @@ async fn mint_iri(
 /// current version nor loads any of the proposed distributions.
 async fn propose_lock(
     State(st): St,
-    Path((resource, version, name)): Path<(String, String, String)>,
+    Path((name, resource, version)): Path<(String, String, String)>,
     Extension(p): Extension<Principal>,
     uri: Uri,
     headers: HeaderMap,

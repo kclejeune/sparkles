@@ -1,4 +1,4 @@
-//! Projections of vector indexes (spec U11 §3.3): `POST /$/vector/{ds}/{name}/projection`
+//! Projections of vector indexes (spec U11 §3.3): `POST /api/v1/datasets/{ds}/indexes/vector/{name}/projection`
 //! computes one and keeps it, `GET` answers it, whole or by region, as JSON or as the
 //! binary points format.
 //!
@@ -452,7 +452,7 @@ fn save(ds: &crate::state::Dataset, p: &Projection) {
     }
 }
 
-/// `GET /$/vector-projections/{ds}`: the vector indexes the caller can project, with the
+/// `GET /api/v1/datasets/{ds}/indexes/vector-projections`: the vector indexes the caller can project, with the
 /// methods open to it. A caller limited to part of the dataset sees the indexes that hold a
 /// vector it reads, and none of the facts that count hidden ones.
 pub async fn list(
@@ -560,7 +560,7 @@ fn index_status(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("no vector index {name}")))
 }
 
-/// `POST /$/vector/{ds}/{name}/projection?method=pca|neighbours&timeout=`: compute the
+/// `POST /api/v1/datasets/{ds}/indexes/vector/{name}/projection?method=pca|neighbours&timeout=`: compute the
 /// projection and keep it. The body, optional, is `{"sample": n, "seed": n,
 /// "iterations": n}`.
 pub async fn compute(
@@ -679,7 +679,7 @@ pub async fn compute(
             ))
         },
     );
-    let location = format!("/$/tasks/{}", task.id);
+    let location = format!("/api/v1/server/tasks/{}", task.id);
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, location)],
@@ -930,7 +930,7 @@ fn colours(p: &Projection, points: &[usize], colour: u64) -> (Vec<u32>, Vec<(oxr
     (out, dict)
 }
 
-/// `GET /$/vector/{ds}/{name}/projection?method=&bbox=&limit=&colour=`
+/// `GET /api/v1/datasets/{ds}/indexes/vector/{name}/projection?method=&bbox=&limit=&colour=`
 pub async fn answer(
     State(st): St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -989,7 +989,7 @@ pub async fn answer(
             return Err(err(
                 StatusCode::NOT_FOUND,
                 format!(
-                    "vector index {name} has no {}projection yet: POST to /$/vector/{ds_name}/{name}/projection computes one",
+                    "vector index {name} has no {}projection yet: POST to /api/v1/datasets/{ds_name}/indexes/vector/{name}/projection computes one",
                     method.map(|m| format!("{} ", m.name())).unwrap_or_default()
                 ),
             ));

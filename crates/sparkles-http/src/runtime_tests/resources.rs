@@ -556,23 +556,48 @@ fn vocabulary() -> J {
 #[tokio::test]
 async fn resources_are_created_read_replaced_and_removed() {
     let s = server(false, license::Policy::Warn);
-    let r = send(&s.app, req("POST", "/$/resources", Some(vocabulary()))).await;
+    let r = send(
+        &s.app,
+        req(
+            "POST",
+            "/api/v1/server/catalog/resources",
+            Some(vocabulary()),
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    assert_eq!(r.headers[header::LOCATION], "/$/resources/exv");
+    assert_eq!(
+        r.headers[header::LOCATION],
+        "/api/v1/server/catalog/resources/exv"
+    );
     let tag = r.headers[header::ETAG].to_str().unwrap().to_string();
     assert_eq!(r.json()["versions"][0]["added"]["by"], "local");
-    let again = send(&s.app, req("POST", "/$/resources", Some(vocabulary()))).await;
+    let again = send(
+        &s.app,
+        req(
+            "POST",
+            "/api/v1/server/catalog/resources",
+            Some(vocabulary()),
+        ),
+    )
+    .await;
     assert_eq!(
         (again.status, again.code().as_str()),
         (StatusCode::CONFLICT, "resource-exists")
     );
-    let list = send(&s.app, req("GET", "/$/resources", None)).await.json();
+    let list = send(&s.app, req("GET", "/api/v1/server/catalog/resources", None))
+        .await
+        .json();
     assert_eq!(list["resources"][0]["id"], "exv");
-    let one = send(&s.app, req("GET", "/$/resources/exv", None)).await;
+    let one = send(
+        &s.app,
+        req("GET", "/api/v1/server/catalog/resources/exv", None),
+    )
+    .await;
     assert_eq!(one.headers[header::ETAG].to_str().unwrap(), tag);
     let ttl = send(
         &s.app,
-        Request::get("/$/resources")
+        Request::get("/api/v1/server/catalog/resources")
             .header(header::ACCEPT, "text/turtle")
             .body(Body::empty())
             .unwrap(),
@@ -585,7 +610,15 @@ async fn resources_are_created_read_replaced_and_removed() {
             .starts_with("text/turtle")
     );
     assert!(ttl.text().contains("dcat:Catalog"), "{}", ttl.text());
-    let nt = send(&s.app, req("GET", "/$/resources/exv?format=ntriples", None)).await;
+    let nt = send(
+        &s.app,
+        req(
+            "GET",
+            "/api/v1/server/catalog/resources/exv?format=ntriples",
+            None,
+        ),
+    )
+    .await;
     assert!(nt.text().contains("<urn:x-sparkles:resource:exv>"));
 
     // members the catalog sets, unknown members and versions in a PUT are refused
@@ -603,7 +636,11 @@ async fn resources_are_created_read_replaced_and_removed() {
             "versions change",
         ),
     ] {
-        let r = send(&s.app, req("PUT", "/$/resources/exv", Some(body))).await;
+        let r = send(
+            &s.app,
+            req("PUT", "/api/v1/server/catalog/resources/exv", Some(body)),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
         assert!(r.text().contains(needle), "{}", r.text());
     }
@@ -613,7 +650,7 @@ async fn resources_are_created_read_replaced_and_removed() {
     o.insert("title".into(), json!("Renamed"));
     let stale = send(
         &s.app,
-        Request::put("/$/resources/exv")
+        Request::put("/api/v1/server/catalog/resources/exv")
             .header(header::IF_MATCH, "\"nope\"")
             .body(Body::from(body.to_string()))
             .unwrap(),
@@ -622,7 +659,7 @@ async fn resources_are_created_read_replaced_and_removed() {
     assert_eq!(stale.status, StatusCode::PRECONDITION_FAILED);
     let ok = send(
         &s.app,
-        Request::put("/$/resources/exv")
+        Request::put("/api/v1/server/catalog/resources/exv")
             .header(header::IF_MATCH, &tag)
             .body(Body::from(body.to_string()))
             .unwrap(),
@@ -637,7 +674,7 @@ async fn resources_are_created_read_replaced_and_removed() {
         &s.app,
         req(
             "POST",
-            "/$/resources/exv/versions",
+            "/api/v1/server/catalog/resources/exv/versions",
             Some(json!({"version": "2.1"})),
         ),
     )
@@ -647,21 +684,36 @@ async fn resources_are_created_read_replaced_and_removed() {
         &s.app,
         req(
             "POST",
-            "/$/resources/exv/versions",
+            "/api/v1/server/catalog/resources/exv/versions",
             Some(json!({"version": "2.1"})),
         ),
     )
     .await;
     assert_eq!(dup.code(), "version-exists");
-    let gone = send(&s.app, req("DELETE", "/$/resources/exv/versions/9", None)).await;
+    let gone = send(
+        &s.app,
+        req(
+            "DELETE",
+            "/api/v1/server/catalog/resources/exv/versions/9",
+            None,
+        ),
+    )
+    .await;
     assert_eq!(
         (gone.status, gone.code().as_str()),
         (StatusCode::NOT_FOUND, "no-such-version")
     );
     assert_eq!(
-        send(&s.app, req("DELETE", "/$/resources/exv/versions/2.1", None))
-            .await
-            .status,
+        send(
+            &s.app,
+            req(
+                "DELETE",
+                "/api/v1/server/catalog/resources/exv/versions/2.1",
+                None
+            )
+        )
+        .await
+        .status,
         StatusCode::NO_CONTENT
     );
     // a dataset resource pins the vocabulary, which then cannot go
@@ -671,36 +723,53 @@ async fn resources_are_created_read_replaced_and_removed() {
             "sources": [{"resource": "exv", "version": "2.0"}]}]}],
     });
     assert_eq!(
-        send(&s.app, req("POST", "/$/resources", Some(ds)))
-            .await
-            .status,
+        send(
+            &s.app,
+            req("POST", "/api/v1/server/catalog/resources", Some(ds))
+        )
+        .await
+        .status,
         StatusCode::CREATED
     );
-    let used = send(&s.app, req("DELETE", "/$/resources/exv", None)).await;
+    let used = send(
+        &s.app,
+        req("DELETE", "/api/v1/server/catalog/resources/exv", None),
+    )
+    .await;
     assert_eq!(
         (used.status, used.code().as_str()),
         (StatusCode::CONFLICT, "resource-in-use")
     );
     assert_eq!(
-        send(&s.app, req("DELETE", "/$/resources/built", None))
-            .await
-            .status,
+        send(
+            &s.app,
+            req("DELETE", "/api/v1/server/catalog/resources/built", None)
+        )
+        .await
+        .status,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        send(&s.app, req("DELETE", "/$/resources/exv", None))
-            .await
-            .status,
+        send(
+            &s.app,
+            req("DELETE", "/api/v1/server/catalog/resources/exv", None)
+        )
+        .await
+        .status,
         StatusCode::NO_CONTENT
     );
-    let missing = send(&s.app, req("GET", "/$/resources/exv", None)).await;
+    let missing = send(
+        &s.app,
+        req("GET", "/api/v1/server/catalog/resources/exv", None),
+    )
+    .await;
     assert_eq!(missing.code(), "no-such-resource");
     // a mirrored resource names the work it waits for
     let m = send(
         &s.app,
         req(
             "POST",
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             Some(json!({"id": "m", "kind": "source", "title": "M", "ownership": "mirrored"})),
         ),
     )
@@ -721,14 +790,20 @@ async fn licence_reports_follow_the_policy() {
             "license": "LicenseRef-imdb", "licenseClass": "restricted",
             "versions": [{"version": "1"}]});
         assert_eq!(
-            send(&s.app, req("POST", "/$/resources", Some(src)))
-                .await
-                .status,
+            send(
+                &s.app,
+                req("POST", "/api/v1/server/catalog/resources", Some(src))
+            )
+            .await
+            .status,
             StatusCode::CREATED
         );
-        let rep = send(&s.app, req("GET", "/$/resources/imdb/license", None))
-            .await
-            .json();
+        let rep = send(
+            &s.app,
+            req("GET", "/api/v1/server/catalog/resources/imdb/license", None),
+        )
+        .await
+        .json();
         assert_eq!(rep["verdict"], verdict);
         assert_eq!(
             rep["policy"],
@@ -736,21 +811,44 @@ async fn licence_reports_follow_the_policy() {
         );
         assert_eq!(rep["class"], "restricted");
         assert_eq!(rep["unaccepted"], json!(["imdb"]));
-        let acc = send(&s.app, req("POST", "/$/resources/imdb/acceptance", None)).await;
+        let acc = send(
+            &s.app,
+            req(
+                "POST",
+                "/api/v1/server/catalog/resources/imdb/acceptance",
+                None,
+            ),
+        )
+        .await;
         assert_eq!(acc.status, StatusCode::OK, "{}", acc.text());
         assert!(acc.json()["acceptance"]["at"].is_string());
         let rep = send(
             &s.app,
-            req("GET", "/$/resources/imdb/license?version=1", None),
+            req(
+                "GET",
+                "/api/v1/server/catalog/resources/imdb/license?version=1",
+                None,
+            ),
         )
         .await
         .json();
         assert!(rep.get("unaccepted").is_none(), "{rep}");
-        let w = send(&s.app, req("DELETE", "/$/resources/imdb/acceptance", None))
-            .await
-            .json();
+        let w = send(
+            &s.app,
+            req(
+                "DELETE",
+                "/api/v1/server/catalog/resources/imdb/acceptance",
+                None,
+            ),
+        )
+        .await
+        .json();
         assert!(w.get("acceptance").is_none());
-        let n = send(&s.app, req("GET", "/$/resources/imdb/notice", None)).await;
+        let n = send(
+            &s.app,
+            req("GET", "/api/v1/server/catalog/resources/imdb/notice", None),
+        )
+        .await;
         assert!(
             n.headers[header::CONTENT_TYPE]
                 .to_str()
@@ -765,7 +863,11 @@ async fn licence_reports_follow_the_policy() {
         assert!(n.text().contains("may not be redistributed"));
         let none = send(
             &s.app,
-            req("GET", "/$/resources/imdb/license?version=7", None),
+            req(
+                "GET",
+                "/api/v1/server/catalog/resources/imdb/license?version=7",
+                None,
+            ),
         )
         .await;
         assert_eq!(none.code(), "no-such-version");
@@ -781,14 +883,26 @@ async fn graph_downloads_and_server_dumps_apply_the_licence_policy() {
         let s = server(false, policy);
         let mut resource = vocabulary();
         resource["license"] = "CC-BY-NC-4.0".into();
-        let registered = send(&s.app, req("POST", "/$/resources", Some(resource))).await;
+        let registered = send(
+            &s.app,
+            req("POST", "/api/v1/server/catalog/resources", Some(resource)),
+        )
+        .await;
         assert_eq!(
             registered.status,
             StatusCode::CREATED,
             "{}",
             registered.text()
         );
-        let accepted = send(&s.app, req("POST", "/$/resources/exv/acceptance", None)).await;
+        let accepted = send(
+            &s.app,
+            req(
+                "POST",
+                "/api/v1/server/catalog/resources/exv/acceptance",
+                None,
+            ),
+        )
+        .await;
         assert!(accepted.status.is_success(), "{}", accepted.text());
         for (method, uri, success) in [
             ("GET", "/ds/data", StatusCode::OK),
@@ -876,7 +990,7 @@ async fn dataset_licence_covers_default_and_unlisted_graphs() {
             &s.app,
             req(
                 "POST",
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 Some(json!({
                     "id": id, "kind": "source", "title": id, "license": terms,
                     "versions": [{"version": "1"}]
@@ -891,7 +1005,7 @@ async fn dataset_licence_covers_default_and_unlisted_graphs() {
         ("CC-BY-NC-4.0", "open", true),
         ("CC0-1.0", "restricted", false),
     ] {
-        let registered = send(&s.app, req("POST", "/$/resources", Some(json!({
+        let registered = send(&s.app, req("POST", "/api/v1/server/catalog/resources", Some(json!({
             "id": "dataset", "kind": "dataset", "title": "Dataset", "dataset": "ds",
             "license": terms,
             "versions": [{"version": "1", "graphs": [{
@@ -934,7 +1048,11 @@ async fn dataset_licence_covers_default_and_unlisted_graphs() {
                 assert_eq!(enforce.status, StatusCode::OK, "{uri}: {}", enforce.text());
             }
         }
-        let removed = send(&s.app, req("DELETE", "/$/resources/dataset", None)).await;
+        let removed = send(
+            &s.app,
+            req("DELETE", "/api/v1/server/catalog/resources/dataset", None),
+        )
+        .await;
         assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.text());
     }
 }
@@ -1059,7 +1177,7 @@ graphs = ["urn:public"]
         request
     };
     provision_token(dir.path(), &format!("http://{addr}/private.nt"));
-    let registered = send(&app, post("/$/resources", Some(json!({
+    let registered = send(&app, post("/api/v1/server/catalog/resources", Some(json!({
         "id": "private", "kind": "source", "title": "Private source", "license": "CC-BY-NC-4.0",
         "versions": [{"version": "1", "distributions": [{
             "url": format!("http://{addr}/private.nt"), "sha256": recipe::hash(bytes)
@@ -1071,9 +1189,13 @@ graphs = ["urn:public"]
         "{}",
         registered.text()
     );
-    let accepted = send(&app, post("/$/resources/private/acceptance", None)).await;
+    let accepted = send(
+        &app,
+        post("/api/v1/server/catalog/resources/private/acceptance", None),
+    )
+    .await;
     assert!(accepted.status.is_success(), "{}", accepted.text());
-    let loaded = send(&app, post("/$/sources/ds/load", Some(json!({
+    let loaded = send(&app, post("/api/v1/datasets/ds/catalog/load", Some(json!({
         "format": 1, "kind": "recipe",
         "inputs": [{"source": {"resource": "private", "version": "1"}, "graph": "urn:hidden"}]
     })))).await;
@@ -1132,7 +1254,7 @@ graphs = ["urn:public"]
             let loaded = send(
                 &app,
                 get(
-                    &format!("/$/sources/ds/manifests/{load_commit}"),
+                    &format!("/api/v1/datasets/ds/catalog/manifests/{load_commit}"),
                     &admin,
                     false,
                 ),
@@ -1219,7 +1341,7 @@ async fn replaced_source_with_fork(
             &app,
             req(
                 "POST",
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 Some(json!({
                     "id": id, "kind": "source", "title": id, "license": terms,
                     "versions": [{"version": "1", "distributions": [{
@@ -1238,7 +1360,11 @@ async fn replaced_source_with_fork(
     }
     let accepted = send(
         &app,
-        req("POST", "/$/resources/restricted/acceptance", None),
+        req(
+            "POST",
+            "/api/v1/server/catalog/resources/restricted/acceptance",
+            None,
+        ),
     )
     .await;
     assert!(accepted.status.is_success(), "{}", accepted.text());
@@ -1256,7 +1382,7 @@ async fn replaced_source_with_fork(
             &app,
             req(
                 "POST",
-                "/$/sources/ds/load",
+                "/api/v1/datasets/ds/catalog/load",
                 Some(json!({
                     "format": 1, "kind": "recipe",
                     "inputs": [{"source": {"resource": resource, "version": "1"}, "graph": graph}]
@@ -1406,7 +1532,11 @@ async fn standalone_fork_backup(kind: DbType, native: bool) {
     .unwrap();
     st.attach("restored", DbType::Persistent, Some(&restored))
         .unwrap();
-    let manifest = send(&app, req("GET", "/$/sources/restored/manifests/0", None)).await;
+    let manifest = send(
+        &app,
+        req("GET", "/api/v1/datasets/restored/catalog/manifests/0", None),
+    )
+    .await;
     assert_eq!(manifest.status, StatusCode::OK, "{}", manifest.text());
     assert_eq!(
         manifest.json()["plan"]["files"][0]["source"]["resource"],
@@ -1481,7 +1611,15 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
         "{}",
         response.text()
     );
-    let manifest = send(&app, req("GET", "/$/sources/fork-copy/manifests/0", None)).await;
+    let manifest = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/fork-copy/catalog/manifests/0",
+            None,
+        ),
+    )
+    .await;
     assert_eq!(
         manifest.json()["plan"]["files"][0]["source"]["resource"],
         "restricted"
@@ -1541,24 +1679,26 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
 async fn a_read_only_server_refuses_catalog_writes() {
     let s = server(true, license::Policy::Warn);
     for (m, u) in [
-        ("POST", "/$/resources"),
-        ("PUT", "/$/resources/x"),
-        ("DELETE", "/$/resources/x"),
-        ("POST", "/$/resources/x/versions"),
-        ("DELETE", "/$/resources/x/versions/1"),
-        ("POST", "/$/resources/x/acceptance"),
-        ("DELETE", "/$/resources/x/acceptance"),
-        ("POST", "/$/resources/x/install/ds"),
+        ("POST", "/api/v1/server/catalog/resources"),
+        ("PUT", "/api/v1/server/catalog/resources/x"),
+        ("DELETE", "/api/v1/server/catalog/resources/x"),
+        ("POST", "/api/v1/server/catalog/resources/x/versions"),
+        ("DELETE", "/api/v1/server/catalog/resources/x/versions/1"),
+        ("POST", "/api/v1/server/catalog/resources/x/acceptance"),
+        ("DELETE", "/api/v1/server/catalog/resources/x/acceptance"),
+        ("POST", "/api/v1/datasets/ds/catalog/resources/x/install"),
     ] {
         let r = send(&s.app, req(m, u, Some(json!({})))).await;
         assert_eq!(
             (r.status, r.code().as_str()),
-            (StatusCode::FORBIDDEN, "server-read-only"),
+            (StatusCode::CONFLICT, "server-read-only"),
             "{m} {u}"
         );
     }
     assert_eq!(
-        send(&s.app, req("GET", "/$/resources", None)).await.status,
+        send(&s.app, req("GET", "/api/v1/server/catalog/resources", None))
+            .await
+            .status,
         StatusCode::OK
     );
 }
@@ -1570,27 +1710,47 @@ async fn an_unreadable_catalog_answers_503_on_every_route() {
     let newer = br#"{"format": 9, "resources": []}"#;
     std::fs::write(&f, newer).unwrap();
     for (m, u, b) in [
-        ("GET", "/$/resources", None),
-        ("POST", "/$/resources", Some(vocabulary())),
-        ("GET", "/$/resources/x", None),
-        (
-            "PUT",
-            "/$/resources/x",
-            Some(json!({"kind": "source", "title": "x"})),
-        ),
-        ("DELETE", "/$/resources/x", None),
+        ("GET", "/api/v1/server/catalog/resources", None),
         (
             "POST",
-            "/$/resources/x/versions",
+            "/api/v1/server/catalog/resources",
+            Some(vocabulary()),
+        ),
+        ("GET", "/api/v1/server/catalog/resources/x", None),
+        (
+            "PUT",
+            "/api/v1/server/catalog/resources/x",
+            Some(json!({"kind": "source", "title": "x"})),
+        ),
+        ("DELETE", "/api/v1/server/catalog/resources/x", None),
+        (
+            "POST",
+            "/api/v1/server/catalog/resources/x/versions",
             Some(json!({"version": "1"})),
         ),
-        ("DELETE", "/$/resources/x/versions/1", None),
-        ("POST", "/$/resources/x/acceptance", None),
-        ("DELETE", "/$/resources/x/acceptance", None),
-        ("GET", "/$/resources/x/license", None),
-        ("GET", "/$/resources/x/notice", None),
-        ("GET", "/$/resources/x/header", None),
-        ("POST", "/$/resources/x/install/ds", None),
+        (
+            "DELETE",
+            "/api/v1/server/catalog/resources/x/versions/1",
+            None,
+        ),
+        (
+            "POST",
+            "/api/v1/server/catalog/resources/x/acceptance",
+            None,
+        ),
+        (
+            "DELETE",
+            "/api/v1/server/catalog/resources/x/acceptance",
+            None,
+        ),
+        ("GET", "/api/v1/server/catalog/resources/x/license", None),
+        ("GET", "/api/v1/server/catalog/resources/x/notice", None),
+        ("GET", "/api/v1/server/catalog/resources/x/header", None),
+        (
+            "POST",
+            "/api/v1/datasets/ds/catalog/resources/x/install",
+            None,
+        ),
     ] {
         let r = send(&s.app, req(m, u, b)).await;
         assert_eq!(
@@ -1623,14 +1783,20 @@ async fn the_header_is_read_and_compared() {
         .unwrap()
         .push(json!({"dataset": "ds", "graph": "http://ex/empty"}));
     assert_eq!(
-        send(&s.app, req("POST", "/$/resources", Some(v)))
-            .await
-            .status,
+        send(
+            &s.app,
+            req("POST", "/api/v1/server/catalog/resources", Some(v))
+        )
+        .await
+        .status,
         StatusCode::CREATED
     );
-    let h = send(&s.app, req("GET", "/$/resources/exv/header", None))
-        .await
-        .json();
+    let h = send(
+        &s.app,
+        req("GET", "/api/v1/server/catalog/resources/exv/header", None),
+    )
+    .await
+    .json();
     let g = &h["graphs"];
     assert_eq!(g[0]["found"], true, "{h}");
     assert_eq!(g[0]["versionInfo"], "2.0");
@@ -1643,14 +1809,17 @@ async fn the_header_is_read_and_compared() {
         &s.app,
         req(
             "POST",
-            "/$/resources/exv/versions",
+            "/api/v1/server/catalog/resources/exv/versions",
             Some(json!({"version": "3.0", "license": "CC0-1.0"})),
         ),
     )
     .await;
-    let h = send(&s.app, req("GET", "/$/resources/exv/header", None))
-        .await
-        .json();
+    let h = send(
+        &s.app,
+        req("GET", "/api/v1/server/catalog/resources/exv/header", None),
+    )
+    .await
+    .json();
     let d = h["graphs"][0]["disagreements"].as_array().unwrap();
     assert_eq!(d.len(), 2, "{h}");
     // only a vocabulary has a header
@@ -1658,12 +1827,16 @@ async fn the_header_is_read_and_compared() {
         &s.app,
         req(
             "POST",
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             Some(json!({"id": "s", "kind": "source", "title": "S"})),
         ),
     )
     .await;
-    let r = send(&s.app, req("GET", "/$/resources/s/header", None)).await;
+    let r = send(
+        &s.app,
+        req("GET", "/api/v1/server/catalog/resources/s/header", None),
+    )
+    .await;
     assert_eq!(r.code(), "not-a-vocabulary");
 }
 
@@ -1674,12 +1847,28 @@ async fn a_vocabulary_installs_its_namespaces_and_its_imports() {
         "namespaces": [{"prefix": "base", "iri": "http://ex/base#"},
                        {"prefix": "rdfs", "iri": "http://www.w3.org/2000/01/rdf-schema#"}],
         "versions": [{"version": "1"}]});
-    send(&s.app, req("POST", "/$/resources", Some(base))).await;
+    send(
+        &s.app,
+        req("POST", "/api/v1/server/catalog/resources", Some(base)),
+    )
+    .await;
     let mut v = vocabulary();
     v["versions"][0]["imports"] = json!([{"resource": "base", "version": "1"}]);
-    let r = send(&s.app, req("POST", "/$/resources", Some(v))).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/server/catalog/resources", Some(v)),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let out = send(&s.app, req("POST", "/$/resources/exv/install/ds", None)).await;
+    let out = send(
+        &s.app,
+        req(
+            "POST",
+            "/api/v1/datasets/ds/catalog/resources/exv/install",
+            None,
+        ),
+    )
+    .await;
     assert_eq!(out.status, StatusCode::OK, "{}", out.text());
     let j = out.json();
     let installed: Vec<&str> = j["installed"]
@@ -1691,14 +1880,24 @@ async fn a_vocabulary_installs_its_namespaces_and_its_imports() {
     assert_eq!(installed.len(), 2, "{j}");
     assert!(installed.contains(&"exv") && installed.contains(&"base"));
     assert_eq!(j["unchanged"][0]["prefix"], "rdfs");
-    let p = send(&s.app, req("GET", "/$/prefixes/ds", None))
-        .await
-        .json();
+    let p = send(
+        &s.app,
+        req("GET", "/api/v1/datasets/ds/settings/prefixes", None),
+    )
+    .await
+    .json();
     assert_eq!(p["prefixes"]["exv"], "http://ex/v#", "{p}");
     // installing again changes nothing
-    let again = send(&s.app, req("POST", "/$/resources/exv/install/ds", None))
-        .await
-        .json();
+    let again = send(
+        &s.app,
+        req(
+            "POST",
+            "/api/v1/datasets/ds/catalog/resources/exv/install",
+            None,
+        ),
+    )
+    .await
+    .json();
     assert_eq!(again["installed"], json!([]));
     // a prefix bound elsewhere conflicts unless replaced
     let set = send(
@@ -1710,7 +1909,15 @@ async fn a_vocabulary_installs_its_namespaces_and_its_imports() {
     )
     .await;
     assert_eq!(set.status, StatusCode::OK, "{}", set.text());
-    let c = send(&s.app, req("POST", "/$/resources/exv/install/ds", None)).await;
+    let c = send(
+        &s.app,
+        req(
+            "POST",
+            "/api/v1/datasets/ds/catalog/resources/exv/install",
+            None,
+        ),
+    )
+    .await;
     assert_eq!(
         (c.status, c.code().as_str()),
         (StatusCode::CONFLICT, "prefix-conflict"),
@@ -1720,28 +1927,51 @@ async fn a_vocabulary_installs_its_namespaces_and_its_imports() {
     assert_eq!(c.json()["conflicts"][0]["bound"], "http://other/");
     let ok = send(
         &s.app,
-        req("POST", "/$/resources/exv/install/ds?replace=true", None),
+        req(
+            "POST",
+            "/api/v1/datasets/ds/catalog/resources/exv/install?replace=true",
+            None,
+        ),
     )
     .await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
     assert_eq!(ok.json()["replaced"][0]["prefix"], "exv");
-    let p = send(&s.app, req("GET", "/$/prefixes/ds", None))
-        .await
-        .json();
+    let p = send(
+        &s.app,
+        req("GET", "/api/v1/datasets/ds/settings/prefixes", None),
+    )
+    .await
+    .json();
     assert_eq!(p["prefixes"]["exv"], "http://ex/v#");
     let src = send(
         &s.app,
         req(
             "POST",
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             Some(json!({"id": "s", "kind": "source", "title": "S"})),
         ),
     )
     .await;
     assert_eq!(src.status, StatusCode::CREATED);
-    let r = send(&s.app, req("POST", "/$/resources/s/install/ds", None)).await;
+    let r = send(
+        &s.app,
+        req(
+            "POST",
+            "/api/v1/datasets/ds/catalog/resources/s/install",
+            None,
+        ),
+    )
+    .await;
     assert_eq!(r.code(), "not-a-vocabulary");
-    let r = send(&s.app, req("POST", "/$/resources/exv/install/nope", None)).await;
+    let r = send(
+        &s.app,
+        req(
+            "POST",
+            "/api/v1/datasets/nope/catalog/resources/exv/install",
+            None,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -1789,7 +2019,7 @@ async fn sentinels_and_listed_licences_keep_their_class() {
             &s.app,
             req(
                 "POST",
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 Some(json!({"id": "x", "kind": "source", "title": "X",
                     "license": lic, "licenseClass": class})),
             ),
@@ -1801,7 +2031,7 @@ async fn sentinels_and_listed_licences_keep_their_class() {
         &s.app,
         req(
             "POST",
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             Some(
                 json!({"id": "x", "kind": "source", "title": "X", "license": "NONE",
                 "versions": [{"version": "1"}]}),
@@ -1810,9 +2040,12 @@ async fn sentinels_and_listed_licences_keep_their_class() {
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED);
-    let rep = send(&s.app, req("GET", "/$/resources/x/license", None))
-        .await
-        .json();
+    let rep = send(
+        &s.app,
+        req("GET", "/api/v1/server/catalog/resources/x/license", None),
+    )
+    .await
+    .json();
     assert_eq!(
         (rep["class"].as_str(), rep["verdict"].as_str()),
         (Some("unknown"), Some("refuse"))
@@ -1825,7 +2058,11 @@ async fn an_install_plans_again_after_a_concurrent_prefix_write() {
     let base = json!({"id": "base", "kind": "vocabulary", "title": "Base",
         "namespaces": [{"prefix": "base", "iri": "http://ex/base#"}],
         "versions": [{"version": "1"}]});
-    send(&s.app, req("POST", "/$/resources", Some(base))).await;
+    send(
+        &s.app,
+        req("POST", "/api/v1/server/catalog/resources", Some(base)),
+    )
+    .await;
     let ds = s.st.get("ds").unwrap();
     sparkles_runtime::resources::http::BEFORE_INSTALL_WRITE
         .lock()
@@ -1839,16 +2076,27 @@ async fn an_install_plans_again_after_a_concurrent_prefix_write() {
                 .unwrap();
             }),
         );
-    let r = send(&s.app, req("POST", "/$/resources/base/install/ds", None)).await;
+    let r = send(
+        &s.app,
+        req(
+            "POST",
+            "/api/v1/datasets/ds/catalog/resources/base/install",
+            None,
+        ),
+    )
+    .await;
     assert_eq!(
         (r.status, r.code().as_str()),
         (StatusCode::CONFLICT, "prefix-conflict"),
         "{}",
         r.text()
     );
-    let p = send(&s.app, req("GET", "/$/prefixes/ds", None))
-        .await
-        .json();
+    let p = send(
+        &s.app,
+        req("GET", "/api/v1/datasets/ds/settings/prefixes", None),
+    )
+    .await
+    .json();
     assert_eq!(p["prefixes"]["base"], "http://elsewhere/");
 }
 
@@ -1919,9 +2167,9 @@ fn an_oversized_file_is_refused_and_kept() {
 #[test]
 fn header_reads_count_as_queries() {
     let c = sparkles_runtime::ratelimit::classify(
-        Some("/$/resources/{id}/header"),
+        Some("/api/v1/server/catalog/resources/{id}/header"),
         &axum::http::Method::GET,
-        &"/$/resources/x/header".parse().unwrap(),
+        &"/api/v1/server/catalog/resources/x/header".parse().unwrap(),
         &axum::http::HeaderMap::new(),
     );
     assert!(matches!(c, Some(sparkles_runtime::ratelimit::Class::Query)));
@@ -2045,9 +2293,12 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
         }]}],
     });
     assert_eq!(
-        send(&app, req("POST", "/$/resources", Some(source)))
-            .await
-            .status,
+        send(
+            &app,
+            req("POST", "/api/v1/server/catalog/resources", Some(source))
+        )
+        .await
+        .status,
         StatusCode::CREATED
     );
     let document = json!({
@@ -2056,7 +2307,11 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
     });
     let mut bad = document.clone();
     bad["inputs"][0]["rdfFormat"] = "trig".into();
-    let refused = send(&app, req("POST", "/$/sources/ds/load", Some(bad))).await;
+    let refused = send(
+        &app,
+        req("POST", "/api/v1/datasets/ds/catalog/load", Some(bad)),
+    )
+    .await;
     assert_eq!(
         refused.status,
         StatusCode::BAD_REQUEST,
@@ -2065,14 +2320,22 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
     );
     let mut bad = document.clone();
     bad["inputs"][0]["graph"] = "URN:x-sparkles:iri-reservations:example".into();
-    let refused = send(&app, req("POST", "/$/sources/ds/load", Some(bad))).await;
+    let refused = send(
+        &app,
+        req("POST", "/api/v1/datasets/ds/catalog/load", Some(bad)),
+    )
+    .await;
     assert_eq!(
         refused.status,
         StatusCode::BAD_REQUEST,
         "{}",
         refused.text()
     );
-    let loaded = send(&app, req("POST", "/$/sources/ds/load", Some(document))).await;
+    let loaded = send(
+        &app,
+        req("POST", "/api/v1/datasets/ds/catalog/load", Some(document)),
+    )
+    .await;
     assert_eq!(loaded.status, StatusCode::OK, "{}", loaded.text());
     assert_eq!(loaded.headers[header::CACHE_CONTROL], "no-store");
     let loaded = loaded.json();
@@ -2084,7 +2347,7 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
         serde_json::from_slice::<J>(&std::fs::read(&manifest).unwrap()).unwrap(),
         loaded["manifest"]
     );
-    let reload_path = format!("/$/sources/ds/manifests/{seq}/reload");
+    let reload_path = format!("/api/v1/datasets/ds/catalog/manifests/{seq}/reload");
     let reloaded = send(&app, req("POST", &reload_path, None)).await;
     assert_eq!(reloaded.status, StatusCode::OK, "{}", reloaded.text());
     let reloaded = reloaded.json();
@@ -2152,7 +2415,7 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
             .file(&format!("source-manifests/{}.json", seq + 2))
             .is_none()
     );
-    let read_path = format!("/$/sources/ds/manifests/{seq}");
+    let read_path = format!("/api/v1/datasets/ds/catalog/manifests/{seq}");
     let read = send(&app, req("GET", &read_path, None)).await;
     assert_eq!(read.json(), loaded["manifest"]);
     assert_eq!(read.headers[header::CACHE_CONTROL], "no-store");
@@ -2221,7 +2484,7 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
             assert_eq!(restored.store.head_commit().seq, seq + 2);
             assert_eq!(restored.store.snapshot().len(), 2);
             let app = crate::router(restored_st.clone());
-            let path = format!("/$/sources/{name}/manifests/{seq}");
+            let path = format!("/api/v1/datasets/{name}/catalog/manifests/{seq}");
             let r = send(&app, req("GET", &path, None)).await;
             assert_eq!(r.status, expected, "{}", r.text());
             assert_eq!(r.json(), loaded["manifest"]);
@@ -2242,20 +2505,24 @@ async fn import_lock_checks_format_and_digest_and_mint_reserves_in_a_dedicated_g
         "namespace": "http://ex/v#",
         "rule": {"kind": "slug", "template": "{slug}"},
     });
-    let response = send(&s.app, req("POST", "/$/resources", Some(v))).await;
+    let response = send(
+        &s.app,
+        req("POST", "/api/v1/server/catalog/resources", Some(v)),
+    )
+    .await;
     assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
     let unknown = send(
         &s.app,
         req(
             "POST",
-            "/$/resources/exv/versions/2.0/lock",
+            "/api/v1/server/catalog/resources/exv/versions/2.0/lock",
             Some(json!({"future":true,"format":22,"kind":"future"})),
         ),
     )
     .await;
     assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
     assert!(unknown.text().contains("unsupported document format 22"));
-    let lock_path = "/$/resources/exv/versions/2.0/lock";
+    let lock_path = "/api/v1/server/catalog/resources/exv/versions/2.0/lock";
     let lock = send(&s.app, req("GET", lock_path, None)).await.json();
     assert_eq!(
         lock,
@@ -2273,7 +2540,7 @@ async fn import_lock_checks_format_and_digest_and_mint_reserves_in_a_dedicated_g
     let mint = || {
         req(
             "POST",
-            "/$/resources/exv/mint/ds",
+            "/api/v1/datasets/ds/catalog/resources/exv/mint",
             Some(json!({"label":"Term Name"})),
         )
     };
@@ -2398,9 +2665,13 @@ async fn automatic_iri_policies_allow_an_omitted_label_and_reserve_unique_terms(
         let mut v = vocabulary();
         v["id"] = json!(name);
         v["iriPolicy"] = json!({"namespace": "http://ex/v#", "rule": rule});
-        let result = send(&s.app, req("POST", "/$/resources", Some(v))).await;
+        let result = send(
+            &s.app,
+            req("POST", "/api/v1/server/catalog/resources", Some(v)),
+        )
+        .await;
         assert_eq!(result.status, StatusCode::CREATED, "{}", result.text());
-        let path = format!("/$/resources/{name}/mint/ds");
+        let path = format!("/api/v1/datasets/ds/catalog/resources/{name}/mint");
         let mut minted = Vec::new();
         for _ in 0..2 {
             let result = send(&s.app, req("POST", &path, Some(json!({})))).await;
@@ -2454,7 +2725,11 @@ async fn source_load_refuses_unaccepted_import_terms_and_private_destinations() 
         }],
     });
     for item in [restricted, source] {
-        let result = send(&s.app, req("POST", "/$/resources", Some(item))).await;
+        let result = send(
+            &s.app,
+            req("POST", "/api/v1/server/catalog/resources", Some(item)),
+        )
+        .await;
         assert_eq!(result.status, StatusCode::CREATED, "{}", result.text());
     }
     let ds = s.st.get("ds").unwrap();
@@ -2464,17 +2739,29 @@ async fn source_load_refuses_unaccepted_import_terms_and_private_destinations() 
     }]});
     let result = send(
         &s.app,
-        req("POST", "/$/sources/ds/load", Some(document.clone())),
+        req(
+            "POST",
+            "/api/v1/datasets/ds/catalog/load",
+            Some(document.clone()),
+        ),
     )
     .await;
     assert_eq!(result.code(), "license-unaccepted", "{}", result.text());
     let acceptance = send(
         &s.app,
-        req("POST", "/$/resources/restricted/acceptance", None),
+        req(
+            "POST",
+            "/api/v1/server/catalog/resources/restricted/acceptance",
+            None,
+        ),
     )
     .await;
     assert!(acceptance.status.is_success(), "{}", acceptance.text());
-    let result = send(&s.app, req("POST", "/$/sources/ds/load", Some(document))).await;
+    let result = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/catalog/load", Some(document)),
+    )
+    .await;
     assert_eq!(result.code(), "source-fetch-failed", "{}", result.text());
     assert!(result.text().contains("loopback"), "{}", result.text());
     assert_eq!(ds.store.head_commit().seq, head);
@@ -2585,7 +2872,7 @@ async fn export_manifest_check_honors_cancellation_and_deadline() {
             &app,
             req(
                 "POST",
-                "/$/resources",
+                "/api/v1/server/catalog/resources",
                 Some(json!({
                     "id": "open", "kind": "source", "title": "Open", "license": "CC0-1.0",
                     "versions": [{"version": "1", "distributions": [{
@@ -2603,7 +2890,7 @@ async fn export_manifest_check_honors_cancellation_and_deadline() {
             &app,
             req(
                 "POST",
-                "/$/sources/ds/load",
+                "/api/v1/datasets/ds/catalog/load",
                 Some(json!({
                     "format": 1, "kind": "recipe",
                     "inputs": [{"source": {"resource": "open", "version": "1"}, "graph": "urn:g"}]
@@ -2689,7 +2976,7 @@ async fn in_memory_manifest_ring_eviction_retains_restricted_provenance() {
         &app,
         req(
             "POST",
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             Some(json!({
                 "id": "restricted", "kind": "source", "title": "restricted", "license": "CC-BY-NC-4.0",
                 "versions": [{"version": "1", "distributions": [{
@@ -2702,7 +2989,11 @@ async fn in_memory_manifest_ring_eviction_retains_restricted_provenance() {
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
     let accepted = send(
         &app,
-        req("POST", "/$/resources/restricted/acceptance", None),
+        req(
+            "POST",
+            "/api/v1/server/catalog/resources/restricted/acceptance",
+            None,
+        ),
     )
     .await;
     assert!(accepted.status.is_success(), "{}", accepted.text());
@@ -2711,7 +3002,7 @@ async fn in_memory_manifest_ring_eviction_retains_restricted_provenance() {
         &app,
         req(
             "POST",
-            "/$/sources/ds/load",
+            "/api/v1/datasets/ds/catalog/load",
             Some(json!({
                 "format": 1, "kind": "recipe",
                 "inputs": [{"source": {"resource": "restricted", "version": "1"}, "graph": "urn:r"}]
@@ -2784,7 +3075,11 @@ async fn in_memory_manifest_ring_eviction_retains_restricted_provenance() {
     assert_eq!(
         send(
             &app,
-            req("GET", &format!("/$/sources/ds/manifests/{load_seq}"), None)
+            req(
+                "GET",
+                &format!("/api/v1/datasets/ds/catalog/manifests/{load_seq}"),
+                None
+            )
         )
         .await
         .status,
@@ -2883,21 +3178,31 @@ async fn interrupted_credentialed_source_resumes_and_checks_the_whole_file() {
         let item = json!({"id":"terms","kind":"source","title":"Terms","license":"CC-BY-NC-4.0",
             "versions":[{"version":"1","distributions":[{"url":url,"sha256":recipe::hash(&BODY),"byteSize":BODY.len()}]}]});
         assert_eq!(
-            send(&app, req("POST", "/$/resources", Some(item)))
-                .await
-                .status,
+            send(
+                &app,
+                req("POST", "/api/v1/server/catalog/resources", Some(item))
+            )
+            .await
+            .status,
             StatusCode::CREATED
         );
         assert!(
-            send(&app, req("POST", "/$/resources/terms/acceptance", None))
-                .await
-                .status
-                .is_success()
+            send(
+                &app,
+                req(
+                    "POST",
+                    "/api/v1/server/catalog/resources/terms/acceptance",
+                    None
+                )
+            )
+            .await
+            .status
+            .is_success()
         );
         let load = || {
             req(
                 "POST",
-                "/$/sources/ds/load",
+                "/api/v1/datasets/ds/catalog/load",
                 Some(
                     json!({"format":1,"kind":"recipe","inputs":[{"source":{"resource":"terms","version":"1"},"graph":"urn:g"}]}),
                 ),
@@ -2947,12 +3252,20 @@ async fn lock_proposal_verifies_baseline_and_records_diff_and_gates_only_on_bran
             "versions":[{"version":"1","imports":[{"resource":"imported","version":"1"}]},
                         {"version":"2","imports":[{"resource":"imported","version":"2"}]}]}),
     ] {
-        let r = send(&s.app, req("POST", "/$/resources", Some(item))).await;
+        let r = send(
+            &s.app,
+            req("POST", "/api/v1/server/catalog/resources", Some(item)),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     }
     let lock = send(
         &s.app,
-        req("GET", "/$/resources/root/versions/1/lock", None),
+        req(
+            "GET",
+            "/api/v1/server/catalog/resources/root/versions/1/lock",
+            None,
+        ),
     )
     .await
     .json();
@@ -2960,7 +3273,7 @@ async fn lock_proposal_verifies_baseline_and_records_diff_and_gates_only_on_bran
     ds.store
         .create_branch("review", &Default::default())
         .unwrap();
-    let url = "/$/resources/root/versions/2/lock/propose/ds";
+    let url = "/api/v1/datasets/ds/catalog/resources/root/versions/2/lock/propose";
     assert_eq!(
         send(&s.app, req("POST", url, Some(lock.clone())))
             .await
@@ -3039,22 +3352,36 @@ async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
         let item = json!({"id":id,"kind":"source","title":id,"license":terms,
             "versions":[{"version":"1","distributions":[{"url":url,"sha256":recipe::hash(bytes)}]}]});
         assert_eq!(
-            send(&app, req("POST", "/$/resources", Some(item)))
-                .await
-                .status,
+            send(
+                &app,
+                req("POST", "/api/v1/server/catalog/resources", Some(item))
+            )
+            .await
+            .status,
             StatusCode::CREATED
         );
         if id == "r" {
             provision_token(dir.path(), &url);
             assert!(
-                send(&app, req("POST", "/$/resources/r/acceptance", None))
-                    .await
-                    .status
-                    .is_success()
+                send(
+                    &app,
+                    req(
+                        "POST",
+                        "/api/v1/server/catalog/resources/r/acceptance",
+                        None
+                    )
+                )
+                .await
+                .status
+                .is_success()
             );
         }
         let recipe = json!({"format":1,"kind":"recipe","inputs":[{"source":{"resource":id,"version":"1"},"graph":format!("urn:{id}")}]});
-        let r = send(&app, req("POST", "/$/sources/ds/load", Some(recipe))).await;
+        let r = send(
+            &app,
+            req("POST", "/api/v1/datasets/ds/catalog/load", Some(recipe)),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         seqs.push(ds.store.head_commit().seq);
     }
@@ -3090,7 +3417,11 @@ async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
         );
         let r = send(
             &app,
-            req("GET", &format!("/$/sources/ds/manifests/{seq}"), None),
+            req(
+                "GET",
+                &format!("/api/v1/datasets/ds/catalog/manifests/{seq}"),
+                None,
+            ),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -3146,7 +3477,11 @@ async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
         .unwrap();
     st.attach("cloned", DbType::Persistent, Some(&cloned))
         .unwrap();
-    let r = send(&app, req("GET", "/$/sources/cloned/manifests/0", None)).await;
+    let r = send(
+        &app,
+        req("GET", "/api/v1/datasets/cloned/catalog/manifests/0", None),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["plan"]["files"].as_array().unwrap().len(), 1);
     assert_eq!(r.json()["plan"]["files"][0]["graph"], "urn:r");
@@ -3158,7 +3493,11 @@ async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
     );
     let r = send(
         &app,
-        req("POST", "/$/sources/cloned/manifests/0/reload", None),
+        req(
+            "POST",
+            "/api/v1/datasets/cloned/catalog/manifests/0/reload",
+            None,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -3167,7 +3506,7 @@ async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
         &app,
         req(
             "POST",
-            &format!("/$/sources/ds/manifests/{}/reload", seqs[0]),
+            &format!("/api/v1/datasets/ds/catalog/manifests/{}/reload", seqs[0]),
             None,
         ),
     )
@@ -3184,9 +3523,12 @@ async fn ontology_discovers_graph_policy_and_concurrent_mints_are_distinct() {
     let mut v = vocabulary();
     v["iriPolicy"] = json!({"namespace":"http://ex/v#","rule":{"kind":"sequence","start":1,"end":2,"stem":"C","width":3}});
     assert_eq!(
-        send(&s.app, req("POST", "/$/resources", Some(v)))
-            .await
-            .status,
+        send(
+            &s.app,
+            req("POST", "/api/v1/server/catalog/resources", Some(v))
+        )
+        .await
+        .status,
         StatusCode::CREATED
     );
     for (graph, n) in [("http://ex/vocab/g", 1), ("urn:other", 0)] {
@@ -3194,7 +3536,7 @@ async fn ontology_discovers_graph_policy_and_concurrent_mints_are_distinct() {
             &s.app,
             req(
                 "GET",
-                &format!("/$/ontology/ds/iri-policy?graph={graph}"),
+                &format!("/api/v1/datasets/ds/ontology/iri-policy?graph={graph}"),
                 None,
             ),
         )
@@ -3205,7 +3547,11 @@ async fn ontology_discovers_graph_policy_and_concurrent_mints_are_distinct() {
     let mint = || {
         send(
             &s.app,
-            req("POST", "/$/resources/exv/mint/ds", Some(json!({}))),
+            req(
+                "POST",
+                "/api/v1/datasets/ds/catalog/resources/exv/mint",
+                Some(json!({})),
+            ),
         )
     };
     let (a, b) = tokio::join!(mint(), mint());
@@ -3221,7 +3567,11 @@ const TRIPLE: &[u8] = b"<urn:a> <urn:p> <urn:b> .\n";
 async fn register(app: &Router, id: &str, url: &str, license: &str, digest: &str, size: usize) {
     let item = json!({"id":id,"kind":"source","title":id,"license":license,
         "versions":[{"version":"1","distributions":[{"url":url,"sha256":digest,"byteSize":size}]}]});
-    let r = send(app, req("POST", "/$/resources", Some(item))).await;
+    let r = send(
+        app,
+        req("POST", "/api/v1/server/catalog/resources", Some(item)),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 }
 
@@ -3229,7 +3579,7 @@ async fn load_into(app: &Router, dataset: &str, id: &str) -> Resp {
     let recipe = json!({"format":1,"kind":"recipe","inputs":[{
         "source":{"resource":id,"version":"1"},"graph":format!("urn:{id}")
     }]});
-    let path = format!("/$/sources/{dataset}/load");
+    let path = format!("/api/v1/datasets/{dataset}/catalog/load");
     send(app, req("POST", &path, Some(recipe))).await
 }
 
@@ -3365,7 +3715,11 @@ async fn only_bytes_that_anyone_can_fetch_serve_another_url() {
     }
     let r = send(
         &app,
-        req("POST", "/$/resources/restricted/acceptance", None),
+        req(
+            "POST",
+            "/api/v1/server/catalog/resources/restricted/acceptance",
+            None,
+        ),
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());

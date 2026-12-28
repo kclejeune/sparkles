@@ -401,7 +401,7 @@ async fn tasks_beyond_the_cap_wait_queued() {
     // a queued task that is cancelled never runs
     let r = send(
         &s.app,
-        Request::delete(format!("/$/tasks/{b}"))
+        Request::post(format!("/api/v1/server/tasks/{b}/cancel"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -448,7 +448,7 @@ async fn the_task_list_never_drops_queued_or_running_tasks() {
     // still listed, so still cancellable
     let r = send(
         &s.app,
-        Request::delete(format!("/$/tasks/{running}"))
+        Request::post(format!("/api/v1/server/tasks/{running}/cancel"))
             .body(Body::empty())
             .unwrap(),
     )

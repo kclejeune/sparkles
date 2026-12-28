@@ -1,4 +1,4 @@
-//! Archive transfers between two servers: `GET /$/export/{ds}` as a task on the source,
+//! Archive transfers between two servers: `GET /api/v1/datasets/{ds}/archive` as a task on the source,
 //! remote clones and archive uploads on the destination, and how each side ends when the
 //! other fails.
 
@@ -140,7 +140,7 @@ async fn export_ended(st: &AppState) -> Task {
 async fn remote_clone(app: &Router, addr: SocketAddr, more: &str) -> String {
     let r = post_json_body(
         app,
-        "/$/datasets/prod/clone",
+        "/api/v1/datasets/prod/clone",
         format!(r#"{{"name":"copy","remote":{{"url":"http://{addr}/prod"{more}}}}}"#),
     )
     .await;
@@ -149,7 +149,7 @@ async fn remote_clone(app: &Router, addr: SocketAddr, more: &str) -> String {
 }
 
 fn upload(body: Body) -> Request<Body> {
-    Request::post("/$/datasets/prod/clone?name=copy")
+    Request::post("/api/v1/datasets/prod/clone?name=copy")
         .header(header::CONTENT_TYPE, sparkles::cloning::ARCHIVE_MEDIA_TYPE)
         .body(body)
         .unwrap()
@@ -263,14 +263,14 @@ async fn transfers_match_an_offline_archive_and_keep_the_lineage() {
 
     let wire = get_uri(
         &a_app,
-        &format!("/$/export/prod?branch=dev&at=commit:{cut}"),
+        &format!("/api/v1/datasets/prod/archive?branch=dev&at=commit:{cut}"),
     )
     .await;
     assert_eq!(wire.status, StatusCode::OK, "{}", wire.text());
     let export = export_ended(&a).await;
     assert_eq!(export.detail.unwrap()["bytes"], wire.body.len() as u64);
     let mut request = upload(Body::from(wire.body.clone()));
-    *request.uri_mut() = "/$/datasets/prod/clone?name=uploaded".parse().unwrap();
+    *request.uri_mut() = "/api/v1/datasets/prod/clone?name=uploaded".parse().unwrap();
     let r = send(&b_app, request).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let task = ended(&b, r.json()["id"].as_str().unwrap()).await;
@@ -315,7 +315,11 @@ async fn transfers_match_an_offline_archive_and_keep_the_lineage() {
         let dir = b_dir.path().join("databases").join(name);
         assert_eq!(origin(&dir), expected_origin, "{name}");
         assert_eq!(settings(&dir), expected_settings, "{name}");
-        let cache = get_json(&b_app, &format!("/$/service-cache/{name}")).await;
+        let cache = get_json(
+            &b_app,
+            &format!("/api/v1/datasets/{name}/settings/service-cache"),
+        )
+        .await;
         assert_eq!(cache["ttlSeconds"], 17, "{name}");
         // the lineage goes on from a new root
         assert_eq!(ds.store.snapshot().commit, 0, "{name}");
@@ -347,7 +351,11 @@ async fn cancelling_a_remote_clone_cancels_the_source_export() {
         spooled()
     };
 
-    let r = send(&app, empty_req("DELETE", &format!("/$/tasks/{id}"))).await;
+    let r = send(
+        &app,
+        empty_req("POST", &format!("/api/v1/server/tasks/{id}/cancel")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(ended(&b, &id).await.state, "cancelled");
     nothing_left(&b);
@@ -403,7 +411,7 @@ async fn an_export_takes_the_deadline_it_is_given() {
     });
     let app = router(st.clone());
     for (query, expected) in [("", "failed"), ("?timeout=50", "done")] {
-        let request = empty_req("GET", &format!("/$/export/prod{query}"));
+        let request = empty_req("GET", &format!("/api/v1/datasets/prod/archive{query}"));
         let r = app.clone().oneshot(request).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -413,7 +421,7 @@ async fn an_export_takes_the_deadline_it_is_given() {
     }
     // a deadline that passes before the export starts is an error status without a task
     let last = find(&st, EXPORT_TASK).unwrap().id;
-    let r = get_uri(&app, "/$/export/prod?timeout=0.000001").await;
+    let r = get_uri(&app, "/api/v1/datasets/prod/archive?timeout=0.000001").await;
     assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
     assert_eq!(r.json()["timeoutSeconds"], 0.000001);
     assert_eq!(find(&st, EXPORT_TASK).unwrap().id, last);
@@ -441,7 +449,7 @@ async fn an_exports_deadline_includes_its_wait_for_memory() {
     let held = pool.try_grant(pool.capacity()).unwrap();
     let unfinished = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
     for body in [Body::empty(), Body::from_stream(unfinished)] {
-        let mut request = empty_req("GET", "/$/export/prod?timeout=0.3");
+        let mut request = empty_req("GET", "/api/v1/datasets/prod/archive?timeout=0.3");
         *request.body_mut() = body;
         let r = tokio::time::timeout(WAIT, send(&app, request));
         let r = r.await.expect("an answer at the deadline");
@@ -453,7 +461,7 @@ async fn an_exports_deadline_includes_its_wait_for_memory() {
 
     // the memory is freed after 3 of 5 seconds: the unread export has the other 2
     let start = Instant::now();
-    let request = empty_req("GET", "/$/export/prod?timeout=5");
+    let request = empty_req("GET", "/api/v1/datasets/prod/archive?timeout=5");
     let waiting = tokio::spawn(app.clone().oneshot(request));
     eventually("a waiting export", || pool.waiting() == 1).await;
     tokio::time::sleep_until((start + Duration::from_secs(3)).into()).await;
@@ -486,7 +494,7 @@ async fn an_export_stops_with_its_task_and_with_its_client() {
     });
     let app = router(st.clone());
     let open = || async {
-        let request = empty_req("GET", "/$/export/prod");
+        let request = empty_req("GET", "/api/v1/datasets/prod/archive");
         let r = app.clone().oneshot(request).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let task = find(&st, EXPORT_TASK).unwrap();
@@ -494,7 +502,11 @@ async fn an_export_stops_with_its_task_and_with_its_client() {
         (r.into_body(), task.id)
     };
     let (body, id) = open().await;
-    let r = send(&app, empty_req("DELETE", &format!("/$/tasks/{id}"))).await;
+    let r = send(
+        &app,
+        empty_req("POST", &format!("/api/v1/server/tasks/{id}/cancel")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert!(axum::body::to_bytes(body, usize::MAX).await.is_err());
     assert_eq!(ended(&st, &id).await.state, "cancelled");
@@ -517,14 +529,14 @@ async fn exports_are_admitted_apart_from_tasks() {
     });
     let app = router(st.clone());
     let open = || async {
-        let request = empty_req("GET", "/$/export/prod");
+        let request = empty_req("GET", "/api/v1/datasets/prod/archive");
         app.clone().oneshot(request).await.unwrap()
     };
     let (first, second) = (open().await, open().await);
     for r in [&first, &second] {
         assert_eq!(r.status(), StatusCode::OK);
     }
-    let (r, headers) = send_h(&app, empty_req("GET", "/$/export/prod")).await;
+    let (r, headers) = send_h(&app, empty_req("GET", "/api/v1/datasets/prod/archive")).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     assert_eq!(headers[header::RETRY_AFTER], "5");
     assert_eq!(r.json()["code"], "export-busy");
@@ -547,9 +559,9 @@ async fn exports_are_admitted_apart_from_tasks() {
 #[test]
 fn an_export_is_a_query_for_the_rate_limiter() {
     use sparkles_runtime::ratelimit::{Class, classify};
-    let uri: axum::http::Uri = "/$/export/prod".parse().unwrap();
+    let uri: axum::http::Uri = "/api/v1/datasets/prod/archive".parse().unwrap();
     let class = classify(
-        Some("/$/export/{ds}"),
+        Some("/api/v1/datasets/{ds}/archive"),
         &axum::http::Method::GET,
         &uri,
         &Default::default(),
@@ -566,13 +578,17 @@ async fn cancelling_an_export_withdraws_its_queued_archive() {
         st.stream_idle_timeout = Duration::from_secs(600);
     });
     let app = router(st.clone());
-    let request = empty_req("GET", "/$/export/prod");
+    let request = empty_req("GET", "/api/v1/datasets/prod/archive");
     let r = app.clone().oneshot(request).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let task = find(&st, EXPORT_TASK).unwrap();
     assert!(task.active(), "{task:?}");
-    let answer = send(&app, empty_req("DELETE", &format!("/$/tasks/{}", task.id))).await;
+    let answer = send(
+        &app,
+        empty_req("POST", &format!("/api/v1/server/tasks/{}/cancel", task.id)),
+    )
+    .await;
     assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.text());
     assert_eq!(ended(&st, &task.id).await.state, "cancelled");
     let body = axum::body::to_bytes(r.into_body(), usize::MAX).await;
@@ -588,7 +604,7 @@ async fn a_shutdown_withdraws_an_unread_archive() {
         let st = source(dir.path(), &data, |st| {
             st.stream_idle_timeout = Duration::from_secs(600);
         });
-        let request = empty_req("GET", "/$/export/prod");
+        let request = empty_req("GET", "/api/v1/datasets/prod/archive");
         let r = router(st.clone()).oneshot(request).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -617,7 +633,7 @@ async fn a_small_export_is_a_task_until_it_is_delivered() {
     });
     let app = router(st.clone());
     let open = |query: &'static str| {
-        let request = empty_req("GET", &format!("/$/export/prod{query}"));
+        let request = empty_req("GET", &format!("/api/v1/datasets/prod/archive{query}"));
         let (app, st) = (app.clone(), st.clone());
         async move {
             let r = app.oneshot(request).await.unwrap();
@@ -632,10 +648,14 @@ async fn a_small_export_is_a_task_until_it_is_delivered() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(find(&st, EXPORT_TASK).unwrap().active());
     assert_eq!(st.exports.running(), 1);
-    let r = get_uri(&app, "/$/export/prod").await;
+    let r = get_uri(&app, "/api/v1/datasets/prod/archive").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     assert_eq!(r.json()["code"], "export-busy");
-    let r = send(&app, empty_req("DELETE", &format!("/$/tasks/{id}"))).await;
+    let r = send(
+        &app,
+        empty_req("POST", &format!("/api/v1/server/tasks/{id}/cancel")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(ended(&st, &id).await.state, "cancelled");
     assert!(read(body).await.is_err(), "the archive was still sent");
@@ -703,7 +723,7 @@ async fn damaged_remote_archives_are_refused() {
     let served = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let body = served.clone();
     let fake = Router::new().route(
-        "/$/export/{ds}",
+        "/api/v1/datasets/{ds}/archive",
         axum::routing::get(move || async move { body.lock().clone() }),
     );
     let addr = listen(fake).await;
@@ -757,7 +777,11 @@ async fn an_upload_can_be_cancelled_before_its_last_byte() {
         eventually("the spooled upload", || !spooled().is_empty()).await;
         spooled()
     };
-    let r = send(&app, empty_req("DELETE", &format!("/$/tasks/{}", task.id))).await;
+    let r = send(
+        &app,
+        empty_req("POST", &format!("/api/v1/server/tasks/{}/cancel", task.id)),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     // the client gets its answer although it never finished the upload
     let r = tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
@@ -940,7 +964,7 @@ server = ["federate"]
 "#,
         user_pw("cloner"),
     ));
-    let uri = "/$/datasets/wiki/clone";
+    let uri = "/api/v1/datasets/wiki/clone";
     let body = format!(r#"{{"name":"wiki-copy","remote":{{"url":"http://{addr}/prod"}}}}"#);
     // Carol has the same dataset grants as cloner, without the server permission.
     let denied = post_json_user(&destination.app, "carol", uri, &body).await;

@@ -1,5 +1,5 @@
-//! Graph algorithms (F14): `POST /$/algo/{ds}/run` runs an algorithm on a projection of
-//! the dataset, `POST /$/algo/{ds}/export` streams a projection as Arrow tables, and
+//! Graph algorithms (F14): `POST /api/v1/datasets/{ds}/algorithms/runs` runs an algorithm on a projection of
+//! the dataset, `POST /api/v1/datasets/{ds}/algorithms/export` streams a projection as Arrow tables, and
 //! `/$/algo/{ds}/projections[/{name}]` manages the named projections that
 //! `algo:projection "name"` refers to.
 //!
@@ -58,7 +58,7 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
             .extensions()
             .get::<MatchedPath>()
             .map(MatchedPath::as_str)
-            != Some("/$/algo/{ds}/run")
+            != Some("/api/v1/datasets/{ds}/algorithms/runs")
     {
         return next.run(req).await;
     }
@@ -149,8 +149,17 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
         return bad("a run that writes its results runs on main; leave out the branch")
             .into_response();
     }
-    if request.write.is_some() && st.read_only {
-        return err(StatusCode::FORBIDDEN, "server is read-only").into_response();
+    if request.write.is_some() {
+        use sparkles_runtime::http::catalog::{Effect, Resolver};
+        if let Err(e) =
+            sparkles_runtime::http::policy::resolved(&st, Resolver::Algorithm, Effect::DataWrite)
+        {
+            return e.into_response();
+        }
+        if let Some(response) = sparkles_runtime::replication::admin::check_write_fenced(&st, &name)
+        {
+            return response;
+        }
     }
     let lease = match st
         .admit_authorized(&name, super::branches::current().as_deref(), p, &parts.uri)
@@ -228,7 +237,7 @@ fn stored_json(name: &str, s: &Stored) -> J {
     j
 }
 
-/// `POST /$/algo/{ds}/run`
+/// `POST /api/v1/datasets/{ds}/algorithms/runs`
 pub(super) async fn run(
     State(st): St,
     Path(name): Path<String>,
@@ -265,7 +274,7 @@ pub(super) async fn run(
         return run.await;
     }
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     super::task_start_check(&st, Some(TASK), &ds.name)?;
     let mut opts =
@@ -308,7 +317,7 @@ pub(super) async fn run(
             rep.algorithm, rep.triples, rep.rows, rep.commits, rep.source_commit
         ))
     });
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(sparkles_runtime::http::tasks_ctx::accepted(task))
 }
 
 /// `POST /$/algo/{ds}/export[?at=&branch=&timeout=]`: the projection of the body as two
@@ -434,7 +443,7 @@ pub(super) async fn export(
     Ok(response)
 }
 
-/// `GET /$/algo/{ds}/projections`. The projection cache is shared by every dataset,
+/// `GET /api/v1/datasets/{ds}/algorithms/projections`. The projection cache is shared by every dataset,
 /// so only a server administrator sees its size.
 pub(super) async fn list(
     st: St,
@@ -464,7 +473,7 @@ pub(super) async fn list(
     Ok(Json(out))
 }
 
-/// `GET /$/algo/{ds}/projections/{name}`
+/// `GET /api/v1/datasets/{ds}/algorithms/projections/{name}`
 pub(super) async fn get_one(st: St, Path((ds_name, name)): Path<(String, String)>) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
     let s = ds
@@ -517,7 +526,7 @@ fn precondition(headers: &HeaderMap, exists: bool) -> ApiResult<Option<u64>> {
         .ok_or_else(|| bad("If-Match must be a revision tag such as \"r3\""))
 }
 
-/// `PUT /$/algo/{ds}/projections/{name}`: a definition, or the answer of a `GET` with
+/// `PUT /api/v1/datasets/{ds}/algorithms/projections/{name}`: a definition, or the answer of a `GET` with
 /// its `definition` member.
 pub(super) async fn put_one(
     st: St,
@@ -527,7 +536,7 @@ pub(super) async fn put_one(
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let mut j: J = serde_json::from_slice(&body).map_err(|e| bad(format!("invalid JSON: {e}")))?;
@@ -559,14 +568,14 @@ pub(super) async fn put_one(
     .await
 }
 
-/// `DELETE /$/algo/{ds}/projections/{name}`
+/// `DELETE /api/v1/datasets/{ds}/algorithms/projections/{name}`
 pub(super) async fn delete_one(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let exists = ds.dataset.algorithms().projections().get(&name).is_some();

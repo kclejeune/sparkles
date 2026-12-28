@@ -79,7 +79,7 @@ fn remote_dump_tightens_the_server_policy_on_only_the_requested_graphs() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if client
-            .get(format!("{url}/$/ready"))
+            .get(format!("{url}/api/v1/server/ready"))
             .send()
             .is_ok_and(|r| r.status().is_success())
         {
@@ -349,7 +349,7 @@ graphs = ["{PUBLIC}"]
         }))
         .unwrap();
         let register = client
-            .post(format!("{url}/$/resources"))
+            .post(format!("{url}/api/v1/server/catalog/resources"))
             .basic_auth("operator", Some(PASSWORD))
             .header("content-type", "application/json")
             .body(register_body)
@@ -362,7 +362,9 @@ graphs = ["{PUBLIC}"]
             let key = hex(&Sha256::digest(source.as_bytes()));
             std::fs::write(credentials.join(format!("{key}.bearer")), "test-token").unwrap();
             let accepted = client
-                .post(format!("{url}/$/resources/{id}/acceptance"))
+                .post(format!(
+                    "{url}/api/v1/server/catalog/resources/{id}/acceptance"
+                ))
                 .basic_auth("operator", Some(PASSWORD))
                 .send()
                 .unwrap();
@@ -378,7 +380,7 @@ graphs = ["{PUBLIC}"]
         }))
         .unwrap();
         let loaded = client
-            .post(format!("{url}/$/sources/wiki/load"))
+            .post(format!("{url}/api/v1/datasets/wiki/catalog/load"))
             .basic_auth("operator", Some(PASSWORD))
             .header("content-type", "application/json")
             .body(load_body)
@@ -604,7 +606,7 @@ graphs = ["{PUBLIC}"]
         let (server, url, client) = start(root, &db, &auth);
         let _load_commit = load(root, &client, &url, "restricted", "CC-BY-NC-4.0");
         let replayed = client
-            .post(format!("{url}/$/merge/wiki"))
+            .post(format!("{url}/api/v1/datasets/wiki/merge"))
             .basic_auth("operator", Some(PASSWORD))
             .header("content-type", "application/json")
             .body(r#"{"source":"main","target":"replay","ff":"replay"}"#)

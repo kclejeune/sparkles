@@ -114,7 +114,7 @@ async fn post(app: &Router, body: J) -> Resp {
     with_body(
         app,
         "POST",
-        "/t/cypher",
+        "/api/v1/datasets/t/cypher",
         "application/json",
         body.to_string(),
     )
@@ -159,12 +159,12 @@ async fn requests_take_json_a_form_or_a_url() {
     assert_eq!(r.values(), want);
 
     let form = encoded(&[("query", OLDER), ("parameters", r#"{"min": 35}"#)]);
-    let r = get(&s.app, &format!("/t/cypher?{form}")).await;
+    let r = get(&s.app, &format!("/api/v1/datasets/t/cypher?{form}")).await;
     assert_eq!(r.values(), want);
     let r = with_body(
         &s.app,
         "POST",
-        "/t/cypher",
+        "/api/v1/datasets/t/cypher",
         "application/x-www-form-urlencoded",
         form,
     )
@@ -188,14 +188,21 @@ async fn malformed_requests_are_refused() {
         let r = post(&s.app, body.clone()).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.body);
     }
-    let r = with_body(&s.app, "POST", "/t/cypher", "text/plain", "RETURN 1".into()).await;
+    let r = with_body(
+        &s.app,
+        "POST",
+        "/api/v1/datasets/t/cypher",
+        "text/plain",
+        "RETURN 1".into(),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let r = post(&s.app, json!({ "query": "RETURN 1", "format": "turtle" })).await;
     assert_eq!(r.status, StatusCode::NOT_ACCEPTABLE);
     let r = with_body(
         &s.app,
         "POST",
-        "/none/cypher",
+        "/api/v1/datasets/none/cypher",
         "application/json",
         r#"{"query":"RETURN 1"}"#.into(),
     )
@@ -247,7 +254,7 @@ async fn refused_queries_name_their_error() {
 async fn sparql_formats_carry_terms() {
     let s = server();
     let query = "MATCH (:Person {name: 'Carol'})-[w:WORKS_FOR]->(c) RETURN w ORDER BY w.role";
-    let req = Request::post("/t/cypher")
+    let req = Request::post("/api/v1/datasets/t/cypher")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/sparql-results+json")
         .body(Body::from(json!({ "query": query }).to_string()))
@@ -385,7 +392,7 @@ async fn a_past_state_is_read_within_the_limits() {
 #[tokio::test]
 async fn settings_are_stored_and_used() {
     let s = server();
-    let uri = "/$/cypher/t";
+    let uri = "/api/v1/datasets/t/settings/cypher";
     assert_eq!(get(&s.app, uri).await.json(), json!({}));
     let settings = json!({
         "namespace": "http://example.org/",

@@ -264,7 +264,14 @@ async fn update_previews_equal_receipts() {
     )
     .await;
     assert_eq!(p.status, StatusCode::OK);
-    let c = call(&s.app, "GET", &format!("/d/changes?after={head}"), &[], "").await;
+    let c = call(
+        &s.app,
+        "GET",
+        &format!("/api/v1/datasets/d/change-feed?after={head}"),
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(c.json()["commits"], json!([]), "{}", c.text());
 }
 
@@ -548,7 +555,7 @@ async fn create_review(s: &Server) -> Arc<Dataset> {
     let r = call(
         &s.app,
         "POST",
-        "/$/branches/d",
+        "/api/v1/datasets/d/branches",
         &[("content-type", "application/json")],
         r#"{"name":"review"}"#,
     )
@@ -621,7 +628,9 @@ async fn reviewed_apply_and_multipart_commit_only_on_the_selected_branch() {
         let review = Review::of(&ds);
         let preview = review_preview(&s, review).await;
         assert_eq!(ds.store.head_commit().seq, review.head);
-        let list = call(&s.app, "GET", "/$/branches/d", &[], "").await.json();
+        let list = call(&s.app, "GET", "/api/v1/datasets/d/branches", &[], "")
+            .await
+            .json();
         assert_eq!(list["datasetId"], review.owner.to_string());
         let row = list["branches"]
             .as_array()
@@ -668,7 +677,9 @@ async fn reviewed_writes_refuse_replacement_stale_head_and_stripped_branch() {
         let s = server();
         let review = Review::of(create_review(&s).await.as_ref());
         review_preview(&s, review).await;
-        let list = call(&s.app, "GET", "/$/branches/d", &[], "").await.json();
+        let list = call(&s.app, "GET", "/api/v1/datasets/d/branches", &[], "")
+            .await
+            .json();
         assert!(
             list["branches"]
                 .as_array()
@@ -679,7 +690,14 @@ async fn reviewed_writes_refuse_replacement_stale_head_and_stripped_branch() {
                     && row["head"] == review.head)
         );
         let current = if replace {
-            let r = call(&s.app, "DELETE", "/$/branches/d/review?force=true", &[], "").await;
+            let r = call(
+                &s.app,
+                "DELETE",
+                "/api/v1/datasets/d/branches/review?force=true",
+                &[],
+                "",
+            )
+            .await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
             for r in [
                 review.apply(&s.app, "d@review", PREVIEW_INSERT).await,
@@ -735,7 +753,7 @@ async fn reviewed_writes_refuse_replacement_stale_head_and_stripped_branch() {
             let changes = call(
                 &s.app,
                 "GET",
-                &format!("/d/changes?branch={name}&after={after}"),
+                &format!("/api/v1/datasets/d/change-feed?branch={name}&after={after}"),
                 &[],
                 "",
             )
@@ -1373,37 +1391,39 @@ async fn reviewed_writes_recheck_after_waiting_for_the_writer() {
         });
         acquired.await.unwrap();
         let app = s.app.clone();
-        let request = async move {
-            match raced {
-                Raced::Upload => review.upload(&app, "d@review").await,
-                Raced::Apply => review.apply(&app, "d@review", PREVIEW_INSERT).await,
-                Raced::Ordinary(i, Condition::IfMatch) => {
-                    ordinary(&app, i, "", ("if-match", review.tag().as_str())).await
-                }
-                Raced::Ordinary(i, Condition::IfNoneMatch) => {
-                    let other = Review {
-                        head: review.head + 100,
-                        ..review
-                    };
-                    ordinary(&app, i, "", ("if-none-match", other.tag().as_str())).await
-                }
-                Raced::Ordinary(i, Condition::Expect) => {
-                    let expect =
-                        format!("expect=urn:uuid:{}%23commit:{}", review.branch, review.head);
-                    ordinary_with(&app, i, &expect, &[]).await
-                }
-                Raced::Stored => {
-                    call(
+        let request =
+            async move {
+                match raced {
+                    Raced::Upload => review.upload(&app, "d@review").await,
+                    Raced::Apply => review.apply(&app, "d@review", PREVIEW_INSERT).await,
+                    Raced::Ordinary(i, Condition::IfMatch) => {
+                        ordinary(&app, i, "", ("if-match", review.tag().as_str())).await
+                    }
+                    Raced::Ordinary(i, Condition::IfNoneMatch) => {
+                        let other = Review {
+                            head: review.head + 100,
+                            ..review
+                        };
+                        ordinary(&app, i, "", ("if-none-match", other.tag().as_str())).await
+                    }
+                    Raced::Ordinary(i, Condition::Expect) => {
+                        let expect =
+                            format!("expect=urn:uuid:{}%23commit:{}", review.branch, review.head);
+                        ordinary_with(&app, i, &expect, &[]).await
+                    }
+                    Raced::Stored => call(
                         &app,
                         "POST",
-                        &format!("/d@review/queries/mark?ifHead={}", review.head),
+                        &format!(
+                            "/api/v1/datasets/d/stored-queries/mark/run?branch=review&ifHead={}",
+                            review.head
+                        ),
                         &[("content-type", "application/x-www-form-urlencoded")],
                         "",
                     )
-                    .await
+                    .await,
                 }
-            }
-        };
+            };
         // Poll both on this task. Only the blocking retry can still be
         // waiting once an in-place attempt has returned Pending.
         tokio::pin!(request);
@@ -1680,7 +1700,7 @@ async fn preview_representation_uses_the_branch_without_publishing() {
     let r = call(
         &s.app,
         "POST",
-        "/$/branches/d",
+        "/api/v1/datasets/d/branches",
         &[("content-type", "application/json")],
         r#"{"name":"review"}"#,
     )
@@ -1734,7 +1754,7 @@ async fn preview_representation_uses_the_branch_without_publishing() {
     let changes = call(
         &s.app,
         "GET",
-        &format!("/d/changes?branch=review&after={head}"),
+        &format!("/api/v1/datasets/d/change-feed?branch=review&after={head}"),
         &[],
         "",
     )
@@ -2423,8 +2443,8 @@ async fn read_only_preview_opt_in_never_admits_an_update() {
     let insert = "INSERT DATA { <urn:a> <urn:p> 1 }";
     for (uri, expected) in [
         ("/d/update?dryRun=true", StatusCode::OK),
-        ("/d/update?dryRun=false", StatusCode::FORBIDDEN),
-        ("/d/update", StatusCode::FORBIDDEN),
+        ("/d/update?dryRun=false", StatusCode::CONFLICT),
+        ("/d/update", StatusCode::CONFLICT),
     ] {
         let r = call(&app, "POST", uri, &[("content-type", UPDATE)], insert).await;
         assert_eq!(r.status, expected);
@@ -2456,14 +2476,28 @@ async fn read_only_servers_preview_stored_updates_only_when_allowed() {
             .unwrap();
         let app = router(st.clone());
         let json = &[("content-type", "application/json")];
-        let dry = call(&app, "POST", "/d/queries/add?dryRun=true", json, "{}").await;
-        let wet = call(&app, "POST", "/d/queries/add", json, "{}").await;
-        assert_eq!(wet.status, StatusCode::FORBIDDEN, "{}", wet.text());
+        let dry = call(
+            &app,
+            "POST",
+            "/api/v1/datasets/d/stored-queries/add/run?dryRun=true",
+            json,
+            "{}",
+        )
+        .await;
+        let wet = call(
+            &app,
+            "POST",
+            "/api/v1/datasets/d/stored-queries/add/run",
+            json,
+            "{}",
+        )
+        .await;
+        assert_eq!(wet.status, StatusCode::CONFLICT, "{}", wet.text());
         if allowed {
             assert_eq!(dry.status, StatusCode::OK, "{}", dry.text());
             assert_eq!(dry.json()["commit"]["inserted"], 1);
         } else {
-            assert_eq!(dry.status, StatusCode::FORBIDDEN, "{}", dry.text());
+            assert_eq!(dry.status, StatusCode::CONFLICT, "{}", dry.text());
         }
         assert!(st.get("d").unwrap().store.snapshot().is_empty());
     }
@@ -2481,14 +2515,14 @@ async fn read_only_servers_refuse_dry_runs() {
     let app = router(st);
     let insert = "INSERT DATA { <urn:a> <urn:p> 1 }";
     let denied = review.apply(&app, "d", insert).await;
-    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(denied.status, StatusCode::CONFLICT);
     let envelope = preview_body(insert);
     for (uri, ct, body) in [
         ("/d/update?dryRun=true", UPDATE, insert),
         ("/d/update", UPDATE_PREVIEW, envelope.as_str()),
     ] {
         let r = call(&app, "POST", uri, &[("content-type", ct)], body).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.status, StatusCode::CONFLICT);
         assert!(r.header("sparkles-dry-run").is_none());
     }
 }
@@ -2505,14 +2539,22 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
         let r = call(
             &s.app,
             "PUT",
-            "/$/validation/d",
+            "/api/v1/datasets/d/settings/validation",
             &[("content-type", "application/json")],
             &cfg.to_string(),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let status = || async {
-            let mut j = call(&s.app, "GET", "/$/validation/d", &[], "").await.json();
+            let mut j = call(
+                &s.app,
+                "GET",
+                "/api/v1/datasets/d/settings/validation",
+                &[],
+                "",
+            )
+            .await
+            .json();
             j["status"]
                 .as_object_mut()
                 .unwrap()
@@ -2588,7 +2630,14 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
             }
         }
         assert_eq!(got, want);
-        call(&s.app, "DELETE", "/$/validation/d", &[], "").await;
+        call(
+            &s.app,
+            "DELETE",
+            "/api/v1/datasets/d/settings/validation",
+            &[],
+            "",
+        )
+        .await;
         call(
             &s.app,
             "POST",
@@ -2612,7 +2661,7 @@ async fn focused_preview_reports_all_remaining_findings_before_rollback() {
     let r = call(
         &s.app,
         "PUT",
-        "/$/validation/d",
+        "/api/v1/datasets/d/settings/validation",
         &[("content-type", "application/json")],
         &cfg.to_string(),
     )

@@ -219,14 +219,14 @@ pub(super) async fn list_commits(
     let page = ds.dataset.history().commits(range, limit);
     let next = match (range, page.commits.last()) {
         (CommitRange::After(_), Some(last)) if last.seq < head.seq => Some(format!(
-            "/$/commits/{name}?after={}&limit={limit}",
+            "/api/v1/datasets/{name}/commits?after={}&limit={limit}",
             last.seq
         )),
         (CommitRange::Latest | CommitRange::Before(_), Some(last))
             if last.seq > page.first_retained =>
         {
             Some(format!(
-                "/$/commits/{name}?before={}&limit={limit}",
+                "/api/v1/datasets/{name}/commits?before={}&limit={limit}",
                 last.seq
             ))
         }
@@ -300,14 +300,14 @@ pub(super) async fn list_commits(
     let next = if ds.kind == DbType::Persistent {
         match (range, page.commits.last()) {
             (CommitRange::After(_), Some(last)) if last.seq < head.seq => Some(format!(
-                "/$/commits/{name}?after={}&limit={limit}",
+                "/api/v1/datasets/{name}/commits?after={}&limit={limit}",
                 last.seq
             )),
             (CommitRange::Latest | CommitRange::Before(_), Some(last))
                 if last.seq > 0 && page.commits.len() >= limit =>
             {
                 Some(format!(
-                    "/$/commits/{name}?before={}&limit={limit}",
+                    "/api/v1/datasets/{name}/commits?before={}&limit={limit}",
                     last.seq
                 ))
             }

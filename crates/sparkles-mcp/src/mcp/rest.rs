@@ -1,5 +1,5 @@
-//! The memory tools over plain HTTP (C18 §10): `POST /{ds}/check` (`check_query`),
-//! `POST /{ds}/recall` (`recall` in its JSON format) and `POST /{ds}/sparql/diagnose`
+//! The memory tools over plain HTTP (C18 §10): `POST /api/v1/datasets/{ds}/sparql/check` (`check_query`),
+//! `POST /api/v1/datasets/{ds}/memory/recall` (`recall` in its JSON format) and `POST /api/v1/datasets/{ds}/sparql/diagnose`
 //! (`why_empty`).
 //!
 //! Each route runs the MCP tool itself, as the request's principal and over the
@@ -10,13 +10,13 @@
 //! form, or the one its body names. The other routes refuse a request that chose a
 //! branch other than `main`.
 //!
-//! Phase 3m-a adds `POST /{ds}/facts` (`assert_facts`, which may name a `branch` in its
-//! body as the tool does) and `POST /{ds}/memory/brief` (the brief of §8.10.9, a
-//! `Tools` method that MCP does not offer as a tool). Phase 3m-b adds `POST /{ds}/sources`
-//! (`register_source`) and `GET /{ds}/sources` (`list_sources`, with its arguments in
+//! Phase 3m-a adds `POST /api/v1/datasets/{ds}/memory/facts` (`assert_facts`, which may name a `branch` in its
+//! body as the tool does) and `POST /api/v1/datasets/{ds}/memory/brief` (the brief of §8.10.9, a
+//! `Tools` method that MCP does not offer as a tool). Phase 3m-b adds `POST /api/v1/datasets/{ds}/memory/sources`
+//! (`register_source`) and `GET /api/v1/datasets/{ds}/memory/sources` (`list_sources`, with its arguments in
 //! the query string).
 //!
-//! `POST /{ds}/memory/timeline` (`entity_timeline`) and `POST /{ds}/memory/episode`
+//! `POST /api/v1/datasets/{ds}/memory/timeline` (`entity_timeline`) and `POST /api/v1/datasets/{ds}/memory/episode`
 //! (`ingest_episode`) take the tools' arguments, which may name a `branch` in the body.
 
 use super::{Call, McpConfig, McpServer, Outcome};
@@ -35,16 +35,19 @@ use std::time::Instant;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/{ds}/check", post(check))
-        .route("/{ds}/recall", post(recall))
-        .route("/{ds}/memory/link", post(link))
-        .route("/{ds}/memory/template", post(template))
-        .route("/{ds}/memory/timeline", post(timeline))
-        .route("/{ds}/memory/episode", post(episode))
-        .route("/{ds}/sparql/diagnose", post(diagnose))
-        .route("/{ds}/facts", post(facts))
-        .route("/{ds}/memory/brief", post(brief))
-        .route("/{ds}/sources", post(register).get(sources))
+        .route("/api/v1/datasets/{ds}/sparql/check", post(check))
+        .route("/api/v1/datasets/{ds}/memory/recall", post(recall))
+        .route("/api/v1/datasets/{ds}/memory/link", post(link))
+        .route("/api/v1/datasets/{ds}/memory/template", post(template))
+        .route("/api/v1/datasets/{ds}/memory/timeline", post(timeline))
+        .route("/api/v1/datasets/{ds}/memory/episode", post(episode))
+        .route("/api/v1/datasets/{ds}/sparql/diagnose", post(diagnose))
+        .route("/api/v1/datasets/{ds}/memory/facts", post(facts))
+        .route("/api/v1/datasets/{ds}/memory/brief", post(brief))
+        .route(
+            "/api/v1/datasets/{ds}/memory/sources",
+            post(register).get(sources),
+        )
 }
 
 /// How a route runs its tool.
@@ -75,7 +78,7 @@ pub fn config(st: &AppState, mode: Mode) -> McpConfig {
     cfg.disabled.clear();
     cfg.profiles.clear();
     cfg.only = None;
-    // `POST /{ds}/facts` needs `write` on the graphs it writes, which the tool checks,
+    // `POST /api/v1/datasets/{ds}/memory/facts` needs `write` on the graphs it writes, which the tool checks,
     // and a read-only server writes nothing
     cfg.allow_update = mode == Mode::Write && !st.read_only;
     cfg.allow_service = false;
@@ -170,7 +173,7 @@ async fn register(
     .await
 }
 
-/// `GET /{ds}/sources?graph=…&graphPrefix=…&needsExtraction=true&limit=N`: the query
+/// `GET /api/v1/datasets/{ds}/memory/sources?graph=…&graphPrefix=…&needsExtraction=true&limit=N`: the query
 /// string as `list_sources`' arguments.
 async fn sources(
     State(state): State<Arc<AppState>>,

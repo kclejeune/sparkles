@@ -1,4 +1,4 @@
-//! `GET /{ds}/live`: a live query over server-sent events (spec F13 §2.3).
+//! `GET /api/v1/datasets/{ds}/live`: a live query over server-sent events (spec F13 §2.3).
 //!
 //! The query is a SELECT, ASK or CONSTRUCT query that a view could be. The stream
 //! starts with the result in `snapshot` events of at most 10,000 rows, the last with

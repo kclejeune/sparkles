@@ -1,14 +1,14 @@
 //! A dataset's assistant (spec C18 §3.5, §5.5 and §6.4): its settings in
-//! `<db>/assistant.json` (`GET`, `PUT /$/assistant/{ds}`), each principal's ask history
-//! in `<db>/asks.json` (`GET`, `DELETE /$/asks/{ds}` and the feedback of
-//! `POST /$/asks/{ds}/{id}/feedback`), the daily token counts that the budgets read, and
-//! the usage counts of `GET /$/models/usage`.
+//! `<db>/assistant.json` (`GET`, `PUT /api/v1/datasets/{ds}/settings/assistant`), each principal's ask history
+//! in `<db>/asks.json` (`GET`, `DELETE /api/v1/datasets/{ds}/ai/asks` and the feedback of
+//! `POST /api/v1/datasets/{ds}/ai/asks/{id}/feedback`), the daily token counts that the budgets read, and
+//! the usage counts of `GET /api/v1/server/models/usage`.
 //!
 //! The settings choose among the providers of `--model-config` by name and never hold an
 //! endpoint or a key. A principal sees only its own history, whatever its role: a
 //! question can hold personal or confidential text. Admins see counts only.
 
-// Without `mcp` there is no `POST /{ds}/ask`, so the parts only it uses go unused, while
+// Without `mcp` there is no `POST /api/v1/datasets/{ds}/ai/asks`, so the parts only it uses go unused, while
 // the settings, history and usage routes stay.
 #![cfg_attr(not(feature = "mcp"), allow(dead_code))]
 
@@ -156,7 +156,7 @@ pub struct AssistantSettings {
     /// overrides of the server's role lists
     #[serde(default)]
     pub roles: BTreeMap<Role, Vec<Pair>>,
-    /// whether `POST /{ds}/ask` is enabled
+    /// whether `POST /api/v1/datasets/{ds}/ai/asks` is enabled
     #[serde(default = "yes")]
     pub ask: bool,
     #[serde(default)]
@@ -352,7 +352,7 @@ pub fn rows_allowed(
     })
 }
 
-/// Whether the dataset answers `POST /{ds}/ask`, and why not.
+/// Whether the dataset answers `POST /api/v1/datasets/{ds}/ai/asks`, and why not.
 pub fn ask_status(st: &AppState, s: &AssistantSettings) -> Result<(), &'static str> {
     if !cfg!(feature = "mcp") {
         return Err("this server is built without the mcp feature, which asking needs");
@@ -1684,10 +1684,15 @@ pub fn feedback(
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/assistant/{ds}", get(get_settings))
-        .route("/$/asks/{ds}", get(list_asks).delete(delete_asks))
-        .route("/$/asks/{ds}/{id}/feedback", post(post_feedback))
-        .route("/$/models/usage", get(usage))
+        .route(
+            "/api/v1/datasets/{ds}/ai/asks",
+            get(list_asks).delete(delete_asks),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/asks/{id}/feedback",
+            post(post_feedback),
+        )
+        .route("/api/v1/server/models/usage", get(usage))
 }
 
 /// The extract role before send limits, filtered against the current provider allow-lists.
@@ -1707,7 +1712,7 @@ pub fn configured_extract_pairs(models: &Models, s: &AssistantSettings) -> Vec<P
 
 /// The settings, with a `status` that says whether asking and ingestion work and which
 /// pairs they use.
-fn settings_json(st: &AppState, s: &AssistantSettings) -> Value {
+pub(crate) fn settings_json(st: &AppState, s: &AssistantSettings) -> Value {
     let mut v = serde_json::to_value(s).unwrap_or_default();
     let models = st.models();
     let mut status = json!({
@@ -1756,11 +1761,6 @@ fn settings_json(st: &AppState, s: &AssistantSettings) -> Value {
     }
     v["status"] = status;
     v
-}
-
-async fn get_settings(State(st): St, Path(name): Path<String>) -> ApiResult<Json<Value>> {
-    let ds = dataset(&st, &name)?;
-    Ok(Json(settings_json(&st, &settings(&st, &ds))))
 }
 
 #[derive(Deserialize, Default)]
@@ -1895,7 +1895,7 @@ async fn list_asks(
     .await
 }
 
-/// A record as `GET /$/asks/{ds}` gives it: always with its thread and the branch it
+/// A record as `GET /api/v1/datasets/{ds}/ai/asks` gives it: always with its thread and the branch it
 /// read when that was not main, never with what its answer read.
 fn record_json(r: &AskRecord) -> Value {
     let mut v = serde_json::to_value(r).unwrap_or_default();

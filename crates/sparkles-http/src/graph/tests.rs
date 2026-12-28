@@ -124,7 +124,7 @@ async fn post(app: &Router, uri: &str, body: &J) -> (StatusCode, J) {
 }
 
 async fn groups(app: &Router, body: J) -> J {
-    let (s, j) = post(app, "/$/graph/d/groups", &body).await;
+    let (s, j) = post(app, "/api/v1/datasets/d/graph/groups", &body).await;
     assert_eq!(s, StatusCode::OK, "{body}: {j}");
     j
 }
@@ -416,12 +416,12 @@ async fn limits_and_bad_requests() {
         json!({ "within": { "class": format!("{EX}Person") }, "by": { "community": format!("{EX}city") } }),
         json!({ "within": { "class": format!("{EX}Person") }, "by": { "property": format!("{EX}nothing") } }),
     ] {
-        let (st, j) = post(&s.app, "/$/graph/d/groups", &bad).await;
+        let (st, j) = post(&s.app, "/api/v1/datasets/d/graph/groups", &bad).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {j}");
     }
     let (st, _) = post(
         &s.app,
-        "/$/graph/nope/groups",
+        "/api/v1/datasets/nope/graph/groups",
         &json!({ "within": { "class": format!("{EX}Person") } }),
     )
     .await;
@@ -462,7 +462,7 @@ async fn budgets_deadlines_and_the_memory_pool_apply() {
     let s = server_with(None, |st| st.limits.query_memory_bytes = Some(2048));
     let (st, j) = post(
         &s.app,
-        "/$/graph/d/groups",
+        "/api/v1/datasets/d/graph/groups",
         &json!({ "within": { "class": format!("{EX}Person") }, "by": { "property": format!("{EX}city") } }),
     )
     .await;
@@ -473,7 +473,7 @@ async fn budgets_deadlines_and_the_memory_pool_apply() {
     let s = server();
     let (st, j) = post(
         &s.app,
-        "/$/graph/d/groups?timeout=0.000001",
+        "/api/v1/datasets/d/graph/groups?timeout=0.000001",
         &json!({ "within": { "class": format!("{EX}Person") }, "by": { "property": format!("{EX}city") } }),
     )
     .await;
@@ -486,11 +486,11 @@ async fn budgets_deadlines_and_the_memory_pool_apply() {
     let pool = s.state.catalog.pool().unwrap().clone();
     let held = pool.try_grant(56 << 20).unwrap();
     let body = json!({ "within": { "class": format!("{EX}Org") } });
-    let (st, j) = post(&s.app, "/$/graph/d/groups", &body).await;
+    let (st, j) = post(&s.app, "/api/v1/datasets/d/graph/groups", &body).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{j}");
     assert_eq!(j["budget"], "server-memory", "{j}");
     drop(held);
-    let (st, j) = post(&s.app, "/$/graph/d/groups", &body).await;
+    let (st, j) = post(&s.app, "/api/v1/datasets/d/graph/groups", &body).await;
     assert_eq!(st, StatusCode::OK, "{j}");
     assert_eq!(pool.granted(), 0, "the grant went back with the request");
 }
@@ -619,7 +619,7 @@ ex:r3 a ex:R ; ex:community <urn:x-sparkles:algo:r9:0:1> ."#
     // numbers too far apart for a finite range width are grouped by value
     let (st, f) = post(
         &s.app,
-        "/$/graph/d/groups",
+        "/api/v1/datasets/d/graph/groups",
         &json!({ "within": { "class": format!("{EX}F") }, "by": { "property": format!("{EX}x"), "buckets": 2 } }),
     )
     .await;
@@ -643,7 +643,7 @@ ex:r3 a ex:R ; ex:community <urn:x-sparkles:algo:r9:0:1> ."#
         .app
         .clone()
         .oneshot(
-            Request::put("/$/rdfs/d")
+            Request::put("/api/v1/datasets/d/settings/rdfs")
                 .header("content-type", "text/turtle")
                 .body(Body::from(
                     "<http://ex/Person> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex/Agent> .",

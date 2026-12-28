@@ -42,11 +42,13 @@ async fn memory_settings_round_trip() {
     let app = crate::router(st.clone());
     let (s, v) = send(
         &app,
-        Request::get("/$/memory/org").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/datasets/org/settings/memory")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v, json!({"agentGraphs": [], "agents": {}}));
+    assert_eq!(v["effective"], json!({"agentGraphs": [], "agents": {}}));
     let set = json!({
         "agentGraphs": ["https://example.org/memory/agents/*"],
         "consolidatedGraph": "https://example.org/memory/consolidated",
@@ -60,7 +62,7 @@ async fn memory_settings_round_trip() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["effective"], set);
     let (legacy_s, _) = send(&app, json_req("PUT", "/$/memory/org", set.clone())).await;
-    assert_eq!(legacy_s, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(legacy_s, StatusCode::NOT_FOUND);
     assert!(ds.store.root().unwrap().join(MEMORY_FILE).exists());
     let m = memory_settings(&st, &ds);
     assert!(m.is_agent_graph("https://example.org/memory/agents/agent-7/sessions/s1"));
@@ -171,7 +173,7 @@ async fn suggestions() {
         &app,
         json_req(
             "POST",
-            "/$/queries/org/suggestions",
+            "/api/v1/datasets/org/query-suggestions",
             json!({"question": "Who is on the payments team?", "query": q}),
         ),
     )
@@ -183,7 +185,7 @@ async fn suggestions() {
         &app,
         json_req(
             "POST",
-            "/$/queries/org/suggestions",
+            "/api/v1/datasets/org/query-suggestions",
             json!({"question": "x", "query": "INSERT DATA { <urn:a> <urn:b> <urn:c> }"}),
         ),
     )
@@ -196,7 +198,7 @@ async fn suggestions() {
         &app,
         json_req(
             "POST",
-            "/$/queries/org/suggestions",
+            "/api/v1/datasets/org/query-suggestions",
             json!({"question": "", "query": q}),
         ),
     )
@@ -204,7 +206,7 @@ async fn suggestions() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, v) = send(
         &app,
-        Request::get("/$/queries/org/suggestions")
+        Request::get("/api/v1/datasets/org/query-suggestions")
             .body(Body::empty())
             .unwrap(),
     )
@@ -216,7 +218,7 @@ async fn suggestions() {
     );
     let (s, _) = send(
         &app,
-        Request::delete(format!("/$/queries/org/suggestions?id={id}"))
+        Request::delete(format!("/api/v1/datasets/org/query-suggestions?id={id}"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -224,7 +226,7 @@ async fn suggestions() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = send(
         &app,
-        Request::delete(format!("/$/queries/org/suggestions?id={id}"))
+        Request::delete(format!("/api/v1/datasets/org/query-suggestions?id={id}"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -247,7 +249,7 @@ async fn suggestions() {
         &app,
         json_req(
             "POST",
-            "/$/queries/org/suggestions",
+            "/api/v1/datasets/org/query-suggestions",
             json!({"question": "q", "query": q}),
         ),
     )

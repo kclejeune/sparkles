@@ -1,4 +1,4 @@
-//! `GET /$/schema/{ds}/shapes`: SHACL shapes and a ShEx schema drafted from the data
+//! `GET /api/v1/datasets/{ds}/schema/shapes`: SHACL shapes and a ShEx schema drafted from the data
 //! (`sparkles::schema::draft`), as JSON with the counts, as Turtle, as SHACLC or as
 //! ShExC.
 

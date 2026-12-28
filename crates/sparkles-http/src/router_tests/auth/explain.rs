@@ -1,4 +1,4 @@
-//! `POST /$/reason/{ds}/explain` under restricted views (U10 §3.3, A9): a caller who
+//! `POST /api/v1/datasets/{ds}/reasoning/explain` under restricted views (U10 §3.3, A9): a caller who
 //! cannot read the ontology graph gets the answer of a triple that is not entailed.
 
 use super::*;
@@ -75,7 +75,13 @@ async fn explain(app: &Router, user: &str, s: &str, o: &str, source: &str) -> R 
         "maxTrees": 5,
         "source": source,
     });
-    post_json_user(app, user, "/$/reason/ex/explain", &body.to_string()).await
+    post_json_user(
+        app,
+        user,
+        "/api/v1/datasets/ex/reasoning/explain",
+        &body.to_string(),
+    )
+    .await
 }
 
 #[tokio::test]

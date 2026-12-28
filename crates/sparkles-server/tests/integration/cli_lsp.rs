@@ -1040,7 +1040,10 @@ fn prefixes_from_a_server_dataset() {
     // the config file's table wins over the server
     assert_eq!(item(&items, "kclj:")["detail"], KCLJ);
     let req = seen.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(req, "GET /$/prefixes/my%20ds HTTP/1.1 | Bearer t0ken");
+    assert_eq!(
+        req,
+        "GET /api/v1/datasets/my%20ds/settings/prefixes HTTP/1.1 | Bearer t0ken"
+    );
     // one read per server and dataset
     assert!(seen.try_recv().is_err());
     assert_eq!(c.shutdown(), Some(0));

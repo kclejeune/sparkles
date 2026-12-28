@@ -1,11 +1,11 @@
-//! GeoSPARQL in the server: `/$/geo/{ds}` (status, enable, disable, rebuild), the
-//! map endpoints `GET /{ds}/geo` (indexed geometries in a box) and `POST /$/geo/convert`
+//! GeoSPARQL in the server: `/api/v1/datasets/{ds}/indexes/geo` (status, enable, disable, rebuild), the
+//! map endpoints `GET /api/v1/datasets/{ds}/search/geo` (indexed geometries in a box) and `POST /api/v1/tools/geo/convert`
 //! (literals as GeoJSON), the spatial index in dataset listings and statistics, its
 //! metrics and `serve --geo`.
 //!
-//! Authorization (the route table in `auth/routes.rs`): `GET /$/geo/{ds}` and
-//! `GET /{ds}/geo` need `read` on `{ds}`; `PUT`, `DELETE` and `POST …/rebuild` need
-//! `admin`; `POST /$/geo/convert` reads no dataset and is open to any caller.
+//! Authorization (the route table in `auth/routes.rs`): `GET /api/v1/datasets/{ds}/indexes/geo` and
+//! `GET /api/v1/datasets/{ds}/search/geo` need `read` on `{ds}`; `PUT`, `DELETE` and `POST …/rebuild` need
+//! `admin`; `POST /api/v1/tools/geo/convert` reads no dataset and is open to any caller.
 
 use crate::http::{
     AdminBody, ApiError, ApiResult, QueryBody, blocking, dataset, err, task_start_check,
@@ -29,10 +29,13 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/geo/{ds}", get(status).put(enable).delete(disable))
-        .route("/$/geo/{ds}/rebuild", post(rebuild))
-        .route("/$/geo/convert", post(convert))
-        .route("/{ds}/geo", get(features))
+        .route(
+            "/api/v1/datasets/{ds}/indexes/geo",
+            get(status).put(enable).delete(disable),
+        )
+        .route("/api/v1/datasets/{ds}/indexes/geo/rebuild", post(rebuild))
+        .route("/api/v1/tools/geo/convert", post(convert))
+        .route("/api/v1/datasets/{ds}/search/geo", get(features))
 }
 
 fn not_built() -> ApiError {
@@ -73,7 +76,7 @@ pub fn create_option(v: &J) -> ApiResult<Option<GeoConfig>> {
     Ok(Some(c))
 }
 
-/// `GET /$/geo/{ds}`: the index status, or `{"enabled": false}`.
+/// `GET /api/v1/datasets/{ds}/indexes/geo`: the index status, or `{"enabled": false}`.
 async fn status(
     State(st): St,
     Path(name): Path<String>,
@@ -93,14 +96,14 @@ async fn status(
     }))
 }
 
-/// `PUT /$/geo/{ds}`: enable (or reconfigure) the spatial index; the body is the
+/// `PUT /api/v1/datasets/{ds}/indexes/geo`: enable (or reconfigure) the spatial index; the body is the
 /// configuration (empty: defaults). The index is built in a background task.
 async fn enable(State(st): St, Path(name): Path<String>, AdminBody(body): AdminBody) -> ApiResult {
     if !cfg!(feature = "geo") {
         return Err(not_built());
     }
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let cfg = if body.iter().all(u8::is_ascii_whitespace) {
@@ -119,13 +122,13 @@ async fn enable(State(st): St, Path(name): Path<String>, AdminBody(body): AdminB
     })
 }
 
-/// `DELETE /$/geo/{ds}`: turn the spatial index off.
+/// `DELETE /api/v1/datasets/{ds}/indexes/geo`: turn the spatial index off.
 async fn disable(State(st): St, Path(name): Path<String>) -> ApiResult {
     if !cfg!(feature = "geo") {
         return Err(not_built());
     }
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {
@@ -135,13 +138,13 @@ async fn disable(State(st): St, Path(name): Path<String>) -> ApiResult {
     .await
 }
 
-/// `POST /$/geo/{ds}/rebuild`: rebuild the index of the current generation.
+/// `POST /api/v1/datasets/{ds}/indexes/geo/rebuild`: rebuild the index of the current generation.
 async fn rebuild(State(st): St, Path(name): Path<String>) -> ApiResult {
     if !cfg!(feature = "geo") {
         return Err(not_built());
     }
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     ds.store
@@ -155,7 +158,7 @@ async fn rebuild(State(st): St, Path(name): Path<String>) -> ApiResult {
     })
 }
 
-/// `GET /{ds}/geo?bbox=minLon,minLat,maxLon,maxLat&graph=&predicate=&limit=&tolerance=`:
+/// `GET /api/v1/datasets/{ds}/search/geo?bbox=minLon,minLat,maxLon,maxLat&graph=&predicate=&limit=&tolerance=`:
 /// the indexed geometries meeting a CRS84 box as a GeoJSON `FeatureCollection`.
 async fn features(
     State(st): St,
@@ -187,7 +190,7 @@ async fn features(
     }
 }
 
-/// The parameters of `GET /{ds}/geo` (`400` naming the bad one).
+/// The parameters of `GET /api/v1/datasets/{ds}/search/geo` (`400` naming the bad one).
 #[cfg(feature = "geo")]
 fn box_query(uri: &Uri) -> ApiResult<sparkles::geo::map::BoxQuery> {
     use sparkles::geo::map::{BoxQuery, DEFAULT_LIMIT, MAX_LIMIT};
@@ -240,7 +243,7 @@ fn box_query(uri: &Uri) -> ApiResult<sparkles::geo::map::BoxQuery> {
     })
 }
 
-/// `POST /$/geo/convert` `{"literals": [{"value", "datatype"}]}`: each literal as a
+/// `POST /api/v1/tools/geo/convert` `{"literals": [{"value", "datatype"}]}`: each literal as a
 /// CRS84 GeoJSON geometry, or the reason it has none, in order:
 /// `{"results": [{"geometry": {…}} | {"error": "…"}]}`.
 async fn convert(QueryBody(body): QueryBody) -> ApiResult<Json<J>> {
@@ -314,7 +317,7 @@ fn start_build(
             ))
         },
     );
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(crate::http::tasks_ctx::accepted(task))
 }
 
 /// `{state, rows}` of the dataset's spatial index for its `DatasetInfo`, or null.

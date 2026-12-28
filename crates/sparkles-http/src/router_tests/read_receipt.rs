@@ -160,7 +160,7 @@ async fn a_silent_service_failure_is_partial() {
 async fn a_receipt_names_the_branch_and_the_past_commit() {
     let dir = tempfile::tempdir().unwrap();
     let (_st, app) = branches::setup(dir.path()).await;
-    let r = post_json_body(&app, "/$/branches/ds", r#"{"name":"dev"}"#).await;
+    let r = post_json_body(&app, "/api/v1/datasets/ds/branches", r#"{"name":"dev"}"#).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let branch = r.json()["id"].clone();
     let q = "ASK { ?s ?p ?o }";

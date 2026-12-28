@@ -32,7 +32,7 @@ impl Server {
         );
         let mut s = Server { child, port };
         let t0 = Instant::now();
-        while s.call("GET", "/$/ready", None).0 != 200 {
+        while s.call("GET", "/api/v1/server/ready", None).0 != 200 {
             assert!(
                 s.child.try_wait().unwrap().is_none(),
                 "server exited; see {log:?}"
@@ -743,7 +743,7 @@ fn memory_init_and_maintenance() {
     for n in ["s1", "s2"] {
         let (st, v) = s.call(
             "POST",
-            "/plain/facts",
+            "/api/v1/datasets/plain/memory/facts",
             Some(json!({
                 "graph": format!("<urn:x-sparkles:import/kc/sessions/{n}>"),
                 "facts": [{ "s": "<http://example.org/ana>", "p": "<http://example.org/memberOf>",
@@ -880,7 +880,7 @@ fn declared_prefixes() {
     let run = |s: &Server, a: &[&str]| cli(s, &home, a, "", &[]);
     {
         let s = Server::start(&data, &args);
-        let (st, v) = s.call("GET", "/$/prefixes/slurp", None);
+        let (st, v) = s.call("GET", "/api/v1/datasets/slurp/settings/prefixes", None);
         assert_eq!(st, 200, "{v}");
         assert_eq!(v["prefixes"]["notes"], NOTES);
         let o = run(
@@ -906,11 +906,11 @@ fn declared_prefixes() {
     }
     // the removal outlives a restart, and a reset brings the declared value back
     let s = Server::start(&data, &args);
-    let (_, v) = s.call("GET", "/$/prefixes/slurp", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/slurp/settings/prefixes", None);
     assert!(v["prefixes"].get("notes").is_none(), "{v}");
     assert_eq!(v["prefixes"]["ex"], "http://ex.org/");
     run(&s, &["settings", "reset", "slurp", "prefixes.notes"]).ok();
-    let (_, v) = s.call("GET", "/$/prefixes/slurp", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/slurp/settings/prefixes", None);
     assert_eq!(v["prefixes"]["notes"], NOTES);
     let j = run(&s, &["settings", "get", "slurp", "prefixes", "--json"])
         .ok()
@@ -1147,8 +1147,11 @@ fn existing_server_codec_is_inherited_and_dataset_rename_rebinds_index_policy() 
     let (_, before) = server.call("GET", main, None);
     assert_eq!(before["effective"]["vocabCodec"], "fsst");
     assert_eq!(before["sources"]["vocabCodec"], "default");
-    let (status, created) =
-        server.call("POST", "/$/branches/legacy", Some(json!({"name": "work"})));
+    let (status, created) = server.call(
+        "POST",
+        "/api/v1/datasets/legacy/branches",
+        Some(json!({"name": "work"})),
+    );
     assert_eq!(status, 201, "{created}");
     let (status, selected) = server.call("GET", branch, None);
     assert_eq!(status, 200, "{selected}");
@@ -1185,7 +1188,7 @@ fn existing_server_codec_is_inherited_and_dataset_rename_rebinds_index_policy() 
     assert!(fsst("legacy"));
     let (status, renamed) = server.call(
         "POST",
-        "/$/datasets/legacy/rename",
+        "/api/v1/datasets/legacy",
         Some(json!({"name": "renamed"})),
     );
     assert_eq!(status, 200, "{renamed}");
@@ -1382,7 +1385,7 @@ fn in_memory_index_settings_rebind_after_dataset_rename() {
     );
     let (status, result) = server.call(
         "POST",
-        "/$/datasets/original/rename",
+        "/api/v1/datasets/original",
         Some(json!({"name": "renamed"})),
     );
     assert_eq!(status, 200, "{result}");

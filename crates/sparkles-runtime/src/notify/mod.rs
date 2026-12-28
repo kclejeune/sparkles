@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 const MAX_QUEUE: usize = 1000;
 /// The smallest share of a channel's queue.
 const MIN_SHARE: usize = 50;
-/// The recent deliveries that `GET /$/notifications` lists.
+/// The recent deliveries that `GET /api/v1/server/notifications` lists.
 const RECENT: usize = 50;
 /// The file of the keys of lasting conditions, in the data directory.
 pub const STATE_FILE: &str = "notifications-state.json";
@@ -1201,7 +1201,7 @@ pub fn test_send(st: &AppState, channel: &str) -> Result<Value, (&'static str, S
     }
 }
 
-/// `GET /$/notifications` (§7).
+/// `GET /api/v1/server/notifications` (§7).
 pub fn status_json(st: &AppState) -> Value {
     let cfg = settings(st);
     let mut g = st.notifier.shared.inner.lock();

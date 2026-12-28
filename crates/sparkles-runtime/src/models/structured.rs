@@ -212,7 +212,7 @@ pub fn unsupported(e: &CallError) -> bool {
     matches!(e, CallError::Rejected(..))
 }
 
-/// The output schema of the test call of `POST /$/models/{name}/test`.
+/// The output schema of the test call of `POST /api/v1/server/models/{name}/test`.
 pub fn ping() -> OutputSchema {
     OutputSchema {
         name: "Ping",

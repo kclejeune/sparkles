@@ -1,4 +1,4 @@
-//! `GET /$/commits/{ds}/timeline`: the commit history of a branch in buckets, for a time
+//! `GET /api/v1/datasets/{ds}/commits/timeline`: the commit history of a branch in buckets, for a time
 //! slider over a history too long to list.
 //!
 //! The commits from `from` to `to` (commit numbers; the whole history by default) are cut

@@ -455,18 +455,24 @@ impl Drop for Lease {
 
 impl Lease {
     pub fn hold(self, response: Response) -> Response {
-        response.map(|inner| {
-            Body::new(LeasedBody {
-                inner,
-                _lease: self,
-            })
-        })
+        hold_response(response, self)
     }
+}
+
+/// Keep a request's catalog or residency lease until the response body
+/// finishes or the receiver disconnects, preserving headers and trailers.
+pub fn hold_response<T: Send + 'static>(response: Response, lease: T) -> Response {
+    response.map(|inner| {
+        Body::new(LeasedBody {
+            inner,
+            _lease: Box::new(lease),
+        })
+    })
 }
 
 struct LeasedBody {
     inner: Body,
-    _lease: Lease,
+    _lease: Box<dyn Send>,
 }
 
 impl http_body::Body for LeasedBody {
@@ -594,8 +600,8 @@ branches = ["main"]
             },
         );
         let app = Router::new()
-            .route("/$/forms/{ds}/check", handler.clone())
-            .route("/$/forms/{ds}/save", handler)
+            .route("/api/v1/datasets/{ds}/forms/check", handler.clone())
+            .route("/api/v1/datasets/{ds}/forms/save", handler)
             .layer(axum::middleware::from_fn_with_state(
                 st.clone(),
                 crate::auth::middleware,
@@ -603,7 +609,7 @@ branches = ["main"]
         for action in ["check", "save"] {
             let request = Request::builder()
                 .method("POST")
-                .uri(format!("/$/forms/ds/{action}?branch=dev"))
+                .uri(format!("/api/v1/datasets/ds/forms/{action}?branch=dev"))
                 .header("host", "localhost")
                 .extension(SelectedBranch("dev".into()))
                 .body(Body::empty())

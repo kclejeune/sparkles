@@ -43,6 +43,7 @@ struct Server {
     shutdown_grace: Option<f64>,
     watch_config: Option<bool>,
     read_only: Option<bool>,
+    lock_config: Option<bool>,
     readiness: Option<Readiness>,
     query_memory_mb: Option<u64>,
     total_query_memory_mb: Option<u64>,
@@ -711,6 +712,7 @@ pub(crate) fn compile(
         a.shutdown_grace,
         s.shutdown_grace
     );
+    layer!("lockConfig", "lock_config", a.lock_config, s.lock_config);
     layer!("readOnly", "read_only", a.read_only, s.read_only);
     layer!(
         "queryMemoryMb",
@@ -1183,7 +1185,7 @@ pub(crate) fn compile(
         "version": 1,
         "server": {
             "host": a.host, "port": a.port, "data": a.data, "unixSocket": a.unix_socket,
-            "metricsAddr": a.metrics_addr, "boltBind": bolt_bind, "readOnly": a.read_only, "timeout": a.timeout.unwrap_or(60.),
+            "metricsAddr": a.metrics_addr, "boltBind": bolt_bind, "readOnly": a.read_only,"lockConfig":a.lock_config, "timeout": a.timeout.unwrap_or(60.),
             "queryMemoryMb":a.query_memory_mb,"totalQueryMemoryMb":a.total_query_memory_mb,
             "shutdownGrace": a.shutdown_grace, "watchConfig": watch, "readiness": ready,
             "allowOpenNetwork": a.allow_open_network, "auth": a.auth_config.is_some(),
@@ -1265,7 +1267,13 @@ pub(crate) fn compile(
             registry.declare(domain);
         }
     }
+    registry.lock_config = a.lock_config;
+    registry.read_only = a.read_only;
     plan["owners"] = json!(registry.owners());
+    let crate::Cmd::Serve(a) = &mut cli.cmd else {
+        unreachable!()
+    };
+    a.registry = registry;
     Ok(plan)
 }
 
@@ -1371,6 +1379,7 @@ pub(crate) fn resolver(matches: clap::ArgMatches, plan: &Value, args: &ServeArgs
                 .cloned(),
         );
         Ok(Candidate {
+            registry: Some(a.registry),
             inline: a.inline,
             settings: a.settings,
             models: a.models.model_config,

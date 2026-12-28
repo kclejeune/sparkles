@@ -4,7 +4,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use caller::CallerContext;
 use oxrdfio::{RdfFormat, RdfSerializer};
@@ -193,7 +193,7 @@ pub use commits::{SPARKLES_DATASET_ID, commit_message_header, redact_commit_json
 pub use datasets::redact_dataset_info;
 use datasets::{
     clear_cache, clone_dataset, compact, create_dataset, dataset_prefixes, delete_dataset,
-    get_dataset, list_datasets, ping, prefixes, rename_dataset, server_info, server_memory, stats,
+    get_dataset, list_datasets, ping, rename_dataset, server_info, server_memory, stats,
 };
 
 pub use errors::{
@@ -347,14 +347,17 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
             "/$/server",
             get(server_info).post(server_info).layer(Extension(build)),
         )
-        .route(
-            "/$/status",
-            get(server_info).post(server_info).layer(Extension(build)),
-        )
-        .route("/$/server/memory", get(server_memory))
+        .route("/$/status", get(server_info).layer(Extension(build)))
+        .route("/api/v1/server/memory", get(server_memory))
         .route("/$/metrics", get(sparkles_runtime::obs::metrics_endpoint))
-        .route("/$/ready", get(sparkles_runtime::obs::ready_endpoint))
-        .route("/$/ready/{ds}", get(sparkles_runtime::obs::ready_dataset))
+        .route(
+            "/api/v1/server/ready",
+            get(sparkles_runtime::obs::ready_endpoint),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ready",
+            get(sparkles_runtime::obs::ready_dataset),
+        )
         .route("/$/datasets", get(list_datasets).post(create_dataset))
         .route(
             "/$/datasets/{ds}",
@@ -362,112 +365,189 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
                 .post(fuseki::set_state)
                 .delete(delete_dataset),
         )
-        .route("/$/datasets/{ds}/clone", post(clone_dataset))
-        .route("/$/export/{ds}", get(datasets::export))
-        .route("/$/datasets/{ds}/rename", post(rename_dataset))
-        .route("/$/stats/{ds}", get(stats).post(stats))
-        .route("/$/schema/{ds}", get(schema::summary))
-        .route("/$/schema/{ds}/classes", get(schema::classes))
-        .route("/$/schema/{ds}/predicates", get(schema::predicates))
-        .route("/$/schema/{ds}/shapes", get(schema::shapes))
-        .route("/$/schema/{ds}/constraints", get(schema::constraints))
-        .route("/$/schema/{ds}/profiles", get(schema::profiles))
-        .route("/$/schema/{ds}/diff", get(schema::diff))
-        .route("/$/ontology/{ds}", get(ontology::summary))
+        .route("/api/v1/datasets/{ds}/clone", post(clone_dataset))
+        .route("/api/v1/datasets/{ds}/archive", get(datasets::export))
+        .route("/api/v1/datasets", get(list_datasets).post(create_dataset))
         .route(
-            "/$/ontology/{ds}/axioms",
+            "/api/v1/datasets/{ds}",
+            get(get_dataset)
+                .patch(rename_dataset)
+                .delete(delete_dataset),
+        )
+        .route("/api/v1/server", get(server_info).layer(Extension(build)))
+        .route("/api/v1/server/live", get(ping))
+        .route(
+            "/api/v1/server/metrics",
+            get(sparkles_runtime::obs::metrics_endpoint),
+        )
+        .route("/api/v1/datasets/{ds}/stats", get(stats))
+        .route("/api/v1/datasets/{ds}/compact", post(compact))
+        .route("/api/v1/datasets/{ds}/dumps", post(backup))
+        .route("/$/stats/{ds}", get(stats).post(stats))
+        .route("/api/v1/datasets/{ds}/schema", get(schema::summary))
+        .route("/api/v1/datasets/{ds}/schema/classes", get(schema::classes))
+        .route(
+            "/api/v1/datasets/{ds}/schema/predicates",
+            get(schema::predicates),
+        )
+        .route("/api/v1/datasets/{ds}/schema/shapes", get(schema::shapes))
+        .route(
+            "/api/v1/datasets/{ds}/schema/constraints",
+            get(schema::constraints),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/schema/profiles",
+            get(schema::profiles),
+        )
+        .route("/api/v1/datasets/{ds}/schema/diff", get(schema::diff))
+        .route("/api/v1/datasets/{ds}/ontology", get(ontology::summary))
+        .route(
+            "/api/v1/datasets/{ds}/ontology/axioms",
             get(ontology::axioms).post(ontology::edit),
         )
-        .route("/$/ontology/{ds}/entities", get(ontology::entities))
         .route(
-            "/$/ontology/{ds}/entity",
+            "/api/v1/datasets/{ds}/ontology/entities",
+            get(ontology::entities),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/entity",
             get(ontology::entity).delete(ontology::remove_entity),
         )
-        .route("/$/ontology/{ds}/check", post(ontology::check))
-        .route("/$/ontology/{ds}/classify", post(ontology::classify))
-        .route("/$/ontology/{ds}/guards", post(ontology::guards))
-        .route("/$/ontology/{ds}/module", post(ontology::module))
-        .route("/$/ontology/{ds}/parse", post(ontology::parse))
-        .route("/$/ontology/{ds}/dl-query", post(ontology::dl_query))
-        .route("/$/ontology/{ds}/diff", get(ontology::diff))
-        .route("/$/ontology/{ds}/iri-policy", get(ontology::iri_policy))
-        .route("/$/ontology/{ds}/search", get(ontology::search))
-        .route("/$/ontology/{ds}/hierarchy", get(ontology::hierarchy))
-        .route("/$/ontology/{ds}/individuals", get(ontology::individuals))
         .route(
-            "/$/ontology/{ds}/classification",
+            "/api/v1/datasets/{ds}/ontology/check",
+            post(ontology::check),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/classify",
+            post(ontology::classify),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/guards",
+            post(ontology::guards),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/module",
+            post(ontology::module),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/parse",
+            post(ontology::parse),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/dl-query",
+            post(ontology::dl_query),
+        )
+        .route("/api/v1/datasets/{ds}/ontology/diff", get(ontology::diff))
+        .route(
+            "/api/v1/datasets/{ds}/ontology/iri-policy",
+            get(ontology::iri_policy),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/search",
+            get(ontology::search),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/hierarchy",
+            get(ontology::hierarchy),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/individuals",
+            get(ontology::individuals),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ontology/classification",
             get(ontology::kept_classification),
         )
-        .route("/$/ontology/{ds}/term", get(ontology::term))
+        .route("/api/v1/datasets/{ds}/ontology/term", get(ontology::term))
         .route(
-            "/$/ontology/{ds}/imports",
+            "/api/v1/datasets/{ds}/ontology/imports",
             get(ontology::imports_get).patch(ontology::imports_patch),
         )
         .route(
-            "/$/ontology/{ds}/imports/catalog",
+            "/api/v1/datasets/{ds}/ontology/imports/catalog",
             post(ontology::imports_catalog),
         )
         .route(
-            "/$/ontology/{ds}/imports/fetch",
+            "/api/v1/datasets/{ds}/ontology/imports/fetch",
             post(ontology::imports_fetch),
         )
         .route(
-            "/$/ontology/{ds}/patterns/preview",
+            "/api/v1/datasets/{ds}/ontology/patterns/preview",
             post(ontology::patterns_preview),
         )
         .route(
-            "/$/ontology/{ds}/patterns/apply",
+            "/api/v1/datasets/{ds}/ontology/patterns/apply",
             post(ontology::patterns_apply),
         )
         .route(
-            "/$/ontology/{ds}/coedit/presence",
+            "/api/v1/datasets/{ds}/ontology/coedit/presence",
             get(ontology::coedit_presence_get)
                 .post(ontology::coedit_presence_post)
                 .delete(ontology::coedit_presence_delete),
         )
         .route(
-            "/$/ontology/{ds}/coedit/stream",
+            "/api/v1/datasets/{ds}/ontology/coedit/stream",
             get(ontology::coedit_stream),
         )
-        .route("/$/graph/{ds}/groups", post(graph::groups))
-        .route("/$/graph/{ds}/facets", post(graph::facets))
-        .route("/$/skos/shapes", get(skos_shapes))
-        .route("/$/forms/{ds}", get(forms_model))
-        .route("/$/forms/{ds}/check", post(forms_check))
-        .route("/$/forms/{ds}/save", post(forms_save))
+        .route("/api/v1/datasets/{ds}/graph/groups", post(graph::groups))
+        .route("/api/v1/datasets/{ds}/graph/facets", post(graph::facets))
+        .route("/api/v1/tools/skos/shapes", get(skos_shapes))
+        .route("/api/v1/datasets/{ds}/forms", get(forms_model))
+        .route("/api/v1/datasets/{ds}/forms/check", post(forms_check))
+        .route("/api/v1/datasets/{ds}/forms/save", post(forms_save))
         .route("/$/compact/{ds}", post(compact))
         .route("/$/backup/{ds}", post(backup))
         .route(
-            "/$/reason/{ds}",
+            "/api/v1/datasets/{ds}/reasoning",
             get(reason_status).post(reason).delete(unreason),
         )
         .route(
-            "/$/reason/{ds}/auto",
+            "/api/v1/datasets/{ds}/settings/reason-auto",
             axum::routing::put(reason_auto_set).delete(reason_auto_clear),
         )
         .route(
-            "/$/reason/{ds}/query",
+            "/api/v1/datasets/{ds}/settings/reason-query",
             get(reason_query_get)
                 .put(reason_query_set)
                 .delete(reason_query_clear),
         )
-        .route("/$/reason/{ds}/diagnostics", get(reason_diagnostics))
-        .route("/$/reason/{ds}/explain", post(explain::explain))
-        .route("/$/reason/{ds}/diff", get(entailments::diff))
-        .route("/$/reason/{ds}/justify", post(entailments::justify))
-        .route("/$/running", get(running::list))
-        .route("/$/running/{id}", get(running::one).delete(running::one))
-        .route("/$/tasks", get(list_tasks))
-        .route("/$/tasks/{id}", get(get_task).delete(cancel_task))
-        .route("/$/prefixes/{ds}", get(prefixes))
-        .route("/$/cache/clear/{ds}", post(clear_cache))
         .route(
-            "/$/text/{ds}",
+            "/api/v1/datasets/{ds}/reasoning/diagnostics",
+            get(reason_diagnostics),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/reasoning/explain",
+            post(explain::explain),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/reasoning/diff",
+            get(entailments::diff),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/reasoning/justify",
+            post(entailments::justify),
+        )
+        .route("/api/v1/server/queries", get(running::list))
+        .route(
+            "/api/v1/server/queries/{id}",
+            get(running::one).delete(running::one),
+        )
+        .route("/$/tasks", get(list_tasks))
+        .route("/$/tasks/{id}", get(get_task))
+        .route("/api/v1/server/tasks", get(list_tasks))
+        .route("/api/v1/server/tasks/{id}", get(get_task))
+        .route("/api/v1/server/tasks/{id}/cancel", post(cancel_task))
+        .route("/api/v1/datasets/{ds}/cache/evictions", post(clear_cache))
+        .route(
+            "/api/v1/datasets/{ds}/indexes/text",
             get(text_status).put(text_enable).delete(text_disable),
         )
-        .route("/$/text/{ds}/rebuild", post(text_rebuild))
         .route(
-            "/$/quota/{ds}",
+            "/api/v1/datasets/{ds}/indexes/text/rebuild",
+            post(text_rebuild),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/settings/quota",
             get(budgets::get_quota)
                 .put(budgets::put_quota)
                 .delete(budgets::delete_quota),
@@ -475,7 +555,7 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
         // Body-aware run admission wraps this route's restore guard, and only this
         // route pays for it (the global restore guard skips it, see `ALGO_RUN`).
         .route(
-            "/$/algo/{ds}/run",
+            "/api/v1/datasets/{ds}/algorithms/runs",
             post(algo::run)
                 .layer(axum::middleware::from_fn_with_state(
                     state.clone(),
@@ -486,32 +566,44 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
                     algo::admit_run,
                 )),
         )
-        .route("/$/algo/{ds}/export", post(algo::export))
-        .route("/$/algo/{ds}/projections", get(algo::list))
         .route(
-            "/$/algo/{ds}/projections/{name}",
+            "/api/v1/datasets/{ds}/algorithms/export",
+            post(algo::export),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/algorithms/projections",
+            get(algo::list),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/algorithms/projections/{name}",
             get(algo::get_one)
                 .put(algo::put_one)
                 .delete(algo::delete_one),
         )
-        .route("/$/queries/{ds}", get(queries::list))
+        .route("/api/v1/datasets/{ds}/stored-queries", get(queries::list))
         .route(
-            "/$/queries/{ds}/{name}",
+            "/api/v1/datasets/{ds}/stored-queries/{name}",
             get(queries::get_query)
                 .put(queries::put_query)
                 .delete(queries::delete_query),
         )
-        .route("/$/queries/{ds}/{name}/versions", get(queries::versions))
-        .route("/$/mappings/{ds}", get(mappings::list))
         .route(
-            "/$/mappings/{ds}/{name}",
+            "/api/v1/datasets/{ds}/stored-queries/{name}/versions",
+            get(queries::versions),
+        )
+        .route("/api/v1/datasets/{ds}/mappings", get(mappings::list))
+        .route(
+            "/api/v1/datasets/{ds}/mappings/{name}",
             get(mappings::get_mapping)
                 .put(mappings::put_mapping)
                 .delete(mappings::delete_mapping),
         )
-        .route("/$/mappings/{ds}/{name}/versions", get(mappings::versions))
         .route(
-            "/{ds}/mappings/{name}/run",
+            "/api/v1/datasets/{ds}/mappings/{name}/versions",
+            get(mappings::versions),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/mappings/{name}/run",
             post(mappings::run).layer(DefaultBodyLimit::max(
                 state
                     .limits
@@ -519,61 +611,107 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
                     .map_or(usize::MAX, |b| b as usize),
             )),
         )
-        .route("/{ds}/queries/{name}", get(queries::run).post(queries::run))
-        .route("/{ds}/temporal/select", post(temporal::select))
-        .route("/$/views/{ds}", get(views::list))
         .route(
-            "/$/views/{ds}/{name}",
+            "/api/v1/datasets/{ds}/stored-queries/{name}/run",
+            get(queries::run).post(queries::run),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/temporal/select",
+            post(temporal::select),
+        )
+        .route("/api/v1/datasets/{ds}/views", get(views::list))
+        .route(
+            "/api/v1/datasets/{ds}/views/{name}",
             get(views::get_view)
                 .put(views::put_view)
                 .delete(views::delete_view),
         )
-        .route("/$/views/{ds}/{name}/rebuild", post(views::rebuild))
-        .route("/$/view-graphs/{ds}", get(views::list_graphs))
-        .route("/$/view-graphs/{ds}/declassify", post(views::declassify))
-        .route("/{ds}/live", get(live::live))
-        .route("/{ds}/live/ws", get(live::websocket))
-        .route("/$/commits/{ds}", get(list_commits))
-        .route("/$/commits/{ds}/timeline", get(timeline::timeline))
-        .route("/$/commits/{ds}/{reference}", get(get_commit))
         .route(
-            "/$/branches/{ds}",
+            "/api/v1/datasets/{ds}/views/{name}/rebuild",
+            post(views::rebuild),
+        )
+        .route("/api/v1/datasets/{ds}/view-graphs", get(views::list_graphs))
+        .route(
+            "/api/v1/datasets/{ds}/view-graphs/declassify",
+            post(views::declassify),
+        )
+        .route("/api/v1/datasets/{ds}/live", get(live::live))
+        .route("/api/v1/datasets/{ds}/live/ws", get(live::websocket))
+        .route("/api/v1/datasets/{ds}/commits", get(list_commits))
+        .route(
+            "/api/v1/datasets/{ds}/commits/timeline",
+            get(timeline::timeline),
+        )
+        .route("/api/v1/datasets/{ds}/commits/{reference}", get(get_commit))
+        .route(
+            "/api/v1/datasets/{ds}/branches",
             get(branches::list)
                 .post(branches::create)
                 .patch(branches::patch_settings),
         )
         .route(
-            "/$/branches/{ds}/{name}",
+            "/api/v1/datasets/{ds}/branches/{name}",
             get(branches::get_branch)
                 .patch(branches::patch_branch)
                 .delete(branches::delete_branch),
         )
-        .route("/$/branches/{ds}/{name}/relink", post(branches::relink))
         .route(
-            "/$/gate/{ds}/{name}",
+            "/api/v1/datasets/{ds}/branches/{name}/relink",
+            post(branches::relink),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/branches/{name}/gate",
             get(branches::get_gate).put(branches::put_gate),
         )
-        .route("/$/gate/{ds}/{name}/runs", get(branches::gate_runs))
         .route(
-            "/$/merge/{ds}",
-            get(branches::preview).post(branches::merge),
+            "/api/v1/datasets/{ds}/branches/{name}/gate/runs",
+            get(branches::gate_runs),
+        )
+        .route("/api/v1/datasets/{ds}/merge", post(branches::merge))
+        .route("/api/v1/datasets/{ds}/revert", post(branches::revert))
+        .route(
+            "/api/v1/datasets/{ds}/cherry-pick",
+            post(branches::cherry_pick),
+        )
+        .route("/api/v1/datasets/{ds}/commit-graph", get(commit_graph::get))
+        .route(
+            "/{ds}",
+            get(dataset_root)
+                .head(dataset_root)
+                .post(dataset_root)
+                .put(dataset_root)
+                .delete(dataset_root),
         )
         .route(
-            "/$/revert/{ds}",
-            get(branches::preview_revert).post(branches::revert),
+            "/api/v1/datasets/{ds}/sparql",
+            get(query_endpoint).post(query_endpoint),
         )
+        .route("/{ds}/sparql", get(query_endpoint).post(query_endpoint))
+        .route("/{ds}/query", get(query_endpoint).post(query_endpoint))
         .route(
-            "/$/cherry-pick/{ds}",
-            get(branches::preview_cherry_pick).post(branches::cherry_pick),
+            "/api/v1/datasets/{ds}/sparql/diff",
+            post(sparql_diff::sparql_diff),
         )
-        .route("/$/commit-graph/{ds}", get(commit_graph::get))
-        .route("/{ds}", any(dataset_root))
-        .route("/{ds}/sparql", any(query_endpoint))
-        .route("/{ds}/query", any(query_endpoint))
-        .route("/{ds}/sparql/diff", post(sparql_diff::sparql_diff))
+        .route("/api/v1/datasets/{ds}/update", post(update_endpoint))
         .route("/{ds}/update", post(update_endpoint))
-        .route("/{ds}/data", any(gsp))
+        .route(
+            "/api/v1/datasets/{ds}/data",
+            get(gsp).head(gsp).post(gsp).put(gsp).delete(gsp),
+        )
+        .route(
+            "/{ds}/data",
+            get(gsp).head(gsp).post(gsp).put(gsp).delete(gsp),
+        )
         .route("/{ds}/get", get(gsp).head(gsp))
+        .route(
+            "/api/v1/datasets/{ds}/upload",
+            post(upload).layer(DefaultBodyLimit::max(
+                state
+                    .limits
+                    .max_upload_bytes
+                    .map_or(usize::MAX, |b| b as usize),
+            )),
+        )
         .route(
             "/{ds}/upload",
             post(upload).layer(DefaultBodyLimit::max(
@@ -584,55 +722,99 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
             )),
         )
         .route(
-            "/{ds}/patch",
-            any(patch::patch).layer(DefaultBodyLimit::max(
-                state
-                    .limits
-                    .max_upload_bytes
-                    .map_or(usize::MAX, |b| b as usize),
-            )),
+            "/api/v1/datasets/{ds}/patch",
+            post(patch::patch)
+                .patch(patch::patch)
+                .options(patch::patch)
+                .layer(DefaultBodyLimit::max(
+                    state
+                        .limits
+                        .max_upload_bytes
+                        .map_or(usize::MAX, |b| b as usize),
+                )),
         )
-        .route("/{ds}/explain", get(explain).post(explain))
-        .route("/{ds}/text", get(text_search).post(text_search))
-        .route("/{ds}/diff", get(diff::diff))
-        .route("/{ds}/changes", get(changes::changes))
-        .route("/{ds}/history", get(hist::history))
-        .route("/{ds}/shacl", post(shacl))
-        .route("/{ds}/shex", post(shex::shex))
-        .route("/{ds}/prefixes", any(dataset_prefixes))
         .route(
-            "/$/snapshots/{ds}",
+            "/{ds}/patch",
+            post(patch::patch)
+                .patch(patch::patch)
+                .options(patch::patch)
+                .layer(DefaultBodyLimit::max(
+                    state
+                        .limits
+                        .max_upload_bytes
+                        .map_or(usize::MAX, |b| b as usize),
+                )),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/sparql/plan",
+            get(explain).post(explain),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/search/text",
+            get(text_search).post(text_search),
+        )
+        .route("/api/v1/datasets/{ds}/diff", get(diff::diff))
+        .route("/api/v1/datasets/{ds}/change-feed", get(changes::changes))
+        .route("/api/v1/datasets/{ds}/changes", get(hist::history))
+        .route("/api/v1/datasets/{ds}/validation/shacl", post(shacl))
+        .route("/{ds}/shacl", post(shacl))
+        .route("/api/v1/datasets/{ds}/validation/shex", post(shex::shex))
+        .route(
+            "/api/v1/datasets/{ds}/prefixes",
+            get(dataset_prefixes)
+                .post(dataset_prefixes)
+                .put(dataset_prefixes)
+                .delete(dataset_prefixes),
+        )
+        .route(
+            "/{ds}/prefixes",
+            get(dataset_prefixes)
+                .post(dataset_prefixes)
+                .put(dataset_prefixes)
+                .delete(dataset_prefixes),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/snapshots",
             get(history::list_snapshots).post(history::create_snapshot),
         )
         .route(
-            "/$/snapshots/{ds}/{name}",
+            "/api/v1/datasets/{ds}/snapshots/{name}",
             get(history::get_snapshot).delete(history::delete_snapshot),
         )
         .route(
-            "/$/snapshots/{ds}/{name}/rebase",
+            "/api/v1/datasets/{ds}/snapshots/{name}/rebase",
             post(history::rebase_snapshot),
         )
         .route(
-            "/$/snapshots/{ds}/{name}/text",
+            "/api/v1/datasets/{ds}/snapshots/{name}/text",
             put(history::rebuild_snapshot_text).delete(history::drop_snapshot_text),
         )
         .route(
-            "/$/history/{ds}",
+            "/api/v1/datasets/{ds}/settings/retention",
             get(history::get_history).put(history::put_history),
         )
         .route(
-            "/$/validation/{ds}",
+            "/api/v1/datasets/{ds}/settings/validation",
             get(validation::get_validation)
                 .put(validation::put_validation)
                 .delete(validation::delete_validation),
         )
-        .route("/$/validation/{ds}/timeline", get(quality::timeline))
         .route(
-            "/$/validation/{ds}/results",
+            "/api/v1/datasets/{ds}/validation/timeline",
+            get(quality::timeline),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/validation/results",
             get(quality::results).post(quality::results),
         )
-        .route("/$/validation/{ds}/backfill", post(quality::backfill))
-        .route("/$/validation/{ds}/introduced", post(quality::introduced));
+        .route(
+            "/api/v1/datasets/{ds}/validation/backfill",
+            post(quality::backfill),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/validation/introduced",
+            post(quality::introduced),
+        );
     // the spatial index (`/$/geo`)
     let app = app.merge(sparkles_runtime::geo::routes());
     // evidence-profile settings (`/$/evidence`)
@@ -641,10 +823,10 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let app = app.merge(sparkles_runtime::jobs::routes());
     // git ref sync and inbound webhooks (`/$/git-sync`, F25 Phase 3)
     let app = app.merge(sparkles_runtime::git_sync::routes());
-    // the GraphQL endpoint (`/{ds}/graphql`, `/$/graphql`)
+    // the GraphQL endpoint (`/api/v1/datasets/{ds}/graphql`, `/$/graphql`)
     #[cfg(feature = "graphql")]
     let app = app.merge(graphql::routes());
-    // read-only openCypher (`/{ds}/cypher`, `/$/cypher`)
+    // read-only openCypher (`/api/v1/datasets/{ds}/cypher`, `/$/cypher`)
     #[cfg(feature = "cypher")]
     let app = app.merge(cypher::routes());
     // Fuseki's admin routes that Sparkles has no route of its own for
@@ -733,10 +915,8 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
         state.clone(),
         sparkles_runtime::server_memory::admit,
     )));
-    let mut registry = state.config_registry.clone();
-    registry.read_only = state.read_only;
     let app = app.layer(over(axum::middleware::from_fn_with_state(
-        Arc::new(registry),
+        state.clone(),
         sparkles_runtime::http::policy::guard,
     )));
     // inside `observe` (limited requests are logged and counted) and CORS (browsers

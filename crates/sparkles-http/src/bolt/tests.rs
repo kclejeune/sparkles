@@ -161,10 +161,10 @@ impl Bolt {
         }
     }
 
-    /// The running queries, as `/$/running` lists them.
+    /// The running queries, as `/api/v1/server/queries` lists them.
     async fn running(&self) -> Vec<J> {
         use tower::ServiceExt;
-        let req = axum::extract::Request::get("/$/running")
+        let req = axum::extract::Request::get("/api/v1/server/queries")
             .header(header::HOST, "localhost")
             .extension(ConnectInfo(Peer::Tcp("127.0.0.1:1".parse().unwrap())))
             .body(Body::empty())

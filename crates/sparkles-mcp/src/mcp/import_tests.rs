@@ -1,5 +1,5 @@
-//! The routes of C18 Phase 3m-a: `POST /{ds}/facts` (`assert_facts` over HTTP) and
-//! `POST /{ds}/memory/brief`, with the acceptance examples A68, A70 and A71.
+//! The routes of C18 Phase 3m-a: `POST /api/v1/datasets/{ds}/memory/facts` (`assert_facts` over HTTP) and
+//! `POST /api/v1/datasets/{ds}/memory/brief`, with the acceptance examples A68, A70 and A71.
 
 use super::*;
 
@@ -62,7 +62,7 @@ const VOCAB: &str = r#"
 }
 "#;
 
-/// `POST /{ds}/facts` runs `assert_facts`: a write with an idempotency key, its retry,
+/// `POST /api/v1/datasets/{ds}/memory/facts` runs `assert_facts`: a write with an idempotency key, its retry,
 /// a dry run, and the tool's own errors with their status.
 #[tokio::test(flavor = "multi_thread")]
 async fn facts_route() {
@@ -77,25 +77,49 @@ async fn facts_route() {
     });
     let mut dry = args.clone();
     dry["dryRun"] = true.into();
-    let (s, v) = send(&app, "POST", "/org/facts", &dry.to_string()).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/datasets/org/memory/facts",
+        &dry.to_string(),
+    )
+    .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["committed"], false, "{v}");
-    let (s, v) = send(&app, "POST", "/org/facts", &args.to_string()).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/datasets/org/memory/facts",
+        &args.to_string(),
+    )
+    .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["committed"], true, "{v}");
     assert_eq!(v["graph"], format!("<{g}>"));
-    let (s, v) = send(&app, "POST", "/org/facts", &args.to_string()).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/datasets/org/memory/facts",
+        &args.to_string(),
+    )
+    .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["alreadyApplied"], true, "{v}");
     // an unknown predicate is the tool's error, with its status
     let bad = json!({"graph": g, "facts": [{"s": "<urn:m1>", "p": "<urn:nope>", "o": "1"}]});
-    let (s, v) = send(&app, "POST", "/org/facts", &bad.to_string()).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/datasets/org/memory/facts",
+        &bad.to_string(),
+    )
+    .await;
     assert_eq!(s, 422, "{v}");
     // the path names the dataset
     let (s, v) = send(
         &app,
         "POST",
-        "/org/facts",
+        "/api/v1/datasets/org/memory/facts",
         &json!({"dataset": "org", "graph": g, "facts": []}).to_string(),
     )
     .await;
@@ -106,7 +130,7 @@ async fn facts_route() {
 #[tokio::test(flavor = "multi_thread")]
 async fn import_settings() {
     let (_, app) = writable("").await;
-    let (s, v) = send(&app, "GET", "/$/memory/org", "").await;
+    let (s, v) = send(&app, "GET", "/api/v1/datasets/org/settings/memory", "").await;
     assert_eq!(s, 200);
     assert_eq!(v["imports"]["base"], BASE);
     assert_eq!(v["imports"]["extract"], "agent");
@@ -170,7 +194,13 @@ async fn brief_ranking_and_bounds() {
         }
         a.to_string()
     };
-    let (s, v) = send(&app, "POST", "/org/memory/brief", &req(json!({}))).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/datasets/org/memory/brief",
+        &req(json!({})),
+    )
+    .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["matched"], 201, "{v}");
     assert_eq!(v["shown"], 60);
@@ -191,7 +221,7 @@ async fn brief_ranking_and_bounds() {
     let (_, v) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &req(json!({"maxFacts": 5})),
     )
     .await;
@@ -200,7 +230,7 @@ async fn brief_ranking_and_bounds() {
     let (_, v) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &req(json!({"maxChars": 1500})),
     )
     .await;
@@ -211,7 +241,7 @@ async fn brief_ranking_and_bounds() {
     let (_, v) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &req(json!({"includeUnreviewed": false})),
     )
     .await;
@@ -221,7 +251,7 @@ async fn brief_ranking_and_bounds() {
     let (s, _) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &req(json!({"maxFacts": 0})),
     )
     .await;
@@ -245,7 +275,7 @@ async fn brief_copy_does_not_corroborate() {
         let (s, v) = send(
             &app,
             "POST",
-            "/org/memory/brief",
+            "/api/v1/datasets/org/memory/brief",
             &json!({"scope": "project", "projectKey": "github.com/acme/shop", "includeUnreviewed": true, "halfLifeDays": 100000})
                 .to_string(),
         )
@@ -285,7 +315,7 @@ async fn brief_entities() {
     let (s, v) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &json!({"scope": "entity", "entity": "http://example.org/resource/staging-db", "includeUnreviewed": true}).to_string(),
     )
     .await;
@@ -306,7 +336,7 @@ async fn brief_entities() {
     let (s, v) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &json!({"scope": "entity", "entity": "Staging"}).to_string(),
     )
     .await;
@@ -315,7 +345,7 @@ async fn brief_entities() {
     let (s, v) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &json!({"scope": "session"}).to_string(),
     )
     .await;
@@ -362,7 +392,7 @@ async fn brief_names_expiring_scratch_branches() {
     )
     .await;
     assert_eq!(s, 200, "{v}");
-    let (s, v) = send(&app, "POST", "/org/memory/brief", &body).await;
+    let (s, v) = send(&app, "POST", "/api/v1/datasets/org/memory/brief", &body).await;
     assert_eq!(s, 200, "{v}");
     assert!(!v["text"].as_str().unwrap().contains("# scratch:"), "{v}");
     assert!(v.get("expiringBranches").is_none(), "{v}");
@@ -374,7 +404,7 @@ async fn brief_names_expiring_scratch_branches() {
     )
     .await;
     assert_eq!(s, 200, "{v}");
-    let (s, v) = send(&app, "POST", "/org/memory/brief", &body).await;
+    let (s, v) = send(&app, "POST", "/api/v1/datasets/org/memory/brief", &body).await;
     assert_eq!(s, 200, "{v}");
     let text = v["text"].as_str().unwrap();
     let lines: Vec<&str> = text
@@ -440,7 +470,7 @@ async fn brief_names_expiring_scratch_branches() {
     }
     let small = json!({"scope": "project", "projectKey": "github.com/acme/shop", "maxChars": 500})
         .to_string();
-    let (s, v) = send(&app, "POST", "/org/memory/brief", &small).await;
+    let (s, v) = send(&app, "POST", "/api/v1/datasets/org/memory/brief", &small).await;
     assert_eq!(s, 200, "{v}");
     let text = v["text"].as_str().unwrap();
     assert!(

@@ -165,7 +165,7 @@ async fn plain(
     call(
         &s.app,
         "POST",
-        &format!("/ev{path}"),
+        &format!("/api/v1/datasets/ev{path}"),
         &[
             ("authorization", &b(user)),
             ("content-type", "application/json"),
@@ -497,8 +497,8 @@ async fn branch_selection_and_invalid_requests_write_nothing() {
     let mut on_branch = read.clone();
     on_branch["branch"] = json!("work");
     let resolved = success(&s, "resolve_evidence", on_branch).await;
-    let http = plain(&s, "@work/claims/resolve", "evw", read).await;
-    // The path form chooses the same branch and exact record.
+    let http = plain(&s, "/claims/resolve?branch=work", "evw", read).await;
+    // The query selector chooses the same branch and exact record.
     assert_eq!(http.status, StatusCode::OK, "{}", http.text());
     assert_eq!(resolved, http.json());
     let invalid = invoke(
@@ -616,7 +616,7 @@ async fn a_revoked_caller_cannot_publish_over_mcp() {
     let minted = call(
         &s.app,
         "POST",
-        "/$/auth/tokens",
+        "/api/v1/auth/tokens",
         &[
             ("cookie", &cookie),
             ("x-sparkles-csrf", &csrf),

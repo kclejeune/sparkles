@@ -215,7 +215,7 @@ pub fn convert(
             format!(
                 "inference: Jena's inference models answer over the current data, and Sparkles \
                  materializes the inferences once; later writes follow the server's \
-                 --auto-reason or PUT /$/reason/{name}/auto"
+                 --auto-reason or PUT /api/v1/datasets/{name}/settings/reason-auto"
             ),
         );
     }

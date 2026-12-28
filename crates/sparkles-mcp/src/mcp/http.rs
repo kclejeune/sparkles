@@ -338,10 +338,16 @@ fn route_inner(
         max_sessions: conf.max_sessions,
         require_auth: conf.require_auth,
     });
-    Some(axum::routing::any(move |req: Request| {
-        let ep = ep.clone();
-        async move { ep.handle(req).await }
-    }))
+    use axum::routing::MethodFilter;
+    Some(axum::routing::on(
+        MethodFilter::GET
+            .or(MethodFilter::POST)
+            .or(MethodFilter::DELETE),
+        move |req: Request| {
+            let ep = ep.clone();
+            async move { ep.handle(req).await }
+        },
+    ))
 }
 
 /// A JSON error body, like the server's other errors.

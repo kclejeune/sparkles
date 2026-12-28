@@ -274,7 +274,7 @@ fn ambient_live_query_keeps_the_sse_route_and_json_lines() {
     };
     assert_eq!(
         request.line,
-        "GET /ds%40review/live?query=ASK+%7B%7D HTTP/1.1\r\n"
+        "GET /api/v1/datasets/ds%40review/live?query=ASK+%7B%7D HTTP/1.1\r\n"
     );
     assert!(
         request

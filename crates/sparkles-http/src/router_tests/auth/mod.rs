@@ -16,6 +16,17 @@ use base64::Engine;
 use sparkles_runtime::auth::{Auth, Peer, hash_password_with, token_hash};
 use std::sync::atomic::Ordering;
 
+async fn cancel_task_as(app: &Router, uri: &str, auth: &str) -> R {
+    call(
+        app,
+        "POST",
+        &format!("{uri}/cancel"),
+        &[("authorization", auth)],
+        "",
+    )
+    .await
+}
+
 #[cfg(feature = "auth")]
 mod acl_canary;
 mod algo_view;

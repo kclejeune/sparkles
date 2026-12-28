@@ -1,5 +1,5 @@
 //! Item 650: `recall` citing claim occurrences under a named policy, through the real
-//! Streamable HTTP router and `POST /{ds}/recall` (spec C25, "Recall and Ask with
+//! Streamable HTTP router and `POST /api/v1/datasets/{ds}/memory/recall` (spec C25, "Recall and Ask with
 //! claims").
 use super::*;
 use crate::http::router_tests::auth::hash_password_with;
@@ -380,7 +380,7 @@ async fn facts_cite_their_supports_and_claims_carry_states() {
     let http = call(
         &s.app,
         "POST",
-        "/ev/recall",
+        "/api/v1/datasets/ev/memory/recall",
         &[
             ("authorization", &b("evr")),
             ("content-type", "application/json"),
@@ -666,7 +666,7 @@ async fn ask_withholds_claims_when_authority_changes() {
         call(
             &s.app,
             "POST",
-            "/ev/ask",
+            "/api/v1/datasets/ev/ai/asks",
             &headers,
             r#"{"question": "Which releases are there?", "reviewPolicy": "main"}"#,
         )

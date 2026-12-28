@@ -2032,7 +2032,7 @@ fn watched_request(name: &str, id: &str, execution: &str) -> Request<Body> {
 }
 
 async fn running_query(app: &Router, id: &str) -> serde_json::Value {
-    let req = Request::get(format!("/$/running/{id}"))
+    let req = Request::get(format!("/api/v1/server/queries/{id}"))
         .header(header::ACCEPT, "application/json")
         .body(Body::empty())
         .unwrap();

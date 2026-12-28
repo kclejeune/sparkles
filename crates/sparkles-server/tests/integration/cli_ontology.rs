@@ -2894,7 +2894,7 @@ fn entities_entity_and_inferences_over_remote_server() {
         use std::io::{Read as _, Write as _};
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let _ = s.write_all(
-            b"GET /$/ontology/onto/entity?iri=urn%3Aitem%3AProfessor HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            b"GET /api/v1/datasets/onto/ontology/entity?iri=urn%3Aitem%3AProfessor HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         );
         let mut r = String::new();
         let _ = s.read_to_string(&mut r);
@@ -2965,14 +2965,14 @@ fn entities_entity_and_inferences_over_remote_server() {
     assert!(err(&o).contains("inferences: none included"), "{}", err(&o));
     sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable remote OFN stdout");
 
-    // Materialize over HTTP (`POST /$/reason/onto`) and wait for the task to finish
+    // Materialize over HTTP (`POST /api/v1/datasets/onto/reasoning`) and wait for the task to finish
     {
         use std::io::{Read as _, Write as _};
         let body = r#"{"profile":"rdfs"}"#;
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(
             stream,
-            "POST /$/reason/onto HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /api/v1/datasets/onto/reasoning HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         )
@@ -2987,7 +2987,7 @@ fn entities_entity_and_inferences_over_remote_server() {
         loop {
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             let _ = s.write_all(
-                b"GET /$/ontology/onto?view=head&inferences=true HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                b"GET /api/v1/datasets/onto/ontology?view=head&inferences=true HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             );
             let mut r = String::new();
             let _ = s.read_to_string(&mut r);
@@ -3246,7 +3246,7 @@ fn entities_entity_and_inferences_remote_prefix_failure_does_not_fall_through() 
             let mut buf = [0u8; 2048];
             let n = stream.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
-            if req.starts_with("GET /$/prefixes/onto ") {
+            if req.starts_with("GET /api/v1/datasets/onto/settings/prefixes ") {
                 let body = r#"{"error":"prefix store unavailable"}"#;
                 let resp = format!(
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3254,7 +3254,7 @@ fn entities_entity_and_inferences_remote_prefix_failure_does_not_fall_through() 
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes());
-            } else if req.starts_with("GET /$/ontology/onto/entity") {
+            } else if req.starts_with("GET /api/v1/datasets/onto/ontology/entity") {
                 entity_called_bg.store(true, Ordering::Relaxed);
                 let body = r#"{"dataset":"onto","iri":"ex:Professor","kinds":["Class"],"labels":[],"annotations":[],"assertions":false,"truncated":false}"#;
                 let resp = format!(
@@ -3293,7 +3293,7 @@ fn entities_entity_and_inferences_remote_prefix_failure_does_not_fall_through() 
     );
     assert!(
         !entity_called.load(Ordering::Relaxed),
-        "CLI must not fall through to /$/ontology/onto/entity after /$/prefixes failure"
+        "CLI must not fall through to /api/v1/datasets/onto/ontology/entity after /$/prefixes failure"
     );
     assert!(
         err(&o).contains("503") || err(&o).contains("prefix store unavailable"),

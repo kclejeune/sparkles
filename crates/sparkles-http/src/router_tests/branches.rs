@@ -84,9 +84,15 @@ pub(super) async fn setup(dir: &Path) -> (Arc<AppState>, Router) {
 async fn a1_a2_create_isolate_and_the_path_form() {
     let dir = tempfile::tempdir().unwrap();
     let (st, app) = setup(dir.path()).await;
-    let (r, h) = json_req(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    let (r, h) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    assert_eq!(h["location"], "/$/branches/ds/dev");
+    assert_eq!(h["location"], "/api/v1/datasets/ds/branches/dev");
     let b = r.json();
     assert_eq!(b["from"]["branch"], "main");
     assert_eq!(b["from"]["seq"], 2);
@@ -131,7 +137,7 @@ async fn a1_a2_create_isolate_and_the_path_form() {
     assert_eq!(h["sparkles-dataset-id"], main_id.as_str());
 
     // the branch's history reaches back through main's
-    let (r, _) = get(&app, "/$/commits/ds?branch=dev").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/commits?branch=dev").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let commits: Vec<(u64, String)> = r.json()["commits"]
         .as_array()
@@ -154,7 +160,7 @@ async fn a1_a2_create_isolate_and_the_path_form() {
         ]
     );
     // the listing, and the dataset's branch count
-    let (r, _) = get(&app, "/$/branches/ds").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/branches").await;
     let list = r.json();
     let names: Vec<&str> = list["branches"]
         .as_array()
@@ -166,7 +172,7 @@ async fn a1_a2_create_isolate_and_the_path_form() {
     let (r, _) = get(&app, "/$/datasets/ds").await;
     assert_eq!(r.json()["branches"], 2);
     // an admin route that takes no branch refuses one
-    let (r, _) = get(&app, "/$/quota/ds?branch=dev").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/settings/quota?branch=dev").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 }
 
@@ -174,15 +180,33 @@ async fn a1_a2_create_isolate_and_the_path_form() {
 async fn a3_a4_fast_forward_and_three_way_merges() {
     let dir = tempfile::tempdir().unwrap();
     let (_st, app) = setup(dir.path()).await;
-    json_req(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     update(&app, "ds@dev", "INSERT DATA { <urn:c> <urn:p> 1 }").await;
-    let (r, _) = get(&app, "/$/merge/ds?source=dev&target=main").await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({"source": "dev", "target": "main", "dryRun": true}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let p = r.json();
+    let p = &r.json()["merge"];
     assert_eq!(p["fastForward"], true);
     assert_eq!(p["changes"]["inserted"], 1);
     assert_eq!(p["merged"], false);
-    let (r, h) = json_req(&app, "POST", "/$/merge/ds", json!({ "source": "dev" })).await;
+    let (r, h) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({ "source": "dev" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let m = r.json();
     assert_eq!(m["merged"], true);
@@ -195,10 +219,16 @@ async fn a3_a4_fast_forward_and_three_way_merges() {
         subjects(&app, "/ds/sparql").await,
         subjects(&app, "/ds@dev/sparql").await
     );
-    let (r, _) = json_req(&app, "POST", "/$/merge/ds", json!({ "source": "dev" })).await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({ "source": "dev" }),
+    )
+    .await;
     assert_eq!(r.json()["upToDate"], true);
     // the merge commit in main's history
-    let (r, _) = get(&app, "/$/commits/ds?limit=1").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/commits?limit=1").await;
     let c = &r.json()["commits"][0];
     assert_eq!(c["mergedFrom"]["branch"], "dev");
 
@@ -208,13 +238,19 @@ async fn a3_a4_fast_forward_and_three_way_merges() {
     let (r, _) = json_req(
         &app,
         "POST",
-        "/$/merge/ds",
+        "/api/v1/datasets/ds/merge",
         json!({ "source": "dev", "ff": "only" }),
     )
     .await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert_eq!(r.json()["code"], "not-fast-forward");
-    let (r, _) = json_req(&app, "POST", "/$/merge/ds", json!({ "source": "dev" })).await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({ "source": "dev" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["fastForward"], false);
     let s = subjects(&app, "/ds/sparql").await;
@@ -227,7 +263,13 @@ async fn a3_a4_fast_forward_and_three_way_merges() {
 async fn a5_a7_conflicts_resolutions_and_stale_heads() {
     let dir = tempfile::tempdir().unwrap();
     let (_st, app) = setup(dir.path()).await;
-    json_req(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     update(
         &app,
         "ds",
@@ -240,7 +282,13 @@ async fn a5_a7_conflicts_resolutions_and_stale_heads() {
         "DELETE DATA { <urn:a> <urn:age> 30 } ; INSERT DATA { <urn:a> <urn:age> 32 }",
     )
     .await;
-    let (r, _) = json_req(&app, "POST", "/$/merge/ds", json!({ "source": "dev" })).await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({ "source": "dev" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     let c = r.json();
     assert_eq!(c["code"], "merge-conflict");
@@ -254,7 +302,13 @@ async fn a5_a7_conflicts_resolutions_and_stale_heads() {
     assert_eq!(cell["ours"], json!([int(31)]));
     assert_eq!(cell["theirs"], json!([int(32)]));
     // the preview reports the same without failing
-    let (r, _) = get(&app, "/$/merge/ds?source=dev").await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({"source": "dev", "dryRun": true}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.json()["conflictCount"], 1);
     // stale heads
@@ -263,7 +317,7 @@ async fn a5_a7_conflicts_resolutions_and_stale_heads() {
     let (r, _) = json_req(
         &app,
         "POST",
-        "/$/merge/ds",
+        "/api/v1/datasets/ds/merge",
         json!({ "source": "dev", "expect": expect, "onConflict": "theirs" }),
     )
     .await;
@@ -273,7 +327,7 @@ async fn a5_a7_conflicts_resolutions_and_stale_heads() {
     let (r, _) = json_req(
         &app,
         "POST",
-        "/$/merge/ds",
+        "/api/v1/datasets/ds/merge",
         json!({ "source": "dev", "resolutions": [
             { "graph": null, "subject": "<urn:b>", "take": "ours" }
         ] }),
@@ -285,7 +339,7 @@ async fn a5_a7_conflicts_resolutions_and_stale_heads() {
     let (r, _) = json_req(
         &app,
         "POST",
-        "/$/merge/ds",
+        "/api/v1/datasets/ds/merge",
         json!({ "source": "dev", "resolutions": [
             { "graph": null, "subject": "<urn:a>", "predicate": "<urn:age>",
               "take": "objects", "objects": ["33"] }
@@ -314,11 +368,17 @@ async fn a5_a7_conflicts_resolutions_and_stale_heads() {
 async fn a11_a12_protection_and_deletion() {
     let dir = tempfile::tempdir().unwrap();
     let (_st, app) = setup(dir.path()).await;
-    json_req(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     let (r, _) = json_req(
         &app,
         "PATCH",
-        "/$/branches/ds/main",
+        "/api/v1/datasets/ds/branches/main",
         json!({ "protected": true }),
     )
     .await;
@@ -328,12 +388,18 @@ async fn a11_a12_protection_and_deletion() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(r.json()["code"], "branch-protected");
     update(&app, "ds@dev", "INSERT DATA { <urn:c> <urn:p> 1 }").await;
-    let (r, _) = json_req(&app, "POST", "/$/merge/ds", json!({ "source": "dev" })).await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({ "source": "dev" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     json_req(
         &app,
         "PATCH",
-        "/$/branches/ds/main",
+        "/api/v1/datasets/ds/branches/main",
         json!({ "protected": false, "note": "open" }),
     )
     .await;
@@ -343,25 +409,25 @@ async fn a11_a12_protection_and_deletion() {
         let app = app.clone();
         async move { send(&app, Request::delete(path).body(Body::empty()).unwrap()).await }
     };
-    let r = del("/$/branches/ds/dev").await;
+    let r = del("/api/v1/datasets/ds/branches/dev").await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert_eq!(r.json()["code"], "unmerged");
-    let r = del("/$/branches/ds/main").await;
+    let r = del("/api/v1/datasets/ds/branches/main").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     json_req(
         &app,
         "POST",
-        "/$/branches/ds",
+        "/api/v1/datasets/ds/branches",
         json!({ "name": "child", "from": "dev" }),
     )
     .await;
-    let r = del("/$/branches/ds/dev?force=true").await;
+    let r = del("/api/v1/datasets/ds/branches/dev?force=true").await;
     assert_eq!(r.json()["code"], "has-children");
-    let r = del("/$/branches/ds/child?force=true").await;
+    let r = del("/api/v1/datasets/ds/branches/child?force=true").await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = del("/$/branches/ds/dev?force=true").await;
+    let r = del("/api/v1/datasets/ds/branches/dev?force=true").await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
-    let (r, _) = get(&app, "/$/branches/ds/dev").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/branches/dev").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(
         std::fs::read_dir(dir.path().join("databases/ds/branches"))
@@ -375,7 +441,13 @@ async fn a11_a12_protection_and_deletion() {
 async fn a14_a20_a19_inherited_commits_diffs_and_clones() {
     let dir = tempfile::tempdir().unwrap();
     let (st, app) = setup(dir.path()).await;
-    json_req(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     update(&app, "ds@dev", "INSERT DATA { <urn:c> <urn:p> 1 }").await;
     update(&app, "ds", "INSERT DATA { <urn:d> <urn:p> 1 }").await;
     // commit 1 of dev is main's
@@ -384,7 +456,11 @@ async fn a14_a20_a19_inherited_commits_diffs_and_clones() {
         ["urn:a"]
     );
     // the diff from main's head to dev's
-    let (r, _) = get(&app, "/ds/diff?fromBranch=main&toBranch=dev&quads=true").await;
+    let (r, _) = get(
+        &app,
+        "/api/v1/datasets/ds/diff?fromBranch=main&toBranch=dev&quads=true",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let d = r.json();
     assert_eq!(d["added"], 1);
@@ -405,7 +481,7 @@ async fn a14_a20_a19_inherited_commits_diffs_and_clones() {
     // a clone of the branch at its commit 3
     let (r, _) = send_h(
         &app,
-        Request::post("/$/datasets/ds/clone?name=x&branch=dev&at=3")
+        Request::post("/api/v1/datasets/ds/clone?name=x&branch=dev&at=3")
             .body(Body::empty())
             .unwrap(),
     )
@@ -451,14 +527,20 @@ async fn a10_validation_refuses_a_merge_and_a_dry_run_reports_it() {
     let dir = tempfile::tempdir().unwrap();
     let (_st, app) = setup(dir.path()).await;
     // dev starts before main gets its guard, so dev has none
-    json_req(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> .
 <urn:PersonShape> a sh:NodeShape ; sh:targetClass <urn:Person> ;
   sh:property [ sh:path <urn:name> ; sh:minCount 1 ; sh:maxCount 1 ] .";
     let (r, _) = json_req(
         &app,
         "PUT",
-        "/$/validation/ds",
+        "/api/v1/datasets/ds/settings/validation",
         json!({ "mode": "reject", "shapes": { "inline": shapes } }),
     )
     .await;
@@ -466,16 +548,26 @@ async fn a10_validation_refuses_a_merge_and_a_dry_run_reports_it() {
     let (r, _) = update(&app, "ds@dev", "INSERT DATA { <urn:p1> a <urn:Person> }").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let head = |app: Router| async move {
-        get(&app, "/$/commits/ds?limit=1").await.0.json()["head"].clone()
+        get(&app, "/api/v1/datasets/ds/commits?limit=1")
+            .await
+            .0
+            .json()["head"]
+            .clone()
     };
     let before = head(app.clone()).await;
-    let (r, _) = json_req(&app, "POST", "/$/merge/ds", json!({ "source": "dev" })).await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({ "source": "dev" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
     assert_eq!(head(app.clone()).await, before, "nothing is committed");
     let (r, _) = json_req(
         &app,
         "POST",
-        "/$/merge/ds",
+        "/api/v1/datasets/ds/merge",
         json!({ "source": "dev", "dryRun": true }),
     )
     .await;
@@ -491,21 +583,33 @@ async fn a10_validation_refuses_a_merge_and_a_dry_run_reports_it() {
 async fn the_commit_graph_of_every_branch_in_pages() {
     let dir = tempfile::tempdir().unwrap();
     let (_st, app) = setup(dir.path()).await;
-    json_req(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     update(&app, "ds@dev", "INSERT DATA { <urn:c> <urn:p> 1 }").await;
     json_req(
         &app,
         "POST",
-        "/$/branches/ds",
+        "/api/v1/datasets/ds/branches",
         json!({ "name": "fix", "from": "dev" }),
     )
     .await;
     update(&app, "ds@fix", "INSERT DATA { <urn:x> <urn:p> 1 }").await;
     update(&app, "ds", "INSERT DATA { <urn:d> <urn:p> 1 }").await;
-    let (r, _) = json_req(&app, "POST", "/$/merge/ds", json!({ "source": "dev" })).await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({ "source": "dev" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 
-    let (r, _) = get(&app, "/$/commit-graph/ds").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/commit-graph").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let g = r.json();
     let names: Vec<&str> = g["branches"]
@@ -543,7 +647,7 @@ async fn the_commit_graph_of_every_branch_in_pages() {
 
     // pages of three follow `next`, and give the same commits in the same order
     let mut seen = Vec::new();
-    let mut url = "/$/commit-graph/ds?limit=3".to_string();
+    let mut url = "/api/v1/datasets/ds/commit-graph?limit=3".to_string();
     for _ in 0..5 {
         let (r, _) = get(&app, &url).await;
         assert_eq!(r.status, StatusCode::OK, "{url}: {}", r.text());
@@ -563,19 +667,23 @@ async fn the_commit_graph_of_every_branch_in_pages() {
     assert_eq!(seen, all);
 
     // some branches only
-    let (r, _) = get(&app, "/$/commit-graph/ds?branches=dev,fix&limit=1").await;
+    let (r, _) = get(
+        &app,
+        "/api/v1/datasets/ds/commit-graph?branches=dev,fix&limit=1",
+    )
+    .await;
     let p = r.json();
     assert_eq!(p["branches"].as_array().unwrap().len(), 2);
     assert!(
         p["next"].as_str().unwrap().contains("branches=dev,fix"),
         "{p:#}"
     );
-    let (r, _) = get(&app, "/$/commit-graph/ds?branches=nope").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/commit-graph?branches=nope").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     assert_eq!(r.json()["code"], "no-such-branch");
-    let (r, _) = get(&app, "/$/commit-graph/ds?before=x").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/commit-graph?before=x").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let (r, _) = get(&app, "/$/commit-graph/ds?limit=0").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/commit-graph?limit=0").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
@@ -595,10 +703,16 @@ async fn grouped_diffs_read_classes_on_each_branch() {
     let dir = tempfile::tempdir().unwrap();
     let (_st, app) = setup(dir.path()).await;
     update(&app, "ds", "INSERT DATA { <urn:a> a <urn:A> }").await;
-    json_req(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     update(&app, "ds@dev", "DELETE DATA { <urn:a> <urn:age> 30 }").await;
     // dev's own commit: the removed quad's class comes from the state dev shares with main
-    let (r, _) = get(&app, "/ds@dev/diff?group=class").await;
+    let (r, _) = get(&app, "/api/v1/datasets/ds/diff?branch=dev&group=class").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let d = r.json();
     assert_eq!(d["removed"], 1, "{d}");
@@ -615,7 +729,11 @@ async fn grouped_diffs_read_classes_on_each_branch() {
     )
     .await;
     // across branches, each side's classes are read on its own branch
-    let (r, _) = get(&app, "/ds/diff?fromBranch=main&toBranch=dev&group=class").await;
+    let (r, _) = get(
+        &app,
+        "/api/v1/datasets/ds/diff?fromBranch=main&toBranch=dev&group=class",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let d = r.json();
     assert_eq!(
@@ -644,7 +762,11 @@ async fn grouped_diffs_read_classes_on_each_branch() {
         "{d}"
     );
     // a branch that does not exist is 404, as for any diff
-    let (r, _) = get(&app, "/ds/diff?fromBranch=main&toBranch=nope&group=class").await;
+    let (r, _) = get(
+        &app,
+        "/api/v1/datasets/ds/diff?fromBranch=main&toBranch=nope&group=class",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
@@ -693,18 +815,36 @@ async fn a_run_history_page_prepared_past_its_stop_is_an_error() {
     let (r, _) = json_req(
         &app,
         "PATCH",
-        "/$/branches/ds/main",
+        "/api/v1/datasets/ds/branches/main",
         json!({"protected": true}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let (r, _) = json_req(&app, "PUT", "/$/gate/ds/main", json!({"suites": [SUITE]})).await;
+    let (r, _) = json_req(
+        &app,
+        "PUT",
+        "/api/v1/datasets/ds/branches/main/gate",
+        json!({"suites": [SUITE]}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let (r, _) = json_req(&app, "POST", "/$/branches/ds", json!({"name": "dev"})).await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({"name": "dev"}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let (r, _) = update(&app, "ds@dev", "INSERT DATA { <urn:x> <urn:p> <urn:y> }").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let (r, _) = json_req(&app, "POST", "/$/merge/ds", json!({"source": "dev"})).await;
+    let (r, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({"source": "dev"}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // the same page, answered, interrupted by its deadline and by its client
     type Hook = Arc<
@@ -718,7 +858,10 @@ async fn a_run_history_page_prepared_past_its_stop_is_an_error() {
                 ..Default::default()
             };
             crate::algo::probe::CURRENT
-                .scope(probe, get(&app, "/$/gate/ds/main/runs"))
+                .scope(
+                    probe,
+                    get(&app, "/api/v1/datasets/ds/branches/main/gate/runs"),
+                )
                 .await
                 .0
         }
@@ -783,11 +926,7 @@ async fn merge_entailment_preview_refuses_a_replaced_source_at_the_same_head() {
             store.rename_branch("replacement", "dev").unwrap();
         })),
     );
-    let (r, _) = get(
-        &app,
-        "/$/merge/ds?source=dev&target=main&entailments=true&profile=rdfs-simple",
-    )
-    .await;
+    let (r, _) = json_req(&app,"POST","/api/v1/datasets/ds/merge",json!({"source": "dev", "target": "main", "entailments": true, "profile": "rdfs-simple", "dryRun": true})).await;
     ds.store.set_failpoint("entailment-preview-planned", None);
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
     assert_eq!(ds.store.snapshot().commit, 2);

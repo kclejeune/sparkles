@@ -98,7 +98,7 @@ impl Tools<'_> {
         let prefixes = Prefixes::new(&prefix_map);
         let no_embedder = |m: String| {
             ToolError::new("no-embedder", 400, m).hint(
-                "use search_text for keyword search, or similar_entities with a vector; an administrator gives a vector index an embedding provider (PUT /$/vector/{ds}/{name} with an embedding object)",
+                "use search_text for keyword search, or similar_entities with a vector; an administrator gives a vector index an embedding provider (PUT /api/v1/datasets/{ds}/indexes/vector/{name} with an embedding object)",
             )
         };
         let wanted = match &a.predicate {

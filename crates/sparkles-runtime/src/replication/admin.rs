@@ -205,6 +205,19 @@ pub async fn follow(
         )));
     }
     let role_guard = st.replication.role_lock(&ds).lock_owned().await;
+    let config = st.replication.config.load();
+    if st.config_registry.lock_config
+        || (config.config_file.is_some()
+            || st.config_registry.owner(crate::config::Domain::Replication)
+                == crate::config::Owner::Config)
+            && config.replicas.iter().any(|spec| spec.dataset == ds)
+    {
+        return Err(crate::config::Refusal::LockedByConfig {
+            scope: crate::config::Domain::Replication,
+        }
+        .into());
+    }
+    drop(config);
     validate_primary_url(&body.primary, body.allow_http)
         .map_err(|e| ApiError::bad_request(&format!("{e:#}")))?;
 
@@ -431,7 +444,7 @@ pub async fn reseed(
         .into_response())
 }
 
-/// `GET /$/health/primary` — `200` when at least one open dataset has `Role::Primary`, else `503`.
+/// `GET /api/v1/server/health/primary` — `200` when at least one open dataset has `Role::Primary`, else `503`.
 pub async fn health_primary(State(st): State<Arc<AppState>>) -> Response {
     let primaries: Vec<String> = st
         .open_datasets()
@@ -454,7 +467,7 @@ pub async fn health_primary(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// `GET /$/health/replica` — `200` when at least one replica dataset is ready, else `503`.
+/// `GET /api/v1/server/health/replica` — `200` when at least one replica dataset is ready, else `503`.
 pub async fn health_replica(State(st): State<Arc<AppState>>) -> Response {
     let mut ready_replicas = Vec::new();
     for (name, d) in st.open_datasets() {
@@ -477,7 +490,7 @@ pub async fn health_replica(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// `GET /$/health/read` — `200` when at least one dataset can serve healthy reads (primary or
+/// `GET /api/v1/server/health/read` — `200` when at least one dataset can serve healthy reads (primary or
 /// ready replica), else `503`.
 pub async fn health_read(State(st): State<Arc<AppState>>) -> Response {
     let mut readable = Vec::new();
@@ -512,24 +525,6 @@ fn is_fenced_mutation(
 ) -> bool {
     let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     match route {
-        // Explicit write routes.
-        "/{ds}/update"
-        | "/{ds}/upload"
-        | "/{ds}/facts"
-        | "/{ds}/memory/episode"
-        | "/{ds}/claims"
-        | "/{ds}/claims/review"
-        | "/{ds}/claims/withdraw"
-        | "/{ds}/mappings/{name}/run"
-        | "/$/merge/{ds}"
-        | "/$/revert/{ds}"
-        | "/$/cherry-pick/{ds}"
-        | "/$/ontology/{ds}/axioms"
-        | "/$/ontology/{ds}/patterns/apply"
-        | "/$/forms/{ds}/save" => !safe,
-        "/{ds}/patch" | "/{ds}/data" | "/{ds}/{*graph}" | "/{ds}/sources" | "/{ds}/prefixes" => {
-            !safe
-        }
         "/{ds}" => {
             if safe {
                 return false;
@@ -555,28 +550,26 @@ fn is_fenced_mutation(
             }
             true
         }
-        // Followed settings on main (R14a / §2.9).
-        "/$/queries/{ds}/{name}"
-        | "/$/reason/{ds}"
-        | "/$/reason/{ds}/auto"
-        | "/$/reason/{ds}/query"
-        | "/$/rdfs/{ds}"
-        | "/$/validation/{ds}"
-        | "/$/validation/{ds}/backfill"
-        | "/$/text/{ds}"
-        | "/$/geo/{ds}"
-        | "/$/vector/{ds}"
-        | "/$/vector/{ds}/{name}"
-        | "/$/branches/{ds}"
-        | "/$/branches/{ds}/{name}"
-        | "/$/ontology/{ds}/entity"
-        | "/$/ontology/{ds}/imports" => !safe,
-        _ => false,
+        _ => crate::http::catalog::action(route, method, uri).is_some_and(|a| {
+            use crate::http::catalog::{CATALOG, Case, Rule};
+            a.replica_fence == Rule::Deny
+                || a.resolve.is_some_and(|resolver| {
+                    CATALOG.resolvers.get(&resolver).is_some_and(|cases| {
+                        cases.iter().all(|case| {
+                            matches!(
+                                case,
+                                Case::Resolved {
+                                    replica_fence: Rule::Deny,
+                                    ..
+                                }
+                            )
+                        })
+                    })
+                })
+        }),
     }
 }
 
-/// Return true if `(route, method, uri, headers)` is a dataset read route where
-/// `minCommit` / `Sparkles-Min-Commit` and replica `at=commit:N` waits apply (P2-4).
 fn is_dataset_read_route(
     route: &str,
     method: &Method,
@@ -610,62 +603,10 @@ fn is_dataset_read_route(
             // form may carry `update=` instead of `query=` (P2-3).
             params.get("query").is_some() || ct == "application/sparql-query"
         }
-        "/{ds}/sparql"
-        | "/{ds}/query"
-        | "/{ds}/queries/{name}"
-        | "/{ds}/explain"
-        | "/{ds}/text"
-        | "/{ds}/cypher"
-        | "/{ds}/graphql" => safe || *method == Method::POST,
-        "/{ds}/get"
-        | "/{ds}/data"
-        | "/{ds}/{*graph}"
-        | "/{ds}/diff"
-        | "/{ds}/changes"
-        | "/{ds}/history"
-        | "/{ds}/geo"
-        | "/{ds}/live"
-        | "/{ds}/live/ws"
-        | "/{ds}/prefixes"
-        | "/{ds}/sources"
-        | "/{ds}/graphql/schema"
-        | "/$/commits/{ds}"
-        | "/$/commits/{ds}/timeline"
-        | "/$/validation/{ds}/timeline"
-        | "/$/commits/{ds}/{reference}"
-        | "/$/commit-graph/{ds}"
-        | "/$/stats/{ds}"
-        | "/$/prefixes/{ds}"
-        | "/$/schema/{ds}"
-        | "/$/schema/{ds}/classes"
-        | "/$/schema/{ds}/predicates"
-        | "/$/schema/{ds}/shapes"
-        | "/$/schema/{ds}/constraints"
-        | "/$/schema/{ds}/profiles"
-        | "/$/schema/{ds}/diff" => safe,
-        "/$/validation/{ds}/results" => safe || *method == Method::POST,
-        "/{ds}/shacl"
-        | "/{ds}/shex"
-        | "/$/validation/{ds}/introduced"
-        | "/{ds}/check"
-        | "/{ds}/recall"
-        | "/{ds}/memory/link"
-        | "/{ds}/memory/template"
-        | "/{ds}/memory/timeline"
-        | "/{ds}/sparql/diff"
-        | "/{ds}/sparql/diagnose"
-        | "/{ds}/sparql/explain"
-        | "/{ds}/ask"
-        | "/{ds}/memory/brief"
-        | "/{ds}/temporal/select"
-        | "/{ds}/claims/resolve"
-        | "/{ds}/claims/identities"
-        | "/{ds}/claims/dependents" => *method == Method::POST,
-        _ => false,
+        _ => crate::http::catalog::action(route, method, uri).is_some_and(|a| a.min_commit),
     }
 }
 
-/// Extract requested `minCommit` (or replica `at=commit:N`) and bounded wait duration.
 fn parse_min_commit(
     params: &Params,
     headers: &HeaderMap,
@@ -723,7 +664,7 @@ fn json_error_resp(status: StatusCode, body: serde_json::Value) -> Response {
     r
 }
 
-/// Return a `403` fencing response if `ds_name` refuses writes (Replica, Demoted, or
+/// Return a `409` fencing response if `ds_name` refuses writes (Replica, Demoted, or
 /// startup-fenced). Shared by `replication_middleware` and `http::dataset_root` for
 /// form-encoded `update=` bodies (P2-3).
 pub fn check_write_fenced(st: &AppState, ds_name: &str) -> Option<Response> {
@@ -732,7 +673,7 @@ pub fn check_write_fenced(st: &AppState, ds_name: &str) -> Option<Response> {
     };
     if st.replication.is_startup_fenced(ds_name) {
         return Some(json_error_resp(
-            StatusCode::FORBIDDEN,
+            StatusCode::CONFLICT,
             json!({
                 "error": format!("dataset /{ds_name} is fenced after a failed startup replica conversion"),
                 "code": "replica-conversion-failed",
@@ -750,10 +691,10 @@ pub fn check_write_fenced(st: &AppState, ds_name: &str) -> Option<Response> {
             if let Some(primary) = st.replication.advertised_primary(ds_name, store) {
                 body["primary"] = json!(primary);
             }
-            Some(json_error_resp(StatusCode::FORBIDDEN, body))
+            Some(json_error_resp(StatusCode::CONFLICT, body))
         }
         Role::Demoted => Some(json_error_resp(
-            StatusCode::FORBIDDEN,
+            StatusCode::CONFLICT,
             json!({
                 "error": format!("dataset /{ds_name} has been demoted and refuses writes"),
                 "code": "demoted",
@@ -930,9 +871,10 @@ pub async fn replication_middleware(
     };
     if route_str.starts_with("/api/v1/datasets/{ds}/replication")
         || route_str == "/api/v1/datasets/{ds}/settings/replication"
-        || route_str.starts_with("/$/health/")
-        || route_str.starts_with("/$/ready")
-        || route_str == "/$/datasets/{ds}/rename"
+        || route_str.starts_with("/api/v1/server/health/")
+        || route_str.starts_with("/api/v1/server/ready")
+        || (route_str == "/api/v1/datasets/{ds}"
+            && matches!(*req.method(), Method::DELETE | Method::PATCH))
         || (route_str == "/$/datasets/{ds}" && *req.method() == Method::DELETE)
     {
         return next.run(req).await;

@@ -183,7 +183,7 @@ fn vector_index_lifecycle() {
 }
 
 /// `vector create` without `--dim` takes the dimension of the vectors the predicate
-/// holds, as `PUT /$/vector/{ds}/{name}` does, and refuses a predicate without vectors
+/// holds, as `PUT /api/v1/datasets/{ds}/indexes/vector/{name}` does, and refuses a predicate without vectors
 /// and a database that does not exist.
 #[test]
 fn vector_create_infers_the_dimension() {
@@ -247,7 +247,7 @@ fn vector_index_on_a_server() {
     );
     let url = format!("http://127.0.0.1:{port}");
     let t0 = Instant::now();
-    while reqwest::blocking::get(format!("{url}/$/ready"))
+    while reqwest::blocking::get(format!("{url}/api/v1/server/ready"))
         .map_or(true, |r| !r.status().is_success())
     {
         assert!(

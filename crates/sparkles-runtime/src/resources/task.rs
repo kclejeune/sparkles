@@ -335,7 +335,7 @@ pub(super) async fn respond<T: Serialize + Send + 'static>(
         let task = start(&st, &p, kind, &dataset, [id], move |progress| {
             work(&state, &principal, &progress.options(deadline), progress)
         })?;
-        Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+        Ok(crate::http::tasks_ctx::accepted(task))
     })
     .await
 }

@@ -40,7 +40,7 @@ pub(crate) async fn security_headers(
 }
 
 /// The route of graph algorithm runs, which has its own admission and restore guard.
-const ALGO_RUN: &str = "/$/algo/{ds}/run";
+const ALGO_RUN: &str = "/api/v1/datasets/{ds}/algorithms/runs";
 
 /// [`restoring_guard`] for every route but [`ALGO_RUN`], which has its own.
 pub(crate) async fn global_restoring_guard(
@@ -80,9 +80,15 @@ pub(crate) async fn restoring_guard(
     // A rename, delete or replication reseed must close/replace the dataset, so this
     // request cannot retain its handle. The catalog checks reservations and live handles
     // atomically.
-    if route == Some("/$/datasets/{ds}/rename")
-        || route == Some("/api/v1/datasets/{ds}/replication/reseed")
-        || (route == Some("/$/datasets/{ds}") && req.method() == axum::http::Method::DELETE)
+    if route
+        .and_then(|r| sparkles_runtime::http::catalog::action(r, req.method(), req.uri()))
+        .is_some_and(|a| {
+            use sparkles_runtime::http::catalog::RestoreLease;
+            matches!(
+                a.restore_lease,
+                RestoreLease::Exclusive | RestoreLease::ByCase
+            )
+        })
     {
         // A dataset that is opening cannot be renamed or deleted, and one that failed to
         // open cannot be renamed. Once startup has run its steps, which name datasets,
@@ -116,15 +122,19 @@ pub(crate) async fn restoring_guard(
         // a dataset that startup has not opened, or that failed to open, answers 503
         // (its readiness route reports the state itself)
         Ok((None, _))
-            if route != Some("/$/ready/{ds}")
+            if route != Some("/api/v1/datasets/{ds}/ready")
                 && let sparkles_runtime::state::Lookup::Unavailable(u) = st.lookup(&ds) =>
         {
             unavailable_error(&ds, &u).into_response()
         }
         Ok(held) => {
             let resp = next.run(req).await;
-            drop(held);
-            resp
+            use axum::body::HttpBody;
+            if resp.body().size_hint().exact().is_some() {
+                resp
+            } else {
+                sparkles_runtime::state::hold_response(resp, held)
+            }
         }
         Err(task) => {
             let body = json!({

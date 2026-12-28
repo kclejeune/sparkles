@@ -491,9 +491,13 @@ impl Conn {
 
     /// A tool route of `/{ds}/…` with JSON in and out.
     pub fn tool(&self, route: &str, args: &Value) -> Result<Value, CmdError> {
-        self.post_json(&format!("/{}/{route}", enc(&self.dataset)), args)?
-            .check()?
-            .json()
+        let tool = route.strip_prefix("memory/").unwrap_or(route);
+        self.post_json(
+            &format!("/api/v1/datasets/{}/memory/{tool}", enc(&self.dataset)),
+            args,
+        )?
+        .check()?
+        .json()
     }
 }
 

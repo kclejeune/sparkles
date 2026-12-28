@@ -1,8 +1,8 @@
-//! The GraphQL endpoint (C03): `GET` and `POST /{ds}/graphql` run a document against the
-//! installed schema, `/{ds}/graphql/schema` returns the API schema, and
+//! The GraphQL endpoint (C03): `GET` and `POST /api/v1/datasets/{ds}/graphql` run a document against the
+//! installed schema, `/api/v1/datasets/{ds}/graphql/schema` returns the API schema, and
 //! `/$/graphql/{ds}[/versions|/draft]` manages the configuration in `graphql.json`.
 //! A request names a stored GraphQL query with `extensions.sparkles.storedQuery` in place
-//! of a document, and `/{ds}/queries/{name}` runs one through [`run_stored`].
+//! of a document, and `/api/v1/datasets/{ds}/stored-queries/{name}/run` runs one through [`run_stored`].
 //! Every fetch group runs with the query options `/{ds}/sparql` would build for the
 //! caller, so graph views, protections of triples, budgets and the result cache apply.
 //! A mutation is a write with the checks and options of `/{ds}/update`.
@@ -31,14 +31,20 @@ use std::sync::Arc;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/{ds}/graphql", get(run).post(run))
-        .route("/{ds}/graphql/schema", get(api_schema))
+        .route("/api/v1/datasets/{ds}/graphql", get(run).post(run))
+        .route("/api/v1/datasets/{ds}/graphql/schema", get(api_schema))
         .route(
-            "/$/graphql/{ds}",
+            "/api/v1/datasets/{ds}/graphql/config",
             get(get_config).put(put_config).delete(delete_config),
         )
-        .route("/$/graphql/{ds}/versions", get(versions))
-        .route("/$/graphql/{ds}/draft", get(draft_schema))
+        .route(
+            "/api/v1/datasets/{ds}/graphql/config/versions",
+            get(versions),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/graphql/config/draft",
+            get(draft_schema),
+        )
 }
 
 pub const GRAPHQL_RESPONSE: &str = "application/graphql-response+json";
@@ -63,7 +69,7 @@ fn not_installed(ds: &str) -> GqlError {
     GqlError::new(
         Code::BadRequest,
         format!(
-            "no GraphQL schema is installed for /{ds}; draft one with GET /$/graphql/{ds}/draft and install it with PUT /$/graphql/{ds}"
+            "no GraphQL schema is installed for /{ds}; draft one with GET /api/v1/datasets/{ds}/graphql/config/draft and install it with PUT /api/v1/datasets/{ds}/graphql/config"
         ),
     )
 }
@@ -253,7 +259,7 @@ fn request(
     }
 }
 
-/// `GET` or `POST /{ds}/graphql`.
+/// `GET` or `POST /api/v1/datasets/{ds}/graphql`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     st: St,
@@ -287,7 +293,7 @@ pub(super) async fn run(
             None => return Ok(absent()),
         },
         Some(name) => {
-            // as `/{ds}/queries/{name}` resolves it: a hidden name answers as an unused one
+            // as `/api/v1/datasets/{ds}/stored-queries/{name}/run` resolves it: a hidden name answers as an unused one
             let Some(s) = ds
                 .dataset
                 .queries()
@@ -354,7 +360,7 @@ fn refused(ct: &'static str, e: GqlError) -> Response {
     )
 }
 
-/// Run the stored GraphQL query `stored` for `/{ds}/queries/{name}`, which the caller
+/// Run the stored GraphQL query `stored` for `/api/v1/datasets/{ds}/stored-queries/{name}/run`, which the caller
 /// may see. `text` holds the values of the query string and a form, which take the types
 /// of the variables, and `json` those of a JSON body.
 #[allow(clippy::too_many_arguments)]
@@ -808,7 +814,7 @@ fn api_message(e: &ApiError) -> String {
         .to_string()
 }
 
-/// `GET /{ds}/graphql/schema`: the API schema as SDL.
+/// `GET /api/v1/datasets/{ds}/graphql/schema`: the API schema as SDL.
 pub(super) async fn api_schema(st: St, Path(ds_name): Path<String>) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
     let c = compiled(&ds)?
@@ -825,7 +831,7 @@ fn stored_json(ds: &Dataset, s: &sparkles_graphql::Stored) -> J {
     j
 }
 
-/// `GET /$/graphql/{ds}`: the configuration with its version (`?version=N` for a kept
+/// `GET /api/v1/datasets/{ds}/graphql/config`: the configuration with its version (`?version=N` for a kept
 /// one).
 pub(super) async fn get_config(st: St, Path(ds_name): Path<String>, uri: Uri) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
@@ -850,7 +856,7 @@ pub(super) async fn get_config(st: St, Path(ds_name): Path<String>, uri: Uri) ->
     Ok(r)
 }
 
-/// `GET /$/graphql/{ds}/versions`
+/// `GET /api/v1/datasets/{ds}/graphql/config/versions`
 pub(super) async fn versions(st: St, Path(ds_name): Path<String>) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &ds_name)?;
     Ok(Json(
@@ -869,7 +875,7 @@ fn force(uri: &Uri) -> bool {
         .is_some_and(super::truthy)
 }
 
-/// `PUT /$/graphql/{ds}`: the configuration as JSON (with an optional `message`), or the
+/// `PUT /api/v1/datasets/{ds}/graphql/config`: the configuration as JSON (with an optional `message`), or the
 /// SDL alone as `application/graphql`, which keeps the other fields. A schema that breaks
 /// stored GraphQL queries answers `409` and names them, unless `force=true`.
 pub(super) async fn put_config(
@@ -881,7 +887,7 @@ pub(super) async fn put_config(
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let force = force(&uri);
@@ -1002,7 +1008,7 @@ fn sdl_errors(e: &sparkles::Error) -> Option<&[sparkles_graphql::mapping::SdlErr
     }
 }
 
-/// `DELETE /$/graphql/{ds}`: `409` while stored GraphQL queries fit the schema, unless
+/// `DELETE /api/v1/datasets/{ds}/graphql/config`: `409` while stored GraphQL queries fit the schema, unless
 /// `force=true`.
 pub(super) async fn delete_config(
     st: St,
@@ -1011,7 +1017,7 @@ pub(super) async fn delete_config(
     headers: HeaderMap,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let exists = ds.dataset.graphql().get(None).is_some();
@@ -1034,7 +1040,7 @@ fn bad(msg: impl Into<String>) -> ApiError {
     err(StatusCode::BAD_REQUEST, msg)
 }
 
-/// `GET /$/graphql/{ds}/draft`: a mapping schema drafted from SHACL shapes
+/// `GET /api/v1/datasets/{ds}/graphql/config/draft`: a mapping schema drafted from SHACL shapes
 /// (`source=shapes`: the guard's, or `shapesGraph`) or from the data
 /// (`source=observed`), as SDL, or as JSON with its decisions (`format=json`).
 pub(super) async fn draft_schema(

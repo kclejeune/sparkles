@@ -1,4 +1,4 @@
-//! `GET /$/models` and `POST /$/models/{name}/test` (spec C18 §3.4), for server admins
+//! `GET /api/v1/server/models` and `POST /api/v1/server/models/{name}/test` (spec C18 §3.4), for server admins
 //! (the route table in `auth/routes.rs`). Neither returns a key. The providers are those
 //! of the effective model configuration, which `/api/v1/server/settings/models` changes
 //! (spec C19 §11, `crate::settings::server`).
@@ -18,8 +18,8 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/models", get(list))
-        .route("/$/models/{name}/test", post(test))
+        .route("/api/v1/server/models", get(list))
+        .route("/api/v1/server/models/{name}/test", post(test))
 }
 
 /// The providers and role lists; an empty listing without `--model-config`.

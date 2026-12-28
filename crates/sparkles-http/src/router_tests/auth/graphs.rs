@@ -437,9 +437,9 @@ async fn routes_that_cover_every_graph_refuse_a_limited_view() {
     };
     for u in [
         "/$/stats/graphs",
-        "/$/text/graphs",
-        "/$/reason/graphs",
-        "/$/history/graphs",
+        "/api/v1/datasets/graphs/indexes/text",
+        "/api/v1/datasets/graphs/reasoning",
+        "/api/v1/datasets/graphs/settings/retention",
     ] {
         let r = get(u, "gra").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{u}: {}", r.text());
@@ -469,7 +469,7 @@ async fn routes_that_cover_every_graph_refuse_a_limited_view() {
         "/graphs/shacl?target=http%3A%2F%2Fex%2Fa&target=http%3A%2F%2Fex%2Fb",
         "/graphs/shacl?shapes=http%3A%2F%2Fex%2Fa%2Fshapes",
         "/graphs/shacl?storedBlankNodes=true&target=_:b1",
-        "/graphs/shex?schema=guard&node=%3Chttp%3A%2F%2Fex%2Fa%3E",
+        "/api/v1/datasets/graphs/validation/shex?schema=guard&node=%3Chttp%3A%2F%2Fex%2Fa%3E",
     ] {
         let r = call(
             &s.app,
@@ -491,7 +491,7 @@ async fn routes_that_cover_every_graph_refuse_a_limited_view() {
     let r = get("/$/datasets/graphs", "gfull").await.json();
     assert!(r["quads"].is_u64(), "{r}");
     // commits without counts
-    let r = get("/$/commits/graphs", "gra").await.json();
+    let r = get("/api/v1/datasets/graphs/commits", "gra").await.json();
     assert!(r["commits"][0]["seq"].is_u64(), "{r}");
     for field in ["quads", "inserted", "deleted", "exact"] {
         assert!(r["commits"][0].get(field).is_none(), "{field}: {r}");
@@ -502,7 +502,7 @@ async fn routes_that_cover_every_graph_refuse_a_limited_view() {
     assert_eq!(commit.inserted, None);
     assert_eq!(commit.deleted, None);
     assert_eq!(commit.exact, None);
-    let r = get("/$/commits/graphs", "gfull").await.json();
+    let r = get("/api/v1/datasets/graphs/commits", "gfull").await.json();
     assert!(r["commits"][0]["quads"].is_u64(), "{r}");
     let page: sparkles_client::CommitList = serde_json::from_value(r).unwrap();
     assert!(page.commits[0].quads.is_some());
@@ -519,14 +519,14 @@ async fn schema_explain_text_and_diff_cover_the_view() {
         async move { call(&app, "GET", &u, &[("authorization", &b(user))], "").await }
     };
     // schema: the triples of the visible graphs
-    let r = get("/$/schema/graphs?graph=union".into(), "gra").await;
+    let r = get("/api/v1/datasets/graphs/schema?graph=union".into(), "gra").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["totals"]["triples"], 3);
-    let r = get("/$/schema/graphs?graph=union".into(), "gfull").await;
+    let r = get("/api/v1/datasets/graphs/schema?graph=union".into(), "gfull").await;
     assert_eq!(r.json()["totals"]["triples"], 7);
     // a hidden graph is missing
     let r = get(
-        "/$/schema/graphs?graph=http%3A%2F%2Fex%2Fb%2F1".into(),
+        "/api/v1/datasets/graphs/schema?graph=http%3A%2F%2Fex%2Fb%2F1".into(),
         "gra",
     )
     .await;
@@ -534,7 +534,7 @@ async fn schema_explain_text_and_diff_cover_the_view() {
     // explain: no estimates from statistics of every graph
     let r = get(
         format!(
-            "/graphs/explain?query={}",
+            "/api/v1/datasets/graphs/sparql/plan?query={}",
             enc("SELECT (COUNT(*) AS ?n) { GRAPH ?g { ?s ?p ?o } }")
         ),
         "gra",
@@ -558,15 +558,17 @@ async fn schema_explain_text_and_diff_cover_the_view() {
         };
         // the default graph, then one named graph
         assert_eq!(
-            hits(get("/graphs/text?q=fox".into(), "gfull").await),
+            hits(get("/api/v1/datasets/graphs/search/text?q=fox".into(), "gfull").await),
             ["http://ex/d"]
         );
-        assert!(hits(get("/graphs/text?q=fox".into(), "gra").await).is_empty());
+        assert!(
+            hits(get("/api/v1/datasets/graphs/search/text?q=fox".into(), "gra").await).is_empty()
+        );
         assert_eq!(
-            hits(get("/graphs/text?q=fox".into(), "grad").await),
+            hits(get("/api/v1/datasets/graphs/search/text?q=fox".into(), "grad").await),
             ["http://ex/d"]
         );
-        let b1 = "/graphs/text?q=fox&graph=http%3A%2F%2Fex%2Fb%2F1";
+        let b1 = "/api/v1/datasets/graphs/search/text?q=fox&graph=http%3A%2F%2Fex%2Fb%2F1";
         assert_eq!(hits(get(b1.into(), "gfull").await), ["http://ex/b1"]);
         assert!(hits(get(b1.into(), "gra").await).is_empty());
         // text:query in every graph
@@ -584,14 +586,18 @@ async fn schema_explain_text_and_diff_cover_the_view() {
         update_as(&s.app, "graphs", &b("gfull"), up).await.status,
         StatusCode::OK
     );
-    let d = get("/graphs/diff?quads=true".into(), "gra").await.json();
+    let d = get("/api/v1/datasets/graphs/diff?quads=true".into(), "gra")
+        .await
+        .json();
     assert_eq!(d["added"], 1, "{d}");
     assert!(d.get("logChanges").is_none(), "{d}");
     assert!(d["to"]["commit"].get("quads").is_none(), "{d}");
-    let d = get("/graphs/diff?quads=true".into(), "gfull").await.json();
+    let d = get("/api/v1/datasets/graphs/diff?quads=true".into(), "gfull")
+        .await
+        .json();
     assert_eq!(d["added"], 2, "{d}");
     // the same diff as RDF Patch
-    let patch = get("/graphs/diff?format=patch".into(), "gra").await;
+    let patch = get("/api/v1/datasets/graphs/diff?format=patch".into(), "gra").await;
     assert_eq!(patch.status, StatusCode::OK, "{}", patch.text());
     let text = patch.text();
     assert!(
@@ -599,13 +605,13 @@ async fn schema_explain_text_and_diff_cover_the_view() {
         "{text}"
     );
     assert!(
-        get("/graphs/diff?format=patch".into(), "gfull")
+        get("/api/v1/datasets/graphs/diff?format=patch".into(), "gfull")
             .await
             .text()
             .contains("<http://ex/b/1>")
     );
     // the change feed after the load: the visible changes, without the commits' counts
-    let feed = get("/graphs/changes?after=1".into(), "gra").await;
+    let feed = get("/api/v1/datasets/graphs/change-feed?after=1".into(), "gra").await;
     assert_eq!(feed.status, StatusCode::OK, "{}", feed.text());
     let f = feed.json();
     let c = &f["commits"][0];
@@ -616,12 +622,20 @@ async fn schema_explain_text_and_diff_cover_the_view() {
         changes.contains("ex/a/2") && !changes.contains("ex/b/1"),
         "{f}"
     );
-    let f = get("/graphs/changes?after=1".into(), "gfull").await.json();
+    let f = get(
+        "/api/v1/datasets/graphs/change-feed?after=1".into(),
+        "gfull",
+    )
+    .await
+    .json();
     assert_eq!(f["commits"][0]["added"], 2, "{f}");
     assert!(f["commits"][0]["commit"]["quads"].is_u64(), "{f}");
-    let patch = get("/graphs/changes?after=1&format=patch".into(), "gra")
-        .await
-        .text();
+    let patch = get(
+        "/api/v1/datasets/graphs/change-feed?after=1&format=patch".into(),
+        "gra",
+    )
+    .await
+    .text();
     assert!(
         patch.contains("<http://ex/a/2>") && !patch.contains("<http://ex/b/1>"),
         "{patch}"
@@ -632,7 +646,9 @@ async fn schema_explain_text_and_diff_cover_the_view() {
         update_as(&s.app, "graphs", &b("gfull"), up).await.status,
         StatusCode::OK
     );
-    let f = get("/graphs/changes?after=2".into(), "gra").await.json();
+    let f = get("/api/v1/datasets/graphs/change-feed?after=2".into(), "gra")
+        .await
+        .json();
     assert_eq!(f["commits"][0]["added"], 0, "{f}");
     assert_eq!(f["commits"][0]["changes"], serde_json::json!([]), "{f}");
 }
@@ -667,7 +683,12 @@ async fn history_from_the_change_log_keeps_to_the_view() {
             assert!(!kept.iter().any(|&(a, b)| (a..=b).contains(&2)), "{kept:?}");
         }
         // one graph's feed
-        let feed = |g: &str| format!("/graphs/changes?after=1&graph={}", enc(g));
+        let feed = |g: &str| {
+            format!(
+                "/api/v1/datasets/graphs/change-feed?after=1&graph={}",
+                enc(g)
+            )
+        };
         let f = get(feed("http://ex/a/2"), "gra").await.json();
         let seqs: Vec<_> = f["commits"]
             .as_array()
@@ -690,9 +711,9 @@ async fn history_from_the_change_log_keeps_to_the_view() {
             (feed("http://ex/a/2"), 2),
             (feed("http://ex/zzz"), 0),
             (feed(hidden), 0),
-            ("/graphs/changes?after=4".into(), 0),
+            ("/api/v1/datasets/graphs/change-feed?after=4".into(), 0),
             // the feed of every graph lists commit 3, whose changes are all hidden
-            ("/graphs/changes?after=1".into(), 3),
+            ("/api/v1/datasets/graphs/change-feed?after=1".into(), 3),
         ] {
             let page = get(uri.clone(), "gra").await.json();
             assert_eq!(page["head"]["seq"], 4, "{uri}: {page}");
@@ -721,7 +742,12 @@ async fn history_from_the_change_log_keeps_to_the_view() {
         assert_eq!(of(hidden, "gra").await, of(absent, "gra").await);
         assert_ne!(of(hidden, "gfull").await, of(absent, "gfull").await);
         // periods
-        let periods = |g: &str| format!("/graphs/history?periods=true&graph={}", enc(g));
+        let periods = |g: &str| {
+            format!(
+                "/api/v1/datasets/graphs/changes?periods=true&graph={}",
+                enc(g)
+            )
+        };
         let j = get(periods("http://ex/a/2"), "gra").await.json();
         // besides the quad of the graph that commit 1 loaded
         let bounds: Vec<_> = j["periods"]
@@ -737,7 +763,7 @@ async fn history_from_the_change_log_keeps_to_the_view() {
             async move { r.await.text() }
         };
         assert_eq!(of(hidden).await, of(absent).await);
-        let all = get("/graphs/history?periods=true".into(), "gra")
+        let all = get("/api/v1/datasets/graphs/changes?periods=true".into(), "gra")
             .await
             .text();
         assert!(all.contains("ex/a/2") && !all.contains("ex/b/1"), "{all}");
@@ -792,24 +818,24 @@ async fn drafted_shapes_cover_the_view() {
         let app = s.app.clone();
         async move { call(&app, "GET", u, &[("authorization", &b(user))], "").await }
     };
-    let r = get("/$/schema/graphs/shapes?graph=union", "gra").await;
+    let r = get("/api/v1/datasets/graphs/schema/shapes?graph=union", "gra").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["shapes"][0]["instances"], 1, "{j}");
     assert!(!j.to_string().contains("hidden"), "{j}");
-    let j = get("/$/schema/graphs/shapes?graph=union", "gfull")
+    let j = get("/api/v1/datasets/graphs/schema/shapes?graph=union", "gfull")
         .await
         .json();
     assert_eq!(j["shapes"][0]["instances"], 2, "{j}");
     assert!(j.to_string().contains("hidden"), "{j}");
     let r = get(
-        "/$/schema/graphs/shapes?graph=http%3A%2F%2Fex%2Fb%2F1",
+        "/api/v1/datasets/graphs/schema/shapes?graph=http%3A%2F%2Fex%2Fb%2F1",
         "gra",
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // a grant limited to the Graph Store reads does not reach the info endpoint
-    let r = get("/$/schema/graphs/shapes", "gep").await;
+    let r = get("/api/v1/datasets/graphs/schema/shapes", "gep").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
 
@@ -834,8 +860,8 @@ async fn constraints_cover_the_view() {
         let app = s.app.clone();
         async move { call(&app, "GET", u, &[("authorization", &b(user))], "").await }
     };
-    let a = "/$/schema/graphs/constraints?shapes=http%3A%2F%2Fex%2Fa%2Fshapes";
-    let hidden = "/$/schema/graphs/constraints?shapes=http%3A%2F%2Fex%2Fb%2Fshapes";
+    let a = "/api/v1/datasets/graphs/schema/constraints?shapes=http%3A%2F%2Fex%2Fa%2Fshapes";
+    let hidden = "/api/v1/datasets/graphs/schema/constraints?shapes=http%3A%2F%2Fex%2Fb%2Fshapes";
     let r = get(a, "gra").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
@@ -856,12 +882,18 @@ async fn constraints_cover_the_view() {
         }
         _ => panic!("guard not installed"),
     }
-    let j = get("/$/schema/graphs/constraints", "gfull").await.json();
+    let j = get("/api/v1/datasets/graphs/schema/constraints", "gfull")
+        .await
+        .json();
     assert_eq!(j["constraints"]["sources"][0]["kind"], "guard", "{j}");
-    let r = get("/$/schema/graphs/constraints", "gra").await;
+    let r = get("/api/v1/datasets/graphs/schema/constraints", "gra").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(!r.text().contains("Hidden"), "{}", r.text());
-    let r = get("/$/schema/graphs/constraints?shapes=guard", "gra").await;
+    let r = get(
+        "/api/v1/datasets/graphs/schema/constraints?shapes=guard",
+        "gra",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -896,23 +928,23 @@ async fn stored_queries_run_on_the_view() {
         }
     };
     let rows = |r: &R| -> Vec<String> { r.text().lines().skip(1).map(str::to_string).collect() };
-    let r = get("/graphs/queries/foxes", "gfull").await;
+    let r = get("/api/v1/datasets/graphs/stored-queries/foxes/run", "gfull").await;
     assert_eq!(rows(&r), ["http://ex/a1", "http://ex/b1"], "{}", r.text());
     // a reader of http://ex/a/* sees the foxes of those graphs only
-    let r = get("/graphs/queries/foxes", "gra").await;
+    let r = get("/api/v1/datasets/graphs/stored-queries/foxes/run", "gra").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(rows(&r), ["http://ex/a1"]);
     // the definitions are dataset settings that a limited reader may list
-    let r = get("/$/queries/graphs", "gra").await;
+    let r = get("/api/v1/datasets/graphs/stored-queries", "gra").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // a grant limited to the Graph Store reads reaches no query
-    let r = get("/graphs/queries/foxes", "gep").await;
+    let r = get("/api/v1/datasets/graphs/stored-queries/foxes/run", "gep").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     // changing a definition needs admin
     let r = call(
         &s.app,
         "PUT",
-        "/$/queries/graphs/foxes",
+        "/api/v1/datasets/graphs/stored-queries/foxes",
         &[
             ("authorization", &b("gfull")),
             ("content-type", "application/json"),
@@ -936,9 +968,9 @@ async fn endpoint_permissions() {
     );
     for u in [
         "/graphs/sparql?query=ASK%7B%7D",
-        "/$/schema/graphs",
-        "/graphs/diff",
-        "/graphs/changes",
+        "/api/v1/datasets/graphs/schema",
+        "/api/v1/datasets/graphs/diff",
+        "/api/v1/datasets/graphs/change-feed",
     ] {
         let r = get(u, "gep").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{u}");
@@ -958,16 +990,16 @@ async fn endpoint_permissions() {
     let r = get("/$/datasets", "gep").await.json();
     assert!(names(&r).contains(&"graphs".to_string()));
     // whoami names the limits, never the patterns
-    let who = get("/$/whoami", "gep").await.json();
+    let who = get("/api/v1/auth/me", "gep").await.json();
     assert_eq!(
         who["restricted"]["graphs"]["endpoints"],
         serde_json::json!(["gsp-r"])
     );
     assert_eq!(who["restricted"]["graphs"]["graphs"], false);
-    let who = get("/$/whoami", "gra").await.json();
+    let who = get("/api/v1/auth/me", "gra").await.json();
     assert_eq!(who["restricted"]["graphs"]["graphs"], true);
     assert!(!who.to_string().contains("ex/a"), "{who}");
-    let who = get("/$/whoami", "gfull").await.json();
+    let who = get("/api/v1/auth/me", "gfull").await.json();
     assert!(who["restricted"].get("graphs").is_none(), "{who}");
 }
 
@@ -1187,19 +1219,29 @@ async fn history_follows_the_graph_grants() {
     );
     assert_eq!(column(&s.app, "gra", q).await.unwrap(), ["alpha cat"]);
     // HTTP: the same view, and the author the server recorded
-    let r = get_as(&s.app, "/graphs/history?from=2", Some(&b("gfull"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/graphs/changes?from=2",
+        Some(&b("gfull")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     let changes = j["changes"].as_array().unwrap();
     assert_eq!(changes.len(), 2);
     assert!(changes.iter().all(|c| c["author"] == "user:gfull"), "{j}");
-    let r = get_as(&s.app, "/graphs/history?from=2", Some(&b("gra"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/graphs/changes?from=2",
+        Some(&b("gra")),
+    )
+    .await;
     let j = r.json();
     let changes = j["changes"].as_array().unwrap();
     assert_eq!(changes.len(), 1, "{j}");
     assert_eq!(changes[0]["graph"], "<http://ex/a/1>");
     // the history endpoint needs the diff grant, which gep's endpoints leave out
-    let r = get_as(&s.app, "/graphs/history", Some(&b("gep"))).await;
+    let r = get_as(&s.app, "/api/v1/datasets/graphs/changes", Some(&b("gep"))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }
 
@@ -1304,7 +1346,7 @@ async fn grouped_diffs_read_classes_in_the_callers_graphs() {
             call(
                 &app,
                 "GET",
-                "/graphs/diff?group=class",
+                "/api/v1/datasets/graphs/diff?group=class",
                 &[("authorization", &b(user))],
                 "",
             )
@@ -1376,7 +1418,7 @@ async fn view_metadata_hides_counts_from_narrower_callers() {
     let r = call(
         &s.app,
         "PUT",
-        "/$/views/graphs/all",
+        "/api/v1/datasets/graphs/views/all",
         &[
             ("authorization", &b("alice")),
             ("content-type", "application/json"),
@@ -1391,12 +1433,12 @@ async fn view_metadata_hides_counts_from_narrower_callers() {
         .wait_built("all", Duration::from_secs(30))
         .unwrap();
     for (user, sees) in [("gfull", true), ("gra", false)] {
-        let r = get_as(&s.app, "/$/views/graphs/all", Some(&b(user))).await;
+        let r = get_as(&s.app, "/api/v1/datasets/graphs/views/all", Some(&b(user))).await;
         assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
         let j = r.json();
         assert_eq!(j.get("rows").is_some(), sees, "{user}: {j}");
         assert_eq!(j.get("stateBytes").is_some(), sees, "{user}: {j}");
-        let r = get_as(&s.app, "/$/views/graphs", Some(&b(user))).await;
+        let r = get_as(&s.app, "/api/v1/datasets/graphs/views", Some(&b(user))).await;
         assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
         assert_eq!(r.json()["views"][0].get("rows").is_some(), sees, "{user}");
     }
@@ -1514,7 +1556,7 @@ async fn change_feed_streams_share_pages_only_within_a_view() {
     for user in users {
         let app = s.app.clone();
         tasks.push(tokio::spawn(async move {
-            let req = Request::get("/graphs/changes?after=1")
+            let req = Request::get("/api/v1/datasets/graphs/change-feed?after=1")
                 .header("accept", "text/event-stream")
                 .header("authorization", b(user))
                 .extension(ConnectInfo(default_peer()))

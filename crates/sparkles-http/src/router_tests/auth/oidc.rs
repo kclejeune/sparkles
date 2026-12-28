@@ -274,7 +274,7 @@ pub(super) async fn begin(s: &AuthServer, return_to: &str) -> (String, String, R
     let r = call(
         &s.app,
         "GET",
-        &format!("/$/auth/oidc/login?return_to={return_to}"),
+        &format!("/api/v1/auth/oidc/login?return_to={return_to}"),
         &[],
         "",
     )
@@ -323,7 +323,10 @@ async fn login_redirects_to_the_provider() {
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q["code_challenge"].len(), 43);
     assert!(!q["state"].is_empty() && !q["nonce"].is_empty());
-    assert_eq!(q["redirect_uri"], format!("{PUBLIC}/$/auth/oidc/callback"));
+    assert_eq!(
+        q["redirect_uri"],
+        format!("{PUBLIC}/api/v1/auth/oidc/callback")
+    );
     assert_eq!(q["scope"], "openid email groups");
     let set = r.set_cookie("sparkles_oidc").unwrap();
     assert!(set.starts_with("__Host-sparkles_oidc="), "{set}");
@@ -336,7 +339,7 @@ async fn login_redirects_to_the_provider() {
     ] {
         assert!(set.contains(attr), "{set}");
     }
-    let config = get_as(&s.app, "/$/auth/config", None).await.json();
+    let config = get_as(&s.app, "/api/v1/auth/config", None).await.json();
     assert_eq!(config["oidc"]["displayName"], "Mock SSO");
     assert!(
         config["methods"]
@@ -364,7 +367,7 @@ async fn callback_starts_a_session() {
     ] {
         assert!(set.contains(attr), "{set}");
     }
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     assert_eq!(who["principal"]["kind"], "oidc");
@@ -455,7 +458,7 @@ async fn callback_failures() {
     let state = query_of(&url)["state"].clone();
     let r = callback(
         &s,
-        &format!("/$/auth/oidc/callback?error=access_denied&state={state}"),
+        &format!("/api/v1/auth/oidc/callback?error=access_denied&state={state}"),
         &cookie,
     )
     .await;
@@ -475,7 +478,7 @@ async fn groups_from_userinfo() {
     }
     let (r, cookie) = full_login(&s).await;
     assert_eq!(r.header("location"), "/ui/datasets", "{}", r.text());
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     assert_eq!(who["datasets"]["wiki"], "write");
@@ -564,14 +567,14 @@ async fn session_csrf_and_logout() {
     .await;
     assert_eq!(yes.status, StatusCode::OK, "{}", yes.text());
     // an OIDC session can approve a CLI login
-    let start = super::cli_grants::form(&s.app, "/$/auth/device", "label=cli")
+    let start = super::cli_grants::form(&s.app, "/api/v1/auth/device", "label=cli")
         .await
         .json();
     let uc = start["user_code"].as_str().unwrap();
     let ok = call(
         &s.app,
         "POST",
-        &format!("/$/auth/device/{uc}/approve"),
+        &format!("/api/v1/auth/device/{uc}/approve"),
         &[
             ("cookie", &cookie),
             ("x-sparkles-csrf", &csrf),
@@ -584,7 +587,7 @@ async fn session_csrf_and_logout() {
     let dc = start["device_code"].as_str().unwrap();
     let t = super::cli_grants::form(
         &s.app,
-        "/$/auth/token",
+        "/api/v1/auth/token",
         &format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={dc}"
         ),
@@ -596,7 +599,7 @@ async fn session_csrf_and_logout() {
     let lo = call(
         &s.app,
         "POST",
-        "/$/auth/logout",
+        "/api/v1/auth/logout",
         &[("cookie", &cookie), ("x-sparkles-csrf", &csrf)],
         "",
     )
@@ -668,7 +671,7 @@ async fn callback_racing_a_reload_issues_under_the_new_policy() {
         set.contains("Max-Age=3600"),
         "a session was issued under the replaced policy: {set}"
     );
-    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+    let who = call(&s.app, "GET", "/api/v1/auth/me", &[("cookie", &cookie)], "")
         .await
         .json();
     assert_eq!(who["principal"]["name"], "alice@example.org");

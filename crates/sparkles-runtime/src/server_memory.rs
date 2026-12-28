@@ -508,15 +508,12 @@ fn data_write(
         return false;
     }
     match route {
-        Some(
-            "/{ds}/upload"
-            | "/{ds}/patch"
-            | "/{ds}/data"
-            | "/{ds}/{*graph}"
-            | "/$/sources/{ds}/load"
-            | "/$/sources/{ds}/manifests/{commit}/reload"
-            | "/$/resources/{id}/versions/{version}/bundle/{ds}",
-        ) => true,
+        Some(r)
+            if crate::http::catalog::binding(r, method)
+                .is_some_and(|b| b.admission == crate::http::catalog::Admission::Stream) =>
+        {
+            true
+        }
         Some("/{ds}") => {
             let has = |k: &str| {
                 form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).any(|(a, _)| a == k)
@@ -751,7 +748,7 @@ async fn acquire_engine(
 
 // ------------------------------------------------------------------- reports ------
 
-/// `GET /$/server/memory`: the pool, the caches and their bytes per dataset.
+/// `GET /api/v1/server/memory`: the pool, the caches and their bytes per dataset.
 pub fn report(st: &AppState) -> J {
     let detected = sparkles::builder::memory_capacity();
     let pool = match st.catalog.pool() {

@@ -138,7 +138,10 @@ fn a_server_evaluates_analyses_and_links_their_jobs() {
     let run = analysis(dir, &at, &["run", "facts", "--wait", "60"]);
     assert_eq!(run["run"]["state"], "succeeded", "{run}");
     let id = run["run"]["id"].as_str().unwrap();
-    assert_eq!(run["job"]["href"], format!("/$/jobs/wiki/{id}"));
+    assert_eq!(
+        run["job"]["href"],
+        format!("/api/v1/datasets/wiki/jobs/{id}")
+    );
     assert_eq!(
         analysis(dir, &at, &["reconcile", "facts"])["action"],
         "current"

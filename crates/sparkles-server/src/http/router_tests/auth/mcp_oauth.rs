@@ -336,7 +336,11 @@ async fn the_resource_is_an_audience_of_the_mcp_endpoint_only() {
     .await;
     assert!(r.get("isError").is_none_or(|e| e == false), "{r}");
     // refused on every other route, public ones included
-    for uri in ["/wiki/sparql?query=ASK%7B%7D", "/$/whoami", "/$/datasets"] {
+    for uri in [
+        "/wiki/sparql?query=ASK%7B%7D",
+        "/api/v1/auth/me",
+        "/$/datasets",
+    ] {
         let r = get_as(&s.app, uri, Some(&mcp_only)).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{uri}: {}", r.text());
     }
@@ -354,7 +358,7 @@ async fn the_resource_is_an_audience_of_the_mcp_endpoint_only() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(r.header("www-authenticate").contains("invalid_token"));
     assert_eq!(
-        get_as(&s.app, "/$/whoami", Some(&wrong)).await.status,
+        get_as(&s.app, "/api/v1/auth/me", Some(&wrong)).await.status,
         StatusCode::UNAUTHORIZED
     );
     // a resource on another path of this server is not this resource
@@ -889,9 +893,23 @@ async fn catalog_tools_follow_the_admin_profile_and_challenge_for_admin_scope() 
     );
 
     // the provenance of a dataset follows its read grant
-    let public = call(&s.app, "GET", "/$/sources/public/manifests/1", &[], "").await;
+    let public = call(
+        &s.app,
+        "GET",
+        "/api/v1/datasets/public/catalog/manifests/1",
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(public.json()["code"], "no-source-manifest");
-    let secret = call(&s.app, "GET", "/$/sources/secret/manifests/1", &[], "").await;
+    let secret = call(
+        &s.app,
+        "GET",
+        "/api/v1/datasets/secret/catalog/manifests/1",
+        &[],
+        "",
+    )
+    .await;
     assert_ne!(secret.status, StatusCode::OK, "{}", secret.text());
 }
 
@@ -918,7 +936,7 @@ async fn catalog_tools_apply_the_catalog_grants() {
         }
     };
     put(
-        "/$/resources",
+        "/api/v1/server/catalog/resources",
         "POST",
         json!({"id": "hidden-src", "kind": "vocabulary", "title": "H", "license": "CC0-1.0",
             "versions": [{"version": "1", "distributions": [{
@@ -970,7 +988,7 @@ async fn catalog_tools_apply_the_catalog_grants() {
     assert!(none.get("error").is_some(), "{none}");
 
     put(
-        "/$/source-grants",
+        "/api/v1/server/catalog/grants",
         "PUT",
         json!({"grants": [{"subject": "user:bob", "scope": "*", "tier": "read-only"}]}),
     )

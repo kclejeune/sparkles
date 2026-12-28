@@ -36,7 +36,7 @@ impl Server {
             port,
         };
         let t0 = Instant::now();
-        while s.get("/$/ready").0 != 200 {
+        while s.get("/api/v1/server/ready").0 != 200 {
             assert!(
                 t0.elapsed() < Duration::from_secs(30),
                 "server did not start"
@@ -67,7 +67,7 @@ impl Server {
     }
 
     fn spill(&self) -> J {
-        let (status, memory) = self.get("/$/server/memory");
+        let (status, memory) = self.get("/api/v1/server/memory");
         assert_eq!(status, 200, "{memory}");
         memory["spill"].clone()
     }

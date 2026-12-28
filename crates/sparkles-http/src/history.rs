@@ -111,7 +111,7 @@ pub(super) fn change_log_json(s: &sparkles::store::ChangeLogStatus) -> J {
     })
 }
 
-/// The `changeLog` member of a `PUT /$/history/{ds}` body: every field it leaves out
+/// The `changeLog` member of a `PUT /api/v1/datasets/{ds}/settings/retention` body: every field it leaves out
 /// takes the server's default.
 fn change_log_param(v: &J) -> ApiResult<sparkles::store::ChangeLogSettings> {
     let bad = |m: &str| err(StatusCode::BAD_REQUEST, format!("changeLog.{m}"));
@@ -234,7 +234,7 @@ pub(super) async fn rebase_snapshot(
     Path((dataset_name, name)): Path<(String, String)>,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &dataset_name)?;
     if ds.dataset.snapshots().get(&name).is_none() {
@@ -259,7 +259,10 @@ pub(super) async fn rebase_snapshot(
     );
     Ok((
         StatusCode::ACCEPTED,
-        [(header::LOCATION, format!("/$/tasks/{}", task.id))],
+        [(
+            header::LOCATION,
+            format!("/api/v1/server/tasks/{}", task.id),
+        )],
         Json(task),
     )
         .into_response())
@@ -270,7 +273,7 @@ pub(super) async fn rebuild_snapshot_text(
     Path((dataset_name, name)): Path<(String, String)>,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &dataset_name)?;
     let (cancel, _cancel_on_drop) = super::cancel_on_drop();
@@ -290,7 +293,7 @@ pub(super) async fn drop_snapshot_text(
     Path((dataset_name, name)): Path<(String, String)>,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &dataset_name)?;
     blocking(move || {
@@ -311,7 +314,7 @@ pub(super) async fn create_snapshot(
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let mut params = Params::from_query(&uri);
@@ -383,8 +386,10 @@ pub(super) async fn create_snapshot(
         };
         let mut resp = (status, Json(snapshot_json(&snap))).into_response();
         if created
-            && let Ok(v) =
-                header::HeaderValue::from_str(&format!("/$/snapshots/{}/{}", ds.name, snap_name))
+            && let Ok(v) = header::HeaderValue::from_str(&format!(
+                "/api/v1/datasets/{}/snapshots/{}",
+                ds.name, snap_name
+            ))
         {
             resp.headers_mut().insert(header::LOCATION, v);
         }
@@ -414,7 +419,7 @@ pub(super) async fn delete_snapshot(
     Path((name, snap)): Path<(String, String)>,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {
@@ -446,7 +451,7 @@ pub(super) async fn put_history(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let j: J = serde_json::from_slice(&body)
@@ -564,7 +569,7 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// A schedule of a `PUT /$/history/{ds}` body.
+/// A schedule of a `PUT /api/v1/datasets/{ds}/settings/retention` body.
 fn schedule_param(s: &J) -> ApiResult<Schedule> {
     let bad = || {
         err(

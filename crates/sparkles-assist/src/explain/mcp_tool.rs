@@ -1,4 +1,4 @@
-//! `explain_query` notes/model prose (C18 §9.6) and `POST /{ds}/sparql/explain` (C18 §6.6.6),
+//! `explain_query` notes/model prose (C18 §9.6) and `POST /api/v1/datasets/{ds}/ai/query-explanations` (C18 §6.6.6),
 //! registered on `sparkles_mcp::AssistHooks::explain_notes`.
 
 use crate::explain::{self, model};
@@ -145,7 +145,7 @@ pub fn explain_with_model(
     Some(w)
 }
 
-/// The body of `POST /{ds}/sparql/explain`, with the dataset its path names.
+/// The body of `POST /api/v1/datasets/{ds}/ai/query-explanations`, with the dataset its path names.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExplainBody {
@@ -165,7 +165,7 @@ pub struct ExplainBody {
     pub timeout_seconds: Option<f64>,
 }
 
-/// `POST /{ds}/sparql/explain` (C18 §6.6.6) on this thread: `on` receives the `plan`,
+/// `POST /api/v1/datasets/{ds}/ai/query-explanations` (C18 §6.6.6) on this thread: `on` receives the `plan`,
 /// `notes` and `explanation` events, and `usage` when a model was called. An error
 /// before the plan is returned. One after it is sent as an `error` event. Returns how
 /// deeply the plan nests, the stack depth a caller that keeps an event needs to write

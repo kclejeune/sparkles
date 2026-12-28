@@ -86,7 +86,7 @@ pub(super) async fn enable(app: &Router, mode: &str) -> Resp {
         app,
         req(
             "PUT",
-            "/$/validation/v",
+            "/api/v1/datasets/v/settings/validation",
             "application/json",
             &cfg.to_string(),
         ),
@@ -166,7 +166,9 @@ async fn reject_mode_over_http() {
     // status
     let s = send(
         &app,
-        Request::get("/$/validation/v").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/datasets/v/settings/validation")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await
     .json();
@@ -210,7 +212,7 @@ async fn enabling_warn_and_bypass() {
     // off
     let r = send(
         &app,
-        Request::delete("/$/validation/v")
+        Request::delete("/api/v1/datasets/v/settings/validation")
             .body(Body::empty())
             .unwrap(),
     )
@@ -267,7 +269,7 @@ async fn rejected_inferences_fail_the_reason_task() {
         &app,
         req(
             "PUT",
-            "/$/validation/v",
+            "/api/v1/datasets/v/settings/validation",
             "application/json",
             &cfg.to_string(),
         ),
@@ -279,7 +281,7 @@ async fn rejected_inferences_fail_the_reason_task() {
         &app,
         req(
             "POST",
-            "/$/reason/v",
+            "/api/v1/datasets/v/reasoning",
             "application/json",
             r#"{"profile":"rdfs"}"#,
         ),
@@ -323,15 +325,21 @@ async fn status_reports_the_union_default_graph() {
         st.create("v", DbType::Persistent).unwrap();
         let app = router(st.clone());
         // the overlay's shapes-graph and editor sources need it without a guard too
-        let none = send(&app, req("GET", "/$/validation/v", "", ""))
-            .await
-            .json();
+        let none = send(
+            &app,
+            req("GET", "/api/v1/datasets/v/settings/validation", "", ""),
+        )
+        .await
+        .json();
         assert_eq!(none["config"], J::Null, "{none}");
         assert_eq!(none["unionDefaultGraph"], json!(union), "{none}");
         assert_eq!(enable(&app, "warn").await.status, StatusCode::OK);
-        let got = send(&app, req("GET", "/$/validation/v", "", ""))
-            .await
-            .json();
+        let got = send(
+            &app,
+            req("GET", "/api/v1/datasets/v/settings/validation", "", ""),
+        )
+        .await
+        .json();
         assert_eq!(got["unionDefaultGraph"], json!(union), "{got}");
     }
 }

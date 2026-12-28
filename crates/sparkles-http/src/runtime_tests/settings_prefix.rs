@@ -103,7 +103,11 @@ async fn declared_prefixes_layer_and_removals_persist() {
         )
         .await;
         assert!(s.is_success());
-        let (s, v) = send(&app, req("GET", "/$/prefixes/slurp", None)).await;
+        let (s, v) = send(
+            &app,
+            req("GET", "/api/v1/datasets/slurp/settings/prefixes", None),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["prefixes"]["kclj"], KCLJ);
         assert_eq!(v["prefixes"]["notes"], NOTES);
@@ -158,7 +162,11 @@ async fn declared_prefixes_layer_and_removals_persist() {
     // a restart keeps the removal and the runtime value
     let st = state(&data, &f);
     let app = crate::router(st.clone());
-    let (_, v) = send(&app, req("GET", "/$/prefixes/slurp", None)).await;
+    let (_, v) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/prefixes", None),
+    )
+    .await;
     assert!(v["prefixes"].get("notes").is_none(), "{v}");
     assert_eq!(v["prefixes"]["kclj"], "https://kclj.io/x/");
     // resets bring the declared values back
@@ -174,7 +182,11 @@ async fn declared_prefixes_layer_and_removals_persist() {
         .await;
         assert_eq!(s, StatusCode::OK);
     }
-    let (_, v) = send(&app, req("GET", "/$/prefixes/slurp", None)).await;
+    let (_, v) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/prefixes", None),
+    )
+    .await;
     assert_eq!(v["prefixes"]["notes"], NOTES);
     assert_eq!(v["prefixes"]["kclj"], KCLJ);
     let ds = st.get("slurp").unwrap();
@@ -311,7 +323,11 @@ async fn loaded_data_keeps_declared_prefixes() {
         ["ex"],
         "declared, locked and removed names are not bound by data"
     );
-    let (_, v) = send(&app, req("GET", "/$/prefixes/slurp", None)).await;
+    let (_, v) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/prefixes", None),
+    )
+    .await;
     assert_eq!(v["prefixes"]["kclj"], KCLJ);
     assert!(v["prefixes"].get("memory").is_none());
     // results are written with the declared and runtime prefixes

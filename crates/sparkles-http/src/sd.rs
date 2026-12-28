@@ -5,7 +5,7 @@
 //! The description names the endpoints, the languages, the result and input formats,
 //! the features, every extension function, aggregate and property function of this build
 //! ([`sparkles::sparql::catalog`]), the dataset's DESCRIBE setting (`spk:describeMode`
-//! and its options), the default entailment regime and the default dataset, with a link to the dataset's VoID description (`/$/schema/{ds}`). Only callers
+//! and its options), the default entailment regime and the default dataset, with a link to the dataset's VoID description (`/api/v1/datasets/{ds}/schema`). Only callers
 //! that may query the dataset get here. Named graphs a caller may not read are left out,
 //! and triple counts are given only to callers that see every graph.
 
@@ -300,7 +300,9 @@ pub(super) async fn describe(
         out.add(
             &dataset,
             iri(&format!("{RDFS}seeAlso")),
-            iri(&format!("{base}/$/schema/{name}?format=turtle")),
+            iri(&format!(
+                "{base}/api/v1/datasets/{name}/schema?format=turtle"
+            )),
         );
         let default: NamedOrBlankNode = BlankNode::default().into();
         out.add(&dataset, sd("defaultGraph"), default.clone());

@@ -5,6 +5,17 @@ use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
 
+/// Native task acceptance points at the status and cancellation resource.
+pub fn accepted(task: crate::state::Task) -> Response {
+    let location = format!("/api/v1/server/tasks/{}", task.id);
+    (
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, location)],
+        Json(task),
+    )
+        .into_response()
+}
+
 /// Refuse to start a task: `503` when [`MAX_QUEUED_TASKS`](crate::state::MAX_QUEUED_TASKS)
 /// tasks already wait for a slot, `409` when a task of `kind` is queued or running for
 /// `dataset`.

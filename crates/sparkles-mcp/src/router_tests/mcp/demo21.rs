@@ -361,7 +361,7 @@ async fn demo21_v1_evidence_lifecycle_and_http_mcp_parity() {
     let first_r = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims"),
+        &format!("/api/v1/datasets/{DS}/claims"),
         "agent-ingester",
         Some(req),
     )
@@ -391,7 +391,7 @@ async fn demo21_v1_evidence_lifecycle_and_http_mcp_parity() {
     let div_r = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims"),
+        &format!("/api/v1/datasets/{DS}/claims"),
         "agent-ingester",
         Some(div_req),
     )
@@ -667,7 +667,7 @@ async fn demo21_v1_evidence_lifecycle_and_http_mcp_parity() {
     let stale_r = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims/review"),
+        &format!("/api/v1/datasets/{DS}/claims/review"),
         "reviewer-claire",
         Some(&json!({
             "policy": "ops-memory",
@@ -703,7 +703,7 @@ async fn demo21_v1_evidence_lifecycle_and_http_mcp_parity() {
     let superseded_r = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims/review"),
+        &format!("/api/v1/datasets/{DS}/claims/review"),
         "reviewer-claire",
         Some(&json!({
             "policy": "ops-memory",
@@ -751,7 +751,7 @@ async fn demo21_v1_evidence_lifecycle_and_http_mcp_parity() {
     let conflict_http = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims/review"),
+        &format!("/api/v1/datasets/{DS}/claims/review"),
         "reviewer-claire",
         Some(&conflict_payload),
     )
@@ -799,7 +799,7 @@ async fn demo21_v1_evidence_lifecycle_and_http_mcp_parity() {
     let withdraw_replay_r = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims/withdraw"),
+        &format!("/api/v1/datasets/{DS}/claims/withdraw"),
         "agent-ingester",
         Some(&withdraw_payload),
     )
@@ -830,7 +830,7 @@ async fn demo21_v1_evidence_lifecycle_and_http_mcp_parity() {
     let reaccept_r = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims/review"),
+        &format!("/api/v1/datasets/{DS}/claims/review"),
         "reviewer-claire",
         Some(&json!({
             "policy": "ops-memory",
@@ -1021,7 +1021,7 @@ async fn demo21_role_scoped_visibility_and_hidden_vs_missing_equivalence() {
     let minted_r = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims"),
+        &format!("/api/v1/datasets/{DS}/claims"),
         "security-reviewer",
         Some(sec_req),
     )
@@ -1041,7 +1041,7 @@ async fn demo21_role_scoped_visibility_and_hidden_vs_missing_equivalence() {
     let sec_http = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims/resolve"),
+        &format!("/api/v1/datasets/{DS}/claims/resolve"),
         "security-reviewer",
         Some(&hidden_probe),
     )
@@ -1069,7 +1069,7 @@ async fn demo21_role_scoped_visibility_and_hidden_vs_missing_equivalence() {
     let pub_hidden_http = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims/resolve"),
+        &format!("/api/v1/datasets/{DS}/claims/resolve"),
         "public-agent",
         Some(&hidden_probe),
     )
@@ -1077,7 +1077,7 @@ async fn demo21_role_scoped_visibility_and_hidden_vs_missing_equivalence() {
     let pub_missing_http = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims/resolve"),
+        &format!("/api/v1/datasets/{DS}/claims/resolve"),
         "public-agent",
         Some(&missing_probe),
     )
@@ -1219,7 +1219,7 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
     let inbox_r = http_json(
         &s,
         "GET",
-        &format!("/$/memory/{DS}/inbox"),
+        &format!("/api/v1/datasets/{DS}/memory/inbox"),
         "reviewer-claire",
         None,
     )
@@ -1304,7 +1304,7 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
     let sq_put = http_json(
         &s,
         "PUT",
-        &format!("/$/queries/{DS}/accepted_services"),
+        &format!("/api/v1/datasets/{DS}/stored-queries/accepted_services"),
         "reviewer-claire",
         Some(&json!({
             "description": "Count services in entities graph",
@@ -1452,7 +1452,7 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
     let sec_mint = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims"),
+        &format!("/api/v1/datasets/{DS}/claims"),
         "security-reviewer",
         Some(sec_req),
     )
@@ -1628,7 +1628,7 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
         .expect("claire must be notified of handed-off scratch branch");
     assert_eq!(branch_notif, Change::Updated(branches_uri.clone()));
 
-    // Claire sees the handed-off branch in MCP `resources/read` and HTTP `GET /$/branches/...`.
+    // Claire sees the handed-off branch in MCP `resources/read` and HTTP `GET /api/v1/datasets/.../branches`.
     let claire_branches_res = modern(
         &s.app,
         "resources/read",
@@ -1657,7 +1657,7 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
     let http_branch = http_json(
         &s,
         "GET",
-        &format!("/$/branches/{DS}/ontology-v2-migration"),
+        &format!("/api/v1/datasets/{DS}/branches/ontology-v2-migration"),
         "reviewer-claire",
         None,
     )
@@ -1768,7 +1768,7 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
         &s.app,
         "GET",
         &format!(
-            "/{DS}/diff?from=commit:{head_before_rollback}&to=commit:{pre_v2_commit}&format=patch"
+            "/api/v1/datasets/{DS}/diff?from=commit:{head_before_rollback}&to=commit:{pre_v2_commit}&format=patch"
         ),
         &[("authorization", &b("reviewer-claire"))],
         "",
@@ -1902,11 +1902,11 @@ async fn demo21_r1_p1_1_self_approval_refused_across_mcp_and_http() {
         assert_eq!(head(&s, DS), head_before, "main must stay unchanged");
     }
 
-    // 2. Worker attempts HTTP POST /$/merge/{DS} -> 403 forbidden.
+    // 2. Worker attempts HTTP POST /api/v1/datasets/{DS}/merge -> 403 forbidden.
     let http_merge = http_json(
         &s,
         "POST",
-        &format!("/$/merge/{DS}"),
+        &format!("/api/v1/datasets/{DS}/merge"),
         "agent-ingester",
         Some(&json!({"source": "proposals.agent-ingester.updates"})),
     )
@@ -1919,12 +1919,12 @@ async fn demo21_r1_p1_1_self_approval_refused_across_mcp_and_http() {
     );
     assert_eq!(head(&s, DS), head_before);
 
-    // 3. Worker attempts HTTP POST /$/cherry-pick/{DS} -> 403 forbidden.
+    // 3. Worker attempts HTTP POST /api/v1/datasets/{DS}/cherry-pick -> 403 forbidden.
     let http_pick = http_json(
         &s,
         "POST",
         &format!(
-            "/$/cherry-pick/{DS}?source=proposals.agent-ingester.updates&commit={queued_commit}"
+            "/api/v1/datasets/{DS}/cherry-pick?source=proposals.agent-ingester.updates&commit={queued_commit}"
         ),
         "agent-ingester",
         Some(&json!({})),
@@ -2232,7 +2232,7 @@ graphs = ["{g_pub}"]
         let http_bad = http_json(
             &s,
             "PATCH",
-            "/$/branches/rev/scratch-rev",
+            "/api/v1/datasets/rev/branches/scratch-rev",
             "creator",
             Some(&json!({"sharedWith": [bad]})),
         )
@@ -2256,7 +2256,7 @@ graphs = ["{g_pub}"]
     let http_over = http_json(
         &s,
         "PATCH",
-        "/$/branches/rev/scratch-rev",
+        "/api/v1/datasets/rev/branches/scratch-rev",
         "creator",
         Some(&json!({"sharedWith": over_limit})),
     )
@@ -2272,7 +2272,7 @@ graphs = ["{g_pub}"]
     let http_denied = http_json(
         &s,
         "PATCH",
-        "/$/branches/rev/scratch-rev",
+        "/api/v1/datasets/rev/branches/scratch-rev",
         "reviewer",
         Some(&json!({"sharedWith": ["user:reviewer"]})),
     )
@@ -2287,7 +2287,7 @@ graphs = ["{g_pub}"]
     let http_ok = http_json(
         &s,
         "PATCH",
-        "/$/branches/rev/scratch-rev",
+        "/api/v1/datasets/rev/branches/scratch-rev",
         "creator",
         Some(&json!({"sharedWith": ["user:reviewer", " user:reviewer "]})),
     )
@@ -2720,7 +2720,7 @@ async fn demo21_r1_p1_4_p2_3_p2_4_p3_1_p3_2_resources_notify_and_completion() {
         let r = http_json(
             &s,
             "PUT",
-            &format!("/$/queries/{DS}/{qname}"),
+            &format!("/api/v1/datasets/{DS}/stored-queries/{qname}"),
             "reviewer-claire",
             Some(&body),
         )
@@ -2902,7 +2902,7 @@ async fn demo21_r1_p1_4_p2_3_p2_4_p3_1_p3_2_resources_notify_and_completion() {
     let sec_mint = http_json(
         &s,
         "POST",
-        &format!("/{DS}/claims"),
+        &format!("/api/v1/datasets/{DS}/claims"),
         "security-reviewer",
         Some(sec_req),
     )
@@ -3136,7 +3136,7 @@ roles = ["writers"]
     let occ = http_json(
         &s,
         "POST",
-        "/$/branches/qds",
+        "/api/v1/datasets/qds/branches",
         "admin",
         Some(&json!({"name": "proposals.worker-a.updates"})),
     )
@@ -3350,7 +3350,7 @@ async fn demo21_r3_p1_1_http_missing_and_retired_source_checks() {
     let missing_merge = http_json(
         &s,
         "POST",
-        &format!("/$/merge/{DS}"),
+        &format!("/api/v1/datasets/{DS}/merge"),
         "reviewer-claire",
         Some(&json!({"source": "does-not-exist", "target": "main"})),
     )
@@ -3364,7 +3364,7 @@ async fn demo21_r3_p1_1_http_missing_and_retired_source_checks() {
     let missing_cp = http_json(
         &s,
         "POST",
-        &format!("/$/cherry-pick/{DS}?source=does-not-exist&commit=1&branch=main"),
+        &format!("/api/v1/datasets/{DS}/cherry-pick?source=does-not-exist&commit=1&branch=main"),
         "reviewer-claire",
         Some(&json!({})),
     )
@@ -3422,7 +3422,7 @@ async fn demo21_r3_p1_1_http_missing_and_retired_source_checks() {
     let retired_merge = http_json(
         &s,
         "POST",
-        &format!("/$/merge/{DS}"),
+        &format!("/api/v1/datasets/{DS}/merge"),
         "reviewer-claire",
         Some(&json!({"source": "retire-src", "target": "main"})),
     )
@@ -3910,7 +3910,7 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
         let put = http_json(
             &s,
             "PUT",
-            &format!("/$/queries/{DS}/{name}"),
+            &format!("/api/v1/datasets/{DS}/stored-queries/{name}"),
             "reviewer-claire",
             Some(&json!({"query": query, "mcp": true})),
         )
@@ -3999,7 +3999,7 @@ async fn demo21_r3_p2_2_stored_query_eligibility_failure_preservation_and_unorde
     let reput = http_json(
         &s,
         "PUT",
-        &format!("/$/queries/{DS}/ok_unordered_large"),
+        &format!("/api/v1/datasets/{DS}/stored-queries/ok_unordered_large"),
         "reviewer-claire",
         Some(&json!({
             "query": "SELECT ?s ?o WHERE { GRAPH <urn:x-sparkles:demo:agent-memory:graph:entities> { ?s <urn:p> ?o } }",
@@ -4423,7 +4423,7 @@ async fn demo21_r3_p3_1_format_param_and_byte_exact_restricted_query_resource() 
     let put = http_json(
         &s,
         "PUT",
-        &format!("/$/queries/{DS}/restricted_res"),
+        &format!("/api/v1/datasets/{DS}/stored-queries/restricted_res"),
         "reviewer-claire",
         Some(&json!({
             "query": "SELECT ?s ?tag WHERE { GRAPH <urn:x-sparkles:demo:agent-memory:graph:entities> { ?s <urn:p> \"v1\" } }",
@@ -4717,7 +4717,7 @@ async fn demo21_r4_p2_1_stored_ask_watch_uses_materialized_inference_overlay() {
     .unwrap();
     let reason1 = send(
         &app,
-        axum::http::Request::post("/$/reason/infwatch")
+        axum::http::Request::post("/api/v1/datasets/infwatch/reasoning")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(r#"{"profile":"rdfs"}"#))
             .unwrap(),
@@ -4746,7 +4746,7 @@ async fn demo21_r4_p2_1_stored_ask_watch_uses_materialized_inference_overlay() {
     // Register a stored ASK over the default graph checking the entailed type `<urn:Super>`.
     let put = send(
         &app,
-        axum::http::Request::put("/$/queries/infwatch/has_super")
+        axum::http::Request::put("/api/v1/datasets/infwatch/stored-queries/has_super")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
                 serde_json::to_vec(&json!({
@@ -4796,7 +4796,7 @@ async fn demo21_r4_p2_1_stored_ask_watch_uses_materialized_inference_overlay() {
     .unwrap();
     let reason2 = send(
         &app,
-        axum::http::Request::post("/$/reason/infwatch")
+        axum::http::Request::post("/api/v1/datasets/infwatch/reasoning")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(r#"{"profile":"rdfs"}"#))
             .unwrap(),
@@ -4970,7 +4970,7 @@ fn demo21_r4_p3_1_long_role_queue_names_keep_12_hex_digits() {
 }
 
 /// r4 P2.3: Stored-query cursors must include the dataset's semantic query configuration
-/// so switching reasoning mode via `PUT /$/reason/{ds}/query` or installing a
+/// so switching reasoning mode via `PUT /api/v1/datasets/{ds}/settings/reason-query` or installing a
 /// `ReasoningRecord` at the same RDF head invalidates the cursor and emits an update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn demo21_r5_p2_3_stored_query_watch_detects_reasoning_change_at_same_head() {
@@ -4989,10 +4989,10 @@ async fn demo21_r5_p2_3_stored_query_watch_detects_reasoning_change_at_same_head
     )
     .unwrap();
 
-    // Enable query-time demand RDFS via `PUT /$/reason/{ds}/query` (no RDF commit).
+    // Enable query-time demand RDFS via `PUT /api/v1/datasets/{ds}/settings/reason-query` (no RDF commit).
     let put_demand = send(
         &app,
-        axum::http::Request::put("/$/reason/r5cfg/query")
+        axum::http::Request::put("/api/v1/datasets/r5cfg/settings/reason-query")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
                 r#"{"default":"demand","profile":"rdfs"}"#,
@@ -5005,7 +5005,7 @@ async fn demo21_r5_p2_3_stored_query_watch_detects_reasoning_change_at_same_head
     // Register a stored ASK query over the default graph checking the entailed type.
     let put_q = send(
         &app,
-        axum::http::Request::put("/$/queries/r5cfg/has_super")
+        axum::http::Request::put("/api/v1/datasets/r5cfg/stored-queries/has_super")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
                 serde_json::to_vec(&json!({
@@ -5053,7 +5053,7 @@ async fn demo21_r5_p2_3_stored_query_watch_detects_reasoning_change_at_same_head
     let head_before = ds.store.head_commit().seq;
     let put_off = send(
         &app,
-        axum::http::Request::put("/$/reason/r5cfg/query")
+        axum::http::Request::put("/api/v1/datasets/r5cfg/settings/reason-query")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(r#"{"default":"false"}"#))
             .unwrap(),
@@ -5086,7 +5086,7 @@ async fn demo21_r5_p2_3_stored_query_watch_detects_reasoning_change_at_same_head
     // and then install the `ReasoningRecord` at the SAME RDF head.
     let del_q = send(
         &app,
-        axum::http::Request::delete("/$/reason/r5cfg/query")
+        axum::http::Request::delete("/api/v1/datasets/r5cfg/settings/reason-query")
             .body(axum::body::Body::empty())
             .unwrap(),
     )
@@ -5194,7 +5194,7 @@ graphs = ["default"]
     // visible-diff shortcut), then switch query-time default to `demand` RDFS.
     let mat = send(
         &app,
-        axum::http::Request::post("/$/reason/r5leak")
+        axum::http::Request::post("/api/v1/datasets/r5leak/reasoning")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .header("authorization", &admin_hdr)
             .body(axum::body::Body::from(r#"{"profile":"rdfs"}"#))
@@ -5216,7 +5216,7 @@ graphs = ["default"]
 
     let put_demand = send(
         &app,
-        axum::http::Request::put("/$/reason/r5leak/query")
+        axum::http::Request::put("/api/v1/datasets/r5leak/settings/reason-query")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .header("authorization", &admin_hdr)
             .body(axum::body::Body::from(
@@ -5229,7 +5229,7 @@ graphs = ["default"]
 
     let put_q = send(
         &app,
-        axum::http::Request::put("/$/queries/r5leak/has_super")
+        axum::http::Request::put("/api/v1/datasets/r5leak/stored-queries/has_super")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .header("authorization", &admin_hdr)
             .body(axum::body::Body::from(
@@ -5443,10 +5443,10 @@ roles = ["{long_role}"]
         Some("conversationFacts")
     );
 
-    // 1. Inbox listing (`GET /$/memory/{ds}/inbox`) classifies the branch as `inbox`.
+    // 1. Inbox listing (`GET /api/v1/datasets/{ds}/memory/inbox`) classifies the branch as `inbox`.
     let inbox_r = send(
         &app,
-        axum::http::Request::get("/$/memory/r5inbox/inbox")
+        axum::http::Request::get("/api/v1/datasets/r5inbox/memory/inbox")
             .header("authorization", &reviewer_hdr)
             .body(axum::body::Body::empty())
             .unwrap(),
@@ -5468,13 +5468,16 @@ roles = ["{long_role}"]
         "inbox listing misclassified compact queue: {inbox_entry}"
     );
 
-    // 2. Single-branch review (`GET /$/memory/{ds}/review/{name}`) classifies the branch as `inbox`.
+    // 2. Single-branch review (`GET /api/v1/datasets/{ds}/memory/review/{name}`) classifies the branch as `inbox`.
     let branch_rev = send(
         &app,
-        axum::http::Request::get(format!("/$/memory/r5inbox/review/{}", queue.name))
-            .header("authorization", &reviewer_hdr)
-            .body(axum::body::Body::empty())
-            .unwrap(),
+        axum::http::Request::get(format!(
+            "/api/v1/datasets/r5inbox/memory/review/{}",
+            queue.name
+        ))
+        .header("authorization", &reviewer_hdr)
+        .body(axum::body::Body::empty())
+        .unwrap(),
     )
     .await;
     assert_eq!(branch_rev.status, StatusCode::OK, "{}", branch_rev.text());
@@ -5555,7 +5558,7 @@ async fn demo21_r6_p1_1_stored_query_poll_does_not_deadlock_concurrent_reasoning
 
     let put_q = send(
         &app,
-        axum::http::Request::put("/$/queries/r6deadlock/has_super")
+        axum::http::Request::put("/api/v1/datasets/r6deadlock/stored-queries/has_super")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
                 serde_json::to_vec(&json!({
@@ -5679,7 +5682,7 @@ async fn demo21_r6_p2_1_stored_query_watch_rejects_aba_config_race() {
 
         let put_q = send(
             &app,
-            axum::http::Request::put("/$/queries/r6aba_agg/max_err")
+            axum::http::Request::put("/api/v1/datasets/r6aba_agg/stored-queries/max_err")
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({
@@ -5794,7 +5797,7 @@ async fn demo21_r6_p2_1_stored_query_watch_rejects_aba_config_race() {
 
         let put_q = send(
             &app,
-            axum::http::Request::put("/$/queries/r6aba_dem/has_super")
+            axum::http::Request::put("/api/v1/datasets/r6aba_dem/stored-queries/has_super")
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({
@@ -5911,7 +5914,7 @@ async fn demo21_r7_p2_1_stored_query_watch_detects_double_rdfs_replacement_at_sa
 
     let put_q = send(
         &app,
-        axum::http::Request::put("/$/queries/r7rdfs/has_super")
+        axum::http::Request::put("/api/v1/datasets/r7rdfs/stored-queries/has_super")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
                 serde_json::to_vec(&json!({
@@ -6088,7 +6091,7 @@ async fn demo21_e4_template_review_and_visibility() {
         let http = http_json(
             &s,
             "POST",
-            &format!("/{DS}/memory/{route}"),
+            &format!("/api/v1/datasets/{DS}/memory/{route}"),
             reader,
             Some(arg),
         )
@@ -6171,9 +6174,15 @@ async fn demo21_e4_template_review_and_visibility() {
     let held = mcp_ok(&s, worker, "assert_facts", draft.clone()).await;
     assert_eq!(held["committed"], true, "{held}");
     assert_eq!(held["activity"], preview["activity"]);
-    let retry = http_json(&s, "POST", &format!("/{DS}/facts"), worker, Some(&draft))
-        .await
-        .json();
+    let retry = http_json(
+        &s,
+        "POST",
+        &format!("/api/v1/datasets/{DS}/memory/facts"),
+        worker,
+        Some(&draft),
+    )
+    .await
+    .json();
     assert_eq!(retry["alreadyApplied"], true, "{retry}");
     assert_eq!(held["activity"], retry["activity"]);
     let branch = held["branch"].as_str().unwrap();
@@ -6186,9 +6195,15 @@ async fn demo21_e4_template_review_and_visibility() {
     .await;
     let mut recall = pack["recall"].clone();
     recall["branch"] = branch.into();
-    let pending = http_json(&s, "POST", &format!("/{DS}/recall"), admin, Some(&recall))
-        .await
-        .json();
+    let pending = http_json(
+        &s,
+        "POST",
+        &format!("/api/v1/datasets/{DS}/memory/recall"),
+        admin,
+        Some(&recall),
+    )
+    .await
+    .json();
     assert!(
         pending["entities"]
             .to_string()
@@ -6200,7 +6215,14 @@ async fn demo21_e4_template_review_and_visibility() {
             "expect":{"source":held["commit"],"target":before}});
         let denied = mcp_call(&s, worker, "merge_branch", args.clone()).await;
         assert_eq!(tool_error(&denied), "forbidden", "{denied}");
-        let denied = http_json(&s, "POST", &format!("/$/merge/{DS}"), worker, Some(&args)).await;
+        let denied = http_json(
+            &s,
+            "POST",
+            &format!("/api/v1/datasets/{DS}/merge"),
+            worker,
+            Some(&args),
+        )
+        .await;
         assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
         assert_eq!(head(&s, DS), before);
     }
@@ -6226,12 +6248,19 @@ async fn demo21_e4_template_review_and_visibility() {
                 "expect":{"source":commit,"target":target_before}});
             let err = mcp_call(&s, worker, "merge_branch", args.clone()).await;
             assert_eq!(tool_error(&err), "forbidden", "{err}");
-            let err = http_json(&s, "POST", &format!("/$/merge/{DS}"), worker, Some(&args)).await;
+            let err = http_json(
+                &s,
+                "POST",
+                &format!("/api/v1/datasets/{DS}/merge"),
+                worker,
+                Some(&args),
+            )
+            .await;
             assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.text());
             let err = http_json(
                 &s,
                 "POST",
-                &format!("/$/cherry-pick/{DS}?source={source}&branch={target}&commit={commit}"),
+                &format!("/api/v1/datasets/{DS}/cherry-pick?source={source}&branch={target}&commit={commit}"),
                 worker,
                 Some(&json!({"dryRun":dry})),
             )
@@ -6288,7 +6317,7 @@ async fn demo21_e4_template_review_and_visibility() {
         let denied = http_json(
             &s,
             "POST",
-            &format!("/$/branches/{DS}"),
+            &format!("/api/v1/datasets/{DS}/branches"),
             worker,
             Some(&json!({"name":"fork-http", "from":branch})),
         )
@@ -6327,7 +6356,7 @@ async fn demo21_e4_template_review_and_visibility() {
     let accepted = http_json(
         &s,
         "POST",
-        &format!("/{DS}/recall"),
+        &format!("/api/v1/datasets/{DS}/memory/recall"),
         admin,
         Some(&pack["recall"]),
     )
@@ -6497,9 +6526,15 @@ async fn demo21_e4_release_replay() {
         (head(&s, DS), "hold 1", "hold 0"),
     ] {
         let request = json!({"seeds":["urn:e4:episode:0","urn:e4:episode:1"],"hops":0,"graphs":[graph],"atCommit":commit});
-        let recalled = http_json(&s, "POST", &format!("/{DS}/recall"), user, Some(&request))
-            .await
-            .json();
+        let recalled = http_json(
+            &s,
+            "POST",
+            &format!("/api/v1/datasets/{DS}/memory/recall"),
+            user,
+            Some(&request),
+        )
+        .await
+        .json();
         assert_eq!(recalled["commit"], commit, "{recalled}");
         let entities = recalled["entities"].to_string();
         assert!(

@@ -429,7 +429,7 @@ struct Runtime {
     tokens: Arc<Mutex<(u64, u64)>>,
 }
 
-/// The last outcome of a pair, for `GET /$/models`.
+/// The last outcome of a pair, for `GET /api/v1/server/models`.
 #[derive(Clone, Debug)]
 struct PairStatus {
     ok: bool,
@@ -518,7 +518,7 @@ impl Models {
         }
     }
 
-    /// Note the secrets whose source is a runtime value, for `GET /$/models`, and how
+    /// Note the secrets whose source is a runtime value, for `GET /api/v1/server/models`, and how
     /// their values are kept.
     pub fn set_runtime_secrets(
         &mut self,
@@ -1167,7 +1167,7 @@ impl Models {
         );
     }
 
-    /// The test call of `POST /$/models/{name}/test`: a short prompt to the pair, after
+    /// The test call of `POST /api/v1/server/models/{name}/test`: a short prompt to the pair, after
     /// forgetting its detected level so that detection runs again.
     pub fn test(
         &self,
@@ -1261,7 +1261,7 @@ impl Models {
         out
     }
 
-    /// `GET /$/models`: the providers with their kind, endpoint, status and models, and
+    /// `GET /api/v1/server/models`: the providers with their kind, endpoint, status and models, and
     /// the role lists. No key and no secret's source is included.
     pub fn describe(&self) -> Value {
         let status = self.status.lock().clone();

@@ -658,7 +658,7 @@ fn cli_claim_policies_end_to_end_and_http_parity() {
         "{j_schema}"
     );
 
-    // Allow rows to reach the summary provider, as `PUT /$/assistant/org` does.
+    // Allow rows to reach the summary provider, as `PUT /api/v1/datasets/org/settings/assistant` does.
     std::fs::write(
         db.join("assistant.json"),
         json!({ "enabled": true, "send": "rows" }).to_string(),
@@ -710,7 +710,7 @@ fn cli_claim_policies_end_to_end_and_http_parity() {
     assert_eq!(occs.len(), 2, "{j_both}");
     assert_eq!(j_both["summary"]["claimCitations"], json!(["c1", "c2"]));
 
-    // 4. Parity with POST /{ds}/ask (JSON and SSE) on the same persistent store
+    // 4. Parity with POST /api/v1/datasets/{ds}/ai/asks (JSON and SSE) on the same persistent store
     let (http_both, http_sse_match, http_sse_match_nosum) = {
         let parse_sse = |text: &str| -> Vec<(String, Value)> {
             text.split("\n\n")
@@ -768,7 +768,7 @@ fn cli_claim_policies_end_to_end_and_http_parity() {
             let res = router
                 .clone()
                 .oneshot(
-                    Request::post("/org/ask")
+                    Request::post("/api/v1/datasets/org/ai/asks")
                         .header("content-type", "application/json")
                         .header("accept", "application/json")
                         .body(Body::from(
@@ -792,7 +792,7 @@ fn cli_claim_policies_end_to_end_and_http_parity() {
             let sse_res = router
                 .clone()
                 .oneshot(
-                    Request::post("/org/ask")
+                    Request::post("/api/v1/datasets/org/ai/asks")
                         .header("content-type", "application/json")
                         .header("accept", "text/event-stream")
                         .body(Body::from(
@@ -815,7 +815,7 @@ fn cli_claim_policies_end_to_end_and_http_parity() {
             let sse_nosum_res = router
                 .clone()
                 .oneshot(
-                    Request::post("/org/ask")
+                    Request::post("/api/v1/datasets/org/ai/asks")
                         .header("content-type", "application/json")
                         .header("accept", "text/event-stream")
                         .body(Body::from(

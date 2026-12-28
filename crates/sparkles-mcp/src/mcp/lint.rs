@@ -1,5 +1,5 @@
 //! The `lint` tool: lint a SPARQL query or update, Turtle, TriG, N-Triples, N-Quads,
-//! JSON-LD or SHACLC document with the rules of `sparkles lint` and `POST /$/lint`,
+//! JSON-LD or SHACLC document with the rules of `sparkles lint` and `POST /api/v1/tools/lint`,
 //! including the SPARQL inside SHACL literals. It reads no dataset and writes nothing. The
 //! input is capped at 1 MiB of text, and the result at the server's `--mcp-max-bytes`,
 //! measured as the structured content is serialized: a fixed text whose escaped form does

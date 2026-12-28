@@ -1,9 +1,9 @@
 //! Automatic compaction in the server (the C13 spec): the policy from `serve
 //! --auto-compact-*` and each dataset's `compaction.json`, the scheduler that starts
 //! compaction tasks when a dataset's delta, log, age or idle time asks for one, the
-//! status at `/$/compaction/{ds}` and in `/$/stats`, and the metrics.
+//! status at `/api/v1/datasets/{ds}/settings/compaction` and in `/$/stats`, and the metrics.
 //!
-//! Authorization (the route table in `auth/routes.rs`): `GET /$/compaction/{ds}` needs
+//! Authorization (the route table in `auth/routes.rs`): `GET /api/v1/datasets/{ds}/settings/compaction` needs
 //! `read` on `{ds}`, `PUT` and `DELETE` need `admin`.
 
 use crate::http::{AdminBody, ApiResult, blocking, dataset, err};
@@ -30,7 +30,7 @@ pub const TASK: &str = "compact";
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new().route(
-        "/$/compaction/{ds}",
+        "/api/v1/datasets/{ds}/settings/compaction",
         get(get_status).put(put_settings).delete(delete_settings),
     )
 }
@@ -483,7 +483,7 @@ pub fn cancel(st: &AppState, name: &str) {
     }
 }
 
-/// `CompactionStatus` of a dataset (`/$/compaction/{ds}`, `compaction` in `/$/stats`).
+/// `CompactionStatus` of a dataset (`/api/v1/datasets/{ds}/settings/compaction`, `compaction` in `/$/stats`).
 pub fn status_json(st: &AppState, ds: &Dataset) -> J {
     use sparkles::handles::CompactionState;
     let ac = &st.compaction;
@@ -551,14 +551,14 @@ async fn get_status(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J
     blocking(move || Ok(Json(status_json(&st, &ds)))).await
 }
 
-/// `PUT /$/compaction/{ds}`: replace the dataset's own settings with the JSON object's.
+/// `PUT /api/v1/datasets/{ds}/settings/compaction`: replace the dataset's own settings with the JSON object's.
 async fn put_settings(
     State(st): St,
     Path(name): Path<String>,
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let j: J = serde_json::from_slice(&body)
@@ -572,10 +572,10 @@ async fn put_settings(
     .await
 }
 
-/// `DELETE /$/compaction/{ds}`: remove the dataset's own settings.
+/// `DELETE /api/v1/datasets/{ds}/settings/compaction`: remove the dataset's own settings.
 async fn delete_settings(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {
@@ -706,7 +706,7 @@ pub fn metrics(st: &AppState, out: &mut String) {
 }
 
 /// The `serve` flags of automatic compaction. Per-dataset thresholds, rates and
-/// partial-rewrite settings live in `PUT /$/compaction/{ds}` (`compaction.json`).
+/// partial-rewrite settings live in `PUT /api/v1/datasets/{ds}/settings/compaction` (`compaction.json`).
 #[derive(clap::Args, Debug, Clone)]
 pub struct AutoCompactArgs {
     /// Never compact automatically (POST /$/compact/{ds} and `sparkles compact` still

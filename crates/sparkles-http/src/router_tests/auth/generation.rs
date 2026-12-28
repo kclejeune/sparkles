@@ -107,7 +107,7 @@ async fn backup_and_peer_roster_wait_for_both_publication_fences() {
         let reload = blocked_reload(&st, src).await;
         let wait = Duration::from_secs(3);
         let alice = b("alice");
-        let path = "/$/repositories/next";
+        let path = "/api/v1/server/backups/repositories/next";
         let response = timeout(wait, get_as(&app, path, Some(&alice)))
             .await
             .unwrap();
@@ -142,7 +142,7 @@ mod backup_reload {
     const BASE: &str = "version = 1\n[repositories.local]\ntype = 'fs'\npath = '/srv/local'\n";
     const POLICY: &str = "[policies.nightly]\nrepository = 'local'\nschedule = '30 2 * * *'\n";
     const BODY: &str = r#"{"name":"nightly","repository":"local","schedule":"0 3 * * *"}"#;
-    const PATH: &str = "/$/backup-policies";
+    const PATH: &str = "/api/v1/server/backups/policies";
 
     fn server() -> AuthServer {
         AuthServer::build(Fixture::default(), |dir, config, fixture| {
@@ -198,7 +198,11 @@ mod backup_reload {
         );
         let old = timeout(
             wait,
-            get_as(&s.app, "/$/repositories/local", Some(&b("alice"))),
+            get_as(
+                &s.app,
+                "/api/v1/server/backups/repositories/local",
+                Some(&b("alice")),
+            ),
         )
         .await
         .unwrap();
@@ -209,7 +213,12 @@ mod backup_reload {
         let result = timeout(wait, create).await.unwrap().unwrap();
         assert_eq!(result.status, StatusCode::CONFLICT, "{}", result.text());
         assert_eq!(result.err()["code"], "policy-exists");
-        let new = get_as(&s.app, "/$/repositories/local", Some(&b("alice"))).await;
+        let new = get_as(
+            &s.app,
+            "/api/v1/server/backups/repositories/local",
+            Some(&b("alice")),
+        )
+        .await;
         assert_eq!(new.json()["policies"], serde_json::json!(["nightly"]));
     }
 
@@ -221,7 +230,7 @@ mod backup_reload {
         let after = head(&s.state, "wiki");
         let mut feed = open_stream(
             &s,
-            &format!("/wiki/changes?after={after}"),
+            &format!("/api/v1/datasets/wiki/change-feed?after={after}"),
             &[("authorization", &b("bob"))],
         )
         .await;
@@ -274,7 +283,7 @@ async fn check_probes_during_reload(st: &Arc<AppState>, app: &Router, release: i
     use tokio::time::timeout;
     let reload = blocked_reload(st, Sources::default()).await;
     let wait = Duration::from_secs(3);
-    for path in ["/$/ping", "/$/ready"] {
+    for path in ["/$/ping", "/api/v1/server/ready"] {
         let response = timeout(wait, get_as(app, path, None)).await.unwrap();
         assert_eq!(
             response.status,
@@ -294,7 +303,7 @@ async fn check_probes_during_reload(st: &Arc<AppState>, app: &Router, release: i
 async fn old_async_password_lookup_cannot_enter_an_ordinary_route_after_reload() {
     for uri in [
         "/wiki/query?query=SELECT%20(1%20AS%20%3Fx)%20WHERE%20%7B%7D",
-        "/$/whoami",
+        "/api/v1/auth/me",
     ] {
         let server = build(Fixture::default());
         let auth = server.auth();
@@ -318,7 +327,7 @@ async fn old_async_password_lookup_cannot_enter_an_ordinary_route_after_reload()
         drop(hold);
         let recomputed = pending.await.unwrap();
         let current = call(&server.app, "GET", uri, &[("authorization", &b("bob"))], "").await;
-        let expected = if uri == "/$/whoami" {
+        let expected = if uri == "/api/v1/auth/me" {
             StatusCode::OK
         } else {
             StatusCode::NOT_FOUND
@@ -330,7 +339,7 @@ async fn old_async_password_lookup_cannot_enter_an_ordinary_route_after_reload()
             "stale authentication must not reach {uri}: {}",
             recomputed.text()
         );
-        if uri == "/$/whoami" {
+        if uri == "/api/v1/auth/me" {
             assert_eq!(recomputed.json()["datasets"], current.json()["datasets"]);
         }
     }
@@ -385,7 +394,7 @@ async fn logout(s: &AuthServer, cookie: &str, csrf: &str) {
     let r = call(
         &s.app,
         "POST",
-        "/$/auth/logout",
+        "/api/v1/auth/logout",
         &[("cookie", cookie), ("x-sparkles-csrf", csrf)],
         "",
     )
@@ -405,11 +414,11 @@ async fn streams_end_only_when_their_own_credential_is_revoked() {
     let s = build(Fixture::default());
     let (bob, bob_csrf) = password_session(&s, "bob").await;
     let after = head(&s.state, "wiki");
-    let feed_uri = format!("/wiki/changes?after={after}");
+    let feed_uri = format!("/api/v1/datasets/wiki/change-feed?after={after}");
     let mut feed = open_stream(&s, &feed_uri, &[("cookie", &bob)]).await;
     let mut feed_buf = String::new();
     let live_uri = format!(
-        "/wiki/live?query={}",
+        "/api/v1/datasets/wiki/live?query={}",
         "SELECT%20%3Fs%20WHERE%20%7B%20%3Fs%20%3Curn%3Ax%3Ap%3E%20%3Fo%20%7D"
     );
     let mut live = open_stream(&s, &live_uri, &[("cookie", &bob)]).await;
@@ -575,7 +584,7 @@ async fn token_login_revoked_after_issuance_opens_no_session() {
     let r = call(
         &s.app,
         "POST",
-        "/$/auth/login",
+        "/api/v1/auth/login",
         &[
             ("content-type", "application/json"),
             ("origin", s.fixture.public_url),
@@ -601,7 +610,7 @@ async fn login_across_a_reload_uses_the_new_session_lifetime() {
         call(
             &app,
             "POST",
-            "/$/auth/login",
+            "/api/v1/auth/login",
             &[("content-type", "application/json"), ("origin", origin)],
             r#"{"user":"bob","password":"bob-pw"}"#,
         )
@@ -640,7 +649,7 @@ async fn overlapping_changes_bound_the_verifications_of_one_request() {
     let r = call(
         &s.app,
         "POST",
-        "/$/auth/login",
+        "/api/v1/auth/login",
         &[
             ("content-type", "application/json"),
             ("origin", s.fixture.public_url),
@@ -685,7 +694,7 @@ async fn basic_headers_and_a_password_login_share_one_verification_budget() {
     let r = call(
         &s.app,
         "POST",
-        "/$/auth/login",
+        "/api/v1/auth/login",
         &[
             ("content-type", "application/json"),
             ("origin", s.fixture.public_url),
@@ -706,7 +715,7 @@ async fn basic_headers_and_a_password_login_share_one_verification_budget() {
     let r = call(
         &s.app,
         "POST",
-        "/$/auth/login",
+        "/api/v1/auth/login",
         &[
             ("content-type", "application/json"),
             ("origin", s.fixture.public_url),
@@ -727,9 +736,14 @@ async fn open_both(
     (axum::body::BodyDataStream, String),
 ) {
     let after = head(&s.state, "wiki");
-    let feed = open_stream(s, &format!("/wiki/changes?after={after}"), h).await;
+    let feed = open_stream(
+        s,
+        &format!("/api/v1/datasets/wiki/change-feed?after={after}"),
+        h,
+    )
+    .await;
     let live_uri = format!(
-        "/wiki/live?query={}",
+        "/api/v1/datasets/wiki/live?query={}",
         "SELECT%20%3Fs%20WHERE%20%7B%20%3Fs%20%3Curn%3Ax%3Ap%3E%20%3Fo%20%7D"
     );
     let mut live = open_stream(s, &live_uri, h).await;
@@ -833,7 +847,7 @@ async fn live_coalescing_sends_nothing_merged_after_expiry() {
     let q = "SELECT%20%3Fs%20WHERE%20%7B%20%3Fs%20%3Curn%3Ax%3Ap%3E%20%3Fo%20%7D";
     let mut live = open_stream(
         &s,
-        &format!("/wiki/live?query={q}&coalesceMs=60000"),
+        &format!("/api/v1/datasets/wiki/live?query={q}&coalesceMs=60000"),
         &[("cookie", &cookie)],
     )
     .await;
@@ -873,7 +887,12 @@ async fn live_snapshot_pages_stop_at_expiry() {
         )])
         .unwrap();
     let (cookie, _) = password_session(&s, "bob").await;
-    let mut live = open_stream(&s, &format!("/wiki/live?query={q}"), &[("cookie", &cookie)]).await;
+    let mut live = open_stream(
+        &s,
+        &format!("/api/v1/datasets/wiki/live?query={q}"),
+        &[("cookie", &cookie)],
+    )
+    .await;
     let mut buf = String::new();
     let (event, data) = next_event(&mut live, &mut buf).await;
     assert_eq!(event, "snapshot");
@@ -896,7 +915,7 @@ async fn quiet_waits_end_at_expiry_by_the_auth_clock() {
     let after = head(&s.state, "wiki");
     let mut feed = open_stream(
         &s,
-        &format!("/wiki/changes?after={after}"),
+        &format!("/api/v1/datasets/wiki/change-feed?after={after}"),
         &[("cookie", &cookie)],
     )
     .await;
@@ -917,7 +936,7 @@ async fn quiet_waits_end_at_expiry_by_the_auth_clock() {
         call(
             &s.app,
             "GET",
-            &format!("/wiki/changes?after={after}&wait=60"),
+            &format!("/api/v1/datasets/wiki/change-feed?after={after}&wait=60"),
             &[("cookie", &cookie)],
             "",
         ),

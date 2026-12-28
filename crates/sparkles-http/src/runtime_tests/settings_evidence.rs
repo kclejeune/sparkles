@@ -349,13 +349,22 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
     let dependents_body = json!({ "changed": ["urn:c1"] });
 
     for (path, body) in [
-        ("/ev/claims", sample_proposal()),
-        ("/ev/claims/resolve", resolve_body.clone()),
-        ("/ev/claims/review", review_body),
-        ("/ev/claims/withdraw", withdraw_body),
-        ("/ev/claims/identities", identities_body.clone()),
-        ("/$/evidence/ev/identities/rebuild", rebuild_body),
-        ("/ev/claims/dependents", dependents_body.clone()),
+        ("/api/v1/datasets/ev/claims", sample_proposal()),
+        ("/api/v1/datasets/ev/claims/resolve", resolve_body.clone()),
+        ("/api/v1/datasets/ev/claims/review", review_body),
+        ("/api/v1/datasets/ev/claims/withdraw", withdraw_body),
+        (
+            "/api/v1/datasets/ev/claims/identities",
+            identities_body.clone(),
+        ),
+        (
+            "/api/v1/datasets/ev/evidence/identities/rebuild",
+            rebuild_body,
+        ),
+        (
+            "/api/v1/datasets/ev/claims/dependents",
+            dependents_body.clone(),
+        ),
     ] {
         let (s, v, _) = send(&app, req("POST", path, Some(body))).await;
         assert_eq!(s, StatusCode::CONFLICT, "{path}: {v}");
@@ -413,7 +422,15 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
     assert_eq!(v["code"], "profile-managed-graph");
 
     // Typed evidence operations now succeed.
-    let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(sample_proposal()))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/ev/claims",
+            Some(sample_proposal()),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["committed"], true);
     let claim_iri = v["records"]
@@ -435,19 +452,35 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
         .unwrap()
         .to_string();
 
-    let (s, v, _) = send(&app, req("POST", "/ev/claims/resolve", Some(resolve_body))).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-
     let (s, v, _) = send(
         &app,
-        req("POST", "/ev/claims/identities", Some(identities_body)),
+        req(
+            "POST",
+            "/api/v1/datasets/ev/claims/resolve",
+            Some(resolve_body),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
 
     let (s, v, _) = send(
         &app,
-        req("POST", "/ev/claims/dependents", Some(dependents_body)),
+        req(
+            "POST",
+            "/api/v1/datasets/ev/claims/identities",
+            Some(identities_body),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let (s, v, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/ev/claims/dependents",
+            Some(dependents_body),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -457,7 +490,7 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
         &app,
         req(
             "POST",
-            "/ev/claims/review",
+            "/api/v1/datasets/ev/claims/review",
             Some(json!({
                 "policy": "advisories",
                 "policyVersion": 1,
@@ -479,7 +512,7 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
         &app,
         req(
             "POST",
-            "/ev/claims/withdraw",
+            "/api/v1/datasets/ev/claims/withdraw",
             Some(json!({
                 "withdrawals": [{
                     "key": "w1",
@@ -577,12 +610,12 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
     assert_eq!(v["code"], "locked-by-config");
     assert_eq!(v["fields"], json!(["enabled"]));
 
-    // POST /$/evidence/ev/detach on a graph required by locked sourceRecords (with enabled locked true) -> 409 locked-by-config.
+    // POST /api/v1/datasets/ev/evidence/detach on a graph required by locked sourceRecords (with enabled locked true) -> 409 locked-by-config.
     let (s, v, _) = send(
         &app,
         req(
             "POST",
-            "/$/evidence/ev/detach",
+            "/api/v1/datasets/ev/evidence/detach",
             Some(json!({"graph": "urn:ev:sources"})),
         ),
     )
@@ -640,7 +673,7 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
     // Typed proposal succeeds with the unlocked override in place.
     let mut prop = sample_proposal();
     prop["proposalGraph"] = json!("urn:ev:claims2");
-    let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(prop))).await;
+    let (s, v, _) = send(&app, req("POST", "/api/v1/datasets/ev/claims", Some(prop))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
 
     // Stale If-Match on PATCH /api/v1/datasets/ev/settings/evidence returns 412 precondition-failed.
@@ -718,7 +751,7 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
         &app,
         req(
             "POST",
-            "/$/evidence/ev/detach",
+            "/api/v1/datasets/ev/evidence/detach",
             Some(json!({"graph": "urn:ev:s2"})),
         ),
     )
@@ -760,7 +793,15 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["drift"], true);
-    let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(sample_proposal()))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/ev/claims",
+            Some(sample_proposal()),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "evidence-settings-drift");
 
@@ -814,7 +855,7 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
         &app,
         req(
             "POST",
-            "/$/evidence/ev/detach",
+            "/api/v1/datasets/ev/evidence/detach",
             Some(json!({"graph": "urn:ev:s1"})),
         ),
     )
@@ -827,7 +868,7 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
         &app,
         req(
             "POST",
-            "/$/evidence/ev/detach",
+            "/api/v1/datasets/ev/evidence/detach",
             Some(json!({"graph": "urn:ev:s2"})),
         ),
     )
@@ -855,7 +896,15 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["drift"], false);
-    let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(sample_proposal()))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/ev/claims",
+            Some(sample_proposal()),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["committed"], true);
 }
@@ -881,7 +930,15 @@ async fn unlocked_reload_and_rust_api_divergence_cause_drift_including_in_memory
     let app = crate::router(st.clone());
 
     // Initial drift on an in-memory dataset.
-    let (s, v, _) = send(&app, req("POST", "/mem/claims", Some(sample_proposal()))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/mem/claims",
+            Some(sample_proposal()),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "evidence-settings-drift");
 
@@ -902,7 +959,15 @@ async fn unlocked_reload_and_rust_api_divergence_cause_drift_including_in_memory
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["drift"], false);
 
-    let (s, v, _) = send(&app, req("POST", "/mem/claims", Some(sample_proposal()))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/mem/claims",
+            Some(sample_proposal()),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
 
     // Unlocked declared change on reload causes drift (no spurious runtime override).
@@ -920,7 +985,15 @@ async fn unlocked_reload_and_rust_api_divergence_cause_drift_including_in_memory
     std::fs::write(&f, v2.to_string()).unwrap();
     st.settings.reload(None).unwrap();
 
-    let (s, v, _) = send(&app, req("POST", "/mem/claims", Some(sample_proposal()))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/mem/claims",
+            Some(sample_proposal()),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "evidence-settings-drift");
 
@@ -942,7 +1015,15 @@ async fn unlocked_reload_and_rust_api_divergence_cause_drift_including_in_memory
     };
     sparkles::evidence::configure(&ds.dataset, &diverged, &sparkles::task::Control::none())
         .unwrap();
-    let (s, v, _) = send(&app, req("POST", "/mem/claims", Some(sample_proposal()))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/mem/claims",
+            Some(sample_proposal()),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "evidence-settings-drift");
 }
@@ -979,7 +1060,7 @@ async fn invalid_runtime_can_detach_a_retired_locked_graph() {
     let (_, v, _) = send(&app, req("GET", put, None)).await;
     assert_eq!(v["status"]["valid"], false, "{v}");
 
-    let detach = "/$/evidence/ev/detach";
+    let detach = "/api/v1/datasets/ev/evidence/detach";
     let (_, v, _) = send(
         &app,
         req("POST", detach, Some(json!({"graph":"urn:ev:sources"}))),
@@ -1233,7 +1314,11 @@ async fn restore_with_overrides(kind: DbType) {
     assert_eq!(v["code"], "profile-managed-graph");
     let mut proposal = sample_proposal();
     proposal["proposalGraph"] = json!("urn:ev:extra");
-    let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(proposal))).await;
+    let (s, v, _) = send(
+        &app,
+        req("POST", "/api/v1/datasets/ev/claims", Some(proposal)),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["committed"], true);
 }
@@ -1331,7 +1416,11 @@ async fn proposal_refuses_recording_after_admission(proposal: Value, replay: boo
     assert_eq!(s, StatusCode::OK, "{v}");
     if replay {
         for field in ["committed", "replayed"] {
-            let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(proposal.clone()))).await;
+            let (s, v, _) = send(
+                &app,
+                req("POST", "/api/v1/datasets/ev/claims", Some(proposal.clone())),
+            )
+            .await;
             assert_eq!(s, StatusCode::OK, "{v}");
             assert_eq!(v[field], true, "{v}");
         }
@@ -1351,7 +1440,11 @@ async fn proposal_refuses_recording_after_admission(proposal: Value, replay: boo
         })),
     );
     let head = ds.store.head_commit().seq;
-    let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(proposal))).await;
+    let (s, v, _) = send(
+        &app,
+        req("POST", "/api/v1/datasets/ev/claims", Some(proposal)),
+    )
+    .await;
     ds.store.set_failpoint("evidence-admitted", None);
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "evidence-settings-drift", "{v}");

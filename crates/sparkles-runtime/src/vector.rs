@@ -1,5 +1,5 @@
-//! Vector indexes in the server: `/$/vector/{ds}` (status) and
-//! `/$/vector/{ds}/{name}` (create, replace, drop, rebuild, recall, reembed) and the
+//! Vector indexes in the server: `/api/v1/datasets/{ds}/indexes/vector` (status) and
+//! `/api/v1/datasets/{ds}/indexes/vector/{name}` (create, replace, drop, rebuild, recall, reembed) and the
 //! embedding workers of indexes that compute their vectors.
 //!
 //! Authorization (the route table in `auth/routes.rs`): the `GET`s and `POST …/recall`
@@ -31,22 +31,34 @@ const TASK: &str = "vector-index";
 
 pub fn routes() -> Router<Arc<crate::state::AppState>> {
     Router::new()
-        .route("/$/vector/{ds}", get(status))
+        .route("/api/v1/datasets/{ds}/indexes/vector", get(status))
         .route(
-            "/$/vector/{ds}/{name}",
+            "/api/v1/datasets/{ds}/indexes/vector/{name}",
             get(index_status).put(create).delete(drop_index),
         )
-        .route("/$/vector/{ds}/{name}/rebuild", post(rebuild))
-        .route("/$/vector/{ds}/{name}/reembed", post(reembed))
-        .route("/$/vector/{ds}/{name}/recall", post(recall))
         .route(
-            "/$/vector/{ds}/{name}/projection",
+            "/api/v1/datasets/{ds}/indexes/vector/{name}/rebuild",
+            post(rebuild),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/indexes/vector/{name}/reembed",
+            post(reembed),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/indexes/vector/{name}/recall",
+            post(recall),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/indexes/vector/{name}/projection",
             get(crate::projection::answer).post(crate::projection::compute),
         )
-        .route("/$/vector-projections/{ds}", get(crate::projection::list))
+        .route(
+            "/api/v1/datasets/{ds}/indexes/vector-projections",
+            get(crate::projection::list),
+        )
 }
 
-/// `GET /$/vector/{ds}`: the memory budget, the configured indexes, and the predicates
+/// `GET /api/v1/datasets/{ds}/indexes/vector`: the memory budget, the configured indexes, and the predicates
 /// packed without a configuration in the current generation (on their first search).
 async fn status(
     State(st): St,
@@ -107,7 +119,7 @@ fn with_local(st: &crate::state::AppState, s: &VectorIndexStatus) -> J {
     v
 }
 
-/// `GET /$/vector/{ds}/{name}`
+/// `GET /api/v1/datasets/{ds}/indexes/vector/{name}`
 async fn index_status(
     State(st): St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -124,7 +136,7 @@ async fn index_status(
         .ok_or_else(|| unknown(&name))
 }
 
-/// `PUT /$/vector/{ds}/{name}`: create (`201`) or replace (`200`) the index; the body
+/// `PUT /api/v1/datasets/{ds}/indexes/vector/{name}`: create (`201`) or replace (`200`) the index; the body
 /// is its configuration. The build runs in a background task:
 /// `{"index": VectorIndexStatus, "task": Task}`.
 async fn create(
@@ -133,7 +145,7 @@ async fn create(
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     ds.store
@@ -265,7 +277,7 @@ fn start_wait(
             if s.state == "failed" {
                 // the store logged the cause
                 return Err(TaskFailure::error(format!(
-                    "vector index {name} could not be built; GET /$/vector/{}/{name} shows its state",
+                    "vector index {name} could not be built; GET /api/v1/datasets/{}/indexes/vector/{name} shows its state",
                     ds.name
                 )));
             }
@@ -274,10 +286,10 @@ fn start_wait(
     )
 }
 
-/// `DELETE /$/vector/{ds}/{name}`
+/// `DELETE /api/v1/datasets/{ds}/indexes/vector/{name}`
 async fn drop_index(State(st): St, Path((ds_name, name)): Path<(String, String)>) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     blocking(move || {
@@ -287,24 +299,24 @@ async fn drop_index(State(st): St, Path((ds_name, name)): Path<(String, String)>
     .await
 }
 
-/// `POST /$/vector/{ds}/{name}/rebuild`: build the index again from RDF (`202` and a
+/// `POST /api/v1/datasets/{ds}/indexes/vector/{name}/rebuild`: build the index again from RDF (`202` and a
 /// task).
 async fn rebuild(State(st): St, Path((ds_name, name)): Path<(String, String)>) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     task_start_check(&st, None, &ds_name)?;
     ds.dataset.indexes().vector().rebuild(&name)?;
     let task = start_wait(&st, &ds_name, ds, name, "rebuilding the vector index");
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(crate::http::tasks_ctx::accepted(task))
 }
 
-/// `POST /$/vector/{ds}/{name}/reembed`: embed every selected text of the index again
+/// `POST /api/v1/datasets/{ds}/indexes/vector/{name}/reembed`: embed every selected text of the index again
 /// (`202` and the index's status).
 async fn reembed(State(st): St, Path((ds_name, name)): Path<(String, String)>) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     ds.store
@@ -498,7 +510,7 @@ pub fn metrics(st: &crate::state::AppState, out: &mut String) {
     }
 }
 
-/// `POST /$/vector/{ds}/{name}/recall?samples=100&k=10&ef=`: recall@k of the graph
+/// `POST /api/v1/datasets/{ds}/indexes/vector/{name}/recall?samples=100&k=10&ef=`: recall@k of the graph
 /// against the exact search, with stored vectors as the queries.
 async fn recall(
     State(st): St,

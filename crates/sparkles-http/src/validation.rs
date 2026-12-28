@@ -1,4 +1,4 @@
-//! Write-time validation (SHACL or ShEx): `/$/validation/{ds}`, per-write options, the
+//! Write-time validation (SHACL or ShEx): `/api/v1/datasets/{ds}/settings/validation`, per-write options, the
 //! `Sparkles-Validation` header and 422 rejections.
 
 use super::*;
@@ -56,7 +56,7 @@ mod handlers {
     }
 
     /// Set a ShEx configuration (format 3; format 2 is also read). Imports resolve as for
-    /// `/{ds}/shex`: `file:` IRIs under `--load-dir` (and relative IRIs against it),
+    /// `/api/v1/datasets/{ds}/validation/shex`: `file:` IRIs under `--load-dir` (and relative IRIs against it),
     /// http(s) through the outbound policy; there are no inline import bodies or
     /// externs, so an EXTERNAL shape is an error.
     #[cfg(feature = "shex")]
@@ -109,7 +109,7 @@ mod handlers {
         AdminBody(body): AdminBody,
     ) -> ApiResult {
         if st.read_only {
-            return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+            return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
         }
         let ds = dataset(&st, &name)?;
         let mut j: J = serde_json::from_slice(&body)
@@ -162,7 +162,7 @@ mod handlers {
 
     pub(crate) async fn delete(State(st): St, Path(name): Path<String>) -> ApiResult {
         if st.read_only {
-            return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+            return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
         }
         let ds = dataset(&st, &name)?;
         blocking(move || {

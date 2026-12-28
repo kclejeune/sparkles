@@ -107,7 +107,7 @@ async fn presence_join_heartbeat_leave_and_ttl_expiry() {
     let (st, j1) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({
             "entity": entity,
@@ -126,7 +126,7 @@ async fn presence_join_heartbeat_leave_and_ttl_expiry() {
     let (st, j2) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({
             "entity": entity,
@@ -144,7 +144,9 @@ async fn presence_join_heartbeat_leave_and_ttl_expiry() {
     let (st, jl) = send(
         &s.app,
         "DELETE",
-        &format!("/$/ontology/t/coedit/presence?entity={enc_entity}&sessionId=sess-b"),
+        &format!(
+            "/api/v1/datasets/t/ontology/coedit/presence?entity={enc_entity}&sessionId=sess-b"
+        ),
         &[],
         "",
     )
@@ -159,7 +161,7 @@ async fn presence_join_heartbeat_leave_and_ttl_expiry() {
     let (st, jg) = send(
         &s.app,
         "GET",
-        &format!("/$/ontology/t/coedit/presence?entity={enc_entity}"),
+        &format!("/api/v1/datasets/t/ontology/coedit/presence?entity={enc_entity}"),
         &[],
         "",
     )
@@ -179,7 +181,7 @@ async fn sse_stream_delivers_presence_deltas_and_drains_cleanly() {
     let (st, _) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({
             "entity": entity,
@@ -199,7 +201,7 @@ async fn sse_stream_delivers_presence_deltas_and_drains_cleanly() {
             Request::builder()
                 .method("GET")
                 .uri(format!(
-                    "/$/ontology/t/coedit/stream?entity={enc_entity}&sessionId=stream-owner"
+                    "/api/v1/datasets/t/ontology/coedit/stream?entity={enc_entity}&sessionId=stream-owner"
                 ))
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
@@ -220,7 +222,7 @@ async fn sse_stream_delivers_presence_deltas_and_drains_cleanly() {
     let (st, _) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({
             "entity": entity,
@@ -241,7 +243,7 @@ async fn sse_stream_delivers_presence_deltas_and_drains_cleanly() {
     let (st, edit_resp) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "add": [
@@ -289,7 +291,7 @@ async fn concurrent_non_conflicting_edits_merge_cleanly() {
     let (st, ra) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "add": [
@@ -314,7 +316,7 @@ async fn concurrent_non_conflicting_edits_merge_cleanly() {
     let (st, rb) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "add": [
@@ -346,7 +348,7 @@ async fn concurrent_non_conflicting_edits_merge_cleanly() {
     let (st, ent) = send(
         &s.app,
         "GET",
-        "/$/ontology/t/entity?iri=http%3A%2F%2Fex.org%2FProfessor",
+        "/api/v1/datasets/t/ontology/entity?iri=http%3A%2F%2Fex.org%2FProfessor",
         &[],
         "",
     )
@@ -373,7 +375,7 @@ async fn concurrent_conflicting_edit_returns_409_without_writing() {
     let (st, ra) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "remove": [orig_label],
@@ -399,7 +401,7 @@ async fn concurrent_conflicting_edit_returns_409_without_writing() {
     let (st, rb) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "remove": [orig_label],
@@ -446,7 +448,7 @@ async fn concurrent_edit_after_remote_entity_delete_conflicts() {
     let (st, _) = send(
         &s.app,
         "DELETE",
-        "/$/ontology/t/entity?iri=http%3A%2F%2Fex.org%2FCourse",
+        "/api/v1/datasets/t/ontology/entity?iri=http%3A%2F%2Fex.org%2FCourse",
         &[],
         "",
     )
@@ -457,7 +459,7 @@ async fn concurrent_edit_after_remote_entity_delete_conflicts() {
     let (st, rb) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "add": [
@@ -498,7 +500,7 @@ async fn coedit_enforces_room_session_and_stream_bounds() {
     let (st, _) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({ "entity": e1, "sessionId": "s1" }).to_string(),
     )
@@ -509,7 +511,7 @@ async fn coedit_enforces_room_session_and_stream_bounds() {
     let (st, j) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({ "entity": e1, "sessionId": "s2" }).to_string(),
     )
@@ -521,7 +523,7 @@ async fn coedit_enforces_room_session_and_stream_bounds() {
     let (st, j) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({ "entity": e2, "sessionId": "s3" }).to_string(),
     )
@@ -536,7 +538,7 @@ async fn coedit_enforces_room_session_and_stream_bounds() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/$/ontology/t/coedit/stream?entity=http%3A%2F%2Fex.org%2FProfessor")
+                .uri("/api/v1/datasets/t/ontology/coedit/stream?entity=http%3A%2F%2Fex.org%2FProfessor")
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
@@ -549,7 +551,7 @@ async fn coedit_enforces_room_session_and_stream_bounds() {
     let (st, j) = send(
         &s.app,
         "GET",
-        "/$/ontology/t/coedit/stream?entity=http%3A%2F%2Fex.org%2FProfessor",
+        "/api/v1/datasets/t/ontology/coedit/stream?entity=http%3A%2F%2Fex.org%2FProfessor",
         &[("accept", "text/event-stream")],
         "",
     )
@@ -627,7 +629,7 @@ datasets = {{ other = "read" }}
     let (st, _) = send(
         &app,
         "GET",
-        &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}"),
+        &format!("/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}"),
         &[("authorization", &basic("outsider"))],
         "",
     )
@@ -638,7 +640,7 @@ datasets = {{ other = "read" }}
     let (st, jr) = send(
         &app,
         "POST",
-        "/$/ontology/ont/coedit/presence",
+        "/api/v1/datasets/ont/ontology/coedit/presence",
         &[
             ("authorization", &basic("reader")),
             ("content-type", "application/json"),
@@ -659,7 +661,7 @@ datasets = {{ other = "read" }}
     let (st, j) = send(
         &app,
         "POST",
-        "/$/ontology/ont/coedit/presence",
+        "/api/v1/datasets/ont/ontology/coedit/presence",
         &[
             ("authorization", &basic("reader")),
             ("content-type", "application/json"),
@@ -678,7 +680,7 @@ datasets = {{ other = "read" }}
     let (st, j) = send(
         &app,
         "DELETE",
-        &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}&sessionId=r1"),
+        &format!("/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}&sessionId=r1"),
         &[("authorization", &basic("writer"))],
         "",
     )
@@ -691,7 +693,7 @@ datasets = {{ other = "read" }}
         &app,
         "GET",
         &format!(
-            "/$/ontology/ont/coedit/presence?entity={enc_entity}&graph=http%3A%2F%2Fex.org%2Fopen"
+            "/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}&graph=http%3A%2F%2Fex.org%2Fopen"
         ),
         &[("authorization", &basic("openonly"))],
         "",
@@ -703,7 +705,7 @@ datasets = {{ other = "read" }}
         &app,
         "GET",
         &format!(
-            "/$/ontology/ont/coedit/presence?entity={enc_entity}&graph=http%3A%2F%2Fex.org%2Fsecret"
+            "/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}&graph=http%3A%2F%2Fex.org%2Fsecret"
         ),
         &[("authorization", &basic("openonly"))],
         "",
@@ -723,7 +725,7 @@ async fn presence_carries_no_axiom_text() {
     let (st, j) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({
             "entity": entity,
@@ -740,7 +742,7 @@ async fn presence_carries_no_axiom_text() {
     let (st, jp) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({
             "entity": entity,
@@ -757,7 +759,7 @@ async fn presence_carries_no_axiom_text() {
     let (st, jg) = send(
         &s.app,
         "GET",
-        &format!("/$/ontology/t/coedit/presence?entity={enc_entity}"),
+        &format!("/api/v1/datasets/t/ontology/coedit/presence?entity={enc_entity}"),
         &[],
         "",
     )
@@ -778,7 +780,9 @@ async fn no_op_edit_publishes_nothing() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/$/ontology/t/coedit/stream?entity={enc_entity}"))
+                .uri(format!(
+                    "/api/v1/datasets/t/ontology/coedit/stream?entity={enc_entity}"
+                ))
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
@@ -799,7 +803,7 @@ async fn no_op_edit_publishes_nothing() {
     let (st, r1) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({ "add": [comment], "entity": entity, "message": "first" }).to_string(),
     )
@@ -814,7 +818,7 @@ async fn no_op_edit_publishes_nothing() {
     let (st, r2) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({ "add": [comment], "entity": entity, "message": "noop-msg" }).to_string(),
     )
@@ -826,7 +830,7 @@ async fn no_op_edit_publishes_nothing() {
     let (st, r3) = send(
         &s.app,
         "DELETE",
-        "/$/ontology/t/entity?iri=http%3A%2F%2Fex.org%2FGhost",
+        "/api/v1/datasets/t/ontology/entity?iri=http%3A%2F%2Fex.org%2FGhost",
         &[],
         "",
     )
@@ -839,7 +843,7 @@ async fn no_op_edit_publishes_nothing() {
     let (st, _) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({ "entity": entity, "sessionId": "sentinel", "displayName": "Marker" }).to_string(),
     )
@@ -893,7 +897,7 @@ async fn merge_scope_and_absent_removal() {
     let (st, r) = send(
         &app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "graph": g1,
@@ -913,7 +917,7 @@ async fn merge_scope_and_absent_removal() {
     let (st, ra) = send(
         &app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "graph": [g1, g2],
@@ -942,7 +946,7 @@ async fn merge_scope_and_absent_removal() {
     let (st, rb) = send(
         &app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "graph": [g1, g2],
@@ -974,7 +978,7 @@ async fn merge_scope_and_absent_removal() {
     let (st, rdel) = send(
         &app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({ "graph": g2, "remove": [g2_comment] }).to_string(),
     )
@@ -984,7 +988,7 @@ async fn merge_scope_and_absent_removal() {
     let (st, rc) = send(
         &app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "graph": [g1, g2],
@@ -1013,7 +1017,7 @@ async fn non_merge_edit_with_stale_if_match_returns_412() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/$/ontology/t")
+                .uri("/api/v1/datasets/t/ontology")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1032,7 +1036,7 @@ async fn non_merge_edit_with_stale_if_match_returns_412() {
     let (st, r) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("content-type", "application/json")],
         &json!({
             "add": [{
@@ -1051,7 +1055,7 @@ async fn non_merge_edit_with_stale_if_match_returns_412() {
     let (st, r412) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[
             ("content-type", "application/json"),
             ("if-match", &stale_etag),
@@ -1079,7 +1083,7 @@ async fn stale_stream_guard_keeps_newer_binding_and_idle_stream_sees_expiry() {
     let (st, _) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({ "entity": entity, "sessionId": "s1", "displayName": "Alice" }).to_string(),
     )
@@ -1091,7 +1095,7 @@ async fn stale_stream_guard_keeps_newer_binding_and_idle_stream_sees_expiry() {
             Request::builder()
                 .method("GET")
                 .uri(format!(
-                    "/$/ontology/t/coedit/stream?entity={enc_entity}&sessionId=s1"
+                    "/api/v1/datasets/t/ontology/coedit/stream?entity={enc_entity}&sessionId=s1"
                 ))
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
@@ -1108,7 +1112,7 @@ async fn stale_stream_guard_keeps_newer_binding_and_idle_stream_sees_expiry() {
     let (st, jg) = send(
         &s.app,
         "GET",
-        &format!("/$/ontology/t/coedit/presence?entity={enc_entity}"),
+        &format!("/api/v1/datasets/t/ontology/coedit/presence?entity={enc_entity}"),
         &[],
         "",
     )
@@ -1121,7 +1125,7 @@ async fn stale_stream_guard_keeps_newer_binding_and_idle_stream_sees_expiry() {
     let (st, jg2) = send(
         &s.app,
         "GET",
-        &format!("/$/ontology/t/coedit/presence?entity={enc_entity}"),
+        &format!("/api/v1/datasets/t/ontology/coedit/presence?entity={enc_entity}"),
         &[],
         "",
     )
@@ -1137,7 +1141,7 @@ async fn stale_stream_guard_keeps_newer_binding_and_idle_stream_sees_expiry() {
     let (st, _) = send(
         &s.app,
         "POST",
-        "/$/ontology/t/coedit/presence",
+        "/api/v1/datasets/t/ontology/coedit/presence",
         &[("content-type", "application/json")],
         &json!({ "entity": entity, "sessionId": "expiring", "displayName": "Bob" }).to_string(),
     )
@@ -1150,7 +1154,9 @@ async fn stale_stream_guard_keeps_newer_binding_and_idle_stream_sees_expiry() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/$/ontology/t/coedit/stream?entity={enc_entity}"))
+                .uri(format!(
+                    "/api/v1/datasets/t/ontology/coedit/stream?entity={enc_entity}"
+                ))
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
@@ -1283,13 +1289,13 @@ branches = ["feat"]
 
         let mut main_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}"),
             &basic("main_reader"),
         )
         .await;
         let mut feat_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&branch=feat"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&branch=feat"),
             &basic("feat_reader"),
         )
         .await;
@@ -1303,7 +1309,7 @@ branches = ["feat"]
         let (st, jp) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/coedit/presence?branch=feat",
+            "/api/v1/datasets/ont/ontology/coedit/presence?branch=feat",
             &[
                 ("authorization", &basic("feat_reader")),
                 ("content-type", "application/json"),
@@ -1319,7 +1325,7 @@ branches = ["feat"]
         let (st, jm) = send(
             &s.app,
             "GET",
-            &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}"),
             &[("authorization", &basic("main_reader"))],
             "",
         )
@@ -1331,7 +1337,7 @@ branches = ["feat"]
         let (st, rf) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms?branch=feat",
+            "/api/v1/datasets/ont/ontology/axioms?branch=feat",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -1360,7 +1366,7 @@ branches = ["feat"]
         let (st, rm) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -1403,7 +1409,9 @@ branches = ["feat"]
         let (st, jf2) = send(
             &s.app,
             "GET",
-            &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}&branch=feat"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}&branch=feat"
+            ),
             &[("authorization", &basic("feat_reader"))],
             "",
         )
@@ -1457,13 +1465,17 @@ graphs = ["{g_open}"]
 
         let mut open_reader_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&graph={enc_open}"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&graph={enc_open}"
+            ),
             &basic("open_reader"),
         )
         .await;
         let mut admin_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&graph={enc_open}"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&graph={enc_open}"
+            ),
             &basic("admin"),
         )
         .await;
@@ -1474,7 +1486,7 @@ graphs = ["{g_open}"]
         let (st, r) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -1541,7 +1553,9 @@ graphs = ["{g_open}"]
         let enc_course = "http%3A%2F%2Fex.org%2FCourse";
         let mut course_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_course}&graph={enc_open}"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_course}&graph={enc_open}"
+            ),
             &basic("open_reader"),
         )
         .await;
@@ -1551,7 +1565,7 @@ graphs = ["{g_open}"]
             &s.app,
             "DELETE",
             &format!(
-                "/$/ontology/ont/entity?iri={enc_course}&graph={enc_open}&graph=http%3A%2F%2Fex.org%2Fsecret"
+                "/api/v1/datasets/ont/ontology/entity?iri={enc_course}&graph={enc_open}&graph=http%3A%2F%2Fex.org%2Fsecret"
             ),
             &[("authorization", &basic("admin"))],
             "",
@@ -1602,7 +1616,7 @@ datasets = {{ other = "read" }}
 
         let mut sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}"),
             &basic("reader"),
         )
         .await;
@@ -1623,7 +1637,7 @@ datasets = {{ other = "read" }}
         let (st, r) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -1698,7 +1712,7 @@ datasets = {{ other = "read" }}
 
         let mut sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}"),
             &basic("reader"),
         )
         .await;
@@ -1714,7 +1728,7 @@ datasets = {{ other = "read" }}
         let (st, r) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -1793,7 +1807,7 @@ endpoints = ["query"]
         let (st, r1) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -1823,7 +1837,7 @@ endpoints = ["query"]
         let (st, rw) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("writer")),
                 ("content-type", "application/json"),
@@ -1851,7 +1865,7 @@ endpoints = ["query"]
         let (st, rn) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("nodiff")),
                 ("content-type", "application/json"),
@@ -1879,7 +1893,7 @@ endpoints = ["query"]
         let (st, _) = send(
             &s.app,
             "DELETE",
-            "/$/ontology/ont/entity?iri=http%3A%2F%2Fex.org%2FCourse",
+            "/api/v1/datasets/ont/ontology/entity?iri=http%3A%2F%2Fex.org%2FCourse",
             &[("authorization", &basic("admin"))],
             "",
         )
@@ -1896,7 +1910,7 @@ endpoints = ["query"]
         let (st, _) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -1909,7 +1923,7 @@ endpoints = ["query"]
         let (st, rcw) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("writer")),
                 ("content-type", "application/json"),
@@ -1938,7 +1952,7 @@ endpoints = ["query"]
         let (st, rcn) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("nodiff")),
                 ("content-type", "application/json"),
@@ -2009,7 +2023,9 @@ graphs = ["{g_open}"]
 
         let mut sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&graph={enc_open}"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&graph={enc_open}"
+            ),
             &basic("open_reader"),
         )
         .await;
@@ -2018,7 +2034,7 @@ graphs = ["{g_open}"]
         let (st, r) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -2084,7 +2100,7 @@ datasets = {{ ont = "read" }}
         let (st, _) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/coedit/presence",
+            "/api/v1/datasets/ont/ontology/coedit/presence",
             &[
                 ("authorization", &basic("alice")),
                 ("content-type", "application/json"),
@@ -2097,7 +2113,7 @@ datasets = {{ ont = "read" }}
         let (st, j429) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/coedit/presence",
+            "/api/v1/datasets/ont/ontology/coedit/presence",
             &[
                 ("authorization", &basic("alice")),
                 ("content-type", "application/json"),
@@ -2111,7 +2127,7 @@ datasets = {{ ont = "read" }}
         let (st, _) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/coedit/presence",
+            "/api/v1/datasets/ont/ontology/coedit/presence",
             &[
                 ("authorization", &basic("bob")),
                 ("content-type", "application/json"),
@@ -2124,7 +2140,7 @@ datasets = {{ ont = "read" }}
         // Alice takes her 1 stream; a 2nd fails with 429 while Bob can still open one.
         let mut alice_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}"),
             &basic("alice"),
         )
         .await;
@@ -2133,7 +2149,7 @@ datasets = {{ ont = "read" }}
         let (st, js429) = send(
             &s.app,
             "GET",
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}"),
             &[
                 ("authorization", &basic("alice")),
                 ("accept", "text/event-stream"),
@@ -2146,7 +2162,7 @@ datasets = {{ ont = "read" }}
 
         let mut bob_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}"),
             &basic("bob"),
         )
         .await;
@@ -2157,7 +2173,7 @@ datasets = {{ ont = "read" }}
         let (st, r) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("alice")),
                 ("content-type", "application/json"),
@@ -2193,7 +2209,7 @@ datasets = {{ ont = "read" }}
         let (st, r2) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms",
+            "/api/v1/datasets/ont/ontology/axioms",
             &[
                 ("authorization", &basic("alice")),
                 ("content-type", "application/json"),
@@ -2224,7 +2240,9 @@ datasets = {{ ont = "read" }}
         let _ = send(
             &s.app,
             "DELETE",
-            &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}&sessionId=a1"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}&sessionId=a1"
+            ),
             &[("authorization", &basic("alice"))],
             "",
         )
@@ -2232,7 +2250,9 @@ datasets = {{ ont = "read" }}
         let _ = send(
             &s.app,
             "DELETE",
-            &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}&sessionId=b1"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}&sessionId=b1"
+            ),
             &[("authorization", &basic("bob"))],
             "",
         )
@@ -2275,7 +2295,7 @@ branches = ["feat"]
 
         let mut feat_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&branch=feat"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&branch=feat"),
             &basic("feat_reader"),
         )
         .await;
@@ -2293,7 +2313,7 @@ branches = ["feat"]
         let (st, jr) = send(
             &s.app,
             "PATCH",
-            "/$/branches/ont/feat",
+            "/api/v1/datasets/ont/branches/feat",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -2307,7 +2327,7 @@ branches = ["feat"]
         let (st, jp) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/coedit/presence?branch=secret",
+            "/api/v1/datasets/ont/ontology/coedit/presence?branch=secret",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -2320,7 +2340,7 @@ branches = ["feat"]
         let (st, ra) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms?branch=secret",
+            "/api/v1/datasets/ont/ontology/axioms?branch=secret",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -2352,7 +2372,9 @@ branches = ["feat"]
         let (st, denied) = send(
             &s.app,
             "GET",
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&branch=secret"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&branch=secret"
+            ),
             &[
                 ("authorization", &basic("feat_reader")),
                 ("accept", "text/event-stream"),
@@ -2400,7 +2422,7 @@ branches = ["feat"]
 
         let mut feat_sse = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&branch=feat"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&branch=feat"),
             &basic("feat_reader"),
         )
         .await;
@@ -2422,7 +2444,7 @@ branches = ["feat"]
                 ..Default::default()
             };
             let app = app.clone();
-            let uri = format!("/$/branches/ont/{from}");
+            let uri = format!("/api/v1/datasets/ont/branches/{from}");
             let body = json!({ "name": to }).to_string();
             let entered = gate.entered.notified();
             tokio::pin!(entered);
@@ -2452,7 +2474,7 @@ branches = ["feat"]
         let (st, jp) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/coedit/presence?branch=secret",
+            "/api/v1/datasets/ont/ontology/coedit/presence?branch=secret",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -2465,7 +2487,7 @@ branches = ["feat"]
         let (st, ra) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/axioms?branch=secret",
+            "/api/v1/datasets/ont/ontology/axioms?branch=secret",
             &[
                 ("authorization", &basic("admin")),
                 ("content-type", "application/json"),
@@ -2525,20 +2547,24 @@ datasets = {{ ont = "read" }}
         // opened a later stream with `sessionId=sf1`.
         let alice_sf = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&sessionId=sf1"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&sessionId=sf1"
+            ),
             &basic("alice"),
         )
         .await;
         let bob_sf = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&sessionId=sf1"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&sessionId=sf1"
+            ),
             &basic("bob"),
         )
         .await;
         let (st, j1) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/coedit/presence",
+            "/api/v1/datasets/ont/ontology/coedit/presence",
             &[
                 ("authorization", &basic("alice")),
                 ("content-type", "application/json"),
@@ -2552,7 +2578,7 @@ datasets = {{ ont = "read" }}
         let (st, jg) = send(
             &s.app,
             "GET",
-            &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}"),
             &[("authorization", &basic("alice"))],
             "",
         )
@@ -2570,7 +2596,7 @@ datasets = {{ ont = "read" }}
         let (st, _) = send(
             &s.app,
             "POST",
-            "/$/ontology/ont/coedit/presence",
+            "/api/v1/datasets/ont/ontology/coedit/presence",
             &[
                 ("authorization", &basic("alice")),
                 ("content-type", "application/json"),
@@ -2581,14 +2607,18 @@ datasets = {{ ont = "read" }}
         assert_eq!(st, StatusCode::OK);
         let alice_stream = open_sse(
             &s.app,
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&sessionId=a1"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&sessionId=a1"
+            ),
             &basic("alice"),
         )
         .await;
         let (st, jforb) = send(
             &s.app,
             "GET",
-            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&sessionId=a1"),
+            &format!(
+                "/api/v1/datasets/ont/ontology/coedit/stream?entity={enc_entity}&sessionId=a1"
+            ),
             &[
                 ("authorization", &basic("bob")),
                 ("accept", "text/event-stream"),
@@ -2603,7 +2633,7 @@ datasets = {{ ont = "read" }}
         let (st, jg2) = send(
             &s.app,
             "GET",
-            &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}"),
+            &format!("/api/v1/datasets/ont/ontology/coedit/presence?entity={enc_entity}"),
             &[("authorization", &basic("alice"))],
             "",
         )
@@ -2632,7 +2662,9 @@ datasets = {{ ont = "read" }}
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/$/ontology/t/coedit/stream?entity={enc_entity}"))
+                    .uri(format!(
+                        "/api/v1/datasets/t/ontology/coedit/stream?entity={enc_entity}"
+                    ))
                     .header("accept", "text/event-stream")
                     .body(Body::empty())
                     .unwrap(),
@@ -2647,7 +2679,7 @@ datasets = {{ ont = "read" }}
         let (st, r) = send(
             &s.app,
             "POST",
-            "/$/ontology/t/axioms",
+            "/api/v1/datasets/t/ontology/axioms",
             &[("content-type", "application/json")],
             &json!({
                 "add": [{
@@ -2686,7 +2718,7 @@ datasets = {{ ont = "read" }}
         let (st, r2) = send(
             &s.app,
             "POST",
-            "/$/ontology/t/axioms",
+            "/api/v1/datasets/t/ontology/axioms",
             &[("content-type", "application/json")],
             &json!({
                 "add": [{

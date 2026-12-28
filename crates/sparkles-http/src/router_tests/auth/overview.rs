@@ -95,7 +95,13 @@ fn server() -> (tempfile::TempDir, Router) {
 }
 
 async fn groups(app: &Router, user: &str, body: J) -> R {
-    post_json_user(app, user, "/$/graph/ov/groups", &body.to_string()).await
+    post_json_user(
+        app,
+        user,
+        "/api/v1/datasets/ov/graph/groups",
+        &body.to_string(),
+    )
+    .await
 }
 
 fn sizes(a: &J) -> Vec<(String, u64)> {
@@ -195,7 +201,7 @@ async fn the_overview_shows_only_what_the_caller_reads() {
     let r = call(
         &app,
         "GET",
-        "/$/schema/ov/profiles",
+        "/api/v1/datasets/ov/schema/profiles",
         &[("authorization", &b("oinfo"))],
         "",
     )
@@ -223,7 +229,7 @@ async fn partly_lifted_protections_do_not_share_cached_answers() {
             call(
                 &app,
                 "GET",
-                "/$/schema/ov/profiles",
+                "/api/v1/datasets/ov/schema/profiles",
                 &[("authorization", &b(user))],
                 "",
             )
@@ -248,7 +254,7 @@ async fn the_selected_default_graph_is_part_of_the_cache_key() {
             &app,
             "POST",
             &format!(
-                "/$/graph/ov/groups?default-graph-uri={}",
+                "/api/v1/datasets/ov/graph/groups?default-graph-uri={}",
                 percent_encoding::utf8_percent_encode(g, percent_encoding::NON_ALPHANUMERIC)
             ),
             &[
@@ -275,7 +281,7 @@ async fn facets(app: &Router, user: &str, body: J) -> R {
     call(
         app,
         "POST",
-        "/$/graph/ov/facets",
+        "/api/v1/datasets/ov/graph/facets",
         &[
             ("authorization", &b(user)),
             ("content-type", "application/json"),
@@ -405,7 +411,7 @@ fn vectors(parts: &[&str], packed: usize) -> (tempfile::TempDir, Arc<AppState>, 
 }
 
 async fn projection(app: &Router, user: &str, method: &str, query: &str) -> R {
-    let uri = format!("/$/vector/ov/v/projection{query}");
+    let uri = format!("/api/v1/datasets/ov/indexes/vector/v/projection{query}");
     call(app, method, &uri, &[("authorization", &b(user))], "").await
 }
 
@@ -495,7 +501,7 @@ async fn restricted_projections_refuse_without_telling_what_is_hidden() {
     let missing = call(
         &app,
         "POST",
-        "/$/vector/ov/nope/projection",
+        "/api/v1/datasets/ov/indexes/vector/nope/projection",
         &[("authorization", &b("oga"))],
         "",
     )
@@ -514,7 +520,7 @@ async fn restricted_projections_refuse_without_telling_what_is_hidden() {
         let r = call(
             &app,
             "GET",
-            "/$/vector/ov",
+            "/api/v1/datasets/ov/indexes/vector",
             &[("authorization", &b(user))],
             "",
         )
@@ -650,7 +656,7 @@ const PAY: &str = r#"@prefix ex: <http://ex/> .
 /// The names of the indexes a caller is told it can project, after the checks every
 /// restricted listing passes.
 async fn projectable(app: &Router, user: &str) -> Vec<String> {
-    let uri = "/$/vector-projections/ov";
+    let uri = "/api/v1/datasets/ov/indexes/vector-projections";
     let r = call(app, "GET", uri, &[("authorization", &b(user))], "").await;
     assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
     let a = r.json();
@@ -722,7 +728,7 @@ async fn the_listing_names_only_the_indexes_the_caller_reads() {
         ] {
             assert_eq!(projectable(&app, user).await, names, "{user}");
             for name in ["v", "pay"] {
-                let uri = format!("/$/vector/ov/{name}/projection");
+                let uri = format!("/api/v1/datasets/ov/indexes/vector/{name}/projection");
                 let r = call(&app, "POST", &uri, &[("authorization", &b(user))], "").await;
                 assert_eq!(
                     r.status != StatusCode::NOT_FOUND,
@@ -733,7 +739,7 @@ async fn the_listing_names_only_the_indexes_the_caller_reads() {
             }
         }
         // a grant of the info endpoint alone reads no vector
-        let uri = "/$/vector-projections/ov";
+        let uri = "/api/v1/datasets/ov/indexes/vector-projections";
         let r = call(&app, "GET", uri, &[("authorization", &b("oinfo"))], "").await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     }

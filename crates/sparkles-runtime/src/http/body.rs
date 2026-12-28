@@ -169,7 +169,7 @@ macro_rules! limited_body {
 }
 
 limited_body!(
-    /// A SPARQL query body (also `/{ds}/explain` and a `/{ds}/shacl` shapes graph).
+    /// A SPARQL query body (also `/api/v1/datasets/{ds}/sparql/plan` and a `/{ds}/shacl` shapes graph).
     QueryBody,
     max_query_body_bytes,
     "--max-query-body-mb"

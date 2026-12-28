@@ -7,7 +7,7 @@ use crate::{Op, Paths, op, sref};
 /// An operation that `async=true` runs as a task.
 fn background(o: Op) -> Op {
     o.q_bool("async", "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.")
-        .accepted("The task, for async=true. Follow it at `/$/tasks/{id}`.", "SourceTask")
+        .accepted("The task, for async=true. Follow it at `/api/v1/server/tasks/{id}`.", "SourceTask")
 }
 
 /// Source load and vocabulary management from spec C30.

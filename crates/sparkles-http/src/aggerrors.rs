@@ -1,5 +1,5 @@
 //! How aggregates treat errors and values that are not strings (roadmap item 1064): the
-//! dataset's setting at `/$/aggregate-errors/{ds}`, kept in its
+//! dataset's setting at `/api/v1/datasets/{ds}/settings/aggregate-errors`, kept in its
 //! `aggregate-errors.json`. A query's `aggregate-errors` parameter chooses another
 //! reading for that query, and without a setting the dataset follows
 //! `serve --aggregate-errors`.
@@ -10,7 +10,7 @@
 use super::*;
 use sparkles::sparql::AggregateErrors;
 
-/// The setting as `GET /$/aggregate-errors/{ds}` reports it.
+/// The setting as `GET /api/v1/datasets/{ds}/settings/aggregate-errors` reports it.
 pub fn status_json(ds: &Dataset) -> J {
     serde_json::to_value(ds.dataset.settings().aggregate_errors().status()).unwrap_or_default()
 }
@@ -20,7 +20,7 @@ async fn get_setting(State(st): St, Path(name): Path<String>) -> ApiResult<Json<
     Ok(Json(status_json(&ds)))
 }
 
-/// `PUT /$/aggregate-errors/{ds}`: give the dataset the reading `{"mode": "spec"}`
+/// `PUT /api/v1/datasets/{ds}/settings/aggregate-errors`: give the dataset the reading `{"mode": "spec"}`
 /// names. What `GET` reports may be sent back as it is.
 async fn put_setting(
     State(st): St,
@@ -28,7 +28,7 @@ async fn put_setting(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let j: J = serde_json::from_slice(&body)
@@ -47,10 +47,10 @@ async fn put_setting(
     .await
 }
 
-/// `DELETE /$/aggregate-errors/{ds}`: back to the server's default.
+/// `DELETE /api/v1/datasets/{ds}/settings/aggregate-errors`: back to the server's default.
 async fn delete_setting(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {
@@ -62,7 +62,7 @@ async fn delete_setting(State(st): St, Path(name): Path<String>) -> ApiResult<Js
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route(
-        "/$/aggregate-errors/{ds}",
+        "/api/v1/datasets/{ds}/settings/aggregate-errors",
         get(get_setting).put(put_setting).delete(delete_setting),
     )
 }
@@ -138,7 +138,11 @@ mod tests {
         st.create("ds", DbType::Persistent).unwrap();
         let app = crate::router(st.clone());
         // the server's default
-        let (s, body) = call(&app, req("GET", "/$/aggregate-errors/ds", "")).await;
+        let (s, body) = call(
+            &app,
+            req("GET", "/api/v1/datasets/ds/settings/aggregate-errors", ""),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK, "{body}");
         let j: J = serde_json::from_str(&body).unwrap();
         assert_eq!(j["mode"], "sparkles");
@@ -147,7 +151,11 @@ mod tests {
         // the dataset's own reading
         let (s, body) = call(
             &app,
-            req("PUT", "/$/aggregate-errors/ds", r#"{"mode":"jena"}"#),
+            req(
+                "PUT",
+                "/api/v1/datasets/ds/settings/aggregate-errors",
+                r#"{"mode":"jena"}"#,
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{body}");
@@ -169,12 +177,24 @@ mod tests {
         );
         let (s, _) = call(
             &app,
-            req("PUT", "/$/aggregate-errors/ds", r#"{"mode":"x"}"#),
+            req(
+                "PUT",
+                "/api/v1/datasets/ds/settings/aggregate-errors",
+                r#"{"mode":"x"}"#,
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         // back to the server's default
-        let (s, body) = call(&app, req("DELETE", "/$/aggregate-errors/ds", "")).await;
+        let (s, body) = call(
+            &app,
+            req(
+                "DELETE",
+                "/api/v1/datasets/ds/settings/aggregate-errors",
+                "",
+            ),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK, "{body}");
         assert_eq!(min(&app, "").await, (StatusCode::OK, "1".into()));
     }
@@ -231,7 +251,11 @@ mod tests {
         );
         let (s, body) = call(
             &app,
-            req("PUT", "/$/aggregate-errors/ds", r#"{"mode":"sparkles"}"#),
+            req(
+                "PUT",
+                "/api/v1/datasets/ds/settings/aggregate-errors",
+                r#"{"mode":"sparkles"}"#,
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{body}");

@@ -28,7 +28,7 @@ pub fn install(store: &Store) -> Result<Option<Validation>> {
 }
 
 /// `serve --validate NAME[=CONFIG.json]`: set a dataset's write-time validation from a
-/// configuration file (the body of `PUT /$/validation/{ds}`), or with `NAME` alone
+/// configuration file (the body of `PUT /api/v1/datasets/{ds}/settings/validation`), or with `NAME` alone
 /// validate the dataset with the configuration it has. Either way the data is validated
 /// in full under the writer lock, which also makes the state of the head known for the
 /// writes that follow. Returns the line to log.

@@ -1,5 +1,5 @@
-//! Graph algorithms over HTTP: `POST /$/algo/{ds}/run` (rows, summary, write-back as a
-//! task) and the named projections of `/$/algo/{ds}/projections`.
+//! Graph algorithms over HTTP: `POST /api/v1/datasets/{ds}/algorithms/runs` (rows, summary, write-back as a
+//! task) and the named projections of `/api/v1/datasets/{ds}/algorithms/projections`.
 
 use super::*;
 use sparkles_runtime::state::task_state;
@@ -37,7 +37,11 @@ fn json_req(method: &str, path: &str, body: &str) -> Request<Body> {
 async fn graphalytics_clustering_request_rows_and_summary() {
     let s = algo_server();
     let body = r#"{"algorithm":"clustering","projection":{"predicates":["http://ex/p"]},"params":{"graphalytics":true}}"#;
-    let r = send(&s.app, json_req("POST", "/$/algo/g/run", body)).await;
+    let r = send(
+        &s.app,
+        json_req("POST", "/api/v1/datasets/g/algorithms/runs", body),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(
@@ -45,7 +49,15 @@ async fn graphalytics_clustering_request_rows_and_summary() {
         serde_json::json!(["node", "coefficient"])
     );
     assert_eq!(j["results"]["bindings"].as_array().unwrap().len(), 5);
-    let r = send(&s.app, json_req("POST", "/$/algo/g/run?summary=true", body)).await;
+    let r = send(
+        &s.app,
+        json_req(
+            "POST",
+            "/api/v1/datasets/g/algorithms/runs?summary=true",
+            body,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["results"]["bindings"].as_array().unwrap().len(), 1);
 }
@@ -57,7 +69,7 @@ async fn projections_are_managed_and_used() {
         &s.app,
         json_req(
             "PUT",
-            "/$/algo/g/projections/p",
+            "/api/v1/datasets/g/algorithms/projections/p",
             r#"{"predicates": ["http://ex/p"], "direction": "undirected"}"#,
         ),
     )
@@ -69,7 +81,7 @@ async fn projections_are_managed_and_used() {
     // a stale revision is refused, a current one replaces
     let mut stale = json_req(
         "PUT",
-        "/$/algo/g/projections/p",
+        "/api/v1/datasets/g/algorithms/projections/p",
         r#"{"direction":"forward"}"#,
     );
     stale
@@ -81,7 +93,7 @@ async fn projections_are_managed_and_used() {
     );
     let mut ok = json_req(
         "PUT",
-        "/$/algo/g/projections/p",
+        "/api/v1/datasets/g/algorithms/projections/p",
         r#"{"predicates": ["http://ex/p"], "direction": "undirected"}"#,
     );
     ok.headers_mut()
@@ -89,20 +101,27 @@ async fn projections_are_managed_and_used() {
     assert_eq!(send(&s.app, ok).await.status, StatusCode::OK);
     let r = send(
         &s.app,
-        json_req("PUT", "/$/algo/g/projections/bad", r#"{"predicates": []}"#),
+        json_req(
+            "PUT",
+            "/api/v1/datasets/g/algorithms/projections/bad",
+            r#"{"predicates": []}"#,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let l = send(&s.app, json_req("GET", "/$/algo/g/projections", ""))
-        .await
-        .json();
+    let l = send(
+        &s.app,
+        json_req("GET", "/api/v1/datasets/g/algorithms/projections", ""),
+    )
+    .await
+    .json();
     assert_eq!(l["projections"].as_array().unwrap().len(), 1, "{l}");
     // a run by name over two components
     let r = send(
         &s.app,
         json_req(
             "POST",
-            "/$/algo/g/run",
+            "/api/v1/datasets/g/algorithms/runs",
             r#"{"algorithm": "wcc", "projection": "p"}"#,
         ),
     )
@@ -115,7 +134,7 @@ async fn projections_are_managed_and_used() {
         &s.app,
         json_req(
             "POST",
-            "/$/algo/g/run?summary=true",
+            "/api/v1/datasets/g/algorithms/runs?summary=true",
             r#"{"algorithm": "wcc", "projection": "p"}"#,
         ),
     )
@@ -125,13 +144,25 @@ async fn projections_are_managed_and_used() {
     // an unknown algorithm
     let r = send(
         &s.app,
-        json_req("POST", "/$/algo/g/run", r#"{"algorithm": "nope"}"#),
+        json_req(
+            "POST",
+            "/api/v1/datasets/g/algorithms/runs",
+            r#"{"algorithm": "nope"}"#,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = send(&s.app, json_req("DELETE", "/$/algo/g/projections/p", "")).await;
+    let r = send(
+        &s.app,
+        json_req("DELETE", "/api/v1/datasets/g/algorithms/projections/p", ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = send(&s.app, json_req("DELETE", "/$/algo/g/projections/p", "")).await;
+    let r = send(
+        &s.app,
+        json_req("DELETE", "/api/v1/datasets/g/algorithms/projections/p", ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -142,7 +173,7 @@ async fn a_run_that_writes_is_a_task() {
         &s.app,
         json_req(
             "POST",
-            "/$/algo/g/run",
+            "/api/v1/datasets/g/algorithms/runs",
             r#"{"algorithm": "pageRank", "projection": {"predicates": ["http://ex/p"]},
                 "write": {"graph": "http://ex/out", "predicates": {"score": "http://ex/rank"},
                           "batchSize": 2}}"#,
@@ -202,21 +233,21 @@ async fn a_run_that_writes_has_the_update_timeout() {
     // the query timeout is far too short for the run, and the run is not a query
     let done = run(
         server(&|st| st.default_timeout = Duration::from_nanos(1)),
-        "/$/algo/g/run",
+        "/api/v1/datasets/g/algorithms/runs",
     )
     .await;
     assert_eq!(done.state, task_state::DONE, "{:?}", done.message);
     // --update-timeout does apply
     let done = run(
         server(&|st| st.limits.update_timeout = Some(Duration::from_nanos(1))),
-        "/$/algo/g/run",
+        "/api/v1/datasets/g/algorithms/runs",
     )
     .await;
     assert_ne!(done.state, task_state::DONE, "{:?}", done.message);
     // and an explicit timeout parameter overrides it
     let done = run(
         server(&|st| st.limits.update_timeout = Some(Duration::from_nanos(1))),
-        "/$/algo/g/run?timeout=30",
+        "/api/v1/datasets/g/algorithms/runs?timeout=30",
     )
     .await;
     assert_eq!(done.state, task_state::DONE, "{:?}", done.message);

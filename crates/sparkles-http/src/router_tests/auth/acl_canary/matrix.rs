@@ -33,13 +33,15 @@ pub(super) enum Acl {
     Above,
     /// Mounted by the server, MCP or assistant crate and not by the router under test.
     Elsewhere,
+    /// Another crate mounts this method on a path served here for other methods.
+    MethodElsewhere,
 }
 
 impl Acl {
     /// Whether the administrator sends a probe too, as a control.
     pub(super) fn controlled(self, method: &str) -> bool {
         match self {
-            Acl::View | Acl::Elsewhere => true,
+            Acl::View | Acl::Elsewhere | Acl::MethodElsewhere => true,
             Acl::Whole => method == "GET",
             _ => false,
         }
@@ -151,7 +153,7 @@ impl Row {
             if let Some(g) = graph {
                 body["graph"] = g.into();
             }
-            self = self.json(&format!("/$/ontology/canary/{name}"), body);
+            self = self.json(&format!("/api/v1/datasets/canary/ontology/{name}"), body);
         }
         self
     }
@@ -251,18 +253,20 @@ fn schema(report: &str) -> Vec<String> {
         "?graph=urn:public:graph",
         "?graph=urn:secret:graph",
     ]
-    .map(|q| format!("/$/schema/canary{report}{q}"))
+    .map(|q| format!("/api/v1/datasets/canary/schema{report}{q}"))
     .into()
 }
 
 fn ontology(read: &str) -> Vec<String> {
     let and = if read.contains('?') { '&' } else { '?' };
-    let mut uris = vec![format!("/$/ontology/canary{read}")];
-    uris.extend([PUBLIC, SECRET].map(|g| format!("/$/ontology/canary{read}{and}graph={g}")));
+    let mut uris = vec![format!("/api/v1/datasets/canary/ontology{read}")];
+    uris.extend(
+        [PUBLIC, SECRET].map(|g| format!("/api/v1/datasets/canary/ontology{read}{and}graph={g}")),
+    );
     uris
 }
 
-fn graph_store(endpoint: &str) -> Vec<String> {
+fn graph_store(path: &str) -> Vec<String> {
     [
         "",
         "?default",
@@ -270,7 +274,7 @@ fn graph_store(endpoint: &str) -> Vec<String> {
         "?graph=urn:secret:graph",
         "?graph=urn:x-arq:UnionGraph",
     ]
-    .map(|q| format!("/canary/{endpoint}{q}"))
+    .map(|q| format!("{path}{q}"))
     .into()
 }
 
@@ -288,7 +292,7 @@ fn explained(source: &str) -> J {
     })
 }
 
-/// The rows in the order of [`ROUTES`]. A route whose methods differ in access has a row
+/// The rows cover [`ROUTES`]. A route whose methods differ in access has a row
 /// for each class.
 pub(super) fn matrix() -> Vec<Row> {
     use Acl::*;
@@ -311,73 +315,100 @@ pub(super) fn matrix() -> Vec<Row> {
         on("/ui/", "GET", Elsewhere),
         on("/ui/{*path}", "GET", Elsewhere),
         on("/$/ping", "GET POST", Open),
-        on("/$/whoami", "GET", Open),
+        on("/api/v1/server/live", "GET", Open),
+        on("/api/v1/auth/me", "GET", Open),
         on("/.well-known/oauth-protected-resource", "GET", Unmet),
-        on("/.well-known/oauth-protected-resource/$/mcp", "GET", Unmet),
-        on("/$/openapi.json", "GET", Open),
-        on("/$/openapi.yaml", "GET", Open),
-        on("/$/skos/shapes", "GET", Open),
+        on("/.well-known/oauth-protected-resource/mcp", "GET", Unmet),
+        on("/api/v1/openapi.json", "GET", Open),
+        on("/api/v1/openapi.yaml", "GET", Open),
+        on("/api/v1/tools/skos/shapes", "GET", Open),
         on("/$/server", "GET POST", Open),
+        on("/$/status", "GET", Open),
+        on("/api/v1/server", "GET", Open),
         on("/$/metrics", "GET", Above),
-        on("/$/server/memory", "GET", Above),
-        on("/$/ready", "GET", Open),
-        on("/$/ready/{ds}", "GET", Plain),
-        on("/$/health/primary", "GET", Open),
-        on("/$/health/replica", "GET", Open),
-        on("/$/health/read", "GET", Open),
-        on("/$/replication/{ds}", "GET", Whole),
-        on("/$/replication/{ds}/commits", "GET", Whole),
-        on("/$/replication/{ds}/captures", "POST", Whole),
-        on("/$/replication/{ds}/captures/{id}", "GET DELETE", Whole),
+        on("/api/v1/server/metrics", "GET", Above),
+        on("/api/v1/server/memory", "GET", Above),
+        on("/api/v1/server/ready", "GET", Open),
+        on("/api/v1/datasets/{ds}/ready", "GET", Plain),
+        on("/api/v1/server/health/primary", "GET", Open),
+        on("/api/v1/server/health/replica", "GET", Open),
+        on("/api/v1/server/health/read", "GET", Open),
+        on("/api/v1/datasets/{ds}/replication", "GET", Whole),
+        on("/api/v1/datasets/{ds}/replication/commits", "GET", Whole),
+        on("/api/v1/datasets/{ds}/replication/captures", "POST", Whole),
         on(
-            "/$/replication/{ds}/captures/{id}/files/{*path}",
+            "/api/v1/datasets/{ds}/replication/captures/{id}",
+            "GET DELETE",
+            Whole,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}",
             "GET",
             Whole,
         ),
-        on("/$/replication/{ds}/settings", "GET", Whole),
-        on("/$/replication/{ds}/promote", "POST", Above),
-        on("/$/replication/{ds}/demote", "POST", Above),
-        on("/$/replication/{ds}/follow", "POST", Above),
-        on("/$/replication/{ds}/pause", "POST", Above),
-        on("/$/replication/{ds}/resume", "POST", Above),
-        on("/$/replication/{ds}/reseed", "POST", Above),
+        on("/api/v1/datasets/{ds}/replication/promote", "POST", Above),
+        on("/api/v1/datasets/{ds}/replication/demote", "POST", Above),
+        on("/api/v1/datasets/{ds}/replication/follow", "POST", Above),
+        on("/api/v1/datasets/{ds}/replication/pause", "POST", Above),
+        on("/api/v1/datasets/{ds}/replication/resume", "POST", Above),
+        on("/api/v1/datasets/{ds}/replication/reseed", "POST", Above),
         on("/$/datasets", "GET", Open),
+        on("/api/v1/datasets", "GET", Open),
         on("/$/datasets", "POST", Above),
+        on("/api/v1/datasets", "POST", Above),
         on("/$/datasets/{ds}", "GET", Plain),
+        on("/api/v1/datasets/{ds}", "GET", Plain),
         on("/$/datasets/{ds}", "POST DELETE", Above),
-        on("/$/datasets/{ds}/clone", "POST", Above),
-        on("/$/export/{ds}", "GET", Above),
-        on("/$/datasets/{ds}/rename", "POST", Above),
+        on("/api/v1/datasets/{ds}", "DELETE", Above),
+        on("/api/v1/datasets/{ds}/clone", "POST", Above),
+        on("/api/v1/datasets/{ds}/archive", "GET", Above),
+        on("/api/v1/datasets/{ds}", "PATCH", Above),
         on("/$/stats/{ds}", "GET POST", Whole),
+        on("/api/v1/datasets/{ds}/stats", "GET", Whole),
         on("/$/stats", "GET POST", Open),
+        on("/api/v1/server/stats", "GET", Open),
         on("/$/backups-list", "GET POST", Open),
+        on("/api/v1/server/dumps", "GET", Open),
         on("/$/validate/query", "GET POST", Open).get(["/$/validate/query?query=ASK%7B%7D"]),
+        on("/api/v1/tools/validate/query", "GET POST", Open)
+            .get(["/api/v1/tools/validate/query?query=ASK%7B%7D"]),
         on("/$/validate/update", "GET POST", Open).get(["/$/validate/update?update=CLEAR%20ALL"]),
+        on("/api/v1/tools/validate/update", "GET POST", Open)
+            .get(["/api/v1/tools/validate/update?update=CLEAR%20ALL"]),
         on("/$/validate/iri", "GET POST", Open).get(["/$/validate/iri?iri=urn:x"]),
+        on("/api/v1/tools/validate/iri", "GET POST", Open)
+            .get(["/api/v1/tools/validate/iri?iri=urn:x"]),
         on("/$/validate/data", "GET POST", Open)
             .get(["/$/validate/data?data=%3Curn:a%3E%20%3Curn:b%3E%201%20."]),
+        on("/api/v1/tools/validate/data", "GET POST", Open)
+            .get(["/api/v1/tools/validate/data?data=%3Curn:a%3E%20%3Curn:b%3E%201%20."]),
         on("/$/validate/langtag", "GET POST", Open).get(["/$/validate/langtag?lang=en"]),
-        on("/$/schema/{ds}", "GET", View).get(schema("")),
-        on("/$/schema/{ds}/classes", "GET", View).get(schema("/classes")),
-        on("/$/schema/{ds}/predicates", "GET", View).get(schema("/predicates")),
-        on("/$/schema/{ds}/shapes", "GET", View).get(schema("/shapes")),
-        on("/$/schema/{ds}/constraints", "GET", Plain).get(schema("/constraints")),
-        on("/$/schema/{ds}/profiles", "GET", View).get(schema("/profiles")),
-        on("/$/schema/{ds}/diff", "GET", View)
-            .get(["", "&graph=union"].map(|g| format!("/$/schema/canary/diff?from=1{g}"))),
-        on("/$/ontology/{ds}", "GET", Plain).get(ontology("")),
-        on("/$/ontology/{ds}/axioms", "GET", View).get(ontology("/axioms")),
-        on("/$/ontology/{ds}/axioms", "POST", Write),
-        on("/$/ontology/{ds}/entities", "GET", View).get(ontology("/entities")),
-        on("/$/ontology/{ds}/entity", "GET", Plain)
+        on("/api/v1/tools/validate/langtag", "GET POST", Open)
+            .get(["/api/v1/tools/validate/langtag?lang=en"]),
+        on("/api/v1/datasets/{ds}/schema", "GET", View).get(schema("")),
+        on("/api/v1/datasets/{ds}/schema/classes", "GET", View).get(schema("/classes")),
+        on("/api/v1/datasets/{ds}/schema/predicates", "GET", View).get(schema("/predicates")),
+        on("/api/v1/datasets/{ds}/schema/shapes", "GET", View).get(schema("/shapes")),
+        on("/api/v1/datasets/{ds}/schema/constraints", "GET", Plain).get(schema("/constraints")),
+        on("/api/v1/datasets/{ds}/schema/profiles", "GET", View).get(schema("/profiles")),
+        on("/api/v1/datasets/{ds}/schema/diff", "GET", View).get(
+            ["", "&graph=union"].map(|g| format!("/api/v1/datasets/canary/schema/diff?from=1{g}")),
+        ),
+        on("/api/v1/datasets/{ds}/ontology", "GET", Plain).get(ontology("")),
+        on("/api/v1/datasets/{ds}/ontology/axioms", "GET", View).get(ontology("/axioms")),
+        on("/api/v1/datasets/{ds}/ontology/axioms", "POST", Write),
+        on("/api/v1/datasets/{ds}/ontology/entities", "GET", View).get(ontology("/entities")),
+        on("/api/v1/datasets/{ds}/ontology/entity", "GET", Plain)
             .get(ontology(&format!("/entity?iri={doc}")))
             .get(ontology(&format!("/entity?iri={doc1}"))),
-        on("/$/ontology/{ds}/entity", "DELETE", Write),
-        on("/$/ontology/{ds}/check", "POST", View).ontology("check", json!({})),
-        on("/$/ontology/{ds}/classify", "POST", Plain).ontology("classify", json!({})),
-        on("/$/ontology/{ds}/guards", "POST", View).ontology("guards", json!({})),
-        on("/$/ontology/{ds}/module", "POST", Plain).ontology("module", json!({"seed": [DOC]})),
-        on("/$/ontology/{ds}/parse", "POST", Plain)
+        on("/api/v1/datasets/{ds}/ontology/entity", "DELETE", Write),
+        on("/api/v1/datasets/{ds}/ontology/check", "POST", View).ontology("check", json!({})),
+        on("/api/v1/datasets/{ds}/ontology/classify", "POST", Plain)
+            .ontology("classify", json!({})),
+        on("/api/v1/datasets/{ds}/ontology/guards", "POST", View).ontology("guards", json!({})),
+        on("/api/v1/datasets/{ds}/ontology/module", "POST", Plain)
+            .ontology("module", json!({"seed": [DOC]})),
+        on("/api/v1/datasets/{ds}/ontology/parse", "POST", Plain)
             .ontology(
                 "parse",
                 json!({"text": "Doc and Report", "as": "classExpression"}),
@@ -386,221 +417,529 @@ pub(super) fn matrix() -> Vec<Row> {
                 "parse",
                 json!({"text": "'fox ZQGRAPHA class'", "as": "classExpression"}),
             ),
-        on("/$/ontology/{ds}/dl-query", "POST", Plain)
+        on("/api/v1/datasets/{ds}/ontology/dl-query", "POST", Plain)
             .ontology("dl-query", json!({"expression": format!("<{DOC}>")})),
-        on("/$/ontology/{ds}/diff", "GET", View).get(ontology("/diff?from=1")),
-        on("/$/ontology/{ds}/iri-policy", "GET", Plain).get(ontology("/iri-policy")),
-        on("/$/ontology/{ds}/search", "GET", View).get(ontology("/search?q=fox")),
-        on("/$/ontology/{ds}/hierarchy", "GET", Plain)
+        on("/api/v1/datasets/{ds}/ontology/diff", "GET", View).get(ontology("/diff?from=1")),
+        on("/api/v1/datasets/{ds}/ontology/iri-policy", "GET", Plain).get(ontology("/iri-policy")),
+        on("/api/v1/datasets/{ds}/ontology/search", "GET", View).get(ontology("/search?q=fox")),
+        on("/api/v1/datasets/{ds}/ontology/hierarchy", "GET", Plain)
             .get(ontology("/hierarchy"))
             .get(ontology(&format!("/hierarchy?iri={doc}")))
             .get(ontology(&format!("/hierarchy?about={doc}"))),
-        on("/$/ontology/{ds}/individuals", "GET", View)
+        on("/api/v1/datasets/{ds}/ontology/individuals", "GET", View)
             .get(ontology("/individuals"))
             .get(ontology(&format!("/individuals?class={doc}"))),
-        on("/$/ontology/{ds}/classification", "GET", Plain).get(ontology("/classification")),
-        on("/$/ontology/{ds}/term", "GET", View)
+        on(
+            "/api/v1/datasets/{ds}/ontology/classification",
+            "GET",
+            Plain,
+        )
+        .get(ontology("/classification")),
+        on("/api/v1/datasets/{ds}/ontology/term", "GET", View)
             .get(ontology(&format!("/term?iri={doc}")))
             .get(ontology(&format!("/term?iri={doc1}"))),
-        on("/$/ontology/{ds}/auto", "GET", Plain).get(ontology("/auto")),
-        on("/$/ontology/{ds}/auto", "PUT DELETE", Above),
-        on("/$/ontology/{ds}/imports", "GET", Plain).get(ontology("/imports")),
-        on("/$/ontology/{ds}/imports", "PATCH", Above),
-        on("/$/ontology/{ds}/imports/catalog", "POST", Above),
-        on("/$/ontology/{ds}/imports/fetch", "POST", Above),
-        on("/$/ontology/{ds}/patterns/preview", "POST", Unmet),
-        on("/$/ontology/{ds}/patterns/apply", "POST", Write),
-        on("/$/ontology/{ds}/coedit/presence", "GET", Plain)
-            .get([format!("/$/ontology/canary/coedit/presence?entity={doc}")]),
-        on("/$/ontology/{ds}/coedit/presence", "POST DELETE", Unmet),
-        on("/$/ontology/{ds}/coedit/stream", "GET", Plain)
-            .get([format!("/$/ontology/canary/coedit/stream?entity={doc}")]),
-        on("/$/graph/{ds}/groups", "POST", View)
-            .over_graphs("/$/graph/canary/groups", by_friend)
-            .over_graphs("/$/graph/canary/groups", by_members),
-        on("/$/graph/{ds}/facets", "POST", View).over_graphs("/$/graph/canary/facets", facets),
-        on("/$/forms/{ds}", "GET", Plain).get([
-            format!("/$/forms/canary?focus={doc1}"),
-            format!("/$/forms/canary?class={doc}"),
+        on("/api/v1/datasets/{ds}/ontology/imports", "GET", Plain).get(ontology("/imports")),
+        on("/api/v1/datasets/{ds}/ontology/imports", "PATCH", Above),
+        on(
+            "/api/v1/datasets/{ds}/ontology/imports/catalog",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ontology/imports/fetch",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ontology/patterns/preview",
+            "POST",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ontology/patterns/apply",
+            "POST",
+            Write,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ontology/coedit/presence",
+            "GET",
+            Plain,
+        )
+        .get([format!(
+            "/api/v1/datasets/canary/ontology/coedit/presence?entity={doc}"
+        )]),
+        on(
+            "/api/v1/datasets/{ds}/ontology/coedit/presence",
+            "POST DELETE",
+            Unmet,
+        ),
+        on("/api/v1/datasets/{ds}/ontology/coedit/stream", "GET", Plain).get([format!(
+            "/api/v1/datasets/canary/ontology/coedit/stream?entity={doc}"
+        )]),
+        on("/api/v1/datasets/{ds}/graph/groups", "POST", View)
+            .over_graphs("/api/v1/datasets/canary/graph/groups", by_friend)
+            .over_graphs("/api/v1/datasets/canary/graph/groups", by_members),
+        on("/api/v1/datasets/{ds}/graph/facets", "POST", View)
+            .over_graphs("/api/v1/datasets/canary/graph/facets", facets),
+        on("/api/v1/datasets/{ds}/forms", "GET", Plain).get([
+            format!("/api/v1/datasets/canary/forms?focus={doc1}"),
+            format!("/api/v1/datasets/canary/forms?class={doc}"),
         ]),
-        on("/$/forms/{ds}/check", "POST", Unmet),
-        on("/$/forms/{ds}/save", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/forms/check", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/forms/save", "POST", Unmet),
         on("/$/compact/{ds}", "POST", Above),
+        on("/api/v1/datasets/{ds}/compact", "POST", Above),
         on("/$/backup/{ds}", "POST", Above),
-        on("/$/reason/{ds}", "GET", Whole),
-        on("/$/reason/{ds}", "POST DELETE", Above),
-        on("/$/reason/{ds}/auto", "PUT DELETE", Above),
-        on("/$/reason/{ds}/query", "GET", Whole),
-        on("/$/reason/{ds}/query", "PUT DELETE", Above),
-        on("/$/reason/{ds}/diagnostics", "GET", Whole),
-        on("/$/reason/{ds}/explain", "POST", View)
-            .json("/$/reason/canary/explain", explained("materialized"))
-            .json("/$/reason/canary/explain", explained("demand")),
-        on("/$/reason/{ds}/diff", "GET", View).get(["/$/reason/canary/diff?from=1"]),
-        on("/$/reason/{ds}/justify", "POST", Plain)
+        on("/$/backups/{ds}", "POST", Above),
+        on("/api/v1/datasets/{ds}/dumps", "POST", Above),
+        on("/api/v1/datasets/{ds}/reasoning", "GET", Whole),
+        on("/api/v1/datasets/{ds}/reasoning", "POST DELETE", Above),
+        on("/api/v1/datasets/{ds}/reasoning/diagnostics", "GET", Whole),
+        on("/api/v1/datasets/{ds}/reasoning/explain", "POST", View)
             .json(
-                "/$/reason/canary/justify",
+                "/api/v1/datasets/canary/reasoning/explain",
+                explained("materialized"),
+            )
+            .json(
+                "/api/v1/datasets/canary/reasoning/explain",
+                explained("demand"),
+            ),
+        on("/api/v1/datasets/{ds}/reasoning/diff", "GET", View)
+            .get(["/api/v1/datasets/canary/reasoning/diff?from=1"]),
+        on("/api/v1/datasets/{ds}/reasoning/justify", "POST", Plain)
+            .json(
+                "/api/v1/datasets/canary/reasoning/justify",
                 json!({"class": DOC, "profile": "owl-rl"}),
             )
             .json(
-                "/$/reason/canary/justify",
+                "/api/v1/datasets/canary/reasoning/justify",
                 json!({"classes": "all", "profile": "owl-rl"}),
             ),
-        on("/$/running", "GET", Open),
-        on("/$/running/{id}", "GET DELETE", Unmet),
+        on("/api/v1/server/queries", "GET", Open),
+        on("/api/v1/server/queries/{id}", "GET DELETE", Unmet),
         on("/$/tasks", "GET", Open),
-        on("/$/tasks/{id}", "GET DELETE", Unmet),
-        on("/$/prefixes/{ds}", "GET", Plain),
-        on("/$/cache/clear/{ds}", "POST", Above),
-        on("/$/text/{ds}", "GET", Whole),
-        on("/$/text/{ds}", "PUT DELETE", Above),
-        on("/$/text/{ds}/rebuild", "POST", Above),
-        on("/$/geo/{ds}", "GET", Whole),
-        on("/$/geo/{ds}", "PUT DELETE", Above),
-        on("/$/geo/{ds}/rebuild", "POST", Above),
-        on("/$/geo/convert", "POST", Open),
-        on("/$/evidence/{ds}/settings", "GET", Above),
-        on("/$/evidence/{ds}/detach", "POST", Above),
-        on("/$/evidence/{ds}/identities/rebuild", "POST", Above),
-        on("/$/evidence/{ds}/reauthenticate", "POST", Above),
-        on("/$/evidence/{ds}/projections/reconcile", "POST", Above),
-        on("/$/evidence/{ds}/holds", "GET POST", Above),
-        on("/$/evidence/{ds}/holds/{id}", "DELETE", Above),
-        on("/$/jobs/{ds}/settings", "GET PUT", Above),
-        on("/$/jobs/{ds}", "GET", Plain),
-        on("/$/jobs/{ds}", "POST", Write),
-        on("/$/jobs/{ds}/claim", "POST", Write),
-        on("/$/jobs/{ds}/recover", "POST", Above),
-        on("/$/jobs/{ds}/deliveries", "GET", Above),
-        on("/$/jobs/{ds}/deliveries/{id}", "POST", Above),
-        on("/$/jobs/{ds}/recurring", "GET", Above),
-        on("/$/jobs/{ds}/recurring/{name}", "PUT POST DELETE", Above),
-        on("/$/jobs/{ds}/{id}", "GET", Unmet),
-        on("/$/jobs/{ds}/{id}/renew", "POST", Write),
-        on("/$/jobs/{ds}/{id}/publish", "POST", Write),
-        on("/$/jobs/{ds}/{id}/fail", "POST", Write),
-        on("/$/jobs/{ds}/{id}/cancel", "POST", Write),
-        on("/$/jobs/{ds}/{id}/retry", "POST", Write),
-        on("/$/git-sync/{ds}/config", "GET PUT", Above),
-        on("/$/git-sync/{ds}/remotes/{remote}/sync", "POST", Write),
-        on("/$/git-sync/{ds}/remotes/{remote}/runs/{id}", "GET", Unmet),
-        on("/$/git-sync/{ds}/webhook/{remote}", "POST", Unmet),
-        on("/$/queries/{ds}", "GET", Plain),
-        on("/$/queries/{ds}/suggestions", "GET DELETE", Above),
-        on("/$/queries/{ds}/suggestions", "POST", Unmet),
-        on("/$/memory/{ds}", "GET", Plain),
-        on("/$/memory/{ds}/inbox", "GET", Elsewhere),
-        on("/$/memory/{ds}/review/{name}", "GET", Elsewhere),
-        on("/$/memory/{ds}/promote", "POST", Elsewhere),
-        on("/$/memory/{ds}/reject", "POST", Elsewhere),
-        on("/$/memory/{ds}/relink", "POST", Elsewhere),
-        on("/$/memory/{ds}/edit", "POST", Elsewhere),
-        on("/$/memory/{ds}/consolidate", "POST", Elsewhere),
-        on("/$/memory/{ds}/retention", "POST", Elsewhere),
-        on("/$/memory/{ds}/maintenance", "GET", Elsewhere),
-        on("/$/ingest/{ds}/profiles", "GET", Elsewhere),
+        on("/api/v1/server/tasks", "GET", Open),
+        on("/$/tasks/{id}", "GET", Unmet),
+        on("/api/v1/server/tasks/{id}", "GET", Unmet),
+        on("/api/v1/server/tasks/{id}/cancel", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/cache/evictions", "POST", Above),
+        on("/api/v1/datasets/{ds}/indexes/text", "GET", Whole),
+        on("/api/v1/datasets/{ds}/indexes/text", "PUT DELETE", Above),
+        on("/api/v1/datasets/{ds}/indexes/text/rebuild", "POST", Above),
+        on("/api/v1/datasets/{ds}/indexes/geo", "GET", Whole),
+        on("/api/v1/datasets/{ds}/indexes/geo", "PUT DELETE", Above),
+        on("/api/v1/datasets/{ds}/indexes/geo/rebuild", "POST", Above),
+        on("/api/v1/tools/geo/convert", "POST", Open),
+        on("/api/v1/datasets/{ds}/evidence/detach", "POST", Above),
         on(
-            "/$/ingest/{ds}/profiles/{name}",
+            "/api/v1/datasets/{ds}/evidence/identities/rebuild",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/evidence/reauthenticate",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/evidence/projections/reconcile",
+            "POST",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/evidence/holds", "GET POST", Above),
+        on("/api/v1/datasets/{ds}/evidence/holds/{id}", "DELETE", Above),
+        on("/api/v1/datasets/{ds}/jobs", "GET", Plain),
+        on("/api/v1/datasets/{ds}/jobs", "POST", Write),
+        on("/api/v1/datasets/{ds}/jobs/claim", "POST", Write),
+        on("/api/v1/datasets/{ds}/jobs/recover", "POST", Above),
+        on("/api/v1/datasets/{ds}/jobs/deliveries", "GET", Above),
+        on("/api/v1/datasets/{ds}/jobs/deliveries/{id}", "POST", Above),
+        on("/api/v1/datasets/{ds}/jobs/recurring", "GET", Above),
+        on(
+            "/api/v1/datasets/{ds}/jobs/recurring/{name}",
+            "PUT POST DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/jobs/{id}", "GET", Unmet),
+        on("/api/v1/datasets/{ds}/jobs/{id}/renew", "POST", Write),
+        on("/api/v1/datasets/{ds}/jobs/{id}/publish", "POST", Write),
+        on("/api/v1/datasets/{ds}/jobs/{id}/fail", "POST", Write),
+        on("/api/v1/datasets/{ds}/jobs/{id}/cancel", "POST", Write),
+        on("/api/v1/datasets/{ds}/jobs/{id}/retry", "POST", Write),
+        on(
+            "/api/v1/datasets/{ds}/git-sync/remotes/{remote}/sync",
+            "POST",
+            Write,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/git-sync/remotes/{remote}/runs/{id}",
+            "GET",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/git-sync/webhook/{remote}",
+            "POST",
+            Unmet,
+        ),
+        on("/api/v1/datasets/{ds}/stored-queries", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/query-suggestions",
+            "GET DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/query-suggestions", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/memory/inbox", "GET", Elsewhere),
+        on(
+            "/api/v1/datasets/{ds}/memory/review/{name}",
+            "GET",
+            Elsewhere,
+        ),
+        on("/api/v1/datasets/{ds}/memory/promote", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/reject", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/relink", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/edit", "POST", Elsewhere),
+        on(
+            "/api/v1/datasets/{ds}/memory/consolidate",
+            "POST",
+            Elsewhere,
+        ),
+        on("/api/v1/datasets/{ds}/memory/retention", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/maintenance", "GET", Elsewhere),
+        on(
+            "/api/v1/datasets/{ds}/ai/ingestions/profiles",
+            "GET",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/ingestions/profiles/{name}",
             "GET PUT DELETE",
             Elsewhere,
         ),
-        on("/$/ingest/{ds}", "GET POST", Elsewhere),
-        on("/$/ingest/{ds}/{task}", "GET DELETE", Elsewhere),
-        on("/$/ingest/{ds}/{task}/confirm", "POST", Elsewhere),
-        on("/$/ingest/{ds}/{task}/approve", "POST", Elsewhere),
-        on("/$/assistant/{ds}", "GET", Plain),
-        on("/$/graphrag/{ds}", "GET", Elsewhere),
-        on("/$/graphrag/{ds}/build", "POST", Elsewhere),
-        on("/$/graphrag/{ds}/refresh", "POST", Elsewhere),
-        on("/$/graphrag/{ds}/confirm", "POST", Elsewhere),
-        on("/$/graphrag/{ds}/communities", "GET", Elsewhere),
-        on("/$/graphrag/{ds}/community", "GET", Elsewhere),
-        on("/$/graphrag/{ds}/memberships", "POST", Elsewhere),
-        on("/$/graphrag/{ds}/review", "POST", Elsewhere),
-        on("/$/graphrag/{ds}/migrate", "POST", Elsewhere),
-        on("/$/settings", "GET", Above),
-        on("/$/settings/{ds}", "GET", Plain),
-        on("/$/settings/{ds}/history", "GET", Above),
-        on("/$/settings/{ds}/{kind}", "GET", Plain)
-            .get(["/$/settings/canary/prefixes", "/$/settings/canary/memory"]),
-        on("/$/settings/{ds}/{kind}", "PUT PATCH DELETE", Above),
-        on("/$/server/settings/{kind}", "GET PUT PATCH DELETE", Above),
-        on("/$/server/secrets", "GET", Above),
-        on("/$/server/secrets/rotate", "POST PUT DELETE", Above),
-        on("/$/server/secrets/{name}", "PUT DELETE", Above),
-        on("/$/notifications", "GET", Above),
-        on("/$/notifications/test/{channel}", "POST", Above),
-        on("/$/watches", "GET POST", Plain)
+        on("/api/v1/datasets/{ds}/ai/ingestions", "GET POST", Elsewhere),
+        on(
+            "/api/v1/datasets/{ds}/ai/ingestions/{task}",
+            "GET DELETE",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/ingestions/{task}/confirm",
+            "POST",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/ingestions/{task}/approve",
+            "POST",
+            Elsewhere,
+        ),
+        on("/api/v1/datasets/{ds}/ai/graphrag", "GET", Elsewhere),
+        on("/api/v1/datasets/{ds}/ai/graphrag/build", "POST", Elsewhere),
+        on(
+            "/api/v1/datasets/{ds}/ai/graphrag/refresh",
+            "POST",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/graphrag/confirm",
+            "POST",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/graphrag/communities",
+            "GET",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/graphrag/community",
+            "GET",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/graphrag/memberships",
+            "POST",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/graphrag/review",
+            "POST",
+            Elsewhere,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/ai/graphrag/migrate",
+            "POST",
+            Elsewhere,
+        ),
+        on("/api/v1/server/settings", "GET", Above),
+        on("/api/v1/datasets/{ds}/settings", "GET", Plain),
+        on("/api/v1/datasets/{ds}/settings/history", "GET", Above),
+        on(
+            "/api/v1/datasets/{ds}/settings/aggregate-errors",
+            "GET",
+            Plain,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/settings/aggregate-errors",
+            "PUT DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/assistant", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/assistant",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/backup", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/backup",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/compaction", "GET", Whole),
+        on(
+            "/api/v1/datasets/{ds}/settings/compaction",
+            "PUT DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/cypher", "GET", Plain),
+        on("/api/v1/datasets/{ds}/settings/cypher", "PUT", Above),
+        on("/api/v1/datasets/{ds}/settings/describe", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/describe",
+            "PUT DELETE",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/settings/evidence",
+            "GET PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/forms", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/forms",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/gate", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/gate",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/git-sync", "GET PUT", Above),
+        on("/api/v1/datasets/{ds}/settings/graphrag", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/graphrag",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/index", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/index",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/ingest", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/ingest",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/jobs", "GET PUT", Above),
+        on("/api/v1/datasets/{ds}/settings/memory", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/memory",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/ontology-auto", "GET", Plain).get(
+            ["", "?graph=urn:public:graph", "?graph=urn:secret:graph"]
+                .map(|q| format!("/api/v1/datasets/canary/settings/ontology-auto{q}")),
+        ),
+        on(
+            "/api/v1/datasets/{ds}/settings/ontology-auto",
+            "PUT DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/paths", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/paths",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/prefixes", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/prefixes",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/quota", "GET", Whole),
+        on("/api/v1/datasets/{ds}/settings/quota", "PUT DELETE", Above),
+        on("/api/v1/datasets/{ds}/settings/rdfs", "GET", Whole),
+        on("/api/v1/datasets/{ds}/settings/rdfs", "PUT DELETE", Above),
+        on(
+            "/api/v1/datasets/{ds}/settings/reason-auto",
+            "PUT DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/reason-query", "GET", Whole),
+        on(
+            "/api/v1/datasets/{ds}/settings/reason-query",
+            "PUT DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/replication", "GET", Whole),
+        on("/api/v1/datasets/{ds}/settings/retention", "GET", Whole),
+        on("/api/v1/datasets/{ds}/settings/retention", "PUT", Above),
+        on(
+            "/api/v1/datasets/{ds}/settings/service-cache",
+            "GET PUT DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/temporal", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/temporal",
+            "PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/settings/validation", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/settings/validation",
+            "PUT DELETE",
+            Above,
+        ),
+        on(
+            "/api/v1/server/settings/{kind}",
+            "GET PUT PATCH DELETE",
+            Above,
+        ),
+        on("/api/v1/server/secrets", "GET", Above),
+        on("/api/v1/server/secrets/rotate", "POST PUT DELETE", Above),
+        on("/api/v1/server/secrets/{name}", "PUT DELETE", Above),
+        on("/api/v1/server/notifications", "GET", Above),
+        on("/api/v1/server/notifications/test/{channel}", "POST", Above),
+        on("/api/v1/server/watches", "GET POST", Plain)
             .json(
-                "/$/watches",
+                "/api/v1/server/watches",
                 json!({"dataset": "canary", "graph": PUBLIC, "entity": DOC}),
             )
             .json(
-                "/$/watches",
+                "/api/v1/server/watches",
                 json!({"dataset": "canary", "graph": SECRET, "entity": DOC}),
             ),
-        on("/$/watches/{id}", "DELETE", Unmet),
-        on("/$/watches/{id}/matches", "GET", Unmet),
-        on("/$/watches/{id}/seen", "POST", Unmet),
-        on("/$/resources", "GET", View).get(["/$/resources", "/$/resources?format=turtle"]),
-        on("/$/resources", "POST", Open),
-        on("/$/resources/{id}", "GET", View)
-            .get(CATALOG.map(|r| format!("/$/resources/{r}")))
-            .get(CATALOG.map(|r| format!("/$/resources/{r}?format=turtle"))),
-        on("/$/resources/{id}", "PUT DELETE", Unmet),
-        on("/$/resources/{id}/versions", "POST", Unmet),
-        on("/$/resources/{id}/versions/{version}", "DELETE", Unmet),
-        on("/$/resources/{id}/acceptance", "POST DELETE", Unmet),
-        on("/$/resources/{id}/license", "GET", View)
-            .get(CATALOG.map(|r| format!("/$/resources/{r}/license"))),
-        on("/$/resources/{id}/notice", "GET", View)
-            .get(CATALOG.map(|r| format!("/$/resources/{r}/notice"))),
-        on("/$/resources/{id}/header", "GET", View)
-            .get(CATALOG.map(|r| format!("/$/resources/{r}/header"))),
-        on("/$/resources/{id}/recipes", "GET", Plain)
-            .get(CATALOG.map(|r| format!("/$/resources/{r}/recipes"))),
-        on("/$/resources/{id}/install/{ds}", "POST", Above),
-        on("/$/source-grants", "GET PUT", Above),
-        on("/$/resources/{id}/usage", "GET", Plain)
-            .get(CATALOG.map(|r| format!("/$/resources/{r}/usage"))),
-        on("/$/resources/{id}/check", "POST", Unmet),
-        on("/$/resources/{id}/schedule", "GET PUT", Unmet),
-        on("/$/resources/{id}/versions/{version}/fetch", "POST", Unmet),
-        on("/$/resources/{id}/versions/{version}/mirror", "POST", Unmet),
-        on("/$/resources/{id}/versions/{version}/retire", "POST", Unmet),
-        on("/$/sources", "GET", Plain),
-        on("/$/sources/storage", "GET", Above),
-        on("/$/sources/plan", "POST", Unmet),
-        on("/$/sources/harvest", "POST", Above),
-        on("/$/sources/{ds}/load", "POST", Write),
-        on("/$/sources/{ds}/manifests/{commit}", "GET", Above),
-        on("/$/sources/{ds}/manifests/{commit}/reload", "POST", Above),
-        on("/$/resources/{id}/versions/{version}/recipe", "GET", Unmet),
+        on("/api/v1/server/watches/{id}", "DELETE", Unmet),
+        on("/api/v1/server/watches/{id}/matches", "GET", Unmet),
+        on("/api/v1/server/watches/{id}/seen", "POST", Unmet),
+        on("/api/v1/server/catalog/resources", "GET", View).get([
+            "/api/v1/server/catalog/resources",
+            "/api/v1/server/catalog/resources?format=turtle",
+        ]),
+        on("/api/v1/server/catalog/resources", "POST", Open),
+        on("/api/v1/server/catalog/resources/{id}", "GET", View)
+            .get(CATALOG.map(|r| format!("/api/v1/server/catalog/resources/{r}")))
+            .get(CATALOG.map(|r| format!("/api/v1/server/catalog/resources/{r}?format=turtle"))),
+        on("/api/v1/server/catalog/resources/{id}", "PUT DELETE", Unmet),
         on(
-            "/$/resources/{id}/versions/{version}/lock",
+            "/api/v1/server/catalog/resources/{id}/versions",
+            "POST",
+            Unmet,
+        ),
+        on(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}",
+            "DELETE",
+            Unmet,
+        ),
+        on(
+            "/api/v1/server/catalog/resources/{id}/acceptance",
+            "POST DELETE",
+            Unmet,
+        ),
+        on("/api/v1/server/catalog/resources/{id}/license", "GET", View)
+            .get(CATALOG.map(|r| format!("/api/v1/server/catalog/resources/{r}/license"))),
+        on("/api/v1/server/catalog/resources/{id}/notice", "GET", View)
+            .get(CATALOG.map(|r| format!("/api/v1/server/catalog/resources/{r}/notice"))),
+        on("/api/v1/server/catalog/resources/{id}/header", "GET", View)
+            .get(CATALOG.map(|r| format!("/api/v1/server/catalog/resources/{r}/header"))),
+        on(
+            "/api/v1/server/catalog/resources/{id}/recipes",
+            "GET",
+            Plain,
+        )
+        .get(CATALOG.map(|r| format!("/api/v1/server/catalog/resources/{r}/recipes"))),
+        on(
+            "/api/v1/datasets/{ds}/catalog/resources/{id}/install",
+            "POST",
+            Above,
+        ),
+        on("/api/v1/server/catalog/grants", "GET PUT", Above),
+        on("/api/v1/server/catalog/resources/{id}/usage", "GET", Plain)
+            .get(CATALOG.map(|r| format!("/api/v1/server/catalog/resources/{r}/usage"))),
+        on("/api/v1/server/catalog/resources/{id}/check", "POST", Unmet),
+        on(
+            "/api/v1/server/catalog/resources/{id}/schedule",
+            "GET PUT",
+            Unmet,
+        ),
+        on(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/fetch",
+            "POST",
+            Unmet,
+        ),
+        on(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/mirror",
+            "POST",
+            Unmet,
+        ),
+        on(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/retire",
+            "POST",
+            Unmet,
+        ),
+        on("/api/v1/server/catalog/sources", "GET", Plain),
+        on("/api/v1/server/catalog/sources/storage", "GET", Above),
+        on("/api/v1/server/catalog/sources/plan", "POST", Unmet),
+        on("/api/v1/server/catalog/sources/harvest", "POST", Above),
+        on("/api/v1/datasets/{ds}/catalog/load", "POST", Write),
+        on(
+            "/api/v1/datasets/{ds}/catalog/manifests/{commit}",
+            "GET",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/catalog/manifests/{commit}/reload",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/recipe",
+            "GET",
+            Unmet,
+        ),
+        on(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/lock",
             "GET POST",
             Unmet,
         ),
         on(
-            "/$/resources/{id}/versions/{version}/bundle/{ds}",
+            "/api/v1/datasets/{ds}/catalog/resources/{id}/versions/{version}/bundle",
             "POST",
             Write,
         ),
         on(
-            "/$/resources/{id}/versions/{version}/lock/propose/{ds}",
+            "/api/v1/datasets/{ds}/catalog/resources/{id}/versions/{version}/lock/propose",
             "POST",
             Write,
         ),
-        on("/$/resources/{id}/mint/{ds}", "POST", Above),
-        on("/$/ld", "GET", Plain).get([format!("/$/ld?iri={doc}")]),
-        on("/$/ld/doc", "GET", View).get([
-            format!("/$/ld/doc?iri={doc}"),
-            format!("/$/ld/doc?iri={doc1}"),
-        ]),
-        on("/$/ld/search", "GET", Open).get(["/$/ld/search?q=fox"]),
-        on("/$/ld/resources/{id}/doc", "GET", View)
-            .get(CATALOG.map(|r| format!("/$/ld/resources/{r}/doc"))),
-        on("/$/ontology/{ds}/doc", "GET", View).get(ontology("/doc")),
+        on(
+            "/api/v1/datasets/{ds}/catalog/resources/{id}/mint",
+            "POST",
+            Above,
+        ),
+        on("/ld", "GET", Plain).get([format!("/ld?iri={doc}")]),
+        on("/ld/doc", "GET", View)
+            .get([format!("/ld/doc?iri={doc}"), format!("/ld/doc?iri={doc1}")]),
+        on("/ld/search", "GET", Open).get(["/ld/search?q=fox"]),
+        on("/ld/resources/{id}/doc", "GET", View)
+            .get(CATALOG.map(|r| format!("/ld/resources/{r}/doc"))),
+        on("/api/v1/datasets/{ds}/ontology/doc", "GET", View).get(ontology("/doc")),
         on("/ols4/api", "GET", Plain),
         on("/ols4/api/search", "GET", View).get(["/ols4/api/search?q=fox"]),
         on("/ols4/api/select", "GET", View).get(["/ols4/api/select?q=fox"]),
@@ -619,171 +958,354 @@ pub(super) fn matrix() -> Vec<Row> {
         )
         .get(["children", "descendants", "parents"].map(|x| format!("{term}/{x}")))
         .get(CATALOG.map(|r| format!("/ols4/api/ontologies/{r}/terms/{ols}/children"))),
-        on("/$/ld/ns/{prefix}", "GET", Unmet).get(["/$/ld/ns/ex", "/$/ld/ns/hid"]),
-        on("/$/ld/ns/{prefix}/", "GET", Unmet),
-        on("/$/ld/ns/{prefix}/{*local}", "GET", Plain).get([
-            "/$/ld/ns/ex/Doc",
-            "/$/ld/ns/ex/doc1",
-            "/$/ld/ns/hid/Doc",
+        on("/ld/ns/{prefix}", "GET", Unmet).get(["/ld/ns/ex", "/ld/ns/hid"]),
+        on("/ld/ns/{prefix}/", "GET", Unmet),
+        on("/ld/ns/{prefix}/{*local}", "GET", Plain).get([
+            "/ld/ns/ex/Doc",
+            "/ld/ns/ex/doc1",
+            "/ld/ns/hid/Doc",
         ]),
-        on("/$/asks/{ds}", "GET DELETE", Plain),
-        on("/$/asks/{ds}/{id}/feedback", "POST", Unmet),
-        on("/$/queries/{ds}/{name}", "GET", Plain).get(["/$/queries/canary/q1"]),
-        on("/$/queries/{ds}/{name}", "PUT DELETE", Unmet),
-        on("/$/queries/{ds}/{name}/versions", "GET", Plain).get(["/$/queries/canary/q1/versions"]),
-        on("/{ds}/queries/{name}", "GET", View).get(["/canary/queries/q1"]),
-        on("/{ds}/queries/{name}", "POST", Unmet),
-        on("/$/mappings/{ds}", "GET", Plain),
-        on("/$/mappings/{ds}/{name}", "GET", Unmet),
-        on("/$/mappings/{ds}/{name}", "PUT DELETE", Above),
-        on("/$/mappings/{ds}/{name}/versions", "GET", Unmet),
-        on("/{ds}/mappings/{name}/run", "POST", Write),
-        on("/$/views/{ds}", "GET", View).publishes(DEFINITION),
-        on("/$/views/{ds}/{name}", "GET", View)
-            .get(["/$/views/canary/v1"])
+        on("/api/v1/datasets/{ds}/ai/asks", "GET DELETE", Plain),
+        on("/api/v1/datasets/{ds}/ai/asks", "POST", MethodElsewhere),
+        on("/api/v1/datasets/{ds}/ai/asks/{id}/feedback", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/stored-queries/{name}", "GET", Plain)
+            .get(["/api/v1/datasets/canary/stored-queries/q1"]),
+        on(
+            "/api/v1/datasets/{ds}/stored-queries/{name}",
+            "PUT DELETE",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/stored-queries/{name}/versions",
+            "GET",
+            Plain,
+        )
+        .get(["/api/v1/datasets/canary/stored-queries/q1/versions"]),
+        on(
+            "/api/v1/datasets/{ds}/stored-queries/{name}/run",
+            "GET",
+            View,
+        )
+        .get(["/api/v1/datasets/canary/stored-queries/q1/run"]),
+        on(
+            "/api/v1/datasets/{ds}/stored-queries/{name}/run",
+            "POST",
+            Unmet,
+        ),
+        on("/api/v1/datasets/{ds}/mappings", "GET", Plain),
+        on("/api/v1/datasets/{ds}/mappings/{name}", "GET", Unmet),
+        on("/api/v1/datasets/{ds}/mappings/{name}", "PUT DELETE", Above),
+        on(
+            "/api/v1/datasets/{ds}/mappings/{name}/versions",
+            "GET",
+            Unmet,
+        ),
+        on("/api/v1/datasets/{ds}/mappings/{name}/run", "POST", Write),
+        on("/api/v1/datasets/{ds}/views", "GET", View).publishes(DEFINITION),
+        on("/api/v1/datasets/{ds}/views/{name}", "GET", View)
+            .get(["/api/v1/datasets/canary/views/v1"])
             .publishes(DEFINITION),
-        on("/$/views/{ds}/{name}", "PUT DELETE", Above),
-        on("/$/views/{ds}/{name}/rebuild", "POST", Above),
-        on("/$/view-graphs/{ds}", "GET", Above),
-        on("/$/view-graphs/{ds}/declassify", "POST", Above),
-        on("/{ds}/live", "GET", View)
-            .get(["/canary/live?view=v1"])
-            .queries("/canary/live", &QUERIES[..2]),
-        on("/{ds}/live/ws", "GET", Unmet),
-        on("/$/algo/{ds}/run", "POST", View).over_graphs("/$/algo/canary/run", wcc),
-        on("/$/algo/{ds}/export", "POST", View).over_graphs("/$/algo/canary/export", projection),
-        on("/$/algo/{ds}/projections", "GET", Plain),
-        on("/$/algo/{ds}/projections/{name}", "GET", Plain).get(["/$/algo/canary/projections/p1"]),
-        on("/$/algo/{ds}/projections/{name}", "PUT DELETE", Above),
-        on("/$/commits/{ds}", "GET", Plain),
-        on("/$/commits/{ds}/timeline", "GET", Plain),
-        on("/$/commits/{ds}/{reference}", "GET", Plain)
-            .get(["2", "3", "4", "head"].map(|c| format!("/$/commits/canary/{c}"))),
-        on("/$/branches/{ds}", "GET", Plain).publishes(DISK_BYTES),
-        on("/$/branches/{ds}", "POST", Unmet),
-        on("/$/branches/{ds}", "PATCH", Above),
-        on("/$/branches/{ds}/{name}", "GET", Plain)
-            .get(["/$/branches/canary/main", "/$/branches/canary/b1"])
+        on("/api/v1/datasets/{ds}/views/{name}", "PUT DELETE", Above),
+        on("/api/v1/datasets/{ds}/views/{name}/rebuild", "POST", Above),
+        on("/api/v1/datasets/{ds}/view-graphs", "GET", Above),
+        on(
+            "/api/v1/datasets/{ds}/view-graphs/declassify",
+            "POST",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/live", "GET", View)
+            .get(["/api/v1/datasets/canary/live?view=v1"])
+            .queries("/api/v1/datasets/canary/live", &QUERIES[..2]),
+        on("/api/v1/datasets/{ds}/live/ws", "GET", Unmet),
+        on("/api/v1/datasets/{ds}/algorithms/runs", "POST", View)
+            .over_graphs("/api/v1/datasets/canary/algorithms/runs", wcc),
+        on("/api/v1/datasets/{ds}/algorithms/export", "POST", View)
+            .over_graphs("/api/v1/datasets/canary/algorithms/export", projection),
+        on("/api/v1/datasets/{ds}/algorithms/projections", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/algorithms/projections/{name}",
+            "GET",
+            Plain,
+        )
+        .get(["/api/v1/datasets/canary/algorithms/projections/p1"]),
+        on(
+            "/api/v1/datasets/{ds}/algorithms/projections/{name}",
+            "PUT DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/commits", "GET", Plain),
+        on("/api/v1/datasets/{ds}/commits/timeline", "GET", Plain),
+        on("/api/v1/datasets/{ds}/commits/{reference}", "GET", Plain)
+            .get(["2", "3", "4", "head"].map(|c| format!("/api/v1/datasets/canary/commits/{c}"))),
+        on("/api/v1/datasets/{ds}/branches", "GET", Plain).publishes(DISK_BYTES),
+        on("/api/v1/datasets/{ds}/branches", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/branches", "PATCH", Above),
+        on("/api/v1/datasets/{ds}/branches/{name}", "GET", Plain)
+            .get([
+                "/api/v1/datasets/canary/branches/main",
+                "/api/v1/datasets/canary/branches/b1",
+            ])
             .publishes(DISK_BYTES),
-        on("/$/branches/{ds}/{name}", "PATCH", Write),
-        on("/$/branches/{ds}/{name}", "DELETE", Above),
-        on("/$/branches/{ds}/{name}/relink", "POST", Above),
-        on("/$/gate/{ds}/{name}", "GET", Whole),
-        on("/$/gate/{ds}/{name}", "PUT", Above),
-        on("/$/gate/{ds}/{name}/runs", "GET", Whole),
-        on("/$/vocabularies/{ds}", "GET", Plain),
-        on("/$/vocabularies/{ds}/{id}", "GET PUT DELETE", Unmet),
-        on("/$/merge-requests/{ds}", "GET", Plain),
-        on("/$/merge-requests/{ds}", "POST", Unmet),
-        on("/$/change-requests/{ds}", "GET", Plain),
-        on("/$/change-requests/{ds}", "POST", Unmet),
-        on("/$/merge-requests/{ds}/{id}", "GET PATCH", Unmet),
-        on("/$/change-requests/{ds}/{id}", "GET PATCH", Unmet),
-        on("/$/merge-requests/{ds}/{id}/reviews", "POST", Unmet),
-        on("/$/change-requests/{ds}/{id}/reviews", "POST", Unmet),
-        on("/$/merge-requests/{ds}/{id}/merge", "POST", Unmet),
-        on("/$/change-requests/{ds}/{id}/merge", "POST", Unmet),
-        on("/$/merge/{ds}", "GET", Whole).get(["/$/merge/canary?source=b1&target=main"]),
-        on("/$/merge/{ds}", "POST", Unmet),
-        on("/$/revert/{ds}", "GET", Whole).get(["/$/revert/canary?commit=4"]),
-        on("/$/revert/{ds}", "POST", Unmet),
-        on("/$/cherry-pick/{ds}", "GET POST", Unmet).get(["/$/cherry-pick/canary?commit=4"]),
-        on("/$/commit-graph/{ds}", "GET", Plain),
-        on("/$/vector/{ds}", "GET", Whole),
-        on("/$/vector/{ds}/{name}", "GET", Whole),
-        on("/$/vector/{ds}/{name}", "PUT DELETE", Above),
-        on("/$/vector/{ds}/{name}/rebuild", "POST", Above),
-        on("/$/vector/{ds}/{name}/reembed", "POST", Above),
-        on("/$/vector/{ds}/{name}/recall", "POST", Whole),
-        on("/$/vector/{ds}/{name}/projection", "GET POST", Unmet),
-        on("/$/vector-projections/{ds}", "GET", Plain),
-        on("/$/snapshots/{ds}", "GET", Plain),
-        on("/$/snapshots/{ds}", "POST", Above),
-        on("/$/snapshots/{ds}/{name}", "GET", Plain).get(["/$/snapshots/canary/s1"]),
-        on("/$/snapshots/{ds}/{name}", "DELETE", Above),
-        on("/$/snapshots/{ds}/{name}/rebase", "POST", Above),
-        on("/$/snapshots/{ds}/{name}/text", "PUT DELETE", Above),
-        on("/$/history/{ds}", "GET", Whole),
-        on("/$/history/{ds}", "PUT", Above),
-        on("/$/validation/{ds}", "GET", Plain),
-        on("/$/validation/{ds}", "PUT DELETE", Above),
-        on("/$/validation/{ds}/timeline", "GET", Whole),
-        on("/$/validation/{ds}/results", "GET POST", Whole),
-        on("/$/validation/{ds}/backfill", "POST", Above),
-        on("/$/validation/{ds}/introduced", "POST", Whole),
-        on("/$/rdfs/{ds}", "GET", Whole),
-        on("/$/rdfs/{ds}", "PUT DELETE", Above),
-        on("/$/service-cache/{ds}", "GET PUT DELETE", Above),
-        on("/$/describe/{ds}", "GET", Plain),
-        on("/$/describe/{ds}", "PUT DELETE", Above),
-        on("/$/aggregate-errors/{ds}", "GET", Plain),
-        on("/$/aggregate-errors/{ds}", "PUT DELETE", Above),
-        on("/$/quota/{ds}", "GET", Whole),
-        on("/$/quota/{ds}", "PUT DELETE", Above),
-        on("/$/compaction/{ds}", "GET", Whole),
-        on("/$/compaction/{ds}", "PUT DELETE", Above),
-        on("/$/tiering/{ds}", "GET", Whole),
-        on("/$/format", "POST", Open),
-        on("/$/lint", "POST", Open),
-        on("/$/mcp", "GET POST PUT DELETE", Elsewhere),
-        on("/$/models", "GET", Above),
-        on("/$/models/{name}/test", "POST", Above),
-        on("/$/models/usage", "GET", Above),
-        on("/$/repositories", "GET", Open),
-        on("/$/repositories", "POST", Above),
-        on("/$/repositories/{repo}", "GET PUT DELETE", Above),
-        on("/$/repositories/{repo}/protected/{backup}", "GET", Above),
+        on("/api/v1/datasets/{ds}/branches/{name}", "PATCH", Write),
+        on("/api/v1/datasets/{ds}/branches/{name}", "DELETE", Above),
         on(
-            "/$/repositories/{repo}/protected/{backup}/check",
+            "/api/v1/datasets/{ds}/branches/{name}/relink",
+            "POST",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/branches/{name}/gate", "GET", Whole),
+        on("/api/v1/datasets/{ds}/branches/{name}/gate", "PUT", Above),
+        on(
+            "/api/v1/datasets/{ds}/branches/{name}/gate/runs",
+            "GET",
+            Whole,
+        ),
+        on("/api/v1/datasets/{ds}/vocabularies", "GET", Plain),
+        on(
+            "/api/v1/datasets/{ds}/vocabularies/{id}",
+            "GET PUT DELETE",
+            Unmet,
+        ),
+        on("/api/v1/datasets/{ds}/merge-requests", "GET", Plain),
+        on("/api/v1/datasets/{ds}/merge-requests", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/change-requests", "GET", Plain),
+        on("/api/v1/datasets/{ds}/change-requests", "POST", Unmet),
+        on(
+            "/api/v1/datasets/{ds}/merge-requests/{id}",
+            "GET PATCH",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/change-requests/{id}",
+            "GET PATCH",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/merge-requests/{id}/reviews",
+            "POST",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/change-requests/{id}/reviews",
+            "POST",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/merge-requests/{id}/merge",
+            "POST",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/change-requests/{id}/merge",
+            "POST",
+            Unmet,
+        ),
+        on("/api/v1/datasets/{ds}/merge", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/revert", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/cherry-pick", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/commit-graph", "GET", Plain),
+        on("/api/v1/datasets/{ds}/indexes/vector", "GET", Whole),
+        on("/api/v1/datasets/{ds}/indexes/vector/{name}", "GET", Whole),
+        on(
+            "/api/v1/datasets/{ds}/indexes/vector/{name}",
+            "PUT DELETE",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/indexes/vector/{name}/rebuild",
             "POST",
             Above,
         ),
         on(
-            "/$/repositories/{repo}/protected/{backup}/restore",
+            "/api/v1/datasets/{ds}/indexes/vector/{name}/reembed",
             "POST",
             Above,
         ),
-        on("/$/repositories/{repo}/test", "POST", Above),
-        on("/$/repositories/{repo}/verify", "POST", Above),
-        on("/$/repositories/{repo}/backups", "GET POST", Above),
-        on("/$/repositories/{repo}/copy", "POST", Above),
-        on("/$/server/backups", "POST", Above),
-        on("/$/repositories/{repo}/gc", "POST", Above),
-        on("/$/repositories/{repo}/locks", "GET", Above),
-        on("/$/repositories/{repo}/locks/{id}", "DELETE", Above),
-        on("/$/backups/{ds}", "GET", Whole),
-        on("/$/backups/{ds}", "POST", Above),
-        on("/$/backups/{ds}/{repo}/{backup}", "GET", Whole),
-        on("/$/backups/{ds}/{repo}/{backup}", "DELETE", Above),
-        on("/$/backups/{ds}/{repo}/{backup}/restore", "POST", Above),
-        on("/$/backups/{ds}/{repo}/{backup}/verify", "POST", Above),
-        on("/$/backup-policies", "GET POST", Above),
-        on("/$/backup-policies/preview", "POST", Above),
-        on("/$/backup-policies/{policy}", "GET PUT DELETE", Above),
-        on("/$/backup-policies/{policy}/run", "POST", Above),
-        on("/$/backup-policies/{policy}/retention", "POST", Above),
-        on("/$/backup-policies/{policy}/runs", "GET", Above),
-        on("/$/auth/config", "GET", Open),
-        on("/$/auth/login", "POST", Open),
-        on("/$/auth/logout", "POST", Open),
-        on("/$/auth/oidc/login", "GET", Unmet),
-        on("/$/auth/oidc/callback", "GET", Unmet),
-        on("/$/auth/oidc/backchannel-logout", "POST", Unmet),
-        on("/$/auth/oidc/frontchannel-logout", "GET", Unmet),
-        on("/$/auth/tokens", "GET POST", Plain),
-        on("/$/auth/tokens", "DELETE", Above),
-        on("/$/auth/tokens/{id}", "DELETE", Unmet),
-        on("/$/auth/device", "POST", Open),
-        on("/$/auth/device/{user_code}", "GET", Above),
-        on("/$/auth/device/{user_code}/approve", "POST", Above),
-        on("/$/auth/device/{user_code}/deny", "POST", Above),
-        on("/$/auth/cli/authorize", "POST", Above),
-        on("/$/auth/token", "POST", Open),
+        on(
+            "/api/v1/datasets/{ds}/indexes/vector/{name}/recall",
+            "POST",
+            Whole,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/indexes/vector/{name}/projection",
+            "GET POST",
+            Unmet,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/indexes/vector-projections",
+            "GET",
+            Plain,
+        ),
+        on("/api/v1/datasets/{ds}/snapshots", "GET", Plain),
+        on("/api/v1/datasets/{ds}/snapshots", "POST", Above),
+        on("/api/v1/datasets/{ds}/snapshots/{name}", "GET", Plain)
+            .get(["/api/v1/datasets/canary/snapshots/s1"]),
+        on("/api/v1/datasets/{ds}/snapshots/{name}", "DELETE", Above),
+        on(
+            "/api/v1/datasets/{ds}/snapshots/{name}/rebase",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/snapshots/{name}/text",
+            "PUT DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/validation/timeline", "GET", Whole),
+        on(
+            "/api/v1/datasets/{ds}/validation/results",
+            "GET POST",
+            Whole,
+        ),
+        on("/api/v1/datasets/{ds}/validation/backfill", "POST", Above),
+        on("/api/v1/datasets/{ds}/validation/introduced", "POST", Whole),
+        on("/api/v1/datasets/{ds}/tiering", "GET", Whole),
+        on("/api/v1/tools/format", "POST", Open),
+        on("/api/v1/tools/lint", "POST", Open),
+        on("/mcp", "GET POST DELETE", Elsewhere),
+        on("/api/v1/server/models", "GET", Above),
+        on("/api/v1/server/models/{name}/test", "POST", Above),
+        on("/api/v1/server/models/usage", "GET", Above),
+        on("/api/v1/server/backups/repositories", "GET", Open),
+        on("/api/v1/server/backups/repositories", "POST", Above),
+        on(
+            "/api/v1/server/backups/repositories/{repo}",
+            "GET PUT DELETE",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}",
+            "GET",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}/check",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}/restore",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/test",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/verify",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/backups",
+            "GET POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/copy",
+            "POST",
+            Above,
+        ),
+        on("/api/v1/server/backups", "POST", Above),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/gc",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/locks",
+            "GET",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/repositories/{repo}/locks/{id}",
+            "DELETE",
+            Above,
+        ),
+        on("/api/v1/datasets/{ds}/backups", "GET", Whole),
+        on("/api/v1/datasets/{ds}/backups", "POST", Above),
+        on(
+            "/api/v1/datasets/{ds}/backups/{repo}/{backup}",
+            "GET",
+            Whole,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/backups/{repo}/{backup}",
+            "DELETE",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify",
+            "POST",
+            Above,
+        ),
+        on("/api/v1/server/backups/policies", "GET POST", Above),
+        on("/api/v1/server/backups/policies/preview", "POST", Above),
+        on(
+            "/api/v1/server/backups/policies/{policy}",
+            "GET PUT DELETE",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/policies/{policy}/run",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/policies/{policy}/retention",
+            "POST",
+            Above,
+        ),
+        on(
+            "/api/v1/server/backups/policies/{policy}/runs",
+            "GET",
+            Above,
+        ),
+        on("/api/v1/auth/config", "GET", Open),
+        on("/api/v1/auth/login", "POST", Open),
+        on("/api/v1/auth/logout", "POST", Open),
+        on("/api/v1/auth/oidc/login", "GET", Unmet),
+        on("/api/v1/auth/oidc/callback", "GET", Unmet),
+        on("/api/v1/auth/oidc/backchannel-logout", "POST", Unmet),
+        on("/api/v1/auth/oidc/frontchannel-logout", "GET", Unmet),
+        on("/api/v1/auth/tokens", "GET POST", Plain),
+        on("/api/v1/auth/tokens", "DELETE", Above),
+        on("/api/v1/auth/tokens/{id}", "DELETE", Unmet),
+        on("/api/v1/auth/device", "POST", Open),
+        on("/api/v1/auth/device/{user_code}", "GET", Above),
+        on("/api/v1/auth/device/{user_code}/approve", "POST", Above),
+        on("/api/v1/auth/device/{user_code}/deny", "POST", Above),
+        on("/api/v1/auth/cli/authorize", "POST", Above),
+        on("/api/v1/auth/token", "POST", Open),
         on("/{ds}", "GET", View)
             .queries("/canary", &QUERIES[..4])
             .get(["/canary"]),
+        on("/{ds}", "HEAD", Plain),
         on("/{ds}", "POST", Write),
         on("/{ds}", "PUT DELETE", Above),
+        on("/api/v1/datasets/{ds}/sparql", "GET POST", View)
+            .queries("/api/v1/datasets/canary/sparql", &QUERIES)
+            .get([
+                "/api/v1/datasets/canary/sparql",
+                "/api/v1/datasets/canary/sparql?query=SELECT%20*%20%7B%20%3Fs",
+            ])
+            .get([format!(
+                "/api/v1/datasets/canary/sparql?at=4&query={}",
+                enc(QUERIES[1])
+            )])
+            .send(
+                "POST",
+                "/api/v1/datasets/canary/sparql",
+                SPARQL_QUERY,
+                QUERIES[1],
+            ),
         on("/{ds}/sparql", "GET POST", View)
             .queries("/canary/sparql", &QUERIES)
             .get([
@@ -792,7 +1314,6 @@ pub(super) fn matrix() -> Vec<Row> {
             ])
             .get([format!("/canary/sparql?at=4&query={}", enc(QUERIES[1]))])
             .send("POST", "/canary/sparql", SPARQL_QUERY, QUERIES[1]),
-        on("/{ds}/sparql", "PUT DELETE", Unmet),
         on("/{ds}/query", "GET POST", View)
             .queries("/canary/query", &QUERIES[..4])
             .send(
@@ -801,7 +1322,31 @@ pub(super) fn matrix() -> Vec<Row> {
                 FORM,
                 &format!("query={}", enc(QUERIES[1])),
             ),
-        on("/{ds}/query", "PUT DELETE", Unmet),
+        on("/api/v1/datasets/{ds}/update", "POST", Write)
+            .send(
+                "POST",
+                "/api/v1/datasets/canary/update",
+                SPARQL_UPDATE,
+                COPY,
+            )
+            .send(
+                "POST",
+                "/api/v1/datasets/canary/update",
+                SPARQL_UPDATE,
+                ERASE,
+            )
+            .send(
+                "POST",
+                "/api/v1/datasets/canary/update",
+                SPARQL_UPDATE,
+                INSERT,
+            )
+            .send(
+                "POST",
+                "/api/v1/datasets/canary/update",
+                SPARQL_UPDATE,
+                "CLEAR GRAPH <urn:secret:graph>",
+            ),
         on("/{ds}/update", "POST", Write)
             .send("POST", "/canary/update", SPARQL_UPDATE, COPY)
             .send("POST", "/canary/update", SPARQL_UPDATE, ERASE)
@@ -812,7 +1357,24 @@ pub(super) fn matrix() -> Vec<Row> {
                 SPARQL_UPDATE,
                 "CLEAR GRAPH <urn:secret:graph>",
             ),
-        on("/{ds}/data", "GET", View).get(graph_store("data")),
+        on("/api/v1/datasets/{ds}/data", "GET", View)
+            .get(graph_store("/api/v1/datasets/canary/data")),
+        on("/api/v1/datasets/{ds}/data", "HEAD", Plain),
+        on("/{ds}/data", "GET", View).get(graph_store("/canary/data")),
+        on("/{ds}/data", "HEAD", Plain),
+        on("/api/v1/datasets/{ds}/data", "POST", Write)
+            .send(
+                "POST",
+                "/api/v1/datasets/canary/data?graph=urn:secret:graph",
+                TURTLE,
+                "<urn:a> <urn:b> 1 .",
+            )
+            .send(
+                "POST",
+                "/api/v1/datasets/canary/data?graph=urn:public:graph",
+                TURTLE,
+                "<urn:a> <urn:b> 1 .",
+            ),
         on("/{ds}/data", "POST", Write)
             .send(
                 "POST",
@@ -826,81 +1388,139 @@ pub(super) fn matrix() -> Vec<Row> {
                 TURTLE,
                 "<urn:a> <urn:b> 1 .",
             ),
+        on("/api/v1/datasets/{ds}/data", "PUT DELETE", Above),
         on("/{ds}/data", "PUT DELETE", Above),
-        on("/{ds}/get", "GET", View).get(graph_store("get")),
+        on("/{ds}/get", "GET", View).get(graph_store("/canary/get")),
         on("/{ds}/get", "HEAD", Plain)
             .send("HEAD", "/canary/get?graph=urn:secret:graph", "", "")
             .send("HEAD", "/canary/get", "", ""),
+        on("/api/v1/datasets/{ds}/upload", "POST", Write),
         on("/{ds}/upload", "POST", Write),
-        on("/{ds}/patch", "GET", Unmet),
-        on("/{ds}/patch", "POST PUT DELETE", Write).send("POST", "/canary/patch", RDF_PATCH, PATCH),
-        on("/{ds}/explain", "GET POST", Plain)
-            .queries("/canary/explain", &QUERIES)
-            .queries("/canary/explain?analyze=true", &QUERIES)
-            .send("POST", "/canary/explain", SPARQL_QUERY, QUERIES[1])
+        on("/api/v1/datasets/{ds}/patch", "POST PATCH", Write)
+            .send("POST", "/api/v1/datasets/canary/patch", RDF_PATCH, PATCH)
+            .send("PATCH", "/api/v1/datasets/canary/patch", RDF_PATCH, PATCH),
+        on("/{ds}/patch", "POST PATCH", Write)
+            .send("POST", "/canary/patch", RDF_PATCH, PATCH)
+            .send("PATCH", "/canary/patch", RDF_PATCH, PATCH),
+        on("/api/v1/datasets/{ds}/sparql/plan", "GET POST", Plain)
+            .queries("/api/v1/datasets/canary/sparql/plan", &QUERIES)
+            .queries("/api/v1/datasets/canary/sparql/plan?analyze=true", &QUERIES)
+            .send(
+                "POST",
+                "/api/v1/datasets/canary/sparql/plan",
+                SPARQL_QUERY,
+                QUERIES[1],
+            )
             .plans(),
-        on("/{ds}/check", "POST", Elsewhere),
-        on("/{ds}/recall", "POST", Elsewhere),
-        on("/{ds}/memory/link", "POST", Elsewhere),
-        on("/{ds}/memory/template", "POST", Elsewhere),
-        on("/{ds}/memory/timeline", "POST", Elsewhere),
-        on("/{ds}/memory/episode", "POST", Elsewhere),
-        on("/{ds}/sparql/diff", "POST", View).json(
-            "/canary/sparql/diff",
+        on("/api/v1/datasets/{ds}/sparql/check", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/recall", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/link", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/template", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/timeline", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/episode", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/sparql/diff", "POST", View).json(
+            "/api/v1/datasets/canary/sparql/diff",
             json!({"query": QUERIES[1], "from": 1, "to": 6}),
         ),
-        on("/{ds}/sparql/diagnose", "POST", Elsewhere),
-        on("/{ds}/sparql/explain", "POST", Elsewhere),
-        on("/{ds}/ask", "POST", Elsewhere),
-        on("/{ds}/facts", "POST", Elsewhere),
-        on("/{ds}/memory/brief", "POST", Elsewhere),
-        on("/{ds}/claims/resolve", "POST", Unmet),
-        on("/{ds}/temporal/select", "POST", Unmet),
-        on("/{ds}/claims", "POST", Write),
-        on("/{ds}/claims/review", "POST", Write),
-        on("/{ds}/claims/withdraw", "POST", Write),
-        on("/{ds}/claims/identities", "POST", Unmet),
-        on("/{ds}/claims/dependents", "POST", Unmet),
-        on("/{ds}/sources", "GET POST", Elsewhere),
-        on("/{ds}/text", "GET POST", View)
-            .get(["", "&facets=true"].map(|x| format!("/canary/text?q=fox{x}")))
-            .get(BOTH_GRAPHS.map(|g| format!("/canary/text?q=fox&graph={g}")))
-            .send("POST", "/canary/text", FORM, "q=fox"),
-        on("/{ds}/diff", "GET", View)
-            .get(["/canary/diff?quads=true"])
-            .get(["quads=true", "format=patch"].map(|x| format!("/canary/diff?from=1&{x}"))),
-        on("/{ds}/changes", "GET", Above).get(["/canary/changes?after=0"]),
-        on("/{ds}/history", "GET", Above).get([
-            "/canary/history".to_string(),
-            format!("/canary/history?iri={doc1}"),
+        on("/api/v1/datasets/{ds}/sparql/diagnose", "POST", Elsewhere),
+        on(
+            "/api/v1/datasets/{ds}/ai/query-explanations",
+            "POST",
+            Elsewhere,
+        ),
+        on("/api/v1/datasets/{ds}/memory/facts", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/memory/brief", "POST", Elsewhere),
+        on("/api/v1/datasets/{ds}/claims/resolve", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/temporal/select", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/claims", "POST", Write),
+        on("/api/v1/datasets/{ds}/claims/review", "POST", Write),
+        on("/api/v1/datasets/{ds}/claims/withdraw", "POST", Write),
+        on("/api/v1/datasets/{ds}/claims/identities", "POST", Unmet),
+        on("/api/v1/datasets/{ds}/claims/dependents", "POST", Unmet),
+        on(
+            "/api/v1/datasets/{ds}/memory/sources",
+            "GET POST",
+            Elsewhere,
+        ),
+        on("/api/v1/datasets/{ds}/search/text", "GET POST", View)
+            .get(
+                ["", "&facets=true"]
+                    .map(|x| format!("/api/v1/datasets/canary/search/text?q=fox{x}")),
+            )
+            .get(
+                BOTH_GRAPHS.map(|g| format!("/api/v1/datasets/canary/search/text?q=fox&graph={g}")),
+            )
+            .send("POST", "/api/v1/datasets/canary/search/text", FORM, "q=fox"),
+        on("/api/v1/datasets/{ds}/diff", "GET", View)
+            .get(["/api/v1/datasets/canary/diff?quads=true"])
+            .get(
+                ["quads=true", "format=patch"]
+                    .map(|x| format!("/api/v1/datasets/canary/diff?from=1&{x}")),
+            ),
+        on("/api/v1/datasets/{ds}/change-feed", "GET", Above)
+            .get(["/api/v1/datasets/canary/change-feed?after=0"]),
+        on("/api/v1/datasets/{ds}/changes", "GET", Above).get([
+            "/api/v1/datasets/canary/changes".to_string(),
+            format!("/api/v1/datasets/canary/changes?iri={doc1}"),
         ]),
+        on("/api/v1/datasets/{ds}/validation/shacl", "POST", Whole),
         on("/{ds}/shacl", "POST", Whole),
-        on("/{ds}/shex", "POST", Whole),
-        on("/{ds}/geo", "GET", View)
-            .get(["/canary/geo?bbox=0,0,2,2"])
-            .get(BOTH_GRAPHS.map(|g| format!("/canary/geo?bbox=0,0,2,2&graph={g}"))),
+        on("/api/v1/datasets/{ds}/validation/shex", "POST", Whole),
+        on("/api/v1/datasets/{ds}/search/geo", "GET", View)
+            .get(["/api/v1/datasets/canary/search/geo?bbox=0,0,2,2"])
+            .get(
+                BOTH_GRAPHS
+                    .map(|g| format!("/api/v1/datasets/canary/search/geo?bbox=0,0,2,2&graph={g}")),
+            ),
+        on("/api/v1/datasets/{ds}/prefixes", "GET", Plain),
         on("/{ds}/prefixes", "GET", Plain),
+        on("/api/v1/datasets/{ds}/prefixes", "POST PUT DELETE", Above),
         on("/{ds}/prefixes", "POST PUT DELETE", Above),
-        on("/{ds}/graphql", "GET POST", View)
-            .get([format!("/canary/graphql?query={}", enc(GRAPHQL))])
-            .json("/canary/graphql", json!({"query": GRAPHQL})),
-        on("/{ds}/graphql/schema", "GET", Plain),
-        on("/$/graphql/{ds}", "GET", Plain),
-        on("/$/graphql/{ds}", "PUT DELETE", Above),
-        on("/$/graphql/{ds}/versions", "GET", Plain),
-        on("/$/graphql/{ds}/draft", "GET", Plain),
-        on("/{ds}/cypher", "GET POST", View)
+        on("/api/v1/datasets/{ds}/graphql", "GET POST", View)
             .get([format!(
-                "/canary/cypher?query={}",
+                "/api/v1/datasets/canary/graphql?query={}",
+                enc(GRAPHQL)
+            )])
+            .json("/api/v1/datasets/canary/graphql", json!({"query": GRAPHQL})),
+        on("/api/v1/datasets/{ds}/graphql/schema", "GET", Plain),
+        on("/api/v1/datasets/{ds}/graphql/config", "GET", Plain),
+        on("/api/v1/datasets/{ds}/graphql/config", "PUT DELETE", Above),
+        on(
+            "/api/v1/datasets/{ds}/graphql/config/versions",
+            "GET",
+            Plain,
+        ),
+        on("/api/v1/datasets/{ds}/graphql/config/draft", "GET", Plain),
+        on("/api/v1/datasets/{ds}/cypher", "GET POST", View)
+            .get([format!(
+                "/api/v1/datasets/canary/cypher?query={}",
                 enc("MATCH (n) RETURN n")
             )])
             .json(
-                "/canary/cypher",
+                "/api/v1/datasets/canary/cypher",
                 json!({"statement": "MATCH (n)-[r]->(m) RETURN n, r, m"}),
             ),
-        on("/$/cypher/{ds}", "GET", Plain),
-        on("/$/cypher/{ds}", "PUT", Above),
         on("/{ds}/{*graph}", "GET", Unmet).get(["/canary/urn:secret:graph"]),
+        on("/{ds}/{*graph}", "HEAD", Unmet),
         on("/{ds}/{*graph}", "POST PUT DELETE", Write),
+    ]
+}
+
+/// These read-only previews now share a POST binding with the write. Check their
+/// whole-dataset permission separately from the malformed write probes.
+pub(super) fn previews() -> [Row; 3] {
+    [
+        on("/api/v1/datasets/{ds}/merge", "POST", Acl::Whole).json(
+            "/api/v1/datasets/canary/merge",
+            json!({"source":"b1","target":"main","dryRun":true}),
+        ),
+        on("/api/v1/datasets/{ds}/revert", "POST", Acl::Whole).json(
+            "/api/v1/datasets/canary/revert?commit=4",
+            json!({"dryRun":true}),
+        ),
+        on("/api/v1/datasets/{ds}/cherry-pick", "POST", Acl::Whole).json(
+            "/api/v1/datasets/canary/cherry-pick?source=b1&commit=4",
+            json!({"dryRun":true}),
+        ),
     ]
 }

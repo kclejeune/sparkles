@@ -33,7 +33,7 @@ fn start(dir: &Path, log: &Path) -> Server {
         base: format!("http://127.0.0.1:{port}"),
     };
     let t0 = Instant::now();
-    while reqwest::blocking::get(format!("{}/$/ready", s.base))
+    while reqwest::blocking::get(format!("{}/api/v1/server/ready", s.base))
         .map(|r| r.status().as_u16() != 200)
         .unwrap_or(true)
     {

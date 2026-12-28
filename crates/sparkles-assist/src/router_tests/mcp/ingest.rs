@@ -149,7 +149,7 @@ async fn ingest_settings_and_read_tools() {
         &s.app,
         req(
             "PUT",
-            "/$/ingest/mem/profiles/default",
+            "/api/v1/datasets/mem/ai/ingestions/profiles/default",
             Some(json!({"predicates": ["not an iri"]})),
         ),
     )
@@ -159,7 +159,7 @@ async fn ingest_settings_and_read_tools() {
         &s.app,
         req(
             "PUT",
-            "/$/ingest/mem/profiles/default",
+            "/api/v1/datasets/mem/ai/ingestions/profiles/default",
             Some(
                 json!({"classes": ["http://www.w3.org/ns/org#OrganizationalUnit"],
                         "predicates": [MEMBER_OF, "http://www.w3.org/ns/org#unitOf"],
@@ -169,10 +169,22 @@ async fn ingest_settings_and_read_tools() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = send(&s.app, req("GET", "/$/ingest/mem/profiles", None)).await;
+    let r = send(
+        &s.app,
+        req("GET", "/api/v1/datasets/mem/ai/ingestions/profiles", None),
+    )
+    .await;
     assert_eq!(r.json()["keepText"], true);
     assert!(r.json()["profiles"]["default"].is_object(), "{}", r.text());
-    let r = send(&s.app, req("GET", "/$/ingest/mem/profiles/nope", None)).await;
+    let r = send(
+        &s.app,
+        req(
+            "GET",
+            "/api/v1/datasets/mem/ai/ingestions/profiles/nope",
+            None,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // ingest_profile gives the stored vocabulary and an extraction schema
     let r = tool(&s.app, "ingest_profile", json!({"dataset": "mem"}), &[]).await;
@@ -269,7 +281,11 @@ async fn ingest_settings_and_read_tools() {
     assert_eq!(code(&r), "quote-required", "{r}");
     let r = send(
         &s.app,
-        req("DELETE", "/$/ingest/mem/profiles/default", None),
+        req(
+            "DELETE",
+            "/api/v1/datasets/mem/ai/ingestions/profiles/default",
+            None,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
@@ -303,7 +319,9 @@ async fn a_profile_write_keeps_a_sibling_it_cannot_read() {
     let one = |m: &str, name: &str| {
         Request::builder()
             .method(m)
-            .uri(format!("/$/ingest/mem/profiles/{name}"))
+            .uri(format!(
+                "/api/v1/datasets/mem/ai/ingestions/profiles/{name}"
+            ))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(if m == "PUT" {
                 r#"{"language":"de"}"#
@@ -615,7 +633,7 @@ datasets = {{ mem = "read" }}
             &s,
             "owner",
             "PUT",
-            "/$/ingest/mem/profiles/default",
+            "/api/v1/datasets/mem/ai/ingestions/profiles/default",
             Some(json!({"predicates": [MEMBER_OF, "http://www.w3.org/ns/org#unitOf"]})),
         )
         .await;
@@ -715,7 +733,7 @@ datasets = {{ mem = "read" }}
             &s,
             "owner",
             "GET",
-            &format!("/$/memory/mem/review/{br}"),
+            &format!("/api/v1/datasets/mem/memory/review/{br}"),
             None,
         )
         .await;
@@ -746,7 +764,7 @@ datasets = {{ mem = "read" }}
             &s,
             "reader",
             "POST",
-            "/$/memory/mem/relink",
+            "/api/v1/datasets/mem/memory/relink",
             Some(json!({"branch": br, "from": pay, "to": "http://example.org/payments"})),
         )
         .await;
@@ -757,7 +775,7 @@ datasets = {{ mem = "read" }}
             &s,
             "owner",
             "POST",
-            "/$/memory/mem/relink",
+            "/api/v1/datasets/mem/memory/relink",
             Some(json!({"branch": br, "from": pay, "to": "http://example.org/payments"})),
         )
         .await;
@@ -844,7 +862,14 @@ datasets = {{ mem = "read" }}
         );
         assert_eq!(unit.len(), 1, "{unit:?}");
         // the inbox lists both proposal branches the owner can read
-        let r = http(&s, "owner", "GET", "/$/memory/mem/inbox", None).await;
+        let r = http(
+            &s,
+            "owner",
+            "GET",
+            "/api/v1/datasets/mem/memory/inbox",
+            None,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let names: Vec<String> = r.json()["branches"]
             .as_array()
@@ -895,7 +920,14 @@ datasets = {{ mem = "read" }}
         let s = authed();
         memory_settings(&s, json!({})).await;
         session_facts(&s).await;
-        let r = http(&s, "owner", "GET", "/$/memory/mem/inbox", None).await;
+        let r = http(
+            &s,
+            "owner",
+            "GET",
+            "/api/v1/datasets/mem/memory/inbox",
+            None,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let inbox = r.json();
         assert_eq!(inbox["target"], CONSOLIDATED);
@@ -932,7 +964,7 @@ datasets = {{ mem = "read" }}
             &s,
             "reader",
             "POST",
-            "/$/memory/mem/promote",
+            "/api/v1/datasets/mem/memory/promote",
             Some(json!({"facts": [pick(&kai)]})),
         )
         .await;
@@ -942,7 +974,7 @@ datasets = {{ mem = "read" }}
             &s,
             "owner",
             "POST",
-            "/$/memory/mem/promote",
+            "/api/v1/datasets/mem/memory/promote",
             Some(json!({"facts": [pick(&kai)]})),
         )
         .await;
@@ -956,7 +988,7 @@ datasets = {{ mem = "read" }}
             &s,
             "owner",
             "GET",
-            &format!("/$/memory/mem/review/{branch}"),
+            &format!("/api/v1/datasets/mem/memory/review/{branch}"),
             None,
         )
         .await;
@@ -1004,7 +1036,14 @@ datasets = {{ mem = "read" }}
             !status.is_empty() && status.iter().all(|s| *s == "reviewed"),
             "{text}"
         );
-        let r = http(&s, "owner", "GET", "/$/memory/mem/inbox", None).await;
+        let r = http(
+            &s,
+            "owner",
+            "GET",
+            "/api/v1/datasets/mem/memory/inbox",
+            None,
+        )
+        .await;
         let left: Vec<J> = r.json()["sessions"]
             .as_array()
             .unwrap()
@@ -1017,7 +1056,7 @@ datasets = {{ mem = "read" }}
             &s,
             "owner",
             "POST",
-            "/$/memory/mem/reject",
+            "/api/v1/datasets/mem/memory/reject",
             Some(json!({"facts": [pick(&ana)], "reason": "two people match"})),
         )
         .await;
@@ -1030,14 +1069,28 @@ datasets = {{ mem = "read" }}
             ),
         );
         assert_eq!(gone.len(), 1, "{gone:?}");
-        let r = http(&s, "owner", "GET", "/$/commits/mem?limit=1", None).await;
+        let r = http(
+            &s,
+            "owner",
+            "GET",
+            "/api/v1/datasets/mem/commits?limit=1",
+            None,
+        )
+        .await;
         assert_eq!(
             r.json()["commits"][0]["message"],
             "Rejected by owner: two people match",
             "{}",
             r.text()
         );
-        let r = http(&s, "owner", "GET", "/$/memory/mem/inbox", None).await;
+        let r = http(
+            &s,
+            "owner",
+            "GET",
+            "/api/v1/datasets/mem/memory/inbox",
+            None,
+        )
+        .await;
         assert_eq!(r.json()["open"], 0, "{}", r.text());
     }
 
@@ -1106,16 +1159,23 @@ datasets = {{ mem = "read" }}
         assert!(r["structuredContent"].get("notice").is_none(), "{r}");
         assert_eq!(head(&s, None), before + 1);
         // the inbox lists the branch
-        let r = http(&s, "owner", "GET", "/$/memory/mem/inbox", None).await;
+        let r = http(
+            &s,
+            "owner",
+            "GET",
+            "/api/v1/datasets/mem/memory/inbox",
+            None,
+        )
+        .await;
         let b = r.json()["branches"][0].clone();
         assert_eq!(b["name"], "proposals.agent-7.inbox", "{b}");
         assert_eq!(b["kind"], "inbox", "{b}");
         assert_eq!(b["facts"], 1, "{b}");
     }
 
-    /// A62, A64 and A66 at the routes: `POST /{ds}/sources` refuses a secret in an import
+    /// A62, A64 and A66 at the routes: `POST /api/v1/datasets/{ds}/memory/sources` refuses a secret in an import
     /// graph, keeps the original bytes, re-anchors the facts of a changed source and moves
-    /// them to a renamed one; `GET /{ds}/sources` lists what still needs extraction.
+    /// them to a renamed one; `GET /api/v1/datasets/{ds}/memory/sources` lists what still needs extraction.
     #[tokio::test(flavor = "multi_thread")]
     async fn a62_a64_a66_sources_routes() {
         use base64::Engine;
@@ -1131,7 +1191,7 @@ datasets = {{ mem = "read" }}
             &s,
             "owner",
             "PUT",
-            "/$/ingest/mem/profiles/default",
+            "/api/v1/datasets/mem/ai/ingestions/profiles/default",
             Some(json!({"predicates": [MEMBER_OF, "http://schema.org/status"]})),
         )
         .await;
@@ -1145,7 +1205,7 @@ datasets = {{ mem = "read" }}
             &s,
             "agent-7",
             "POST",
-            "/mem/sources",
+            "/api/v1/datasets/mem/memory/sources",
             Some(body(&g1, &format!("# Team\n\nuse {token}\n"))),
         )
         .await;
@@ -1159,7 +1219,7 @@ datasets = {{ mem = "read" }}
             &s,
             "agent-7",
             "POST",
-            "/mem/sources",
+            "/api/v1/datasets/mem/memory/sources",
             Some(body(&g1, "# Team\n\nkey acme_123456\n")),
         )
         .await;
@@ -1169,7 +1229,7 @@ datasets = {{ mem = "read" }}
             &s,
             "agent-7",
             "POST",
-            "/mem/sources",
+            "/api/v1/datasets/mem/memory/sources",
             Some(body(&g1, "# Team\n\nuse [redacted:github-token]\n")),
         )
         .await;
@@ -1178,7 +1238,7 @@ datasets = {{ mem = "read" }}
             &s,
             "agent-7",
             "POST",
-            "/mem/sources",
+            "/api/v1/datasets/mem/memory/sources",
             Some(body(
                 "https://example.org/memory/agents/agent-7/scratch",
                 &format!("use {token}"),
@@ -1191,7 +1251,14 @@ datasets = {{ mem = "read" }}
         let text1 = v1.replace("\r\n", "\n");
         let mut b1 = body(&g1, &text1);
         b1["original"] = base64::engine::general_purpose::STANDARD.encode(v1).into();
-        let r = http(&s, "agent-7", "POST", "/mem/sources", Some(b1)).await;
+        let r = http(
+            &s,
+            "agent-7",
+            "POST",
+            "/api/v1/datasets/mem/memory/sources",
+            Some(b1),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let out = r.json();
         assert_eq!(out["originalKept"], true, "{out}");
@@ -1217,7 +1284,14 @@ datasets = {{ mem = "read" }}
         // an original that is not the text's bytes is refused
         let mut bad = body(&g1, "# Other\n");
         bad["original"] = base64::engine::general_purpose::STANDARD.encode(v1).into();
-        let r = http(&s, "agent-7", "POST", "/mem/sources", Some(bad)).await;
+        let r = http(
+            &s,
+            "agent-7",
+            "POST",
+            "/api/v1/datasets/mem/memory/sources",
+            Some(bad),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
         // A62 needsExtraction: nothing cites the rendition yet
         let list = |q: &'static str| {
@@ -1227,7 +1301,10 @@ datasets = {{ mem = "read" }}
                     s,
                     "agent-7",
                     "GET",
-                    &format!("/mem/sources?graphPrefix={}&{q}", urlencoding(base)),
+                    &format!(
+                        "/api/v1/datasets/mem/memory/sources?graphPrefix={}&{q}",
+                        urlencoding(base)
+                    ),
                     None,
                 )
                 .await;
@@ -1278,13 +1355,27 @@ datasets = {{ mem = "read" }}
             .cloned()
             .unwrap();
         assert_eq!(one["needsExtraction"], false, "{one}");
-        let r = http(&s, "agent-7", "GET", "/mem/sources?bogus=1", None).await;
+        let r = http(
+            &s,
+            "agent-7",
+            "GET",
+            "/api/v1/datasets/mem/memory/sources?bogus=1",
+            None,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
         // A62: the changed file keeps the cited sentence and drops the other
         let text2 = "# Team\n\nNews first.\n\nAna moved to the payments team this week.\n";
         let mut b2 = body(&g1, text2);
         b2["reanchor"] = true.into();
-        let r = http(&s, "agent-7", "POST", "/mem/sources", Some(b2)).await;
+        let r = http(
+            &s,
+            "agent-7",
+            "POST",
+            "/api/v1/datasets/mem/memory/sources",
+            Some(b2),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let out = r.json();
         assert_eq!(out["reanchored"], 1, "{out}");
@@ -1330,7 +1421,14 @@ datasets = {{ mem = "read" }}
         // A64: the renamed file takes the facts of the old one
         let mut b3 = body(&g2, text2);
         b3["reanchorFrom"] = g1.clone().into();
-        let r = http(&s, "agent-7", "POST", "/mem/sources", Some(b3)).await;
+        let r = http(
+            &s,
+            "agent-7",
+            "POST",
+            "/api/v1/datasets/mem/memory/sources",
+            Some(b3),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert_eq!(r.json()["copied"], 1, "{}", r.text());
         let moved = rows(
@@ -1348,17 +1446,31 @@ datasets = {{ mem = "read" }}
             &s,
             "agent-7",
             "POST",
-            "/mem/sources",
+            "/api/v1/datasets/mem/memory/sources",
             Some(body(&g3, text2)),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let mut again = body(&g3, text2);
-        let r = http(&s, "agent-7", "POST", "/mem/sources", Some(again.clone())).await;
+        let r = http(
+            &s,
+            "agent-7",
+            "POST",
+            "/api/v1/datasets/mem/memory/sources",
+            Some(again.clone()),
+        )
+        .await;
         assert_eq!(r.json()["alreadyRegistered"], true, "{}", r.text());
         assert_eq!(r.json()["committed"], false, "{}", r.text());
         again["reanchorFrom"] = g1.clone().into();
-        let r = http(&s, "agent-7", "POST", "/mem/sources", Some(again)).await;
+        let r = http(
+            &s,
+            "agent-7",
+            "POST",
+            "/api/v1/datasets/mem/memory/sources",
+            Some(again),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert_eq!(r.json()["alreadyRegistered"], true, "{}", r.text());
         assert_eq!(r.json()["copied"], 1, "{}", r.text());
@@ -1371,9 +1483,23 @@ datasets = {{ mem = "read" }}
         );
         assert_eq!(moved.len(), 1, "{moved:?}");
         // a reader may list but not register
-        let r = http(&s, "reader", "POST", "/mem/sources", Some(body(&g1, "x"))).await;
+        let r = http(
+            &s,
+            "reader",
+            "POST",
+            "/api/v1/datasets/mem/memory/sources",
+            Some(body(&g1, "x")),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
-        let r = http(&s, "reader", "GET", "/mem/sources", None).await;
+        let r = http(
+            &s,
+            "reader",
+            "GET",
+            "/api/v1/datasets/mem/memory/sources",
+            None,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     }
 

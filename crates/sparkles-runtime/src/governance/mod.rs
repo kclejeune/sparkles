@@ -10,7 +10,7 @@
 //!
 //! Roles narrow access and never widen it. Every action also needs the ordinary grants:
 //! reading the release branch to see a vocabulary, writing the source branch to open a
-//! request, and the merge access of `POST /$/merge/{ds}` to merge one.
+//! request, and the merge access of `POST /api/v1/datasets/{ds}/merge` to merge one.
 //!
 //! The vocabularies and requests live in `<dataDir>/governance.json`, outside every
 //! dataset, written privately and atomically. A file of a newer format, or one that does

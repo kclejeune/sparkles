@@ -691,7 +691,13 @@ async fn a_removed_provider_shows_in_the_dataset_status() {
         v["status"]["error"].as_str().unwrap().contains("claude"),
         "{v}"
     );
-    let (s, v, _) = send(&f.app, "GET", "/$/assistant/org", None).await;
+    let (s, v, _) = send(
+        &f.app,
+        "GET",
+        "/api/v1/datasets/org/settings/assistant",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
 }
 
@@ -699,7 +705,7 @@ async fn a_removed_provider_shows_in_the_dataset_status() {
 #[tokio::test(flavor = "multi_thread")]
 async fn runtime_providers_without_a_model_configuration() {
     let f = fixture(Value::Null, None, true);
-    let (_, v, _) = send(&f.app, "GET", "/$/models", None).await;
+    let (_, v, _) = send(&f.app, "GET", "/api/v1/server/models", None).await;
     assert_eq!(v["configured"], false);
     let (s, v, _) = send(
         &f.app,
@@ -709,7 +715,7 @@ async fn runtime_providers_without_a_model_configuration() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (_, v, _) = send(&f.app, "GET", "/$/models", None).await;
+    let (_, v, _) = send(&f.app, "GET", "/api/v1/server/models", None).await;
     assert_eq!(v["configured"], true);
     assert_eq!(v["providers"][0]["name"], "gw");
     let (s, _, _) = send(&f.app, "DELETE", MODELS_URI, None).await;
@@ -742,7 +748,7 @@ async fn a14_runtime_secrets() {
         send(
             &app,
             "POST",
-            "/$/models/local/test",
+            "/api/v1/server/models/local/test",
             Some(json!({"model": "m"})),
         )
     };
@@ -787,8 +793,8 @@ async fn a14_runtime_secrets() {
         .unwrap();
     assert_eq!(anth["source"], "missing");
     assert_eq!(anth["providers"], json!(["claude"]));
-    // GET /$/models reports the source and a missing key
-    let (_, v, _) = send(&app, "GET", "/$/models", None).await;
+    // GET /api/v1/server/models reports the source and a missing key
+    let (_, v, _) = send(&app, "GET", "/api/v1/server/models", None).await;
     let text = v.to_string();
     assert!(!text.contains("runtime-key-456"), "{text}");
     let prov = |n: &str| {
@@ -822,7 +828,7 @@ async fn a14_runtime_secrets() {
     send(
         &app,
         "POST",
-        "/$/models/local/test",
+        "/api/v1/server/models/local/test",
         Some(json!({"model": "m"})),
     )
     .await;
@@ -833,7 +839,7 @@ async fn a14_runtime_secrets() {
     send(
         &app,
         "POST",
-        "/$/models/local/test",
+        "/api/v1/server/models/local/test",
         Some(json!({"model": "m"})),
     )
     .await;
@@ -880,7 +886,7 @@ async fn a14_runtime_secrets() {
     send(
         &app,
         "POST",
-        "/$/models/local/test",
+        "/api/v1/server/models/local/test",
         Some(json!({"model": "m"})),
     )
     .await;
@@ -912,7 +918,7 @@ async fn a15_private_addresses_need_the_outbound_flag() {
         let (s, v, _) = send(
             &f.app,
             "POST",
-            "/$/models/near/test",
+            "/api/v1/server/models/near/test",
             Some(json!({"model": "m"})),
         )
         .await;
@@ -1001,7 +1007,7 @@ async fn budgets_survive_a_change() {
     send(
         &f.app,
         "POST",
-        "/$/models/near/test",
+        "/api/v1/server/models/near/test",
         Some(json!({"model": "m"})),
     )
     .await;
@@ -1012,7 +1018,7 @@ async fn budgets_survive_a_change() {
         Some(json!({"providers": {"near": {"concurrency": 2}}})),
     )
     .await;
-    let (_, v, _) = send(&f.app, "GET", "/$/models", None).await;
+    let (_, v, _) = send(&f.app, "GET", "/api/v1/server/models", None).await;
     assert_eq!(v["providers"][0]["budget"]["usedToday"], 15, "{v}");
     assert_eq!(
         v["providers"][0]["models"][0]["status"]["state"], "ok",
@@ -1129,7 +1135,7 @@ async fn sealed_runtime_secrets() {
         send(
             &app,
             "POST",
-            "/$/models/local/test",
+            "/api/v1/server/models/local/test",
             Some(json!({"model": "m"})),
         )
         .await
@@ -1257,7 +1263,7 @@ async fn generated_secrets_key() {
         send(
             &app,
             "POST",
-            "/$/models/local/test",
+            "/api/v1/server/models/local/test",
             Some(json!({"model": "m"})),
         )
         .await
@@ -1359,7 +1365,7 @@ async fn unseal_and_rekey() {
         send(
             &app,
             "POST",
-            "/$/models/local/test",
+            "/api/v1/server/models/local/test",
             Some(json!({"model": "m"})),
         )
         .await
@@ -1522,6 +1528,25 @@ async fn replication_incident_actions_and_settings_have_distinct_locks() {
         state.config_registry.lock_config = true;
         state.attach("org", DbType::Mem, None).unwrap();
         let app = crate::router(Arc::new(state));
+        let (status, info, _) = send(&app, "GET", "/api/v1/server", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let config = &info["capabilities"]["config"];
+        assert_eq!(config["version"], 1);
+        assert_eq!(config["locked"], info["locked"]);
+        assert_eq!(config["operations"]["rotateSecrets"]["writable"], false);
+        assert_eq!(config["operations"]["followPrimary"]["writable"], false);
+        assert_eq!(
+            config["operations"]["promoteReplica"]["writable"],
+            !read_only
+        );
+        assert_eq!(
+            config["serverSettings"]["models"]["methods"]["PUT"]["writable"],
+            false
+        );
+        assert_eq!(
+            config["datasetSettings"]["index"]["methods"]["PATCH"]["writable"],
+            false
+        );
         for action in ["promote", "demote", "pause", "resume", "reseed"] {
             // A missing dataset cannot change roles, but admission must reach the handler.
             let uri = format!("/api/v1/datasets/missing/replication/{action}");
@@ -1551,6 +1576,9 @@ async fn replication_incident_actions_and_settings_have_distinct_locks() {
             ("PUT", "/api/v1/server/settings/%6dodels", "models"),
             ("PUT", "/api/v1/server/settings/connections", "connections"),
             ("DELETE", "/api/v1/server/secrets/example", "secrets"),
+            ("POST", "/api/v1/server/secrets/rotate", "secrets"),
+            ("PUT", "/api/v1/server/secrets/rotate", "secrets"),
+            ("DELETE", "/api/v1/server/secrets/rotate", "secrets"),
         ] {
             let (status, body, _) = send(&app, method, uri, None).await;
             assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");

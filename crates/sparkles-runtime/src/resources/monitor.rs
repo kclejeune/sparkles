@@ -143,7 +143,7 @@ struct Checked {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Proposal {
     at: String,
-    /// The body that `POST /$/resources/{id}/versions` takes.
+    /// The body that `POST /api/v1/server/catalog/resources/{id}/versions` takes.
     version: VersionInput,
     /// How each URL was reached.
     hops: BTreeMap<String, Vec<String>>,
@@ -709,7 +709,7 @@ fn shown(st: &AppState, r: &Resource, s: &Source) -> Value {
 
 type St = State<Arc<AppState>>;
 
-/// `GET /$/resources/{id}/schedule`
+/// `GET /api/v1/server/catalog/resources/{id}/schedule`
 pub(super) async fn read_schedule(
     State(st): St,
     Path(id): Path<String>,
@@ -723,7 +723,7 @@ pub(super) async fn read_schedule(
     .await
 }
 
-/// `PUT /$/resources/{id}/schedule`: replace the schedule. The caller becomes the creator,
+/// `PUT /api/v1/server/catalog/resources/{id}/schedule`: replace the schedule. The caller becomes the creator,
 /// whose grants every scheduled check needs.
 pub(super) async fn write_schedule(
     State(st): St,
@@ -818,7 +818,7 @@ impl Watch {
     }
 }
 
-/// `POST /$/resources/{id}/check`: check upstream now.
+/// `POST /api/v1/server/catalog/resources/{id}/check`: check upstream now.
 pub(super) async fn check_now(
     State(st): St,
     Path(id): Path<String>,
@@ -844,7 +844,7 @@ pub(super) async fn check_now(
     .await
 }
 
-/// `POST /$/resources/{id}/versions/{version}/fetch`: fill the store from a pinned
+/// `POST /api/v1/server/catalog/resources/{id}/versions/{version}/fetch`: fill the store from a pinned
 /// version.
 pub(super) async fn fetch(
     State(st): St,

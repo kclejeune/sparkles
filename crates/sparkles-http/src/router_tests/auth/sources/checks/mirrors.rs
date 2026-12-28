@@ -19,7 +19,7 @@ async fn versions_with(extra: &str, origin: &Origin, first: &str, second: &str) 
     add(&s, source_of("open", &origin.at("/1.nt"), first)).await;
     let next = json!({"version": "2", "distributions": [
         {"url": origin.at("/2.nt"), "sha256": sha256(second)}]});
-    let uri = "/$/resources/open/versions";
+    let uri = "/api/v1/server/catalog/resources/open/versions";
     let r = send(&s, "alice", "POST", uri, Some(&next)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     grant(
@@ -38,13 +38,20 @@ fn target(dataset: &str, graph: &str) -> J {
 }
 
 async fn mirrored(s: &AuthServer, user: &str, version: &str, to: &J) -> R {
-    let uri = format!("/$/resources/open/versions/{version}/mirror");
+    let uri = format!("/api/v1/server/catalog/resources/open/versions/{version}/mirror");
     send(s, user, "POST", &uri, Some(to)).await
 }
 
 /// The bindings of `open`, as the graph, the version and whether it is a mirror.
 async fn bindings(s: &AuthServer) -> Vec<(String, String, bool)> {
-    let r = send(s, "carol", "GET", "/$/resources/open/usage", None).await;
+    let r = send(
+        s,
+        "carol",
+        "GET",
+        "/api/v1/server/catalog/resources/open/usage",
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let text = |j: &J| j.as_str().unwrap().to_owned();
     r.json()["bindings"]
@@ -94,7 +101,7 @@ async fn only_a_promotion_changes_a_mirror_and_repeating_it_commits_nothing() {
     );
     let load = json!({"format": 1, "kind": "recipe", "inputs": [
         {"source": {"resource": "open", "version": "2"}, "graph": GRAPH}]});
-    let uri = "/$/sources/wiki-db/load";
+    let uri = "/api/v1/datasets/wiki-db/catalog/load";
     let refused = send(&s, "carol", "POST", uri, Some(&load)).await;
     assert_eq!(
         refused.json()["code"],
@@ -158,7 +165,7 @@ async fn stalled(s: &AuthServer, origin: &Origin, body: &str) -> J {
         ..file("\"two\"", body)
     };
     origin.serve("/2.nt", stalled);
-    let uri = "/$/resources/open/versions/2/mirror?async=true";
+    let uri = "/api/v1/server/catalog/resources/open/versions/2/mirror?async=true";
     let r = send(s, "carol", "POST", uri, Some(&target("wiki-db", GRAPH))).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let task = r.json();
@@ -212,7 +219,14 @@ async fn a_restart_during_a_promotion_keeps_the_old_snapshot_until_the_new_one()
     let r = mirrored(&s, "carol", "2", &target("wiki-db", GRAPH)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["changed"], false, "{}", r.text());
-    let usage = send(&s, "carol", "GET", "/$/resources/open/usage", None).await;
+    let usage = send(
+        &s,
+        "carol",
+        "GET",
+        "/api/v1/server/catalog/resources/open/usage",
+        None,
+    )
+    .await;
     assert_eq!(r.json()["commit"], usage.json()["bindings"][0]["commit"]);
 }
 
@@ -224,8 +238,8 @@ async fn a_cancelled_promotion_ends_its_run_and_keeps_the_mirror() {
     let r = mirrored(&s, "carol", "1", &target("wiki-db", GRAPH)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let task = stalled(&s, &origin, &body).await;
-    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
-    send(&s, "carol", "DELETE", &uri, None).await;
+    let uri = format!("/api/v1/server/tasks/{}", task["id"].as_str().unwrap());
+    send(&s, "carol", "POST", &format!("{uri}/cancel"), None).await;
     let cancelled = until(&s, "carol", &task, ended).await;
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
     assert_eq!(bindings(&s).await, holds("1"));
@@ -239,7 +253,14 @@ async fn a_cancelled_promotion_ends_its_run_and_keeps_the_mirror() {
 }
 
 async fn pinned(s: &AuthServer) -> J {
-    let r = send(s, "alice", "GET", "/$/sources/storage", None).await;
+    let r = send(
+        s,
+        "alice",
+        "GET",
+        "/api/v1/server/catalog/sources/storage",
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     r.json()["store"]["pinnedObjects"].clone()
 }
@@ -252,13 +273,13 @@ async fn a_retired_version_keeps_its_provenance_and_is_pinned_until_nothing_uses
         json!({"format": 1, "kind": "recipe", "inputs": [
             {"source": {"resource": "open", "version": version}, "graph": "urn:g"}]})
     };
-    let route = "/$/sources/wiki-db/load";
+    let route = "/api/v1/datasets/wiki-db/catalog/load";
     let r = send(&s, "carol", "POST", route, Some(&load("1"))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let commit = r.json()["receipt"]["commit"]["seq"].clone();
     assert_eq!(pinned(&s).await, 0);
 
-    let retire = "/$/resources/open/versions/1/retire";
+    let retire = "/api/v1/server/catalog/resources/open/versions/1/retire";
     let r = send(&s, "carol", "POST", retire, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["versions"][0]["retired"]["by"], "user:carol");
@@ -271,10 +292,13 @@ async fn a_retired_version_keeps_its_provenance_and_is_pinned_until_nothing_uses
 
     for (uri, body) in [
         (route, load("1")),
-        ("/$/sources/plan", load("1")),
-        ("/$/resources/open/versions/1/fetch", J::Null),
+        ("/api/v1/server/catalog/sources/plan", load("1")),
         (
-            "/$/resources/open/versions/1/mirror",
+            "/api/v1/server/catalog/resources/open/versions/1/fetch",
+            J::Null,
+        ),
+        (
+            "/api/v1/server/catalog/resources/open/versions/1/mirror",
             target("wiki-db", GRAPH),
         ),
     ] {
@@ -283,7 +307,7 @@ async fn a_retired_version_keeps_its_provenance_and_is_pinned_until_nothing_uses
         assert_eq!(r.json()["code"], "version-retired", "{uri}");
     }
     // its provenance stays, and an earlier load can be repeated
-    let manifest = format!("/$/sources/wiki-db/manifests/{commit}");
+    let manifest = format!("/api/v1/datasets/wiki-db/catalog/manifests/{commit}");
     let r = send(&s, "carol", "GET", &manifest, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = send(&s, "carol", "POST", &format!("{manifest}/reload"), None).await;
@@ -310,7 +334,7 @@ async fn a_catalog_with_a_retired_version_needs_format_4() {
         &s,
         "alice",
         "POST",
-        "/$/resources/open/versions/1/retire",
+        "/api/v1/server/catalog/resources/open/versions/1/retire",
         None,
     )
     .await;
@@ -321,7 +345,14 @@ async fn a_catalog_with_a_retired_version_needs_format_4() {
     let older = catalog.to_string();
     std::fs::write(&path, &older).unwrap();
     let s = s.restart();
-    let r = send(&s, "alice", "GET", "/$/resources/open", None).await;
+    let r = send(
+        &s,
+        "alice",
+        "GET",
+        "/api/v1/server/catalog/resources/open",
+        None,
+    )
+    .await;
     assert_eq!(r.json()["code"], "catalog-unreadable", "{}", r.text());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), older);
 }
@@ -359,12 +390,12 @@ async fn a_request_for_the_held_version_ends_an_older_promotion() {
 /// Remove a version of `open` and add it again with the file at `path`.
 async fn replaced(s: &AuthServer, origin: &Origin, version: &str, path: &'static str, body: &str) {
     origin.serve(path, file(&format!("\"{path}\""), body));
-    let uri = format!("/$/resources/open/versions/{version}");
+    let uri = format!("/api/v1/server/catalog/resources/open/versions/{version}");
     let r = send(s, "carol", "DELETE", &uri, None).await;
     assert!(r.status.is_success(), "{}", r.text());
     let new = json!({"version": version, "distributions": [
         {"url": origin.at(path), "sha256": sha256(body)}]});
-    let uri = "/$/resources/open/versions";
+    let uri = "/api/v1/server/catalog/resources/open/versions";
     let r = send(s, "carol", "POST", uri, Some(&new)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 }
@@ -382,7 +413,14 @@ async fn a_version_that_names_other_files_is_another_promotion() {
     let r = mirrored(&s, "carol", "1", &to).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["changed"], true);
-    let usage = send(&s, "carol", "GET", "/$/resources/open/usage", None).await;
+    let usage = send(
+        &s,
+        "carol",
+        "GET",
+        "/api/v1/server/catalog/resources/open/usage",
+        None,
+    )
+    .await;
     assert_eq!(usage.json()["bindings"][0]["sha256"], sha256(&new));
 
     // a promotion that continues after a restart takes only the files it was asked for
@@ -427,7 +465,7 @@ async fn a_promotion_that_does_not_fit_evicts_none_of_its_own_files() {
     assert_eq!(r.json()["code"], "source-quota");
     assert!(bindings(&s).await.is_empty());
     // an ordinary load keeps no file, so the second one replaces the first
-    let uri = "/$/sources/wiki-db/load";
+    let uri = "/api/v1/datasets/wiki-db/catalog/load";
     let r = send(&s, "carol", "POST", uri, Some(&recipe("open"))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
@@ -448,7 +486,7 @@ async fn a_transfer_does_not_evict_what_a_mirror_got_meanwhile() {
     add(&s, source_of("open", &origin.at("/1.nt"), &kept)).await;
     add(&s, source_of("big", &origin.at("/big.nt"), &big)).await;
     grant(&s, &[("user:carol", "*", "read-write")]).await;
-    let uri = "/$/sources/wiki-db/load?async=true";
+    let uri = "/api/v1/datasets/wiki-db/catalog/load?async=true";
     let r = send(&s, "carol", "POST", uri, Some(&recipe("big"))).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let task = r.json();
@@ -462,7 +500,14 @@ async fn a_transfer_does_not_evict_what_a_mirror_got_meanwhile() {
     let end = until(&s, "carol", &task, ended).await;
     assert_eq!(end["state"], "failed", "{end}");
     assert_eq!(pinned(&s).await, 1);
-    let usage = send(&s, "carol", "GET", "/$/resources/open/usage", None).await;
+    let usage = send(
+        &s,
+        "carol",
+        "GET",
+        "/api/v1/server/catalog/resources/open/usage",
+        None,
+    )
+    .await;
     assert!(usage.json()["storedBytes"].as_u64() > Some(0));
 }
 
@@ -486,7 +531,7 @@ async fn a_promotion_needs_the_source_roles_of_its_requester_when_it_publishes()
         ..file("\"two\"", &body)
     };
     origin.serve("/2.nt", held);
-    let uri = "/$/resources/open/versions/2/mirror?async=true";
+    let uri = "/api/v1/server/catalog/resources/open/versions/2/mirror?async=true";
     let r = send(&s, "dan", "POST", uri, Some(&to)).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let task = r.json();
@@ -541,7 +586,14 @@ async fn an_ordinary_load_before_the_mirror_is_no_promotion() {
     let s = versions(&origin, TRIPLE, &triples(0..3)).await;
     let load = json!({"format": 1, "kind": "recipe", "inputs": [
         {"source": {"resource": "open", "version": "1"}, "graph": GRAPH}]});
-    let r = send(&s, "carol", "POST", "/$/sources/wiki-db/load", Some(&load)).await;
+    let r = send(
+        &s,
+        "carol",
+        "POST",
+        "/api/v1/datasets/wiki-db/catalog/load",
+        Some(&load),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = update(&s, &format!("CLEAR GRAPH <{GRAPH}>")).await;
     assert!(r.status.is_success(), "{}", r.text());

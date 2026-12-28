@@ -319,7 +319,7 @@ impl ServerProcess {
     }
 }
 
-/// Wait until the server on `port` answers `GET /$/ready` with `200`: it listens before
+/// Wait until the server on `port` answers `GET /api/v1/server/ready` with `200`: it listens before
 /// its datasets open.
 #[allow(dead_code)]
 pub fn wait_ready(port: u16) {
@@ -327,7 +327,10 @@ pub fn wait_ready(port: u16) {
     let t0 = Instant::now();
     loop {
         if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            let _ = write!(c, "GET /$/ready HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+            let _ = write!(
+                c,
+                "GET /api/v1/server/ready HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n"
+            );
             let mut buf = String::new();
             let _ = c.read_to_string(&mut buf);
             if buf.starts_with("HTTP/1.0 200") || buf.starts_with("HTTP/1.1 200") {

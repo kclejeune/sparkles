@@ -758,7 +758,7 @@ pub(super) async fn gsp_on(
         }
         Method::PUT | Method::POST => {
             if st.read_only && !st.allow_dry_runs {
-                return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+                return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
             }
             history::reject_at(&params)?;
             let ct = content_type(&headers);
@@ -896,7 +896,7 @@ pub(super) async fn gsp_on(
         }
         Method::DELETE => {
             if st.read_only && !st.allow_dry_runs {
-                return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+                return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
             }
             history::reject_at(&params)?;
             let wanted = receipt_wanted(&params, &headers);
@@ -1064,7 +1064,7 @@ pub(super) async fn upload(
     request: axum::extract::Request,
 ) -> ApiResult {
     if st.read_only && !st.allow_dry_runs {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);

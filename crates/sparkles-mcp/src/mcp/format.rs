@@ -1,5 +1,5 @@
 //! The `format` tool: format a SPARQL query or update, Turtle, TriG, N-Triples, N-Quads or
-//! JSON-LD with the engine of `sparkles fmt` and `POST /$/format`. It reads no dataset and
+//! JSON-LD with the engine of `sparkles fmt` and `POST /api/v1/tools/format`. It reads no dataset and
 //! writes nothing. The input is capped at 1 MiB of text and the output at the server's
 //! `--mcp-max-bytes`, and the call runs within its timeout.
 

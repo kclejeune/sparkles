@@ -133,7 +133,7 @@ async fn failed_logins_spend_the_address_budget_before_hashing() {
             app,
             from(ip),
             "POST",
-            "/$/auth/login",
+            "/api/v1/auth/login",
             &[("content-type", "application/json")],
             r#"{"user":"bob","password":"wrong"}"#,
         )
@@ -327,7 +327,14 @@ async fn owners_have_a_token_cap_and_a_mint_rate() {
     assert!(r.text().contains("at most 2 active tokens"), "{}", r.text());
     // revoking makes room
     let id = a.json()["id"].as_str().unwrap().to_string();
-    let r = call(&s.app, "DELETE", &format!("/$/auth/tokens/{id}"), &bob, "").await;
+    let r = call(
+        &s.app,
+        "DELETE",
+        &format!("/api/v1/auth/tokens/{id}"),
+        &bob,
+        "",
+    )
+    .await;
     assert!(r.status.is_success(), "{}", r.text());
     assert_eq!(mint("d").await.status, StatusCode::CREATED);
     // four mints an hour (the refused one counted)
@@ -352,7 +359,7 @@ async fn device_logins_are_limited_per_address() {
             app,
             from(ip),
             "POST",
-            "/$/auth/device",
+            "/api/v1/auth/device",
             &[("content-type", "application/x-www-form-urlencoded")],
             "",
         )
@@ -487,7 +494,7 @@ async fn an_exhausted_address_keeps_valid_credentials_and_health_checks() {
         StatusCode::OK
     );
     assert_eq!(get("/$/ping", vec![]).await, StatusCode::OK);
-    assert_eq!(get("/$/ready", vec![]).await, StatusCode::OK);
+    assert_eq!(get("/api/v1/server/ready", vec![]).await, StatusCode::OK);
     assert_ne!(get("/ui/", vec![]).await, StatusCode::TOO_MANY_REQUESTS);
     // what would verify a password, or look up an unknown token, is refused
     let hashed = metric(&s.app, "sparkles_auth_password_verifications_total").await;
@@ -501,7 +508,7 @@ async fn an_exhausted_address_keeps_valid_credentials_and_health_checks() {
         let app = s.app.clone();
         async move {
             let h = [("content-type", "application/json")];
-            call_from(&app, from(ip), "POST", "/$/auth/login", &h, body)
+            call_from(&app, from(ip), "POST", "/api/v1/auth/login", &h, body)
                 .await
                 .status
         }
@@ -567,7 +574,7 @@ async fn csrf_refusals_on_auth_routes_spend_the_budget() {
             &s.app,
             from(ip),
             "POST",
-            "/$/auth/login",
+            "/api/v1/auth/login",
             &[
                 ("content-type", "application/json"),
                 ("origin", "https://evil.example"),
@@ -654,7 +661,7 @@ async fn device_logins_are_limited_per_network_without_preauth() {
             app,
             from(&ip),
             "POST",
-            "/$/auth/device",
+            "/api/v1/auth/device",
             &[("content-type", "application/x-www-form-urlencoded")],
             "",
         )
@@ -689,7 +696,7 @@ async fn authority_changes_answer_a_retryable_status_without_spending_the_budget
                 &s.app,
                 from(ip),
                 "POST",
-                "/$/auth/login",
+                "/api/v1/auth/login",
                 &[("content-type", "application/json")],
                 r#"{"user":"bob","password":"bob-pw"}"#,
             )

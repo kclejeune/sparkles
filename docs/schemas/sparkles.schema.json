@@ -764,6 +764,13 @@
             "null"
           ]
         },
+        "lockConfig": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "maxAdminBodyMb": {
           "default": null,
           "format": "uint64",

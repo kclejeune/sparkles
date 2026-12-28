@@ -1,7 +1,7 @@
 //! The HTTP routes of repositories and per-dataset backups (policies: `policies.rs`).
 //!
 //! Authorization (the route table in `auth/routes.rs`): `/$/repositories*` needs
-//! `server-admin`, except `GET /$/repositories`, open to every caller and filtered here
+//! `server-admin`, except `GET /api/v1/server/backups/repositories`, open to every caller and filtered here
 //! (full entries for `server-admin`, `{name, type, readonly, reachable}` for callers
 //! with `admin` on some dataset, `[]` otherwise). `/api/v1/datasets/{ds}/backups…` needs `read` (GET)
 //! or `admin` on `{ds}`; the handlers also check that the backup belongs to `{ds}`
@@ -51,39 +51,54 @@ type St = State<Arc<AppState>>;
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/$/repositories",
+            "/api/v1/server/backups/repositories",
             get(list_repositories).post(add_repository),
         )
         .route(
-            "/$/repositories/{repo}",
+            "/api/v1/server/backups/repositories/{repo}",
             get(get_repository)
                 .put(put_repository)
                 .delete(remove_repository),
         )
         .route(
-            "/$/repositories/{repo}/protected/{backup}",
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}",
             get(protected::export),
         )
         .route(
-            "/$/repositories/{repo}/protected/{backup}/check",
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}/check",
             post(protected::check),
         )
         .route(
-            "/$/repositories/{repo}/protected/{backup}/restore",
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}/restore",
             post(protected::restore),
         )
-        .route("/$/repositories/{repo}/test", post(test_repository))
-        .route("/$/repositories/{repo}/verify", post(verify_repository))
         .route(
-            "/$/repositories/{repo}/backups",
+            "/api/v1/server/backups/repositories/{repo}/test",
+            post(test_repository),
+        )
+        .route(
+            "/api/v1/server/backups/repositories/{repo}/verify",
+            post(verify_repository),
+        )
+        .route(
+            "/api/v1/server/backups/repositories/{repo}/backups",
             get(repository_backups).post(runs::datasets),
         )
-        .route("/$/server/backups", post(runs::server))
-        .route("/$/repositories/{repo}/copy", post(runs::copy))
-        .route("/$/repositories/{repo}/gc", post(gc_repository))
-        .route("/$/repositories/{repo}/locks", get(list_locks))
+        .route("/api/v1/server/backups", post(runs::server))
         .route(
-            "/$/repositories/{repo}/locks/{id}",
+            "/api/v1/server/backups/repositories/{repo}/copy",
+            post(runs::copy),
+        )
+        .route(
+            "/api/v1/server/backups/repositories/{repo}/gc",
+            post(gc_repository),
+        )
+        .route(
+            "/api/v1/server/backups/repositories/{repo}/locks",
+            get(list_locks),
+        )
+        .route(
+            "/api/v1/server/backups/repositories/{repo}/locks/{id}",
             axum::routing::delete(break_lock),
         )
         .merge(
@@ -134,6 +149,12 @@ async fn paths_for_caller(req: axum::extract::Request, next: axum::middleware::N
 
 /// A backup error as an HTTP response (`{error, code, …}` with its status).
 pub fn error_response(e: &BackupError) -> Response {
+    if e.code() == Code::ReadOnlyConfig {
+        return crate::http::ApiError::from(crate::config::Refusal::LockedByConfig {
+            scope: crate::config::Domain::Backup,
+        })
+        .into_response();
+    }
     let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = e.public().body();
     let mut r = (status, Json(body.clone())).into_response();
@@ -263,11 +284,11 @@ async fn started_task(
 }
 
 fn accepted(task: Task, location: Option<String>) -> Response {
-    let mut r = (StatusCode::ACCEPTED, Json(task)).into_response();
+    let mut r = crate::http::tasks_ctx::accepted(task);
     if let Some(l) = location
         && let Ok(v) = header::HeaderValue::from_str(&l)
     {
-        r.headers_mut().insert(header::LOCATION, v);
+        r.headers_mut().insert(header::CONTENT_LOCATION, v);
     }
     r
 }
@@ -351,7 +372,7 @@ async fn failed_connection_test_records_the_cached_writer_mode() {
 
 // ----------------------------------------------------------- repositories ------
 
-/// `GET /$/repositories` → `RepositoryList`
+/// `GET /api/v1/server/backups/repositories` → `RepositoryList`
 async fn list_repositories(State(st): St, Extension(p): Extension<Principal>) -> Res {
     let b = backups(&st)?;
     let names: Vec<String> = b.registry.repos.read().keys().cloned().collect();
@@ -539,13 +560,15 @@ async fn add_repository(
     let mut view = b.registry.view(&name)?;
     view.test = test;
     let mut r = (StatusCode::CREATED, Json(view)).into_response();
-    if let Ok(v) = header::HeaderValue::from_str(&format!("/$/repositories/{name}")) {
+    if let Ok(v) =
+        header::HeaderValue::from_str(&format!("/api/v1/server/backups/repositories/{name}"))
+    {
         r.headers_mut().insert(header::LOCATION, v);
     }
     Ok(r)
 }
 
-/// `GET /$/repositories/{repo}` → `Repository` (its totals are refreshed in the
+/// `GET /api/v1/server/backups/repositories/{repo}` → `Repository` (its totals are refreshed in the
 /// background)
 async fn get_repository(State(st): St, Path(name): Path<String>) -> Res {
     let b = backups(&st)?;
@@ -554,7 +577,7 @@ async fn get_repository(State(st): St, Path(name): Path<String>) -> Res {
     Ok(Json(view).into_response())
 }
 
-/// `PUT /$/repositories/{repo}` (body `RepoConfig`) → `Repository`;
+/// `PUT /api/v1/server/backups/repositories/{repo}` (body `RepoConfig`) → `Repository`;
 /// `409 location-immutable`, `409 read-only-config`
 async fn put_repository(
     State(st): St,
@@ -621,7 +644,7 @@ async fn put_repository(
     Ok(Json(b.registry.view(&name)?).into_response())
 }
 
-/// `DELETE /$/repositories/{repo}` → `204`; `409 repository-in-use`
+/// `DELETE /api/v1/server/backups/repositories/{repo}` → `204`; `409 repository-in-use`
 async fn remove_repository(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -680,7 +703,7 @@ async fn remove_repository(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `POST /$/repositories/{repo}/test` → `TestReport`
+/// `POST /api/v1/server/backups/repositories/{repo}/test` → `TestReport`
 async fn test_repository(State(st): St, Path(name): Path<String>) -> Res {
     let b = backups(&st)?;
     let (generation, mut encrypted) = {
@@ -731,7 +754,7 @@ async fn test_repository(State(st): St, Path(name): Path<String>) -> Res {
     Ok(Json(report).into_response())
 }
 
-/// `POST /$/repositories/{repo}/verify` (body `VerifyRequest`, `exists` or `data`) →
+/// `POST /api/v1/server/backups/repositories/{repo}/verify` (body `VerifyRequest`, `exists` or `data`) →
 /// `202` task `backup-verify` (server-scoped), `detail: VerifyReport`
 async fn verify_repository(State(st): St, Path(name): Path<String>, body: Bytes) -> Res {
     let b = backups(&st)?;
@@ -775,7 +798,7 @@ async fn verify_repository(State(st): St, Path(name): Path<String>, body: Bytes)
     Ok(accepted(started_task(&st, task, rx).await, None))
 }
 
-/// `GET /$/repositories/{repo}/backups[?dataset=&datasetId=&policy=&limit=&before=]` →
+/// `GET /api/v1/server/backups/repositories/{repo}/backups[?dataset=&datasetId=&policy=&limit=&before=]` →
 /// `BackupPage`
 async fn repository_backups(State(st): St, Path(name): Path<String>, uri: Uri) -> Res {
     let b = backups(&st)?;
@@ -816,7 +839,7 @@ async fn repository_backups(State(st): St, Path(name): Path<String>, uri: Uri) -
     Ok(Json(BackupPage { backups, next }).into_response())
 }
 
-/// `POST /$/repositories/{repo}/gc` (body `GcRequest`) → `202` task `backup-gc`
+/// `POST /api/v1/server/backups/repositories/{repo}/gc` (body `GcRequest`) → `202` task `backup-gc`
 /// (server-scoped), `detail: GcReport`
 async fn gc_repository(
     State(st): St,
@@ -838,7 +861,7 @@ async fn gc_repository(
     Ok(accepted(started_task(&st, task, rx).await, None))
 }
 
-/// `GET /$/repositories/{repo}/locks` → `LockList`
+/// `GET /api/v1/server/backups/repositories/{repo}/locks` → `LockList`
 async fn list_locks(State(st): St, Path(name): Path<String>) -> Res {
     let b = backups(&st)?;
     b.registry.config(&name)?;
@@ -849,7 +872,7 @@ async fn list_locks(State(st): St, Path(name): Path<String>) -> Res {
     .into_response())
 }
 
-/// `DELETE /$/repositories/{repo}/locks/{id}` → `204` (audited)
+/// `DELETE /api/v1/server/backups/repositories/{repo}/locks/{id}` → `204` (audited)
 async fn break_lock(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -1377,7 +1400,7 @@ async fn enqueue_restore(
     );
     Ok(accepted(
         started_task(&st, task, rx).await,
-        Some(format!("/$/datasets/{target}")),
+        Some(format!("/api/v1/datasets/{target}")),
     ))
 }
 

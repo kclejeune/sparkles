@@ -1,4 +1,4 @@
-//! `POST /$/format`: format a document. A JSON body (`{text, language?, cursorOffset?,
+//! `POST /api/v1/tools/format`: format a document. A JSON body (`{text, language?, cursorOffset?,
 //! options?}`, the UI) gets a JSON answer with the cursor mapped (in UTF-16 code units);
 //! a raw body (curl) gets the formatted text in its own media type, with
 //! `Sparkles-Format-Changed`. The style options are camelCase keys, in the JSON body or
@@ -26,11 +26,11 @@ pub fn routes(st: &AppState) -> Router<Arc<AppState>> {
     let limit = st.format.max_bytes.map_or(usize::MAX, |b| b as usize);
     Router::new()
         .route(
-            "/$/format",
+            "/api/v1/tools/format",
             post(format).layer(DefaultBodyLimit::max(limit)),
         )
         .route(
-            "/$/lint",
+            "/api/v1/tools/lint",
             post(super::lint::lint_handler).layer(DefaultBodyLimit::max(limit)),
         )
 }

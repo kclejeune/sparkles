@@ -1,4 +1,4 @@
-//! `POST /{ds}/sparql/explain` (C18 §6.6.6): a query's plan with its node ids, the
+//! `POST /api/v1/datasets/{ds}/ai/query-explanations` (C18 §6.6.6): a query's plan with its node ids, the
 //! notes and the description, as server-sent events or, with `Accept:
 //! application/json`, as one object.
 //!
@@ -26,7 +26,10 @@ use std::time::Instant;
 pub const MAX_PLAN_BYTES: usize = 2 << 20;
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/{ds}/sparql/explain", post(explain_route))
+    Router::new().route(
+        "/api/v1/datasets/{ds}/ai/query-explanations",
+        post(explain_route),
+    )
 }
 
 fn bad(m: impl Into<String>) -> crate::http::ApiError {

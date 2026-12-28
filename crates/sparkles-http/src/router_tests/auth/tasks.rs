@@ -19,20 +19,20 @@ fn ids(r: &R) -> Vec<String> {
 async fn cancel_needs_admin_on_the_task_dataset() {
     let s = auth_server();
     let id = spin(&s.state, "wiki", true, Arc::default());
-    let uri = format!("/$/tasks/{id}");
+    let uri = format!("/api/v1/server/tasks/{id}");
     // bob writes wiki: he sees the task but may not cancel it
     assert_eq!(
         get_as(&s.app, &uri, Some(&b("bob"))).await.status,
         StatusCode::OK
     );
-    let r = delete_as(&s.app, &uri, &b("bob")).await;
+    let r = cancel_task_as(&s.app, &uri, &b("bob")).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(r.err()["error"], "admin access to /wiki required");
     // anonymous cannot see it at all
-    let r = call(&s.app, "DELETE", &uri, &[], "").await;
+    let r = call(&s.app, "POST", &format!("{uri}/cancel"), &[], "").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // carol administers wiki
-    let r = delete_as(&s.app, &uri, &b("carol")).await;
+    let r = cancel_task_as(&s.app, &uri, &b("carol")).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(wait_done(&s.state, &id).await.state, "cancelled");
 }
@@ -60,8 +60,8 @@ async fn a_projection_task_is_cancelled_by_its_readers() {
             Ok("stopped".into())
         },
     );
-    let uri = format!("/$/tasks/{id}");
-    let r = delete_as(&s.app, &uri, &b("bob")).await;
+    let uri = format!("/api/v1/server/tasks/{id}");
+    let r = cancel_task_as(&s.app, &uri, &b("bob")).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(wait_done(&s.state, &id).await.state, "cancelled");
 }
@@ -81,13 +81,16 @@ async fn backup_routes_are_authorized() {
     };
     let passed = StatusCode::NOT_IMPLEMENTED;
     // the repository listing is open (and filtered by its handler)
-    assert_eq!(status("GET", "/$/repositories", "bob").await, passed);
+    assert_eq!(
+        status("GET", "/api/v1/server/backups/repositories", "bob").await,
+        passed
+    );
     for (m, uri) in [
-        ("POST", "/$/repositories"),
-        ("GET", "/$/repositories/local"),
-        ("GET", "/$/repositories/local/backups"),
-        ("POST", "/$/backup-policies/preview"),
-        ("GET", "/$/backup-policies"),
+        ("POST", "/api/v1/server/backups/repositories"),
+        ("GET", "/api/v1/server/backups/repositories/local"),
+        ("GET", "/api/v1/server/backups/repositories/local/backups"),
+        ("POST", "/api/v1/server/backups/policies/preview"),
+        ("GET", "/api/v1/server/backups/policies"),
     ] {
         assert_eq!(
             status(m, uri, "carol").await,
@@ -147,7 +150,7 @@ async fn server_scoped_tasks_are_for_server_admins() {
     let s = auth_server();
     let stop = Arc::new(AtomicBool::new(false));
     let id = spin(&s.state, "", true, stop.clone());
-    let uri = format!("/$/tasks/{id}");
+    let uri = format!("/api/v1/server/tasks/{id}");
     for user in ["bob", "carol"] {
         let r = get_as(&s.app, "/$/tasks", Some(&b(user))).await;
         assert!(!ids(&r).contains(&id), "{user} sees {id}");
@@ -156,13 +159,13 @@ async fn server_scoped_tasks_are_for_server_admins() {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            delete_as(&s.app, &uri, &b(user)).await.status,
+            cancel_task_as(&s.app, &uri, &b(user)).await.status,
             StatusCode::NOT_FOUND
         );
     }
     let r = get_as(&s.app, "/$/tasks", Some(&b("alice"))).await;
     assert!(ids(&r).contains(&id));
-    let r = delete_as(&s.app, &uri, &b("alice")).await;
+    let r = cancel_task_as(&s.app, &uri, &b("alice")).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(wait_done(&s.state, &id).await.state, "cancelled");
 }
@@ -198,8 +201,13 @@ async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
     };
     let r = start("bob").await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let uri = "/$/running/running-a";
-    let list = get_as(&s.app, "/$/running?dataset=wiki", Some(&b("bob"))).await;
+    let uri = "/api/v1/server/queries/running-a";
+    let list = get_as(
+        &s.app,
+        "/api/v1/server/queries?dataset=wiki",
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(ids(&list), ["running-a"]);
     assert_eq!(list.json()[0]["principal"], "user:bob");
     let entry = &list.json()[0];
@@ -211,9 +219,17 @@ async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
     );
     // neither the query text nor a term of it is kept
     assert!(!list.text().contains("urn:p"), "{}", list.text());
-    assert!(ids(&get_as(&s.app, "/$/running?dataset=public", Some(&b("bob"))).await).is_empty());
+    assert!(
+        ids(&get_as(
+            &s.app,
+            "/api/v1/server/queries?dataset=public",
+            Some(&b("bob"))
+        )
+        .await)
+        .is_empty()
+    );
     for user in [None, Some(b("carol"))] {
-        assert!(ids(&get_as(&s.app, "/$/running", user.as_deref()).await).is_empty());
+        assert!(ids(&get_as(&s.app, "/api/v1/server/queries", user.as_deref()).await).is_empty());
         assert_eq!(
             get_as(&s.app, uri, user.as_deref()).await.status,
             StatusCode::NOT_FOUND
@@ -228,7 +244,7 @@ async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
     let assigned = duplicate.headers()["sparkles-query-id"].to_str().unwrap();
     assert_ne!(assigned, "running-a");
     assert_eq!(duplicate.headers()["x-request-id"], "running-a");
-    let selected = format!("/$/running/{assigned}");
+    let selected = format!("/api/v1/server/queries/{assigned}");
     assert_eq!(
         delete_as(&s.app, &selected, &b("bob")).await.status,
         StatusCode::ACCEPTED
@@ -254,7 +270,7 @@ async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
     assert_eq!(
         delete_as(
             &s.app,
-            "/$/running/running-a?principal=user:carol",
+            "/api/v1/server/queries/running-a?principal=user:carol",
             &b("alice")
         )
         .await
@@ -270,7 +286,7 @@ async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
     .expect("cancelled stream stayed open");
     assert!(body.is_err());
     drop(other);
-    assert!(ids(&get_as(&s.app, "/$/running", Some(&b("alice"))).await).is_empty());
+    assert!(ids(&get_as(&s.app, "/api/v1/server/queries", Some(&b("alice"))).await).is_empty());
 }
 
 #[tokio::test]
@@ -312,12 +328,19 @@ async fn running_query_ids_isolate_access_scopes_and_anonymous_requests() {
     assert!(Arc::ptr_eq(&visible[0].cancel, &cancelled));
     let admin = b("alice");
     assert_eq!(
-        delete_as(&s.app, "/$/running/same?principal=oidc:reader", &admin)
-            .await
-            .status,
+        delete_as(
+            &s.app,
+            "/api/v1/server/queries/same?principal=oidc:reader",
+            &admin
+        )
+        .await
+        .status,
         StatusCode::CONFLICT
     );
-    let uri = format!("/$/running/same?registration={}", visible[0].registration);
+    let uri = format!(
+        "/api/v1/server/queries/same?registration={}",
+        visible[0].registration
+    );
     assert_eq!(
         delete_as(&s.app, &uri, &admin).await.status,
         StatusCode::ACCEPTED
@@ -366,13 +389,13 @@ async fn running_queries_report_their_progress_and_limits() {
         assert_eq!(j["rowsEmitted"], 0, "{j}");
         assert_eq!(j["memoryBytes"], 0, "{j}");
     };
-    let one = get_as(&s.app, "/$/running/limited", Some(&admin))
+    let one = get_as(&s.app, "/api/v1/server/queries/limited", Some(&admin))
         .await
         .json();
     fresh(&one);
     assert_eq!(one["timeoutMs"], 2500);
     assert_eq!(one["memoryLimitBytes"], 64 << 20);
-    let other = get_as(&s.app, "/$/running/unlimited", Some(&admin))
+    let other = get_as(&s.app, "/api/v1/server/queries/unlimited", Some(&admin))
         .await
         .json();
     fresh(&other);
@@ -393,7 +416,7 @@ async fn running_queries_report_their_progress_and_limits() {
         panic!("a SELECT cursor");
     };
     while cursor.next_batch().unwrap().is_some() {}
-    let stopped = delete_as(&s.app, "/$/running/limited", &admin).await;
+    let stopped = delete_as(&s.app, "/api/v1/server/queries/limited", &admin).await;
     assert_eq!(stopped.status, StatusCode::ACCEPTED);
     let j = stopped.json();
     assert_eq!(j["state"], "cancelling");
@@ -416,7 +439,7 @@ datasets = {{ wiki = "read", "wiki-*" = "admin" }}
 "#,
         user_pw("mover")
     ));
-    let uri = "/$/datasets/wiki/clone";
+    let uri = "/api/v1/datasets/wiki/clone";
     let body = r#"{"name": "wiki-copy", "type": "mem", "jobs": "copy"}"#;
     // the caller reads the source and administers the target
     let r = get_as(&s.app, &format!("/wiki{ASK}"), Some(&b("mover"))).await;

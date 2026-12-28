@@ -1,4 +1,4 @@
-//! Runs of governed metrics over HTTP (item 1328): `/{ds}/queries/{name}` of a definition
+//! Runs of governed metrics over HTTP (item 1328): `/api/v1/datasets/{ds}/stored-queries/{name}/run` of a definition
 //! with a metric answers one JSON document with the values, the version of the definition
 //! and the commit they were computed on.
 

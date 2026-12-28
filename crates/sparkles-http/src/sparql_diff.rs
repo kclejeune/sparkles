@@ -1,4 +1,4 @@
-//! `POST /{ds}/sparql/diff`: the rows a SELECT query returns at one state and not at
+//! `POST /api/v1/datasets/{ds}/sparql/diff`: the rows a SELECT query returns at one state and not at
 //! another, for results too large to compare in the browser (docs/specs/U01-time-slider.md).
 //!
 //! The query is the request body (`application/sparql-query`, or a form with `query`). `from`

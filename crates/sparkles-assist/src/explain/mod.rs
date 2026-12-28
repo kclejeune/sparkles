@@ -2,7 +2,7 @@
 //! description of what the query asks, computed from the plan alone, and the checks on
 //! the prose that the `explain` role writes from them.
 //!
-//! Everything here reads a plan as JSON, in the form `/{ds}/explain`, the
+//! Everything here reads a plan as JSON, in the form `/api/v1/datasets/{ds}/sparql/plan`, the
 //! `application/x-sparkles+json` result format and its error body write it: a
 //! `PlanNode` tree, or a streaming `CursorPlan` tree. Each node is named by its id, the
 //! path of child indexes from the root (`0`, `0.1`, `0.1.2`), which this module derives

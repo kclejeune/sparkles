@@ -1,4 +1,4 @@
-//! Cloning a dataset into a new persistent dataset (`POST /$/datasets/{ds}/clone`).
+//! Cloning a dataset into a new persistent dataset (`POST /api/v1/datasets/{ds}/clone`).
 
 use super::*;
 use std::path::Path;
@@ -59,9 +59,12 @@ async fn clone_a_dataset() {
     let dir = tempfile::tempdir().unwrap();
     let st = prod(dir.path());
     let app = router(st.clone());
-    let (r, h) = post(&app, "/$/datasets/prod/clone?name=prod-sandbox").await;
+    let (r, h) = post(&app, "/api/v1/datasets/prod/clone?name=prod-sandbox").await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
-    assert_eq!(h["location"], "/$/datasets/prod-sandbox");
+    assert_eq!(
+        h["location"],
+        format!("/api/v1/server/tasks/{}", r.json()["id"].as_str().unwrap())
+    );
     let task = r.json();
     assert_eq!(task["kind"], "clone");
     assert_eq!(task["dataset"], "prod");
@@ -140,35 +143,41 @@ async fn clone_names_conflict_and_are_validated() {
     st.attach("mem", DbType::Mem, None).unwrap();
     let app = router(st.clone());
     for (path, status) in [
-        ("/$/datasets/prod/clone?name=mem", StatusCode::CONFLICT),
-        ("/$/datasets/prod/clone?name=prod", StatusCode::CONFLICT),
+        ("/api/v1/datasets/prod/clone?name=mem", StatusCode::CONFLICT),
         (
-            "/$/datasets/prod/clone?name=.hidden",
-            StatusCode::BAD_REQUEST,
+            "/api/v1/datasets/prod/clone?name=prod",
+            StatusCode::CONFLICT,
         ),
-        ("/$/datasets/prod/clone?name=a%2Fb", StatusCode::BAD_REQUEST),
-        ("/$/datasets/prod/clone", StatusCode::BAD_REQUEST),
         (
-            "/$/datasets/prod/clone?name=x&inferences=keep",
+            "/api/v1/datasets/prod/clone?name=.hidden",
             StatusCode::BAD_REQUEST,
         ),
         (
-            "/$/datasets/prod/clone?name=x&type=disk",
+            "/api/v1/datasets/prod/clone?name=a%2Fb",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/api/v1/datasets/prod/clone", StatusCode::BAD_REQUEST),
+        (
+            "/api/v1/datasets/prod/clone?name=x&inferences=keep",
             StatusCode::BAD_REQUEST,
         ),
         (
-            "/$/datasets/prod/clone?name=x&mode=fast",
+            "/api/v1/datasets/prod/clone?name=x&type=disk",
             StatusCode::BAD_REQUEST,
         ),
         (
-            "/$/datasets/prod/clone?name=x&graph=not%20an%20iri",
+            "/api/v1/datasets/prod/clone?name=x&mode=fast",
             StatusCode::BAD_REQUEST,
         ),
         (
-            "/$/datasets/prod/clone?name=x&graph=urn:x-arq:UnionGraph",
+            "/api/v1/datasets/prod/clone?name=x&graph=not%20an%20iri",
             StatusCode::BAD_REQUEST,
         ),
-        ("/$/datasets/nope/clone?name=x", StatusCode::NOT_FOUND),
+        (
+            "/api/v1/datasets/prod/clone?name=x&graph=urn:x-arq:UnionGraph",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/api/v1/datasets/nope/clone?name=x", StatusCode::NOT_FOUND),
     ] {
         let (r, _) = post(&app, path).await;
         assert_eq!(r.status, status, "{path}: {}", r.text());
@@ -176,7 +185,7 @@ async fn clone_names_conflict_and_are_validated() {
 
     // a name being created by a running task
     let held = st.reserve("busy", "42").unwrap();
-    let (r, _) = post(&app, "/$/datasets/prod/clone?name=busy").await;
+    let (r, _) = post(&app, "/api/v1/datasets/prod/clone?name=busy").await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert_eq!(
         r.json()["error"],
@@ -197,7 +206,7 @@ async fn clone_names_conflict_and_are_validated() {
 
     // a directory that is not a registered dataset is never adopted
     std::fs::create_dir(dir.path().join("databases/ghost")).unwrap();
-    let (r, _) = post(&app, "/$/datasets/prod/clone?name=ghost").await;
+    let (r, _) = post(&app, "/api/v1/datasets/prod/clone?name=ghost").await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     // a code and a message for the client, without the server's directory layout
     let body = r.json();
@@ -209,7 +218,7 @@ async fn clone_names_conflict_and_are_validated() {
     // JSON body
     let r = send(
         &app,
-        Request::post("/$/datasets/prod/clone")
+        Request::post("/api/v1/datasets/prod/clone")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"name":"from-json","inferences":"drop"}"#))
             .unwrap(),
@@ -226,8 +235,8 @@ async fn clone_names_conflict_and_are_validated() {
     // read-only servers refuse
     let ro = open(tempfile::tempdir().unwrap().path(), true);
     ro.attach("m", DbType::Mem, None).unwrap();
-    let (r, _) = post(&router(ro), "/$/datasets/m/clone?name=x").await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let (r, _) = post(&router(ro), "/api/v1/datasets/m/clone?name=x").await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -236,7 +245,7 @@ async fn failed_clones_leave_nothing_behind() {
     let st = prod(dir.path());
     let app = router(st.clone());
     let name = sparkles_runtime::clone::FAIL_BEFORE_RENAME;
-    let (r, _) = post(&app, &format!("/$/datasets/prod/clone?name={name}")).await;
+    let (r, _) = post(&app, &format!("/api/v1/datasets/prod/clone?name={name}")).await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let t = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
     assert_eq!(t.state, "failed");
@@ -265,7 +274,7 @@ async fn cancelled_clones_leave_nothing_behind() {
     let st = prod(dir.path());
     let app = router(st.clone());
     // clone tasks accept cancellation
-    let (r, _) = post(&app, "/$/datasets/prod/clone?name=c1").await;
+    let (r, _) = post(&app, "/api/v1/datasets/prod/clone?name=c1").await;
     assert_eq!(r.json()["cancellable"], true);
     let t = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
     assert_eq!(t.state, "done");
@@ -302,7 +311,7 @@ async fn clones_copy_or_drop_the_inferences() {
     let app = router(st.clone());
     let r = send(
         &app,
-        Request::post("/$/reason/prod")
+        Request::post("/api/v1/datasets/prod/reasoning")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"profile":"rdfs"}"#))
             .unwrap(),
@@ -319,7 +328,7 @@ async fn clones_copy_or_drop_the_inferences() {
     for (name, mode) in [("with", "copy"), ("without", "drop")] {
         let (r, _) = post(
             &app,
-            &format!("/$/datasets/prod/clone?name={name}&inferences={mode}"),
+            &format!("/api/v1/datasets/prod/clone?name={name}&inferences={mode}"),
         )
         .await;
         let t = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
@@ -345,7 +354,7 @@ async fn clones_copy_or_drop_the_inferences() {
     ] {
         let (r, _) = post(
             &app,
-            &format!("/$/datasets/prod/clone?name={name}&{graphs}"),
+            &format!("/api/v1/datasets/prod/clone?name={name}&{graphs}"),
         )
         .await;
         let t = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
@@ -367,11 +376,13 @@ async fn clones_copy_or_drop_the_inferences() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
-    let (r, _) = post(&app, "/$/datasets/prod/clone?name=stale").await;
+    let (r, _) = post(&app, "/api/v1/datasets/prod/clone?name=stale").await;
     wait_task(&st, r.json()["id"].as_str().unwrap()).await;
     let s = send(
         &app,
-        Request::get("/$/reason/stale").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/datasets/stale/reasoning")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await
     .json();
@@ -403,7 +414,11 @@ async fn clones_share_files_when_they_can() {
         ("link", "&mode=link", Some("link")),
         ("rebuild", "&mode=rebuild", Some("rebuild")),
     ] {
-        let (r, _) = post(&app, &format!("/$/datasets/prod/clone?name={name}{query}")).await;
+        let (r, _) = post(
+            &app,
+            &format!("/api/v1/datasets/prod/clone?name={name}{query}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         let id = r.json()["id"].as_str().unwrap().to_string();
         let t = wait_task(&st, &id).await;
@@ -429,7 +444,7 @@ async fn clones_share_files_when_they_can() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
-    let (r, _) = post(&app, "/$/datasets/prod/clone?name=later").await;
+    let (r, _) = post(&app, "/api/v1/datasets/prod/clone?name=later").await;
     let id = r.json()["id"].as_str().unwrap().to_string();
     assert_eq!(wait_task(&st, &id).await.state, "done");
     let d = detail(&st, &id);
@@ -470,9 +485,12 @@ async fn clone_into_memory() {
     let dir = tempfile::tempdir().unwrap();
     let st = prod(dir.path());
     let app = router(st.clone());
-    let (r, h) = post(&app, "/$/datasets/prod/clone?name=scratch&type=mem").await;
+    let (r, h) = post(&app, "/api/v1/datasets/prod/clone?name=scratch&type=mem").await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
-    assert_eq!(h["location"], "/$/datasets/scratch");
+    assert_eq!(
+        h["location"],
+        format!("/api/v1/server/tasks/{}", r.json()["id"].as_str().unwrap())
+    );
     let id = r.json()["id"].as_str().unwrap().to_string();
     let t = wait_task(&st, &id).await;
     assert_eq!(t.state, "done", "{t:?}");
@@ -501,7 +519,7 @@ async fn clone_into_memory() {
     for (name, ty) in [("kept", "persistent"), ("scratch2", "mem")] {
         let (r, _) = post(
             &app,
-            &format!("/$/datasets/scratch/clone?name={name}&type={ty}"),
+            &format!("/api/v1/datasets/scratch/clone?name={name}&type={ty}"),
         )
         .await;
         let t = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
@@ -526,7 +544,7 @@ async fn partial_clones() {
     let g = "http://ex.org/g";
     let (r, _) = post(
         &app,
-        &format!("/$/datasets/prod/clone?name=only-g&graph={g}"),
+        &format!("/api/v1/datasets/prod/clone?name=only-g&graph={g}"),
     )
     .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
@@ -561,7 +579,7 @@ async fn partial_clones() {
     // the default graph, from a JSON body, into memory
     let r = send(
         &app,
-        Request::post("/$/datasets/prod/clone")
+        Request::post("/api/v1/datasets/prod/clone")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{"name":"only-default","graphs":["default"],"type":"mem"}"#,
@@ -579,7 +597,7 @@ async fn partial_clones() {
     );
     let r = send(
         &app,
-        Request::post("/$/datasets/prod/clone")
+        Request::post("/api/v1/datasets/prod/clone")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"name":"bad","graphs":"default"}"#))
             .unwrap(),
@@ -645,7 +663,7 @@ async fn archive_round_trip_and_failed_import_release_the_target() {
         oxrdfio::RdfFormat::Turtle,
     );
     assert_eq!(count(&app, "prod", ALL).await, 6);
-    let export = get_uri(&app, "/$/export/prod?branch=dev").await;
+    let export = get_uri(&app, "/api/v1/datasets/prod/archive?branch=dev").await;
     assert_eq!(export.status, StatusCode::OK, "{}", export.text());
     assert_eq!(export.content_type, sparkles::cloning::ARCHIVE_MEDIA_TYPE);
     let mut corrupt = export.body.clone();
@@ -653,7 +671,7 @@ async fn archive_round_trip_and_failed_import_release_the_target() {
     for (bytes, expected) in [(corrupt, "failed"), (export.body, "done")] {
         let r = send(
             &app,
-            Request::post("/$/datasets/prod/clone?name=restored")
+            Request::post("/api/v1/datasets/prod/clone?name=restored")
                 .header(header::CONTENT_TYPE, sparkles::cloning::ARCHIVE_MEDIA_TYPE)
                 .body(Body::from(bytes))
                 .unwrap(),
@@ -753,24 +771,31 @@ async fn memory_clones_validate_writes_and_run_stored_queries() {
             send(&app, req).await.status
         };
         let people = async |ds: &str| {
-            let r = get_uri(&app, &format!("/{ds}/queries/people")).await;
+            let r = get_uri(
+                &app,
+                &format!("/api/v1/datasets/{ds}/stored-queries/people/run"),
+            )
+            .await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.text());
             r.json()["results"]["bindings"].as_array().unwrap().len()
         };
-        put("/$/validation/prod", guard).await;
+        put("/api/v1/datasets/prod/settings/validation", guard).await;
         put(
-            "/$/queries/prod/people",
+            "/api/v1/datasets/prod/stored-queries/people",
             json!({ "query": "SELECT ?s { ?s a <urn:P> }" }),
         )
         .await;
         let head = st.get("prod").unwrap().store.head_commit().seq;
 
-        let (r, _) = post(&app, "/$/datasets/prod/clone?name=scratch&type=mem").await;
+        let (r, _) = post(&app, "/api/v1/datasets/prod/clone?name=scratch&type=mem").await;
         let t = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
         assert_eq!(t.state, "done", "{t:?}");
 
         let config = async |ds: &str| {
-            get_uri(&app, &format!("/$/validation/{ds}")).await.json()["config"].clone()
+            get_uri(&app, &format!("/api/v1/datasets/{ds}/settings/validation"))
+                .await
+                .json()["config"]
+                .clone()
         };
         assert!(config("scratch").await.is_object());
         let refused = update("scratch", "INSERT DATA { <urn:bad> a <urn:P> }").await;
@@ -781,9 +806,17 @@ async fn memory_clones_validate_writes_and_run_stored_queries() {
         assert_eq!((people("scratch").await, people("prod").await), (1, 0));
 
         // the clone's settings are its own
-        let r = send(&app, empty_req("DELETE", "/$/validation/scratch")).await;
+        let r = send(
+            &app,
+            empty_req("DELETE", "/api/v1/datasets/scratch/settings/validation"),
+        )
+        .await;
         assert!(r.status.is_success(), "{}", r.text());
-        let r = send(&app, empty_req("DELETE", "/$/queries/scratch/people")).await;
+        let r = send(
+            &app,
+            empty_req("DELETE", "/api/v1/datasets/scratch/stored-queries/people"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
         let bad = "INSERT DATA { <urn:bad> a <urn:P> }";
         assert_eq!(update("scratch", bad).await, StatusCode::OK);

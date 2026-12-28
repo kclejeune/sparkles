@@ -143,7 +143,7 @@ mod tokens {
     pub(super) async fn mint_as(app: &Router, creds: &[(&str, &str)], body: &str) -> R {
         let mut h = vec![("content-type", "application/json")];
         h.extend_from_slice(creds);
-        call(app, "POST", "/$/auth/tokens", &h, body).await
+        call(app, "POST", "/api/v1/auth/tokens", &h, body).await
     }
 }
 
@@ -223,7 +223,7 @@ async fn auth_disabled_is_unchanged() {
     let d = get_as(&s.app, "/$/datasets", None).await.json();
     assert_eq!(names(&d).len(), 4);
     assert!(d["datasets"][0].get("access").is_none());
-    let w = get_as(&s.app, "/$/whoami", None).await.json();
+    let w = get_as(&s.app, "/api/v1/auth/me", None).await.json();
     assert_eq!(w["authEnabled"], false);
     assert_eq!(w["principal"]["kind"], "local");
     assert_eq!(w["datasets"]["wiki"], "admin");
@@ -532,7 +532,15 @@ async fn read_only_direct_naming_answers_readers_with_405() {
             "{method}: {}",
             r.text()
         );
-        assert_eq!(r.header("allow"), "GET, HEAD, OPTIONS", "{method}");
+        assert_eq!(
+            r.header("allow"),
+            if method == "PATCH" {
+                "GET,HEAD,POST,PUT,DELETE"
+            } else {
+                "GET, HEAD, OPTIONS"
+            },
+            "{method}"
+        );
     }
     // anonymous callers may read `public`, so they learn the 405 too
     let r = send("PUT", "/public/graphs/one", None).await;
@@ -736,11 +744,11 @@ async fn auth_bodies_are_small() {
     let form = format!("grant_type=x&device_code={pad}");
     let alice = b("alice");
     for (uri, ct, body, auth) in [
-        ("/$/auth/login", "application/json", &json, None),
-        ("/$/auth/device", FORM, &form, None),
-        ("/$/auth/token", FORM, &form, None),
+        ("/api/v1/auth/login", "application/json", &json, None),
+        ("/api/v1/auth/device", FORM, &form, None),
+        ("/api/v1/auth/token", FORM, &form, None),
         (
-            "/$/auth/tokens",
+            "/api/v1/auth/tokens",
             "application/json",
             &json,
             Some(alice.as_str()),
@@ -765,7 +773,7 @@ async fn auth_bodies_are_small() {
         ("content-type", "application/json"),
         ("origin", s.fixture.public_url),
     ];
-    let r = call(&s.app, "POST", "/$/auth/login", &h, &ok).await;
+    let r = call(&s.app, "POST", "/api/v1/auth/login", &h, &ok).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
 }
 
@@ -817,7 +825,7 @@ async fn admin_operations_and_clone_target() {
     .await;
     assert_eq!(create.status, StatusCode::FORBIDDEN);
     assert_eq!(create.json()["error"], "server-admin permission required");
-    let clone = post("/$/datasets/wiki/clone?name=wiki-sandbox", "carol").await;
+    let clone = post("/api/v1/datasets/wiki/clone?name=wiki-sandbox", "carol").await;
     assert_eq!(clone.status, StatusCode::ACCEPTED, "{}", clone.text());
     let t = wait_task(&s.state, clone.json()["id"].as_str().unwrap()).await;
     assert_eq!(t.state, "done", "{:?}", t.message);
@@ -832,13 +840,13 @@ async fn admin_operations_and_clone_target() {
         .cloned()
         .unwrap();
     assert_eq!(sandbox["access"], "admin");
-    let prod = post("/$/datasets/wiki/clone?name=prod", "carol").await;
+    let prod = post("/api/v1/datasets/wiki/clone?name=prod", "carol").await;
     assert_eq!(prod.status, StatusCode::FORBIDDEN);
     assert_eq!(
         prod.json()["error"],
         "no admin access to the target name /prod"
     );
-    let bob = post("/$/datasets/wiki/clone?name=wiki-2", "bob").await;
+    let bob = post("/api/v1/datasets/wiki/clone?name=wiki-2", "bob").await;
     assert_eq!(bob.status, StatusCode::FORBIDDEN);
 }
 
@@ -864,10 +872,20 @@ async fn tasks_are_filtered() {
             .iter()
             .all(|t| t["id"] != id.as_str())
     );
-    let one = get_as(&s.app, &format!("/$/tasks/{id}"), Some(&b("bob"))).await;
+    let one = get_as(
+        &s.app,
+        &format!("/api/v1/server/tasks/{id}"),
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(one.status, StatusCode::NOT_FOUND);
     assert_eq!(one.json()["error"], "no such task");
-    let alice = get_as(&s.app, &format!("/$/tasks/{id}"), Some(&b("alice"))).await;
+    let alice = get_as(
+        &s.app,
+        &format!("/api/v1/server/tasks/{id}"),
+        Some(&b("alice")),
+    )
+    .await;
     assert_eq!(alice.status, StatusCode::OK);
     let anon = get_as(&s.app, "/$/tasks", None).await;
     assert_eq!(anon.status, StatusCode::OK);
@@ -893,14 +911,14 @@ async fn server_routes() {
             .contains("# TYPE sparkles_requests_total counter")
     );
     assert_eq!(get_as(&s.app, "/$/ping", None).await.status, StatusCode::OK);
-    let ready = get_as(&s.app, "/$/ready", None).await;
+    let ready = get_as(&s.app, "/api/v1/server/ready", None).await;
     assert_eq!(ready.status, StatusCode::OK);
     assert_eq!(names(&ready.json()), ["public"]);
-    let all = get_as(&s.app, "/$/ready", Some(&bearer(&t_prom())))
+    let all = get_as(&s.app, "/api/v1/server/ready", Some(&bearer(&t_prom())))
         .await
         .json();
     assert_eq!(names(&all).len(), 4);
-    let secret = get_as(&s.app, "/$/ready/secret", Some(&b("bob"))).await;
+    let secret = get_as(&s.app, "/api/v1/datasets/secret/ready", Some(&b("bob"))).await;
     assert_eq!(secret.status, StatusCode::NOT_FOUND);
     // the --metrics-addr listener asks for the same permission
     let m = crate::obs::metrics_router(s.state.clone());
@@ -1154,7 +1172,12 @@ async fn task_messages_show_paths_to_server_admins_only() {
     let m = msg.clone();
     let id = s.state.start_task("backup", "wiki", move |_| Ok(m)).id;
     wait_task(&s.state, &id).await;
-    let bob = get_as(&s.app, &format!("/$/tasks/{id}"), Some(&b("bob"))).await;
+    let bob = get_as(
+        &s.app,
+        &format!("/api/v1/server/tasks/{id}"),
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(bob.status, StatusCode::OK);
     assert_eq!(
         bob.json()["message"],
@@ -1169,7 +1192,12 @@ async fn task_messages_show_paths_to_server_admins_only() {
         .unwrap()
         .clone();
     assert_eq!(t["message"], "backup written to …/wiki.nq.zst (1 KiB)");
-    let alice = get_as(&s.app, &format!("/$/tasks/{id}"), Some(&b("alice"))).await;
+    let alice = get_as(
+        &s.app,
+        &format!("/api/v1/server/tasks/{id}"),
+        Some(&b("alice")),
+    )
+    .await;
     assert_eq!(alice.json()["message"], msg.as_str());
 }
 
@@ -1222,16 +1250,16 @@ fn logs_carry_principals_never_secrets() {
                         .await
                     }
                 };
-                let d = form("/$/auth/device", "label=l").await.json();
+                let d = form("/api/v1/auth/device", "label=l").await.json();
                 let dc = d["device_code"].as_str().unwrap().to_string();
-                form("/$/auth/token", &format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={dc}")).await;
+                form("/api/v1/auth/token", &format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={dc}")).await;
                 secrets.push(dc);
                 let verifier = crate::auth::crypto::random_token(32);
                 let challenge = crate::auth::crypto::pkce_challenge(&verifier);
-                let a = call(&s.app, "POST", "/$/auth/cli/authorize", &[("cookie", &cookie), ("x-sparkles-csrf", &csrf), ("content-type", "application/json")], &format!(r#"{{"port":50000,"state":"st","codeChallenge":"{challenge}"}}"#)).await.json();
+                let a = call(&s.app, "POST", "/api/v1/auth/cli/authorize", &[("cookie", &cookie), ("x-sparkles-csrf", &csrf), ("content-type", "application/json")], &format!(r#"{{"port":50000,"state":"st","codeChallenge":"{challenge}"}}"#)).await.json();
                 let redirect = a["redirect"].as_str().unwrap().to_string();
                 let code = redirect.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
-                let t = form("/$/auth/token", &format!("grant_type=authorization_code&code={code}&code_verifier={verifier}")).await.json();
+                let t = form("/api/v1/auth/token", &format!("grant_type=authorization_code&code={code}&code_verifier={verifier}")).await.json();
                 secrets.push(t["access_token"].as_str().unwrap().to_string());
                 secrets.push(code);
                 secrets.push(verifier);
@@ -1362,8 +1390,8 @@ async fn read_only_applies_after_auth() {
         "",
     )
     .await;
-    assert_eq!(alice.status, StatusCode::FORBIDDEN);
-    assert_eq!(alice.json()["error"], "server is read-only");
+    assert_eq!(alice.status, StatusCode::CONFLICT);
+    assert_eq!(alice.json()["code"], "server-read-only");
     let anon = call(&s.app, "POST", "/$/compact/wiki", &[], "").await;
     assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
 }
@@ -1373,7 +1401,7 @@ async fn read_only_applies_after_auth() {
 #[tokio::test]
 async fn whoami_reports_permissions() {
     let s = auth_server();
-    let r = get_as(&s.app, "/$/whoami", Some(&b("bob"))).await;
+    let r = get_as(&s.app, "/api/v1/auth/me", Some(&b("bob"))).await;
     assert_eq!(r.header("cache-control"), "no-store");
     let bob = r.json();
     assert_eq!(bob["authEnabled"], true);
@@ -1391,15 +1419,17 @@ async fn whoami_reports_permissions() {
     assert_eq!(bob["logout"], false);
     // Basic is not ambient in the synchronizer sense: no CSRF token
     assert!(bob.get("csrfToken").is_none());
-    let anon = get_as(&s.app, "/$/whoami", None).await.json();
+    let anon = get_as(&s.app, "/api/v1/auth/me", None).await.json();
     assert_eq!(
         anon["principal"],
         serde_json::json!({ "kind": "anonymous" })
     );
     assert_eq!(anon["datasets"], serde_json::json!({ "public": "read" }));
-    let bad = get_as(&s.app, "/$/whoami", Some(&basic("bob", "x"))).await;
+    let bad = get_as(&s.app, "/api/v1/auth/me", Some(&basic("bob", "x"))).await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
-    let alice = get_as(&s.app, "/$/whoami", Some(&b("alice"))).await.json();
+    let alice = get_as(&s.app, "/api/v1/auth/me", Some(&b("alice")))
+        .await
+        .json();
     assert_eq!(alice["server"], serde_json::json!(["server-admin"]));
 }
 
@@ -1434,7 +1464,7 @@ fn route_coverage() {
             .unwrap();
         body.push_str(&rest[..end]);
     }
-    let method_re = regex::Regex::new(r"\b(get|post|put|delete|head|any)\(").unwrap();
+    let method_re = regex::Regex::new(r"\b(get|post|put|delete|head|patch|any)\(").unwrap();
     let mut found = 0;
     for chunk in body.split(".route(").skip(1) {
         let template = chunk.split('"').nth(1).unwrap();
@@ -1442,20 +1472,13 @@ fn route_coverage() {
             .captures_iter(chunk)
             .map(|c| c[1].to_ascii_uppercase())
             .collect();
-        let listed = crate::auth::ROUTES
-            .iter()
-            .find(|(t, _)| *t == template)
-            .unwrap_or_else(|| panic!("route {template} is not in auth::ROUTES"));
+        assert!(!methods.is_empty(), "no explicit method for {template}");
         for m in &methods {
-            if m == "ANY" {
-                assert_eq!(listed.1, &["*"], "{template}");
-                continue;
-            }
-            assert!(
-                listed.1.contains(&m.as_str()) || listed.1 == ["*"],
-                "{template} {m} is not in auth::ROUTES"
-            );
             let method: axum::http::Method = m.parse().unwrap();
+            assert!(
+                sparkles_runtime::http::catalog::binding(template, &method).is_some(),
+                "{template} {m} is missing"
+            );
             assert!(
                 crate::auth::need(template, &method, &"/x".parse().unwrap(), &HeaderMap::new())
                     .is_some(),

@@ -15,7 +15,7 @@
 //! **Try harder** (`try-harder`). One ask moves at most two pairs in each role and makes
 //! at most two failed calls.
 //!
-//! `POST /{ds}/ask` (`crate::ask::http`) streams the events of §5.2, and `sparkles ask`
+//! `POST /api/v1/datasets/{ds}/ai/asks` (`crate::ask::http`) streams the events of §5.2, and `sparkles ask`
 //! drives the same function from the command line for the evaluation of §11.4.
 
 #[cfg(test)]

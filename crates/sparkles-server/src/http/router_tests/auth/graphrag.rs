@@ -300,7 +300,7 @@ async fn graph_store_and_schema_follow_coverage() {
     }
     // the schema report counts the visible graphs only
     let triples = |r: R| r.json()["totals"]["triples"].as_u64().unwrap();
-    let schema = "/$/schema/rag?graph=union";
+    let schema = "/api/v1/datasets/rag/schema?graph=union";
     assert_eq!(
         triples(get(&s.app, "tlift", schema, "application/json").await),
         8
@@ -312,7 +312,7 @@ async fn graph_store_and_schema_follow_coverage() {
     let r = get(
         &s.app,
         "tub",
-        &format!("/$/schema/rag?graph={REPORTS_ENC}"),
+        &format!("/api/v1/datasets/rag/schema?graph={REPORTS_ENC}"),
         "application/json",
     )
     .await;
@@ -337,7 +337,13 @@ async fn the_change_feed_hides_guarded_graphs_from_restricted_readers() {
         ("tlift", false),
         ("tnarrow", false),
     ] {
-        let r = get(&s.app, u, "/rag/changes?after=2", "application/json").await;
+        let r = get(
+            &s.app,
+            u,
+            "/api/v1/datasets/rag/change-feed?after=2",
+            "application/json",
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{u}: {}", r.text());
         let f = r.json();
         assert_eq!(f["commits"][0]["added"], u64::from(sees), "{u}: {f}");
@@ -389,7 +395,7 @@ async fn streams_end_when_access_changes() {
             .app
             .clone()
             .oneshot(
-                axum::extract::Request::get("/rag/changes?after=2")
+                axum::extract::Request::get("/api/v1/datasets/rag/change-feed?after=2")
                     .header("accept", "text/event-stream")
                     .header("authorization", b("tlift"))
                     .extension(ConnectInfo(default_peer()))
@@ -453,7 +459,7 @@ async fn long_polls_end_when_access_changes() {
         get(
             &app,
             "tlift",
-            "/rag/changes?after=2&wait=10",
+            "/api/v1/datasets/rag/change-feed?after=2&wait=10",
             "application/json",
         )
         .await
@@ -479,7 +485,13 @@ async fn long_polls_end_when_access_changes() {
 async fn graphrag_routes_follow_coverage() {
     let s = server();
     for u in SEES {
-        let r = get(&s.app, u, "/$/graphrag/rag", "application/json").await;
+        let r = get(
+            &s.app,
+            u,
+            "/api/v1/datasets/rag/ai/graphrag",
+            "application/json",
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{u}: {}", r.text());
         let v: serde_json::Value = serde_json::from_str(&r.text()).unwrap();
         assert_eq!(v["available"], true, "{u}: {v}");
@@ -488,23 +500,38 @@ async fn graphrag_routes_follow_coverage() {
         assert_eq!(v["budget"].is_object(), u == "tadmin", "{u}: {v}");
     }
     for u in BLIND {
-        let r = get(&s.app, u, "/$/graphrag/rag", "application/json").await;
+        let r = get(
+            &s.app,
+            u,
+            "/api/v1/datasets/rag/ai/graphrag",
+            "application/json",
+        )
+        .await;
         let v: serde_json::Value = serde_json::from_str(&r.text()).unwrap();
         assert_eq!(v["available"], false, "{u}: {v}");
         assert!(
             v.get("reports").is_none() && v.get("levels").is_none(),
             "{u}: {v}"
         );
-        let r = get(&s.app, u, "/$/graphrag/rag/communities", "application/json").await;
+        let r = get(
+            &s.app,
+            u,
+            "/api/v1/datasets/rag/ai/graphrag/communities",
+            "application/json",
+        )
+        .await;
         let v: serde_json::Value = serde_json::from_str(&r.text()).unwrap();
         assert_eq!(v["available"], false, "{u}: {v}");
-        let uri = format!("/$/graphrag/rag/community?iri={}", enc("http://ex/r"));
+        let uri = format!(
+            "/api/v1/datasets/rag/ai/graphrag/community?iri={}",
+            enc("http://ex/r")
+        );
         let r = get(&s.app, u, &uri, "application/json").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{u}");
         let r = call(
             &s.app,
             "POST",
-            "/$/graphrag/rag/memberships",
+            "/api/v1/datasets/rag/ai/graphrag/memberships",
             &[
                 ("authorization", &b(u)),
                 ("content-type", "application/json"),
@@ -518,7 +545,7 @@ async fn graphrag_routes_follow_coverage() {
         let r = call(
             &s.app,
             "POST",
-            "/$/graphrag/rag/review",
+            "/api/v1/datasets/rag/ai/graphrag/review",
             &[
                 ("authorization", &b(u)),
                 ("content-type", "application/json"),
@@ -536,7 +563,7 @@ async fn graphrag_routes_follow_coverage() {
     let r = call(
         &s.app,
         "POST",
-        "/$/graphrag/rag/build",
+        "/api/v1/datasets/rag/ai/graphrag/build",
         &[
             ("authorization", &b("tua")),
             ("content-type", "application/json"),
@@ -568,7 +595,7 @@ async fn restricted_writers_cannot_review() {
     let r = call(
         &s.app,
         "POST",
-        "/$/graphrag/rag/review",
+        "/api/v1/datasets/rag/ai/graphrag/review",
         &[
             ("authorization", &b("twrite")),
             ("content-type", "application/json"),
@@ -583,7 +610,7 @@ async fn restricted_writers_cannot_review() {
     let r = call(
         &s.app,
         "POST",
-        "/$/graphrag/rag/review",
+        "/api/v1/datasets/rag/ai/graphrag/review",
         &[
             ("authorization", &b("tmixed")),
             ("content-type", "application/json"),
@@ -820,7 +847,13 @@ async fn history_lists_reports_only_while_proven() {
         .collect();
     crate::assistant::store_history(&s.state, &ds, &records).unwrap();
     for u in SEES {
-        let r = get(&s.app, u, "/$/asks/rag", "application/json").await;
+        let r = get(
+            &s.app,
+            u,
+            "/api/v1/datasets/rag/ai/asks",
+            "application/json",
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{u}");
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(
@@ -830,7 +863,13 @@ async fn history_lists_reports_only_while_proven() {
         );
     }
     for u in BLIND {
-        let r = get(&s.app, u, "/$/asks/rag", "application/json").await;
+        let r = get(
+            &s.app,
+            u,
+            "/api/v1/datasets/rag/ai/asks",
+            "application/json",
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{u}");
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["asks"].as_array().map(Vec::len), Some(1), "{u}: {v}");
@@ -875,7 +914,7 @@ async fn groups(s: &AuthServer, user: &str, uri: &str, body: serde_json::Value) 
 #[tokio::test]
 async fn the_overview_reads_communities_only_where_proven() {
     let s = with_communities();
-    let uri = "/$/graph/rag/groups";
+    let uri = "/api/v1/datasets/rag/graph/groups";
     let top = serde_json::json!({ "by": { "reports": {} } });
     let mut ids = Vec::new();
     for u in SEES {
@@ -954,7 +993,7 @@ async fn the_overview_reads_communities_on_main_only() {
     let r = call(
         &s.app,
         "POST",
-        "/$/branches/rag",
+        "/api/v1/datasets/rag/branches",
         &[
             ("authorization", &b("tadmin")),
             ("content-type", "application/json"),
@@ -963,7 +1002,7 @@ async fn the_overview_reads_communities_on_main_only() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    let uri = "/$/graph/rag/groups?branch=dev";
+    let uri = "/api/v1/datasets/rag/graph/groups?branch=dev";
     let r = groups(
         &s,
         "tadmin",
@@ -1046,7 +1085,7 @@ async fn stored_answers_need_the_askers_view() {
         let r = get(
             &s.app,
             reader,
-            &format!("/$/asks/rag?thread=t{i}"),
+            &format!("/api/v1/datasets/rag/ai/asks?thread=t{i}"),
             "application/json",
         )
         .await;
@@ -1105,7 +1144,7 @@ async fn stored_answers_need_the_askers_view() {
         let r = get(
             &s.app,
             reader,
-            &format!("/$/asks/rag?thread=b{i}"),
+            &format!("/api/v1/datasets/rag/ai/asks?thread=b{i}"),
             "application/json",
         )
         .await;
@@ -1219,8 +1258,14 @@ async fn circuit_refresh_respects_principal_visibility_and_protections() {
     .await
     .unwrap();
 
-    // The internal circuit must never appear in `/$/views/rag`.
-    let views_resp = get(&s.app, "tadmin", "/$/views/rag", "application/json").await;
+    // The internal circuit must never appear in `/api/v1/datasets/rag/views`.
+    let views_resp = get(
+        &s.app,
+        "tadmin",
+        "/api/v1/datasets/rag/views",
+        "application/json",
+    )
+    .await;
     assert_eq!(views_resp.status, StatusCode::OK);
     let views_json: serde_json::Value = serde_json::from_slice(&views_resp.body).unwrap();
     assert_eq!(views_json["views"], serde_json::json!([]));

@@ -853,7 +853,7 @@ async fn a_refresh_does_not_undo_a_concurrent_edit() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/$/graphrag/org/review")
+                .uri("/api/v1/datasets/org/ai/graphrag/review")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "report": rep, "title": "Edited" }).to_string(),

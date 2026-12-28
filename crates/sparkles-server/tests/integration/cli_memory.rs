@@ -202,7 +202,7 @@ fn start_server(extra: &[&str]) -> Server {
     );
     let url = format!("http://127.0.0.1:{port}");
     let t0 = Instant::now();
-    while reqwest::blocking::get(format!("{url}/$/ready"))
+    while reqwest::blocking::get(format!("{url}/api/v1/server/ready"))
         .map_or(true, |r| !r.status().is_success())
     {
         assert!(
@@ -322,7 +322,12 @@ fn memory_redaction_refusal_keeps_an_existing_source_without_a_cache() {
     let p = f.project();
     let args = ["import", "claude-code", "--project", p.to_str().unwrap()];
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (status, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (status, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(status, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (status, output) = s.json(
@@ -403,7 +408,12 @@ fn refused_file_keeps_its_source_across_a_normalized_path_collision() {
     let p = f.project();
     let args = ["sync", "claude-code", "--project", p.to_str().unwrap()];
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (status, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (status, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(status, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (status, output) = s.json(
@@ -466,7 +476,12 @@ fn memory_redaction_refusal_keeps_an_existing_source_after_path_policy_changes()
     assert!(s.ask(&retained));
     let before = s.head();
     std::fs::remove_dir_all(f.state()).unwrap();
-    let (status, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (status, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(status, 200);
     settings["redaction"] = json!({"patterns": [
         {"name": "budget", "regex": "budget-marker"},
@@ -503,7 +518,12 @@ fn memory_redaction_refusal_keeps_imports_hidden_by_a_refused_instruction_file()
     let p = f.project();
     let args = ["sync", "claude-code", "--project", p.to_str().unwrap()];
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (status, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (status, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(status, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (status, output) = s.json(
@@ -559,7 +579,12 @@ fn check_hidden_instruction_owner(user: bool) {
     let replacement = "sub/note.md";
     let args = ["sync", "claude-code", "--project", p.to_str().unwrap()];
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (code, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (code, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(code, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (code, output) = s.json(
@@ -628,7 +653,12 @@ fn status_reports_removed_cursor_rule_despite_refused_rule_with_same_graph() {
     let p = f.project();
     let project = p.to_str().unwrap();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (code, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (code, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(code, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (code, output) = s.json(
@@ -680,7 +710,12 @@ fn status_matches_public_source_with_an_unrelated_masked_candidate() {
         &["sync", "claude-code", "--project", p.to_str().unwrap()],
     );
     let graph = &report(&first, "public.md")["graph"];
-    let (code, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (code, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(code, 200);
     settings["redaction"] = json!({"patterns": [{"name": "filename", "regex": "private-note"}]});
     let (code, output) = s.json(
@@ -757,7 +792,12 @@ fn check_redacted_project_commands(flag: Option<&str>) {
             args.extend([flag, policy_file.to_str().unwrap()]);
         }
         None => {
-            let (status, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+            let (status, mut settings) = s.json(
+                "admin",
+                "GET",
+                &format!("/api/v1/datasets/{DS}/settings/memory"),
+                None,
+            );
             assert_eq!(status, 200);
             settings["redaction"] =
                 json!({"patterns": [{"name": "project", "regex": "github[.]com/acme/shop"}]});
@@ -1207,7 +1247,10 @@ fn memory_import_sync_and_brief() {
     {
         assert_eq!(init["shapes"]["status"], "installed", "{init:#}");
         let v: Value = reqwest::blocking::Client::new()
-            .get(format!("{}/$/validation/{DS}", s.url))
+            .get(format!(
+                "{}/api/v1/datasets/{DS}/settings/validation",
+                s.url
+            ))
             .bearer_auth(s.token("admin"))
             .send()
             .unwrap()
@@ -2025,7 +2068,12 @@ fn memory_transcripts_of_other_harnesses() {
     let p = f.project();
     let ps = p.to_str().unwrap().to_string();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (st, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (st, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(st, 200);
     settings["imports"]["transcripts"] = true.into();
     let (st, _) = s.json(
@@ -2200,7 +2248,12 @@ fn memory_aider_histories_in_directory_and_root_are_two_sessions() {
     let dir = root.join("app");
     std::fs::create_dir_all(&dir).unwrap();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (st, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (st, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(st, 200);
     settings["imports"]["transcripts"] = true.into();
     let (st, _) = s.json(
@@ -2250,7 +2303,12 @@ fn memory_forget_sessions_keeps_memories_named_session() {
     let p = f.project();
     let p = p.to_str().unwrap();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (st, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (st, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(st, 200);
     settings["imports"]["transcripts"] = true.into();
     let (st, _) = s.json(
@@ -2330,7 +2388,12 @@ fn memory_transcripts_review_and_export() {
     let p = f.project();
     let p = p.to_str().unwrap();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (st, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    let (st, mut settings) = s.json(
+        "admin",
+        "GET",
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
+        None,
+    );
     assert_eq!(st, 200);
     settings["consolidatedGraph"] = "https://example.org/memory/consolidated".into();
     let (st, _) = s.json(
@@ -2454,7 +2517,7 @@ fn memory_transcripts_review_and_export() {
     let (st, e) = s.json(
         "ana",
         "POST",
-        &format!("/{DS}/sources"),
+        &format!("/api/v1/datasets/{DS}/memory/sources"),
         Some(
             &json!({ "graph": format!("{G}/sessions/raw"), "format": "text/markdown",
                       "text": format!("## user\n\nuse {token}\n") }),
@@ -2721,7 +2784,7 @@ fn memory_transcripts_review_and_export() {
     let (_, c) = s.json(
         "admin",
         "GET",
-        &format!("/$/commits/{DS}/{}", head + 1),
+        &format!("/api/v1/datasets/{DS}/commits/{}", head + 1),
         None,
     );
     assert!(
@@ -2834,7 +2897,7 @@ fn memory_loc() {
         &f.dir.path().join("server.log"),
     );
     let t0 = Instant::now();
-    while reqwest::blocking::get(format!("http://127.0.0.1:{port}/$/ready"))
+    while reqwest::blocking::get(format!("http://127.0.0.1:{port}/api/v1/server/ready"))
         .map_or(true, |r| !r.status().is_success())
     {
         assert!(t0.elapsed() < Duration::from_secs(60));
@@ -3060,7 +3123,11 @@ fn memory_hook_diagnoses_an_unavailable_server_within_one_deadline() {
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
             assert!(
-                line.contains(if ping { "/$/ping" } else { "/org/memory/brief" }),
+                line.contains(if ping {
+                    "/$/ping"
+                } else {
+                    "/api/v1/datasets/org/memory/brief"
+                }),
                 "{line}"
             );
             write!(

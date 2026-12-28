@@ -89,7 +89,7 @@ async fn sparql_endpoints_describe_themselves() {
     );
     assert!(
         nt.contains(
-            "<http://www.w3.org/2000/01/rdf-schema#seeAlso> <http://localhost/$/schema/ds?format=turtle>"
+            "<http://www.w3.org/2000/01/rdf-schema#seeAlso> <http://localhost/api/v1/datasets/ds/schema?format=turtle>"
         ),
         "{nt}"
     );

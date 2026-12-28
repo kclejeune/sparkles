@@ -16,7 +16,7 @@ async fn renamed_then_deleted_branch_authorizes_by_final_name() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({
                 "branch": "main",
@@ -416,7 +416,7 @@ async fn list_requests_preserves_progressing_cursor_when_deadline_expires() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/vrel",
+            "/api/v1/datasets/ds/vocabularies/vrel",
             "alice",
             json!({
                 "branch": "rel",
@@ -1061,7 +1061,7 @@ async fn target_busy_and_recovery_errors_do_not_disclose_other_requests_id() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({
                 "branch": "main",
@@ -1262,7 +1262,9 @@ async fn governance_file_versioning_stamps_format_two_for_journal_and_slot_bound
     // Format 3 (newer release) is refused with 503 governance-unavailable without rewrite.
     let future = br#"{"format":3,"vocabularies":[],"requests":[]}"#;
     std::fs::write(&path, future).unwrap();
-    let (code, j) = s.call("GET", "/$/vocabularies/ds", "app1", J::Null).await;
+    let (code, j) = s
+        .call("GET", "/api/v1/datasets/ds/vocabularies", "app1", J::Null)
+        .await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
     assert_eq!(j["code"], "governance-unavailable", "{j}");
     assert_eq!(std::fs::read(&path).unwrap(), future);

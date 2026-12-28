@@ -1,5 +1,5 @@
-//! The watch routes: `GET` and `POST /$/watches`, `DELETE /$/watches/{id}`,
-//! `GET /$/watches/{id}/matches` and `POST /$/watches/{id}/seen`.
+//! The watch routes: `GET` and `POST /api/v1/server/watches`, `DELETE /api/v1/server/watches/{id}`,
+//! `GET /api/v1/server/watches/{id}/matches` and `POST /api/v1/server/watches/{id}/seen`.
 //!
 //! Every route answers only the caller's own watches, and only those whose graph the
 //! caller can read now on the watch's branch, with its token scopes and its
@@ -29,10 +29,10 @@ const MAX_DEPTH: u32 = 1_000;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/watches", get(list).post(create))
-        .route("/$/watches/{id}", axum::routing::delete(remove))
-        .route("/$/watches/{id}/matches", get(matches))
-        .route("/$/watches/{id}/seen", post(seen))
+        .route("/api/v1/server/watches", get(list).post(create))
+        .route("/api/v1/server/watches/{id}", axum::routing::delete(remove))
+        .route("/api/v1/server/watches/{id}/matches", get(matches))
+        .route("/api/v1/server/watches/{id}/seen", post(seen))
 }
 
 /// What a principal sees of a watched graph through the history endpoint.

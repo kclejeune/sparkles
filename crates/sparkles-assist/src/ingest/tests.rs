@@ -1,4 +1,4 @@
-//! `POST /$/ingest/{ds}` and its task routes against mock providers (spec C18 Phase 4:
+//! `POST /api/v1/datasets/{ds}/ai/ingestions` and its task routes against mock providers (spec C18 Phase 4:
 //! A9's second half, A18, A54 to A56, confirmation, the review modes and cancellation).
 
 use super::fixtures;
@@ -156,7 +156,11 @@ async fn ingest(app: &Router, r: Request<Body>) -> Value {
 async fn wait(app: &Router, id: &str) -> Value {
     let (s, v) = send(
         app,
-        req("GET", &format!("/$/ingest/org/{id}?wait=30"), Value::Null),
+        req(
+            "GET",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}?wait=30"),
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -169,7 +173,7 @@ fn pdf_upload(bytes: &[u8], extra: &[(&str, &str)]) -> Request<Body> {
         .map(|(k, v)| (*k, None, None, v.as_bytes()))
         .collect();
     parts.push(("file", Some("report.pdf"), Some("application/pdf"), bytes));
-    multipart("/$/ingest/org", &parts)
+    multipart("/api/v1/datasets/org/ai/ingestions", &parts)
 }
 
 /// The first enumeration value of the request's schema at `path` containing `needle`.
@@ -250,7 +254,7 @@ async fn review(app: &Router, branch: &str) -> Value {
         app,
         req(
             "GET",
-            &format!("/$/memory/org/review/{branch}"),
+            &format!("/api/v1/datasets/org/memory/review/{branch}"),
             Value::Null,
         ),
     )
@@ -280,7 +284,7 @@ async fn markdown_without_a_provider_registers_on_a_branch() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": NOTES, "format": "text/markdown", "title": "Stand-up" }),
         ),
     )
@@ -298,7 +302,7 @@ async fn markdown_without_a_provider_registers_on_a_branch() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": NOTES, "format": "text/markdown", "title": "Stand-up",
                     "branch": "ingest.stand-up-1" }),
         ),
@@ -306,30 +310,50 @@ async fn markdown_without_a_provider_registers_on_a_branch() {
     .await;
     assert_eq!(v["result"]["outcome"], "already-registered", "{v}");
     // the task list and a task that is not there
-    let (s, l) = send(&app, req("GET", "/$/ingest/org", Value::Null)).await;
+    let (s, l) = send(
+        &app,
+        req("GET", "/api/v1/datasets/org/ai/ingestions", Value::Null),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(l["tasks"].as_array().unwrap().len(), 2, "{l}");
     assert_eq!(l["capabilities"]["pdf"], cfg!(feature = "pdf"));
     let (s, _) = send(
         &app,
-        req("GET", "/$/ingest/org/0123456789abcdef", Value::Null),
+        req(
+            "GET",
+            "/api/v1/datasets/org/ai/ingestions/0123456789abcdef",
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     // refusals before any task
-    let (s, e) = send(&app, req("POST", "/$/ingest/org", json!({}))).await;
+    let (s, e) = send(
+        &app,
+        req("POST", "/api/v1/datasets/org/ai/ingestions", json!({})),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
     let (s, e) = send(
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": "x", "mode": "later" }),
         ),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
-    let (s, _) = send(&app, req("POST", "/$/ingest/nope", json!({ "text": "x" }))).await;
+    let (s, _) = send(
+        &app,
+        req(
+            "POST",
+            "/api/v1/datasets/nope/ai/ingestions",
+            json!({ "text": "x" }),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
@@ -340,7 +364,7 @@ async fn html_upload_keeps_the_main_content() {
     let v = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[(
                 "file",
                 Some("team.html"),
@@ -365,7 +389,7 @@ async fn html_upload_keeps_the_main_content() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": "<a> <b> <c> .", "format": "text/turtle" }),
         ),
     )
@@ -443,7 +467,7 @@ fn office_upload(bytes: &[u8], name: &str, extra: &[(&str, &str)]) -> Request<Bo
         .map(|(k, v)| (*k, None, None, v.as_bytes()))
         .collect();
     parts.push(("file", Some(name), Some("application/octet-stream"), bytes));
-    multipart("/$/ingest/org", &parts)
+    multipart("/api/v1/datasets/org/ai/ingestions", &parts)
 }
 
 /// Word and PowerPoint files become Markdown renditions. A slide's marker is a page
@@ -808,7 +832,7 @@ async fn a9_profile_enum_and_escalation() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": NOTES, "format": "text/markdown", "title": "Notes" }),
         ),
     )
@@ -853,14 +877,22 @@ async fn confirmation_and_cancel() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let body = json!({ "text": NOTES, "format": "text/markdown", "title": "Notes" });
-    let v = ingest(&app, req("POST", "/$/ingest/org", body.clone())).await;
+    let v = ingest(
+        &app,
+        req("POST", "/api/v1/datasets/org/ai/ingestions", body.clone()),
+    )
+    .await;
     assert_eq!(v["status"], "awaiting-confirmation", "{v}");
     assert_eq!(v["estimate"]["needsConfirmation"], true);
     assert!(m.requests().is_empty(), "no call before the confirmation");
     let id = v["id"].as_str().unwrap();
     let (s, c) = send(
         &app,
-        req("POST", &format!("/$/ingest/org/{id}/confirm"), Value::Null),
+        req(
+            "POST",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}/confirm"),
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{c}");
@@ -870,7 +902,11 @@ async fn confirmation_and_cancel() {
     // a second confirmation is refused
     let (s, _) = send(
         &app,
-        req("POST", &format!("/$/ingest/org/{id}/confirm"), Value::Null),
+        req(
+            "POST",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}/confirm"),
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT);
@@ -878,12 +914,16 @@ async fn confirmation_and_cancel() {
     let mut b2 = body.clone();
     b2["title"] = "Other".into();
     b2["text"] = format!("{NOTES}\nMore.\n").into();
-    let v = ingest(&app, req("POST", "/$/ingest/org", b2)).await;
+    let v = ingest(&app, req("POST", "/api/v1/datasets/org/ai/ingestions", b2)).await;
     assert_eq!(v["status"], "awaiting-confirmation", "{v}");
     let id = v["id"].as_str().unwrap();
     let (s, _) = send(
         &app,
-        req("DELETE", &format!("/$/ingest/org/{id}"), Value::Null),
+        req(
+            "DELETE",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}"),
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED);
@@ -892,13 +932,21 @@ async fn confirmation_and_cancel() {
     // a finished task is forgotten
     let (s, _) = send(
         &app,
-        req("DELETE", &format!("/$/ingest/org/{id}"), Value::Null),
+        req(
+            "DELETE",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}"),
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = send(
         &app,
-        req("GET", &format!("/$/ingest/org/{id}"), Value::Null),
+        req(
+            "GET",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}"),
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -906,7 +954,7 @@ async fn confirmation_and_cancel() {
     let mut b3 = body.clone();
     b3["confirm"] = true.into();
     b3["text"] = format!("{NOTES}\nAgain.\n").into();
-    let v = ingest(&app, req("POST", "/$/ingest/org", b3)).await;
+    let v = ingest(&app, req("POST", "/api/v1/datasets/org/ai/ingestions", b3)).await;
     assert_eq!(v["status"], "done", "{v}");
 }
 
@@ -922,7 +970,7 @@ async fn preview_approve_and_auto() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": NOTES, "format": "text/markdown", "title": "Notes", "mode": "preview" }),
         ),
     )
@@ -935,7 +983,11 @@ async fn preview_approve_and_auto() {
     let id = v["id"].as_str().unwrap();
     let (s, a) = send(
         &app,
-        req("POST", &format!("/$/ingest/org/{id}/approve"), Value::Null),
+        req(
+            "POST",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}/approve"),
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{a}");
@@ -947,7 +999,7 @@ async fn preview_approve_and_auto() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": other, "format": "text/markdown", "mode": "preview" }),
         ),
     )
@@ -962,7 +1014,11 @@ async fn preview_approve_and_auto() {
     assert!(s.is_success());
     let (s, e) = send(
         &app,
-        req("POST", &format!("/$/ingest/org/{id}/approve"), Value::Null),
+        req(
+            "POST",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}/approve"),
+            Value::Null,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{e}");
@@ -972,7 +1028,7 @@ async fn preview_approve_and_auto() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": other, "format": "text/markdown", "title": "Platform", "mode": "auto" }),
         ),
     )
@@ -1032,7 +1088,7 @@ async fn a18_csv_mapping_draft() {
     let v = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[
                 ("base", None, None, b"http://example.org/people/"),
                 ("file", Some("people.csv"), Some("text/csv"), csv.as_bytes()),
@@ -1106,7 +1162,7 @@ async fn extraction_of_a_registered_source() {
             &app,
             req(
                 "POST",
-                "/org/sources",
+                "/api/v1/datasets/org/memory/sources",
                 json!({ "graph": graph, "iri": graph, "format": "text/markdown", "text": text }),
             ),
         )
@@ -1122,14 +1178,18 @@ async fn extraction_of_a_registered_source() {
             .unwrap_or_else(|| panic!("{v}"))["needsExtraction"]
             .clone()
     };
-    let (_, l) = send(&app, req("GET", "/org/sources", Value::Null)).await;
+    let (_, l) = send(
+        &app,
+        req("GET", "/api/v1/datasets/org/memory/sources", Value::Null),
+    )
+    .await;
     assert_eq!(needs(&l, "memory/team"), true, "{l}");
     // memory mode: on main, in the source's graph
     let v = ingest(
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "source": g, "mode": "memory" }),
         ),
     )
@@ -1148,10 +1208,18 @@ async fn extraction_of_a_registered_source() {
         )
         .await
     );
-    let (_, l) = send(&app, req("GET", "/org/sources", Value::Null)).await;
+    let (_, l) = send(
+        &app,
+        req("GET", "/api/v1/datasets/org/memory/sources", Value::Null),
+    )
+    .await;
     assert_eq!(needs(&l, "memory/team"), false, "{l}");
     // the fact is unreviewed: the inbox lists it
-    let (_, inbox) = send(&app, req("GET", "/$/memory/org/inbox", Value::Null)).await;
+    let (_, inbox) = send(
+        &app,
+        req("GET", "/api/v1/datasets/org/memory/inbox", Value::Null),
+    )
+    .await;
     assert!(
         inbox["sessions"]
             .as_array()
@@ -1165,7 +1233,7 @@ async fn extraction_of_a_registered_source() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "source": other, "mode": "memory" }),
         ),
     )
@@ -1173,7 +1241,11 @@ async fn extraction_of_a_registered_source() {
     assert_eq!(v["error"]["code"], "not-agent-memory", "{v}");
     let v = ingest(
         &app,
-        req("POST", "/$/ingest/org", json!({ "source": other })),
+        req(
+            "POST",
+            "/api/v1/datasets/org/ai/ingestions",
+            json!({ "source": other }),
+        ),
     )
     .await;
     assert_eq!(v["status"], "done", "{v}");
@@ -1193,7 +1265,7 @@ async fn extraction_of_a_registered_source() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "source": "https://example.org/none", "mode": "memory" }),
         ),
     )
@@ -1203,7 +1275,7 @@ async fn extraction_of_a_registered_source() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": NOTES, "mode": "memory" }),
         ),
     )
@@ -1213,7 +1285,7 @@ async fn extraction_of_a_registered_source() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": NOTES, "source": g }),
         ),
     )
@@ -1241,7 +1313,7 @@ async fn memory(app: &Router, extra: Value) {
 async fn session(app: &Router, name: &str, body: Value) {
     let mut b = body;
     b["graph"] = format!("<{AGENTS}agent-7/sessions/{name}>").into();
-    let (s, v) = send(app, req("POST", "/org/facts", b)).await;
+    let (s, v) = send(app, req("POST", "/api/v1/datasets/org/memory/facts", b)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
 }
 
@@ -1286,7 +1358,12 @@ async fn consolidation_task() {
     )
     .await;
     // a dry run writes nothing
-    let v = maintain(&app, "/$/memory/org/consolidate", json!({ "dryRun": true })).await;
+    let v = maintain(
+        &app,
+        "/api/v1/datasets/org/memory/consolidate",
+        json!({ "dryRun": true }),
+    )
+    .await;
     assert_eq!(v["status"], "done", "{v}");
     assert_eq!(v["input"]["kind"], "consolidation");
     let r = &v["result"];
@@ -1304,7 +1381,7 @@ async fn consolidation_task() {
         "{v}"
     );
     // a pass on a branch
-    let v = maintain(&app, "/$/memory/org/consolidate", json!({})).await;
+    let v = maintain(&app, "/api/v1/datasets/org/memory/consolidate", json!({})).await;
     let r = &v["result"];
     assert_eq!(r["outcome"], "proposed", "{v}");
     assert_eq!(r["proposed"], 1, "{v}");
@@ -1316,7 +1393,11 @@ async fn consolidation_task() {
     assert!(!ask(&app, &q).await);
     let rv = review(&app, &b).await;
     assert_eq!(rv["facts"].as_array().unwrap().len(), 1, "{rv}");
-    let (_, inbox) = send(&app, req("GET", "/$/memory/org/inbox", Value::Null)).await;
+    let (_, inbox) = send(
+        &app,
+        req("GET", "/api/v1/datasets/org/memory/inbox", Value::Null),
+    )
+    .await;
     assert!(
         inbox["branches"]
             .as_array()
@@ -1328,34 +1409,55 @@ async fn consolidation_task() {
     // a scheduled pass waits for that review
     memory(&app, json!({ "consolidation": { "every": "1h" } })).await;
     super::maintain::tick(&st);
-    let (_, l) = send(&app, req("GET", "/$/ingest/org", Value::Null)).await;
+    let (_, l) = send(
+        &app,
+        req("GET", "/api/v1/datasets/org/ai/ingestions", Value::Null),
+    )
+    .await;
     let id = l["tasks"][0]["id"].as_str().unwrap().to_string();
     let v = wait(&app, &id).await;
     assert_eq!(v["input"]["scheduled"], true, "{v}");
     assert_eq!(v["result"]["outcome"], "pending-review", "{v}");
-    let (s, m) = send(&app, req("GET", "/$/memory/org/maintenance", Value::Null)).await;
+    let (s, m) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/memory/maintenance",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{m}");
     assert_eq!(m["consolidation"]["lastTask"], id.as_str(), "{m}");
     assert!(m["consolidation"]["nextRun"].is_string(), "{m}");
     // not due again within the hour
     super::maintain::tick(&st);
-    let (_, l2) = send(&app, req("GET", "/$/ingest/org", Value::Null)).await;
+    let (_, l2) = send(
+        &app,
+        req("GET", "/api/v1/datasets/org/ai/ingestions", Value::Null),
+    )
+    .await;
     assert_eq!(
         l2["tasks"].as_array().unwrap().len(),
         l["tasks"].as_array().unwrap().len()
     );
     // auto merges, and the fact is then reviewed
-    let v = maintain(&app, "/$/memory/org/consolidate", json!({ "mode": "auto" })).await;
+    let v = maintain(
+        &app,
+        "/api/v1/datasets/org/memory/consolidate",
+        json!({ "mode": "auto" }),
+    )
+    .await;
     assert_eq!(v["result"]["outcome"], "merged", "{v}");
     assert!(ask(&app, &q).await);
-    let v = maintain(&app, "/$/memory/org/consolidate", json!({})).await;
+    let v = maintain(&app, "/api/v1/datasets/org/memory/consolidate", json!({})).await;
     assert_eq!(v["result"]["outcome"], "nothing-to-consolidate", "{v}");
     // refusals
     let (s, e) = send(
         &app,
         req(
             "POST",
-            "/$/memory/org/consolidate",
+            "/api/v1/datasets/org/memory/consolidate",
             json!({ "minSources": 1 }),
         ),
     )
@@ -1402,7 +1504,15 @@ async fn review_signals() {
     // a dataset without memory settings reports nothing
     pending::refresh_all(&st);
     assert!(!crate::obs::render_prometheus(&st).contains("sparkles_memory_review_pending"));
-    let (_, m) = send(&app, req("GET", "/$/memory/org/maintenance", Value::Null)).await;
+    let (_, m) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/memory/maintenance",
+            Value::Null,
+        ),
+    )
+    .await;
     assert!(m.get("review").is_none(), "{m}");
     memory(&app, json!({})).await;
     let fact = json!({ "s": "<http://example.org/ana>", "p": format!("<{MEMBER_OF}>"),
@@ -1414,19 +1524,35 @@ async fn review_signals() {
     assert_eq!(gauge(&st, "consolidation"), 0.0);
     assert_eq!(oldest(&st, "consolidation"), 0.0);
     assert!(oldest(&st, "session") >= 0.0);
-    let (s, m) = send(&app, req("GET", "/$/memory/org/maintenance", Value::Null)).await;
+    let (s, m) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/memory/maintenance",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{m}");
     assert_eq!(m["review"]["open"], 2, "{m}");
     assert_eq!(m["review"]["kinds"]["session"]["open"], 2, "{m}");
     assert!(m["review"]["oldest"].is_string(), "{m}");
     // a consolidation pass proposes the fact on a branch
-    let v = maintain(&app, "/$/memory/org/consolidate", json!({})).await;
+    let v = maintain(&app, "/api/v1/datasets/org/memory/consolidate", json!({})).await;
     assert_eq!(v["result"]["outcome"], "proposed", "{v}");
     let b = v["result"]["branch"].as_str().unwrap().to_string();
     pending::refresh_all(&st);
     assert_eq!(gauge(&st, "consolidation"), 1.0);
     assert!(oldest(&st, "consolidation") >= 0.0);
-    let (_, m) = send(&app, req("GET", "/$/memory/org/maintenance", Value::Null)).await;
+    let (_, m) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/memory/maintenance",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(m["review"]["open"], 3, "{m}");
     assert_eq!(m["review"]["branches"][0]["name"], b.as_str(), "{m}");
     assert_eq!(m["review"]["branches"][0]["facts"], 1, "{m}");
@@ -1435,7 +1561,7 @@ async fn review_signals() {
         &app,
         req(
             "POST",
-            "/org/memory/brief",
+            "/api/v1/datasets/org/memory/brief",
             json!({ "entity": "http://example.org/ana" }),
         ),
     )
@@ -1454,7 +1580,7 @@ async fn review_signals() {
         &app,
         req(
             "POST",
-            "/$/merge/org",
+            "/api/v1/datasets/org/merge",
             json!({ "source": b, "target": "main" }),
         ),
     )
@@ -1464,7 +1590,15 @@ async fn review_signals() {
     assert_eq!(gauge(&st, "consolidation"), 0.0);
     assert_eq!(gauge(&st, "session"), 0.0);
     assert_eq!(oldest(&st, "session"), 0.0);
-    let (_, m) = send(&app, req("GET", "/$/memory/org/maintenance", Value::Null)).await;
+    let (_, m) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/memory/maintenance",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(m["review"]["open"], 0, "{m}");
     let snap = crate::obs::metrics_json(&st);
     assert!(
@@ -1484,7 +1618,11 @@ async fn review_signals() {
 async fn retention_task() {
     let (st, app) = app(None);
     memory(&app, json!({})).await;
-    let (s, e) = send(&app, req("POST", "/$/memory/org/retention", json!({}))).await;
+    let (s, e) = send(
+        &app,
+        req("POST", "/api/v1/datasets/org/memory/retention", json!({})),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
     assert_eq!(e["code"], "no-retention", "{e}");
     let old = |g: &str, s: &str, o: &str| {
@@ -1518,7 +1656,7 @@ async fn retention_task() {
     .await;
     let v = maintain(
         &app,
-        "/$/memory/org/retention",
+        "/api/v1/datasets/org/memory/retention",
         json!({ "after": "365d", "dryRun": true }),
     )
     .await;
@@ -1554,7 +1692,11 @@ async fn retention_task() {
     // the setting applies it on its schedule
     memory(&app, json!({ "retention": { "after": "365d" } })).await;
     super::maintain::tick(&st);
-    let (_, l) = send(&app, req("GET", "/$/ingest/org", Value::Null)).await;
+    let (_, l) = send(
+        &app,
+        req("GET", "/api/v1/datasets/org/ai/ingestions", Value::Null),
+    )
+    .await;
     let task = l["tasks"]
         .as_array()
         .unwrap()
@@ -1968,7 +2110,7 @@ async fn a_csv_draft_links_its_iri_columns() {
     let v = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[
                 ("base", None, None, b"http://example.org/people/"),
                 ("file", Some("people.csv"), Some("text/csv"), csv.as_bytes()),
@@ -2069,7 +2211,7 @@ async fn review_refresh_publication_is_ordered() {
         "o": "<http://example.org/payments>" });
     session(&app, "s1", json!({ "facts": [fact] })).await;
     session(&app, "s2", json!({ "facts": [fact] })).await;
-    let v = maintain(&app, "/$/memory/org/consolidate", json!({})).await;
+    let v = maintain(&app, "/api/v1/datasets/org/memory/consolidate", json!({})).await;
     assert_eq!(v["result"]["outcome"], "proposed", "{v}");
     let branch = v["result"]["branch"].as_str().unwrap();
     idle(&st);
@@ -2110,7 +2252,15 @@ async fn review_refresh_publication_is_ordered() {
     }
     let current = pending::current(&st, &ds, None).unwrap();
     assert!(current.kinds(|_| true).values().all(|k| k.open == 0));
-    let (_, maintenance) = send(&app, req("GET", "/$/memory/org/maintenance", Value::Null)).await;
+    let (_, maintenance) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/memory/maintenance",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(maintenance["review"]["open"], 0, "{maintenance}");
 }
 
@@ -2149,7 +2299,7 @@ fn head(st: &AppState) -> u64 {
 fn claims(body: Value) -> Request<Body> {
     let mut body = body;
     body["mode"] = "claims".into();
-    req("POST", "/$/ingest/org", body)
+    req("POST", "/api/v1/datasets/org/ai/ingestions", body)
 }
 
 async fn count(app: &Router, q: &str) -> u64 {
@@ -2234,7 +2384,7 @@ async fn claims_mode_registers_the_source_and_proposes_in_one_commit() {
         &app,
         req(
             "POST",
-            "/org/claims/review",
+            "/api/v1/datasets/org/claims/review",
             json!({ "policy": "main", "policyVersion": 1, "ifHead": head(&st),
                     "decisions": decisions }),
         ),
@@ -2277,7 +2427,7 @@ async fn claims_reingestion_is_idempotent_and_reuses_existing_chunks() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": NOTES }),
         ),
     )
@@ -2341,7 +2491,7 @@ async fn claims_on_a_branch_read_and_write_that_branch() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": NOTES, "format": "text/markdown", "graph": g, "iri": g,
                     "branch": "work", "extract": false }),
         ),
@@ -2658,7 +2808,7 @@ async fn claims_refusals_write_nothing() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({ "text": NOTES, "proposalGraph": EV_CLAIMS }),
         ),
     )
@@ -2678,7 +2828,7 @@ async fn a_claims_run_of_an_instruction_source_keeps_it_as_data() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": text }),
         ),
     )
@@ -3018,7 +3168,7 @@ async fn server_ingest_redacts_server_secret_and_reports_counts() {
     let v = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[(
                 "file",
                 Some("notes.md"),
@@ -3087,7 +3237,7 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
     let res = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[(
                 "file",
                 Some("secret.md"),
@@ -3134,7 +3284,7 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
     let res2 = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[(
                 "file",
                 Some("mixed.md"),
@@ -3174,7 +3324,7 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
     let res3 = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[(
                 "file",
                 Some("off.md"),
@@ -3207,7 +3357,7 @@ async fn register_source_redaction_everywhere_enforces_outside_import_base() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({
                 "graph": "https://example.org/docs/d1",
                 "text": format!("Note with {server_key}")
@@ -3233,7 +3383,7 @@ async fn register_source_redaction_everywhere_enforces_outside_import_base() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({
                 "graph": "https://example.org/docs/d2",
                 "text": format!("Leaked {server_key}")
@@ -3250,7 +3400,7 @@ async fn register_source_redaction_everywhere_enforces_outside_import_base() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({
                 "graph": "https://example.org/docs/d3",
                 "text": "Reach bob@example.org for details"
@@ -3294,7 +3444,7 @@ async fn csv_draft_redacts_sample_before_model_call() {
     let v = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[("file", Some("notes.csv"), Some("text/csv"), csv.as_bytes())],
         ),
     )
@@ -3317,7 +3467,15 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
     let (st, router) = app(Some([&m.url(), &m.url()]));
     // Initially assistant is disabled, so ingest is off, while status.extract still lists
     // the server's extract pairs so dataset admins know what turning it on will use.
-    let (s, v) = send(&router, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (s, v) = send(
+        &router,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["ingest"], false, "{v}");
     assert_eq!(
@@ -3327,7 +3485,15 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
     );
     // Once enabled with ingest + documents, status.ingest becomes true.
     enable(&router).await;
-    let (s, v) = send(&router, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (s, v) = send(
+        &router,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["ingest"], true, "{v}");
     // Lowering sendByProvider below documents for all extract providers turns ingest off.
@@ -3347,7 +3513,15 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["valid"], true, "{v}");
-    let (s, v) = send(&router, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (s, v) = send(
+        &router,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["ingest"], false, "{v}");
     let (s, v) = send(&router, req("PUT", "/api/v1/datasets/org/settings/assistant", json!({
@@ -3362,7 +3536,15 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
         Default::default(),
         Default::default(),
     ))));
-    let (_, v) = send(&router, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (_, v) = send(
+        &router,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(v["status"]["ingest"], true, "{v}");
     assert_eq!(
         v["status"]["extract"],
@@ -3376,12 +3558,28 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
         Default::default(),
         Default::default(),
     ))));
-    let (_, v) = send(&router, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (_, v) = send(
+        &router,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(v["status"]["ingest"], false, "{v}");
     assert_eq!(v["status"]["extract"], json!([]), "{v}");
     // Without model providers configured, status.ingest is false.
     let (_st2, router2) = app(None);
-    let (s, v) = send(&router2, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (s, v) = send(
+        &router2,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["ingest"], false, "{v}");
 }
@@ -3412,7 +3610,7 @@ async fn existing_source_redaction_is_refused_before_extraction_in_both_modes() 
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({
                 "iri": g, "graph": g, "format": "text/markdown",
                 "text": format!("Café: a@b.io and {long_email}.\n\n{quote}")
@@ -3427,7 +3625,7 @@ async fn existing_source_redaction_is_refused_before_extraction_in_both_modes() 
             &app,
             req(
                 "POST",
-                "/$/ingest/org",
+                "/api/v1/datasets/org/ai/ingestions",
                 json!({ "source": g, "mode": mode }),
             ),
         )
@@ -3489,7 +3687,7 @@ async fn dataset_admin_ingestion_observables_depend_only_on_public_detectors() {
         for test_body in [server_value.to_string(), format!("{server_value}\n{token}")] {
             let mut outcomes = Vec::new();
             for router in [&app, &app_without] {
-                let v = ingest(router, req("POST", "/$/ingest/org", json!({
+                let v = ingest(router, req("POST", "/api/v1/datasets/org/ai/ingestions", json!({
                     "text": test_body, "format": "text/plain", "mode": "preview", "extract": false
                 }))).await;
                 if mode == "refuse" && test_body.contains(&token) {
@@ -3517,7 +3715,7 @@ async fn dataset_admin_ingestion_observables_depend_only_on_public_detectors() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({
                 "graph": "urn:source:private-test", "text": server_value
             }),
@@ -3551,7 +3749,7 @@ async fn dataset_admin_ingestion_observables_depend_only_on_public_detectors() {
             let v = ingest(
                 router,
                 multipart(
-                    "/$/ingest/org",
+                    "/api/v1/datasets/org/ai/ingestions",
                     &[("file", Some("notes.csv"), Some("text/csv"), csv.as_bytes())],
                 ),
             )
@@ -3587,7 +3785,7 @@ async fn redaction_covers_titles_filenames_and_explicit_source_iris() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({
                 "text": "Plain body.", "title": key
             }),
@@ -3600,7 +3798,7 @@ async fn redaction_covers_titles_filenames_and_explicit_source_iris() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({
                 "text": "Plain body.", "format": "text/plain",
                 "iri": format!("https://example.org/?token={key}"),
@@ -3614,7 +3812,7 @@ async fn redaction_covers_titles_filenames_and_explicit_source_iris() {
     let v = ingest(
         &app,
         multipart(
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             &[(
                 "file",
                 Some(&format!("{key}.md")),
@@ -3655,7 +3853,7 @@ async fn fetch_credentials_and_query_are_absent_from_ingest_metadata() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({
                 "url": raw, "format": "text/plain", "extract": false
             }),
@@ -3708,7 +3906,7 @@ async fn server_ingest_off_and_direct_registration_have_independent_scopes() {
             &app,
             req(
                 "POST",
-                "/$/ingest/org",
+                "/api/v1/datasets/org/ai/ingestions",
                 json!({
                     "text": text, "format": "text/plain", "extract": false, "graph": graph
                 }),
@@ -3721,7 +3919,7 @@ async fn server_ingest_off_and_direct_registration_have_independent_scopes() {
             &app,
             req(
                 "POST",
-                "/org/sources",
+                "/api/v1/datasets/org/memory/sources",
                 json!({
                     "text": text, "graph": graph
                 }),
@@ -3742,7 +3940,7 @@ async fn source_only_ingestion_honors_branch_preview_and_auto() {
             &app,
             req(
                 "POST",
-                "/$/ingest/org",
+                "/api/v1/datasets/org/ai/ingestions",
                 json!({
                     "mode": mode, "format": "text/markdown", "extract": false,
                     "text": format!("# The {mode} source"), "graph": format!("urn:source:{mode}")
@@ -3765,7 +3963,10 @@ async fn source_only_ingestion_honors_branch_preview_and_auto() {
                 assert_eq!(v["status"], "awaiting-approval", "{v}");
                 assert_eq!(v["result"]["outcome"], "preview", "{v}");
                 assert_eq!(head(&st), before);
-                let uri = format!("/$/ingest/org/{}/approve", v["id"].as_str().unwrap());
+                let uri = format!(
+                    "/api/v1/datasets/org/ai/ingestions/{}/approve",
+                    v["id"].as_str().unwrap()
+                );
                 let (status, v) = send(&app, req("POST", &uri, Value::Null)).await;
                 assert_eq!(status, StatusCode::OK, "{v}");
                 assert_eq!(v["result"]["outcome"], "approved", "{v}");
@@ -3823,7 +4024,15 @@ async fn confirmed_recipients_are_checked_against_current_model_configuration() 
         res.headers()[header::ETAG].to_str().unwrap().to_string()
     };
     let etag = read_etag().await;
-    let (_, old) = send(&app, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (_, old) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     let old_revision = &old["status"]["modelRevision"];
     let pairs = json!([["cheap", "m"], ["top", "m"]]);
     let (status, v) = send(&app, settings(old_revision, json!([["cheap", "m"]]), &etag)).await;
@@ -3838,11 +4047,27 @@ async fn confirmed_recipients_are_checked_against_current_model_configuration() 
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(etag, read_etag().await);
-    let (_, current) = send(&app, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (_, current) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(current["status"]["extract"], old["status"]["extract"]);
     let (status, v) = send(&app, settings(old_revision, pairs.clone(), &etag)).await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{v}");
-    let (_, v) = send(&app, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (_, v) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(v["status"]["ingest"], false, "{v}");
     let (status, v) = send(
         &app,
@@ -3870,7 +4095,15 @@ async fn narrowing_the_model_allow_list_blocks_a_stale_extract_override() {
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["valid"], true, "{v}");
-    let (status, v) = send(&app, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (status, v) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["ingest"], true, "{v}");
     let mut config = st.models().unwrap().config.clone();
@@ -3882,7 +4115,15 @@ async fn narrowing_the_model_allow_list_blocks_a_stale_extract_override() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    let (_, v) = send(&app, req("GET", "/$/assistant/org", Value::Null)).await;
+    let (_, v) = send(
+        &app,
+        req(
+            "GET",
+            "/api/v1/datasets/org/settings/assistant",
+            Value::Null,
+        ),
+    )
+    .await;
     assert_eq!(v["status"]["extract"], json!([]), "{v}");
     assert_eq!(v["status"]["ingest"], false, "{v}");
 
@@ -3890,7 +4131,7 @@ async fn narrowing_the_model_allow_list_blocks_a_stale_extract_override() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({"text": NOTES, "extract": true}),
         ),
     )
@@ -3924,7 +4165,7 @@ async fn preview_registration_refuses_a_write_between_read_and_commit() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({
                 "text": "A source that must remain unpublished.",
                 "graph": "urn:preview:race", "mode": "preview", "extract": false
@@ -3948,7 +4189,10 @@ async fn preview_registration_refuses_a_write_between_read_and_commit() {
                 .unwrap();
         })),
     );
-    let uri = format!("/$/ingest/org/{}/approve", v["id"].as_str().unwrap());
+    let uri = format!(
+        "/api/v1/datasets/org/ai/ingestions/{}/approve",
+        v["id"].as_str().unwrap()
+    );
     let (status, v) = send(&app, req("POST", &uri, Value::Null)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "conflict", "{v}");
@@ -3985,7 +4229,7 @@ async fn preview_approval_keeps_resolved_destinations_and_entities_after_prefix_
             &app,
             req(
                 "POST",
-                "/$/ingest/org",
+                "/api/v1/datasets/org/ai/ingestions",
                 json!({
                     "text": NOTES, "mode": "preview", "extract": extract,
                     "iri": "doc:source", "graph": "doc:graph"
@@ -4013,7 +4257,10 @@ async fn preview_approval_keeps_resolved_destinations_and_entities_after_prefix_
         .await;
         assert_eq!(status, StatusCode::OK, "{changed}");
         assert_eq!(head(&st), before);
-        let uri = format!("/$/ingest/org/{}/approve", v["id"].as_str().unwrap());
+        let uri = format!(
+            "/api/v1/datasets/org/ai/ingestions/{}/approve",
+            v["id"].as_str().unwrap()
+        );
         let (status, approved) = send(&app, req("POST", &uri, Value::Null)).await;
         assert!(status.is_success(), "{approved}");
         assert!(ask(&app, "ASK { GRAPH <urn:approved:graph> { <urn:approved:source> <urn:x-sparkles:rendition> ?r } }").await);
@@ -4070,7 +4317,7 @@ async fn preview_links_with_the_profile_class_seen_by_the_model() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({
                 "text": NOTES, "mode": "preview", "extract": true, "graph": "urn:test:preview"
             }),
@@ -4101,7 +4348,11 @@ async fn preview_links_with_the_profile_class_seen_by_the_model() {
     assert_eq!(preview["status"], "awaiting-approval", "{preview}");
     let (status, v) = send(
         &app,
-        req("POST", &format!("/$/ingest/org/{id}/approve"), Value::Null),
+        req(
+            "POST",
+            &format!("/api/v1/datasets/org/ai/ingestions/{id}/approve"),
+            Value::Null,
+        ),
     )
     .await;
     assert!(status.is_success(), "{v}");
@@ -4113,7 +4364,11 @@ async fn automatic_ingestion_keeps_a_caller_named_branch() {
     let (st, app) = app(None);
     let (status, v) = send(
         &app,
-        req("POST", "/$/branches/org", json!({"name": "shared"})),
+        req(
+            "POST",
+            "/api/v1/datasets/org/branches",
+            json!({"name": "shared"}),
+        ),
     )
     .await;
     assert!(status.is_success(), "{v}");
@@ -4121,7 +4376,7 @@ async fn automatic_ingestion_keeps_a_caller_named_branch() {
         &app,
         req(
             "POST",
-            "/$/ingest/org",
+            "/api/v1/datasets/org/ai/ingestions",
             json!({
                 "text": "A source on a shared branch.", "graph": "urn:source:shared",
                 "mode": "auto", "branch": "shared", "extract": false
@@ -4238,7 +4493,11 @@ async fn expanded_locators_are_checked_for_document_and_claims_ingestion() {
     for (mode, field) in [("branch", "iri"), ("preview", "graph"), ("claims", "graph")] {
         let mut input = json!({"text": NOTES, "mode": mode});
         input[field] = "source:document".into();
-        let v = ingest(&app, req("POST", "/$/ingest/org", input)).await;
+        let v = ingest(
+            &app,
+            req("POST", "/api/v1/datasets/org/ai/ingestions", input),
+        )
+        .await;
         assert_eq!(v["error"]["code"], "sensitive-locator", "{v}");
         assert!(!v.to_string().contains("private-schema"), "{v}");
     }
@@ -4263,7 +4522,7 @@ async fn ingest_task_metadata_uses_only_a_recognized_media_type() {
             &app,
             req(
                 "POST",
-                "/$/ingest/org",
+                "/api/v1/datasets/org/ai/ingestions",
                 json!({
                     "text": "Plain body", "format": format, "extract": false
                 }),
@@ -4379,7 +4638,7 @@ async fn claims_ingestion_of_a_changed_source_links_source_revisions_with_was_re
         &app,
         req(
             "POST",
-            "/org/claims/resolve",
+            "/api/v1/datasets/org/claims/resolve",
             json!({ "references": [{ "key": "rev", "record": { "iri": rev2, "kinds": ["SourceRevision"] } }] }),
         ),
     )
@@ -4417,7 +4676,7 @@ async fn claims_ingestion_of_a_changed_source_links_source_revisions_with_was_re
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": notes_v4 }),
         ),
     )
@@ -4444,7 +4703,7 @@ async fn claims_ingestion_of_a_changed_source_links_source_revisions_with_was_re
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g2, "iri": g2, "format": "text/markdown", "text": NOTES }),
         ),
     )
@@ -4525,7 +4784,7 @@ async fn put_org_profile(app: &Router, name: &str) {
         app,
         req(
             "PUT",
-            &format!("/$/ingest/org/profiles/{name}"),
+            &format!("/api/v1/datasets/org/ai/ingestions/profiles/{name}"),
             json!({
                 "classes": [
                     "http://schema.org/Person",
@@ -4561,7 +4820,7 @@ async fn claims_upload_and_replan_link_already_registered_changed_revision() {
     assert_eq!(v1["status"], "done", "{v1}");
     let rev1 = v1["result"]["revision"].as_str().unwrap().to_string();
 
-    // 2. Register v2 via POST /org/sources (no claims yet), then upload v2 in claims mode.
+    // 2. Register v2 via POST /api/v1/datasets/org/memory/sources (no claims yet), then upload v2 in claims mode.
     //    register_converted returns alreadyRegistered=true without previousRendition;
     //    upload claims mode must still link rev2 -> rev1 from the stored C18 edge.
     let notes_v2 = format!("{NOTES}\nKai Berg leads the platform team.\n");
@@ -4569,7 +4828,7 @@ async fn claims_upload_and_replan_link_already_registered_changed_revision() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": notes_v2 }),
         ),
     )
@@ -4700,7 +4959,7 @@ async fn claims_upload_and_replan_link_already_registered_changed_revision() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_eol, "iri": g_eol, "format": "text/markdown", "text": lf, "original": b64_lf }),
         ),
     )
@@ -4714,7 +4973,7 @@ async fn claims_upload_and_replan_link_already_registered_changed_revision() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_eol, "iri": g_eol, "format": "text/markdown", "text": lf, "original": b64_crlf }),
         ),
     )
@@ -4766,7 +5025,7 @@ async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambigu
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -4788,7 +5047,7 @@ async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambigu
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -4810,7 +5069,7 @@ async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambigu
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": s2, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -4860,7 +5119,7 @@ async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambigu
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_amb, "iri": g_amb, "format": "text/markdown", "text": t1 }),
         ),
     )
@@ -4870,7 +5129,7 @@ async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambigu
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_amb, "iri": g_amb, "format": "text/markdown", "text": t2 }),
         ),
     )
@@ -4880,7 +5139,7 @@ async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambigu
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_amb, "iri": g_amb, "format": "text/markdown", "text": t_mid }),
         ),
     )
@@ -4921,7 +5180,7 @@ async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambigu
         &app,
         req(
             "POST",
-            "/org/claims",
+            "/api/v1/datasets/org/claims",
             json!({
                 "sourceGraph": EV_SOURCES,
                 "revisions": [
@@ -5143,7 +5402,7 @@ async fn claims_lineage_rejects_unauthenticated_evidence_rendition() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": NOTES }),
         ),
     )
@@ -5189,7 +5448,7 @@ async fn claims_lineage_rejects_unauthenticated_evidence_rendition() {
         &app,
         req(
             "POST",
-            "/$/evidence/org/detach",
+            "/api/v1/datasets/org/evidence/detach",
             json!({ "graph": EV_SOURCES }),
         ),
     )
@@ -5217,7 +5476,7 @@ async fn claims_lineage_rejects_unauthenticated_evidence_rendition() {
         &app,
         req(
             "POST",
-            "/org/claims",
+            "/api/v1/datasets/org/claims",
             json!({
                 "sourceGraph": EV_SOURCES,
                 "revisions": [{
@@ -5324,7 +5583,7 @@ async fn claims_multi_profile_reingestion_preserves_same_graph_cross_graph_and_m
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_cross, "iri": g_cross, "format": "text/markdown", "text": NOTES }),
         ),
     )
@@ -5335,7 +5594,7 @@ async fn claims_multi_profile_reingestion_preserves_same_graph_cross_graph_and_m
         &app,
         req(
             "POST",
-            "/org/claims",
+            "/api/v1/datasets/org/claims",
             json!({
                 "sourceGraph": ev_sources_2,
                 "revisions": [{ "key": "x1", "source": g_cross, "sourceKey": "other-sk", "content": { "text": "prior" } }]
@@ -5366,7 +5625,7 @@ async fn claims_multi_profile_reingestion_preserves_same_graph_cross_graph_and_m
         &app,
         req(
             "POST",
-            "/org/claims",
+            "/api/v1/datasets/org/claims",
             json!({
                 "sourceGraph": EV_SOURCES,
                 "revisions": [{
@@ -5702,7 +5961,7 @@ async fn claims_restored_rendition_with_prior_byte_variant_links_to_latest_prede
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": lf, "original": b64_lf }),
         ),
     )
@@ -5717,7 +5976,7 @@ async fn claims_restored_rendition_with_prior_byte_variant_links_to_latest_prede
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": lf, "original": b64_crlf }),
         ),
     )
@@ -5744,7 +6003,7 @@ async fn claims_restored_rendition_with_prior_byte_variant_links_to_latest_prede
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": lf, "original": b64_lf }),
         ),
     )
@@ -5841,7 +6100,7 @@ async fn claims_lineage_treats_unattributable_shared_c18_transition_as_ambiguous
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": s1, "format": "text/markdown", "text": text_a }),
         ),
     )
@@ -5852,7 +6111,7 @@ async fn claims_lineage_treats_unattributable_shared_c18_transition_as_ambiguous
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": s1, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -5865,7 +6124,7 @@ async fn claims_lineage_treats_unattributable_shared_c18_transition_as_ambiguous
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": s2, "format": "text/markdown", "text": text_x }),
         ),
     )
@@ -5875,7 +6134,7 @@ async fn claims_lineage_treats_unattributable_shared_c18_transition_as_ambiguous
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": s2, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -5982,7 +6241,7 @@ async fn claims_lineage_treats_unattributable_shared_c18_transition_as_ambiguous
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_masked, "iri": s1, "format": "text/markdown", "text": text_a }),
         ),
     )
@@ -5993,7 +6252,7 @@ async fn claims_lineage_treats_unattributable_shared_c18_transition_as_ambiguous
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_masked, "iri": s1, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -6003,7 +6262,7 @@ async fn claims_lineage_treats_unattributable_shared_c18_transition_as_ambiguous
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_masked, "iri": s2, "format": "text/markdown", "text": text_x }),
         ),
     )
@@ -6013,7 +6272,7 @@ async fn claims_lineage_treats_unattributable_shared_c18_transition_as_ambiguous
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_masked, "iri": s2, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -6141,7 +6400,7 @@ async fn claims_lineage_omits_link_when_64_rendition_bound_truncates_frontier() 
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": text_mid }),
         ),
     )
@@ -6249,7 +6508,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_a, "iri": g_a, "format": "text/markdown", "text": t_a1 }),
         ),
     )
@@ -6259,7 +6518,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_a, "iri": g_a, "format": "text/markdown", "text": t_a2 }),
         ),
     )
@@ -6269,7 +6528,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_a, "iri": g_a, "format": "text/markdown", "text": t_amid }),
         ),
     )
@@ -6292,7 +6551,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/claims",
+            "/api/v1/datasets/org/claims",
             json!({
                 "sourceGraph": ev_sources_2,
                 "revisions": [{ "key": "h", "source": g_a, "sourceKey": "h-sk", "content": { "text": "helper H" } }]
@@ -6322,7 +6581,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/$/evidence/org/detach",
+            "/api/v1/datasets/org/evidence/detach",
             json!({ "graph": EV_SOURCES }),
         ),
     )
@@ -6350,7 +6609,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/claims",
+            "/api/v1/datasets/org/claims",
             json!({
                 "sourceGraph": EV_SOURCES,
                 "revisions": [
@@ -6408,7 +6667,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_b, "iri": g_b, "format": "text/markdown", "text": t_b1 }),
         ),
     )
@@ -6418,7 +6677,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_b, "iri": g_b, "format": "text/markdown", "text": t_b2 }),
         ),
     )
@@ -6428,7 +6687,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g_b, "iri": g_b, "format": "text/markdown", "text": t_bmid }),
         ),
     )
@@ -6451,7 +6710,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/claims",
+            "/api/v1/datasets/org/claims",
             json!({
                 "sourceGraph": EV_SOURCES,
                 "revisions": [{ "key": "a", "source": g_b, "sourceKey": sk_b, "content": { "digest": rb1["digest"] } }],
@@ -6479,7 +6738,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org/claims",
+            "/api/v1/datasets/org/claims",
             json!({
                 "sourceGraph": ev_sources_2,
                 "revisions": [{
@@ -6497,7 +6756,11 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
     // Branch `feat` from main and publish B (-> H2) on `feat` so A and B have different branches.
     let (s, br) = send(
         &app,
-        req("POST", "/$/branches/org", json!({ "name": "feat" })),
+        req(
+            "POST",
+            "/api/v1/datasets/org/branches",
+            json!({ "name": "feat" }),
+        ),
     )
     .await;
     assert!(s.is_success(), "{s} {br}");
@@ -6505,7 +6768,7 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
         &app,
         req(
             "POST",
-            "/org@feat/claims",
+            "/api/v1/datasets/org/claims?branch=feat",
             json!({
                 "sourceGraph": EV_SOURCES,
                 "revisions": [{
@@ -6745,7 +7008,7 @@ async fn claims_source_mode_and_upload_pin_head_across_concurrent_registration()
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g1, "iri": g1, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -6807,7 +7070,7 @@ async fn claims_source_mode_and_upload_pin_head_across_concurrent_registration()
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g2, "iri": g2, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -6989,7 +7252,7 @@ async fn claims_predecessor_lookup_charges_candidate_and_rendition_keys_to_memor
             &app,
             req(
                 "POST",
-                "/org/sources",
+                "/api/v1/datasets/org/memory/sources",
                 json!({ "graph": g_cand, "iri": g_cand, "format": "text/markdown", "text": "# Tight cap v1\n" }),
             ),
         )
@@ -7002,7 +7265,7 @@ async fn claims_predecessor_lookup_charges_candidate_and_rendition_keys_to_memor
             &app,
             req(
                 "POST",
-                "/$/evidence/org/detach",
+                "/api/v1/datasets/org/evidence/detach",
                 json!({ "graph": EV_SOURCES }),
             ),
         )
@@ -7093,7 +7356,7 @@ async fn claims_predecessor_lookup_charges_candidate_and_rendition_keys_to_memor
             &app,
             req(
                 "POST",
-                "/$/evidence/org/detach",
+                "/api/v1/datasets/org/evidence/detach",
                 json!({ "graph": EV_SOURCES }),
             ),
         )
@@ -7133,7 +7396,7 @@ async fn claims_predecessor_lookup_charges_candidate_and_rendition_keys_to_memor
             &app,
             req(
                 "POST",
-                "/org/sources",
+                "/api/v1/datasets/org/memory/sources",
                 json!({ "graph": g_rend, "iri": g_rend, "format": "text/markdown", "text": "# Rend cap v2\n" }),
             ),
         )
@@ -7493,7 +7756,7 @@ async fn claims_source_retry_refuses_masked_byte_update_digest() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g, "iri": g, "format": "text/markdown", "text": text_lf }),
         ),
     )
@@ -7699,7 +7962,7 @@ async fn claims_before_publish_head_move_masking_predecessor_retries_cleanly() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({ "graph": g1, "iri": g1, "format": "text/markdown", "text": text_b }),
         ),
     )
@@ -7850,7 +8113,7 @@ async fn claims_source_retry_refuses_ambiguous_dual_content_digest() {
             &app,
             req(
                 "POST",
-                "/org/sources",
+                "/api/v1/datasets/org/memory/sources",
                 json!({ "graph": g, "iri": g, "format": "text/markdown", "text": text }),
             ),
         )
@@ -7942,7 +8205,7 @@ async fn claims_source_ambiguous_rendition_preserves_recorded_digest() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({
                 "graph": g,
                 "iri": g,
@@ -8065,7 +8328,7 @@ async fn claims_source_ambiguous_rendition_preserves_recorded_digest() {
         &app,
         req(
             "POST",
-            "/org/sources",
+            "/api/v1/datasets/org/memory/sources",
             json!({
                 "graph": g_dup,
                 "iri": g_dup,

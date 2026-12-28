@@ -176,7 +176,7 @@ pub(super) async fn one(
     }
 }
 
-/// `GET /$/running/{id}` as server-sent events: `plan` once the query is planned,
+/// `GET /api/v1/server/queries/{id}` as server-sent events: `plan` once the query is planned,
 /// `progress` with the operators that changed, and `end` with the outcome, the executed
 /// plan and every operator.
 async fn stream(st: Arc<AppState>, p: Principal, id: &str, params: &Params) -> ApiResult {

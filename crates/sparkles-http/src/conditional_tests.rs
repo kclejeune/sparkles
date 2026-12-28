@@ -444,7 +444,7 @@ async fn commit_messages_are_recorded_and_listed() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get(&s.app, "/$/commits/h?limit=4", &[]).await;
+    let r = get(&s.app, "/api/v1/datasets/h/commits?limit=4", &[]).await;
     let msgs: Vec<J> = r.json()["commits"]
         .as_array()
         .unwrap()
@@ -455,7 +455,7 @@ async fn commit_messages_are_recorded_and_listed() {
         msgs,
         [json!("uploaded"), json!("réécrit"), json!("add c"), J::Null]
     );
-    let r = get(&s.app, "/$/commits/h/3", &[]).await;
+    let r = get(&s.app, "/api/v1/datasets/h/commits/3", &[]).await;
     assert_eq!(r.json()["commit"]["message"], "add c");
     // control characters and non-UTF-8 are refused, and nothing is committed
     for bad in ["UTF-8''a%0Ab", "UTF-8''%FF"] {
@@ -547,7 +547,7 @@ async fn cors_allows_the_stored_query_owner_header() {
     let r = call(
         &app,
         "OPTIONS",
-        "/h/queries/people",
+        "/api/v1/datasets/h/stored-queries/people/run",
         &[
             ("origin", "https://app.example"),
             ("access-control-request-method", "POST"),

@@ -111,7 +111,7 @@ impl Running {
         }
     }
 
-    /// Whether `/$/ready` answers `200`. The port is this child's, since the child
+    /// Whether `/api/v1/server/ready` answers `200`. The port is this child's, since the child
     /// logged that it bound it and is still running. Connecting, writing and the one
     /// read each wait at most 2 s, and at most `left`, so a child that accepts the
     /// connection and stalls counts as not ready and leaves the caller's deadline intact.
@@ -126,7 +126,12 @@ impl Running {
         if c.set_read_timeout(Some(limit)).is_err() || c.set_write_timeout(Some(limit)).is_err() {
             return false;
         }
-        if write!(c, "GET /$/ready HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
+        if write!(
+            c,
+            "GET /api/v1/server/ready HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .is_err()
+        {
             return false;
         }
         // the status line comes first, so one read of its start decides

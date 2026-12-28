@@ -1,6 +1,6 @@
 //! Shutdown with a grace period (`serve --shutdown-grace`).
 //!
-//! On SIGTERM or SIGINT the server reports `draining` on `/$/ready`, stops accepting
+//! On SIGTERM or SIGINT the server reports `draining` on `/api/v1/server/ready`, stops accepting
 //! connections and lets the requests in flight finish. Requests still running when the
 //! grace period ends are cancelled: shutting the runtime down drops their handler
 //! futures, whose guards set the requests' cancellation flags. A cancelled query stops

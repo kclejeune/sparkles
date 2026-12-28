@@ -1,4 +1,4 @@
-//! `GET /{ds}/text`: ranked full-text hits with HTML snippets.
+//! `GET /api/v1/datasets/{ds}/search/text`: ranked full-text hits with HTML snippets.
 
 use super::*;
 use axum::body::Body;
@@ -40,7 +40,7 @@ async fn text_search_returns_hits_with_snippets() {
     ds.store.enable_text(Default::default()).unwrap();
     let app = router(st.clone());
 
-    let (status, j) = get_json(&app, "/c/text?q=fox").await;
+    let (status, j) = get_json(&app, "/api/v1/datasets/c/search/text?q=fox").await;
     assert_eq!(status, StatusCode::OK, "{j}");
     let hits = j["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 2, "{j}");
@@ -58,7 +58,7 @@ async fn text_search_returns_hits_with_snippets() {
     // restricted to a predicate, without snippets, limited
     let (_, j) = get_json(
         &app,
-        "/c/text?q=fox&predicate=http%3A%2F%2Fwww.w3.org%2F2000%2F01%2Frdf-schema%23comment&highlight=false&limit=1",
+        "/api/v1/datasets/c/search/text?q=fox&predicate=http%3A%2F%2Fwww.w3.org%2F2000%2F01%2Frdf-schema%23comment&highlight=false&limit=1",
     )
     .await;
     let hits = j["hits"].as_array().unwrap();
@@ -68,10 +68,13 @@ async fn text_search_returns_hits_with_snippets() {
     assert_eq!(j["limited"], true);
 
     for (uri, needle) in [
-        ("/c/text", "q: required"),
-        ("/c/text?q=fox&limit=0", "limit"),
-        ("/c/text?q=fox&predicate=not%20an%20iri", "predicate"),
-        ("/c/text?q=label:fox", "field names"),
+        ("/api/v1/datasets/c/search/text", "q: required"),
+        ("/api/v1/datasets/c/search/text?q=fox&limit=0", "limit"),
+        (
+            "/api/v1/datasets/c/search/text?q=fox&predicate=not%20an%20iri",
+            "predicate",
+        ),
+        ("/api/v1/datasets/c/search/text?q=label:fox", "field names"),
     ] {
         let (status, j) = get_json(&app, uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {j}");

@@ -203,7 +203,7 @@ impl Srv {
         let (code, j) = self
             .call(
                 "PUT",
-                "/$/vocabularies/ds/onto",
+                "/api/v1/datasets/ds/vocabularies/onto",
                 "alice",
                 json!({
                     "title": "Onto",
@@ -270,13 +270,18 @@ async fn governing_needs_admin_and_protection_and_refuses_plain_merges() {
     let s = server();
     let body = json!({ "branch": "main", "approvers": ["user:app1"] });
     let (code, _) = s
-        .call("PUT", "/$/vocabularies/ds/onto", "ed", body.clone())
+        .call(
+            "PUT",
+            "/api/v1/datasets/ds/vocabularies/onto",
+            "ed",
+            body.clone(),
+        )
         .await;
     assert_eq!(code, StatusCode::FORBIDDEN);
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({ "branch": "dev" }),
         )
@@ -286,7 +291,7 @@ async fn governing_needs_admin_and_protection_and_refuses_plain_merges() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({ "branch": "main", "approvers": ["bob"] }),
         )
@@ -304,7 +309,7 @@ async fn governing_needs_admin_and_protection_and_refuses_plain_merges() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/other",
+            "/api/v1/datasets/ds/vocabularies/other",
             "alice",
             json!({ "branch": "main" }),
         )
@@ -314,7 +319,7 @@ async fn governing_needs_admin_and_protection_and_refuses_plain_merges() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/merge/ds",
+            "/api/v1/datasets/ds/merge",
             "app1",
             json!({ "source": "dev", "target": "main" }),
         )
@@ -326,17 +331,24 @@ async fn governing_needs_admin_and_protection_and_refuses_plain_merges() {
     let (code, j) = s
         .call(
             "PATCH",
-            "/$/branches/ds/main",
+            "/api/v1/datasets/ds/branches/main",
             "alice",
             json!({ "protected": false }),
         )
         .await;
     assert_eq!(code, StatusCode::CONFLICT, "{j}");
-    let (code, j) = s.call("GET", "/$/vocabularies/ds", "ed", J::Null).await;
+    let (code, j) = s
+        .call("GET", "/api/v1/datasets/ds/vocabularies", "ed", J::Null)
+        .await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(j["vocabularies"][0]["yourRoles"], json!(["editor"]));
     let (code, _) = s
-        .call("GET", "/$/vocabularies/ds/onto", "nobody", J::Null)
+        .call(
+            "GET",
+            "/api/v1/datasets/ds/vocabularies/onto",
+            "nobody",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::NOT_FOUND);
 }
@@ -446,7 +458,7 @@ async fn a_request_for_changes_blocks_and_a_role_change_dismisses_approvals() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({ "approvers": ["user:app1", "role:stewards"], "editors": ["user:ed"], "requiredApprovals": 2 }),
         )
@@ -549,7 +561,12 @@ async fn removing_a_vocabulary_needs_closed_requests_and_reopens_plain_merges() 
     s.edit("ed", "dev", "urn:c").await;
     let id = s.open("ed").await;
     let (code, j) = s
-        .call("DELETE", "/$/vocabularies/ds/onto", "alice", J::Null)
+        .call(
+            "DELETE",
+            "/api/v1/datasets/ds/vocabularies/onto",
+            "alice",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::CONFLICT, "{j}");
     s.call(
@@ -560,11 +577,21 @@ async fn removing_a_vocabulary_needs_closed_requests_and_reopens_plain_merges() 
     )
     .await;
     let (code, _) = s
-        .call("DELETE", "/$/vocabularies/ds/onto", "ed", J::Null)
+        .call(
+            "DELETE",
+            "/api/v1/datasets/ds/vocabularies/onto",
+            "ed",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::FORBIDDEN);
     let (code, _) = s
-        .call("DELETE", "/$/vocabularies/ds/onto", "alice", J::Null)
+        .call(
+            "DELETE",
+            "/api/v1/datasets/ds/vocabularies/onto",
+            "alice",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::NO_CONTENT);
     assert!(
@@ -578,7 +605,7 @@ async fn removing_a_vocabulary_needs_closed_requests_and_reopens_plain_merges() 
     let (code, j) = s
         .call(
             "POST",
-            "/$/merge/ds",
+            "/api/v1/datasets/ds/merge",
             "app1",
             json!({ "source": "dev", "target": "main" }),
         )
@@ -596,7 +623,9 @@ async fn a_refused_file_answers_unavailable_and_merges_stay_refused() {
     j["format"] = 3.into();
     std::fs::write(&file, serde_json::to_vec(&j).unwrap()).unwrap();
     let before = std::fs::read(&file).unwrap();
-    let (code, j) = s.call("GET", "/$/vocabularies/ds", "ed", J::Null).await;
+    let (code, j) = s
+        .call("GET", "/api/v1/datasets/ds/vocabularies", "ed", J::Null)
+        .await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
     assert_eq!(j["code"], "governance-unavailable");
     let (code, _) = s
@@ -613,7 +642,7 @@ async fn a_refused_file_answers_unavailable_and_merges_stay_refused() {
     let (code, _) = s
         .call(
             "POST",
-            "/$/merge/ds",
+            "/api/v1/datasets/ds/merge",
             "app1",
             json!({ "source": "dev", "target": "main" }),
         )
@@ -698,7 +727,7 @@ impl Srv {
         let (code, j) = self
             .call(
                 "POST",
-                "/$/auth/tokens",
+                "/api/v1/auth/tokens",
                 user,
                 json!({ "name": format!("{user}-t"), "datasets": datasets }),
             )
@@ -720,7 +749,7 @@ async fn mutations_need_write_and_tokens_act_for_their_owner() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({
                 "branch": "main",
@@ -806,7 +835,9 @@ async fn records_follow_a_rename_and_a_new_dataset_starts_empty() {
     s.edit("ed", "dev", "urn:c").await;
     let id = s.open("ed").await;
     s.st.rename("ds", "ds2").unwrap();
-    let (code, j) = s.call("GET", "/$/vocabularies/ds2", "alice", J::Null).await;
+    let (code, j) = s
+        .call("GET", "/api/v1/datasets/ds2/vocabularies", "alice", J::Null)
+        .await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["vocabularies"][0]["dataset"], "ds2");
     let (code, j) = s
@@ -821,7 +852,9 @@ async fn records_follow_a_rename_and_a_new_dataset_starts_empty() {
     assert_eq!(j["dataset"], "ds2");
     // a dataset made under the old name has none of them
     s.st.create("ds", DbType::Persistent).unwrap();
-    let (_, j) = s.call("GET", "/$/vocabularies/ds", "alice", J::Null).await;
+    let (_, j) = s
+        .call("GET", "/api/v1/datasets/ds/vocabularies", "alice", J::Null)
+        .await;
     assert_eq!(j["vocabularies"], json!([]));
     let (code, _) = s
         .call(
@@ -849,11 +882,21 @@ async fn a_recreated_source_branch_is_another_branch() {
     let head = s.head("dev");
     s.review(&id, "app1", "approve", Some(head)).await;
     let (code, j) = s
-        .call("DELETE", "/$/branches/ds/dev?force=true", "alice", J::Null)
+        .call(
+            "DELETE",
+            "/api/v1/datasets/ds/branches/dev?force=true",
+            "alice",
+            J::Null,
+        )
         .await;
     assert!(code.is_success(), "{code} {j}");
     let (code, j) = s
-        .call("POST", "/$/branches/ds", "alice", json!({ "name": "dev" }))
+        .call(
+            "POST",
+            "/api/v1/datasets/ds/branches",
+            "alice",
+            json!({ "name": "dev" }),
+        )
         .await;
     assert!(code.is_success(), "{code} {j}");
     s.edit("ed", "dev", "urn:other").await;
@@ -1015,7 +1058,7 @@ async fn group_and_role_approvals_are_verified_now() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({
                 "branch": "main",
@@ -1097,7 +1140,7 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/gate/ds/main",
+            "/api/v1/datasets/ds/branches/main/gate",
             "alice",
             json!({ "suites": [SUITE] }),
         )
@@ -1106,7 +1149,12 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     s.govern(&["user:app1"]).await;
     // the source carries the suite's graph from main and one bad resource
     let (code, j) = s
-        .call("POST", "/$/branches/ds", "alice", json!({ "name": "work" }))
+        .call(
+            "POST",
+            "/api/v1/datasets/ds/branches",
+            "alice",
+            json!({ "name": "work" }),
+        )
         .await;
     assert!(code.is_success(), "{code} {j}");
     let (code, j) = s
@@ -1121,7 +1169,12 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     assert!(code.is_success(), "{code} {j}");
     let before = s.head("main");
     let (code, preview) = s
-        .call("GET", "/$/merge/ds?source=work", "ed", J::Null)
+        .call(
+            "POST",
+            "/api/v1/datasets/ds/merge",
+            "ed",
+            json!({"source":"work","dryRun":true}),
+        )
         .await;
     assert_eq!(code, StatusCode::OK, "{preview}");
     assert_eq!(preview["gate"]["passed"], false, "{preview}");
@@ -1130,7 +1183,12 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     sparkles_runtime::settings::store_runtime(&s.st, &ds, limits, &json!({"gateReportBytes":1}))
         .unwrap();
     let (code, bounded) = s
-        .call("GET", "/$/merge/ds?source=work", "ed", J::Null)
+        .call(
+            "POST",
+            "/api/v1/datasets/ds/merge",
+            "ed",
+            json!({"source":"work","dryRun":true}),
+        )
         .await;
     assert!(
         code.is_client_error() || code.is_server_error(),
@@ -1395,7 +1453,12 @@ async fn merge_requests_hidden_on_the_source_are_absent_from_a_clone() {
         .await;
     assert_eq!(code, StatusCode::CREATED, "{r}");
     let (code, task) = s
-        .call("POST", "/$/datasets/ds/clone?name=copy", "cloner", J::Null)
+        .call(
+            "POST",
+            "/api/v1/datasets/ds/clone?name=copy",
+            "cloner",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::ACCEPTED, "{task}");
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -1467,7 +1530,7 @@ async fn merge_request_recovery_requires_a_trusted_marker_and_the_reviewed_sourc
         let (code, _) = s
             .call(
                 "POST",
-                "/$/merge/ds",
+                "/api/v1/datasets/ds/merge",
                 "rev",
                 json!({
                     "source":"dev","message":format!("sparkles:merge-request:{id}:2")
@@ -1491,7 +1554,7 @@ async fn merge_request_recovery_requires_a_trusted_marker_and_the_reviewed_sourc
             let (code, r) = s
                 .call(
                     "POST",
-                    "/$/merge/ds",
+                    "/api/v1/datasets/ds/merge",
                     "rev",
                     json!({
                         "source":"dev","message":format!("merge request {id}")

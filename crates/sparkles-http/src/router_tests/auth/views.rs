@@ -97,7 +97,7 @@ async fn server() -> AuthServer {
     let r = call(
         &s.app,
         "PUT",
-        "/$/views/graphs/secret-count",
+        "/api/v1/datasets/graphs/views/secret-count",
         &[
             ("authorization", &b("alice")),
             ("content-type", "application/json"),
@@ -149,7 +149,7 @@ async fn view_reads_follow_containment_and_named_grants() {
     // a grant that only names a view opens nothing, so the dataset stays hidden
     let r = read_as(&s, "vonly").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let r = get_as(&s.app, "/$/views/graphs", Some(&b("vonly"))).await;
+    let r = get_as(&s.app, "/api/v1/datasets/graphs/views", Some(&b("vonly"))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     // the result cache never answers a narrower caller with a granted caller's rows,
     // also when the view read sits below a join; both callers read the same graphs
@@ -198,7 +198,12 @@ async fn a_grant_that_names_a_view_reads_nothing_else() {
 async fn view_metadata_follows_the_decision() {
     let s = server().await;
     for (user, sees) in [("vwide", true), ("vnamed", true), ("vnarrow", false)] {
-        let r = get_as(&s.app, "/$/views/graphs/secret-count", Some(&b(user))).await;
+        let r = get_as(
+            &s.app,
+            "/api/v1/datasets/graphs/views/secret-count",
+            Some(&b(user)),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
         assert_eq!(r.json().get("rows").is_some(), sees, "{user}: {}", r.text());
     }
@@ -475,7 +480,7 @@ fn view_management_is_audited() {
         ))
     };
     let lines = audited(|| {
-        let r = send("PUT", "/$/views/graphs/managed", "alice");
+        let r = send("PUT", "/api/v1/datasets/graphs/views/managed", "alice");
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
         s.state
             .get("graphs")
@@ -484,12 +489,16 @@ fn view_management_is_audited() {
             .views()
             .wait_built("managed", Duration::from_secs(30))
             .unwrap();
-        let r = send("POST", "/$/views/graphs/managed/rebuild", "alice");
+        let r = send(
+            "POST",
+            "/api/v1/datasets/graphs/views/managed/rebuild",
+            "alice",
+        );
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         for (method, path) in [
-            ("PUT", "/$/views/graphs/managed"),
-            ("POST", "/$/views/graphs/managed/rebuild"),
-            ("DELETE", "/$/views/graphs/managed"),
+            ("PUT", "/api/v1/datasets/graphs/views/managed"),
+            ("POST", "/api/v1/datasets/graphs/views/managed/rebuild"),
+            ("DELETE", "/api/v1/datasets/graphs/views/managed"),
         ] {
             let r = send(method, path, "vwide");
             assert_eq!(
@@ -501,9 +510,9 @@ fn view_management_is_audited() {
         }
         // a caller who does not see the dataset is answered as if it did not exist,
         // and nothing names the view for it
-        let r = send("DELETE", "/$/views/graphs/managed", "vonly");
+        let r = send("DELETE", "/api/v1/datasets/graphs/views/managed", "vonly");
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-        let r = send("DELETE", "/$/views/graphs/managed", "alice");
+        let r = send("DELETE", "/api/v1/datasets/graphs/views/managed", "alice");
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     });
     for event in ["view_defined", "view_rebuilt", "view_deleted"] {
@@ -540,9 +549,9 @@ fn view_management_is_audited() {
     ro.state.attach("graphs", DbType::Memory, None).unwrap();
     let lines = audited(|| {
         for (method, path) in [
-            ("PUT", "/$/views/graphs/managed"),
-            ("POST", "/$/views/graphs/managed/rebuild"),
-            ("DELETE", "/$/views/graphs/managed"),
+            ("PUT", "/api/v1/datasets/graphs/views/managed"),
+            ("POST", "/api/v1/datasets/graphs/views/managed/rebuild"),
+            ("DELETE", "/api/v1/datasets/graphs/views/managed"),
         ] {
             let r = rt.block_on(call(
                 &ro.app,
@@ -556,7 +565,7 @@ fn view_management_is_audited() {
             ));
             assert_eq!(
                 r.status,
-                StatusCode::FORBIDDEN,
+                StatusCode::CONFLICT,
                 "{method} {path}: {}",
                 r.text()
             );
@@ -614,7 +623,12 @@ async fn view_metadata_decides_on_the_state_it_reports() {
     };
 
     crate::views::hooks::set_after_capture(&key, Some(replace()));
-    let r = get_as(&s.app, "/$/views/graphs/secret-count", Some(&b("vnarrow"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/graphs/views/secret-count",
+        Some(&b("vnarrow")),
+    )
+    .await;
     crate::views::hooks::set_after_capture(&key, None);
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
@@ -622,12 +636,17 @@ async fn view_metadata_decides_on_the_state_it_reports() {
     assert!(j.get("rows").is_none(), "{j}");
     assert!(j.get("stateBytes").is_none(), "{j}");
     // the replacement itself is readable
-    let r = get_as(&s.app, "/$/views/graphs/secret-count", Some(&b("vnarrow"))).await;
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/graphs/views/secret-count",
+        Some(&b("vnarrow")),
+    )
+    .await;
     assert!(r.json().get("rows").is_some(), "{}", r.text());
 
     restore(&s);
     crate::views::hooks::set_after_capture(&key, Some(replace()));
-    let r = get_as(&s.app, "/$/views/graphs", Some(&b("vnarrow"))).await;
+    let r = get_as(&s.app, "/api/v1/datasets/graphs/views", Some(&b("vnarrow"))).await;
     crate::views::hooks::set_after_capture(&key, None);
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
@@ -662,7 +681,7 @@ async fn a_suspended_view_hides_its_size_from_other_readers() {
         info.state
     );
     for (user, full) in [("vwide", true), ("vnarrow", false)] {
-        let r = get_as(&s.app, "/$/views/graphs/tiny", Some(&b(user))).await;
+        let r = get_as(&s.app, "/api/v1/datasets/graphs/views/tiny", Some(&b(user))).await;
         assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
         let j = r.json();
         assert_eq!(j["state"], "suspended", "{user}: {j}");
@@ -699,9 +718,9 @@ fn anonymous_manage_refusal_is_audited() {
     };
     let lines = audited(|| {
         for (method, path) in [
-            ("PUT", "/$/views/public/anon-v"),
-            ("POST", "/$/views/public/anon-v/rebuild"),
-            ("DELETE", "/$/views/public/anon-v"),
+            ("PUT", "/api/v1/datasets/public/views/anon-v"),
+            ("POST", "/api/v1/datasets/public/views/anon-v/rebuild"),
+            ("DELETE", "/api/v1/datasets/public/views/anon-v"),
         ] {
             let r = anon(method, path);
             assert_eq!(
@@ -712,9 +731,9 @@ fn anonymous_manage_refusal_is_audited() {
             );
         }
         for (method, path) in [
-            ("PUT", "/$/views/graphs/anon-v"),
-            ("DELETE", "/$/views/graphs/anon-v"),
-            ("POST", "/$/views/graphs/anon-v/rebuild"),
+            ("PUT", "/api/v1/datasets/graphs/views/anon-v"),
+            ("DELETE", "/api/v1/datasets/graphs/views/anon-v"),
+            ("POST", "/api/v1/datasets/graphs/views/anon-v/rebuild"),
         ] {
             let r = anon(method, path);
             assert_eq!(
@@ -788,7 +807,7 @@ graphs = ["http://ex/a/*"]
     ds.dataset
         .create_branch("dev", &Default::default())
         .unwrap();
-    let uri = "/$/views/graphs/scoped";
+    let uri = "/api/v1/datasets/graphs/views/scoped";
     let definition = |branches: &[&str]| {
         serde_json::json!({"query":"SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }","branches":branches})
             .to_string()
@@ -865,7 +884,11 @@ graphs = ["http://ex/a/*"]
     );
     for (method, path, body) in [
         ("PUT", uri, definition(&["main"])),
-        ("POST", "/$/views/graphs/scoped/rebuild", String::new()),
+        (
+            "POST",
+            "/api/v1/datasets/graphs/views/scoped/rebuild",
+            String::new(),
+        ),
         ("DELETE", uri, String::new()),
     ] {
         let r = call(
@@ -926,7 +949,7 @@ branches = ["main"]
         "declassify": true,
         "branches": ["main"],
     });
-    let uri = "/$/views/graphs/scoped";
+    let uri = "/api/v1/datasets/graphs/views/scoped";
     let r = as_main("PUT", uri, &def.to_string()).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let task = super::wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
@@ -1038,7 +1061,7 @@ fn pay_view(predicate: &str) -> serde_json::Value {
 }
 
 async fn define(s: &AuthServer, name: &str, def: serde_json::Value) {
-    let r = pay_admin(s, "PUT", &format!("/$/views/pay/{name}"), def).await;
+    let r = pay_admin(s, "PUT", &format!("/api/v1/datasets/pay/views/{name}"), def).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let task = super::wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
     assert_eq!(task.state, "done", "{:?}", task.message);
@@ -1060,7 +1083,13 @@ async fn a_new_protection_hides_undeclassified_view_graphs() {
         s.write_config(&pay_fixture(true));
         s.auth().reload().unwrap();
         for view in ["pay", "bonus"] {
-            let r = pay_admin(&s, "GET", &format!("/$/views/pay/{view}"), J::Null).await;
+            let r = pay_admin(
+                &s,
+                "GET",
+                &format!("/api/v1/datasets/pay/views/{view}"),
+                J::Null,
+            )
+            .await;
             assert_eq!(r.json()["state"], "suspended", "{}", r.text());
             let reason = r.json()["reason"].as_str().unwrap().to_string();
             assert!(reason.starts_with("declassify-required"), "{reason}");
@@ -1086,7 +1115,7 @@ async fn a_new_protection_hides_undeclassified_view_graphs() {
         .await;
         assert!(r.status.is_success(), "{}", r.text());
         for view in ["pay", "bonus"] {
-            let path = format!("/$/views/pay/{view}/rebuild");
+            let path = format!("/api/v1/datasets/pay/views/{view}/rebuild");
             let r = pay_admin(&s, "POST", &path, J::Null).await;
             assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
             let task = super::wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
@@ -1094,7 +1123,7 @@ async fn a_new_protection_hides_undeclassified_view_graphs() {
         }
         assert_eq!(pay_rows(&s, "alice", None).await, 2);
 
-        let path = format!("/$/views/pay/pay?dropGraph={drop_graph}");
+        let path = format!("/api/v1/datasets/pay/views/pay?dropGraph={drop_graph}");
         let r = pay_admin(&s, "DELETE", &path, J::Null).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
         hidden("deleted").await;
@@ -1108,7 +1137,7 @@ async fn a_new_protection_hides_undeclassified_view_graphs() {
         let r = call(
             &s.app,
             "POST",
-            "/$/view-graphs/pay/declassify",
+            "/api/v1/datasets/pay/view-graphs/declassify",
             &[
                 ("authorization", &b("payreader")),
                 ("content-type", "application/json"),
@@ -1117,7 +1146,13 @@ async fn a_new_protection_hides_undeclassified_view_graphs() {
         )
         .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
-        let r = pay_admin(&s, "POST", "/$/view-graphs/pay/declassify", body).await;
+        let r = pay_admin(
+            &s,
+            "POST",
+            "/api/v1/datasets/pay/view-graphs/declassify",
+            body,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert_eq!(pay_rows(&s, "payreader", None).await, current);
         assert_eq!(pay_rows(&s, "payreader", Some(written)).await, 2);
@@ -1133,7 +1168,12 @@ fn declassification_is_required_and_audited() {
         .build()
         .unwrap();
     let s = pay_server(true);
-    let r = rt.block_on(pay_admin(&s, "PUT", "/$/views/pay/pay", pay_view("salary")));
+    let r = rt.block_on(pay_admin(
+        &s,
+        "PUT",
+        "/api/v1/datasets/pay/views/pay",
+        pay_view("salary"),
+    ));
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(r.json()["code"], "declassify-required", "{}", r.text());
     let mut def = pay_view("salary");
@@ -1152,14 +1192,24 @@ fn declassification_is_required_and_audited() {
     // a graph that was marked before is released by its own request
     let s = pay_server(false);
     rt.block_on(define(&s, "pay", pay_view("salary")));
-    let r = rt.block_on(pay_admin(&s, "DELETE", "/$/views/pay/pay", J::Null));
+    let r = rt.block_on(pay_admin(
+        &s,
+        "DELETE",
+        "/api/v1/datasets/pay/views/pay",
+        J::Null,
+    ));
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     s.write_config(&pay_fixture(true));
     s.auth().reload().unwrap();
     assert_eq!(rt.block_on(pay_rows(&s, "payreader", None)), 0);
     let lines = audited(|| {
         let body = serde_json::json!({ "graph": PAY_OUT });
-        let r = rt.block_on(pay_admin(&s, "POST", "/$/view-graphs/pay/declassify", body));
+        let r = rt.block_on(pay_admin(
+            &s,
+            "POST",
+            "/api/v1/datasets/pay/view-graphs/declassify",
+            body,
+        ));
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     });
     let f = audit_fields(&lines, "view_graph_declassified");

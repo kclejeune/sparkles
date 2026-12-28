@@ -1,4 +1,4 @@
-//! The spatial index over HTTP: `/$/geo/{ds}` (status, enable, disable, rebuild), its
+//! The spatial index over HTTP: `/api/v1/datasets/{ds}/indexes/geo` (status, enable, disable, rebuild), its
 //! summary in dataset info and statistics, `geo` in `POST /$/datasets`, and its metrics.
 
 use super::*;
@@ -55,7 +55,7 @@ async fn run_task(s: &Server, req: Request<Body>) -> J {
     assert_eq!(t["kind"], "geo-index", "{t}");
     let t = super::tasks::wait_done(&s.state, t["id"].as_str().unwrap()).await;
     assert_eq!(t.state, task_state::DONE, "{:?}", t.message);
-    send(&s.app, get(&format!("/$/tasks/{}", t.id)))
+    send(&s.app, get(&format!("/api/v1/server/tasks/{}", t.id)))
         .await
         .json()
 }
@@ -64,17 +64,21 @@ async fn run_task(s: &Server, req: Request<Body>) -> J {
 async fn enable_status_rebuild_disable() {
     let s = geo_server();
     assert_eq!(
-        send(&s.app, get("/$/geo/ds")).await.json(),
+        send(&s.app, get("/api/v1/datasets/ds/indexes/geo"))
+            .await
+            .json(),
         serde_json::json!({ "enabled": false })
     );
     assert_eq!(
-        send(&s.app, get("/$/geo/nope")).await.status,
+        send(&s.app, get("/api/v1/datasets/nope/indexes/geo"))
+            .await
+            .status,
         StatusCode::NOT_FOUND
     );
     assert!(send(&s.app, get("/$/datasets/ds")).await.json()["geo"].is_null());
     assert!(send(&s.app, get("/$/stats/ds")).await.json()["geo"].is_null());
     // a rebuild needs an enabled index
-    let r = send(&s.app, post("/$/geo/ds/rebuild")).await;
+    let r = send(&s.app, post("/api/v1/datasets/ds/indexes/geo/rebuild")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["error"], "spatial index is not enabled");
     // invalid configurations name the problem
@@ -84,16 +88,18 @@ async fn enable_status_rebuild_disable() {
         (r#"{"maxVertices":0}"#, "maxVertices: must be positive"),
         (r#"{"predicates":["not an iri"]}"#, "predicates:"),
     ] {
-        let r = send(&s.app, put("/$/geo/ds", body)).await;
+        let r = send(&s.app, put("/api/v1/datasets/ds/indexes/geo", body)).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");
         let e = r.json()["error"].as_str().unwrap().to_string();
         assert!(e.contains(needle), "{body}: {e}");
     }
     // enable with the defaults (an empty body)
-    let t = run_task(&s, put("/$/geo/ds", "")).await;
+    let t = run_task(&s, put("/api/v1/datasets/ds/indexes/geo", "")).await;
     assert!(t["message"].as_str().unwrap().contains("7 rows"), "{t}");
     // the status after the load
-    let st = send(&s.app, get("/$/geo/ds")).await.json();
+    let st = send(&s.app, get("/api/v1/datasets/ds/indexes/geo"))
+        .await
+        .json();
     assert_eq!(st["enabled"], true);
     assert_eq!(st["state"], "ready");
     assert_eq!(
@@ -133,18 +139,31 @@ async fn enable_status_rebuild_disable() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let st = send(&s.app, get("/$/geo/ds")).await.json();
+    let st = send(&s.app, get("/api/v1/datasets/ds/indexes/geo"))
+        .await
+        .json();
     assert_eq!(
         (st["rows"]["base"].as_u64(), st["rows"]["tail"].as_u64()),
         (Some(7), Some(1))
     );
     // reconfigure, then rebuild
-    let _ = run_task(&s, put("/$/geo/ds", r#"{"distance":"haversine"}"#)).await;
-    let st = send(&s.app, get("/$/geo/ds")).await.json();
+    let _ = run_task(
+        &s,
+        put(
+            "/api/v1/datasets/ds/indexes/geo",
+            r#"{"distance":"haversine"}"#,
+        ),
+    )
+    .await;
+    let st = send(&s.app, get("/api/v1/datasets/ds/indexes/geo"))
+        .await
+        .json();
     assert_eq!(st["config"]["distance"], "haversine");
     assert_eq!(st["state"], "ready");
-    let _ = run_task(&s, post("/$/geo/ds/rebuild")).await;
-    let st = send(&s.app, get("/$/geo/ds")).await.json();
+    let _ = run_task(&s, post("/api/v1/datasets/ds/indexes/geo/rebuild")).await;
+    let st = send(&s.app, get("/api/v1/datasets/ds/indexes/geo"))
+        .await
+        .json();
     assert_eq!(
         st["rows"]["base"].as_u64().unwrap()
             + st["rows"]["overlay"].as_u64().unwrap()
@@ -154,11 +173,15 @@ async fn enable_status_rebuild_disable() {
     );
     // disable
     assert_eq!(
-        send(&s.app, delete("/$/geo/ds")).await.status,
+        send(&s.app, delete("/api/v1/datasets/ds/indexes/geo"))
+            .await
+            .status,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        send(&s.app, get("/$/geo/ds")).await.json()["enabled"],
+        send(&s.app, get("/api/v1/datasets/ds/indexes/geo"))
+            .await
+            .json()["enabled"],
         false
     );
     assert!(send(&s.app, get("/$/datasets/ds")).await.json()["geo"].is_null());
@@ -175,12 +198,12 @@ async fn one_build_at_a_time() {
         }
         Ok("stopped".into())
     });
-    let r = send(&s.app, put("/$/geo/ds", "{}")).await;
+    let r = send(&s.app, put("/api/v1/datasets/ds/indexes/geo", "{}")).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert_eq!(r.json()["error"], "spatial index build already running");
     stop.store(true, Ordering::Relaxed);
     super::tasks::wait_done(&s.state, &id.id).await;
-    let _ = run_task(&s, put("/$/geo/ds", "{}")).await;
+    let _ = run_task(&s, put("/api/v1/datasets/ds/indexes/geo", "{}")).await;
 }
 
 #[tokio::test]
@@ -193,13 +216,18 @@ async fn read_only_servers_refuse_changes() {
     state.attach("ds", DbType::Mem, None).unwrap();
     let app = router(state);
     for req in [
-        put("/$/geo/ds", "{}"),
-        delete("/$/geo/ds"),
-        post("/$/geo/ds/rebuild"),
+        put("/api/v1/datasets/ds/indexes/geo", "{}"),
+        delete("/api/v1/datasets/ds/indexes/geo"),
+        post("/api/v1/datasets/ds/indexes/geo/rebuild"),
     ] {
-        assert_eq!(send(&app, req).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(send(&app, req).await.status, StatusCode::CONFLICT);
     }
-    assert_eq!(send(&app, get("/$/geo/ds")).await.status, StatusCode::OK);
+    assert_eq!(
+        send(&app, get("/api/v1/datasets/ds/indexes/geo"))
+            .await
+            .status,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -227,7 +255,9 @@ async fn datasets_created_with_an_index() {
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let st = send(&s.app, get("/$/geo/g2")).await.json();
+    let st = send(&s.app, get("/api/v1/datasets/g2/indexes/geo"))
+        .await
+        .json();
     assert_eq!(st["config"]["distance"], "haversine");
     // without the option, no index
     let r = send(&s.app, create(r#"{"dbName":"g3","dbType":"mem"}"#)).await;
@@ -253,7 +283,7 @@ async fn metrics_report_the_index() {
     let s = geo_server();
     let m = send(&s.app, get("/$/metrics")).await.text();
     assert!(!m.contains("sparkles_geo_rows"), "{m}");
-    let _ = run_task(&s, put("/$/geo/ds", "")).await;
+    let _ = run_task(&s, put("/api/v1/datasets/ds/indexes/geo", "")).await;
     let m = send(&s.app, get("/$/metrics")).await.text();
     for line in [
         "# TYPE sparkles_geo_rows gauge",
@@ -407,7 +437,7 @@ async fn features_in_a_box() {
         v.sort();
         v
     };
-    let all = "/ds/geo?bbox=-180,-90,180,90";
+    let all = "/api/v1/datasets/ds/search/geo?bbox=-180,-90,180,90";
     // without an index: the rows a scan finds
     let r = send(&s.app, get(all)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -418,7 +448,7 @@ async fn features_in_a_box() {
         ids(&scanned),
         ["g1", "g2", "g3", "g4", "gA", "gB", "gC"].map(String::from)
     );
-    run_task(&s, put("/$/geo/ds", "")).await;
+    run_task(&s, put("/api/v1/datasets/ds/indexes/geo", "")).await;
     let v = send(&s.app, get(all)).await.json();
     assert_eq!(ids(&v), ids(&scanned));
     assert_eq!(v["truncated"], false);
@@ -431,24 +461,31 @@ async fn features_in_a_box() {
     assert_eq!(g4["properties"]["graph"], "http://example.org/G1");
     assert_eq!(g4["properties"]["feature"], "http://example.org/p4");
     assert_eq!(g4["geometry"]["coordinates"], serde_json::json!([3, 3]));
-    let v = send(&s.app, get("/ds/geo?bbox=1,1,2.5,2.5&limit=1"))
-        .await
-        .json();
+    let v = send(
+        &s.app,
+        get("/api/v1/datasets/ds/search/geo?bbox=1,1,2.5,2.5&limit=1"),
+    )
+    .await
+    .json();
     assert_eq!(v["features"].as_array().unwrap().len(), 1);
     assert_eq!(v["truncated"], true);
     let v = send(
         &s.app,
-        get("/ds/geo?bbox=-180,-90,180,90&graph=http%3A%2F%2Fexample.org%2FG1"),
+        get("/api/v1/datasets/ds/search/geo?bbox=-180,-90,180,90&graph=http%3A%2F%2Fexample.org%2FG1"),
     )
     .await
     .json();
     assert_eq!(ids(&v), ["g4"]);
     assert_eq!(
-        send(&s.app, get("/ds/geo?bbox=1,2,3")).await.status,
+        send(&s.app, get("/api/v1/datasets/ds/search/geo?bbox=1,2,3"))
+            .await
+            .status,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        send(&s.app, get("/nope/geo?bbox=0,0,1,1")).await.status,
+        send(&s.app, get("/api/v1/datasets/nope/search/geo?bbox=0,0,1,1"))
+            .await
+            .status,
         StatusCode::NOT_FOUND
     );
 }

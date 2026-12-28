@@ -1301,6 +1301,9 @@ fn main_of(ds: &Dataset) -> Option<Arc<Dataset>> {
 
 /// The runtime layer of `kind` in the dataset's file (an empty object without one).
 pub fn runtime(st: &AppState, ds: &Dataset, kind: &Kind) -> anyhow::Result<Value> {
+    if st.config_registry.lock_config {
+        return Ok(json!({}));
+    }
     let main = main_of(ds);
     let ds = main.as_deref().unwrap_or(ds);
     if prefixes::is(kind) {

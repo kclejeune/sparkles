@@ -58,7 +58,7 @@ pub struct OidcSettings {
     pub issuer: String,
     pub client_id: String,
     pub client_secret: Option<String>,
-    /// the callback URL registered with the provider (`…/$/auth/oidc/callback`)
+    /// the callback URL registered with the provider (`…/api/v1/auth/oidc/callback`)
     pub redirect_url: String,
     pub scopes: Vec<String>,
     pub algorithms: Vec<Algorithm>,
@@ -534,7 +534,7 @@ pub struct AccessToken {
     pub scopes: Vec<String>,
 }
 
-/// A login started at `/$/auth/oidc/login`, waiting for its callback.
+/// A login started at `/api/v1/auth/oidc/login`, waiting for its callback.
 pub struct PendingLogin {
     pub nonce: String,
     pub verifier: String,
@@ -567,7 +567,7 @@ fn settings_of(p: &super::policy::Policy) -> Result<Option<OidcSettings>> {
         issuer: o.issuer.clone(),
         client_id: o.client_id.clone(),
         client_secret,
-        redirect_url: format!("{public}/$/auth/oidc/callback"),
+        redirect_url: format!("{public}/api/v1/auth/oidc/callback"),
         scopes: o.scopes.clone(),
         algorithms: o
             .algorithms

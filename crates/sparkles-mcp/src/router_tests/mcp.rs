@@ -531,14 +531,14 @@ async fn tool_profiles_narrow_the_tools() {
     );
 }
 
-/// The HTTP routes of the memory tools, such as `POST /{ds}/check`, ignore the MCP
+/// The HTTP routes of the memory tools, such as `POST /api/v1/datasets/{ds}/sparql/check`, ignore the MCP
 /// tool selection, as they ignore `--mcp-disable-tool` (item 489).
 #[tokio::test(flavor = "multi_thread")]
 async fn http_tool_routes_ignore_the_profile() {
     let s = open(&["--mcp-profile", "admin"], false);
     let req = Request::builder()
         .method("POST")
-        .uri("/t/check")
+        .uri("/api/v1/datasets/t/sparql/check")
         .header("content-type", "application/json")
         .extension(ConnectInfo(Peer::Tcp("127.0.0.2:1".parse().unwrap())))
         .body(Body::from(
@@ -716,7 +716,7 @@ async fn a27_update_is_opt_in() {
     assert_eq!(r["structuredContent"]["message"], "add dave");
     let commits = send(
         &s.app,
-        Request::get("/$/commits/t?limit=1")
+        Request::get("/api/v1/datasets/t/commits?limit=1")
             .body(Body::empty())
             .unwrap(),
     )
@@ -772,7 +772,7 @@ async fn updates_pass_write_time_validation() {
     let s = open(&["--mcp-allow-update"], false);
     let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n@prefix ex: <http://ex.org/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\nex:S a sh:NodeShape ; sh:targetClass ex:Person ; sh:property [ sh:path rdfs:label ; sh:minCount 1 ] .\n";
     let cfg = json!({"mode": "reject", "shapes": {"inline": shapes}});
-    let put = Request::put("/$/validation/t")
+    let put = Request::put("/api/v1/datasets/t/settings/validation")
         .header("content-type", "application/json")
         .body(Body::from(cfg.to_string()))
         .unwrap();
@@ -871,7 +871,7 @@ async fn a_rejected_dry_run_is_a_result() {
     let s = open(&["--mcp-allow-update"], false);
     let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n@prefix ex: <http://ex.org/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\nex:S a sh:NodeShape ; sh:targetClass ex:Person ; sh:property [ sh:path rdfs:label ; sh:minCount 1 ] .\n";
     let cfg = json!({"mode": "reject", "shapes": {"inline": shapes}});
-    let put = Request::put("/$/validation/t")
+    let put = Request::put("/api/v1/datasets/t/settings/validation")
         .header("content-type", "application/json")
         .body(Body::from(cfg.to_string()))
         .unwrap();

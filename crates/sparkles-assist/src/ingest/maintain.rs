@@ -11,18 +11,18 @@
 //!   graphs whose newest fact is older than the dataset's `retention.after` and, by
 //!   default, whose facts a reviewed graph asserts too.
 //!
-//! `POST /$/memory/{ds}/consolidate` and `POST /$/memory/{ds}/retention` start a task as
+//! `POST /api/v1/datasets/{ds}/memory/consolidate` and `POST /api/v1/datasets/{ds}/memory/retention` start a task as
 //! the caller, and every write goes through the tools with the caller's grants. The
 //! server also starts them on the schedules of `memory.json` (`consolidation.every`,
-//! `retention.every`), as the server itself. `GET /$/memory/{ds}/maintenance` reports
+//! `retention.every`), as the server itself. `GET /api/v1/datasets/{ds}/memory/maintenance` reports
 //! the settings, the last scheduled runs and the next. The task routes of
-//! `/$/ingest/{ds}/{task}` read and cancel these tasks.
+//! `/api/v1/datasets/{ds}/ai/ingestions/{task}` read and cancel these tasks.
 
 use super::pipeline::{Ctx, Failed, Run, Usage, expand_iri, merge_if, numbered_branch};
 use super::{Status, Task};
 use crate::assist::{ConsolidationMode, memory_settings};
 use crate::auth::{Level, Principal};
-use crate::http::{AdminBody, ApiResult, err, err_code};
+use crate::http::{AdminBody, ApiResult, err_code};
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -877,9 +877,18 @@ pub fn spawn_schedule(st: Arc<AppState>) {
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/memory/{ds}/consolidate", post(post_consolidate))
-        .route("/$/memory/{ds}/retention", post(post_retention))
-        .route("/$/memory/{ds}/maintenance", get(get_maintenance))
+        .route(
+            "/api/v1/datasets/{ds}/memory/consolidate",
+            post(post_consolidate),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/memory/retention",
+            post(post_retention),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/memory/maintenance",
+            get(get_maintenance),
+        )
 }
 
 fn bad(m: impl Into<String>) -> crate::http::ApiError {
@@ -937,7 +946,11 @@ fn main_only() -> ApiResult<()> {
 }
 
 fn accepted(ds: &str, task: &Task) -> Response {
-    let loc = format!("/$/ingest/{}/{}", super::http::urlencode(ds), task.id);
+    let loc = format!(
+        "/api/v1/datasets/{}/ai/ingestions/{}",
+        super::http::urlencode(ds),
+        task.id
+    );
     (
         StatusCode::ACCEPTED,
         [(header::LOCATION, loc)],
@@ -955,7 +968,7 @@ async fn post_consolidate(
 ) -> ApiResult<Response> {
     main_only()?;
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let d = crate::http::dataset(&st, &ds)?;
     let b: ConsolidateBody = body(&b)?;
@@ -996,7 +1009,7 @@ async fn post_retention(
 ) -> ApiResult<Response> {
     main_only()?;
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let d = crate::http::dataset(&st, &ds)?;
     let b: RetentionBody = body(&b)?;

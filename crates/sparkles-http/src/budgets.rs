@@ -1,6 +1,6 @@
 //! Budgets a request asks for (`memory-mb`, `max-result-mb`, `max-rows`,
 //! `max-rows-produced`), which can only lower the server's, and the storage quota of a
-//! dataset (`/$/quota/{ds}`).
+//! dataset (`/api/v1/datasets/{ds}/settings/quota`).
 
 use super::*;
 
@@ -81,13 +81,13 @@ impl Overrides {
 
 // ------------------------------------------------------------ storage quota ------
 
-/// `GET /$/quota/{ds}`: the quota in effect, where it comes from, and the bytes used.
+/// `GET /api/v1/datasets/{ds}/settings/quota`: the quota in effect, where it comes from, and the bytes used.
 pub(super) async fn get_quota(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &name)?;
     blocking(move || Ok(Json(quota_json(&ds)))).await
 }
 
-/// `PUT /$/quota/{ds}` with `{"maxBytes": n}` or `{"maxMb": n}`: the dataset's own
+/// `PUT /api/v1/datasets/{ds}/settings/quota` with `{"maxBytes": n}` or `{"maxMb": n}`: the dataset's own
 /// quota (`0`: unlimited), kept in its directory.
 pub(super) async fn put_quota(
     State(st): St,
@@ -95,7 +95,7 @@ pub(super) async fn put_quota(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let j: J = serde_json::from_slice(&body)
@@ -128,11 +128,11 @@ pub(super) async fn put_quota(
     .await
 }
 
-/// `DELETE /$/quota/{ds}`: remove the dataset's own quota, so the server's
+/// `DELETE /api/v1/datasets/{ds}/settings/quota`: remove the dataset's own quota, so the server's
 /// `--max-dataset-mb` applies.
 pub(super) async fn delete_quota(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {

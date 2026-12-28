@@ -114,7 +114,7 @@ async fn reviewed_graphs_do_not_use_up_the_agent_graph_cap() {
         reified("urn:r", "<urn:a> <urn:learned> <urn:b>"),
     );
     let (server, app) = writable(&trig).await;
-    let v = get(&app, "/$/memory/org/inbox").await;
+    let v = get(&app, "/api/v1/datasets/org/memory/inbox").await;
     let facts = inbox_facts(&v);
     assert_eq!(facts.len(), 1, "{v}");
     assert_eq!(v["truncated"], false, "{v}");
@@ -183,7 +183,7 @@ async fn agent_graph_patterns_are_literal_but_for_the_star() {
     )
     .await;
     assert_eq!(s, 200, "{v}");
-    let v = get(&app, "/$/memory/org/inbox").await;
+    let v = get(&app, "/api/v1/datasets/org/memory/inbox").await;
     let mut found: Vec<&str> = v["sessions"]
         .as_array()
         .unwrap()
@@ -257,7 +257,7 @@ async fn a_brief_finds_its_project_among_many_import_graphs() {
     let (s, v) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &brief("github.com/acme/shop"),
     )
     .await;
@@ -267,7 +267,7 @@ async fn a_brief_finds_its_project_among_many_import_graphs() {
     let (s, v) = send(
         &app,
         "POST",
-        "/org/memory/brief",
+        "/api/v1/datasets/org/memory/brief",
         &brief("github.com/acme/other"),
     )
     .await;
@@ -298,10 +298,18 @@ async fn needs_extraction_is_selected_before_the_limit() {
             .map(|s| s["source"].as_str().unwrap().to_string())
             .collect()
     };
-    let v = get(&app, "/org/sources?needsExtraction=true&limit=3").await;
+    let v = get(
+        &app,
+        "/api/v1/datasets/org/memory/sources?needsExtraction=true&limit=3",
+    )
+    .await;
     assert_eq!(found(&v), ["<urn:z0>", "<urn:z1>", "<urn:z2>"], "{v}");
     assert_eq!(v["truncated"], false, "{v}");
-    let v = get(&app, "/org/sources?needsExtraction=true&limit=2").await;
+    let v = get(
+        &app,
+        "/api/v1/datasets/org/memory/sources?needsExtraction=true&limit=2",
+    )
+    .await;
     assert_eq!(found(&v), ["<urn:z0>", "<urn:z1>"], "{v}");
     assert_eq!(v["truncated"], true, "{v}");
 }
@@ -318,7 +326,7 @@ async fn facts_with_blank_nodes_are_reviewed() {
         "_:c <urn:known> <urn:a> .",
     ))
     .await;
-    let v = get(&app, "/$/memory/org/inbox").await;
+    let v = get(&app, "/api/v1/datasets/org/memory/inbox").await;
     let facts = inbox_facts(&v);
     // the reviewed graph asserts the other fact of the very same node
     assert_eq!(facts.len(), 1, "{v}");
@@ -337,7 +345,7 @@ async fn facts_with_blank_nodes_are_reviewed() {
             "DELETE {{ GRAPH <{session}> {{ <urn:a> <urn:open> ?b }} }} INSERT {{ GRAPH <{session}> {{ <urn:r1> prov:wasInvalidatedBy <urn:act> }} }} WHERE {{ GRAPH <{session}> {{ <urn:a> <urn:open> ?b }} }}"
         ),
     );
-    let v = get(&app, "/$/memory/org/review/review.x").await;
+    let v = get(&app, "/api/v1/datasets/org/memory/review/review.x").await;
     assert_eq!(v["facts"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["facts"][0]["p"], "<urn:p>", "{v}");
     assert_eq!(v["facts"][0]["signals"]["corroboration"], "none", "{v}");
@@ -350,7 +358,7 @@ async fn relink(app: &axum::Router) -> (u16, Value) {
     send(
         app,
         "POST",
-        "/$/memory/org/relink",
+        "/api/v1/datasets/org/memory/relink",
         &json!({"branch": "review.x", "from": "urn:from", "to": "urn:to"}).to_string(),
     )
     .await
@@ -456,7 +464,7 @@ async fn reanchoring_keeps_stored_blank_nodes() {
     let (s, v) = send(
         &app,
         "POST",
-        "/org/sources",
+        "/api/v1/datasets/org/memory/sources",
         &register(g, "Ana moved. Kai left.", json!({})),
     )
     .await;
@@ -477,7 +485,7 @@ async fn reanchoring_keeps_stored_blank_nodes() {
     let (s, v) = send(
         &app,
         "POST",
-        "/org/sources",
+        "/api/v1/datasets/org/memory/sources",
         &register(g, "News. Ana moved.", json!({"reanchor": true})),
     )
     .await;
@@ -500,7 +508,7 @@ async fn reanchoring_keeps_stored_blank_nodes() {
     let (s, v) = send(
         &app,
         "POST",
-        "/org/sources",
+        "/api/v1/datasets/org/memory/sources",
         &register(g2, "News. Ana moved.", json!({"reanchorFrom": g})),
     )
     .await;
@@ -615,7 +623,7 @@ async fn the_inbox_lists_plain_facts_without_bookkeeping() {
         }}"
     );
     let (_, app) = writable(&trig).await;
-    let v = get(&app, "/$/memory/org/inbox").await;
+    let v = get(&app, "/api/v1/datasets/org/memory/inbox").await;
     let mut found: Vec<String> = inbox_facts(&v)
         .iter()
         .map(|f| format!("{} {}", f["s"].as_str().unwrap(), f["p"].as_str().unwrap()))
@@ -652,7 +660,7 @@ async fn the_guard_signal_of_a_blank_node_is_unchecked() {
     )
     .await;
     assert_eq!(s, 200, "{v}");
-    let v = get(&app, "/$/memory/org/inbox").await;
+    let v = get(&app, "/api/v1/datasets/org/memory/inbox").await;
     let mut found: Vec<(String, String)> = inbox_facts(&v)
         .iter()
         .map(|f| {
@@ -688,7 +696,13 @@ async fn a_brief_without_facts_fits_its_bound() {
     };
     // the second key doubles when it is escaped
     for key in ["k".repeat(500), "\"".repeat(500)] {
-        let (s, v) = send(&app, "POST", "/org/memory/brief", &brief(&key)).await;
+        let (s, v) = send(
+            &app,
+            "POST",
+            "/api/v1/datasets/org/memory/brief",
+            &brief(&key),
+        )
+        .await;
         assert_eq!(s, 200, "{v}");
         let text = v["text"].as_str().unwrap();
         let chars = text.chars().count();
@@ -711,7 +725,13 @@ async fn a_brief_without_facts_fits_its_bound() {
             ),
         );
     }
-    let (s, v) = send(&app, "POST", "/org/memory/brief", &brief("shop")).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/datasets/org/memory/brief",
+        &brief("shop"),
+    )
+    .await;
     assert_eq!(s, 200, "{v}");
     let text = v["text"].as_str().unwrap();
     let chars = text.chars().count();

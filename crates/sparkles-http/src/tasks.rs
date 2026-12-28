@@ -67,7 +67,18 @@ impl<W: std::io::Write> std::io::Write for GuardedFile<W> {
 /// backup in `backups/`, zstd by default (`compression=gzip` writes Fuseki's `.nq.gz`).
 /// One per dataset at a time; `507` when the data directory's file system keeps less
 /// than `--min-free-disk-mb` free, and the task fails once writing would go below it.
-pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiResult {
+pub async fn backup(
+    State(st): St,
+    Path(name): Path<String>,
+    uri: Uri,
+    AdminBody(body): AdminBody,
+) -> ApiResult {
+    if !body.is_empty() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "a dump request requires an empty body",
+        ));
+    }
     use sparkles::codec::{Codec, Level};
     use sparkles_runtime::resources::export::{self, DatasetCut, Versions};
     let ds = dataset(&st, &name)?;
@@ -174,7 +185,19 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
             t.elapsed().as_secs_f64()
         ))
     });
-    Ok(warning.response((StatusCode::ACCEPTED, Json(task)).into_response()))
+    let prefix = if uri.path().starts_with("/api/v1/") {
+        "/api/v1/server/tasks"
+    } else {
+        "/$/tasks"
+    };
+    Ok(warning.response(
+        (
+            StatusCode::ACCEPTED,
+            [(header::LOCATION, format!("{prefix}/{}", task.id))],
+            Json(task),
+        )
+            .into_response(),
+    ))
 }
 
 /// The figures of the cache of view-only algorithm runs, for `/metrics`.

@@ -84,10 +84,11 @@ type Patient { name: String }
 }
 
 async fn gql(app: &Router, ds: &str, user: &str, q: &str) -> R {
+    let (ds, branch) = ds.split_once('@').unwrap_or((ds, "main"));
     post_json_user(
         app,
         user,
-        &format!("/{ds}/graphql"),
+        &format!("/api/v1/datasets/{ds}/graphql?branch={branch}"),
         &json!({ "query": q }).to_string(),
     )
     .await
@@ -164,7 +165,7 @@ async fn the_graphql_endpoint_of_grants() {
     let r = call(
         &s.app,
         "GET",
-        "/gq/graphql/schema",
+        "/api/v1/datasets/gq/graphql/schema",
         &[("authorization", &b("qgql"))],
         "",
     )
@@ -175,7 +176,7 @@ async fn the_graphql_endpoint_of_grants() {
     let r = call(
         &s.app,
         "PUT",
-        "/$/graphql/gq",
+        "/api/v1/datasets/gq/graphql/config",
         &[
             ("authorization", &b("qfull")),
             ("content-type", "application/graphql"),
@@ -482,7 +483,7 @@ async fn stored_queries_and_persisted_only() {
         call(
             &s.app,
             "GET",
-            &format!("/gq/queries/{name}"),
+            &format!("/api/v1/datasets/gq/stored-queries/{name}/run"),
             &[("authorization", &b(user))],
             "",
         )
@@ -492,7 +493,7 @@ async fn stored_queries_and_persisted_only() {
         post_json_user(
             &s.app,
             user,
-            "/gq/graphql",
+            "/api/v1/datasets/gq/graphql",
             &json!({ "extensions": { "sparkles": { "storedQuery": name } } }).to_string(),
         )
         .await
@@ -588,7 +589,13 @@ branches = ["dev*"]
     let main = s.state.attach("gb", DbType::Persistent, None).unwrap();
     load_rdf(&main.store, DATA, oxrdfio::RdfFormat::TriG);
     install(&main, SDL, "union");
-    let r = post_json_user(&s.app, "bowner", "/$/branches/gb", r#"{"name":"dev"}"#).await;
+    let r = post_json_user(
+        &s.app,
+        "bowner",
+        "/api/v1/datasets/gb/branches",
+        r#"{"name":"dev"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let dev = s.state.branch_dataset(&main, "dev").unwrap();
     install(&dev, SDL, "union");

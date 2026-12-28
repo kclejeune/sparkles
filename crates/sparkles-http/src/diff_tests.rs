@@ -1,4 +1,4 @@
-//! `GET /{ds}/diff`, `Accept-Datetime` negotiation on the Graph Store, and the Phase 2
+//! `GET /api/v1/datasets/{ds}/diff`, `Accept-Datetime` negotiation on the Graph Store, and the Phase 2
 //! history settings: `maxBytes`, schedules, pin expiry, history metrics and in-memory
 //! history.
 
@@ -149,7 +149,7 @@ async fn server_with_pool(
 #[tokio::test]
 async fn diffs_as_json_and_lines() {
     let s = server(|_| {}).await;
-    let r = get(&s.app, "/h/diff?from=commit:1&to=commit:4").await;
+    let r = get(&s.app, "/api/v1/datasets/h/diff?from=commit:1&to=commit:4").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(
@@ -162,7 +162,9 @@ async fn diffs_as_json_and_lines() {
     assert!(j.get("quads").is_none());
     assert_eq!(r.header("sparkles-diff-added").as_deref(), Some("2"));
     // with the quads: removals first
-    let j = get(&s.app, "/h/diff?from=1&to=4&quads=true").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/diff?from=1&to=4&quads=true")
+        .await
+        .json();
     let q = j["quads"].as_array().unwrap();
     assert_eq!(q.len(), 3);
     assert_eq!(q[0]["op"], "-");
@@ -175,7 +177,7 @@ async fn diffs_as_json_and_lines() {
     // lines
     let r = get_with(
         &s.app,
-        "/h/diff?from=1&to=4",
+        "/api/v1/datasets/h/diff?from=1&to=4",
         "accept",
         "text/x-sparkles-diff",
     )
@@ -196,38 +198,49 @@ async fn diffs_as_json_and_lines() {
         ]
     );
     // reversed, and the default `from`: the commit before `to`
-    let j = get(&s.app, "/h/diff?from=4&to=1").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/diff?from=4&to=1")
+        .await
+        .json();
     assert_eq!(
         (j["added"].as_u64(), j["removed"].as_u64()),
         (Some(1), Some(2))
     );
-    let j = get(&s.app, "/h/diff?to=commit:3").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/diff?to=commit:3")
+        .await
+        .json();
     assert_eq!(j["from"]["commit"]["seq"], 2);
     assert_eq!(j["removed"], 1);
-    let j = get(&s.app, "/h/diff").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/diff").await.json();
     assert_eq!(
         (j["from"]["commit"]["seq"].as_u64(), j["added"].as_u64()),
         (Some(3), Some(1))
     );
     // a graph
-    let j = get(&s.app, "/h/diff?from=0&graph=urn:g1").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/diff?from=0&graph=urn:g1")
+        .await
+        .json();
     assert_eq!(
         (j["added"].as_u64(), j["removed"].as_u64()),
         (Some(1), Some(0))
     );
-    let j = get(&s.app, "/h/diff?from=0&default").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/diff?from=0&default")
+        .await
+        .json();
     assert_eq!(
         (j["added"].as_u64(), j["removed"].as_u64()),
         (Some(1), Some(0))
     );
     // `limit` caps the quads listed, not the counts
-    let r = get(&s.app, "/h/diff?from=0&format=diff&limit=1").await;
+    let r = get(&s.app, "/api/v1/datasets/h/diff?from=0&format=diff&limit=1").await;
     assert_eq!(r.text().lines().count(), 1);
     // a time and a snapshot as ends
     let t = sparkles::commit::rfc3339_ms(T0 + 25_000);
-    let j = get(&s.app, &format!("/h/diff?from=time:{t}&to=head"))
-        .await
-        .json();
+    let j = get(
+        &s.app,
+        &format!("/api/v1/datasets/h/diff?from=time:{t}&to=head"),
+    )
+    .await
+    .json();
     assert_eq!(j["from"]["commit"]["seq"], 2);
 }
 
@@ -237,7 +250,7 @@ async fn diffs_as_rdf_patch() {
     let id = s.state.datasets()["h"].store.dataset_id();
     let r = get_with(
         &s.app,
-        "/h/diff?from=1&to=4",
+        "/api/v1/datasets/h/diff?from=1&to=4",
         "accept",
         "application/rdf-patch",
     )
@@ -259,7 +272,13 @@ async fn diffs_as_rdf_patch() {
         )
     );
     // text/rdf-patch names the same format
-    let r = get_with(&s.app, "/h/diff?from=1&to=4", "accept", "text/rdf-patch").await;
+    let r = get_with(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=1&to=4",
+        "accept",
+        "text/rdf-patch",
+    )
+    .await;
     assert!(
         r.header("content-type")
             .unwrap()
@@ -269,7 +288,7 @@ async fn diffs_as_rdf_patch() {
     // binary: Thrift compact rows, the first a header
     let r = get(
         &s.app,
-        "/h/diff?from=commit:1&to=commit:4&format=patch-binary",
+        "/api/v1/datasets/h/diff?from=commit:1&to=commit:4&format=patch-binary",
     )
     .await;
     assert_eq!(
@@ -281,9 +300,12 @@ async fn diffs_as_rdf_patch() {
     assert!(tag.contains(":patch-binary"), "{tag}");
     // a patch lists every change
     assert_eq!(
-        get(&s.app, "/h/diff?from=1&format=patch&limit=1")
-            .await
-            .status,
+        get(
+            &s.app,
+            "/api/v1/datasets/h/diff?from=1&format=patch&limit=1"
+        )
+        .await
+        .status,
         StatusCode::BAD_REQUEST
     );
 }
@@ -292,7 +314,10 @@ async fn diffs_as_rdf_patch() {
 #[tokio::test]
 async fn the_change_feed_keeps_its_timeout() {
     let s = server(|_| {}).await;
-    for uri in ["/h/changes?after=0", "/h/changes?after=0&graph=default"] {
+    for uri in [
+        "/api/v1/datasets/h/change-feed?after=0",
+        "/api/v1/datasets/h/change-feed?after=0&graph=default",
+    ] {
         assert_eq!(get(&s.app, uri).await.status, StatusCode::OK);
         let r = get(&s.app, &format!("{uri}&timeout=0.000000001")).await;
         assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{uri}");
@@ -320,10 +345,10 @@ async fn the_change_feed_resolves_its_start_under_the_timeout() {
         .create_snapshot("pin", &sparkles::history::At::Head, None)
         .unwrap();
     let starts = [
-        "/h/changes",
-        "/h/changes?after=head",
-        "/h/changes?after=time:2099-01-01T00:00:00Z",
-        "/h/changes?after=snapshot:pin",
+        "/api/v1/datasets/h/change-feed",
+        "/api/v1/datasets/h/change-feed?after=head",
+        "/api/v1/datasets/h/change-feed?after=time:2099-01-01T00:00:00Z",
+        "/api/v1/datasets/h/change-feed?after=snapshot:pin",
     ];
     let ask = async |uri: &str, accept: &str| {
         let req = Request::get(uri)
@@ -369,11 +394,11 @@ async fn a_history_query_waits_for_a_writer_under_the_timeout() {
             .status
     };
     let uris = [
-        "/h/history?timeout=0.3",
-        "/h/history?timeout=0.3&from=1&to=2",
-        "/h/history?timeout=0.3&from=time:2000-01-01T00:00:00Z",
-        "/h/history?timeout=0.3&to=snapshot:pin&order=desc",
-        "/h/history?timeout=0.3&periods=true",
+        "/api/v1/datasets/h/changes?timeout=0.3",
+        "/api/v1/datasets/h/changes?timeout=0.3&from=1&to=2",
+        "/api/v1/datasets/h/changes?timeout=0.3&from=time:2000-01-01T00:00:00Z",
+        "/api/v1/datasets/h/changes?timeout=0.3&to=snapshot:pin&order=desc",
+        "/api/v1/datasets/h/changes?timeout=0.3&periods=true",
     ];
     let writer = ds.store.write();
     for uri in uris {
@@ -421,7 +446,7 @@ async fn the_change_feed() {
     let s = server(|_| {}).await;
     let id = s.state.datasets()["h"].store.dataset_id();
     // every commit after 0, oldest first
-    let r = get(&s.app, "/h/changes?after=0").await;
+    let r = get(&s.app, "/api/v1/datasets/h/change-feed?after=0").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.header("sparkles-changes-next").as_deref(), Some("4"));
     assert_eq!(r.header("sparkles-head").as_deref(), Some("4"));
@@ -439,17 +464,21 @@ async fn the_change_feed() {
     assert_eq!(c[2]["changes"][0]["op"], "-");
     assert_eq!(c[1]["changes"][0]["graph"], "<urn:g1>");
     // pages
-    let r = get(&s.app, "/h/changes?after=commit:1&limit=2").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/change-feed?after=commit:1&limit=2",
+    )
+    .await;
     assert_eq!(r.header("sparkles-changes-next").as_deref(), Some("3"));
     assert_eq!(r.json()["commits"].as_array().unwrap().len(), 2);
     // nothing after the head (the default)
-    let j = get(&s.app, "/h/changes").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/change-feed").await.json();
     assert_eq!(j["commits"], json!([]));
     assert_eq!(j["next"], 4);
     // RDF Patch: one patch per commit, chained by prev
     let r = get_with(
         &s.app,
-        "/h/changes?after=2",
+        "/api/v1/datasets/h/change-feed?after=2",
         "accept",
         "application/rdf-patch",
     )
@@ -465,7 +494,9 @@ async fn the_change_feed() {
     );
     // errors
     assert_eq!(
-        get(&s.app, "/h/changes?after=99").await.status,
+        get(&s.app, "/api/v1/datasets/h/change-feed?after=99")
+            .await
+            .status,
         StatusCode::NOT_FOUND
     );
     for q in [
@@ -476,20 +507,27 @@ async fn the_change_feed() {
         "after=x",
     ] {
         assert_eq!(
-            get(&s.app, &format!("/h/changes?{q}")).await.status,
+            get(&s.app, &format!("/api/v1/datasets/h/change-feed?{q}"))
+                .await
+                .status,
             StatusCode::BAD_REQUEST,
             "{q}"
         );
     }
     // long polling: nothing new within the wait
     let t = std::time::Instant::now();
-    let j = get(&s.app, "/h/changes?after=4&wait=0.3").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/change-feed?after=4&wait=0.3")
+        .await
+        .json();
     assert_eq!(j["commits"], json!([]));
     assert!(t.elapsed() >= Duration::from_millis(250));
     // and a commit that arrives during it
     let app = s.app.clone();
     // (the wait is long so that a loaded machine cannot end it before the commit does)
-    let poll = tokio::spawn(async move { get(&app, "/h/changes?after=4&wait=120").await });
+    let poll =
+        tokio::spawn(
+            async move { get(&app, "/api/v1/datasets/h/change-feed?after=4&wait=120").await },
+        );
     tokio::time::sleep(Duration::from_millis(200)).await;
     let t = std::time::Instant::now();
     update(&s.app, "h", "INSERT DATA { <urn:d> <urn:p> 4 }").await;
@@ -502,7 +540,7 @@ async fn the_change_feed() {
         .app
         .clone()
         .oneshot(
-            Request::get("/h/changes?after=3")
+            Request::get("/api/v1/datasets/h/change-feed?after=3")
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
@@ -531,7 +569,7 @@ async fn the_change_feed() {
         .app
         .clone()
         .oneshot(
-            Request::get("/h/changes?format=patch")
+            Request::get("/api/v1/datasets/h/change-feed?format=patch")
                 .header("accept", "text/event-stream")
                 .header("last-event-id", "5")
                 .body(Body::empty())
@@ -562,9 +600,13 @@ async fn the_change_feed_keeps_its_budget() {
     )
     .await;
     // commits 1–4 change one quad each; 5 changes two, more than a page may list
-    let j = get(&s.app, "/h/changes?after=0").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/change-feed?after=0")
+        .await
+        .json();
     assert_eq!(j["commits"].as_array().unwrap().len(), 1);
-    let j = get(&s.app, "/h/changes?after=4").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/change-feed?after=4")
+        .await
+        .json();
     let c = &j["commits"][0];
     assert_eq!(
         (c["complete"].as_bool(), c["added"].as_u64()),
@@ -572,13 +614,17 @@ async fn the_change_feed_keeps_its_budget() {
     );
     assert!(c.get("changes").is_none());
     // a patch cannot leave changes out
-    let r = get(&s.app, "/h/changes?after=4&format=patch").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/change-feed?after=4&format=patch",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(r.json()["code"], "changes-too-large");
     assert_eq!(r.json()["commit"], 5);
     // after a compaction the change log serves the commits, within the same budget
     compact_until_gone(&s).await;
-    let r = get(&s.app, "/h/changes?after=1").await;
+    let r = get(&s.app, "/api/v1/datasets/h/change-feed?after=1").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["commits"].as_array().unwrap().len(), 1, "{j}");
@@ -586,12 +632,12 @@ async fn the_change_feed_keeps_its_budget() {
     // history that neither source holds is 410
     let r = put_json(
         &s.app,
-        "/$/history/h",
+        "/api/v1/datasets/h/settings/retention",
         r#"{"changeLog": {"enabled": false}}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get(&s.app, "/h/changes?after=1").await;
+    let r = get(&s.app, "/api/v1/datasets/h/change-feed?after=1").await;
     assert_eq!(r.status, StatusCode::GONE, "{}", r.text());
     assert_eq!(r.json()["code"], "history-gone");
 }
@@ -606,7 +652,12 @@ async fn compact_until_gone(s: &Server) {
     assert!(r.status.is_success());
     // the compaction is a background task, slow on a loaded machine
     for _ in 0..6000 {
-        if get(&s.app, "/$/history/h").await.json()["oldestReconstructable"].as_u64() > Some(1) {
+        if get(&s.app, "/api/v1/datasets/h/settings/retention")
+            .await
+            .json()["oldestReconstructable"]
+            .as_u64()
+            > Some(1)
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -626,9 +677,15 @@ async fn the_change_feed_reads_the_change_log_across_a_compaction() {
         }
     };
     let asks = [
-        ("/h/changes?after=0", "application/json"),
-        ("/h/changes?after=commit:1&limit=2", "application/json"),
-        ("/h/changes?after=0", "application/rdf-patch"),
+        ("/api/v1/datasets/h/change-feed?after=0", "application/json"),
+        (
+            "/api/v1/datasets/h/change-feed?after=commit:1&limit=2",
+            "application/json",
+        ),
+        (
+            "/api/v1/datasets/h/change-feed?after=0",
+            "application/rdf-patch",
+        ),
     ];
     let mut before = Vec::new();
     for (uri, accept) in asks {
@@ -644,7 +701,7 @@ async fn the_change_feed_reads_the_change_log_across_a_compaction() {
         .app
         .clone()
         .oneshot(
-            Request::get("/h/changes")
+            Request::get("/api/v1/datasets/h/change-feed")
                 .header("accept", "text/event-stream")
                 .header("last-event-id", "1")
                 .body(Body::empty())
@@ -722,9 +779,9 @@ async fn equivalent_event_streams_share_their_pages() {
     let mut streams = Vec::new();
     for i in 0..2 * N {
         let uri = if i % 2 == 0 {
-            "/h/changes?after=2"
+            "/api/v1/datasets/h/change-feed?after=2"
         } else {
-            "/h/changes?after=2&format=patch"
+            "/api/v1/datasets/h/change-feed?after=2&format=patch"
         };
         streams.push(open_feed(&s.app, uri).await);
     }
@@ -812,7 +869,11 @@ async fn the_change_feed_of_one_graph() {
         if compacted {
             compact_until_gone(&s).await;
         }
-        let r = get(&s.app, &format!("/h/changes?after=0&{g1}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/h/change-feed?after=0&{g1}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert_eq!(r.header("sparkles-changes-next").as_deref(), Some("6"));
         let j = r.json();
@@ -822,27 +883,46 @@ async fn the_change_feed_of_one_graph() {
         assert_eq!(j["commits"][1]["changes"][0]["graph"], "<urn:g1>");
         assert_eq!(j["commits"][1]["added"], 1);
         // a page's cursor counts every commit of the dataset
-        let r = get(&s.app, &format!("/h/changes?after=0&limit=1&{g1}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/h/change-feed?after=0&limit=1&{g1}"),
+        )
+        .await;
         assert_eq!(seqs(&r.json()), [2]);
         let next: u64 = r.header("sparkles-changes-next").unwrap().parse().unwrap();
         assert!((2..5).contains(&next), "{next}");
-        let j = get(&s.app, &format!("/h/changes?after={next}&{g1}"))
-            .await
-            .json();
+        let j = get(
+            &s.app,
+            &format!("/api/v1/datasets/h/change-feed?after={next}&{g1}"),
+        )
+        .await
+        .json();
         assert_eq!(seqs(&j), [5]);
         // the default graph, spelled either way
         for q in ["graph=default", "default"] {
-            let j = get(&s.app, &format!("/h/changes?after=0&{q}")).await.json();
+            let j = get(
+                &s.app,
+                &format!("/api/v1/datasets/h/change-feed?after=0&{q}"),
+            )
+            .await
+            .json();
             assert_eq!(seqs(&j), [1, 3, 4, 6], "{j}");
             assert_eq!(j["graph"], J::Null);
         }
         // a graph with no changes moves the cursor to the head
-        let j = get(&s.app, "/h/changes?after=1&graph=urn%3Anone")
-            .await
-            .json();
+        let j = get(
+            &s.app,
+            "/api/v1/datasets/h/change-feed?after=1&graph=urn%3Anone",
+        )
+        .await
+        .json();
         assert_eq!((seqs(&j), &j["next"]), (vec![], &json!(6)));
         // patches list the graph's changes only
-        let r = get(&s.app, &format!("/h/changes?after=2&format=patch&{g1}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/h/change-feed?after=2&format=patch&{g1}"),
+        )
+        .await;
         assert!(
             r.text().contains("<urn:d>") && !r.text().contains("<urn:e>"),
             "{}",
@@ -851,10 +931,16 @@ async fn the_change_feed_of_one_graph() {
         assert_eq!(r.text().matches("TC .").count(), 1);
     }
     // the feed of every graph names none
-    let j = get(&s.app, "/h/changes?after=0").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/change-feed?after=0")
+        .await
+        .json();
     assert_eq!(seqs(&j), [1, 2, 3, 4, 5, 6]);
     assert!(j.get("graph").is_none());
-    let r = get(&s.app, "/h/changes?after=0&graph=not%20an%20iri").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/change-feed?after=0&graph=not%20an%20iri",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 }
 
@@ -862,15 +948,24 @@ async fn the_change_feed_of_one_graph() {
 async fn a_long_poll_of_one_graph_waits_for_a_commit_that_touches_it() {
     let s = graph_feed_server().await;
     // nothing touches the graph while it waits: an empty page whose cursor moved
-    let r = get(&s.app, "/h/changes?after=5&wait=0.2&graph=urn%3Ag1").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/change-feed?after=5&wait=0.2&graph=urn%3Ag1",
+    )
+    .await;
     let j = r.json();
     assert_eq!(
         (seqs(&j), &j["after"], &j["next"]),
         (vec![], &json!(5), &json!(6))
     );
     let app = s.app.clone();
-    let wait =
-        tokio::spawn(async move { get(&app, "/h/changes?after=5&wait=30&graph=urn%3Ag1").await });
+    let wait = tokio::spawn(async move {
+        get(
+            &app,
+            "/api/v1/datasets/h/change-feed?after=5&wait=30&graph=urn%3Ag1",
+        )
+        .await
+    });
     // a commit to another graph does not answer it
     update(&s.app, "h", "INSERT DATA { <urn:f> <urn:p> 7 }").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -889,7 +984,11 @@ async fn a_long_poll_of_one_graph_waits_for_a_commit_that_touches_it() {
 #[tokio::test]
 async fn an_event_stream_of_one_graph_moves_its_cursor() {
     let s = graph_feed_server().await;
-    let mut body = open_feed(&s.app, "/h/changes?after=2&graph=urn%3Ag1").await;
+    let mut body = open_feed(
+        &s.app,
+        "/api/v1/datasets/h/change-feed?after=2&graph=urn%3Ag1",
+    )
+    .await;
     let mut buf = Vec::new();
     let ev = String::from_utf8(raw_events(&mut body, &mut buf, 1).await).unwrap();
     assert!(ev.starts_with("event: commit\nid: 5\ndata: {"), "{ev}");
@@ -909,10 +1008,10 @@ async fn an_event_stream_of_one_graph_moves_its_cursor() {
     let ds = s.state.get("h").unwrap();
     let before = reads(&ds, 0);
     for uri in [
-        "/h/changes?after=0&graph=urn%3Ag1",
-        "/h/changes?after=0&graph=urn%3Ag1",
-        "/h/changes?after=0&default",
-        "/h/changes?after=0",
+        "/api/v1/datasets/h/change-feed?after=0&graph=urn%3Ag1",
+        "/api/v1/datasets/h/change-feed?after=0&graph=urn%3Ag1",
+        "/api/v1/datasets/h/change-feed?after=0&default",
+        "/api/v1/datasets/h/change-feed?after=0",
     ] {
         let mut body = open_feed(&s.app, uri).await;
         raw_events(&mut body, &mut Vec::new(), 1).await;
@@ -923,7 +1022,11 @@ async fn an_event_stream_of_one_graph_moves_its_cursor() {
 #[tokio::test]
 async fn history_lists_the_periods_of_quads() {
     let s = server(|_| {}).await;
-    let r = get(&s.app, "/h/history?periods=true&subject=urn%3Aa").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/changes?periods=true&subject=urn%3Aa",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["periods"].as_array().unwrap().len(), 1, "{j}");
@@ -937,19 +1040,23 @@ async fn history_lists_the_periods_of_quads() {
     assert!(p.get("op").is_none());
     assert_eq!(j["changes"], json!([]));
     // a quad that still holds has no end
-    let j = get(&s.app, "/h/history?periods&graph=urn%3Ag1")
+    let j = get(&s.app, "/api/v1/datasets/h/changes?periods&graph=urn%3Ag1")
         .await
         .json();
     let p = &j["periods"][0];
     assert_eq!((&p["from"], &p["to"]), (&json!(2), &J::Null), "{j}");
     assert_eq!(p["toUnknown"], false);
-    let j = get(&s.app, "/h/history?periods=true&limit=1").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/changes?periods=true&limit=1")
+        .await
+        .json();
     assert_eq!(j["truncated"], true);
     // the changes are listed without it
-    let j = get(&s.app, "/h/history?periods=false").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/changes?periods=false")
+        .await
+        .json();
     assert_eq!(j["changes"].as_array().unwrap().len(), 4);
     for q in ["periods&op=add", "periods&order=desc", "periods=maybe"] {
-        let r = get(&s.app, &format!("/h/history?{q}")).await;
+        let r = get(&s.app, &format!("/api/v1/datasets/h/changes?{q}")).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}: {}", r.text());
     }
 }
@@ -1309,7 +1416,7 @@ async fn a_shared_page_is_not_sent_once_its_history_is_gone() {
         async move {
             let res = app
                 .oneshot(
-                    Request::get("/h/changes")
+                    Request::get("/api/v1/datasets/h/change-feed")
                         .header("accept", "text/event-stream")
                         .header("last-event-id", "1")
                         .body(Body::empty())
@@ -1330,7 +1437,7 @@ async fn a_shared_page_is_not_sent_once_its_history_is_gone() {
     // the change log goes, and no commit is made
     let r = put_json(
         &s.app,
-        "/$/history/h",
+        "/api/v1/datasets/h/settings/retention",
         r#"{"changeLog": {"enabled": false}}"#,
     )
     .await;
@@ -1352,7 +1459,7 @@ async fn indexed_snapshot_text_stays_searchable_after_live_disable() {
     dataset.store.enable_text(Default::default()).unwrap();
     let response = send(
         &s.app,
-        Request::post("/$/snapshots/h")
+        Request::post("/api/v1/datasets/h/snapshots")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"name":"fox","text":true}"#))
             .unwrap(),
@@ -1377,7 +1484,7 @@ async fn warm_snapshots_are_materialized() {
     let s = server(|_| {}).await;
     let r = send(
         &s.app,
-        Request::post("/$/snapshots/h")
+        Request::post("/api/v1/datasets/h/snapshots")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{"name": "w", "at": "commit:2", "warm": true}"#,
@@ -1387,13 +1494,18 @@ async fn warm_snapshots_are_materialized() {
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     assert_eq!(r.json()["warm"], true);
-    let h = get(&s.app, "/$/history/h").await.json();
+    let h = get(&s.app, "/api/v1/datasets/h/settings/retention")
+        .await
+        .json();
     assert_eq!(h["cache"]["entries"], 1);
-    assert_eq!(get(&s.app, "/$/snapshots/h/w").await.json()["warm"], true);
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/h/snapshots/w").await.json()["warm"],
+        true
+    );
     // a form works too, and a pin is not warm unless asked
     let r = send(
         &s.app,
-        Request::post("/$/snapshots/h")
+        Request::post("/api/v1/datasets/h/snapshots")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from("name=c&at=commit:1"))
             .unwrap(),
@@ -1414,30 +1526,53 @@ async fn the_catalog_horizon_prunes_commits() {
     // the compaction is a background task, slow on a loaded machine
     let mut compacted = false;
     for _ in 0..6000 {
-        if get(&s.app, "/$/history/h").await.json()["oldestReconstructable"] == 4 {
+        if get(&s.app, "/api/v1/datasets/h/settings/retention")
+            .await
+            .json()["oldestReconstructable"]
+            == 4
+        {
             compacted = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(compacted, "the compaction did not finish");
-    let r = put_json(&s.app, "/$/history/h", r#"{"catalog": {"keepCommits": 2}}"#).await;
+    let r = put_json(
+        &s.app,
+        "/api/v1/datasets/h/settings/retention",
+        r#"{"catalog": {"keepCommits": 2}}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["catalog"]["keepCommits"], 2);
     assert_eq!(j["catalog"]["firstRetained"], 3);
-    assert_eq!(get(&s.app, "/$/commits/h/1").await.status, StatusCode::GONE);
-    assert_eq!(get(&s.app, "/$/commits/h").await.json()["firstRetained"], 3);
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/h/commits/1").await.status,
+        StatusCode::GONE
+    );
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/h/commits").await.json()["firstRetained"],
+        3
+    );
     // a PUT without `catalog` keeps the horizon; null turns it off
-    let j = put_json(&s.app, "/$/history/h", "{}").await.json();
-    assert_eq!(j["catalog"]["keepCommits"], 2);
-    let j = put_json(&s.app, "/$/history/h", r#"{"catalog": null}"#)
+    let j = put_json(&s.app, "/api/v1/datasets/h/settings/retention", "{}")
         .await
         .json();
+    assert_eq!(j["catalog"]["keepCommits"], 2);
+    let j = put_json(
+        &s.app,
+        "/api/v1/datasets/h/settings/retention",
+        r#"{"catalog": null}"#,
+    )
+    .await
+    .json();
     assert_eq!(j["catalog"]["keepCommits"], J::Null);
     for bad in [r#"{"catalog": 3}"#, r#"{"catalog": {"keepAge": "soon"}}"#] {
         assert_eq!(
-            put_json(&s.app, "/$/history/h", bad).await.status,
+            put_json(&s.app, "/api/v1/datasets/h/settings/retention", bad)
+                .await
+                .status,
             StatusCode::BAD_REQUEST,
             "{bad}"
         );
@@ -1447,53 +1582,67 @@ async fn the_catalog_horizon_prunes_commits() {
 #[tokio::test]
 async fn diff_errors_tags_and_budgets() {
     let s = server(|l| l.max_rows = 1).await;
-    let r = get(&s.app, "/h/diff?from=abc").await;
+    let r = get(&s.app, "/api/v1/datasets/h/diff?from=abc").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["code"], "invalid-at");
     assert_eq!(
-        get(&s.app, "/h/diff?from=99").await.status,
+        get(&s.app, "/api/v1/datasets/h/diff?from=99").await.status,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        get(&s.app, "/h/diff?from=0&format=xml").await.status,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        get(&s.app, "/h/diff?from=0&graph=not%20an%20iri")
+        get(&s.app, "/api/v1/datasets/h/diff?from=0&format=xml")
             .await
             .status,
         StatusCode::BAD_REQUEST
     );
+    assert_eq!(
+        get(
+            &s.app,
+            "/api/v1/datasets/h/diff?from=0&graph=not%20an%20iri"
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
     // over the rows budget
-    let r = get(&s.app, "/h/diff?from=0&to=4").await;
+    let r = get(&s.app, "/api/v1/datasets/h/diff?from=0&to=4").await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert_eq!(r.json()["budget"], "rows");
     // a diff between two commits never changes: tagged, and revalidated with 304
-    let r = get(&s.app, "/h/diff?from=commit:3&to=commit:4").await;
+    let r = get(&s.app, "/api/v1/datasets/h/diff?from=commit:3&to=commit:4").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let tag = r.header("etag").unwrap();
     assert!(tag.starts_with("W/\""), "{tag}");
     let r = get_with(
         &s.app,
-        "/h/diff?from=commit:3&to=commit:4",
+        "/api/v1/datasets/h/diff?from=commit:3&to=commit:4",
         "if-none-match",
         &tag,
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_MODIFIED);
     // the quads listed shape the body, so they shape the tag
-    let other = get(&s.app, "/h/diff?from=commit:3&to=commit:4&quads=true").await;
+    let other = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=commit:3&to=commit:4&quads=true",
+    )
+    .await;
     assert_ne!(other.header("etag").unwrap(), tag);
     let r = get_with(
         &s.app,
-        "/h/diff?from=commit:3&to=commit:4&quads=true",
+        "/api/v1/datasets/h/diff?from=commit:3&to=commit:4&quads=true",
         "if-none-match",
         &tag,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
     // the head moves: no tag
-    assert!(get(&s.app, "/h/diff?from=3").await.header("etag").is_none());
+    assert!(
+        get(&s.app, "/api/v1/datasets/h/diff?from=3")
+            .await
+            .header("etag")
+            .is_none()
+    );
     // a diff of a gone commit is 410
     let r = send(
         &s.app,
@@ -1504,7 +1653,12 @@ async fn diff_errors_tags_and_budgets() {
     // the compaction is a background task, slow on a loaded machine
     let mut gone = false;
     for _ in 0..6000 {
-        if get(&s.app, "/$/history/h").await.json()["oldestReconstructable"].as_u64() > Some(1) {
+        if get(&s.app, "/api/v1/datasets/h/settings/retention")
+            .await
+            .json()["oldestReconstructable"]
+            .as_u64()
+            > Some(1)
+        {
             gone = true;
             break;
         }
@@ -1512,18 +1666,18 @@ async fn diff_errors_tags_and_budgets() {
     }
     assert!(gone, "commit 1 was kept by the compaction");
     // the change log still has the changes of commit 3, whose parent state is gone
-    let r = get(&s.app, "/h/diff?from=commit:2&to=commit:3").await;
+    let r = get(&s.app, "/api/v1/datasets/h/diff?from=commit:2&to=commit:3").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["method"], "log");
     // without it, a diff of a gone commit is 410
     let r = put_json(
         &s.app,
-        "/$/history/h",
+        "/api/v1/datasets/h/settings/retention",
         r#"{"changeLog": {"enabled": false}}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get(&s.app, "/h/diff?from=commit:2&to=commit:3").await;
+    let r = get(&s.app, "/api/v1/datasets/h/diff?from=commit:2&to=commit:3").await;
     assert_eq!(r.status, StatusCode::GONE, "{}", r.text());
 }
 
@@ -1598,7 +1752,7 @@ async fn retention_bytes_schedules_expiry_and_metrics() {
     let s = server(|_| {}).await;
     let r = put_json(
         &s.app,
-        "/$/history/h",
+        "/api/v1/datasets/h/settings/retention",
         r#"{"keepCommits":10,"maxBytes":"1GiB","schedules":[{"prefix":"daily-","every":"1d","keepLast":7}]}"#,
     )
     .await;
@@ -1614,13 +1768,13 @@ async fn retention_bytes_schedules_expiry_and_metrics() {
         r#"{"schedules":[{"prefix":"x","every":"1s","keepLast":1}]}"#,
         r#"{"schedules":"daily"}"#,
     ] {
-        let r = put_json(&s.app, "/$/history/h", bad).await;
+        let r = put_json(&s.app, "/api/v1/datasets/h/settings/retention", bad).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.text());
     }
     // a pin that expires
     let r = send(
         &s.app,
-        Request::post("/$/snapshots/h")
+        Request::post("/api/v1/datasets/h/snapshots")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{"name":"tmp","expires":"2030-01-01T00:01:00Z"}"#,
@@ -1632,7 +1786,7 @@ async fn retention_bytes_schedules_expiry_and_metrics() {
     assert_eq!(r.json()["expires"], "2030-01-01T00:01:00.000Z");
     let r = send(
         &s.app,
-        Request::post("/$/snapshots/h?name=x&expires=soon")
+        Request::post("/api/v1/datasets/h/snapshots?name=x&expires=soon")
             .body(Body::empty())
             .unwrap(),
     )
@@ -1672,18 +1826,25 @@ async fn in_memory_datasets_keep_history() {
     assert!(r.text().contains("urn:x") && !r.text().contains("urn:y"));
     // and without the log it is gone
     let off = r#"{"changeLog":{"enabled":false}}"#;
-    let r = put_json(&s.app, "/$/history/m", off).await;
+    let r = put_json(&s.app, "/api/v1/datasets/m/settings/retention", off).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = get(&s.app, "/m/data?at=1").await;
     assert_eq!(r.status, StatusCode::GONE, "{}", r.text());
-    let r = put_json(&s.app, "/$/history/m", r#"{"keepCommits":5}"#).await;
+    let r = put_json(
+        &s.app,
+        "/api/v1/datasets/m/settings/retention",
+        r#"{"keepCommits":5}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     update(&s.app, "m", "DELETE DATA { <urn:x> <urn:p> 1 }").await;
     update(&s.app, "m", "INSERT DATA { <urn:z> <urn:p> 3 }").await;
     let r = get(&s.app, "/m/data?at=3").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("urn:y") && !r.text().contains("urn:z"));
-    let j = get(&s.app, "/m/diff?from=2&to=4").await.json();
+    let j = get(&s.app, "/api/v1/datasets/m/diff?from=2&to=4")
+        .await
+        .json();
     assert_eq!(
         (j["added"].as_u64(), j["removed"].as_u64()),
         (Some(1), Some(1))
@@ -1692,13 +1853,15 @@ async fn in_memory_datasets_keep_history() {
     // pins over HTTP
     let r = send(
         &s.app,
-        Request::post("/$/snapshots/m?name=keep&at=commit:3")
+        Request::post("/api/v1/datasets/m/snapshots?name=keep&at=commit:3")
             .body(Body::empty())
             .unwrap(),
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let h = get(&s.app, "/$/history/m").await.json();
+    let h = get(&s.app, "/api/v1/datasets/m/settings/retention")
+        .await
+        .json();
     assert_eq!(
         h["reconstructable"],
         serde_json::json!([{ "from": 2, "to": 4 }])
@@ -1751,13 +1914,13 @@ async fn stats_and_schema_at_a_commit() {
     );
     // schema discovery of a past state
     let preds = |j: &J| j["predicates"]["items"].as_array().map_or(0, Vec::len);
-    let r = get(&s.app, "/$/schema/h?at=0").await;
+    let r = get(&s.app, "/api/v1/datasets/h/schema?at=0").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(preds(&r.json()), 0);
-    let r = get(&s.app, "/$/schema/h?at=1").await;
+    let r = get(&s.app, "/api/v1/datasets/h/schema?at=1").await;
     assert_eq!(preds(&r.json()), 1, "{}", r.text());
     assert_eq!(
-        get(&s.app, "/$/schema/h?at=abc").await.status,
+        get(&s.app, "/api/v1/datasets/h/schema?at=abc").await.status,
         StatusCode::BAD_REQUEST
     );
 }
@@ -1800,7 +1963,7 @@ async fn clone_and_backup_at_a_commit() {
     let s = server(|_| {}).await;
     let r = send(
         &s.app,
-        Request::post("/$/datasets/h/clone")
+        Request::post("/api/v1/datasets/h/clone")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"name":"h2","at":"commit:1"}"#))
             .unwrap(),
@@ -1821,7 +1984,7 @@ async fn clone_and_backup_at_a_commit() {
     // a commit that cannot be read is refused before a task starts
     let r = send(
         &s.app,
-        Request::post("/$/datasets/h/clone?name=h3&at=99")
+        Request::post("/api/v1/datasets/h/clone?name=h3&at=99")
             .body(Body::empty())
             .unwrap(),
     )
@@ -1867,7 +2030,7 @@ async fn history_queries_over_http() {
             })
             .collect()
     };
-    let r = get(&s.app, "/h/history").await;
+    let r = get(&s.app, "/api/v1/datasets/h/changes").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(
@@ -1889,26 +2052,43 @@ async fn history_queries_over_http() {
     assert_eq!(j["changes"][0]["kind"], "update");
     assert_eq!(j["changes"][1]["graph"], "<urn:g1>");
     // filters: a bare IRI, an N-Triples literal, a graph, an operation, a range
-    let j = get(&s.app, "/h/history?subject=urn:a").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/changes?subject=urn:a")
+        .await
+        .json();
     assert_eq!(ops(&j), ["1 add <urn:a>", "3 remove <urn:a>"]);
-    let j = get(&s.app, "/h/history?subject=%3Curn:a%3E&op=remove")
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/h/changes?subject=%3Curn:a%3E&op=remove",
+    )
+    .await
+    .json();
+    assert_eq!(ops(&j), ["3 remove <urn:a>"]);
+    let j = get(&s.app, "/api/v1/datasets/h/changes?object=%22three%22")
         .await
         .json();
-    assert_eq!(ops(&j), ["3 remove <urn:a>"]);
-    let j = get(&s.app, "/h/history?object=%22three%22").await.json();
     assert_eq!(ops(&j), ["4 add <urn:c>"]);
-    let j = get(&s.app, "/h/history?graph=urn:g1").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/changes?graph=urn:g1")
+        .await
+        .json();
     assert_eq!(ops(&j), ["2 add <urn:b>"]);
-    let j = get(&s.app, "/h/history?graph=default&from=2&to=commit:3")
-        .await
-        .json();
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/h/changes?graph=default&from=2&to=commit:3",
+    )
+    .await
+    .json();
     assert_eq!(ops(&j), ["3 remove <urn:a>"]);
-    let j = get(&s.app, "/h/history?from=time:2030-01-01T00:00:25Z")
-        .await
-        .json();
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/h/changes?from=time:2030-01-01T00:00:25Z",
+    )
+    .await
+    .json();
     assert_eq!(ops(&j), ["3 remove <urn:a>", "4 add <urn:c>"]);
     // the last change, newest first
-    let j = get(&s.app, "/h/history?order=desc&limit=1").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/changes?order=desc&limit=1")
+        .await
+        .json();
     assert_eq!(ops(&j), ["4 add <urn:c>"]);
     assert_eq!(j["truncated"], true);
     // bad parameters
@@ -1920,7 +2100,7 @@ async fn history_queries_over_http() {
         "predicate=%22x%22",
         "from=yesterday",
     ] {
-        let r = get(&s.app, &format!("/h/history?{q}")).await;
+        let r = get(&s.app, &format!("/api/v1/datasets/h/changes?{q}")).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}: {}", r.text());
     }
     // SPARQL over the protocol
@@ -1950,12 +2130,14 @@ async fn history_queries_over_http() {
     .await;
     assert_eq!(r.text().lines().nth(1), Some("2"));
     // the settings and state in /$/history
-    let j = get(&s.app, "/$/history/h").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/settings/retention")
+        .await
+        .json();
     assert_eq!(j["changeLog"]["enabled"], true);
     assert_eq!(j["changeLog"]["last"], 4);
     let r = put_json(
         &s.app,
-        "/$/history/h",
+        "/api/v1/datasets/h/settings/retention",
         r#"{"changeLog": {"keepCommits": 10, "maxBytes": "64MiB"}}"#,
     )
     .await;
@@ -1963,16 +2145,21 @@ async fn history_queries_over_http() {
     let j = r.json();
     assert_eq!(j["changeLog"]["settings"]["keepCommits"], 10);
     assert_eq!(j["changeLog"]["maxBytes"], 64 << 20);
-    let r = put_json(&s.app, "/$/history/h", r#"{"changeLog": {"keep": 1}}"#).await;
+    let r = put_json(
+        &s.app,
+        "/api/v1/datasets/h/settings/retention",
+        r#"{"changeLog": {"keep": 1}}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let r = put_json(
         &s.app,
-        "/$/history/h",
+        "/api/v1/datasets/h/settings/retention",
         r#"{"changeLog": {"enabled": false}}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get(&s.app, "/h/history").await;
+    let r = get(&s.app, "/api/v1/datasets/h/changes").await;
     assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "{}", r.text());
     assert_eq!(r.json()["code"], "history-unsupported");
 }
@@ -1982,42 +2169,71 @@ async fn diffs_keep_the_changes_of_some_terms() {
     let s = server(|_| {}).await;
     let count = |j: &J| (j["added"].as_u64().unwrap(), j["removed"].as_u64().unwrap());
     // a subject, an object, and the terms of both
-    let j = get(&s.app, "/h/diff?from=0&term=urn:c").await.json();
-    assert_eq!(count(&j), (1, 0));
-    let j = get(&s.app, "/h/diff?from=0&term=%22three%22").await.json();
-    assert_eq!(count(&j), (1, 0));
-    let j = get(&s.app, "/h/diff?from=0&term=urn:c&term=urn:b")
+    let j = get(&s.app, "/api/v1/datasets/h/diff?from=0&term=urn:c")
         .await
         .json();
+    assert_eq!(count(&j), (1, 0));
+    let j = get(&s.app, "/api/v1/datasets/h/diff?from=0&term=%22three%22")
+        .await
+        .json();
+    assert_eq!(count(&j), (1, 0));
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=0&term=urn:c&term=urn:b",
+    )
+    .await
+    .json();
     assert_eq!(count(&j), (2, 0));
     // a quad added and removed is no change; a removal alone is
-    let j = get(&s.app, "/h/diff?from=0&term=urn:a").await.json();
-    assert_eq!(count(&j), (0, 0));
-    let j = get(&s.app, "/h/diff?from=1&to=4&term=urn:a&quads=true")
+    let j = get(&s.app, "/api/v1/datasets/h/diff?from=0&term=urn:a")
         .await
         .json();
+    assert_eq!(count(&j), (0, 0));
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=1&to=4&term=urn:a&quads=true",
+    )
+    .await
+    .json();
     assert_eq!(count(&j), (0, 1));
     assert_eq!(j["quads"][0]["subject"], "<urn:a>");
     // the filter is part of the entity tag
-    let all = get(&s.app, "/h/diff?from=1&to=4").await;
-    let some = get(&s.app, "/h/diff?from=1&to=4&term=urn:a").await;
+    let all = get(&s.app, "/api/v1/datasets/h/diff?from=1&to=4").await;
+    let some = get(&s.app, "/api/v1/datasets/h/diff?from=1&to=4&term=urn:a").await;
     assert_ne!(all.header("etag"), some.header("etag"));
     // a patch lists every change
-    let r = get(&s.app, "/h/diff?from=1&to=4&term=urn:a&format=patch").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=1&to=4&term=urn:a&format=patch",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = get(&s.app, "/h/diff?from=1&to=4&term=not%20an%20iri").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=1&to=4&term=not%20an%20iri",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     // states compared rather than logs read
     s.state.attach("m", DbType::Mem, None).unwrap();
-    let r = put_json(&s.app, "/$/history/m", r#"{"keepCommits":5}"#).await;
+    let r = put_json(
+        &s.app,
+        "/api/v1/datasets/m/settings/retention",
+        r#"{"keepCommits":5}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     update(&s.app, "m", "INSERT DATA { <urn:x> <urn:p> 1 }").await;
     update(&s.app, "m", "INSERT DATA { <urn:y> <urn:p> 2 }").await;
     update(&s.app, "m", "DELETE DATA { <urn:x> <urn:p> 1 }").await;
-    let j = get(&s.app, "/m/diff?from=1&to=3&term=urn:y").await.json();
+    let j = get(&s.app, "/api/v1/datasets/m/diff?from=1&to=3&term=urn:y")
+        .await
+        .json();
     assert_eq!(j["method"], "compare");
     assert_eq!(count(&j), (1, 0));
-    let j = get(&s.app, "/m/diff?from=1&to=3&term=urn:x").await.json();
+    let j = get(&s.app, "/api/v1/datasets/m/diff?from=1&to=3&term=urn:x")
+        .await
+        .json();
     assert_eq!(count(&j), (0, 1));
 }
 
@@ -2034,7 +2250,11 @@ async fn timeline_refuses_an_unaffordable_page_before_returning_any_buckets() {
     state.limits.query_memory_bytes = Some(1);
     let state = Arc::new(state);
     state.attach("tiny", DbType::Mem, None).unwrap();
-    let response = get(&router(state.clone()), "/$/commits/tiny/timeline").await;
+    let response = get(
+        &router(state.clone()),
+        "/api/v1/datasets/tiny/commits/timeline",
+    )
+    .await;
     assert_eq!(
         response.status,
         StatusCode::INSUFFICIENT_STORAGE,
@@ -2049,7 +2269,7 @@ async fn timeline_refuses_an_unaffordable_page_before_returning_any_buckets() {
 async fn timeline_charges_history_ranges_even_for_an_empty_page() {
     let s = server(|state| state.query_memory_bytes = Some(1)).await;
     s.state.attach("empty", DbType::Mem, None).unwrap();
-    let r = get(&s.app, "/$/commits/empty/timeline?from=50").await;
+    let r = get(&s.app, "/api/v1/datasets/empty/commits/timeline?from=50").await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert!(r.json().get("readable").is_none());
 }
@@ -2066,9 +2286,12 @@ async fn timeline_pages_preserve_buckets_across_a_page_boundary() {
         )
         .await;
     }
-    let j = get(&s.app, "/$/commits/m/timeline?from=1&buckets=2")
-        .await
-        .json();
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/m/commits/timeline?from=1&buckets=2",
+    )
+    .await
+    .json();
     assert_eq!(j["commits"], 514, "{j}");
     assert_eq!(j["bucketWidth"], 257);
     assert_eq!(j["buckets"][1]["firstSeq"], 258);
@@ -2079,10 +2302,14 @@ async fn timeline_pages_preserve_buckets_across_a_page_boundary() {
 #[tokio::test]
 async fn the_timeline_buckets_the_commits() {
     let s = server(|_| {}).await;
-    let list = get(&s.app, "/$/commits/h?limit=100").await.json();
+    let list = get(&s.app, "/api/v1/datasets/h/commits?limit=100")
+        .await
+        .json();
     let commits = list["commits"].as_array().unwrap();
     assert_eq!(commits.len(), 5);
-    let j = get(&s.app, "/$/commits/h/timeline").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/commits/timeline")
+        .await
+        .json();
     assert_eq!(j["head"], 4);
     assert_eq!(j["commits"], 5);
     // by default every commit has a bucket of its own
@@ -2094,7 +2321,9 @@ async fn the_timeline_buckets_the_commits() {
     assert_eq!(b[1]["inserted"], commits[3]["inserted"]);
     assert!(j["readable"].as_array().is_some());
     // two buckets of three and two commits
-    let j = get(&s.app, "/$/commits/h/timeline?buckets=2").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/commits/timeline?buckets=2")
+        .await
+        .json();
     assert_eq!(j["bucketWidth"], 3);
     let b = j["buckets"].as_array().unwrap();
     assert_eq!(b.len(), 2);
@@ -2113,7 +2342,7 @@ async fn the_timeline_buckets_the_commits() {
         .sum();
     assert_eq!(sum, total);
     // a range
-    let j = get(&s.app, "/$/commits/h/timeline?from=2&to=3")
+    let j = get(&s.app, "/api/v1/datasets/h/commits/timeline?from=2&to=3")
         .await
         .json();
     assert_eq!(
@@ -2122,13 +2351,19 @@ async fn the_timeline_buckets_the_commits() {
     );
     assert_eq!(j["buckets"].as_array().unwrap().len(), 2);
     for bad in ["buckets=0", "buckets=2001", "from=x", "from=3&to=2"] {
-        let r = get(&s.app, &format!("/$/commits/h/timeline?{bad}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/h/commits/timeline?{bad}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.text());
     }
     // an in-memory dataset
     s.state.attach("m", DbType::Mem, None).unwrap();
     update(&s.app, "m", "INSERT DATA { <urn:x> <urn:p> 1 }").await;
-    let j = get(&s.app, "/$/commits/m/timeline").await.json();
+    let j = get(&s.app, "/api/v1/datasets/m/commits/timeline")
+        .await
+        .json();
     assert!(j["commits"].as_u64().unwrap() >= 1);
 }
 
@@ -2148,7 +2383,7 @@ async fn sparql_diff_lists_the_rows_one_state_lacks() {
     let s = server(|_| {}).await;
     let q = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
     // commit 1 has (a, 1) and commit 4 has (c, "three")
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=1&to=4", q).await;
+    let r = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=1&to=4", q).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(
@@ -2169,7 +2404,7 @@ async fn sparql_diff_lists_the_rows_one_state_lacks() {
     assert_eq!(j["to"]["selector"], "commit:4");
     assert_eq!(j["truncated"]["added"], false);
     // commits 1 and 2 hold the same rows of the default graph
-    let j = sparql_diff(&s.app, "/h/sparql/diff?from=1&to=2", q)
+    let j = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=1&to=2", q)
         .await
         .json();
     assert_eq!(
@@ -2181,7 +2416,7 @@ async fn sparql_diff_lists_the_rows_one_state_lacks() {
         (Some(1), Some(0), Some(0))
     );
     // the other way round
-    let j = sparql_diff(&s.app, "/h/sparql/diff?from=4&to=1", q)
+    let j = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=4&to=1", q)
         .await
         .json();
     assert_eq!(j["addedRows"][0]["s"]["value"], "urn:a");
@@ -2194,7 +2429,7 @@ async fn sparql_diff_lists_the_rows_one_state_lacks() {
     )
     .await;
     let p = "SELECT ?p WHERE { ?s ?p ?o }";
-    let j = sparql_diff(&s.app, "/h/sparql/diff?from=4&to=5", p)
+    let j = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=4&to=5", p)
         .await
         .json();
     assert_eq!(
@@ -2206,16 +2441,20 @@ async fn sparql_diff_lists_the_rows_one_state_lacks() {
         (Some(1), Some(2), Some(0))
     );
     // `limit` caps the rows listed, not the counts
-    let j = sparql_diff(&s.app, "/h/sparql/diff?from=4&to=5&limit=1", p)
-        .await
-        .json();
+    let j = sparql_diff(
+        &s.app,
+        "/api/v1/datasets/h/sparql/diff?from=4&to=5&limit=1",
+        p,
+    )
+    .await
+    .json();
     assert_eq!(j["added"], 2);
     assert_eq!(j["addedRows"].as_array().unwrap().len(), 1);
     assert_eq!(j["truncated"]["added"], true);
     // the query and the selectors may come in a form or in JSON
     let r = send(
         &s.app,
-        Request::post("/h/sparql/diff")
+        Request::post("/api/v1/datasets/h/sparql/diff")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::json!({ "query": q, "from": "1", "to": "4" }).to_string(),
@@ -2226,17 +2465,22 @@ async fn sparql_diff_lists_the_rows_one_state_lacks() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["added"], 1);
     // errors
-    let r = sparql_diff(&s.app, "/h/sparql/diff", q).await;
+    let r = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff", q).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=1", "ASK {}").await;
+    let r = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=1", "ASK {}").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=1&limit=0", q).await;
+    let r = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=1&limit=0", q).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=1", "SELECT nonsense").await;
+    let r = sparql_diff(
+        &s.app,
+        "/api/v1/datasets/h/sparql/diff?from=1",
+        "SELECT nonsense",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=1", "").await;
+    let r = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=1", "").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=99", q).await;
+    let r = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=99", q).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
@@ -2257,7 +2501,7 @@ async fn sparql_diff_keeps_the_result_byte_budget() {
     .await;
     let r = sparql_diff(
         &s.app,
-        "/h/sparql/diff?from=4&to=5",
+        "/api/v1/datasets/h/sparql/diff?from=4&to=5",
         "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
     )
     .await;
@@ -2282,7 +2526,12 @@ async fn sparql_diff_keeps_the_result_budget_a_request_asks_for() {
     )
     .await;
     let q = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=4&to=5&max-result-mb=1", q).await;
+    let r = sparql_diff(
+        &s.app,
+        "/api/v1/datasets/h/sparql/diff?from=4&to=5&max-result-mb=1",
+        q,
+    )
+    .await;
     assert_eq!(
         r.status,
         StatusCode::INSUFFICIENT_STORAGE,
@@ -2290,10 +2539,20 @@ async fn sparql_diff_keeps_the_result_budget_a_request_asks_for() {
         head_of(&r)
     );
     // without it, or with a larger one, the answer is the whole body
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=4&to=5&max-result-mb=8", q).await;
+    let r = sparql_diff(
+        &s.app,
+        "/api/v1/datasets/h/sparql/diff?from=4&to=5&max-result-mb=8",
+        q,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", head_of(&r));
     assert_eq!(r.json()["added"], 1);
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=4&to=5&max-result-mb=0", q).await;
+    let r = sparql_diff(
+        &s.app,
+        "/api/v1/datasets/h/sparql/diff?from=4&to=5&max-result-mb=0",
+        q,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
@@ -2334,7 +2593,7 @@ async fn sparql_diff_charges_its_hashes_to_the_memory_budget() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=5&to=5", q).await;
+    let r = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=5&to=5", q).await;
     assert_eq!(
         r.status,
         StatusCode::INSUFFICIENT_STORAGE,
@@ -2363,7 +2622,7 @@ async fn sparql_diff_charges_the_server_memory_pool() {
         )])
         .unwrap();
     let head = ds.store.head_commit().seq;
-    let uri = format!("/h/sparql/diff?from={head}&to={head}");
+    let uri = format!("/api/v1/datasets/h/sparql/diff?from={head}&to={head}");
     let r = sparql_diff(&s.app, &uri, q).await;
     // more than the whole pool: 507, and no Retry-After, since a retry cannot pass
     assert_eq!(
@@ -2379,7 +2638,7 @@ async fn sparql_diff_charges_the_server_memory_pool() {
     // a comparison that fits is answered, and gives everything back too
     let small = sparql_diff(
         &s.app,
-        &format!("/h/sparql/diff?from={head}&to={head}"),
+        &format!("/api/v1/datasets/h/sparql/diff?from={head}&to={head}"),
         "SELECT ?s WHERE { ?s <urn:q> <urn:o> } LIMIT 100",
     )
     .await;
@@ -2393,7 +2652,12 @@ async fn sparql_diff_runs_under_one_timeout() {
     let q = "SELECT ?s WHERE { ?s <urn:q> <urn:o> }";
     let s = big_server(None, 20_000).await;
     // a request that cannot finish in a microsecond answers the timeout status
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=5&to=5&timeout=0.000001", q).await;
+    let r = sparql_diff(
+        &s.app,
+        "/api/v1/datasets/h/sparql/diff?from=5&to=5&timeout=0.000001",
+        q,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", head_of(&r));
     // the body names the timeout that applied, as the query endpoint's does
     assert!(
@@ -2407,14 +2671,16 @@ async fn sparql_diff_runs_under_one_timeout() {
 async fn the_timeline_reads_only_the_range_and_stops_at_the_head() {
     let s = server(|_| {}).await;
     // two commits of the range, and the commit count says so
-    let j = get(&s.app, "/$/commits/h/timeline?from=2&to=3")
+    let j = get(&s.app, "/api/v1/datasets/h/commits/timeline?from=2&to=3")
         .await
         .json();
     assert_eq!(j["commits"], 2);
     assert_eq!(j["firstSeq"], 2);
     assert_eq!(j["lastSeq"], 3);
     // a `to` past the head is the head, and no bucket passes it
-    let j = get(&s.app, "/$/commits/h/timeline?to=99").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/commits/timeline?to=99")
+        .await
+        .json();
     assert_eq!(j["head"], 4);
     assert_eq!(j["lastSeq"], 4);
     for b in j["buckets"].as_array().unwrap() {
@@ -2422,7 +2688,7 @@ async fn the_timeline_reads_only_the_range_and_stops_at_the_head() {
     }
     let j = get(
         &s.app,
-        "/$/commits/h/timeline?from=3&to=18446744073709551615",
+        "/api/v1/datasets/h/commits/timeline?from=3&to=18446744073709551615",
     )
     .await
     .json();
@@ -2431,11 +2697,13 @@ async fn the_timeline_reads_only_the_range_and_stops_at_the_head() {
         (Some(3), Some(4))
     );
     // a range after the head holds nothing
-    let j = get(&s.app, "/$/commits/h/timeline?from=50").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/commits/timeline?from=50")
+        .await
+        .json();
     assert_eq!(j["commits"], 0);
     assert!(j["buckets"].as_array().unwrap().is_empty());
     // the first commit is in a range that starts at 0
-    let j = get(&s.app, "/$/commits/h/timeline?from=0&to=0")
+    let j = get(&s.app, "/api/v1/datasets/h/commits/timeline?from=0&to=0")
         .await
         .json();
     assert_eq!(j["commits"], 1);
@@ -2446,7 +2714,7 @@ async fn sparql_diff_refuses_a_query_that_is_not_repeatable() {
     let s = server(|_| {}).await;
     let r = sparql_diff(
         &s.app,
-        "/h/sparql/diff?from=1&to=2",
+        "/api/v1/datasets/h/sparql/diff?from=1&to=2",
         "SELECT (STRUUID() AS ?id) WHERE {}",
     )
     .await;
@@ -2454,7 +2722,7 @@ async fn sparql_diff_refuses_a_query_that_is_not_repeatable() {
     assert_eq!(r.json()["code"], "not-repeatable");
     // a query that returns the same rows every time is not refused
     let q = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=1&to=4", q).await;
+    let r = sparql_diff(&s.app, "/api/v1/datasets/h/sparql/diff?from=1&to=4", q).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
@@ -2463,7 +2731,12 @@ async fn sparql_diff_gives_its_three_executions_one_deadline() {
     // a query no other test runs, so that its executions can be told apart
     let q = "SELECT ?s ?o WHERE { ?s <urn:p> ?o } # one-deadline";
     let s = server(|_| {}).await;
-    let r = sparql_diff(&s.app, "/h/sparql/diff?from=1&to=4&timeout=60", q).await;
+    let r = sparql_diff(
+        &s.app,
+        "/api/v1/datasets/h/sparql/diff?from=1&to=4&timeout=60",
+        q,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", head_of(&r));
     // commit 1 has a row that commit 4 lacks, so the earlier state is read a second time
     assert_eq!(r.json()["removed"], 1);
@@ -2485,7 +2758,7 @@ async fn sparql_diff_gives_its_three_executions_one_deadline() {
 async fn the_timeline_range_is_clamped_to_the_head_before_it_is_capped() {
     // a ceiling of three commits, and a head of 4 (five commits)
     let s = server(|l| l.max_timeline_commits = 3).await;
-    let uri = |q: &str| format!("/$/commits/h/timeline?{q}");
+    let uri = |q: &str| format!("/api/v1/datasets/h/commits/timeline?{q}");
     // all five commits are more than the ceiling
     let r = get(&s.app, &uri("")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
@@ -2572,7 +2845,11 @@ async fn class_server(limits: impl FnOnce(&mut sparkles_runtime::state::Limits))
 #[tokio::test]
 async fn grouped_diffs_count_changes_by_class() {
     let s = class_server(|_| {}).await;
-    let r = get(&s.app, "/h/diff?from=commit:5&to=commit:6&group=class").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=commit:5&to=commit:6&group=class",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let d = r.json();
     assert_eq!(d["group"], "class");
@@ -2616,9 +2893,12 @@ async fn grouped_diffs_count_changes_by_class() {
     assert_eq!(d["groupCount"], 5);
     assert_eq!(d["truncated"], false);
     // a removed quad is grouped by the classes of the earlier state: bob was a person
-    let d = get(&s.app, "/h/diff?from=commit:6&to=commit:7&group=class")
-        .await
-        .json();
+    let d = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=commit:6&to=commit:7&group=class",
+    )
+    .await
+    .json();
     assert_eq!(d["removed"], 2, "{d}");
     assert_eq!(
         group_of(&d, Some("Person"), "knows", cls("Person")),
@@ -2631,9 +2911,12 @@ async fn grouped_diffs_count_changes_by_class() {
         "{d}"
     );
     // the grouped counts add up to the diff's
-    let d = get(&s.app, "/h/diff?from=commit:4&to=commit:7&group=class")
-        .await
-        .json();
+    let d = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=commit:4&to=commit:7&group=class",
+    )
+    .await
+    .json();
     let sum = |k: &str| {
         d["groups"]
             .as_array()
@@ -2647,7 +2930,7 @@ async fn grouped_diffs_count_changes_by_class() {
     // the term filter narrows what is grouped
     let d = get(
         &s.app,
-        "/h/diff?from=commit:5&to=commit:6&group=class&term=http%3A%2F%2Fex%2Fdave",
+        "/api/v1/datasets/h/diff?from=commit:5&to=commit:6&group=class&term=http%3A%2F%2Fex%2Fdave",
     )
     .await
     .json();
@@ -2667,13 +2950,17 @@ async fn grouped_diffs_refuse_other_formats_and_cap_their_groups() {
         "group=class&limit=0",
         "group=class&limit=5001",
     ] {
-        let r = get(&s.app, &format!("/h/diff?from=commit:5&to=commit:6&{q}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/h/diff?from=commit:5&to=commit:6&{q}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}: {}", r.text());
     }
     // nor do the lines that Accept would choose
     let r = get_with(
         &s.app,
-        "/h/diff?from=commit:5&to=commit:6&group=class",
+        "/api/v1/datasets/h/diff?from=commit:5&to=commit:6&group=class",
         "accept",
         super::diff::DIFF_MEDIA_TYPE,
     )
@@ -2682,7 +2969,7 @@ async fn grouped_diffs_refuse_other_formats_and_cap_their_groups() {
     // at most `limit` groups, the largest first
     let d = get(
         &s.app,
-        "/h/diff?from=commit:5&to=commit:6&group=class&limit=2",
+        "/api/v1/datasets/h/diff?from=commit:5&to=commit:6&group=class&limit=2",
     )
     .await
     .json();
@@ -2691,14 +2978,18 @@ async fn grouped_diffs_refuse_other_formats_and_cap_their_groups() {
     assert_eq!(d["truncated"], true);
     assert_eq!(d["groups"][0]["added"], 601);
     // a fixed pair of commits is tagged, apart from the plain diff and from other limits
-    let r = get(&s.app, "/h/diff?from=commit:5&to=commit:6&group=class").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=commit:5&to=commit:6&group=class",
+    )
+    .await;
     let tag = r.header("etag").unwrap();
     assert!(tag.contains("json+groups"), "{tag}");
-    let plain = get(&s.app, "/h/diff?from=commit:5&to=commit:6").await;
+    let plain = get(&s.app, "/api/v1/datasets/h/diff?from=commit:5&to=commit:6").await;
     assert_ne!(plain.header("etag").unwrap(), tag);
     let r = get_with(
         &s.app,
-        "/h/diff?from=commit:5&to=commit:6&group=class",
+        "/api/v1/datasets/h/diff?from=commit:5&to=commit:6&group=class",
         "if-none-match",
         &tag,
     )
@@ -2706,7 +2997,7 @@ async fn grouped_diffs_refuse_other_formats_and_cap_their_groups() {
     assert_eq!(r.status, StatusCode::NOT_MODIFIED);
     let r = get_with(
         &s.app,
-        "/h/diff?from=commit:5&to=commit:6&group=class&limit=2",
+        "/api/v1/datasets/h/diff?from=commit:5&to=commit:6&group=class&limit=2",
         "if-none-match",
         &tag,
     )
@@ -2720,7 +3011,7 @@ async fn grouped_diffs_keep_the_row_and_memory_budgets() {
     let s = class_server(|_| {}).await;
     let r = get(
         &s.app,
-        "/h/diff?from=commit:5&to=commit:6&group=class&max-rows=100",
+        "/api/v1/datasets/h/diff?from=commit:5&to=commit:6&group=class&max-rows=100",
     )
     .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
@@ -2738,7 +3029,7 @@ async fn grouped_diffs_keep_the_row_and_memory_budgets() {
         )])
         .unwrap();
     let head = ds.store.head_commit().seq;
-    let uri = format!("/h/diff?to=commit:{head}&group=class");
+    let uri = format!("/api/v1/datasets/h/diff?to=commit:{head}&group=class");
     let r = get(&s.app, &format!("{uri}&memory-mb=1")).await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert_eq!(r.json()["budget"], "memory");
@@ -2751,7 +3042,7 @@ async fn grouped_diffs_keep_the_row_and_memory_budgets() {
     // a small grouping fits the same budget
     let r = get(
         &s.app,
-        "/h/diff?from=commit:6&to=commit:7&group=class&memory-mb=1",
+        "/api/v1/datasets/h/diff?from=commit:6&to=commit:7&group=class&memory-mb=1",
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -2789,14 +3080,18 @@ async fn grouped_diffs_charge_the_server_memory_pool_and_give_it_back() {
     let head = ds.store.head_commit().seq;
     let r = get(
         &s.app,
-        &format!("/h/diff?to=commit:{}&group=class", head - 1),
+        &format!("/api/v1/datasets/h/diff?to=commit:{}&group=class", head - 1),
     )
     .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert_eq!(r.json()["budget"], "server-memory");
     assert_eq!(pool.granted(), 0);
     // one change among many typed resources: a seek for its class
-    let r = get(&s.app, &format!("/h/diff?to=commit:{head}&group=class")).await;
+    let r = get(
+        &s.app,
+        &format!("/api/v1/datasets/h/diff?to=commit:{head}&group=class"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let d = r.json();
     assert_eq!(
@@ -2813,13 +3108,17 @@ async fn grouped_diffs_of_a_gone_commit_are_410() {
     // without the change log, the gone state cannot be diffed through it
     let r = put_json(
         &s.app,
-        "/$/history/h",
+        "/api/v1/datasets/h/settings/retention",
         r#"{"changeLog": {"enabled": false}}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     compact_until_gone(&s).await;
-    let r = get(&s.app, "/h/diff?from=commit:1&to=commit:2&group=class").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/diff?from=commit:1&to=commit:2&group=class",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::GONE, "{}", r.text());
     assert_eq!(r.json()["code"], "history-gone", "{}", r.text());
 }
@@ -2867,7 +3166,11 @@ async fn numeric_triple_terms_filter_history_and_diff() {
                 &format!("INSERT DATA {{ <{subject}> <urn:quoted> {term} }}"),
             )
             .await;
-            let history = get(&s.app, &format!("/h/history?object={}", enc(&term))).await;
+            let history = get(
+                &s.app,
+                &format!("/api/v1/datasets/h/changes?object={}", enc(&term)),
+            )
+            .await;
             assert_eq!(history.status, StatusCode::OK, "{}", history.text());
             let history = history.json();
             let changes = history["changes"].as_array().unwrap();
@@ -2875,7 +3178,10 @@ async fn numeric_triple_terms_filter_history_and_diff() {
             assert_eq!(changes[0]["subject"], format!("<{subject}>"));
             let diff = get(
                 &s.app,
-                &format!("/h/diff?from=0&quads=true&term={}", enc(&term)),
+                &format!(
+                    "/api/v1/datasets/h/diff?from=0&quads=true&term={}",
+                    enc(&term)
+                ),
             )
             .await;
             assert_eq!(diff.status, StatusCode::OK, "{}", diff.text());
@@ -2893,8 +3199,8 @@ async fn numeric_triple_terms_filter_history_and_diff() {
         "<<( <urn:s> <urn:p> <<( <urn:x> <urn:p> 2 )>> )>",
     ] {
         for endpoint in [
-            format!("/h/history?object={}", enc(malformed)),
-            format!("/h/diff?from=0&term={}", enc(malformed)),
+            format!("/api/v1/datasets/h/changes?object={}", enc(malformed)),
+            format!("/api/v1/datasets/h/diff?from=0&term={}", enc(malformed)),
         ] {
             let response = get(&s.app, &endpoint).await;
             assert_eq!(
@@ -2926,7 +3232,7 @@ async fn change_feed_waits_for_encoding_credit_and_charges_shared_frames_until_l
     )
     .await;
     for format in ["json", "patch"] {
-        let uri = format!("/h/changes?after=4&format={format}");
+        let uri = format!("/api/v1/datasets/h/change-feed?after=4&format={format}");
         let held = meter.reserve(capacity).unwrap();
         let mut a = open_feed(&s.app, &uri).await;
         let mut b = open_feed(&s.app, &uri).await;

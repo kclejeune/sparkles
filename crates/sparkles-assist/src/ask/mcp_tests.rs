@@ -1648,7 +1648,7 @@ GRAPH <http://example.org/g/secret> { <http://example.org/r/s> a ex:SecretThing 
 
     assert_eq!(out["result"]["commit"], earlier);
 
-    // Helper to query GET /$/asks/org as a given principal.
+    // Helper to query GET /api/v1/datasets/org/ai/asks as a given principal.
     let read_history = |p: Principal| {
         let app = crate::assistant::routes()
             .layer(axum::Extension(p))
@@ -1656,7 +1656,7 @@ GRAPH <http://example.org/g/secret> { <http://example.org/r/s> a ex:SecretThing 
         async move {
             let req = Request::builder()
                 .method("GET")
-                .uri("/$/asks/org")
+                .uri("/api/v1/datasets/org/ai/asks")
                 .body(Body::empty())
                 .unwrap();
             let res = app.oneshot(req).await.unwrap();
@@ -1789,7 +1789,7 @@ GRAPH <http://example.org/g/secret> { <http://example.org/r/s> a ex:SecretThing 
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/$/asks/org")
+                .uri("/api/v1/datasets/org/ai/asks")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1965,7 +1965,7 @@ GRAPH <http://example.org/g/secret> { <http://example.org/r/s> a ex:SecretThing 
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/$/asks/org")
+                .uri("/api/v1/datasets/org/ai/asks")
                 .body(Body::empty())
                 .unwrap(),
         )

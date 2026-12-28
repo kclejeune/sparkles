@@ -3,7 +3,7 @@
 //! was last collected after retention), `runs.json` (a ring of the last 1000
 //! `PolicyRun`s), all written with `state::write_file_atomic` under `<data>/backup/`;
 //! the `backup-policy` task (back up the selected datasets one after another, apply
-//! retention, optionally start GC); and the `/$/backup-policies` routes (all
+//! retention, optionally start GC); and the `/api/v1/server/backups/policies` routes (all
 //! `server-admin`). A policy may not be named `preview` (that path is the preview
 //! route).
 //!
@@ -211,7 +211,7 @@ impl Engine for ServerEngine {
         )
     }
 
-    /// The GC task of `POST /$/repositories/{repo}/gc`, with the default grace period,
+    /// The GC task of `POST /api/v1/server/backups/repositories/{repo}/gc`, with the default grace period,
     /// admitted like it (`503 too-many-tasks` beyond the queue).
     fn start_gc(&self, st: &Arc<AppState>, repo: &str) -> Result<String, BackupError> {
         let b = backup_state(st)?;
@@ -1236,15 +1236,27 @@ pub fn render_metrics(st: &AppState, out: &mut String) {
 /// The routes, merged by `backup::http::routes`.
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/backup-policies", get(list_policies).post(create_policy))
-        .route("/$/backup-policies/preview", post(preview))
         .route(
-            "/$/backup-policies/{policy}",
+            "/api/v1/server/backups/policies",
+            get(list_policies).post(create_policy),
+        )
+        .route("/api/v1/server/backups/policies/preview", post(preview))
+        .route(
+            "/api/v1/server/backups/policies/{policy}",
             get(get_policy).put(put_policy).delete(remove_policy),
         )
-        .route("/$/backup-policies/{policy}/run", post(run_policy))
-        .route("/$/backup-policies/{policy}/retention", post(retention))
-        .route("/$/backup-policies/{policy}/runs", get(list_runs))
+        .route(
+            "/api/v1/server/backups/policies/{policy}/run",
+            post(run_policy),
+        )
+        .route(
+            "/api/v1/server/backups/policies/{policy}/retention",
+            post(retention),
+        )
+        .route(
+            "/api/v1/server/backups/policies/{policy}/runs",
+            get(list_runs),
+        )
 }
 
 type St = State<Arc<AppState>>;
@@ -1371,7 +1383,7 @@ fn save(b: &BackupState) -> Result<(), ApiErr> {
     })
 }
 
-/// `GET /$/backup-policies` → `PolicyList`
+/// `GET /api/v1/server/backups/policies` → `PolicyList`
 async fn list_policies(State(st): St) -> Res {
     let b = backups(&st)?;
     let policies = b
@@ -1400,7 +1412,7 @@ async fn edit_policy(
     .map_err(|e| ApiErr(Box::new(e.into_response())))?
 }
 
-/// `POST /$/backup-policies` (body `PolicyConfig`) → `201` + `Policy`
+/// `POST /api/v1/server/backups/policies` (body `PolicyConfig`) → `201` + `Policy`
 async fn create_policy(State(st): St, bytes: Bytes) -> Res {
     edit_policy(&st, move |b| create_policy_entry(b, bytes)).await
 }
@@ -1436,13 +1448,13 @@ fn create_policy_entry(b: &BackupState, bytes: Bytes) -> Res {
     b.policies.track_enabled(&b.registry, &name);
     let view = b.policies.view(&saved);
     let mut r = (StatusCode::CREATED, Json(view)).into_response();
-    if let Ok(v) = HeaderValue::from_str(&format!("/$/backup-policies/{name}")) {
+    if let Ok(v) = HeaderValue::from_str(&format!("/api/v1/server/backups/policies/{name}")) {
         r.headers_mut().insert(header::LOCATION, v);
     }
     Ok(r)
 }
 
-/// `POST /$/backup-policies/preview` (body `PreviewRequest`) → `PreviewResponse`;
+/// `POST /api/v1/server/backups/policies/preview` (body `PreviewRequest`) → `PreviewResponse`;
 /// `400 invalid-schedule` (also for an unknown time zone)
 async fn preview(State(st): St, bytes: Bytes) -> Res {
     let b = backups(&st)?;
@@ -1476,14 +1488,14 @@ async fn preview(State(st): St, bytes: Bytes) -> Res {
     .into_response())
 }
 
-/// `GET /$/backup-policies/{policy}` → `Policy`
+/// `GET /api/v1/server/backups/policies/{policy}` → `Policy`
 async fn get_policy(State(st): St, Path(name): Path<String>) -> Res {
     let b = backups(&st)?;
     let e = entry(&b, &name)?;
     Ok(Json(b.policies.view(&e)).into_response())
 }
 
-/// `PUT /$/backup-policies/{policy}` (body `PolicyConfig`, the name may be left out) →
+/// `PUT /api/v1/server/backups/policies/{policy}` (body `PolicyConfig`, the name may be left out) →
 /// `Policy`; `409 read-only-config` for a config-file policy
 async fn put_policy(State(st): St, Path(name): Path<String>, bytes: Bytes) -> Res {
     edit_policy(&st, move |b| put_policy_entry(b, name, bytes)).await
@@ -1541,7 +1553,7 @@ fn put_policy_entry(b: &BackupState, name: String, bytes: Bytes) -> Res {
     Ok(Json(b.policies.view(&saved)).into_response())
 }
 
-/// `DELETE /$/backup-policies/{policy}` → `204` (a running run stops before its next
+/// `DELETE /api/v1/server/backups/policies/{policy}` → `204` (a running run stops before its next
 /// dataset)
 async fn remove_policy(State(st): St, Path(name): Path<String>) -> Res {
     edit_policy(&st, move |b| remove_policy_entry(b, name)).await
@@ -1565,7 +1577,7 @@ fn remove_policy_entry(b: &BackupState, name: String) -> Res {
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `POST /$/backup-policies/{policy}/run` → `202` task `backup-policy` (server-scoped),
+/// `POST /api/v1/server/backups/policies/{policy}/run` → `202` task `backup-policy` (server-scoped),
 /// `detail: PolicyRun`; the schedule does not move. `409 policy-running` (with `task`),
 /// `503 too-many-tasks`, `409 server-read-only`
 async fn run_policy(State(st): St, Path(name): Path<String>) -> Res {
@@ -1590,7 +1602,7 @@ async fn run_policy(State(st): St, Path(name): Path<String>) -> Res {
     let task = start_run(&st, name.clone(), RunTrigger::Manual, None)
         .map_err(|e| ApiErr(Box::new(e.response(&name))))?;
     let mut r = (StatusCode::ACCEPTED, Json(&task)).into_response();
-    if let Ok(v) = HeaderValue::from_str(&format!("/$/tasks/{}", task.id)) {
+    if let Ok(v) = HeaderValue::from_str(&format!("/api/v1/server/tasks/{}", task.id)) {
         r.headers_mut().insert(header::LOCATION, v);
     }
     Ok(r)
@@ -1603,7 +1615,7 @@ struct RetentionQuery {
     dry_run: Option<String>,
 }
 
-/// `POST /$/backup-policies/{policy}/retention[?dryRun=true]` → `RetentionResponse`
+/// `POST /api/v1/server/backups/policies/{policy}/retention[?dryRun=true]` → `RetentionResponse`
 async fn retention(
     State(st): St,
     Path(name): Path<String>,
@@ -1638,7 +1650,7 @@ struct RunsQuery {
     limit: Option<usize>,
 }
 
-/// `GET /$/backup-policies/{policy}/runs[?limit=]` → `PolicyRunList`, newest first
+/// `GET /api/v1/server/backups/policies/{policy}/runs[?limit=]` → `PolicyRunList`, newest first
 async fn list_runs(State(st): St, Path(name): Path<String>, Query(q): Query<RunsQuery>) -> Res {
     let b = backups(&st)?;
     entry(&b, &name)?;

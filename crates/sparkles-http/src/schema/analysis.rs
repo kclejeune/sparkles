@@ -1,5 +1,5 @@
-//! `GET /$/schema/{ds}/profiles` (per-class property profiles,
-//! `sparkles::schema::profiles`) and `GET /$/schema/{ds}/diff` (what changed between the
+//! `GET /api/v1/datasets/{ds}/schema/profiles` (per-class property profiles,
+//! `sparkles::schema::profiles`) and `GET /api/v1/datasets/{ds}/schema/diff` (what changed between the
 //! reports of two states, `sparkles::schema::compare`).
 
 use super::super::{ApiResult, Params, St, blocking, dataset};
@@ -29,7 +29,7 @@ fn classes(params: &Params) -> ApiResult<Vec<String>> {
     Ok(out)
 }
 
-/// `GET /$/schema/{ds}/profiles`: for each class (or each `class=`), the predicates its
+/// `GET /api/v1/datasets/{ds}/schema/profiles`: for each class (or each `class=`), the predicates its
 /// instances use and the predicates that point at them, with counts.
 pub(crate) async fn profiles(
     st: St,
@@ -88,9 +88,9 @@ fn at(params: &Params, k: &str) -> ApiResult<Option<At>> {
         .transpose()
 }
 
-/// `GET /$/schema/{ds}/diff?from=…[&to=…]`: the classes and predicates added, removed
+/// `GET /api/v1/datasets/{ds}/schema/diff?from=…[&to=…]`: the classes and predicates added, removed
 /// and changed from the report of state `from` to that of `to` (default: the head), with
-/// the selection parameters of `/$/schema/{ds}`. The head's report comes from the
+/// the selection parameters of `/api/v1/datasets/{ds}/schema`. The head's report comes from the
 /// dataset's cache as a summary's would.
 pub(crate) async fn diff(
     st: St,

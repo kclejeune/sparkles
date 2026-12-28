@@ -1,4 +1,4 @@
-//! `POST /{ds}/ask` with a review policy (spec C25, "Recall and Ask with claims"):
+//! `POST /api/v1/datasets/{ds}/ai/asks` with a review policy (spec C25, "Recall and Ask with claims"):
 //! the summary reads and cites claim occurrences, the policies are checked before any
 //! model call, and a change before publication withholds the answer.
 
@@ -165,7 +165,7 @@ async fn ask(app: &Router, body: Value) -> Value {
 }
 
 async fn ask_with(app: &Router, body: Value, status: StatusCode) -> Value {
-    let r = Request::post("/org/ask")
+    let r = Request::post("/api/v1/datasets/org/ai/asks")
         .header("content-type", "application/json")
         .header("accept", "application/json")
         .body(Body::from(body.to_string()))
@@ -177,7 +177,7 @@ async fn ask_with(app: &Router, body: Value, status: StatusCode) -> Value {
 
 /// The events of a server-sent event stream, in order.
 async fn ask_sse(app: &Router, body: Value) -> Vec<(String, Value)> {
-    let r = Request::post("/org/ask")
+    let r = Request::post("/api/v1/datasets/org/ai/asks")
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
         .body(Body::from(body.to_string()))
@@ -1385,7 +1385,7 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
     let sse_event = |event_name: &'static str, body: Value| {
         let router = app.clone();
         async move {
-            let req = Request::post("/org/ask")
+            let req = Request::post("/api/v1/datasets/org/ai/asks")
                 .header("content-type", "application/json")
                 .header("accept", "text/event-stream")
                 .body(Body::from(body.to_string()))
@@ -1519,7 +1519,7 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
     let sse_reports_event = |body: Value| {
         let router = app.clone();
         async move {
-            let req = Request::post("/org/ask")
+            let req = Request::post("/api/v1/datasets/org/ai/asks")
                 .header("content-type", "application/json")
                 .header("accept", "text/event-stream")
                 .body(Body::from(body.to_string()))

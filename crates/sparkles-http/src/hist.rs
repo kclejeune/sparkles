@@ -1,4 +1,4 @@
-//! `GET /{ds}/history`: the recorded changes of a range of commits, from the change log.
+//! `GET /api/v1/datasets/{ds}/changes`: the recorded changes of a range of commits, from the change log.
 //!
 //! `subject`, `predicate` and `object` take N-Triples terms (`<iri>`, `_:b1`,
 //! `"text"@en`; a bare IRI is read as `<iri>`) and may repeat; `graph` takes an IRI or

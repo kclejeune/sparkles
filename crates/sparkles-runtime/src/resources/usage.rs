@@ -321,7 +321,7 @@ fn read_options(st: &AppState) -> (WriteOptions, crate::obs::CancelOnDrop) {
     (opts, guard)
 }
 
-/// `GET /$/resources/{id}/usage`
+/// `GET /api/v1/server/catalog/resources/{id}/usage`
 pub(super) async fn read(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -333,7 +333,7 @@ pub(super) async fn read(
     blocking(move || Ok(Json(usage(&st, &p, &view, &id, &opts)?).into_response())).await
 }
 
-/// `GET /$/sources/storage`: totals that count what is hidden from other callers, so the
+/// `GET /api/v1/server/catalog/sources/storage`: totals that count what is hidden from other callers, so the
 /// route table admits only server administrators.
 pub(super) async fn storage(State(st): State<Arc<AppState>>) -> ApiResult<Response> {
     let (opts, _cancel) = read_options(&st);

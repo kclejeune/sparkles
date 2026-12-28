@@ -164,7 +164,7 @@ async fn recall(s: &Server, user: &str, extra: J, http: bool) -> J {
         arguments[key] = value.clone();
     }
     if http {
-        http_json(s, user, "/mem/recall", arguments).await
+        http_json(s, user, "/api/v1/datasets/mem/memory/recall", arguments).await
     } else {
         let result = mcp(s, user, "recall", arguments).await;
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -422,7 +422,13 @@ async fn memory_acceptance_project_handover() {
         let write = if index % 2 == 0 {
             mcp(&s, "owner", "assert_facts", arguments.clone()).await["structuredContent"].clone()
         } else {
-            http_json(&s, "owner", "/mem/facts", arguments.clone()).await
+            http_json(
+                &s,
+                "owner",
+                "/api/v1/datasets/mem/memory/facts",
+                arguments.clone(),
+            )
+            .await
         };
         assert_eq!(write["committed"], true, "{write}");
         activities.insert(
@@ -436,7 +442,7 @@ async fn memory_acceptance_project_handover() {
     let retained = post(
         &s,
         "owner",
-        "/$/snapshots/mem",
+        "/api/v1/datasets/mem/snapshots",
         "application/json",
         json!({"name": "memory-handover-initial", "at": original}).to_string(),
     )
@@ -481,7 +487,13 @@ async fn memory_acceptance_project_handover() {
     );
     assert!(text.contains("urn:untrusted"), "{text}");
 
-    let retry = http_json(&s, "owner", "/mem/facts", writes["roster"].clone()).await;
+    let retry = http_json(
+        &s,
+        "owner",
+        "/api/v1/datasets/mem/memory/facts",
+        writes["roster"].clone(),
+    )
+    .await;
     assert_eq!(retry["alreadyApplied"], true, "{retry}");
     assert_eq!(retry["activity"], activities["roster"]);
     assert_eq!(head(&s), original);
@@ -498,7 +510,7 @@ async fn memory_acceptance_project_handover() {
     );
     let mut arguments = assertion(correction, &registered["rendition"], None);
     arguments["retractStale"] = registered["rendition"].clone();
-    let write = http_json(&s, "owner", "/mem/facts", arguments).await;
+    let write = http_json(&s, "owner", "/api/v1/datasets/mem/memory/facts", arguments).await;
     assert_eq!(write["committed"], true, "{write}");
     activities.insert("handover".to_string(), write["activity"].clone());
     sources[0] = correction.clone();

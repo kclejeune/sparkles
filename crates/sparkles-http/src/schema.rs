@@ -1,6 +1,6 @@
-//! Schema discovery API (extension): `GET /$/schema/{ds}` (summary with the first page
-//! of classes and predicates), `GET /$/schema/{ds}/classes` and
-//! `GET /$/schema/{ds}/predicates` (cursor-paginated lists).
+//! Schema discovery API (extension): `GET /api/v1/datasets/{ds}/schema` (summary with the first page
+//! of classes and predicates), `GET /api/v1/datasets/{ds}/schema/classes` and
+//! `GET /api/v1/datasets/{ds}/schema/predicates` (cursor-paginated lists).
 //!
 //! Every page of a listing comes from one report computed at one snapshot. The cursor
 //! carries that snapshot's identity, a hash of the selection parameters and the last IRI

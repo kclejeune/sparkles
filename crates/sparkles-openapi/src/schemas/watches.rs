@@ -1,4 +1,4 @@
-//! The watch routes of `/$/watches` (spec U12, item 619).
+//! The watch routes of `/api/v1/server/watches` (spec U12, item 619).
 
 use super::*;
 

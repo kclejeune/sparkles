@@ -1353,7 +1353,7 @@ async fn health_and_metrics_traffic_is_not_counted() {
     for _ in 0..3 {
         metrics(&s.app).await;
     }
-    get(&s.app, "/$/ready").await;
+    get(&s.app, "/api/v1/server/ready").await;
     let m = metrics(&s.app).await;
     assert!(
         !m.lines()
@@ -1573,7 +1573,7 @@ async fn deleted_datasets_lose_their_series() {
 #[tokio::test]
 async fn readiness_reports_phase_and_datasets() {
     let s = server();
-    let r = get(&s.app, "/$/ready").await;
+    let r = get(&s.app, "/api/v1/server/ready").await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.header("cache-control"), "no-store");
     let j = r.json();
@@ -1584,9 +1584,12 @@ async fn readiness_reports_phase_and_datasets() {
         j["datasets"],
         serde_json::json!([{"name":"ds","type":"mem","state":"open","ready":true,"walBytes":0,"deltaQuads":11,"replication":{"role":"primary","ready":true}}])
     );
-    assert_eq!(get(&s.app, "/$/ready/ds").await.status, StatusCode::OK);
     assert_eq!(
-        get(&s.app, "/$/ready/zz").await.status,
+        get(&s.app, "/api/v1/datasets/ds/ready").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/zz/ready").await.status,
         StatusCode::NOT_FOUND
     );
 
@@ -1601,7 +1604,7 @@ async fn readiness_reports_phase_and_datasets() {
         .body(Body::from("INSERT DATA { <urn:a> <urn:b> <urn:c> }"))
         .unwrap();
     assert_eq!(send(&s.app, upd).await.status, StatusCode::OK);
-    let j = get(&s.app, "/$/ready/disk").await.json();
+    let j = get(&s.app, "/api/v1/datasets/disk/ready").await.json();
     let d = &j["datasets"][0];
     assert_eq!(d["type"], "persistent");
     assert!(d["generation"].as_str().unwrap().starts_with("gen-"));
@@ -1609,7 +1612,7 @@ async fn readiness_reports_phase_and_datasets() {
     assert_eq!(d["deltaQuads"], 1);
 
     s.state.set_phase(Phase::Draining);
-    let r = get(&s.app, "/$/ready").await;
+    let r = get(&s.app, "/api/v1/server/ready").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     let j = r.json();
     assert_eq!(
@@ -2016,7 +2019,7 @@ async fn validated_writes(app: &Router) -> Vec<StatusCode> {
         ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
           sh:property [ sh:path <http://xmlns.com/foaf/0.1/name> ; sh:minCount 1 ] .";
     let cfg = serde_json::json!({ "mode": "reject", "shapes": { "inline": SHAPES } });
-    let put = Request::put("/$/validation/ds")
+    let put = Request::put("/api/v1/datasets/ds/settings/validation")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(cfg.to_string()))
         .unwrap();
@@ -3351,7 +3354,7 @@ async fn a_stored_query_with_values_runs_eagerly() {
     });
     let put = send(
         &s.app,
-        Request::put("/$/queries/big/scan")
+        Request::put("/api/v1/datasets/big/stored-queries/scan")
             .header("content-type", "application/json")
             .body(Body::from(definition.to_string()))
             .unwrap(),
@@ -3359,11 +3362,19 @@ async fn a_stored_query_with_values_runs_eagerly() {
     .await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text());
     // a run with a value has initial bindings, which rule out every automatic plan
-    let bound = get(&s.app, "/big/queries/scan?o=5&format=sparkles&send=10").await;
+    let bound = get(
+        &s.app,
+        "/api/v1/datasets/big/stored-queries/scan/run?o=5&format=sparkles&send=10",
+    )
+    .await;
     assert_eq!(bound.status, StatusCode::OK, "{}", bound.text());
     assert_eq!(bound.json()["meta"]["totalRows"], 1);
     // without one the same query is a plain scan and streams
-    let free = get(&s.app, "/big/queries/scan?format=sparkles&send=10").await;
+    let free = get(
+        &s.app,
+        "/api/v1/datasets/big/stored-queries/scan/run?format=sparkles&send=10",
+    )
+    .await;
     assert_eq!(free.status, StatusCode::OK, "{}", free.text());
     assert_eq!(free.json()["meta"]["status"], "stopped");
 }

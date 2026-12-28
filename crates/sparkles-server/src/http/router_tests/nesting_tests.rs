@@ -68,7 +68,7 @@ const DEPTHS: [usize; 3] = [spargebra::nesting::MAX_NESTING + 1, 10_000, 100_000
 #[tokio::test(flavor = "multi_thread")]
 async fn nested_queries_get_a_400() {
     let (_dir, app) = server();
-    for path in ["/c/sparql", "/c/explain"] {
+    for path in ["/c/sparql", "/api/v1/datasets/c/sparql/plan"] {
         let ct = "application/sparql-query";
         let r = send(&app, post(path, ct, groups(100))).await;
         assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
@@ -102,7 +102,7 @@ async fn describe_iris_get_a_400() {
             "<http://ex.org/a> ".repeat(n)
         )
     };
-    for path in ["/c/sparql", "/c/explain"] {
+    for path in ["/c/sparql", "/api/v1/datasets/c/sparql/plan"] {
         refused(&send(&app, post(path, ct, describe(100_000))).await, 1024);
     }
 }
@@ -238,7 +238,7 @@ async fn nested_shex_selectors_get_a_400() {
     let r = send(
         &app,
         post(
-            &format!("/c/shex?map={}", map(100)),
+            &format!("/api/v1/datasets/c/validation/shex?map={}", map(100)),
             "text/shex",
             schema.clone(),
         ),
@@ -250,7 +250,7 @@ async fn nested_shex_selectors_get_a_400() {
         let r = send(
             &app,
             post(
-                &format!("/c/shex?map={}", map(n)),
+                &format!("/api/v1/datasets/c/validation/shex?map={}", map(n)),
                 "text/shex",
                 schema.clone(),
             ),
@@ -297,7 +297,7 @@ async fn a_wide_basic_graph_pattern_runs_and_explains() {
     let ct = "application/sparql-query";
     let r = send(&app, post("/c/sparql", ct, bgp(n))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = send(&app, post("/c/explain", ct, bgp(n))).await;
+    let r = send(&app, post("/api/v1/datasets/c/sparql/plan", ct, bgp(n))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.body.len() > 100 * n, "{}", r.body.len());
     // the explanation reads plans of up to 256 levels, and refuses a deeper one cleanly; the
@@ -306,7 +306,7 @@ async fn a_wide_basic_graph_pattern_runs_and_explains() {
     {
         let binds: String = (0..257).map(|i| format!("BIND({i} AS ?v{i}) ")).collect();
         let deep = format!("SELECT * WHERE {{ {binds} }}");
-        let explain = Request::post("/c/sparql/explain")
+        let explain = Request::post("/api/v1/datasets/c/ai/query-explanations")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
             .body(Body::from(json!({ "query": deep }).to_string()))
@@ -324,14 +324,14 @@ async fn a_wide_basic_graph_pattern_runs_and_explains() {
 async fn nested_ranges_get_a_400() {
     let (_dir, app) = server();
     let q = "SELECT * WHERE { ?s ((<http://ex.org/p>{32}){32}){4} ?o }";
-    for path in ["/c/sparql", "/c/explain"] {
+    for path in ["/c/sparql", "/api/v1/datasets/c/sparql/plan"] {
         let r = send(&app, post(path, "application/sparql-query", q.to_string())).await;
         plan_refused(&r);
     }
     // the JSON explanation route comes with the MCP tools
     #[cfg(feature = "mcp")]
     {
-        let explain = Request::post("/c/sparql/explain")
+        let explain = Request::post("/api/v1/datasets/c/ai/query-explanations")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
             .body(Body::from(json!({ "query": q }).to_string()))

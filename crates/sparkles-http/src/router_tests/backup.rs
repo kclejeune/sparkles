@@ -1,5 +1,5 @@
-//! Backup repository routes (`/$/repositories`, `/api/v1/datasets/{ds}/backups`,
-//! `/$/backup-policies`).
+//! Backup repository routes (`/api/v1/server/backups/repositories`, `/api/v1/datasets/{ds}/backups`,
+//! `/api/v1/server/backups/policies`).
 
 use super::*;
 
@@ -7,32 +7,35 @@ use super::*;
 async fn backup_routes_are_registered() {
     let s = server();
     for (method, path) in [
-        ("GET", "/$/repositories"),
-        ("POST", "/$/repositories"),
-        ("GET", "/$/repositories/local"),
-        ("PUT", "/$/repositories/local"),
-        ("DELETE", "/$/repositories/local"),
-        ("POST", "/$/repositories/local/test"),
-        ("POST", "/$/repositories/local/verify"),
-        ("GET", "/$/repositories/local/backups"),
-        ("POST", "/$/repositories/local/gc"),
-        ("GET", "/$/repositories/local/locks"),
-        ("DELETE", "/$/repositories/local/locks/x"),
+        ("GET", "/api/v1/server/backups/repositories"),
+        ("POST", "/api/v1/server/backups/repositories"),
+        ("GET", "/api/v1/server/backups/repositories/local"),
+        ("PUT", "/api/v1/server/backups/repositories/local"),
+        ("DELETE", "/api/v1/server/backups/repositories/local"),
+        ("POST", "/api/v1/server/backups/repositories/local/test"),
+        ("POST", "/api/v1/server/backups/repositories/local/verify"),
+        ("GET", "/api/v1/server/backups/repositories/local/backups"),
+        ("POST", "/api/v1/server/backups/repositories/local/gc"),
+        ("GET", "/api/v1/server/backups/repositories/local/locks"),
+        (
+            "DELETE",
+            "/api/v1/server/backups/repositories/local/locks/x",
+        ),
         ("GET", "/api/v1/datasets/ds/backups"),
         ("POST", "/api/v1/datasets/ds/backups"),
         ("GET", "/api/v1/datasets/ds/backups/local/b1"),
         ("DELETE", "/api/v1/datasets/ds/backups/local/b1"),
         ("POST", "/api/v1/datasets/ds/backups/local/b1/restore"),
         ("POST", "/api/v1/datasets/ds/backups/local/b1/verify"),
-        ("GET", "/$/backup-policies"),
-        ("POST", "/$/backup-policies"),
-        ("POST", "/$/backup-policies/preview"),
-        ("GET", "/$/backup-policies/nightly"),
-        ("PUT", "/$/backup-policies/nightly"),
-        ("DELETE", "/$/backup-policies/nightly"),
-        ("POST", "/$/backup-policies/nightly/run"),
-        ("POST", "/$/backup-policies/nightly/retention"),
-        ("GET", "/$/backup-policies/nightly/runs"),
+        ("GET", "/api/v1/server/backups/policies"),
+        ("POST", "/api/v1/server/backups/policies"),
+        ("POST", "/api/v1/server/backups/policies/preview"),
+        ("GET", "/api/v1/server/backups/policies/nightly"),
+        ("PUT", "/api/v1/server/backups/policies/nightly"),
+        ("DELETE", "/api/v1/server/backups/policies/nightly"),
+        ("POST", "/api/v1/server/backups/policies/nightly/run"),
+        ("POST", "/api/v1/server/backups/policies/nightly/retention"),
+        ("GET", "/api/v1/server/backups/policies/nightly/runs"),
     ] {
         let r = send(
             &s.app,

@@ -32,7 +32,14 @@ async fn send(s: &AuthServer, user: &str, method: &str, uri: &str, body: Option<
 }
 
 async fn add(s: &AuthServer, body: J) {
-    let r = send(s, "alice", "POST", "/$/resources", Some(&body)).await;
+    let r = send(
+        s,
+        "alice",
+        "POST",
+        "/api/v1/server/catalog/resources",
+        Some(&body),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 }
 
@@ -42,13 +49,20 @@ async fn grant(s: &AuthServer, grants: &[(&str, &str, &str)]) {
         .map(|(subject, scope, tier)| json!({"subject": subject, "scope": scope, "tier": tier}))
         .collect();
     let body = json!({ "grants": grants });
-    let r = send(s, "alice", "PUT", "/$/source-grants", Some(&body)).await;
+    let r = send(
+        s,
+        "alice",
+        "PUT",
+        "/api/v1/server/catalog/grants",
+        Some(&body),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
 /// Each route of one resource, with a body that would succeed or fail on its own merits.
 fn routes(id: &str) -> Vec<(&'static str, String, Option<J>)> {
-    let r = format!("/$/resources/{id}");
+    let r = format!("/api/v1/server/catalog/resources/{id}");
     let v = format!("{r}/versions/1");
     let lock = json!({"format": 1, "kind": "import-lock",
         "root": {"pin": {"resource": id, "version": "1"}, "sha256": "0".repeat(64)},
@@ -75,7 +89,11 @@ fn routes(id: &str) -> Vec<(&'static str, String, Option<J>)> {
         ("GET", format!("{v}/recipe"), None),
         ("GET", format!("{v}/lock"), None),
         ("POST", format!("{v}/lock"), Some(lock)),
-        ("POST", "/$/sources/plan".into(), Some(recipe(id))),
+        (
+            "POST",
+            "/api/v1/server/catalog/sources/plan".into(),
+            Some(recipe(id)),
+        ),
         (
             "PUT",
             r.clone(),
@@ -90,10 +108,26 @@ fn routes(id: &str) -> Vec<(&'static str, String, Option<J>)> {
         ("DELETE", v.clone(), None),
         ("POST", format!("{r}/acceptance"), None),
         ("DELETE", format!("{r}/acceptance"), None),
-        ("POST", format!("{r}/install/wiki"), None),
-        ("POST", format!("{r}/mint/wiki"), Some(json!({}))),
-        ("POST", format!("{v}/bundle/wiki"), None),
-        ("POST", "/$/sources/wiki/load".into(), Some(recipe(id))),
+        (
+            "POST",
+            format!("/api/v1/datasets/wiki/catalog/resources/{id}/install"),
+            None,
+        ),
+        (
+            "POST",
+            format!("/api/v1/datasets/wiki/catalog/resources/{id}/mint"),
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            format!("/api/v1/datasets/wiki/catalog/resources/{id}/versions/1/bundle"),
+            None,
+        ),
+        (
+            "POST",
+            "/api/v1/datasets/wiki/catalog/load".into(),
+            Some(recipe(id)),
+        ),
     ]
 }
 
@@ -118,7 +152,14 @@ async fn a_hidden_resource_answers_like_an_unknown_one_on_every_route() {
     add(&s, source("secret-src", "https://origin.example/a.nt")).await;
     add(&s, source("open-src", "https://origin.example/b.nt")).await;
     grant(&s, &[("user:carol", "open-src", "read-write")]).await;
-    let before = send(&s, "alice", "GET", "/$/resources/secret-src", None).await;
+    let before = send(
+        &s,
+        "alice",
+        "GET",
+        "/api/v1/server/catalog/resources/secret-src",
+        None,
+    )
+    .await;
     let hidden = routes("secret-src");
     let unknown = routes("absent-src");
     for ((method, uri, body), (_, absent, other)) in hidden.iter().zip(&unknown) {
@@ -142,11 +183,22 @@ async fn a_hidden_resource_answers_like_an_unknown_one_on_every_route() {
             }
         }
     }
-    let after = send(&s, "alice", "GET", "/$/resources/secret-src", None).await;
+    let after = send(
+        &s,
+        "alice",
+        "GET",
+        "/api/v1/server/catalog/resources/secret-src",
+        None,
+    )
+    .await;
     assert_eq!(before.header("etag"), after.header("etag"));
 
     // lists and the lists' form in RDF hold only what the caller sees
-    for uri in ["/$/resources", "/$/sources", "/$/resources?format=turtle"] {
+    for uri in [
+        "/api/v1/server/catalog/resources",
+        "/api/v1/server/catalog/sources",
+        "/api/v1/server/catalog/resources?format=turtle",
+    ] {
         let list = send(&s, "carol", "GET", uri, None).await;
         assert_eq!(list.status, StatusCode::OK, "{}", list.text());
         assert!(list.text().contains("open-src"), "{}", list.text());
@@ -155,7 +207,9 @@ async fn a_hidden_resource_answers_like_an_unknown_one_on_every_route() {
         let none = send(&s, "bob", "GET", uri, None).await;
         assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.text());
     }
-    let list = send(&s, "carol", "GET", "/$/sources", None).await.json();
+    let list = send(&s, "carol", "GET", "/api/v1/server/catalog/sources", None)
+        .await
+        .json();
     assert_eq!(list["access"]["admin"], false);
     assert_eq!(list["access"]["create"], json!(["open-src"]));
 }
@@ -165,10 +219,23 @@ async fn a_read_only_grant_reads_everything_and_changes_nothing() {
     let s = auth_server();
     add(&s, source("src", "https://origin.example/a.nt")).await;
     grant(&s, &[("user:carol", "*", "read-only")]).await;
-    let etag = send(&s, "alice", "GET", "/$/resources/src", None)
-        .await
-        .header("etag");
-    let record = send(&s, "carol", "GET", "/$/resources/src", None).await;
+    let etag = send(
+        &s,
+        "alice",
+        "GET",
+        "/api/v1/server/catalog/resources/src",
+        None,
+    )
+    .await
+    .header("etag");
+    let record = send(
+        &s,
+        "carol",
+        "GET",
+        "/api/v1/server/catalog/resources/src",
+        None,
+    )
+    .await;
     assert_eq!(record.status, StatusCode::OK, "{}", record.text());
     assert_eq!(
         record.json()["access"],
@@ -179,9 +246,8 @@ async fn a_read_only_grant_reads_everything_and_changes_nothing() {
         let changes = !matches!(method, "GET")
             && !uri.ends_with("/plan")
             && !uri.ends_with("/lock")
-            // these change a dataset under its own grants, and a source has no namespaces
-            && !uri.contains("/install/")
-            && !uri.contains("/mint/");
+            // Minting checks the dataset grant and hides inaccessible vocabularies.
+            && !uri.ends_with("/mint");
         if changes {
             assert_eq!(
                 r.status,
@@ -200,9 +266,23 @@ async fn a_read_only_grant_reads_everything_and_changes_nothing() {
         }
     }
     let harvest = json!({"kind": "dcat", "document": ""});
-    let r = send(&s, "carol", "POST", "/$/sources/harvest", Some(&harvest)).await;
+    let r = send(
+        &s,
+        "carol",
+        "POST",
+        "/api/v1/server/catalog/sources/harvest",
+        Some(&harvest),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
-    let now = send(&s, "alice", "GET", "/$/resources/src", None).await;
+    let now = send(
+        &s,
+        "alice",
+        "GET",
+        "/api/v1/server/catalog/resources/src",
+        None,
+    )
+    .await;
     assert_eq!(now.header("etag"), etag);
 }
 
@@ -220,7 +300,7 @@ async fn creation_does_not_tell_a_hidden_id_from_a_free_one() {
         &s,
         "bob",
         "POST",
-        "/$/resources",
+        "/api/v1/server/catalog/resources",
         Some(&source("vault-x", url)),
     )
     .await;
@@ -228,7 +308,7 @@ async fn creation_does_not_tell_a_hidden_id_from_a_free_one() {
         &s,
         "bob",
         "POST",
-        "/$/resources",
+        "/api/v1/server/catalog/resources",
         Some(&source("vault-y", url)),
     )
     .await;
@@ -240,7 +320,7 @@ async fn creation_does_not_tell_a_hidden_id_from_a_free_one() {
         &s,
         "bob",
         "POST",
-        "/$/resources",
+        "/api/v1/server/catalog/resources",
         Some(&source("lab-a", url)),
     )
     .await;
@@ -250,7 +330,7 @@ async fn creation_does_not_tell_a_hidden_id_from_a_free_one() {
         &s,
         "bob",
         "POST",
-        "/$/resources",
+        "/api/v1/server/catalog/resources",
         Some(&source("lab-a", url)),
     )
     .await;
@@ -260,11 +340,18 @@ async fn creation_does_not_tell_a_hidden_id_from_a_free_one() {
     let mut claim = source("lab-b", url);
     claim["kind"] = json!("vocabulary");
     claim["namespaces"] = json!([{"prefix": "vx", "iri": "http://lab/b#"}]);
-    let r = send(&s, "bob", "POST", "/$/resources", Some(&claim)).await;
+    let r = send(
+        &s,
+        "bob",
+        "POST",
+        "/api/v1/server/catalog/resources",
+        Some(&claim),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert!(!r.text().contains("vault"), "{}", r.text());
     let pin = |id: &str| json!({"version": "2", "imports": [{"resource": id, "version": "1"}]});
-    let uri = "/$/resources/lab-a/versions";
+    let uri = "/api/v1/server/catalog/resources/lab-a/versions";
     let a = send(&s, "bob", "POST", uri, Some(&pin("vault-x"))).await;
     let b = send(&s, "bob", "POST", uri, Some(&pin("vault-z"))).await;
     assert_eq!(a.status, StatusCode::NOT_FOUND, "{}", a.text());
@@ -279,16 +366,37 @@ async fn a_visible_record_does_not_name_what_is_hidden() {
     top["versions"][0]["imports"] = json!([{"resource": "dep", "version": "1"}]);
     add(&s, top).await;
     grant(&s, &[("user:bob", "top", "read-write")]).await;
-    let r = send(&s, "bob", "GET", "/$/resources/top", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "GET",
+        "/api/v1/server/catalog/resources/top",
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(!r.text().contains("dep"), "{}", r.text());
     // the lock of the version would hide a dependency, so it is refused
-    let r = send(&s, "bob", "GET", "/$/resources/top/versions/1/lock", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "GET",
+        "/api/v1/server/catalog/resources/top/versions/1/lock",
+        None,
+    )
+    .await;
     assert_eq!(r.json()["code"], "hidden-dependency", "{}", r.text());
     assert!(!r.text().contains("\"dep"), "{}", r.text());
     // and a hidden reference still protects the version it pins
     grant(&s, &[("user:bob", "dep", "read-write")]).await;
-    let r = send(&s, "bob", "DELETE", "/$/resources/dep", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "DELETE",
+        "/api/v1/server/catalog/resources/dep",
+        None,
+    )
+    .await;
     assert_eq!(r.json()["code"], "resource-in-use", "{}", r.text());
     assert!(!r.text().contains("top"), "{}", r.text());
 }
@@ -307,28 +415,63 @@ async fn a_writer_registers_only_public_urls_and_its_own_datasets() {
         "https://user:pw@origin.example/a.nt",
         secret,
     ] {
-        let r = send(&s, "bob", "POST", "/$/resources", Some(&source("a", url))).await;
+        let r = send(
+            &s,
+            "bob",
+            "POST",
+            "/api/v1/server/catalog/resources",
+            Some(&source("a", url)),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{url}: {}", r.text());
     }
     let r = send(
         &s,
         "bob",
         "POST",
-        "/$/resources",
+        "/api/v1/server/catalog/resources",
         Some(&source("a", "https://origin.example/a.nt")),
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     // terms are accepted for the server
-    let r = send(&s, "bob", "POST", "/$/resources/a/acceptance", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "POST",
+        "/api/v1/server/catalog/resources/a/acceptance",
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     // a dataset that does not exist and one that is not granted answer alike
     let names = |ds: &str| json!({"id": "d", "kind": "dataset", "title": "D", "dataset": ds});
-    let a = send(&s, "bob", "POST", "/$/resources", Some(&names("secret"))).await;
-    let b = send(&s, "bob", "POST", "/$/resources", Some(&names("nowhere"))).await;
+    let a = send(
+        &s,
+        "bob",
+        "POST",
+        "/api/v1/server/catalog/resources",
+        Some(&names("secret")),
+    )
+    .await;
+    let b = send(
+        &s,
+        "bob",
+        "POST",
+        "/api/v1/server/catalog/resources",
+        Some(&names("nowhere")),
+    )
+    .await;
     assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.text());
     assert_eq!(masked(&a, "secret"), masked(&b, "nowhere"));
-    let r = send(&s, "bob", "POST", "/$/resources", Some(&names("wiki"))).await;
+    let r = send(
+        &s,
+        "bob",
+        "POST",
+        "/api/v1/server/catalog/resources",
+        Some(&names("wiki")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 }
 
@@ -347,7 +490,7 @@ async fn a_graph_reader_gets_the_notice_of_a_hidden_source_without_its_url() {
             &s,
             "bob",
             "GET",
-            &format!("/$/resources/built/{path}"),
+            &format!("/api/v1/server/catalog/resources/built/{path}"),
             None,
         )
         .await;
@@ -359,14 +502,28 @@ async fn a_graph_reader_gets_the_notice_of_a_hidden_source_without_its_url() {
             assert!(!text.contains(hidden), "{hidden}: {text}");
         }
         // the source has no dataset of its own to read
-        let r = send(&s, "bob", "GET", &format!("/$/resources/src/{path}"), None).await;
+        let r = send(
+            &s,
+            "bob",
+            "GET",
+            &format!("/api/v1/server/catalog/resources/src/{path}"),
+            None,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     }
     // `secret` is not granted to bob
     let other = json!({"id": "other", "kind": "dataset", "title": "Other",
         "dataset": "secret", "versions": [{"version": "1"}]});
     add(&s, other).await;
-    let r = send(&s, "bob", "GET", "/$/resources/other/notice", None).await;
+    let r = send(
+        &s,
+        "bob",
+        "GET",
+        "/api/v1/server/catalog/resources/other/notice",
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
@@ -418,7 +575,14 @@ async fn a_catalog_grant_leaves_out_no_licence_of_a_graph_the_caller_reads() {
             .collect()
     };
     let get = async |user: &str, path: &str| {
-        send(&s, user, "GET", &format!("/$/resources/{path}"), None).await
+        send(
+            &s,
+            user,
+            "GET",
+            &format!("/api/v1/server/catalog/resources/{path}"),
+            None,
+        )
+        .await
     };
     type Graphs = &'static [&'static str];
     // the graphs of the licence report without a catalog grant, those with one, and those
@@ -541,7 +705,14 @@ async fn revoking_a_grant_during_a_transfer_ends_the_load_without_a_commit() {
     let app = s.app.clone();
     let load = tokio::spawn(async move {
         let body = recipe("src").to_string();
-        call_json_user(&app, "POST", "/$/sources/wiki/load", "bob", &body).await
+        call_json_user(
+            &app,
+            "POST",
+            "/api/v1/datasets/wiki/catalog/load",
+            "bob",
+            &body,
+        )
+        .await
     });
     tokio::time::timeout(Duration::from_secs(20), started.notified())
         .await
@@ -558,25 +729,25 @@ async fn unreadable_grants_hide_the_catalog_until_an_administrator_replaces_them
     let s = auth_server();
     add(&s, source("src", "https://origin.example/a.nt")).await;
     grant(&s, &[("user:bob", "*", "read-only")]).await;
-    let r = send(&s, "bob", "GET", "/$/sources", None).await;
+    let r = send(&s, "bob", "GET", "/api/v1/server/catalog/sources", None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let path = s.dir.path().join("source-grants.json");
     let newer =
         r#"{"format": 9, "grants": [{"subject": "user:bob", "scope": "*", "tier": "read-write"}]}"#;
     std::fs::write(&path, newer).unwrap();
     let s = s.restart();
-    let r = send(&s, "bob", "GET", "/$/sources", None).await;
+    let r = send(&s, "bob", "GET", "/api/v1/server/catalog/sources", None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let r = send(&s, "alice", "GET", "/$/sources", None).await;
+    let r = send(&s, "alice", "GET", "/api/v1/server/catalog/sources", None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = send(&s, "alice", "GET", "/$/source-grants", None).await;
+    let r = send(&s, "alice", "GET", "/api/v1/server/catalog/grants", None).await;
     assert_eq!(r.json()["code"], "source-grants-unreadable", "{}", r.text());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     grant(&s, &[("user:bob", "*", "read-only")]).await;
-    let r = send(&s, "bob", "GET", "/$/sources", None).await;
+    let r = send(&s, "bob", "GET", "/api/v1/server/catalog/sources", None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // only administrators read or write the grants, and a stale tag is refused
-    let r = send(&s, "bob", "GET", "/$/source-grants", None).await;
+    let r = send(&s, "bob", "GET", "/api/v1/server/catalog/grants", None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     let alice = b("alice");
     let headers = [
@@ -587,7 +758,7 @@ async fn unreadable_grants_hide_the_catalog_until_an_administrator_replaces_them
     let r = call(
         &s.app,
         "PUT",
-        "/$/source-grants",
+        "/api/v1/server/catalog/grants",
         &headers,
         r#"{"grants": []}"#,
     )
@@ -703,13 +874,13 @@ async fn usage_counts_each_binding_and_no_figure_shows_a_hidden_source() {
             .collect();
         json!({"format": 1, "kind": "recipe", "inputs": inputs})
     };
-    let usage = "/$/resources/open/usage";
+    let usage = "/api/v1/server/catalog/resources/open/usage";
     let r = send(&s, "carol", "GET", usage, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["bindings"], json!([]));
     assert_eq!(r.json()["versions"][0]["files"][0]["storedBytes"], J::Null);
 
-    let route = "/$/sources/wiki-db/load";
+    let route = "/api/v1/datasets/wiki-db/catalog/load";
     let body = load("open", &["urn:g1", "urn:g2"]);
     let r = send(&s, "carol", "POST", route, Some(&body)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -742,7 +913,7 @@ async fn usage_counts_each_binding_and_no_figure_shows_a_hidden_source() {
     let bob = send(&s, "bob", "GET", usage, None).await;
     assert_eq!(bob.json()["bindings"], json!([]), "{}", bob.text());
 
-    let totals = "/$/sources/storage";
+    let totals = "/api/v1/server/catalog/sources/storage";
     let r = send(&s, "carol", "GET", totals, None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     let r = send(&s, "alice", "GET", totals, None).await;
@@ -825,7 +996,7 @@ const BLOCK: usize = 512 << 10;
 
 /// Poll a task as `user` until `done` accepts it.
 async fn until(s: &AuthServer, user: &str, task: &J, done: impl Fn(&J) -> bool) -> J {
-    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    let uri = format!("/api/v1/server/tasks/{}", task["id"].as_str().unwrap());
     for _ in 0..2_000 {
         let r = send(s, user, "GET", &uri, None).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -858,10 +1029,10 @@ async fn a_cancelled_load_task_leaves_no_commit_and_its_retry_reports_the_resume
     )
     .await;
     let before = head(&s.state, "wiki");
-    let route = "/$/sources/wiki/load?async=true";
+    let route = "/api/v1/datasets/wiki/catalog/load?async=true";
     let refused = send(&s, "carol", "POST", route, Some(&recipe("open"))).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
-    let bad = "/$/sources/wiki/load?async=later";
+    let bad = "/api/v1/datasets/wiki/catalog/load?async=later";
     let r = send(&s, "bob", "POST", bad, Some(&recipe("open"))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 
@@ -882,9 +1053,9 @@ async fn a_cancelled_load_task_leaves_no_commit_and_its_retry_reports_the_resume
     assert_eq!(at["resumedFrom"], J::Null);
 
     // only the caller that started it and server administrators know of the task
-    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
-    for method in ["GET", "DELETE"] {
-        let r = send(&s, "carol", method, &uri, None).await;
+    let uri = format!("/api/v1/server/tasks/{}", task["id"].as_str().unwrap());
+    for (method, url) in [("GET", uri.clone()), ("POST", format!("{uri}/cancel"))] {
+        let r = send(&s, "carol", method, &url, None).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     }
     let r = send(&s, "carol", "GET", "/$/tasks", None).await;
@@ -892,7 +1063,7 @@ async fn a_cancelled_load_task_leaves_no_commit_and_its_retry_reports_the_resume
     let r = send(&s, "alice", "GET", &uri, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 
-    let r = send(&s, "bob", "DELETE", &uri, None).await;
+    let r = send(&s, "bob", "POST", &format!("{uri}/cancel"), None).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let cancelled = until(&s, "bob", &task, ended).await;
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
@@ -910,7 +1081,7 @@ async fn a_cancelled_load_task_leaves_no_commit_and_its_retry_reports_the_resume
 
     // the task names a resource that the caller no longer sees
     grant(&s, &[]).await;
-    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    let uri = format!("/api/v1/server/tasks/{}", task["id"].as_str().unwrap());
     let r = send(&s, "bob", "GET", &uri, None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }

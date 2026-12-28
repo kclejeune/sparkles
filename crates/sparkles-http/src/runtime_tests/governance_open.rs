@@ -57,7 +57,7 @@ async fn an_open_server_governs_no_branch() {
     let (code, j) = call(
         &app,
         "PUT",
-        "/$/vocabularies/ds/onto",
+        "/api/v1/datasets/ds/vocabularies/onto",
         json!({ "branch": "main", "approvers": ["local"] }),
     )
     .await;
@@ -65,15 +65,27 @@ async fn an_open_server_governs_no_branch() {
     assert_eq!(j["code"], "governance-needs-auth");
     assert!(!st.get("ds").unwrap().store.change_requests("main").unwrap());
     // the routes still read
-    let (code, j) = call(&app, "GET", "/$/vocabularies/ds", J::Null).await;
+    let (code, j) = call(&app, "GET", "/api/v1/datasets/ds/vocabularies", J::Null).await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["vocabularies"], json!([]));
     let (code, j) = call(&app, "GET", "/api/v1/datasets/ds/change-requests", J::Null).await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["changeRequests"], json!([]));
     // plain merges into the protected branch work as before
-    let (code, j) = call(&app, "POST", "/$/branches/ds", json!({ "name": "dev" })).await;
+    let (code, j) = call(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     assert!(code.is_success(), "{code} {j}");
-    let (code, j) = call(&app, "POST", "/$/merge/ds", json!({ "source": "dev" })).await;
+    let (code, j) = call(
+        &app,
+        "POST",
+        "/api/v1/datasets/ds/merge",
+        json!({ "source": "dev" }),
+    )
+    .await;
     assert!(code.is_success(), "{code} {j}");
 }

@@ -60,7 +60,7 @@ async fn stored_mappings_are_versioned_and_run() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/people?description=People",
+            "/api/v1/datasets/ds/mappings/people?description=People",
             Some("text/plain"),
             YARRRML,
         ),
@@ -71,7 +71,7 @@ async fn stored_mappings_are_versioned_and_run() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/people",
+            "/api/v1/datasets/ds/mappings/people",
             Some("application/yaml"),
             "mappings: [nope",
         ),
@@ -82,7 +82,7 @@ async fn stored_mappings_are_versioned_and_run() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/people?description=People",
+            "/api/v1/datasets/ds/mappings/people?description=People",
             Some("application/yaml"),
             YARRRML,
         ),
@@ -102,7 +102,7 @@ async fn stored_mappings_are_versioned_and_run() {
     // a stale If-Match is refused
     let mut put = req(
         "PUT",
-        "/$/mappings/ds/people",
+        "/api/v1/datasets/ds/mappings/people",
         Some("application/yaml"),
         ONE_TABLE,
     );
@@ -113,19 +113,27 @@ async fn stored_mappings_are_versioned_and_run() {
         StatusCode::PRECONDITION_FAILED
     );
 
-    let r = send(&s.app, req("GET", "/$/mappings/ds", None, "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/mappings", None, "")).await;
     let j = r.json();
     assert_eq!(j["mappings"][0]["name"], "people");
     assert!(j["mappings"][0].get("text").is_none());
-    let r = send(&s.app, req("GET", "/$/mappings/ds/people", None, "")).await;
+    let r = send(
+        &s.app,
+        req("GET", "/api/v1/datasets/ds/mappings/people", None, ""),
+    )
+    .await;
     assert_eq!(r.json()["text"], YARRRML);
-    let mut get = req("GET", "/$/mappings/ds/people", None, "");
+    let mut get = req("GET", "/api/v1/datasets/ds/mappings/people", None, "");
     get.headers_mut()
         .insert(header::ACCEPT, "application/yaml".parse().unwrap());
     assert_eq!(send(&s.app, get).await.text(), YARRRML);
 
     // a run without its files names the one it misses
-    let r = send(&s.app, req("POST", "/ds/mappings/people/run", None, "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/mappings/people/run", None, ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert_eq!(r.json()["code"], "mapping-source-missing");
     // a dry run commits nothing
@@ -135,18 +143,29 @@ async fn stored_mappings_are_versioned_and_run() {
     ];
     let r = send(
         &s.app,
-        multipart("/ds/mappings/people/run?dryRun=true", &parts),
+        multipart(
+            "/api/v1/datasets/ds/mappings/people/run?dryRun=true",
+            &parts,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(count_graph(&s.app, "http://ex.org/g").await, 0);
-    let r = send(&s.app, multipart("/ds/mappings/people/run", &parts)).await;
+    let r = send(
+        &s.app,
+        multipart("/api/v1/datasets/ds/mappings/people/run", &parts),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["quads"], 6);
     assert_eq!(j["version"], 1);
     assert_eq!(count_graph(&s.app, "http://ex.org/g").await, 6);
-    let r = send(&s.app, req("GET", "/$/mappings/ds/people", None, "")).await;
+    let r = send(
+        &s.app,
+        req("GET", "/api/v1/datasets/ds/mappings/people", None, ""),
+    )
+    .await;
     assert_eq!(r.json()["lastRun"]["quads"], 6);
     assert_eq!(r.json()["lastRun"]["mode"], "add");
 
@@ -158,7 +177,10 @@ async fn stored_mappings_are_versioned_and_run() {
     ];
     let r = send(
         &s.app,
-        multipart("/ds/mappings/people/run?mode=replace", &fewer),
+        multipart(
+            "/api/v1/datasets/ds/mappings/people/run?mode=replace",
+            &fewer,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -170,7 +192,11 @@ async fn stored_mappings_are_versioned_and_run() {
         ("file", Some("cities.csv"), CITIES),
         ("file", Some("other.ttl"), "<http://e/s> <http://e/p> 1 ."),
     ];
-    let r = send(&s.app, multipart("/ds/mappings/people/run", &extra)).await;
+    let r = send(
+        &s.app,
+        multipart("/api/v1/datasets/ds/mappings/people/run", &extra),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert!(r.text().contains("other.ttl"), "{}", r.text());
 
@@ -183,7 +209,7 @@ async fn stored_mappings_are_versioned_and_run() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/tg",
+            "/api/v1/datasets/ds/mappings/tg",
             Some("application/yaml"),
             &templated,
         ),
@@ -193,7 +219,7 @@ async fn stored_mappings_are_versioned_and_run() {
     let r = send(
         &s.app,
         multipart(
-            "/ds/mappings/tg/run?mode=replace",
+            "/api/v1/datasets/ds/mappings/tg/run?mode=replace",
             &[("file", Some("people.csv"), PEOPLE)],
         ),
     )
@@ -202,13 +228,26 @@ async fn stored_mappings_are_versioned_and_run() {
 
     let r = send(
         &s.app,
-        req("GET", "/$/mappings/ds/people/versions", None, ""),
+        req(
+            "GET",
+            "/api/v1/datasets/ds/mappings/people/versions",
+            None,
+            "",
+        ),
     )
     .await;
     assert_eq!(r.json()["versions"].as_array().unwrap().len(), 1);
-    let r = send(&s.app, req("DELETE", "/$/mappings/ds/people", None, "")).await;
+    let r = send(
+        &s.app,
+        req("DELETE", "/api/v1/datasets/ds/mappings/people", None, ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = send(&s.app, req("GET", "/$/mappings/ds/people", None, "")).await;
+    let r = send(
+        &s.app,
+        req("GET", "/api/v1/datasets/ds/mappings/people", None, ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -254,7 +293,7 @@ async fn uploads_take_rml_and_yarrrml_mappings() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/one",
+            "/api/v1/datasets/ds/mappings/one",
             Some("application/yaml"),
             ONE_TABLE,
         ),
@@ -445,7 +484,7 @@ async fn graph_store_writes_take_csv_bodies() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/one",
+            "/api/v1/datasets/ds/mappings/one",
             Some("application/yaml"),
             ONE_TABLE,
         ),
@@ -495,7 +534,7 @@ async fn graph_store_writes_take_csv_bodies() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/graphs",
+            "/api/v1/datasets/ds/mappings/graphs",
             Some("application/yaml"),
             YARRRML,
         ),
@@ -568,7 +607,12 @@ async fn r2rml_mappings_read_the_servers_connections() {
     // stored before the connection exists: a warning, and a run that fails
     let r = send(
         &s.app,
-        req("PUT", "/$/mappings/ds/shop", Some("text/turtle"), r2rml),
+        req(
+            "PUT",
+            "/api/v1/datasets/ds/mappings/shop",
+            Some("text/turtle"),
+            r2rml,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
@@ -577,7 +621,11 @@ async fn r2rml_mappings_read_the_servers_connections() {
         "{}",
         r.text()
     );
-    let r = send(&s.app, req("POST", "/ds/mappings/shop/run", None, "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/mappings/shop/run", None, ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     // a relative path and a PostgreSQL connection are refused
     let bad =
@@ -605,7 +653,11 @@ async fn r2rml_mappings_read_the_servers_connections() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    let r = send(&s.app, req("POST", "/ds/mappings/shop/run", None, "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/mappings/shop/run", None, ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
         select_rows(
@@ -625,7 +677,7 @@ async fn queued_mapping_returns_a_cancellable_task_and_does_not_publish_on_cance
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/people",
+            "/api/v1/datasets/ds/mappings/people",
             Some("application/yaml"),
             ONE_TABLE,
         ),
@@ -641,18 +693,26 @@ async fn queued_mapping_returns_a_cancellable_task_and_does_not_publish_on_cance
         Ok("released".into())
     });
     let parts = [("file", Some("people.csv"), PEOPLE)];
-    let r = send(&s.app, multipart("/ds/mappings/people/run", &parts)).await;
+    let r = send(
+        &s.app,
+        multipart("/api/v1/datasets/ds/mappings/people/run", &parts),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let task = r.json();
     assert_eq!(task["kind"], "mapping");
     assert_eq!(task["state"], "queued");
-    let path = format!("/$/tasks/{}", task["id"].as_str().unwrap());
-    let r = send(&s.app, req("DELETE", &path, None, "")).await;
+    let path = format!("/api/v1/server/tasks/{}", task["id"].as_str().unwrap());
+    let r = send(&s.app, req("POST", &format!("{path}/cancel"), None, "")).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(r.json()["state"], "cancelled");
     release.send(()).unwrap();
     done.await.unwrap();
-    let r = send(&s.app, req("GET", "/$/mappings/ds/people", None, "")).await;
+    let r = send(
+        &s.app,
+        req("GET", "/api/v1/datasets/ds/mappings/people", None, ""),
+    )
+    .await;
     assert!(r.json()["lastRun"].is_null());
     assert_eq!(
         select_rows(&s.app, "SELECT * { ?s <http://ex.org/name> ?o }").await,
@@ -680,7 +740,7 @@ async fn stored_template_keeps_lookup_nodes_and_scopes_fresh_nodes() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/link",
+            "/api/v1/datasets/ds/mappings/link",
             Some("application/sparql-query"),
             template,
         ),
@@ -692,7 +752,8 @@ async fn stored_template_keeps_lookup_nodes_and_scopes_fresh_nodes() {
         ("file", Some("b.csv"), "id,code\n2,A\n"),
     ];
     for (params, expected) in [("&dryRun=true", 0), ("", 2), ("&mode=replace", 2)] {
-        let url = format!("/ds/mappings/link/run?lookup=true&graph=urn:links{params}");
+        let url =
+            format!("/api/v1/datasets/ds/mappings/link/run?lookup=true&graph=urn:links{params}");
         let r = send(&s.app, multipart(&url, &parts)).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let q = r#"SELECT DISTINCT ?fresh { ?country <urn:code> "A" . GRAPH <urn:links> { ?country <urn:related> ?fresh . ?fresh <urn:value> ?id } }"#;
@@ -752,7 +813,7 @@ async fn graph_store_tables_with_lookup_keep_stored_nodes() {
         &s.app,
         req(
             "PUT",
-            "/$/mappings/ds/link",
+            "/api/v1/datasets/ds/mappings/link",
             Some("application/sparql-query"),
             template,
         ),
@@ -794,7 +855,11 @@ async fn graph_store_delete_with_lookup_finds_stored_nodes_in_triple_terms() {
             <urn:fresh> <<( ?c <urn:near> _:n )>> .
     } WHERE { ?c <urn:code> ?code }";
     let kind = Some("application/sparql-query");
-    let r = send(&s.app, req("PUT", "/$/mappings/ds/terms", kind, template)).await;
+    let r = send(
+        &s.app,
+        req("PUT", "/api/v1/datasets/ds/mappings/terms", kind, template),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let url = "/ds/data?graph=urn:links&mapping=terms&lookup=true";
     let body = "id,code\n1,A\n";
@@ -824,12 +889,16 @@ async fn cancelling_a_mapping_run_stops_the_templates_running_query() {
     let template = "CONSTRUCT { <urn:result> <urn:pairs> ?n ; <urn:of> ?id } WHERE {
         { SELECT (COUNT(*) AS ?n) WHERE { ?x <urn:next>* ?y } } }";
     let kind = Some("application/sparql-query");
-    let r = send(&s.app, req("PUT", "/$/mappings/ds/pairs", kind, template)).await;
+    let r = send(
+        &s.app,
+        req("PUT", "/api/v1/datasets/ds/mappings/pairs", kind, template),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let parts = [("file", Some("a.csv"), "id\n1\n")];
     let run = send(
         &s.app,
-        multipart("/ds/mappings/pairs/run?lookup=true", &parts),
+        multipart("/api/v1/datasets/ds/mappings/pairs/run?lookup=true", &parts),
     );
     tokio::pin!(run);
     let running = async {
@@ -855,7 +924,16 @@ async fn cancelling_a_mapping_run_stops_the_templates_running_query() {
             panic!("no running mapping task: {:?}", s.state.tasks.lock())
         }),
     };
-    let r = send(&s.app, req("DELETE", &format!("/$/tasks/{id}"), None, "")).await;
+    let r = send(
+        &s.app,
+        req(
+            "POST",
+            &format!("/api/v1/server/tasks/{id}/cancel"),
+            None,
+            "",
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let cancelled = Instant::now();
     let r = tokio::time::timeout(limit, run)
@@ -877,7 +955,7 @@ async fn deleting_the_branch_during_a_conversion_refuses_the_run() {
         ("people", "application/yaml", ONE_TABLE),
         ("link", "application/sparql-query", LINK_COUNTRY),
     ] {
-        let url = format!("/$/mappings/ds/{name}");
+        let url = format!("/api/v1/datasets/ds/mappings/{name}");
         let r = send(&s.app, req("PUT", &url, Some(kind), text)).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     }
@@ -896,7 +974,11 @@ async fn deleting_the_branch_during_a_conversion_refuses_the_run() {
             Box::new(move || store.store.delete_branch("dev", true).unwrap()),
         ));
         let parts = [("file", Some(file), body)];
-        let r = send(&s.app, multipart(&format!("/ds/mappings/{run}"), &parts)).await;
+        let r = send(
+            &s.app,
+            multipart(&format!("/api/v1/datasets/ds/mappings/{run}"), &parts),
+        )
+        .await;
         assert_eq!(
             r.status,
             StatusCode::PRECONDITION_FAILED,

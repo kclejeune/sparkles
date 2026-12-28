@@ -414,7 +414,7 @@ fn permission(route: &str, need: Option<RouteNeed>, default_server_admin: &'stat
 }
 
 /// The security requirements of an operation with this need.
-fn security(need: Option<RouteNeed>, method: &Method) -> J {
+pub fn security(need: Option<RouteNeed>, method: &Method) -> J {
     let unsafe_method = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     let session = if unsafe_method {
         json!({ "sessionCookie": [], "csrfToken": [] })
@@ -1017,7 +1017,7 @@ fn security_schemes() -> J {
         },
         "apiToken": {
             "type": "http", "scheme": "bearer", "bearerFormat": "spk_…",
-            "description": "An API token minted at `/$/auth/tokens`, or a static token of the configuration.",
+            "description": "An API token minted at `/api/v1/auth/tokens`, or a static token of the configuration.",
         },
         "oidcAccessToken": {
             "type": "http", "scheme": "bearer", "bearerFormat": "JWT",
@@ -1025,11 +1025,11 @@ fn security_schemes() -> J {
         },
         "sessionCookie": {
             "type": "apiKey", "in": "cookie", "name": "sparkles_session",
-            "description": "The web UI's session, set by `/$/auth/login` or the OIDC callback. Over https the cookie is `__Host-sparkles_session`.",
+            "description": "The web UI's session, set by `/api/v1/auth/login` or the OIDC callback. Over https the cookie is `__Host-sparkles_session`.",
         },
         "csrfToken": {
             "type": "apiKey", "in": "header", "name": "X-Sparkles-CSRF",
-            "description": "The `csrfToken` of `/$/whoami`. Session, proxy and certificate principals send it on unsafe requests.",
+            "description": "The `csrfToken` of `/api/v1/auth/me`. Session, proxy and certificate principals send it on unsafe requests.",
         },
         "cloudflareAccess": {
             "type": "apiKey", "in": "header", "name": "Cf-Access-Jwt-Assertion",

@@ -175,9 +175,19 @@ fn classifies_routes() {
     let c = |route: Option<&str>, m: Method, uri: &str| {
         classify(route, &m, &uri.parse().unwrap(), &HeaderMap::new())
     };
-    assert_eq!(c(None, Method::POST, "/$/auth/login"), Some(Class::Auth));
+    assert_eq!(
+        c(None, Method::POST, "/api/v1/auth/login"),
+        Some(Class::Auth)
+    );
     assert_eq!(c(Some("/$/ping"), Method::GET, "/$/ping"), None);
-    assert_eq!(c(Some("/$/ready/{ds}"), Method::GET, "/$/ready/ds"), None);
+    assert_eq!(
+        c(
+            Some("/api/v1/datasets/{ds}/ready"),
+            Method::GET,
+            "/api/v1/datasets/ds/ready"
+        ),
+        None
+    );
     assert_eq!(c(Some("/$/metrics"), Method::GET, "/$/metrics"), None);
     assert_eq!(c(Some("/mcp"), Method::POST, "/mcp"), None);
     for path in ["/ld", "/ld/doc", "/ld/search"] {
@@ -209,17 +219,17 @@ fn classifies_routes() {
     );
     assert_eq!(
         c(
-            Some("/{ds}/mappings/{name}/run"),
+            Some("/api/v1/datasets/{ds}/mappings/{name}/run"),
             Method::POST,
-            "/ds/mappings/m/run"
+            "/api/v1/datasets/ds/mappings/m/run"
         ),
         Some(Class::Update)
     );
     assert_eq!(
         c(
-            Some("/$/mappings/{ds}/{name}"),
+            Some("/api/v1/datasets/{ds}/mappings/{name}"),
             Method::PUT,
-            "/$/mappings/ds/m"
+            "/api/v1/datasets/ds/mappings/m"
         ),
         Some(Class::Admin)
     );
@@ -233,12 +243,20 @@ fn classifies_routes() {
     );
     assert_eq!(c(Some("/{ds}"), Method::POST, "/ds"), Some(Class::Update));
     assert_eq!(
-        c(Some("/$/schema/{ds}"), Method::GET, "/$/schema/ds"),
+        c(
+            Some("/api/v1/datasets/{ds}/schema"),
+            Method::GET,
+            "/api/v1/datasets/ds/schema"
+        ),
         Some(Class::Query)
     );
     assert_eq!(c(Some("/$/datasets"), Method::GET, "/$/datasets"), None);
     assert_eq!(
-        c(Some("/$/format"), Method::POST, "/$/format"),
+        c(
+            Some("/api/v1/tools/format"),
+            Method::POST,
+            "/api/v1/tools/format"
+        ),
         Some(Class::Query)
     );
     assert_eq!(
@@ -415,11 +433,11 @@ async fn over_the_rate_answers_429_with_retry_after() {
 #[tokio::test]
 async fn classes_and_clients_have_separate_buckets() {
     let s = server(&["auth=1/min", "query=1/min"], &[]);
-    // auth: no auth routes exist yet, but the class applies to every /$/auth/ path
-    let r = s.call("POST", "/$/auth/login", "192.0.2.1", &[]).await;
+    // auth: no auth routes exist yet, but the class applies to every /api/v1/auth/ path
+    let r = s.call("POST", "/api/v1/auth/login", "192.0.2.1", &[]).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(hdr(&r, "ratelimit-policy"), "\"auth\";q=1;w=60");
-    let r = s.call("POST", "/$/auth/login", "192.0.2.1", &[]).await;
+    let r = s.call("POST", "/api/v1/auth/login", "192.0.2.1", &[]).await;
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(body_json(r).await["limitClass"], "auth");
     // the same client still has its query budget
@@ -430,7 +448,7 @@ async fn classes_and_clients_have_separate_buckets() {
     );
     // another client has its own buckets
     assert_eq!(s.get(Q, "192.0.2.2").await.status(), StatusCode::OK);
-    let r = s.call("POST", "/$/auth/login", "192.0.2.2", &[]).await;
+    let r = s.call("POST", "/api/v1/auth/login", "192.0.2.2", &[]).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     // updates are not limited: no update class configured
     for _ in 0..3 {
@@ -461,8 +479,8 @@ async fn health_endpoints_are_never_limited() {
     for _ in 0..5 {
         for uri in [
             "/$/ping",
-            "/$/ready",
-            "/$/ready/ds",
+            "/api/v1/server/ready",
+            "/api/v1/datasets/ds/ready",
             "/$/metrics",
             "/$/server",
         ] {
@@ -608,7 +626,7 @@ async fn limited_requests_are_counted() {
 
 #[tokio::test]
 async fn failed_auth_costs_more() {
-    // no auth routes yet: every /$/auth/ request answers 404, so weight 404s through a
+    // no auth routes yet: every /api/v1/auth/ request answers 404, so weight 404s through a
     // stub that answers 401
     let mut cfg = Config::default();
     cfg.apply_flag("auth=3/min,failure-cost=3").unwrap();
@@ -619,14 +637,14 @@ async fn failed_auth_costs_more() {
     );
     let app = Router::new()
         .route(
-            "/$/auth/login",
+            "/api/v1/auth/login",
             axum::routing::post(|| async { StatusCode::UNAUTHORIZED }),
         )
         .layer(axum::middleware::from_fn_with_state(rl, limit));
     let call = || async {
         app.clone()
             .oneshot(
-                HttpRequest::post("/$/auth/login")
+                HttpRequest::post("/api/v1/auth/login")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1170,20 +1188,23 @@ async fn reload_keeps_debts_and_counts_requests_in_flight() {
 #[tokio::test]
 async fn a_query_diff_counts_twice_against_the_query_class() {
     let (rl, _) = limiter(&["query=1/min,burst=4"]);
-    assert_eq!(weight("/{ds}/sparql/diff"), 2);
+    assert_eq!(weight("/api/v1/datasets/{ds}/sparql/diff"), 2);
     assert_eq!(weight("/{ds}/sparql"), 1);
     assert_eq!(
         classify(
-            Some("/{ds}/sparql/diff"),
+            Some("/api/v1/datasets/{ds}/sparql/diff"),
             &Method::POST,
-            &"/ds/sparql/diff".parse().unwrap(),
+            &"/api/v1/datasets/ds/sparql/diff".parse().unwrap(),
             &HeaderMap::new()
         ),
         Some(Class::Query)
     );
     let app = Router::new()
         .route("/{ds}/sparql", axum::routing::post(|| async { "ok" }))
-        .route("/{ds}/sparql/diff", axum::routing::post(|| async { "ok" }))
+        .route(
+            "/api/v1/datasets/{ds}/sparql/diff",
+            axum::routing::post(|| async { "ok" }),
+        )
         .layer(axum::middleware::from_fn_with_state(rl, limit));
     let call = |path: &'static str| {
         let app = app.clone();
@@ -1195,8 +1216,14 @@ async fn a_query_diff_counts_twice_against_the_query_class() {
         }
     };
     // two diffs use the burst of four, and one more request of the class is over it
-    assert_eq!(call("/ds/sparql/diff").await, StatusCode::OK);
-    assert_eq!(call("/ds/sparql/diff").await, StatusCode::OK);
+    assert_eq!(
+        call("/api/v1/datasets/ds/sparql/diff").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call("/api/v1/datasets/ds/sparql/diff").await,
+        StatusCode::OK
+    );
     assert_eq!(call("/ds/sparql").await, StatusCode::TOO_MANY_REQUESTS);
 }
 
@@ -1204,9 +1231,9 @@ async fn a_query_diff_counts_twice_against_the_query_class() {
 async fn the_timeline_is_query_work() {
     assert_eq!(
         classify(
-            Some("/$/commits/{ds}/timeline"),
+            Some("/api/v1/datasets/{ds}/commits/timeline"),
             &Method::GET,
-            &"/$/commits/ds/timeline".parse().unwrap(),
+            &"/api/v1/datasets/ds/commits/timeline".parse().unwrap(),
             &HeaderMap::new()
         ),
         Some(Class::Query)
@@ -1214,14 +1241,14 @@ async fn the_timeline_is_query_work() {
     let (rl, _) = limiter(&["query=1/min,burst=1"]);
     let app = Router::new()
         .route(
-            "/$/commits/{ds}/timeline",
+            "/api/v1/datasets/{ds}/commits/timeline",
             axum::routing::get(|| async { "ok" }),
         )
         .layer(axum::middleware::from_fn_with_state(rl, limit));
     let call = || {
         let app = app.clone();
         async move {
-            let mut req = HttpRequest::get("/$/commits/ds/timeline")
+            let mut req = HttpRequest::get("/api/v1/datasets/ds/commits/timeline")
                 .body(Body::empty())
                 .unwrap();
             let addr: SocketAddr = "192.0.2.1:1".parse().unwrap();

@@ -1,4 +1,4 @@
-//! `list_changes`: the history query of `GET /{ds}/history` (F06 §11) as a tool. It
+//! `list_changes`: the history query of `GET /api/v1/datasets/{ds}/changes` (F06 §11) as a tool. It
 //! lists the recorded changes of a range of commits, each an addition or removal of a
 //! quad with its commit, time, kind, author and message, filtered by subject,
 //! predicate, object, graph and kind of change. It reads the change log, which reaches

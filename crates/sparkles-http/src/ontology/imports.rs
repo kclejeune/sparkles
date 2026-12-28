@@ -1,7 +1,7 @@
 //! The import map and the import actions of spec U12's import resolution:
-//! `GET` and `PATCH /$/ontology/{ds}/imports` read and change the dataset's import map,
-//! `POST /$/ontology/{ds}/imports/catalog` loads an OASIS XML catalog with its files, and
-//! `POST /$/ontology/{ds}/imports/fetch` fetches an import into a graph through the
+//! `GET` and `PATCH /api/v1/datasets/{ds}/ontology/imports` read and change the dataset's import map,
+//! `POST /api/v1/datasets/{ds}/ontology/imports/catalog` loads an OASIS XML catalog with its files, and
+//! `POST /api/v1/datasets/{ds}/ontology/imports/fetch` fetches an import into a graph through the
 //! outbound policy.
 //!
 //! The map is kept in the main dataset's `ontology-imports.json`, so every branch shares
@@ -301,7 +301,7 @@ fn viewer(
     (admin, visible)
 }
 
-/// `GET /$/ontology/{ds}/imports`: the import map with its revision as the entity tag.
+/// `GET /api/v1/datasets/{ds}/ontology/imports`: the import map with its revision as the entity tag.
 pub(crate) async fn get_map(
     State(st): St,
     Path(name): Path<String>,
@@ -357,7 +357,7 @@ fn check_revision(headers: &HeaderMap, m: &MapFile) -> ApiResult<()> {
     }
 }
 
-/// `PATCH /$/ontology/{ds}/imports`: `{"set": {iri: graph | entry}, "remove": [iri]}` with
+/// `PATCH /api/v1/datasets/{ds}/ontology/imports`: `{"set": {iri: graph | entry}, "remove": [iri]}` with
 /// `admin` and an `If-Match` that names the map's revision. A graph given as a string
 /// makes a manual entry; an entry object is kept as it is given.
 pub(crate) async fn patch_map(
@@ -369,7 +369,7 @@ pub(crate) async fn patch_map(
     bytes: axum::body::Bytes,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     check_map_admin(&p, &ds)?;
@@ -898,7 +898,7 @@ fn map_failed(e: anyhow::Error, receipt: &sparkles::commit::Receipt, entries: Ve
     )
 }
 
-/// `POST /$/ontology/{ds}/imports/catalog`: load an OASIS XML catalog and its files.
+/// `POST /api/v1/datasets/{ds}/ontology/imports/catalog`: load an OASIS XML catalog and its files.
 pub(crate) async fn catalog(
     State(st): St,
     Path(name): Path<String>,
@@ -908,7 +908,7 @@ pub(crate) async fn catalog(
     request: axum::extract::Request,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     check_map_admin(&p, &ds)?;
@@ -1447,7 +1447,7 @@ pub(crate) fn fetch_for_read(
     Ok(out)
 }
 
-/// `POST /$/ontology/{ds}/imports/fetch`: `{"iri", "location"?, "graph"?}`. Fetch the
+/// `POST /api/v1/datasets/{ds}/ontology/imports/fetch`: `{"iri", "location"?, "graph"?}`. Fetch the
 /// import's document through the outbound policy into its graph, and record the entry.
 pub(crate) async fn fetch(
     State(st): St,
@@ -1458,7 +1458,7 @@ pub(crate) async fn fetch(
     bytes: axum::body::Bytes,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     check_map_admin(&p, &ds)?;

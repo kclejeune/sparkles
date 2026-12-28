@@ -43,7 +43,7 @@ impl Server {
             port,
         };
         let t0 = Instant::now();
-        while s.call("GET", "/$/ready", None).0 != 200 {
+        while s.call("GET", "/api/v1/server/ready", None).0 != 200 {
             assert!(
                 t0.elapsed() < Duration::from_secs(30),
                 "server did not start"
@@ -54,8 +54,13 @@ impl Server {
     }
 
     fn call(&self, method: &str, path: &str, body: Option<J>) -> (u16, J) {
+        let (status, bytes) = self.raw(method, path, body);
+        (status, serde_json::from_str(&bytes).unwrap_or(J::Null))
+    }
+
+    fn raw(&self, method: &str, path: &str, body: Option<J>) -> (u16, String) {
         let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", self.port)) else {
-            return (0, J::Null);
+            return (0, String::new());
         };
         // a server that accepts and never answers fails the test instead of hanging it
         let _ = c.set_read_timeout(Some(Duration::from_secs(60)));
@@ -68,17 +73,17 @@ impl Server {
         );
         let mut buf = String::new();
         if c.read_to_string(&mut buf).is_err() {
-            return (0, J::Null);
+            return (0, String::new());
         }
         let Some((head, body)) = buf.split_once("\r\n\r\n") else {
-            return (0, J::Null);
+            return (0, String::new());
         };
         let status = head
             .split(' ')
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        (status, serde_json::from_str(body).unwrap_or(J::Null))
+        (status, body.to_owned())
     }
 
     #[cfg(unix)]
@@ -94,6 +99,46 @@ fn eventually(f: impl Fn() -> bool) {
     while !f() {
         assert!(t0.elapsed() < Duration::from_secs(10), "timed out");
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn config_lock_and_served_openapi_follow_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(
+        &dir.path().join("data"),
+        &["--lock-config"],
+        &dir.path().join("server.log"),
+    );
+    let (status, info) = s.call("GET", "/api/v1/server", None);
+    assert_eq!(status, 200);
+    assert_eq!(info["readOnly"], false);
+    let config = &info["capabilities"]["config"];
+    assert_eq!(config["lockConfig"], true);
+    assert_eq!(config["locked"], info["locked"]);
+    let (status, refusal) = s.call("PATCH", "/api/v1/server/settings/models", Some(json!({})));
+    assert_eq!(status, 409, "{refusal}");
+    assert_eq!(refusal["code"], "locked-by-config");
+    assert_eq!(refusal["scope"], "models");
+    assert_eq!(
+        config["serverSettings"]["models"]["methods"]["PATCH"]["reason"]["code"],
+        refusal["code"]
+    );
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/openapi.json");
+    let mut expected: J = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(expected["info"]["version"], "0.0.0");
+    expected["info"]["version"] = json!(env!("CARGO_PKG_VERSION"));
+    for (format, rendered) in [
+        ("json", sparkles_runtime::openapi::to_json(&expected)),
+        ("yaml", sparkles_runtime::openapi::to_yaml(&expected)),
+    ] {
+        let (status, payload) = s.raw("GET", &format!("/api/v1/openapi.{format}"), None);
+        assert_eq!(status, 200);
+        assert!(
+            payload == rendered,
+            "served OpenAPI {format} differs from the published contract"
+        );
     }
 }
 
@@ -203,7 +248,11 @@ fn server_settings_restart_reload_and_log() {
     ];
     let bearer = || seen.lock().unwrap().last().cloned().unwrap_or_default();
     let test = |s: &Server| {
-        let (st, v) = s.call("POST", "/$/models/gw/test", Some(json!({ "model": "m" })));
+        let (st, v) = s.call(
+            "POST",
+            "/api/v1/server/models/gw/test",
+            Some(json!({ "model": "m" })),
+        );
         assert_eq!(st, 200, "{v}");
         assert_eq!(v["ok"], true, "{v}");
     };
@@ -214,20 +263,24 @@ fn server_settings_restart_reload_and_log() {
     // A13: the locked endpoint, then a role list and a budget
     let (st, v) = s.call(
         "PATCH",
-        "/$/server/settings/models",
+        "/api/v1/server/settings/models",
         Some(json!({ "providers": { "gw": { "endpoint": "http://127.0.0.1:1/v1" } } })),
     );
     assert_eq!(st, 409, "{v}");
     let (st, v) = s.call(
         "PATCH",
-        "/$/server/settings/models",
+        "/api/v1/server/settings/models",
         Some(json!({
             "providers": { "gw": { "budget": { "tokensPerDay": 100000 } } },
             "roles": { "summarize": [{ "provider": "gw", "model": "m" }] }
         })),
     );
     assert_eq!(st, 200, "{v}");
-    let (st, _) = s.call("PUT", "/$/server/secrets/gw", Some(json!({ "value": KEY })));
+    let (st, _) = s.call(
+        "PUT",
+        "/api/v1/server/secrets/gw",
+        Some(json!({ "value": KEY })),
+    );
     assert_eq!(st, 204);
     test(&s);
     assert_eq!(bearer(), format!("Bearer {KEY}"));
@@ -248,7 +301,7 @@ fn server_settings_restart_reload_and_log() {
 
     // a restart keeps the runtime layer and the key
     let s = Server::start(&data, &args, &log);
-    let (_, v) = s.call("GET", "/$/models", None);
+    let (_, v) = s.call("GET", "/api/v1/server/models", None);
     assert_eq!(v["roles"]["summarize"][0]["provider"], "gw", "{v}");
     assert_eq!(v["providers"][0]["apiKey"]["source"], "runtime", "{v}");
     test(&s);
@@ -259,12 +312,12 @@ fn server_settings_restart_reload_and_log() {
         std::fs::write(&cfg, models(mock_port, true).to_string()).unwrap();
         s.hup();
         eventually(|| {
-            let (_, v) = s.call("GET", "/$/models", None);
+            let (_, v) = s.call("GET", "/api/v1/server/models", None);
             v["providers"]
                 .as_array()
                 .is_some_and(|p| p.iter().any(|p| p["name"] == "second"))
         });
-        let (_, v) = s.call("GET", "/$/server/settings/models", None);
+        let (_, v) = s.call("GET", "/api/v1/server/settings/models", None);
         assert_eq!(
             v["effective"]["roles"]["summarize"][0]["provider"], "gw",
             "{v}"
@@ -273,11 +326,11 @@ fn server_settings_restart_reload_and_log() {
         assert_eq!(v["sources"]["providers.gw.endpoint"], "locked", "{v}");
     }
     // DELETE brings back the declared file
-    let (st, _) = s.call("DELETE", "/$/server/secrets/gw", None);
+    let (st, _) = s.call("DELETE", "/api/v1/server/secrets/gw", None);
     assert_eq!(st, 204);
     test(&s);
     assert_eq!(bearer(), format!("Bearer {DECLARED_KEY}"));
-    let (_, v) = s.call("GET", "/$/server/secrets", None);
+    let (_, v) = s.call("GET", "/api/v1/server/secrets", None);
     assert_eq!(v["secrets"][0]["source"], "declared", "{v}");
     drop(s);
 
@@ -535,7 +588,11 @@ fn global_settings_and_secrets_commands() {
         "{}",
         o.stdout
     );
-    let (st, v) = s.call("POST", "/$/models/gw/test", Some(json!({ "model": "m" })));
+    let (st, v) = s.call(
+        "POST",
+        "/api/v1/server/models/gw/test",
+        Some(json!({ "model": "m" })),
+    );
     assert_eq!(st, 200, "{v}");
     assert_eq!(
         seen.lock().unwrap().last().cloned().unwrap_or_default(),
@@ -572,7 +629,7 @@ fn global_settings_and_secrets_commands() {
         "{}",
         o.stdout
     );
-    let (_, v) = s.call("GET", "/$/server/secrets", None);
+    let (_, v) = s.call("GET", "/api/v1/server/secrets", None);
     assert_eq!(v["secrets"][0]["source"], "declared", "{v}");
     drop(s);
 
@@ -608,7 +665,7 @@ fn provider_presets_and_insecure_warning() {
     );
     let run = |args: &[&str]| cli(&s, &home, args, "");
     let provider = |name: &str| {
-        let (_, v) = s.call("GET", "/$/server/settings/models", None);
+        let (_, v) = s.call("GET", "/api/v1/server/settings/models", None);
         v["effective"]["providers"][name].clone()
     };
 
@@ -720,7 +777,7 @@ fn provider_presets_and_insecure_warning() {
         "models.providers.oai.tls.insecureSkipVerify=true",
     ])
     .ok();
-    let (_, v) = s.call("GET", "/$/models", None);
+    let (_, v) = s.call("GET", "/api/v1/server/models", None);
     let oai = v["providers"]
         .as_array()
         .unwrap()
@@ -756,7 +813,11 @@ fn secrets_key_none_and_unseal() {
     ];
     let gw = data.join("secrets/gw");
     let test = |s: &Server| {
-        let (st, v) = s.call("POST", "/$/models/gw/test", Some(json!({ "model": "m" })));
+        let (st, v) = s.call(
+            "POST",
+            "/api/v1/server/models/gw/test",
+            Some(json!({ "model": "m" })),
+        );
         assert_eq!(st, 200, "{v}");
         assert_eq!(
             seen.lock().unwrap().last().cloned().unwrap_or_default(),
@@ -768,9 +829,13 @@ fn secrets_key_none_and_unseal() {
     let mut none = args.to_vec();
     none.extend(["--secrets-key", "none"]);
     let s = Server::start(&data, &none, &log);
-    let (st, _) = s.call("PUT", "/$/server/secrets/gw", Some(json!({ "value": KEY })));
+    let (st, _) = s.call(
+        "PUT",
+        "/api/v1/server/secrets/gw",
+        Some(json!({ "value": KEY })),
+    );
     assert_eq!(st, 204);
-    let (_, v) = s.call("GET", "/$/server/secrets", None);
+    let (_, v) = s.call("GET", "/api/v1/server/secrets", None);
     assert_eq!(v["storage"], "plaintext", "{v}");
     assert_eq!(std::fs::read_to_string(&gw).unwrap(), KEY);
     assert!(!data.join("secrets.key").exists());
@@ -900,7 +965,7 @@ fn online_ring_rotation_and_recovery_kit() {
     };
     ring(json!([a]));
     let server = Server::start(&data, &["--secrets-key", &source, "--watch-config"], &log);
-    let status = || server.call("GET", "/$/server/secrets", None).1;
+    let status = || server.call("GET", "/api/v1/server/secrets", None).1;
     let wait = |field: &str, expected: J| {
         let start = Instant::now();
         loop {
@@ -912,7 +977,7 @@ fn online_ring_rotation_and_recovery_kit() {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    let uri = "/$/server/secrets/rotate";
+    let uri = "/api/v1/server/secrets/rotate";
     assert_eq!(server.call("PUT", uri, Some(json!({"value":KEY}))).0, 204);
     let first = status()["activeKeyId"].clone();
     let secret = data.join("secrets/rotate");
@@ -990,12 +1055,16 @@ fn generated_recovery_kit_is_private_exclusive_and_online() {
         .unwrap();
     let s = Server::start(&data, &[], &log);
     assert_eq!(
-        s.call("PUT", "/$/server/secrets/gw", Some(json!({"value":KEY})))
-            .0,
+        s.call(
+            "PUT",
+            "/api/v1/server/secrets/gw",
+            Some(json!({"value":KEY}))
+        )
+        .0,
         204
     );
     let key = std::fs::read_to_string(data.join("secrets.key")).unwrap();
-    let status = s.call("GET", "/$/server/secrets", None).1;
+    let status = s.call("GET", "/api/v1/server/secrets", None).1;
     assert_eq!(status["recoveryKit"]["recommended"], true);
     assert_eq!(
         status["activeKeyId"],
@@ -1027,7 +1096,7 @@ fn generated_recovery_kit_is_private_exclusive_and_online() {
     assert_eq!(doc["datasets"], json!(["kitdata"]));
     assert!(!kit(&path).status.success());
     assert!(!kit(&data.join("bad")).status.success());
-    assert_eq!(s.call("GET", "/$/ready", None).0, 200);
+    assert_eq!(s.call("GET", "/api/v1/server/ready", None).0, 200);
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("recovery-kit") && !logged.contains(key.trim()));
 }
@@ -1041,7 +1110,7 @@ fn generated_recovery_inventory_can_be_retried_without_another_secret_edit() {
     let blocked = data.join("secrets-recovery.json");
     std::fs::create_dir(&blocked).unwrap();
     let secret = data.join("secrets/gw");
-    let status = || server.call("GET", "/$/server/secrets", None).1;
+    let status = || server.call("GET", "/api/v1/server/secrets", None).1;
     let out = root.path().join("kit");
     let kit = || {
         Command::new(BIN)
@@ -1054,7 +1123,11 @@ fn generated_recovery_inventory_can_be_retried_without_another_secret_edit() {
     };
     assert_eq!(
         server
-            .call("PUT", "/$/server/secrets/gw", Some(json!({"value":KEY})))
+            .call(
+                "PUT",
+                "/api/v1/server/secrets/gw",
+                Some(json!({"value":KEY}))
+            )
             .0,
         204
     );
@@ -1064,7 +1137,7 @@ fn generated_recovery_inventory_can_be_retried_without_another_secret_edit() {
     assert_eq!(failed["recoveryKit"]["recommended"], true);
     assert!(!kit().status.success());
     assert!(!out.exists());
-    let rotate = || server.call("POST", "/$/server/secrets/rotate", None);
+    let rotate = || server.call("POST", "/api/v1/server/secrets/rotate", None);
     assert_eq!(rotate().0, 500);
     std::fs::remove_dir(blocked).unwrap();
     assert_eq!(rotate().1["rotated"], 0);
@@ -1093,7 +1166,7 @@ fn relative_file_source_watches_the_resolved_file() {
         &["--secrets-key", &source, "--watch-config"],
         &root.path().join("server.log"),
     );
-    let active = || server.call("GET", "/$/server/secrets", None).1["activeKeyId"].clone();
+    let active = || server.call("GET", "/api/v1/server/secrets", None).1["activeKeyId"].clone();
     let first = active();
     assert!(first.is_string());
     std::fs::write(&path, "cd".repeat(32)).unwrap();

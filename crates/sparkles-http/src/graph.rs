@@ -1,4 +1,4 @@
-//! Graph overview (spec U06 Phase 2): `POST /$/graph/{ds}/groups` answers with
+//! Graph overview (spec U06 Phase 2): `POST /api/v1/datasets/{ds}/graph/groups` answers with
 //! [`sparkles::overview`], which groups the instances of
 //! a class, or of a group from an earlier answer, by community, by a property's values or
 //! into the members themselves, and counts the edges between the groups, to the sibling
@@ -16,7 +16,7 @@
 //! state. Answers are cached per branch, commit, view and request in a small bounded
 //! cache.
 //!
-//! `POST /$/graph/{ds}/facets` answers with [`sparkles::overview::facets_at`] in the same
+//! `POST /api/v1/datasets/{ds}/graph/facets` answers with [`sparkles::overview::facets_at`] in the same
 //! way, under the same view, budgets and cache.
 //!
 //! Authorization (the route table in `auth/routes.rs`): `read` on `{ds}` through the
@@ -71,7 +71,7 @@ pub(crate) fn rdfs_key(rdfs: Option<&sparkles::sparql::rdfs::RdfsOnRead>) -> Str
     }
 }
 
-/// `POST /$/graph/{ds}/groups`
+/// `POST /api/v1/datasets/{ds}/graph/groups`
 pub(super) async fn groups(
     st: St,
     Path(name): Path<String>,
@@ -147,7 +147,7 @@ pub(super) async fn groups(
     .await
 }
 
-/// `POST /$/graph/{ds}/facets` (spec U11 §3.2): the facet histograms of a class, of a
+/// `POST /api/v1/datasets/{ds}/graph/facets` (spec U11 §3.2): the facet histograms of a class, of a
 /// list of IRIs or of the values of a query's variable, with brushes that filter each
 /// other, from [`sparkles::overview::facets_at`]. It runs as the groups route does, under
 /// the caller's view through the query endpoint, with one deadline, the request's memory

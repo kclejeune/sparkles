@@ -236,7 +236,7 @@ fn live_query_emits_json_lines_before_a_terminal_error() {
     let args = ["query", "--live", "--results", "json", ASK_ABSENT];
     let (o, request) = remote(&f, &args, &response("200 OK", "text/event-stream", events));
     request.unwrap().expect(
-        "GET /fixture/live?query=ASK+%7B+%3Curn%3Aabsent%3E+%3Curn%3Ap%3E+%3Fo+%7D HTTP/1.1",
+        "GET /api/v1/datasets/fixture/live?query=ASK+%7B+%3Curn%3Aabsent%3E+%3Curn%3Ap%3E+%3Fo+%7D HTTP/1.1",
         "text/event-stream",
         "",
     );
@@ -306,7 +306,7 @@ fn remote_map_apply_and_run_share_the_machine_receipt() {
         let (o, request) = remote(&f, &args, &wire);
         if cfg!(feature = "auth") {
             request.unwrap().expect(
-                "POST /fixture/mappings/people/run?mode=add HTTP/1.1",
+                "POST /api/v1/datasets/fixture/mappings/people/run?mode=add HTTP/1.1",
                 "application/json",
                 "",
             );

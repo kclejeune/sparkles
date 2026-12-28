@@ -362,7 +362,7 @@ pub fn forbidden(msg: impl Into<String>) -> ApiError {
 /// endpoint gives it.
 pub fn writable(st: &AppState) -> ApiResult<()> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
     }
     Ok(())
 }

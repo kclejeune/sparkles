@@ -1,7 +1,7 @@
 //! Backup repositories on the server: the registry of repositories and policies
 //! (`<data>/backup/repositories.json`, `policies.json`, and `serve --backup-config`),
 //! the task slots of backup, restore, verify and GC tasks, the HTTP routes
-//! (`/$/repositories`, `/api/v1/datasets/{ds}/backups`, `/$/backup-policies`), the policy scheduler,
+//! (`/api/v1/server/backups/repositories`, `/api/v1/datasets/{ds}/backups`, `/api/v1/server/backups/policies`), the policy scheduler,
 //! in-place restores, startup recovery, metrics, and the `sparkles repo` and
 //! `sparkles backup` subcommands. The repository engine is the `sparkles-backup` crate.
 //!
@@ -13,7 +13,7 @@
 //!   repositories;
 //! * [`ops::create_for_policy`] (the one-backup-per-dataset-and-repository rule and
 //!   a task slot per dataset), [`ops::delete`], [`ops::start_gc`] (the GC task of
-//!   `POST /$/repositories/{repo}/gc`) and [`BackupState::busy_backups`] (what
+//!   `POST /api/v1/server/backups/repositories/{repo}/gc`) and [`BackupState::busy_backups`] (what
 //!   retention must keep).
 
 pub mod config;

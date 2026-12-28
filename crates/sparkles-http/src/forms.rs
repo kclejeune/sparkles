@@ -1,7 +1,7 @@
 //! Editing forms generated from SHACL shapes over HTTP
 //! ([U02](../../../../docs/specs/U02-shape-driven-forms.md)): the form model of a resource
-//! `GET /$/forms/{ds}`, and the check and the save of a form's changes
-//! `POST /$/forms/{ds}/check` and `POST /$/forms/{ds}/save`. The library builds the
+//! `GET /api/v1/datasets/{ds}/forms`, and the check and the save of a form's changes
+//! `POST /api/v1/datasets/{ds}/forms/check` and `POST /api/v1/datasets/{ds}/forms/save`. The library builds the
 //! model and the update (`sparkles::forms`); these handlers read the dataset's `forms`
 //! settings, choose the branch a save goes to, and apply the caller's grants.
 
@@ -93,7 +93,7 @@ fn may_save(st: &AppState, p: &Principal, ds: &str, branch: &str, exists: bool) 
     }
 }
 
-/// `GET /$/forms/{ds}`: the form model of `focus`.
+/// `GET /api/v1/datasets/{ds}/forms`: the form model of `focus`.
 pub(super) async fn model(
     State(st): St,
     Path(name): Path<String>,
@@ -320,7 +320,7 @@ async fn prepare(
     create: bool,
 ) -> ApiResult<Prepared> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let main = st
         .get(name)
@@ -478,7 +478,7 @@ async fn prepare(
     })
 }
 
-/// `POST /$/forms/{ds}/check`: a dry run of the change and the validation of the nodes it
+/// `POST /api/v1/datasets/{ds}/forms/check`: a dry run of the change and the validation of the nodes it
 /// touches against the form's shapes.
 pub(super) async fn check(
     State(st): St,
@@ -530,7 +530,7 @@ pub(super) async fn check(
     .await
 }
 
-/// `POST /$/forms/{ds}/save`: commit the change, or `409 form-conflict` with the fields
+/// `POST /api/v1/datasets/{ds}/forms/save`: commit the change, or `409 form-conflict` with the fields
 /// whose stored values changed since the form loaded them.
 pub(super) async fn save(
     State(st): St,

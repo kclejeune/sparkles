@@ -9,7 +9,7 @@ use axum::Router;
 use axum::extract::{Extension, Path, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::get;
 use serde_json::{Map, Value as J, json};
 use sparkles_runtime::auth::{Level, Principal};
 use sparkles_runtime::state::{AppState, Dataset};
@@ -38,7 +38,36 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/$/validate/langtag",
             get(validate::langtag).post(validate::langtag),
         )
-        .route("/{ds}/{*graph}", any(direct))
+        .route("/api/v1/server/stats", get(stats_all))
+        .route("/api/v1/server/dumps", get(backups_list))
+        .route(
+            "/api/v1/tools/validate/query",
+            get(validate::query).post(validate::query),
+        )
+        .route(
+            "/api/v1/tools/validate/update",
+            get(validate::update).post(validate::update),
+        )
+        .route(
+            "/api/v1/tools/validate/iri",
+            get(validate::iri).post(validate::iri),
+        )
+        .route(
+            "/api/v1/tools/validate/data",
+            get(validate::data).post(validate::data),
+        )
+        .route(
+            "/api/v1/tools/validate/langtag",
+            get(validate::langtag).post(validate::langtag),
+        )
+        .route(
+            "/{ds}/{*graph}",
+            get(direct)
+                .head(direct)
+                .post(direct)
+                .put(direct)
+                .delete(direct),
+        )
         .route("/$/backups/{ds}", axum::routing::post(super::backup))
 }
 
@@ -233,6 +262,31 @@ pub(super) fn normalize_protocol(uri: &mut Uri) -> ApiResult<()> {
     else {
         return Ok(());
     };
+    if let Some((base, raw)) = uri.path().rsplit_once("/settings/")
+        && base.starts_with("/api/v1/datasets/")
+        && raw.contains('%')
+    {
+        let kind = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+        if kind == "history"
+            || sparkles_runtime::http::catalog::CATALOG
+                .dataset_settings
+                .contains_key(kind.as_ref())
+        {
+            let target = format!(
+                "{base}/settings/{kind}{}",
+                uri.query().map(|q| format!("?{q}")).unwrap_or_default()
+            );
+            let mut parts = uri.clone().into_parts();
+            parts.path_and_query = Some(
+                target
+                    .parse()
+                    .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid settings URI"))?,
+            );
+            *uri = Uri::from_parts(parts)
+                .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid settings URI"))?;
+        }
+        return Ok(());
+    }
     if !sparkles_runtime::state::valid_name(
         &percent_encoding::percent_decode_str(dataset).decode_utf8_lossy(),
     ) {
@@ -240,6 +294,10 @@ pub(super) fn normalize_protocol(uri: &mut Uri) -> ApiResult<()> {
     }
     let decoded = percent_encoding::percent_decode_str(suffix).decode_utf8_lossy();
     let canonical = match decoded.trim_end_matches('/') {
+        "shacl" if cfg!(feature = "shacl") => "shacl",
+        _ if native_suffix(&decoded) => {
+            return Err(err(StatusCode::NOT_FOUND, "unknown dataset route"));
+        }
         "query" | "sparql" => "sparql",
         service @ ("" | "get" | "data" | "update" | "upload" | "patch" | "prefixes") => service,
         _ => return Ok(()),

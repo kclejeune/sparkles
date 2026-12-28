@@ -1,4 +1,4 @@
-//! `POST /$/algo/{ds}/export`: a projection as Arrow IPC streams.
+//! `POST /api/v1/datasets/{ds}/algorithms/export`: a projection as Arrow IPC streams.
 use super::*;
 use sparkles::sparql::algoexport::{ExportRequest, ExportTable, MEDIA_TYPE};
 
@@ -43,7 +43,7 @@ fn expected(s: &Server, name: &str, body: &str) -> Vec<u8> {
 }
 
 async fn export(s: &Server, query: &str, body: &str) -> (Resp, axum::http::HeaderMap) {
-    let path = format!("/$/algo/g/export{query}");
+    let path = format!("/api/v1/datasets/g/algorithms/export{query}");
     let (mut r, headers) = send_h(&s.app, json_req("POST", &path, body)).await;
     if r.status == StatusCode::OK {
         let ids = take_ids(&mut r.body);
@@ -86,7 +86,7 @@ async fn a_named_projection_and_invalid_requests() {
         &s.app,
         json_req(
             "PUT",
-            "/$/algo/g/projections/links",
+            "/api/v1/datasets/g/algorithms/projections/links",
             r#"{"predicates": ["http://ex/p"], "direction": "undirected"}"#,
         ),
     )
@@ -107,7 +107,11 @@ async fn a_named_projection_and_invalid_requests() {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query} {body}");
         assert!(r.json()["error"].is_string());
     }
-    let r = send(&s.app, json_req("POST", "/$/algo/none/export", BODY)).await;
+    let r = send(
+        &s.app,
+        json_req("POST", "/api/v1/datasets/none/algorithms/export", BODY),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
@@ -117,7 +121,7 @@ async fn a_branch_is_exported() {
     let main = expected(&s, "g", BODY);
     let r = send(
         &s.app,
-        json_req("POST", "/$/branches/g", r#"{"name": "dev"}"#),
+        json_req("POST", "/api/v1/datasets/g/branches", r#"{"name": "dev"}"#),
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
@@ -228,7 +232,7 @@ async fn an_inherited_commit_is_exported_from_a_branch() {
     insert(&s, "/g/update", "<http://ex/e> <http://ex/p> <http://ex/f>").await;
     let r = send(
         &s.app,
-        json_req("POST", "/$/branches/g", r#"{"name": "dev"}"#),
+        json_req("POST", "/api/v1/datasets/g/branches", r#"{"name": "dev"}"#),
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());

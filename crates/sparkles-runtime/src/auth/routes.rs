@@ -25,494 +25,8 @@ pub enum Need {
     Server(ServerPerm),
 }
 
-/// Every route template of the router with the methods it serves. A router test checks
-/// that each registered template is listed; [`need`] answers `server-admin` for any
-/// template it does not know (fail closed).
-#[doc(hidden)]
-pub const ROUTES: &[(&str, &[&str])] = &[
-    ("/", &["GET"]),
-    ("/ui", &["GET"]),
-    ("/ui/", &["GET"]),
-    ("/ui/{*path}", &["GET"]),
-    ("/$/ping", &["GET", "POST"]),
-    ("/$/whoami", &["GET"]),
-    // RFC 9728 metadata of `/mcp` as an OAuth protected resource
-    ("/.well-known/oauth-protected-resource", &["GET"]),
-    ("/.well-known/oauth-protected-resource/mcp", &["GET"]),
-    // the OpenAPI description (`openapi`)
-    ("/api/v1/openapi.json", &["GET"]),
-    ("/api/v1/openapi.yaml", &["GET"]),
-    ("/$/skos/shapes", &["GET"]),
-    ("/$/server", &["GET", "POST"]),
-    ("/$/status", &["GET", "POST"]),
-    ("/$/metrics", &["GET"]),
-    ("/$/server/memory", &["GET"]),
-    ("/$/ready", &["GET"]),
-    ("/$/ready/{ds}", &["GET"]),
-    ("/$/health/primary", &["GET"]),
-    ("/$/health/replica", &["GET"]),
-    ("/$/health/read", &["GET"]),
-    ("/api/v1/datasets/{ds}/replication", &["GET"]),
-    ("/api/v1/datasets/{ds}/replication/commits", &["GET"]),
-    ("/api/v1/datasets/{ds}/replication/captures", &["POST"]),
-    (
-        "/api/v1/datasets/{ds}/replication/captures/{id}",
-        &["GET", "DELETE"],
-    ),
-    (
-        "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}",
-        &["GET"],
-    ),
-    ("/api/v1/datasets/{ds}/settings/replication", &["GET"]),
-    ("/api/v1/datasets/{ds}/replication/promote", &["POST"]),
-    ("/api/v1/datasets/{ds}/replication/demote", &["POST"]),
-    ("/api/v1/datasets/{ds}/replication/follow", &["POST"]),
-    ("/api/v1/datasets/{ds}/replication/pause", &["POST"]),
-    ("/api/v1/datasets/{ds}/replication/resume", &["POST"]),
-    ("/api/v1/datasets/{ds}/replication/reseed", &["POST"]),
-    ("/$/datasets", &["GET", "POST"]),
-    // POST: Fuseki's `?state=offline|active`
-    ("/$/datasets/{ds}", &["GET", "POST", "DELETE"]),
-    ("/$/datasets/{ds}/clone", &["POST"]),
-    ("/$/export/{ds}", &["GET"]),
-    ("/$/datasets/{ds}/rename", &["POST"]),
-    ("/$/stats/{ds}", &["GET", "POST"]),
-    // Fuseki's routes (`http/fuseki.rs`)
-    ("/$/stats", &["GET", "POST"]),
-    ("/$/backups-list", &["GET", "POST"]),
-    ("/$/validate/query", &["GET", "POST"]),
-    ("/$/validate/update", &["GET", "POST"]),
-    ("/$/validate/iri", &["GET", "POST"]),
-    ("/$/validate/data", &["GET", "POST"]),
-    ("/$/validate/langtag", &["GET", "POST"]),
-    ("/$/schema/{ds}", &["GET"]),
-    ("/$/schema/{ds}/classes", &["GET"]),
-    ("/$/schema/{ds}/predicates", &["GET"]),
-    ("/$/schema/{ds}/shapes", &["GET"]),
-    ("/$/schema/{ds}/constraints", &["GET"]),
-    ("/$/schema/{ds}/profiles", &["GET"]),
-    ("/$/schema/{ds}/diff", &["GET"]),
-    ("/$/ontology/{ds}", &["GET"]),
-    ("/$/ontology/{ds}/axioms", &["GET", "POST"]),
-    ("/$/ontology/{ds}/entities", &["GET"]),
-    ("/$/ontology/{ds}/entity", &["GET", "DELETE"]),
-    ("/$/ontology/{ds}/check", &["POST"]),
-    ("/$/ontology/{ds}/classify", &["POST"]),
-    ("/$/ontology/{ds}/guards", &["POST"]),
-    ("/$/ontology/{ds}/module", &["POST"]),
-    ("/$/ontology/{ds}/parse", &["POST"]),
-    ("/$/ontology/{ds}/dl-query", &["POST"]),
-    ("/$/ontology/{ds}/diff", &["GET"]),
-    ("/$/ontology/{ds}/iri-policy", &["GET"]),
-    ("/$/ontology/{ds}/search", &["GET"]),
-    ("/$/ontology/{ds}/hierarchy", &["GET"]),
-    ("/$/ontology/{ds}/individuals", &["GET"]),
-    ("/$/ontology/{ds}/classification", &["GET"]),
-    ("/$/ontology/{ds}/term", &["GET"]),
-    // automatic classification (F24, item 589): read with read, changed with admin
-    ("/$/ontology/{ds}/auto", &["GET", "PUT", "DELETE"]),
-    // the import map and the import actions (U12): read with read, changed with admin
-    ("/$/ontology/{ds}/imports", &["GET", "PATCH"]),
-    ("/$/ontology/{ds}/imports/catalog", &["POST"]),
-    ("/$/ontology/{ds}/imports/fetch", &["POST"]),
-    // pattern-based axiom generation (U12): preview reads, apply writes
-    ("/$/ontology/{ds}/patterns/preview", &["POST"]),
-    ("/$/ontology/{ds}/patterns/apply", &["POST"]),
-    // real-time co-editing presence and SSE stream (U12, item 629)
-    (
-        "/$/ontology/{ds}/coedit/presence",
-        &["GET", "POST", "DELETE"],
-    ),
-    ("/$/ontology/{ds}/coedit/stream", &["GET"]),
-    ("/$/graph/{ds}/groups", &["POST"]),
-    ("/$/graph/{ds}/facets", &["POST"]),
-    // editing forms (U02): the check and the save check write on the branch they name
-    ("/$/forms/{ds}", &["GET"]),
-    ("/$/forms/{ds}/check", &["POST"]),
-    ("/$/forms/{ds}/save", &["POST"]),
-    ("/$/compact/{ds}", &["POST"]),
-    ("/$/backup/{ds}", &["POST"]),
-    ("/$/backups/{ds}", &["POST"]),
-    ("/$/reason/{ds}", &["GET", "POST", "DELETE"]),
-    ("/$/reason/{ds}/auto", &["PUT", "DELETE"]),
-    ("/$/reason/{ds}/query", &["GET", "PUT", "DELETE"]),
-    ("/$/reason/{ds}/diagnostics", &["GET"]),
-    ("/$/reason/{ds}/explain", &["POST"]),
-    ("/$/reason/{ds}/diff", &["GET"]),
-    ("/$/reason/{ds}/justify", &["POST"]),
-    ("/$/running", &["GET"]),
-    ("/$/running/{id}", &["GET", "DELETE"]),
-    ("/$/tasks", &["GET"]),
-    // DELETE (cancel) checks admin on the task's dataset in the handler
-    ("/$/tasks/{id}", &["GET", "DELETE"]),
-    ("/$/prefixes/{ds}", &["GET"]),
-    ("/$/cache/clear/{ds}", &["POST"]),
-    ("/$/text/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/text/{ds}/rebuild", &["POST"]),
-    ("/$/geo/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/geo/{ds}/rebuild", &["POST"]),
-    ("/$/geo/convert", &["POST"]),
-    // evidence-profile settings (C25 §7)
-    ("/$/evidence/{ds}/settings", &["GET"]),
-    ("/$/evidence/{ds}/detach", &["POST"]),
-    ("/$/evidence/{ds}/identities/rebuild", &["POST"]),
-    ("/$/evidence/{ds}/reauthenticate", &["POST"]),
-    ("/$/evidence/{ds}/projections/reconcile", &["POST"]),
-    ("/$/evidence/{ds}/holds", &["GET", "POST"]),
-    ("/$/evidence/{ds}/holds/{id}", &["DELETE"]),
-    // durable jobs (C26 §6)
-    ("/$/jobs/{ds}/settings", &["GET", "PUT"]),
-    ("/$/jobs/{ds}", &["GET", "POST"]),
-    ("/$/jobs/{ds}/claim", &["POST"]),
-    ("/$/jobs/{ds}/recover", &["POST"]),
-    ("/$/jobs/{ds}/deliveries", &["GET"]),
-    ("/$/jobs/{ds}/deliveries/{id}", &["POST"]),
-    ("/$/jobs/{ds}/recurring", &["GET"]),
-    ("/$/jobs/{ds}/recurring/{name}", &["PUT", "POST", "DELETE"]),
-    ("/$/jobs/{ds}/{id}", &["GET"]),
-    ("/$/jobs/{ds}/{id}/renew", &["POST"]),
-    ("/$/jobs/{ds}/{id}/publish", &["POST"]),
-    ("/$/jobs/{ds}/{id}/fail", &["POST"]),
-    ("/$/jobs/{ds}/{id}/cancel", &["POST"]),
-    ("/$/jobs/{ds}/{id}/retry", &["POST"]),
-    // git ref sync and inbound webhooks (F25 Phase 3)
-    ("/$/git-sync/{ds}/config", &["GET", "PUT"]),
-    ("/$/git-sync/{ds}/remotes/{remote}/sync", &["POST"]),
-    ("/$/git-sync/{ds}/remotes/{remote}/runs/{id}", &["GET"]),
-    ("/$/git-sync/{ds}/webhook/{remote}", &["POST"]),
-    ("/$/queries/{ds}", &["GET"]),
-    // suggested examples (C18 §4.6): readers suggest, admins list and remove
-    ("/$/queries/{ds}/suggestions", &["GET", "POST", "DELETE"]),
-    // memory settings (C18 §8.8)
-    ("/$/memory/{ds}", &["GET"]),
-    // the review inbox, branch review and reviewer actions (C18 §7.10, §8.9): the
-    // actions write through the tools, which check the graphs and branches they touch
-    ("/$/memory/{ds}/inbox", &["GET"]),
-    ("/$/memory/{ds}/review/{name}", &["GET"]),
-    ("/$/memory/{ds}/promote", &["POST"]),
-    ("/$/memory/{ds}/reject", &["POST"]),
-    ("/$/memory/{ds}/relink", &["POST"]),
-    ("/$/memory/{ds}/edit", &["POST"]),
-    // consolidation and retention of agent memory (C18 §8.3, §8.4)
-    ("/$/memory/{ds}/consolidate", &["POST"]),
-    ("/$/memory/{ds}/retention", &["POST"]),
-    ("/$/memory/{ds}/maintenance", &["GET"]),
-    // ingest profiles (C18 §7.4)
-    ("/$/ingest/{ds}/profiles", &["GET"]),
-    ("/$/ingest/{ds}/profiles/{name}", &["GET", "PUT", "DELETE"]),
-    // ingestion tasks (C18 §10)
-    ("/$/ingest/{ds}", &["GET", "POST"]),
-    ("/$/ingest/{ds}/{task}", &["GET", "DELETE"]),
-    ("/$/ingest/{ds}/{task}/confirm", &["POST"]),
-    ("/$/ingest/{ds}/{task}/approve", &["POST"]),
-    // assistant settings and the caller's own ask history (C18 §3.5, §6.4)
-    ("/$/assistant/{ds}", &["GET"]),
-    // GraphRAG community reports (C22 §2.2, §2.3): the routes decide coverage of the
-    // reports graph with the guard of every other read path
-    ("/$/graphrag/{ds}", &["GET"]),
-    ("/$/graphrag/{ds}/build", &["POST"]),
-    ("/$/graphrag/{ds}/refresh", &["POST"]),
-    ("/$/graphrag/{ds}/confirm", &["POST"]),
-    ("/$/graphrag/{ds}/communities", &["GET"]),
-    ("/$/graphrag/{ds}/community", &["GET"]),
-    ("/$/graphrag/{ds}/memberships", &["POST"]),
-    ("/$/graphrag/{ds}/review", &["POST"]),
-    ("/$/graphrag/{ds}/migrate", &["POST"]),
-    // layered dataset settings (C19 §6)
-    ("/api/v1/server/settings", &["GET"]),
-    ("/api/v1/datasets/{ds}/settings", &["GET"]),
-    ("/api/v1/datasets/{ds}/settings/history", &["GET"]),
-    (
-        "/api/v1/datasets/{ds}/settings/{kind}",
-        &["GET", "PUT", "PATCH", "DELETE"],
-    ),
-    // server-wide settings and runtime secrets (C19 §11)
-    (
-        "/api/v1/server/settings/{kind}",
-        &["GET", "PUT", "PATCH", "DELETE"],
-    ),
-    ("/api/v1/server/secrets", &["GET"]),
-    ("/api/v1/server/secrets/rotate", &["POST", "PUT", "DELETE"]),
-    ("/api/v1/server/secrets/{name}", &["PUT", "DELETE"]),
-    // outbound notifications (C21 §8)
-    ("/$/notifications", &["GET"]),
-    ("/$/notifications/test/{channel}", &["POST"]),
-    ("/$/watches", &["GET", "POST"]),
-    ("/$/watches/{id}", &["DELETE"]),
-    ("/$/watches/{id}/matches", &["GET"]),
-    ("/$/watches/{id}/seen", &["POST"]),
-    // the resource catalog (C30)
-    ("/$/resources", &["GET", "POST"]),
-    ("/$/resources/{id}", &["GET", "PUT", "DELETE"]),
-    ("/$/resources/{id}/versions", &["POST"]),
-    ("/$/resources/{id}/versions/{version}", &["DELETE"]),
-    ("/$/resources/{id}/acceptance", &["POST", "DELETE"]),
-    ("/$/resources/{id}/license", &["GET"]),
-    ("/$/resources/{id}/notice", &["GET"]),
-    ("/$/resources/{id}/header", &["GET"]),
-    ("/$/resources/{id}/recipes", &["GET"]),
-    ("/$/resources/{id}/install/{ds}", &["POST"]),
-    ("/$/source-grants", &["GET", "PUT"]),
-    ("/$/resources/{id}/usage", &["GET"]),
-    ("/$/resources/{id}/check", &["POST"]),
-    ("/$/resources/{id}/schedule", &["GET", "PUT"]),
-    ("/$/resources/{id}/versions/{version}/fetch", &["POST"]),
-    ("/$/resources/{id}/versions/{version}/mirror", &["POST"]),
-    ("/$/resources/{id}/versions/{version}/retire", &["POST"]),
-    ("/$/sources", &["GET"]),
-    ("/$/sources/storage", &["GET"]),
-    ("/$/sources/plan", &["POST"]),
-    ("/$/sources/harvest", &["POST"]),
-    ("/$/sources/{ds}/load", &["POST"]),
-    ("/$/sources/{ds}/manifests/{commit}", &["GET"]),
-    ("/$/sources/{ds}/manifests/{commit}/reload", &["POST"]),
-    ("/$/resources/{id}/versions/{version}/recipe", &["GET"]),
-    (
-        "/$/resources/{id}/versions/{version}/lock",
-        &["GET", "POST"],
-    ),
-    (
-        "/$/resources/{id}/versions/{version}/bundle/{ds}",
-        &["POST"],
-    ),
-    (
-        "/$/resources/{id}/versions/{version}/lock/propose/{ds}",
-        &["POST"],
-    ),
-    ("/$/resources/{id}/mint/{ds}", &["POST"]),
-    // linked-data publishing front end (C32): filtered by the handlers to datasets and
-    // graphs the caller may read
-    ("/ld", &["GET"]),
-    ("/ld/doc", &["GET"]),
-    ("/ld/search", &["GET"]),
-    ("/ld/resources/{id}/doc", &["GET"]),
-    ("/$/ontology/{ds}/doc", &["GET"]),
-    ("/ols4/api", &["GET"]),
-    ("/ols4/api/search", &["GET"]),
-    ("/ols4/api/select", &["GET"]),
-    ("/ols4/api/suggest", &["GET"]),
-    ("/ols4/api/ontologies", &["GET"]),
-    ("/ols4/api/ontologies/{id}", &["GET"]),
-    ("/ols4/api/ontologies/{id}/terms", &["GET"]),
-    ("/ols4/api/ontologies/{id}/terms/{iri}", &["GET"]),
-    ("/ols4/api/ontologies/{id}/terms/{iri}/{relation}", &["GET"]),
-    ("/ld/ns/{prefix}", &["GET"]),
-    ("/ld/ns/{prefix}/", &["GET"]),
-    ("/ld/ns/{prefix}/{*local}", &["GET"]),
-    ("/$/asks/{ds}", &["GET", "DELETE"]),
-    ("/$/asks/{ds}/{id}/feedback", &["POST"]),
-    ("/$/queries/{ds}/{name}", &["GET", "PUT", "DELETE"]),
-    ("/$/queries/{ds}/{name}/versions", &["GET"]),
-    ("/{ds}/queries/{name}", &["GET", "POST"]),
-    // stored mappings (F19 §2.2): admin stores them, write runs them
-    ("/$/mappings/{ds}", &["GET"]),
-    ("/$/mappings/{ds}/{name}", &["GET", "PUT", "DELETE"]),
-    ("/$/mappings/{ds}/{name}/versions", &["GET"]),
-    ("/{ds}/mappings/{name}/run", &["POST"]),
-    // incremental views and live queries (F13): readers list views and subscribe,
-    // admins define them
-    ("/$/views/{ds}", &["GET"]),
-    ("/$/views/{ds}/{name}", &["GET", "PUT", "DELETE"]),
-    ("/$/views/{ds}/{name}/rebuild", &["POST"]),
-    ("/$/view-graphs/{ds}", &["GET"]),
-    ("/$/view-graphs/{ds}/declassify", &["POST"]),
-    ("/{ds}/live", &["GET"]),
-    ("/{ds}/live/ws", &["GET"]),
-    // graph algorithms (F14): a run that writes also needs write on the dataset
-    ("/$/algo/{ds}/run", &["POST"]),
-    ("/$/algo/{ds}/export", &["POST"]),
-    ("/$/algo/{ds}/projections", &["GET"]),
-    ("/$/algo/{ds}/projections/{name}", &["GET", "PUT", "DELETE"]),
-    ("/$/commits/{ds}", &["GET"]),
-    ("/$/commits/{ds}/timeline", &["GET"]),
-    ("/$/commits/{ds}/{reference}", &["GET"]),
-    // branches and merges: the handlers check each branch a request names
-    ("/$/branches/{ds}", &["GET", "POST", "PATCH"]),
-    ("/$/branches/{ds}/{name}", &["GET", "PATCH", "DELETE"]),
-    ("/$/branches/{ds}/{name}/relink", &["POST"]),
-    ("/$/gate/{ds}/{name}", &["GET", "PUT"]),
-    ("/$/gate/{ds}/{name}/runs", &["GET"]),
-    // governed vocabularies and change requests (U12, item 627): the handlers check
-    // the branches and the vocabulary roles
-    ("/$/vocabularies/{ds}", &["GET"]),
-    ("/$/vocabularies/{ds}/{id}", &["GET", "PUT", "DELETE"]),
-    ("/api/v1/datasets/{ds}/merge-requests", &["GET", "POST"]),
-    ("/api/v1/datasets/{ds}/change-requests", &["GET", "POST"]),
-    (
-        "/api/v1/datasets/{ds}/merge-requests/{id}",
-        &["GET", "PATCH"],
-    ),
-    (
-        "/api/v1/datasets/{ds}/change-requests/{id}",
-        &["GET", "PATCH"],
-    ),
-    (
-        "/api/v1/datasets/{ds}/merge-requests/{id}/reviews",
-        &["POST"],
-    ),
-    (
-        "/api/v1/datasets/{ds}/change-requests/{id}/reviews",
-        &["POST"],
-    ),
-    ("/api/v1/datasets/{ds}/merge-requests/{id}/merge", &["POST"]),
-    (
-        "/api/v1/datasets/{ds}/change-requests/{id}/merge",
-        &["POST"],
-    ),
-    ("/$/merge/{ds}", &["GET", "POST"]),
-    ("/$/revert/{ds}", &["GET", "POST"]),
-    ("/$/cherry-pick/{ds}", &["GET", "POST"]),
-    ("/$/commit-graph/{ds}", &["GET"]),
-    ("/$/vector/{ds}", &["GET"]),
-    ("/$/vector/{ds}/{name}", &["GET", "PUT", "DELETE"]),
-    ("/$/vector/{ds}/{name}/rebuild", &["POST"]),
-    ("/$/vector/{ds}/{name}/reembed", &["POST"]),
-    ("/$/vector/{ds}/{name}/recall", &["POST"]),
-    ("/$/vector/{ds}/{name}/projection", &["GET", "POST"]),
-    ("/$/vector-projections/{ds}", &["GET"]),
-    ("/$/snapshots/{ds}", &["GET", "POST"]),
-    ("/$/snapshots/{ds}/{name}", &["GET", "DELETE"]),
-    ("/$/snapshots/{ds}/{name}/rebase", &["POST"]),
-    ("/$/snapshots/{ds}/{name}/text", &["PUT", "DELETE"]),
-    ("/$/history/{ds}", &["GET", "PUT"]),
-    ("/$/validation/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/validation/{ds}/timeline", &["GET"]),
-    ("/$/validation/{ds}/results", &["GET", "POST"]),
-    ("/$/validation/{ds}/backfill", &["POST"]),
-    ("/$/validation/{ds}/introduced", &["POST"]),
-    ("/$/rdfs/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/service-cache/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/describe/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/aggregate-errors/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/quota/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/compaction/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/tiering/{ds}", &["GET"]),
-    // the formatter and the linter (feature `fmt`); `serve --format-endpoint` is checked
-    // by the handlers
-    ("/$/format", &["POST"]),
-    ("/$/lint", &["POST"]),
-    // MCP (`serve --mcp`): every message is checked against the caller's datasets
-    ("/mcp", &["*"]),
-    // model providers (spec C18 §3.4): `serve --model-config` and the `models` settings
-    ("/$/models", &["GET"]),
-    ("/$/models/{name}/test", &["POST"]),
-    ("/$/models/usage", &["GET"]),
-    // backup repositories (feature `backup`)
-    ("/$/repositories", &["GET", "POST"]),
-    ("/$/repositories/{repo}", &["GET", "PUT", "DELETE"]),
-    ("/$/repositories/{repo}/protected/{backup}", &["GET"]),
-    ("/$/repositories/{repo}/protected/{backup}/check", &["POST"]),
-    (
-        "/$/repositories/{repo}/protected/{backup}/restore",
-        &["POST"],
-    ),
-    ("/$/repositories/{repo}/test", &["POST"]),
-    ("/$/repositories/{repo}/verify", &["POST"]),
-    ("/$/repositories/{repo}/backups", &["GET", "POST"]),
-    ("/$/repositories/{repo}/copy", &["POST"]),
-    ("/$/server/backups", &["POST"]),
-    ("/$/repositories/{repo}/gc", &["POST"]),
-    ("/$/repositories/{repo}/locks", &["GET"]),
-    ("/$/repositories/{repo}/locks/{id}", &["DELETE"]),
-    ("/api/v1/datasets/{ds}/backups", &["GET", "POST"]),
-    (
-        "/api/v1/datasets/{ds}/backups/{repo}/{backup}",
-        &["GET", "DELETE"],
-    ),
-    (
-        "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore",
-        &["POST"],
-    ),
-    (
-        "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify",
-        &["POST"],
-    ),
-    ("/$/backup-policies", &["GET", "POST"]),
-    ("/$/backup-policies/preview", &["POST"]),
-    ("/$/backup-policies/{policy}", &["GET", "PUT", "DELETE"]),
-    ("/$/backup-policies/{policy}/run", &["POST"]),
-    ("/$/backup-policies/{policy}/retention", &["POST"]),
-    ("/$/backup-policies/{policy}/runs", &["GET"]),
-    ("/$/auth/config", &["GET"]),
-    ("/$/auth/login", &["POST"]),
-    ("/$/auth/logout", &["POST"]),
-    ("/$/auth/oidc/login", &["GET"]),
-    ("/$/auth/oidc/callback", &["GET"]),
-    ("/$/auth/oidc/backchannel-logout", &["POST"]),
-    ("/$/auth/oidc/frontchannel-logout", &["GET"]),
-    ("/$/auth/tokens", &["GET", "POST", "DELETE"]),
-    ("/$/auth/tokens/{id}", &["DELETE"]),
-    ("/$/auth/device", &["POST"]),
-    ("/$/auth/device/{user_code}", &["GET"]),
-    ("/$/auth/device/{user_code}/approve", &["POST"]),
-    ("/$/auth/device/{user_code}/deny", &["POST"]),
-    ("/$/auth/cli/authorize", &["POST"]),
-    ("/$/auth/token", &["POST"]),
-    ("/{ds}", &["*"]),
-    ("/{ds}/sparql", &["*"]),
-    ("/{ds}/query", &["*"]),
-    ("/{ds}/update", &["POST"]),
-    ("/{ds}/data", &["*"]),
-    ("/{ds}/get", &["GET", "HEAD"]),
-    ("/{ds}/upload", &["POST"]),
-    // RDF Patch: POST and PATCH apply, OPTIONS lists them, the others are 405
-    ("/{ds}/patch", &["*"]),
-    ("/{ds}/explain", &["GET", "POST"]),
-    // the memory tools over HTTP (feature `mcp`, spec C18 §10)
-    ("/{ds}/check", &["POST"]),
-    ("/{ds}/recall", &["POST"]),
-    ("/{ds}/memory/link", &["POST"]),
-    ("/{ds}/memory/template", &["POST"]),
-    ("/{ds}/memory/timeline", &["POST"]),
-    ("/{ds}/memory/episode", &["POST"]),
-    ("/{ds}/sparql/diff", &["POST"]),
-    ("/{ds}/sparql/diagnose", &["POST"]),
-    // the explanation of a query (feature `mcp`, spec C18 §6.6)
-    ("/{ds}/sparql/explain", &["POST"]),
-    // the asking pipeline (feature `mcp`, spec C18 §5)
-    ("/{ds}/ask", &["POST"]),
-    // `assert_facts` and the memory brief over HTTP (C18 Phase 3m-a)
-    ("/{ds}/facts", &["POST"]),
-    ("/{ds}/memory/brief", &["POST"]),
-    // retained-reference resolution of the evidence profile (C25 §3 and §8)
-    ("/{ds}/claims/resolve", &["POST"]),
-    ("/{ds}/temporal/select", &["POST"]),
-    // authenticated claim proposals of the evidence profile (C25 §5 and §7)
-    ("/{ds}/claims", &["POST"]),
-    // review decisions, accepted projections and withdrawals (C25 §5 and §6)
-    ("/{ds}/claims/review", &["POST"]),
-    ("/{ds}/claims/withdraw", &["POST"]),
-    // resolution maps of identity reviews (C25 §6)
-    ("/{ds}/claims/identities", &["POST"]),
-    ("/{ds}/claims/dependents", &["POST"]),
-    // `register_source` and `list_sources` over HTTP (C18 Phase 3m-b)
-    ("/{ds}/sources", &["GET", "POST"]),
-    ("/{ds}/text", &["GET", "POST"]),
-    ("/{ds}/diff", &["GET"]),
-    ("/{ds}/changes", &["GET"]),
-    ("/{ds}/history", &["GET"]),
-    ("/{ds}/shacl", &["POST"]),
-    ("/{ds}/shex", &["POST"]),
-    ("/{ds}/geo", &["GET"]),
-    ("/{ds}/prefixes", &["*"]),
-    // the GraphQL endpoint (feature `graphql`)
-    ("/{ds}/graphql", &["GET", "POST"]),
-    ("/{ds}/graphql/schema", &["GET"]),
-    ("/$/graphql/{ds}", &["GET", "PUT", "DELETE"]),
-    ("/$/graphql/{ds}/versions", &["GET"]),
-    ("/$/graphql/{ds}/draft", &["GET"]),
-    // openCypher queries and their settings (feature `cypher`)
-    ("/{ds}/cypher", &["GET", "POST"]),
-    ("/$/cypher/{ds}", &["GET", "PUT"]),
-    // Graph Store direct naming (`serve --gsp-direct-naming`)
-    ("/{ds}/{*graph}", &["*"]),
-];
-
-/// Routes of the CLI grants: they identify the client by a device code or a PKCE
-/// verifier, never by cookies, so they need no CSRF token.
-fn cli_grant_route(route: &str) -> bool {
-    matches!(route, "/$/auth/device" | "/$/auth/token")
-}
+pub use crate::http::catalog::ROUTES;
+use crate::http::catalog::{action, binding};
 
 fn safe(m: &Method) -> bool {
     matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
@@ -525,15 +39,15 @@ fn safe(m: &Method) -> bool {
 pub fn writes_on_read(route: &str, uri: &Uri) -> bool {
     matches!(
         route,
-        "/$/ontology/{ds}"
-            | "/$/ontology/{ds}/axioms"
-            | "/$/ontology/{ds}/entities"
-            | "/$/ontology/{ds}/entity"
-            | "/$/ontology/{ds}/classification"
-            | "/$/ontology/{ds}/hierarchy"
-            | "/$/ontology/{ds}/individuals"
-            | "/$/ontology/{ds}/term"
-            | "/$/ontology/{ds}/search"
+        "/api/v1/datasets/{ds}/ontology"
+            | "/api/v1/datasets/{ds}/ontology/axioms"
+            | "/api/v1/datasets/{ds}/ontology/entities"
+            | "/api/v1/datasets/{ds}/ontology/entity"
+            | "/api/v1/datasets/{ds}/ontology/classification"
+            | "/api/v1/datasets/{ds}/ontology/hierarchy"
+            | "/api/v1/datasets/{ds}/ontology/individuals"
+            | "/api/v1/datasets/{ds}/ontology/term"
+            | "/api/v1/datasets/{ds}/ontology/search"
     ) && uri.query().is_some_and(|q| {
         form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "imports" && v == "fetch")
     })
@@ -560,460 +74,13 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
     use Level::*;
     use Need::*;
     let get = matches!(*method, Method::GET | Method::HEAD);
+    if get && writes_on_read(route, uri) {
+        return Some(Dataset(Admin));
+    }
+    if route == "/{ds}/patch" && safe(method) {
+        return Some(Dataset(Read));
+    }
     Some(match route {
-        "/"
-        | "/ui"
-        | "/ui/"
-        | "/ui/{*path}"
-        | "/$/ping"
-        | "/$/ready"
-        | "/$/health/primary"
-        | "/$/health/replica"
-        | "/$/health/read"
-        | "/$/whoami" => Public,
-        // describes the binary's API, not its data or configuration
-        "/api/v1/openapi.json" | "/api/v1/openapi.yaml" => Public,
-        // the built-in SKOS shapes: text compiled into the binary, not data
-        "/$/skos/shapes" => Caller,
-        // where MCP clients find the authorization server, before they hold a token
-        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => {
-            Public
-        }
-        // inbound git sync webhooks authenticate via HMAC-SHA256 signature headers
-        "/$/git-sync/{ds}/webhook/{remote}" => Public,
-        "/$/auth/config"
-        | "/$/auth/login"
-        | "/$/auth/oidc/login"
-        | "/$/auth/oidc/callback"
-        | "/$/auth/oidc/backchannel-logout"
-        | "/$/auth/oidc/frontchannel-logout"
-        | "/$/auth/device"
-        | "/$/auth/token" => Public,
-        "/$/auth/logout" => Caller,
-        "/$/auth/tokens" if *method == Method::DELETE => Server(ServerPerm::ServerAdmin),
-        "/$/auth/tokens" | "/$/auth/tokens/{id}" => Authed,
-        "/$/auth/device/{user_code}"
-        | "/$/auth/device/{user_code}/approve"
-        | "/$/auth/device/{user_code}/deny"
-        | "/$/auth/cli/authorize" => Interactive,
-        "/$/server" | "/$/status" | "/$/running" | "/$/running/{id}" | "/$/tasks" | "/$/tasks/{id}" => Caller,
-        // filtered by the handlers: datasets the caller may read (stats), administers
-        // (backup files); the validators read no dataset
-        "/$/stats"
-        | "/$/backups-list"
-        | "/$/validate/query"
-        | "/$/validate/update"
-        | "/$/validate/iri"
-        | "/$/validate/data"
-        | "/$/validate/langtag" => Caller,
-        // reads no dataset; `--format-endpoint authenticated|off` is the handler's
-        "/$/format" | "/$/lint" => Caller,
-        // each tool call reads or writes the datasets its caller may (`mcp::http`)
-        "/mcp" => Caller,
-        // a pure computation over the request's literals
-        "/$/geo/convert" => Caller,
-        "/$/metrics" | "/$/server/memory" => Server(ServerPerm::Metrics),
-        // Exact POST run admission selects Query/Read or Update/Write from its body
-        // before the restore guard. Other methods retain their previous policy.
-        "/$/algo/{ds}/run" if *method == Method::POST => Caller,
-        // Projections are definitions that an admin sets.
-        "/$/algo/{ds}/run" | "/$/algo/{ds}/export" | "/$/algo/{ds}/projections" => Dataset(Read),
-        "/$/algo/{ds}/projections/{name}" if get => Dataset(Read),
-        "/$/algo/{ds}/projections/{name}" => Dataset(Admin),
-        "/$/views/{ds}" | "/{ds}/live" | "/{ds}/live/ws" => Dataset(Read),
-        "/$/views/{ds}/{name}" if get => Dataset(Read),
-        "/$/views/{ds}/{name}" | "/$/views/{ds}/{name}/rebuild" => Dataset(Admin),
-        // the marks cover every branch, which the handlers check
-        "/$/view-graphs/{ds}" | "/$/view-graphs/{ds}/declassify" => Dataset(Admin),
-        "/$/queries/{ds}/suggestions" if *method == Method::POST => Dataset(Read),
-        "/$/queries/{ds}/suggestions" => Dataset(Admin),
-        "/$/memory/{ds}" => Dataset(Read),
-        "/$/memory/{ds}/inbox"
-        | "/$/memory/{ds}/review/{name}"
-        | "/$/memory/{ds}/promote"
-        | "/$/memory/{ds}/reject"
-        | "/$/memory/{ds}/relink"
-        | "/$/memory/{ds}/edit" => Dataset(Read),
-        // a consolidation writes through the tools as its caller; `auto` needs admin
-        "/$/memory/{ds}/consolidate" | "/$/memory/{ds}/maintenance" => Dataset(Read),
-        // retention deletes graphs
-        "/$/memory/{ds}/retention" => Dataset(Admin),
-        "/$/ingest/{ds}/profiles" | "/$/ingest/{ds}/profiles/{name}" if get => Dataset(Read),
-        "/$/ingest/{ds}/profiles/{name}" => Dataset(Admin),
-        // a task writes through the tools as its caller, which check the grants on the
-        // graphs and branches; a task is visible to its owner and the dataset's admins
-        "/$/ingest/{ds}"
-        | "/$/ingest/{ds}/{task}"
-        | "/$/ingest/{ds}/{task}/confirm"
-        | "/$/ingest/{ds}/{task}/approve" => Dataset(Read),
-        "/$/assistant/{ds}" => Dataset(Read),
-        _ if get && writes_on_read(route, uri) => Dataset(Admin),
-        // the axioms of the ontology are read with read access and edited with write
-        "/$/ontology/{ds}/axioms" if get => Dataset(Read),
-        "/$/ontology/{ds}/axioms" => Dataset(Write),
-        // an entity is read with read access and removed with write
-        "/$/ontology/{ds}/entity" if get => Dataset(Read),
-        "/$/ontology/{ds}/entity" => Dataset(Write),
-        // the import map is read with read access and changed with admin, since a
-        // catalog upload or a fetch also changes the dataset's map (spec U12)
-        "/$/ontology/{ds}/imports" if get => Dataset(Read),
-        "/$/ontology/{ds}/imports"
-        | "/$/ontology/{ds}/imports/catalog"
-        | "/$/ontology/{ds}/imports/fetch" => Dataset(Admin),
-        // automatic classification submits runs that read the whole dataset
-        "/$/ontology/{ds}/auto" if get => Dataset(Read),
-        "/$/ontology/{ds}/auto" => Dataset(Admin),
-        "/$/ontology/{ds}/patterns/apply" => Dataset(Write),
-        "/$/graphrag/{ds}"
-        | "/$/graphrag/{ds}/communities"
-        | "/$/graphrag/{ds}/community"
-        | "/$/graphrag/{ds}/memberships" => Dataset(Read),
-        // a build sends the dataset to a provider and spends the dataset's budget
-        "/$/graphrag/{ds}/build"
-        | "/$/graphrag/{ds}/refresh"
-        | "/$/graphrag/{ds}/confirm"
-        | "/$/graphrag/{ds}/migrate" => {
-            Dataset(Admin)
-        }
-        "/$/graphrag/{ds}/review" => Dataset(Write),
-        // the settings file and the model configuration are the operator's
-        "/api/v1/server/settings" => Server(ServerPerm::ServerAdmin),
-        "/api/v1/datasets/{ds}/settings" => Dataset(Read),
-        // who changed what, evidence settings included
-        "/api/v1/datasets/{ds}/settings/history" => Dataset(Admin),
-        "/api/v1/datasets/{ds}/settings/{kind}"
-            if get
-                && !uri.path().rsplit('/').next().is_some_and(|kind| {
-                    percent_encoding::percent_decode_str(kind).decode_utf8_lossy()
-                        == crate::settings::evidence::NAME
-                }) => Dataset(Read),
-        "/api/v1/datasets/{ds}/settings/{kind}" => Dataset(Admin),
-        // the model configuration and its keys: the server's outbound connections
-        "/api/v1/server/settings/{kind}" | "/api/v1/server/secrets" | "/api/v1/server/secrets/rotate" | "/api/v1/server/secrets/{name}" => {
-            Server(ServerPerm::ServerAdmin)
-        }
-        // the operator's notification channels and their deliveries (C21 §8)
-        "/$/notifications" | "/$/notifications/test/{channel}" => Server(ServerPerm::ServerAdmin),
-        // the caller's own watches, filtered by the handlers to the graphs it reads
-        "/$/watches" | "/$/watches/{id}" | "/$/watches/{id}/matches" | "/$/watches/{id}/seen" => {
-            Authed
-        }
-        // the server's resource catalog (C30): the handlers ask `resources::grants` for
-        // the caller's tier, and a hidden id answers as one that does not exist.
-        // Installing a vocabulary's prefixes also changes one dataset's settings, and a
-        // load or a lock proposal writes one dataset.
-        "/$/resources/{id}/install/{ds}" => Dataset(Admin),
-        "/$/sources/{ds}/manifests/{commit}" => Dataset(Read),
-        "/$/sources/{ds}/load"
-        | "/$/sources/{ds}/manifests/{commit}/reload"
-        | "/$/resources/{id}/versions/{version}/bundle/{ds}"
-        | "/$/resources/{id}/versions/{version}/lock/propose/{ds}"
-        | "/$/resources/{id}/mint/{ds}" => Dataset(Write),
-        "/$/resources"
-        | "/$/resources/{id}"
-        | "/$/resources/{id}/versions"
-        | "/$/resources/{id}/versions/{version}"
-        | "/$/resources/{id}/acceptance"
-        | "/$/resources/{id}/license"
-        | "/$/resources/{id}/notice"
-        | "/$/resources/{id}/header"
-        | "/$/resources/{id}/usage"
-        | "/$/resources/{id}/check"
-        | "/$/resources/{id}/schedule"
-        | "/$/resources/{id}/versions/{version}/fetch"
-        | "/$/resources/{id}/versions/{version}/mirror"
-        | "/$/resources/{id}/versions/{version}/retire"
-        | "/$/resources/{id}/recipes"
-        | "/$/resources/{id}/versions/{version}/recipe"
-        | "/$/resources/{id}/versions/{version}/lock"
-        | "/$/sources"
-        | "/$/sources/plan"
-        | "/$/sources/harvest" => Caller,
-        // who sees and changes the catalog, and figures that count hidden resources
-        "/$/source-grants" | "/$/sources/storage" => Server(ServerPerm::ServerAdmin),
-        // linked-data publishing front end (C32): handlers enforce dataset, graph and
-        // triple read permissions
-        "/ld"
-        | "/ld/doc"
-        | "/ld/search"
-        | "/ld/resources/{id}/doc"
-        | "/$/ontology/{ds}/doc"
-        | "/ols4/api"
-        | "/ols4/api/search"
-        | "/ols4/api/select"
-        | "/ols4/api/suggest"
-        | "/ols4/api/ontologies"
-        | "/ols4/api/ontologies/{id}"
-        | "/ols4/api/ontologies/{id}/terms"
-        | "/ols4/api/ontologies/{id}/terms/{iri}"
-        | "/ols4/api/ontologies/{id}/terms/{iri}/{relation}"
-        | "/ld/ns/{prefix}"
-        | "/ld/ns/{prefix}/"
-        | "/ld/ns/{prefix}/{*local}" => Caller,
-        // only the caller's own entries, whatever its role (C18 §6.4)
-        "/$/asks/{ds}" | "/$/asks/{ds}/{id}/feedback" => Dataset(Read),
-        // endpoints, models, budgets and the secret names of the operator's providers
-        "/$/models" | "/$/models/{name}/test" | "/$/models/usage" => {
-            Server(ServerPerm::ServerAdmin)
-        }
-        "/$/datasets" if get => Caller,
-        "/$/datasets" => Server(ServerPerm::ServerAdmin),
-        "/$/datasets/{ds}/rename" => Server(ServerPerm::ServerAdmin),
-        "/$/datasets/{ds}" if get => Dataset(Read),
-        "/$/datasets/{ds}" => Dataset(Admin),
-        // visible on some branch: the handlers check the branches a request names
-        "/$/branches/{ds}"
-        | "/$/branches/{ds}/{name}"
-        | "/$/branches/{ds}/{name}/relink"
-        | "/$/gate/{ds}/{name}"
-        | "/$/gate/{ds}/{name}/runs"
-        | "/$/vocabularies/{ds}"
-        | "/$/vocabularies/{ds}/{id}"
-        | "/api/v1/datasets/{ds}/merge-requests"
-        | "/api/v1/datasets/{ds}/change-requests"
-        | "/api/v1/datasets/{ds}/merge-requests/{id}"
-        | "/api/v1/datasets/{ds}/change-requests/{id}"
-        | "/api/v1/datasets/{ds}/merge-requests/{id}/reviews"
-        | "/api/v1/datasets/{ds}/change-requests/{id}/reviews"
-        | "/api/v1/datasets/{ds}/merge-requests/{id}/merge"
-        | "/api/v1/datasets/{ds}/change-requests/{id}/merge"
-        | "/$/merge/{ds}"
-        | "/$/revert/{ds}"
-        | "/$/cherry-pick/{ds}"
-        | "/$/commit-graph/{ds}"
-        // a form's check or save names its branch in the body: the handlers check write
-        // on the branch it resolves to
-        | "/$/forms/{ds}/check"
-        | "/$/forms/{ds}/save" => Dataset(Read),
-        "/$/ready/{ds}"
-        | "/$/stats/{ds}"
-        | "/$/schema/{ds}"
-        | "/$/schema/{ds}/classes"
-        | "/$/schema/{ds}/predicates"
-        | "/$/schema/{ds}/shapes"
-        | "/$/schema/{ds}/constraints"
-        | "/$/schema/{ds}/profiles"
-        | "/$/schema/{ds}/diff"
-        | "/$/ontology/{ds}"
-        | "/$/ontology/{ds}/entities"
-        | "/$/ontology/{ds}/check"
-        // a run that writes its taxonomy checks write in the handler
-        | "/$/ontology/{ds}/classify"
-        | "/$/ontology/{ds}/guards"
-        | "/$/ontology/{ds}/module"
-        | "/$/ontology/{ds}/parse"
-        | "/$/ontology/{ds}/dl-query"
-        | "/$/ontology/{ds}/diff"
-        | "/$/ontology/{ds}/iri-policy"
-        | "/$/ontology/{ds}/search"
-        | "/$/ontology/{ds}/hierarchy"
-        | "/$/ontology/{ds}/individuals"
-        | "/$/ontology/{ds}/classification"
-        | "/$/ontology/{ds}/term"
-        | "/$/ontology/{ds}/patterns/preview"
-        // co-editing presence checks write in the handler when mode is editing
-        | "/$/ontology/{ds}/coedit/presence"
-        | "/$/ontology/{ds}/coedit/stream"
-        | "/$/graph/{ds}/groups"
-        | "/$/graph/{ds}/facets"
-        | "/$/forms/{ds}"
-        | "/$/reason/{ds}/diagnostics"
-        | "/$/reason/{ds}/explain"
-        | "/$/reason/{ds}/diff"
-        | "/$/reason/{ds}/justify"
-        | "/$/prefixes/{ds}"
-        | "/$/commits/{ds}"
-        | "/$/commits/{ds}/timeline"
-        | "/$/commits/{ds}/{reference}"
-        | "/$/queries/{ds}"
-        | "/$/queries/{ds}/{name}/versions"
-        | "/$/mappings/{ds}"
-        | "/$/mappings/{ds}/{name}/versions"
-        | "/{ds}/queries/{name}"
-        | "/$/vector/{ds}"
-        | "/$/vector/{ds}/{name}/recall"
-        | "/$/vector/{ds}/{name}/projection"
-        | "/$/vector-projections/{ds}"
-        | "/{ds}/sparql"
-        | "/{ds}/query"
-        | "/{ds}/explain"
-        | "/{ds}/check"
-        | "/{ds}/recall"
-        | "/{ds}/memory/link"
-        | "/{ds}/memory/template"
-        | "/{ds}/memory/timeline"
-        | "/{ds}/claims/resolve"
-        | "/{ds}/temporal/select"
-        | "/{ds}/claims/identities"
-        | "/{ds}/claims/dependents"
-        | "/{ds}/sparql/diagnose"
-        | "/{ds}/sparql/diff"
-        | "/{ds}/sparql/explain"
-        | "/{ds}/ask"
-        | "/{ds}/text"
-        | "/{ds}/diff"
-        | "/{ds}/changes"
-        | "/{ds}/history"
-        | "/{ds}/get"
-        | "/{ds}/shacl"
-        | "/{ds}/shex"
-        | "/$/validation/{ds}/timeline"
-        | "/$/validation/{ds}/results"
-        | "/$/validation/{ds}/introduced"
-        | "/{ds}/geo"
-        | "/{ds}/cypher"
-        | "/{ds}/graphql"
-        | "/{ds}/graphql/schema"
-        | "/$/graphql/{ds}/versions"
-        | "/$/graphql/{ds}/draft" => Dataset(Read),
-        // any reader keeps private stored queries of its own: the catalog requires admin
-        // for dataset-visible definitions, updates and other owners' queries
-        "/$/queries/{ds}/{name}" => Dataset(Read),
-        "/$/reason/{ds}"
-        | "/$/reason/{ds}/query"
-        | "/$/text/{ds}"
-        | "/$/geo/{ds}"
-        | "/$/vector/{ds}/{name}"
-        | "/$/mappings/{ds}/{name}"
-        | "/$/snapshots/{ds}"
-        | "/$/snapshots/{ds}/{name}"
-        | "/$/history/{ds}"
-        | "/$/validation/{ds}"
-        | "/$/rdfs/{ds}"
-        | "/$/describe/{ds}"
-        | "/$/aggregate-errors/{ds}"
-        | "/$/quota/{ds}"
-        | "/$/compaction/{ds}"
-        | "/$/tiering/{ds}"
-        | "/$/graphql/{ds}"
-        | "/$/cypher/{ds}"
-        | "/{ds}/prefixes"
-            if get =>
-        {
-            Dataset(Read)
-        }
-        // prefixes are dataset content; snapshots and history retention pin storage
-        "/{ds}/prefixes" => Dataset(Write),
-        // a storage quota is the operator's limit on a dataset, not its admins'
-        "/$/quota/{ds}" => Server(ServerPerm::ServerAdmin),
-        "/$/reason/{ds}"
-        | "/$/reason/{ds}/auto"
-        | "/$/reason/{ds}/query"
-        | "/$/text/{ds}"
-        | "/$/text/{ds}/rebuild"
-        | "/$/geo/{ds}"
-        | "/$/geo/{ds}/rebuild"
-        // the definitions name the graphs workers publish into
-        | "/$/jobs/{ds}/settings"
-        | "/$/git-sync/{ds}/config"
-        // resuming restored work decides which uncertain effects may happen again
-        | "/$/jobs/{ds}/recover"
-        | "/$/jobs/{ds}/deliveries"
-        | "/$/jobs/{ds}/deliveries/{id}"
-        | "/$/jobs/{ds}/recurring"
-        | "/$/jobs/{ds}/recurring/{name}"
-        // the settings name the protected graphs and review policies
-        | "/$/evidence/{ds}/settings"
-        | "/$/evidence/{ds}/detach"
-        | "/$/evidence/{ds}/identities/rebuild"
-        | "/$/evidence/{ds}/reauthenticate"
-        | "/$/evidence/{ds}/projections/reconcile"
-        // holds name commits of any branch and decide retained history
-        | "/$/evidence/{ds}/holds"
-        | "/$/evidence/{ds}/holds/{id}"
-        | "/$/vector/{ds}/{name}"
-        | "/$/vector/{ds}/{name}/rebuild"
-        | "/$/vector/{ds}/{name}/reembed"
-        | "/$/datasets/{ds}/clone"
-        | "/$/export/{ds}"
-        | "/$/compact/{ds}"
-        | "/$/compaction/{ds}"
-        | "/$/backup/{ds}"
-        | "/$/backups/{ds}"
-        | "/$/cache/clear/{ds}"
-        | "/$/snapshots/{ds}"
-        | "/$/snapshots/{ds}/{name}"
-        | "/$/snapshots/{ds}/{name}/rebase"
-        | "/$/snapshots/{ds}/{name}/text"
-        | "/$/history/{ds}"
-        // a stored mapping names connections, and can read any table they reach
-        | "/$/mappings/{ds}/{name}"
-        | "/$/validation/{ds}"
-        | "/$/validation/{ds}/backfill"
-        | "/$/graphql/{ds}"
-        | "/$/cypher/{ds}"
-        | "/$/rdfs/{ds}"
-        | "/$/describe/{ds}"
-        | "/$/service-cache/{ds}"
-        | "/$/aggregate-errors/{ds}" => Dataset(Admin),
-        // backups: the listing is filtered by the handler (names and types for dataset
-        // admins); a backup's handlers also check that it belongs to `{ds}`, and a
-        // restore needs admin on its target
-        "/$/repositories" if get => Caller,
-        "/$/repositories"
-        | "/$/repositories/{repo}"
-        | "/$/repositories/{repo}/protected/{backup}"
-        | "/$/repositories/{repo}/protected/{backup}/check"
-        | "/$/repositories/{repo}/protected/{backup}/restore"
-        | "/$/repositories/{repo}/test"
-        | "/$/repositories/{repo}/verify"
-        | "/$/repositories/{repo}/backups"
-        | "/$/repositories/{repo}/copy"
-        | "/$/server/backups"
-        | "/$/repositories/{repo}/gc"
-        | "/$/repositories/{repo}/locks"
-        | "/$/repositories/{repo}/locks/{id}"
-        | "/$/backup-policies"
-        | "/$/backup-policies/preview"
-        | "/$/backup-policies/{policy}"
-        | "/$/backup-policies/{policy}/run"
-        | "/$/backup-policies/{policy}/retention"
-        | "/$/backup-policies/{policy}/runs" => Server(ServerPerm::ServerAdmin),
-        "/api/v1/datasets/{ds}/backups" | "/api/v1/datasets/{ds}/backups/{repo}/{backup}" if get => Dataset(Read),
-        "/api/v1/datasets/{ds}/backups"
-        | "/api/v1/datasets/{ds}/backups/{repo}/{backup}"
-        | "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore"
-        | "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify" => Dataset(Admin),
-        "/api/v1/datasets/{ds}/replication"
-        | "/api/v1/datasets/{ds}/replication/commits"
-        | "/api/v1/datasets/{ds}/replication/captures"
-        | "/api/v1/datasets/{ds}/replication/captures/{id}"
-        | "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}"
-        | "/api/v1/datasets/{ds}/settings/replication" => Dataset(Read),
-        "/api/v1/datasets/{ds}/replication/promote"
-        | "/api/v1/datasets/{ds}/replication/demote"
-        | "/api/v1/datasets/{ds}/replication/follow"
-        | "/api/v1/datasets/{ds}/replication/pause"
-        | "/api/v1/datasets/{ds}/replication/resume"
-        | "/api/v1/datasets/{ds}/replication/reseed" => Server(ServerPerm::ServerAdmin),
-        "/{ds}/update"
-        | "/{ds}/upload"
-        | "/{ds}/facts"
-        | "/{ds}/memory/episode"
-        | "/{ds}/claims"
-        | "/{ds}/claims/review"
-        | "/{ds}/claims/withdraw"
-        | "/{ds}/mappings/{name}/run" => Dataset(Write),
-        "/{ds}/memory/brief" => Dataset(Read),
-        // inspection of visible runs reads, and every transition writes
-        "/$/jobs/{ds}" | "/$/jobs/{ds}/{id}" if get => Dataset(Read),
-        // the handler shows a run only to its requester and to admins of the dataset
-        "/$/git-sync/{ds}/remotes/{remote}/runs/{id}" => Dataset(Read),
-        "/$/jobs/{ds}"
-        | "/$/jobs/{ds}/claim"
-        | "/$/jobs/{ds}/{id}/renew"
-        | "/$/jobs/{ds}/{id}/publish"
-        | "/$/jobs/{ds}/{id}/fail"
-        | "/$/jobs/{ds}/{id}/cancel"
-        | "/$/jobs/{ds}/{id}/retry"
-        | "/$/git-sync/{ds}/remotes/{remote}/sync" => Dataset(Write),
-        "/{ds}/sources" if get => Dataset(Read),
-        "/{ds}/sources" => Dataset(Write),
-        // a method that is refused anyway needs only read, so a reader learns the 405
-        "/{ds}/patch" if safe(method) => Dataset(Read),
-        "/{ds}/patch" => Dataset(Write),
-        "/{ds}/data" | "/{ds}/{*graph}" if get => Dataset(Read),
-        "/{ds}/data" | "/{ds}/{*graph}" => Dataset(Write),
         "/{ds}" => {
             let ct = media_type(headers);
             if has_param(uri, "update") || ct == "application/sparql-update" {
@@ -1030,119 +97,21 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
                 Dataset(Write)
             }
         }
-        _ => return None,
+        _ => action(route, method, uri)
+            .map(|a| a.auth.need())
+            .or_else(|| {
+                binding(route, method).map(|b| {
+                    crate::http::catalog::CATALOG.actions[&b.action_id]
+                        .auth
+                        .need()
+                })
+            })?,
     })
 }
 
-/// The endpoint of a request that needs a level on a dataset, for grants limited to some
-/// endpoints; `None` for routes that need `admin`, which only unlimited grants give.
 pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Endpoint> {
     let get = matches!(*method, Method::GET | Method::HEAD);
     Some(match route {
-        // a run of a stored query or update: the handler checks the query endpoint for
-        // a SPARQL query, the graphql endpoint for a GraphQL one, and write through the
-        // update endpoint for an update, once it knows which the definition is
-        "/{ds}/queries/{name}" => return None,
-        // keeping a private query needs the query endpoint, as C16 says
-        "/$/queries/{ds}/{name}" if !get => Endpoint::Query,
-        "/{ds}/sparql"
-        | "/{ds}/query"
-        | "/{ds}/explain"
-        | "/{ds}/check"
-        | "/{ds}/recall"
-        | "/{ds}/memory/link"
-        | "/{ds}/memory/template"
-        | "/{ds}/memory/timeline"
-        | "/{ds}/claims/resolve"
-        | "/{ds}/temporal/select"
-        | "/{ds}/claims/identities"
-        | "/{ds}/claims/dependents"
-        | "/{ds}/sparql/diagnose"
-        | "/{ds}/sparql/diff"
-        | "/{ds}/sparql/explain"
-        | "/{ds}/ask"
-        | "/{ds}/memory/brief"
-        | "/{ds}/text"
-        | "/{ds}/geo"
-        | "/{ds}/live" | "/{ds}/live/ws"
-        | "/$/algo/{ds}/export"
-        | "/$/graph/{ds}/groups"
-        | "/$/graph/{ds}/facets"
-        | "/$/graphrag/{ds}/memberships"
-        | "/$/reason/{ds}/explain"
-        | "/$/reason/{ds}/diff"
-        | "/$/reason/{ds}/justify"
-        | "/$/forms/{ds}" => Endpoint::Query,
-        "/$/forms/{ds}/check" | "/$/forms/{ds}/save" => Endpoint::Update,
-        "/$/ontology/{ds}/entity" if !get => Endpoint::Update,
-        "/$/ontology/{ds}"
-        | "/$/ontology/{ds}/check"
-        | "/$/ontology/{ds}/classify"
-        | "/$/ontology/{ds}/guards"
-        | "/$/ontology/{ds}/module"
-        | "/$/ontology/{ds}/parse"
-        | "/$/ontology/{ds}/dl-query"
-        | "/$/ontology/{ds}/entities"
-        | "/$/ontology/{ds}/iri-policy"
-        | "/$/ontology/{ds}/search"
-        | "/$/ontology/{ds}/hierarchy"
-        | "/$/ontology/{ds}/individuals"
-        | "/$/ontology/{ds}/classification"
-        | "/$/ontology/{ds}/term"
-        | "/$/ontology/{ds}/patterns/preview"
-        // co-editing presence checks write in the handler when mode is editing
-        | "/$/ontology/{ds}/coedit/presence"
-        | "/$/ontology/{ds}/coedit/stream"
-        | "/$/ontology/{ds}/entity" => Endpoint::Query,
-        "/$/ontology/{ds}/axioms" if get => Endpoint::Query,
-        "/$/ontology/{ds}/axioms" | "/$/ontology/{ds}/patterns/apply" => Endpoint::Update,
-        "/$/ontology/{ds}/imports" if get => Endpoint::Query,
-        "/$/ontology/{ds}/auto" if get => Endpoint::Query,
-        "/$/ontology/{ds}/imports"
-        | "/$/ontology/{ds}/imports/catalog"
-        | "/$/ontology/{ds}/imports/fetch" => Endpoint::Update,
-        "/{ds}/cypher" => Endpoint::Query,
-        "/{ds}/graphql" | "/{ds}/graphql/schema" => Endpoint::Graphql,
-        "/{ds}/update"
-        | "/{ds}/facts"
-        | "/{ds}/memory/episode"
-        | "/{ds}/claims"
-        | "/{ds}/claims/review"
-        | "/{ds}/claims/withdraw" => Endpoint::Update,
-        "/{ds}/sources" if get => Endpoint::Query,
-        "/{ds}/sources" => Endpoint::Update,
-        "/$/jobs/{ds}" | "/$/jobs/{ds}/{id}" if get => Endpoint::Query,
-        "/$/git-sync/{ds}/remotes/{remote}/runs/{id}" => Endpoint::Query,
-        "/$/jobs/{ds}"
-        | "/$/jobs/{ds}/claim"
-        | "/$/jobs/{ds}/{id}/renew"
-        | "/$/jobs/{ds}/{id}/publish"
-        | "/$/jobs/{ds}/{id}/fail"
-        | "/$/jobs/{ds}/{id}/cancel"
-        | "/$/jobs/{ds}/{id}/retry"
-        | "/$/git-sync/{ds}/remotes/{remote}/sync" => Endpoint::Update,
-        "/{ds}/get" => Endpoint::GspR,
-        "/{ds}/data" | "/{ds}/{*graph}" if get => Endpoint::GspR,
-        "/{ds}/data" | "/{ds}/{*graph}" => Endpoint::GspRw,
-        "/{ds}/upload"
-        | "/{ds}/mappings/{name}/run"
-        | "/$/sources/{ds}/load"
-        | "/$/sources/{ds}/manifests/{commit}/reload"
-        | "/$/resources/{id}/versions/{version}/bundle/{ds}" => Endpoint::Upload,
-        "/$/sources/{ds}/manifests/{commit}" => Endpoint::Query,
-        "/$/resources/{id}/versions/{version}/lock/propose/{ds}" | "/$/resources/{id}/mint/{ds}" => Endpoint::Update,
-        "/{ds}/patch" => Endpoint::Patch,
-        "/api/v1/datasets/{ds}/replication"
-        | "/api/v1/datasets/{ds}/replication/commits"
-        | "/api/v1/datasets/{ds}/replication/captures"
-        | "/api/v1/datasets/{ds}/replication/captures/{id}"
-        | "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}"
-        | "/api/v1/datasets/{ds}/settings/replication" => Endpoint::Replication,
-        "/{ds}/shacl" => Endpoint::Shacl,
-        "/{ds}/shex" => Endpoint::Shex,
-        "/{ds}/diff" | "/{ds}/changes" | "/{ds}/history" => Endpoint::Diff,
-        // a diff of axioms reads the history, as the diff of triples does
-        "/$/ontology/{ds}/diff" => Endpoint::Diff,
         "/{ds}" => {
             let ct = media_type(headers);
             if has_param(uri, "update") || ct == "application/sparql-update" {
@@ -1163,52 +132,13 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
                 Endpoint::GspRw
             }
         }
-        r if r.contains("{ds}") => match need(route, method, uri, headers) {
-            Some(Need::Dataset(Level::Read | Level::Write)) => Endpoint::Info,
-            _ => return None,
-        },
-        _ => return None,
+        _ => action(route, method, uri)?.auth.endpoint()?,
     })
 }
 
-/// Routes that read or change the whole dataset at once (statistics, index status,
-/// reasoning diagnostics, backups, validation, prefix changes), which a caller limited to
-/// some graphs may not use.
-pub fn whole_dataset(route: &str, method: &Method) -> bool {
-    let get = matches!(*method, Method::GET | Method::HEAD);
-    match route {
-        "/$/stats/{ds}"
-        | "/$/reason/{ds}/diagnostics"
-        | "/$/vector/{ds}"
-        | "/$/vector/{ds}/{name}/recall"
-        | "/{ds}/shacl"
-        | "/{ds}/shex"
-        // result keys and counts would reveal triples of hidden graphs
-        | "/$/validation/{ds}/timeline"
-        | "/$/validation/{ds}/results"
-        | "/$/validation/{ds}/backfill"
-        | "/$/validation/{ds}/introduced"
-        | "/api/v1/datasets/{ds}/replication"
-        | "/api/v1/datasets/{ds}/replication/commits"
-        | "/api/v1/datasets/{ds}/replication/captures"
-        | "/api/v1/datasets/{ds}/replication/captures/{id}"
-        | "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}"
-        | "/api/v1/datasets/{ds}/settings/replication" => true,
-        "/$/reason/{ds}"
-        | "/$/reason/{ds}/query"
-        | "/$/text/{ds}"
-        | "/$/geo/{ds}"
-        | "/$/vector/{ds}/{name}"
-        | "/api/v1/datasets/{ds}/backups"
-        | "/api/v1/datasets/{ds}/backups/{repo}/{backup}"
-        | "/$/history/{ds}"
-        | "/$/rdfs/{ds}"
-        | "/$/quota/{ds}"
-        | "/$/compaction/{ds}"
-        | "/$/tiering/{ds}" => get,
-        "/{ds}/prefixes" => !get,
-        _ => false,
-    }
+#[cfg(test)]
+fn whole_dataset(route: &str, method: &Method) -> bool {
+    action(route, method, &Uri::default()).is_some_and(|a| a.auth.whole_dataset)
 }
 
 /// The origin of `public_url`, or else the request's own (`X-Forwarded-Proto` or either
@@ -1358,7 +288,7 @@ fn open_gate(st: &AppState, req: &Request) -> Option<Response> {
     let route = req.extensions().get::<MatchedPath>()?.as_str();
     let need = need(route, req.method(), req.uri(), req.headers())
         .unwrap_or(Need::Server(ServerPerm::ServerAdmin));
-    if (route == "/{ds}/live/ws" || origin_gated(req.method(), need))
+    if (route == "/api/v1/datasets/{ds}/live/ws" || origin_gated(req.method(), need))
         && cross_origin(req.headers(), |o| super::api::cors_allowed(st, o), None)
     {
         return Some(json_error(
@@ -1506,14 +436,14 @@ fn with_report(mut r: Response, report: AuthReport) -> Response {
 }
 
 /// The view that a view management request names (`PUT` or `DELETE` of
-/// `/$/views/{ds}/{name}`, `POST /$/views/{ds}/{name}/rebuild`), when `route` is one.
+/// `/api/v1/datasets/{ds}/views/{name}`, `POST /api/v1/datasets/{ds}/views/{name}/rebuild`), when `route` is one.
 fn managed_view(route: &str, method: &Method, path: &str) -> Option<String> {
     let mut segments = path.rsplit('/');
     let name = match route {
-        "/$/views/{ds}/{name}" if !matches!(*method, Method::GET | Method::HEAD) => {
+        "/api/v1/datasets/{ds}/views/{name}" if !matches!(*method, Method::GET | Method::HEAD) => {
             segments.next()?
         }
-        "/$/views/{ds}/{name}/rebuild" => segments.nth(1)?,
+        "/api/v1/datasets/{ds}/views/{name}/rebuild" => segments.nth(1)?,
         _ => return None,
     };
     Some(
@@ -1734,17 +664,14 @@ pub async fn middleware(State(st): State<Arc<AppState>>, req: Request, next: Nex
         crate::http::add_request_id(&mut r, id);
         return r;
     }
-    // Enforce static mTLS peer allowlist on replication data routes independently of the
-    // open-server fallback when `--tls-client-ca` / `--peer-roster-file` / `[[peers]]` is
-    // configured (spec F10 §4.8, §13.1, P1-1). Ordinary non-replication routes keep open
-    // TLS behavior.
+    // An open server does not grant an anonymous caller the replication
+    // endpoint. Without an auth policy only a rostered peer can read it.
     let matched_route = req
         .extensions()
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_string());
     if let Some(route) = matched_route.as_deref()
         && is_replication_data_route(route)
-        && st.replication.peer_auth_enforced()
     {
         let id = req
             .headers()
@@ -1799,20 +726,20 @@ async fn authorized(st: &Arc<AppState>, p: Principal, mut req: Request, next: Ne
     if st.residency.enabled()
         && st.phase() == crate::obs::Phase::Ready
         && let Some(route) = req.extensions().get::<MatchedPath>().map(|m| m.as_str())
-        && route != "/$/ready/{ds}"
+        && route != "/api/v1/datasets/{ds}/ready"
         && matches!(
             need(route, req.method(), req.uri(), req.headers()),
             Some(Need::Dataset(_) | Need::Server(ServerPerm::ServerAdmin))
         )
         && let Some(name) = ds_of(route, req.uri())
-        && !(route == "/$/datasets/{ds}"
+        && !(matches!(route, "/$/datasets/{ds}" | "/api/v1/datasets/{ds}")
             && req.method() == Method::DELETE
             && st.catalog.refusal(&name).is_some())
     {
         // Forms resolve the query, body and session branch together. Only
         // their handler can authorize the resulting target for Update.
         let branch = match route {
-            "/$/forms/{ds}/check" | "/$/forms/{ds}/save" => None,
+            "/api/v1/datasets/{ds}/forms/check" | "/api/v1/datasets/{ds}/forms/save" => None,
             _ => req
                 .extensions()
                 .get::<crate::http::branches::SelectedBranch>()
@@ -1824,10 +751,10 @@ async fn authorized(st: &Arc<AppState>, p: Principal, mut req: Request, next: Ne
             Ok(held) => lease = held,
         }
         // Management must take exclusive ownership in the handler.
-        if matches!(
-            route,
-            "/$/datasets/{ds}/rename" | "/api/v1/datasets/{ds}/replication/reseed"
-        ) || (route == "/$/datasets/{ds}" && req.method() == Method::DELETE)
+        if matches!(route, "/api/v1/datasets/{ds}/replication/reseed")
+            || (route == "/api/v1/datasets/{ds}" && req.method() == Method::PATCH)
+            || (matches!(route, "/$/datasets/{ds}" | "/api/v1/datasets/{ds}")
+                && req.method() == Method::DELETE)
             || route.ends_with("/restore")
         {
             lease = None;
@@ -1842,7 +769,7 @@ async fn authorized(st: &Arc<AppState>, p: Principal, mut req: Request, next: Ne
     }
 }
 
-/// Mark a `POST /{ds}/queries/{name}` with the kind of the definition that `p` resolves
+/// Mark a `POST /api/v1/datasets/{ds}/stored-queries/{name}/run` with the kind of the definition that `p` resolves
 /// in the catalog of the branch the request chose, for the version in its URI and the
 /// owner it names, so that the rate limiter and the
 /// memory admission behind this layer charge a stored update as an update and the run
@@ -1853,11 +780,11 @@ fn mark_stored_run(st: &AppState, p: &Principal, req: &mut Request) {
         return;
     }
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
-    if route != Some("/{ds}/queries/{name}") {
+    if route != Some("/api/v1/datasets/{ds}/stored-queries/{name}/run") {
         return;
     }
     let path = req.uri().path();
-    let mut segs = path.rsplitn(3, '/');
+    let mut segs = path.rsplit('/').skip(1);
     let (Some(name), Some(_), Some(ds)) = (segs.next(), segs.next(), segs.next()) else {
         return;
     };
@@ -2134,7 +1061,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
     };
     // a refused origin or CSRF token on an auth route (a login, a token, a device
     // approval) is a failed authentication too
-    let auth_route = route.starts_with("/$/auth/");
+    let auth_route = route.starts_with("/api/v1/auth/");
     let csrf_failed = |mut r: Response| {
         if auth_route {
             r.extensions_mut().insert(crate::ratelimit::AuthFailed);
@@ -2153,12 +1080,12 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
     // a write to a read-only direct endpoint is refused by its handler, so it needs read
     let direct_read = direct_read_only(st, &route, req.uri());
     let need = match need {
-        Need::Dataset(Level::Write) if direct_read => Need::Dataset(Level::Read),
+        _ if direct_read => Need::Dataset(Level::Read),
         n => n,
     };
 
     // 3. CSRF gates: (a) the origin, (b) the synchronizer token of ambient principals
-    if (route == "/{ds}/live/ws" || origin_gated(&method, need))
+    if (binding(&route, &method).is_some_and(|b| b.origin) || origin_gated(&method, need))
         && cross_origin(
             req.headers(),
             |o| super::api::cors_allowed(st, o),
@@ -2171,7 +1098,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
     if (!safe(&method) || writes_on_read(&route, req.uri()))
         && p.is_ambient()
         && (p.kind != super::Kind::Cert || from_browser(req.headers()))
-        && !cli_grant_route(&route)
+        && binding(&route, &method).is_none_or(|b| b.csrf || writes_on_read(&route, req.uri()))
     {
         let sent = req
             .headers()
@@ -2226,17 +1153,9 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
             let ds = ds_of(&route, req.uri()).unwrap_or_default();
             // the branch routes need the dataset visible on some branch; their handlers
             // check each branch a request names
-            let branch_routes = route.starts_with("/$/branches/")
-                || route.starts_with("/$/gate/")
-                || route.starts_with("/$/vocabularies/")
-                || route.starts_with("/api/v1/datasets/{ds}/merge-requests")
-                || route.starts_with("/api/v1/datasets/{ds}/change-requests")
-                || route.starts_with("/$/merge/")
-                || route.starts_with("/$/revert/")
-                || route.starts_with("/$/cherry-pick/")
-                || route.starts_with("/$/commit-graph/")
-                || route == "/$/forms/{ds}/check"
-                || route == "/$/forms/{ds}/save";
+            let grant = action(&route, &method, req.uri()).map(|a| &a.auth);
+            let branch_routes =
+                grant.is_some_and(|g| g.visibility.as_deref() == Some("any-branch"));
             let have = if branch_routes {
                 p.level_any_branch(&ds)
             } else {
@@ -2311,7 +1230,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
             // routes that report on, or change, every graph at once refuse a caller whose
             // grants cover only some graphs
             if let Some(e) = e
-                && whole_dataset(&route, &method)
+                && grant.is_some_and(|g| g.whole_dataset)
                 && p.view(&ds, e).is_some()
             {
                 count(Denied::Forbidden);
@@ -2392,22 +1311,42 @@ mod tests {
     #[test]
     fn an_ontology_summary_that_fetches_imports_is_a_gated_write() {
         let n = |m: Method, uri: &str| {
-            need("/$/ontology/{ds}", &m, &uri.parse().unwrap(), &h(&[])).unwrap()
+            need(
+                "/api/v1/datasets/{ds}/ontology",
+                &m,
+                &uri.parse().unwrap(),
+                &h(&[]),
+            )
+            .unwrap()
         };
         let r = Need::Dataset(Level::Read);
         let a = Need::Dataset(Level::Admin);
-        assert_eq!(n(Method::GET, "/$/ontology/ds"), r);
-        assert_eq!(n(Method::GET, "/$/ontology/ds?imports=dataset"), r);
-        assert_eq!(n(Method::GET, "/$/ontology/ds?imports=fetch"), a);
-        assert_eq!(n(Method::HEAD, "/$/ontology/ds?imports=fetch"), a);
+        assert_eq!(n(Method::GET, "/api/v1/datasets/ds/ontology"), r);
+        assert_eq!(
+            n(Method::GET, "/api/v1/datasets/ds/ontology?imports=dataset"),
+            r
+        );
+        assert_eq!(
+            n(Method::GET, "/api/v1/datasets/ds/ontology?imports=fetch"),
+            a
+        );
+        assert_eq!(
+            n(Method::HEAD, "/api/v1/datasets/ds/ontology?imports=fetch"),
+            a
+        );
         // a repeated parameter cannot hide the fetch from the gates
         assert_eq!(
-            n(Method::GET, "/$/ontology/ds?imports=dataset&imports=fetch"),
+            n(
+                Method::GET,
+                "/api/v1/datasets/ds/ontology?imports=dataset&imports=fetch"
+            ),
             a
         );
         assert!(origin_gated(&Method::GET, a));
-        let fetching: Uri = "/$/ontology/ds?view=head&imports=fetch".parse().unwrap();
-        assert!(writes_on_read("/$/ontology/{ds}", &fetching));
+        let fetching: Uri = "/api/v1/datasets/ds/ontology?view=head&imports=fetch"
+            .parse()
+            .unwrap();
+        assert!(writes_on_read("/api/v1/datasets/{ds}/ontology", &fetching));
         for suffix in [
             "axioms",
             "entities",
@@ -2418,19 +1357,19 @@ mod tests {
             "term",
             "search",
         ] {
-            let route = format!("/$/ontology/{{ds}}/{suffix}");
+            let route = format!("/api/v1/datasets/{{ds}}/ontology/{suffix}");
             assert!(writes_on_read(&route, &fetching));
             assert_eq!(need(&route, &Method::GET, &fetching, &h(&[])), Some(a));
         }
         assert!(!writes_on_read(
-            "/$/ontology/{ds}",
-            &"/$/ontology/ds?imports=true".parse().unwrap()
+            "/api/v1/datasets/{ds}/ontology",
+            &"/api/v1/datasets/ds/ontology?imports=true".parse().unwrap()
         ));
     }
 
     #[test]
     fn validation_routes_read_the_dataset() {
-        for route in ["/{ds}/shacl", "/{ds}/shex"] {
+        for route in ["/{ds}/shacl", "/api/v1/datasets/{ds}/validation/shex"] {
             let n = need(route, &Method::POST, &"/ds/x".parse().unwrap(), &h(&[]));
             assert_eq!(n, Some(Need::Dataset(Level::Read)), "{route}");
         }
@@ -2440,11 +1379,31 @@ mod tests {
     fn the_quality_record_is_read_by_readers_of_every_graph() {
         let n = |m: &Method, r: &str| need(r, m, &"/x".parse().unwrap(), &h(&[]));
         for (m, route, level) in [
-            (Method::GET, "/$/validation/{ds}/timeline", Level::Read),
-            (Method::GET, "/$/validation/{ds}/results", Level::Read),
-            (Method::POST, "/$/validation/{ds}/results", Level::Read),
-            (Method::POST, "/$/validation/{ds}/introduced", Level::Read),
-            (Method::POST, "/$/validation/{ds}/backfill", Level::Admin),
+            (
+                Method::GET,
+                "/api/v1/datasets/{ds}/validation/timeline",
+                Level::Read,
+            ),
+            (
+                Method::GET,
+                "/api/v1/datasets/{ds}/validation/results",
+                Level::Read,
+            ),
+            (
+                Method::POST,
+                "/api/v1/datasets/{ds}/validation/results",
+                Level::Read,
+            ),
+            (
+                Method::POST,
+                "/api/v1/datasets/{ds}/validation/introduced",
+                Level::Read,
+            ),
+            (
+                Method::POST,
+                "/api/v1/datasets/{ds}/validation/backfill",
+                Level::Admin,
+            ),
         ] {
             assert_eq!(n(&m, route), Some(Need::Dataset(level)), "{m} {route}");
             assert!(whole_dataset(route, &m), "{m} {route}");
@@ -2453,7 +1412,14 @@ mod tests {
 
     #[test]
     fn a_quota_is_read_by_readers_and_set_by_server_admins() {
-        let n = |m: Method| need("/$/quota/{ds}", &m, &"/x".parse().unwrap(), &h(&[]));
+        let n = |m: Method| {
+            need(
+                "/api/v1/datasets/{ds}/settings/quota",
+                &m,
+                &"/x".parse().unwrap(),
+                &h(&[]),
+            )
+        };
         assert_eq!(n(Method::GET), Some(Need::Dataset(Level::Read)));
         for m in [Method::PUT, Method::DELETE] {
             assert_eq!(n(m), Some(Need::Server(ServerPerm::ServerAdmin)));
@@ -2464,32 +1430,41 @@ mod tests {
     fn backup_route_needs() {
         let n = |m: Method, route: &str| need(route, &m, &"/x".parse().unwrap(), &h(&[]));
         let admin = Some(Need::Server(ServerPerm::ServerAdmin));
-        assert_eq!(n(Method::GET, "/$/repositories"), Some(Need::Caller));
-        assert_eq!(n(Method::POST, "/$/repositories"), admin);
+        assert_eq!(
+            n(Method::GET, "/api/v1/server/backups/repositories"),
+            Some(Need::Caller)
+        );
+        assert_eq!(
+            n(Method::POST, "/api/v1/server/backups/repositories"),
+            admin
+        );
         for route in [
-            "/$/repositories/{repo}",
-            "/$/repositories/{repo}/backups",
-            "/$/repositories/{repo}/protected/{backup}",
-            "/$/repositories/{repo}/locks",
-            "/$/backup-policies",
-            "/$/backup-policies/{policy}/runs",
+            "/api/v1/server/backups/repositories/{repo}",
+            "/api/v1/server/backups/repositories/{repo}/backups",
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}",
+            "/api/v1/server/backups/repositories/{repo}/locks",
+            "/api/v1/server/backups/policies",
+            "/api/v1/server/backups/policies/{policy}/runs",
         ] {
             assert_eq!(n(Method::GET, route), admin, "{route}");
         }
         for route in [
-            "/$/repositories/{repo}/protected/{backup}/check",
-            "/$/repositories/{repo}/protected/{backup}/restore",
-            "/$/repositories/{repo}/test",
-            "/$/repositories/{repo}/verify",
-            "/$/repositories/{repo}/gc",
-            "/$/backup-policies/preview",
-            "/$/backup-policies/{policy}/run",
-            "/$/backup-policies/{policy}/retention",
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}/check",
+            "/api/v1/server/backups/repositories/{repo}/protected/{backup}/restore",
+            "/api/v1/server/backups/repositories/{repo}/test",
+            "/api/v1/server/backups/repositories/{repo}/verify",
+            "/api/v1/server/backups/repositories/{repo}/gc",
+            "/api/v1/server/backups/policies/preview",
+            "/api/v1/server/backups/policies/{policy}/run",
+            "/api/v1/server/backups/policies/{policy}/retention",
         ] {
             assert_eq!(n(Method::POST, route), admin, "{route}");
         }
         assert_eq!(
-            n(Method::DELETE, "/$/repositories/{repo}/locks/{id}"),
+            n(
+                Method::DELETE,
+                "/api/v1/server/backups/repositories/{repo}/locks/{id}"
+            ),
             admin
         );
         let read = Some(Need::Dataset(Level::Read));
@@ -2534,10 +1509,13 @@ mod tests {
             Some("wiki")
         );
         // cancelling is checked by the handler
-        assert_eq!(n(Method::DELETE, "/$/tasks/{id}"), Some(Need::Caller));
+        assert_eq!(
+            n(Method::POST, "/api/v1/server/tasks/{id}/cancel"),
+            Some(Need::Caller)
+        );
         // formatting and linting read no dataset
-        assert_eq!(n(Method::POST, "/$/format"), Some(Need::Caller));
-        assert_eq!(n(Method::POST, "/$/lint"), Some(Need::Caller));
+        assert_eq!(n(Method::POST, "/api/v1/tools/format"), Some(Need::Caller));
+        assert_eq!(n(Method::POST, "/api/v1/tools/lint"), Some(Need::Caller));
     }
 
     #[test]
@@ -2545,15 +1523,23 @@ mod tests {
         let n = |m: Method, route: &str| need(route, &m, &"/x".parse().unwrap(), &h(&[]));
         let read = Some(Need::Dataset(Level::Read));
         let adm = Some(Need::Dataset(Level::Admin));
-        assert_eq!(n(Method::GET, "/$/geo/{ds}"), read);
-        assert_eq!(n(Method::PUT, "/$/geo/{ds}"), adm);
-        assert_eq!(n(Method::DELETE, "/$/geo/{ds}"), adm);
-        assert_eq!(n(Method::POST, "/$/geo/{ds}/rebuild"), adm);
-        assert_eq!(n(Method::GET, "/{ds}/geo"), read);
-        assert_eq!(n(Method::POST, "/$/geo/convert"), Some(Need::Caller));
-        let uri: Uri = "/$/geo/places/rebuild".parse().unwrap();
+        assert_eq!(n(Method::GET, "/api/v1/datasets/{ds}/indexes/geo"), read);
+        assert_eq!(n(Method::PUT, "/api/v1/datasets/{ds}/indexes/geo"), adm);
+        assert_eq!(n(Method::DELETE, "/api/v1/datasets/{ds}/indexes/geo"), adm);
         assert_eq!(
-            ds_of("/$/geo/{ds}/rebuild", &uri).as_deref(),
+            n(Method::POST, "/api/v1/datasets/{ds}/indexes/geo/rebuild"),
+            adm
+        );
+        assert_eq!(n(Method::GET, "/api/v1/datasets/{ds}/search/geo"), read);
+        assert_eq!(
+            n(Method::POST, "/api/v1/tools/geo/convert"),
+            Some(Need::Caller)
+        );
+        let uri: Uri = "/api/v1/datasets/places/indexes/geo/rebuild"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            ds_of("/api/v1/datasets/{ds}/indexes/geo/rebuild", &uri).as_deref(),
             Some("places")
         );
     }

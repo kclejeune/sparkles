@@ -123,7 +123,11 @@ async fn reads_at_past_commits() {
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.text().contains("urn:a") && !r.text().contains("urn:b"));
     assert_eq!(r.header("sparkles-commit").as_deref(), Some("1"));
-    let r = get(&s.app, &format!("/h/explain?query={}&at=1", enc(Q))).await;
+    let r = get(
+        &s.app,
+        &format!("/api/v1/datasets/h/sparql/plan?query={}&at=1", enc(Q)),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.header("sparkles-commit").as_deref(), Some("1"));
 }
@@ -176,18 +180,21 @@ async fn snapshots_history_and_gone_commits() {
     let s = server().await;
     let r = post(
         &s.app,
-        "/$/snapshots/h",
+        "/api/v1/datasets/h/snapshots",
         "application/json",
         r#"{"name":"v1","at":"commit:1","note":"first"}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    assert_eq!(r.header("location").as_deref(), Some("/$/snapshots/h/v1"));
+    assert_eq!(
+        r.header("location").as_deref(),
+        Some("/api/v1/datasets/h/snapshots/v1")
+    );
     assert_eq!(r.json()["seq"], 1);
     // idempotent, then a conflict
     let again = post(
         &s.app,
-        "/$/snapshots/h",
+        "/api/v1/datasets/h/snapshots",
         "application/json",
         r#"{"name":"v1","at":"1"}"#,
     )
@@ -195,7 +202,7 @@ async fn snapshots_history_and_gone_commits() {
     assert_eq!(again.status, StatusCode::OK);
     let conflict = post(
         &s.app,
-        "/$/snapshots/h",
+        "/api/v1/datasets/h/snapshots",
         "application/json",
         r#"{"name":"v1","at":"2"}"#,
     )
@@ -211,7 +218,9 @@ async fn snapshots_history_and_gone_commits() {
     // the compaction is a background task, slow on a loaded machine
     let mut done = false;
     for _ in 0..6000 {
-        let h = get(&s.app, "/$/history/h").await.json();
+        let h = get(&s.app, "/api/v1/datasets/h/settings/retention")
+            .await
+            .json();
         if h["generations"].as_array().unwrap().len() == 2 {
             done = true;
             assert_eq!(
@@ -224,24 +233,26 @@ async fn snapshots_history_and_gone_commits() {
     }
     assert!(done, "compaction did not finish");
     assert_eq!(rows(&subjects(&s.app, "snapshot:v1").await), ["urn:a"]);
-    let list = get(&s.app, "/$/snapshots/h").await.json();
+    let list = get(&s.app, "/api/v1/datasets/h/snapshots").await.json();
     assert_eq!(list["snapshots"][0]["name"], "v1");
     assert_eq!(
-        get(&s.app, "/$/snapshots/h/v1").await.json()["note"],
+        get(&s.app, "/api/v1/datasets/h/snapshots/v1").await.json()["note"],
         "first"
     );
-    let commits = get(&s.app, "/$/commits/h").await.json();
+    let commits = get(&s.app, "/api/v1/datasets/h/commits").await.json();
     assert_eq!(commits["oldestReconstructable"], 0);
     // deleting the pin: no state holds commit 1, and the change log rebuilds it
     let r = send(
         &s.app,
-        Request::delete("/$/snapshots/h/v1")
+        Request::delete("/api/v1/datasets/h/snapshots/v1")
             .body(Body::empty())
             .unwrap(),
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let h = get(&s.app, "/$/history/h").await.json();
+    let h = get(&s.app, "/api/v1/datasets/h/settings/retention")
+        .await
+        .json();
     assert_eq!(h["oldestReconstructable"], 3);
     assert_eq!(
         h["reconstructableFromLog"],
@@ -251,7 +262,7 @@ async fn snapshots_history_and_gone_commits() {
     // without the log it is gone for good
     let r = send(
         &s.app,
-        Request::put("/$/history/h")
+        Request::put("/api/v1/datasets/h/settings/retention")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"changeLog":{"enabled":false}}"#))
             .unwrap(),
@@ -268,7 +279,7 @@ async fn snapshots_history_and_gone_commits() {
     );
     assert_eq!(j["oldestReconstructable"], 3);
     assert_eq!(j["metadata"]["seq"], 1);
-    let commits = get(&s.app, "/$/commits/h").await.json();
+    let commits = get(&s.app, "/api/v1/datasets/h/commits").await.json();
     let c1 = commits["commits"]
         .as_array()
         .unwrap()
@@ -280,7 +291,7 @@ async fn snapshots_history_and_gone_commits() {
     // retention over HTTP
     let r = send(
         &s.app,
-        Request::put("/$/history/h")
+        Request::put("/api/v1/datasets/h/settings/retention")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"keepCommits":5,"keepAge":"7d"}"#))
             .unwrap(),
@@ -326,7 +337,11 @@ async fn pruned_equal_branch_time_omits_unknown_commit_in_every_read_route() {
     for path in [
         format!("/h/sparql?branch=child&query={}&at={}", enc(Q), enc(&at)),
         format!("/h/data?branch=child&default&at={}", enc(&at)),
-        format!("/h/explain?branch=child&query={}&at={}", enc(Q), enc(&at)),
+        format!(
+            "/api/v1/datasets/h/sparql/plan?branch=child&query={}&at={}",
+            enc(Q),
+            enc(&at)
+        ),
     ] {
         let r = get(&app, &path).await;
         assert_eq!(r.status, StatusCode::GONE, "{}", r.text());
@@ -354,7 +369,7 @@ async fn retention_refuses_overflow_and_prunes_only_unpinned_history() {
     let put = |body: &'static str| {
         send(
             &app,
-            Request::put("/$/history/h")
+            Request::put("/api/v1/datasets/h/settings/retention")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body))
                 .unwrap(),
@@ -377,14 +392,21 @@ async fn retention_refuses_overflow_and_prunes_only_unpinned_history() {
     for expires in ["18446744073709551615", "9223372036854775"] {
         let body = format!(r#"{{"name":"bad","expires":{expires}}}"#);
         assert_eq!(
-            post(&app, "/$/snapshots/h", "application/json", &body)
-                .await
-                .status,
+            post(
+                &app,
+                "/api/v1/datasets/h/snapshots",
+                "application/json",
+                &body
+            )
+            .await
+            .status,
             StatusCode::BAD_REQUEST
         );
     }
     assert_eq!(
-        get(&app, "/$/history/h").await.json()["retention"]["keepCommits"],
+        get(&app, "/api/v1/datasets/h/settings/retention")
+            .await
+            .json()["retention"]["keepCommits"],
         10
     );
     for n in 1..=3 {
@@ -397,13 +419,15 @@ async fn retention_refuses_overflow_and_prunes_only_unpinned_history() {
         );
         ds.store.compact().unwrap();
     }
-    let before = get(&app, "/$/history/h").await.json();
+    let before = get(&app, "/api/v1/datasets/h/settings/retention")
+        .await
+        .json();
     let bytes = before["bytes"].as_u64().unwrap();
     assert!(bytes > 0);
     assert_eq!(before["generations"].as_array().unwrap().len(), 4);
     let pin = post(
         &app,
-        "/$/snapshots/h",
+        "/api/v1/datasets/h/snapshots",
         "application/json",
         r#"{"name":"pinned","at":"commit:1"}"#,
     )
@@ -420,7 +444,7 @@ async fn retention_refuses_overflow_and_prunes_only_unpinned_history() {
     assert_eq!(
         send(
             &app,
-            Request::delete("/$/snapshots/h/pinned")
+            Request::delete("/api/v1/datasets/h/snapshots/pinned")
                 .body(Body::empty())
                 .unwrap()
         )
@@ -428,7 +452,9 @@ async fn retention_refuses_overflow_and_prunes_only_unpinned_history() {
         .status,
         StatusCode::NO_CONTENT
     );
-    let after = get(&app, "/$/history/h").await.json();
+    let after = get(&app, "/api/v1/datasets/h/settings/retention")
+        .await
+        .json();
     assert_eq!(after["bytes"], 0);
     assert_eq!(after["generations"].as_array().unwrap().len(), 1);
 }

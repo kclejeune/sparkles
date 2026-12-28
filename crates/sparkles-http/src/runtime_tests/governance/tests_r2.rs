@@ -96,7 +96,12 @@ async fn a_full_history_still_merges_rejects_and_reads() {
     assert_eq!(s.state(&id2, "rev").await, "rejected");
     // nothing can be vocabulary-blocked by a wedged request
     let (code, j) = s
-        .call("DELETE", "/$/vocabularies/ds/onto", "alice", J::Null)
+        .call(
+            "DELETE",
+            "/api/v1/datasets/ds/vocabularies/onto",
+            "alice",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::NO_CONTENT, "{j}");
 }
@@ -210,7 +215,7 @@ async fn a_malformed_dry_run_never_merges() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/merge/ds",
+            "/api/v1/datasets/ds/merge",
             "alice",
             json!({ "source": "dev", "target": "side", "dryRun": 1 }),
         )
@@ -270,7 +275,12 @@ async fn requests_bind_their_vocabulary() {
         .await;
     assert_eq!(code, StatusCode::OK, "{j}");
     let (code, _) = s
-        .call("DELETE", "/$/vocabularies/ds/onto", "alice", J::Null)
+        .call(
+            "DELETE",
+            "/api/v1/datasets/ds/vocabularies/onto",
+            "alice",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::NO_CONTENT);
     let store = &s.st.get("ds").unwrap().store;
@@ -281,7 +291,7 @@ async fn requests_bind_their_vocabulary() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({ "branch": "rel", "editors": ["user:ed"], "approvers": ["user:app1"] }),
         )
@@ -337,7 +347,7 @@ async fn an_approval_rests_on_its_own_entry() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({
                 "branch": "main",
@@ -379,13 +389,15 @@ async fn a_release_writer_without_main_uses_the_routes() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/onto",
+            "/api/v1/datasets/ds/vocabularies/onto",
             "alice",
             json!({ "branch": "rel", "editors": ["user:relw"], "approvers": ["user:app1"] }),
         )
         .await;
     assert!(code.is_success(), "{code} {j}");
-    let (code, j) = s.call("GET", "/$/vocabularies/ds", "relw", J::Null).await;
+    let (code, j) = s
+        .call("GET", "/api/v1/datasets/ds/vocabularies", "relw", J::Null)
+        .await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["vocabularies"].as_array().unwrap().len(), 1, "{j}");
     let (code, j) = s
@@ -422,7 +434,7 @@ async fn the_requirement_follows_overlapping_put_and_delete() {
     store.set_branch_protected("rel", true).unwrap();
     let s_ref = &s;
     let put = |id: &str| {
-        let uri = format!("/$/vocabularies/ds/{id}");
+        let uri = format!("/api/v1/datasets/ds/vocabularies/{id}");
         async move {
             s_ref
                 .call(
@@ -438,7 +450,12 @@ async fn the_requirement_follows_overlapping_put_and_delete() {
         let (code, j) = put("a").await;
         assert!(code.is_success(), "{code} {j}");
         let (_, _) = tokio::join!(
-            s.call("DELETE", "/$/vocabularies/ds/a", "alice", J::Null),
+            s.call(
+                "DELETE",
+                "/api/v1/datasets/ds/vocabularies/a",
+                "alice",
+                J::Null
+            ),
             put("b")
         );
         let governed =
@@ -456,7 +473,7 @@ async fn the_requirement_follows_overlapping_put_and_delete() {
         for id in ["a", "b"] {
             s.call(
                 "DELETE",
-                &format!("/$/vocabularies/ds/{id}"),
+                &format!("/api/v1/datasets/ds/vocabularies/{id}"),
                 "alice",
                 J::Null,
             )
@@ -476,7 +493,7 @@ async fn an_in_memory_dataset_is_not_governed() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/mem/onto",
+            "/api/v1/datasets/mem/vocabularies/onto",
             "alice",
             json!({ "branch": "main", "approvers": ["user:app1"] }),
         )
@@ -605,7 +622,7 @@ async fn unreadable_release_branch_marks_request_unreadable() {
     let (code, j) = s
         .call(
             "PUT",
-            "/$/vocabularies/ds/vrel",
+            "/api/v1/datasets/ds/vocabularies/vrel",
             "alice",
             json!({
                 "branch": "rel",

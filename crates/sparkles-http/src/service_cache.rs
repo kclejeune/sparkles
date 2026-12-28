@@ -4,7 +4,7 @@ use sparkles::store::{ServiceCacheSettings, ServiceCacheStatus};
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route(
-        "/$/service-cache/{ds}",
+        "/api/v1/datasets/{ds}/settings/service-cache",
         get(status).put(replace).delete(reset),
     )
 }
@@ -38,7 +38,7 @@ async fn change(
     setting: Option<ServiceCacheSettings>,
 ) -> ApiResult<Json<ServiceCacheStatus>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {

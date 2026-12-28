@@ -475,7 +475,7 @@ async fn retractions_keep_the_record() {
 async fn a10_the_guard_validates_the_write() {
     let s = mem_server(&["--mcp-allow-update"]);
     let cfg = json!({"mode": "reject", "dataGraph": "union", "shapes": {"inline": GUARD_SHAPES}});
-    let put = Request::put("/$/validation/mem")
+    let put = Request::put("/api/v1/datasets/mem/settings/validation")
         .header("content-type", "application/json")
         .body(Body::from(cfg.to_string()))
         .unwrap();
@@ -650,7 +650,7 @@ async fn a19_idle_scratch_branches_expire() {
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"]["scratch"], true);
     assert!(r["structuredContent"]["expires"].is_string(), "{r}");
-    let req = Request::post("/$/branches/mem")
+    let req = Request::post("/api/v1/datasets/mem/branches")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"name":"kept"}"#))
         .unwrap();
@@ -962,15 +962,19 @@ async fn item435_lifecycle_requests_wait_for_the_expiry() {
         let requests: Vec<(&str, String, Option<String>)> = if name == "patched-435" {
             vec![(
                 "PATCH",
-                format!("/$/branches/mem/{name}"),
+                format!("/api/v1/datasets/mem/branches/{name}"),
                 Some(r#"{"scratch":false}"#.into()),
             )]
         } else {
             vec![
-                ("DELETE", format!("/$/branches/mem/{name}?force=true"), None),
+                (
+                    "DELETE",
+                    format!("/api/v1/datasets/mem/branches/{name}?force=true"),
+                    None,
+                ),
                 (
                     "POST",
-                    "/$/branches/mem".into(),
+                    "/api/v1/datasets/mem/branches".into(),
                     Some(format!(r#"{{"name":"{name}"}}"#)),
                 ),
             ]
@@ -1065,7 +1069,7 @@ async fn item435_limit_per_principal() {
         "a refused call creates nothing"
     );
     // a branch made through HTTP is not a scratch branch and does not count
-    let req = Request::post("/$/branches/mem")
+    let req = Request::post("/api/v1/datasets/mem/branches")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"name":"plain"}"#))
         .unwrap();
@@ -1077,7 +1081,7 @@ async fn item435_limit_per_principal() {
     assert_eq!(r["isError"], false, "{r}");
     // clearing a mark frees one too: the branch becomes ordinary
     let patch = |name: &str, body: &str| {
-        Request::patch(format!("/$/branches/mem/{name}"))
+        Request::patch(format!("/api/v1/datasets/mem/branches/{name}"))
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -1364,7 +1368,7 @@ endpoints = ["query", "update", "gsp-rw", "info", "branches"]
         assert_eq!(v["branches"][0]["name"], "scratch-o", "{v}");
         // clearing a mark needs admin
         let patch = |user: &str| {
-            Request::patch("/$/branches/mem/scratch-a")
+            Request::patch("/api/v1/datasets/mem/branches/scratch-a")
                 .header("content-type", "application/json")
                 .header("authorization", b(user))
                 .body(Body::from(r#"{"scratch":false}"#))
@@ -1382,7 +1386,7 @@ endpoints = ["query", "update", "gsp-rw", "info", "branches"]
         let r = call(&s, "agent-7", "create_branch", json!({"name": "scratch-b"})).await;
         assert_eq!(r["isError"], false, "{r}");
         // a caller who reads only other branches than main has the resource too
-        let req = Request::post("/$/branches/mem")
+        let req = Request::post("/api/v1/datasets/mem/branches")
             .header("content-type", "application/json")
             .header("authorization", b("owner"))
             .body(Body::from(r#"{"name":"side-base"}"#))
@@ -1569,7 +1573,7 @@ endpoints = ["query", "update", "gsp-rw", "info", "branches"]
             "{r}"
         );
         // the HTTP routes keep F09 §6.1: agent-7 cannot create a branch there
-        let req = Request::post("/$/branches/mem")
+        let req = Request::post("/api/v1/datasets/mem/branches")
             .header("content-type", "application/json")
             .header("authorization", b("agent-7"))
             .extension(ConnectInfo(Peer::Tcp("127.0.0.2:1".parse().unwrap())))

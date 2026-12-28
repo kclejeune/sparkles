@@ -8,7 +8,8 @@ use serde_json::json;
 #[tokio::test]
 async fn kept_classification_reads_do_not_disclose_shared_state_and_scoped_frame_stays_explicit() {
     let (_dir, app) = server();
-    let uri = format!("/$/ontology/ont/classification?{OPEN}&about=http%3A%2F%2Fex%2FA");
+    let uri =
+        format!("/api/v1/datasets/ont/ontology/classification?{OPEN}&about=http%3A%2F%2Fex%2FA");
     let before = as_user(&app, "oopen", "GET", &uri, &json!(null)).await;
     assert_eq!(before.status, StatusCode::OK, "{}", before.text());
     assert_eq!(before.json()["reason"], "unsupportedScope");
@@ -16,7 +17,7 @@ async fn kept_classification_reads_do_not_disclose_shared_state_and_scoped_frame
         &app,
         "ofull",
         "POST",
-        "/$/ontology/ont/classify",
+        "/api/v1/datasets/ont/ontology/classify",
         &json!({"graph":"http://ex/open"}),
     )
     .await;
@@ -28,7 +29,7 @@ async fn kept_classification_reads_do_not_disclose_shared_state_and_scoped_frame
         &app,
         "oopen",
         "POST",
-        "/$/ontology/ont/classify",
+        "/api/v1/datasets/ont/ontology/classify",
         &json!({"graph":"http://ex/open","projection":"frame","about":"http://ex/A","limit":1}),
     )
     .await;
@@ -53,14 +54,16 @@ async fn kept_entity_and_axiom_reads_never_disclose_shared_state_to_a_restricted
         &app,
         "ofull",
         "POST",
-        "/$/ontology/ont/classify",
+        "/api/v1/datasets/ont/ontology/classify",
         &json!({"graph":"http://ex/open", "assertions": false}),
     )
     .await;
     assert_eq!(run.status, StatusCode::OK, "{}", run.text());
     for uri in [
-        format!("/$/ontology/ont/axioms?{OPEN}&classification=kept"),
-        format!("/$/ontology/ont/entity?{OPEN}&iri=http%3A%2F%2Fex%2FA&classification=kept"),
+        format!("/api/v1/datasets/ont/ontology/axioms?{OPEN}&classification=kept"),
+        format!(
+            "/api/v1/datasets/ont/ontology/entity?{OPEN}&iri=http%3A%2F%2Fex%2FA&classification=kept"
+        ),
     ] {
         let r = as_user(&app, "oopen", "GET", &uri, &json!(null)).await;
         assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
@@ -75,7 +78,7 @@ async fn kept_entity_and_axiom_reads_never_disclose_shared_state_to_a_restricted
         &app,
         "ofull",
         "GET",
-        &format!("/$/ontology/ont/axioms?{OPEN}&classification=kept"),
+        &format!("/api/v1/datasets/ont/ontology/axioms?{OPEN}&classification=kept"),
         &json!(null),
     )
     .await;
@@ -87,9 +90,9 @@ async fn authentication_refusals_of_kept_reads_are_never_cached() {
     let (_dir, app) = server();
     // a dataset the reader has no grant on answers as missing before the route runs
     for uri in [
-        "/$/ontology/other/axioms?classification=kept",
-        "/$/ontology/other/entity?iri=http%3A%2F%2Fex%2FA&classification=kept",
-        "/$/ontology/other/classification",
+        "/api/v1/datasets/other/ontology/axioms?classification=kept",
+        "/api/v1/datasets/other/ontology/entity?iri=http%3A%2F%2Fex%2FA&classification=kept",
+        "/api/v1/datasets/other/ontology/classification",
     ] {
         let r = as_user(&app, "oread", "GET", uri, &json!(null)).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text());
@@ -99,7 +102,7 @@ async fn authentication_refusals_of_kept_reads_are_never_cached() {
     let denied = call(
         &app,
         "GET",
-        "/$/ontology/ont/axioms?classification=kept",
+        "/api/v1/datasets/ont/ontology/axioms?classification=kept",
         &[],
         "",
     )
@@ -108,8 +111,8 @@ async fn authentication_refusals_of_kept_reads_are_never_cached() {
     assert_eq!(denied.headers[header::CACHE_CONTROL], "no-store");
     // the asserted reads keep their own caching
     for uri in [
-        "/$/ontology/other/axioms",
-        "/$/ontology/other/entity?iri=http%3A%2F%2Fex%2FA",
+        "/api/v1/datasets/other/ontology/axioms",
+        "/api/v1/datasets/other/ontology/entity?iri=http%3A%2F%2Fex%2FA",
     ] {
         let r = as_user(&app, "oread", "GET", uri, &json!(null)).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text());
@@ -128,9 +131,11 @@ async fn branch_selection_refusals_of_kept_reads_are_never_cached() {
     // branch selection refuses a conflicting or invalid branch before routing
     for branch in ["branch=one&branch=two", "branch=a%20b"] {
         for uri in [
-            format!("/$/ontology/ont/axioms?classification=kept&{branch}"),
-            format!("/$/ontology/ont/entity?iri=http%3A%2F%2Fex%2FA&classification=kept&{branch}"),
-            format!("/$/ontology/ont/classification?{branch}"),
+            format!("/api/v1/datasets/ont/ontology/axioms?classification=kept&{branch}"),
+            format!(
+                "/api/v1/datasets/ont/ontology/entity?iri=http%3A%2F%2Fex%2FA&classification=kept&{branch}"
+            ),
+            format!("/api/v1/datasets/ont/ontology/classification?{branch}"),
         ] {
             let r = as_user(&app, "oread", "GET", &uri, &json!(null)).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
@@ -139,8 +144,8 @@ async fn branch_selection_refusals_of_kept_reads_are_never_cached() {
         }
         // the asserted reads keep their own caching
         for uri in [
-            format!("/$/ontology/ont/axioms?{branch}"),
-            format!("/$/ontology/ont/entity?iri=http%3A%2F%2Fex%2FA&{branch}"),
+            format!("/api/v1/datasets/ont/ontology/axioms?{branch}"),
+            format!("/api/v1/datasets/ont/ontology/entity?iri=http%3A%2F%2Fex%2FA&{branch}"),
         ] {
             let r = as_user(&app, "oread", "GET", &uri, &json!(null)).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
@@ -158,12 +163,12 @@ async fn branch_selection_refusals_of_kept_reads_are_never_cached() {
 #[tokio::test]
 async fn branch_path_rewrite_refusals_of_kept_reads_are_never_cached() {
     let (_dir, app) = server();
-    // /$@main/ontology/… rewrites to /$/ontology/…; a conflicting branch selector
+    // A conflicting branch selector
     // must still return no-store on kept routes
     for uri in [
-        "/$@main/ontology/ont/axioms?classification=kept&branch=other",
-        "/$@main/ontology/ont/entity?iri=http%3A%2F%2Fex%2FA&classification=kept&branch=other",
-        "/$@main/ontology/ont/classification?branch=other",
+        "/api/v1/datasets/ont/ontology/axioms?classification=kept&branch=main&branch=other",
+        "/api/v1/datasets/ont/ontology/entity?iri=http%3A%2F%2Fex%2FA&classification=kept&branch=main&branch=other",
+        "/api/v1/datasets/ont/ontology/classification?branch=main&branch=other",
     ] {
         let r = as_user(&app, "oread", "GET", uri, &json!(null)).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
@@ -172,9 +177,9 @@ async fn branch_path_rewrite_refusals_of_kept_reads_are_never_cached() {
     }
     // an empty branch in the selector also returns no-store on kept routes
     for uri in [
-        "/$@/ontology/ont/axioms?classification=kept",
-        "/$@/ontology/ont/entity?iri=http%3A%2F%2Fex%2FA&classification=kept",
-        "/$@/ontology/ont/classification",
+        "/api/v1/datasets/ont/ontology/axioms?classification=kept&branch=",
+        "/api/v1/datasets/ont/ontology/entity?iri=http%3A%2F%2Fex%2FA&classification=kept&branch=",
+        "/api/v1/datasets/ont/ontology/classification?branch=",
     ] {
         let r = as_user(&app, "oread", "GET", uri, &json!(null)).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
@@ -183,9 +188,9 @@ async fn branch_path_rewrite_refusals_of_kept_reads_are_never_cached() {
     }
     // an asserted read through the alias keeps its existing caching
     for uri in [
-        "/$@main/ontology/ont/axioms?branch=other",
-        "/$@main/ontology/ont/entity?iri=http%3A%2F%2Fex%2FA&branch=other",
-        "/$@/ontology/ont/axioms",
+        "/api/v1/datasets/ont/ontology/axioms?branch=main&branch=other",
+        "/api/v1/datasets/ont/ontology/entity?iri=http%3A%2F%2Fex%2FA&branch=main&branch=other",
+        "/api/v1/datasets/ont/ontology/axioms?branch=",
     ] {
         let r = as_user(&app, "oread", "GET", uri, &json!(null)).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
@@ -281,7 +286,7 @@ async fn strict_materialized_browser_never_reveals_hidden_import_inputs() {
         &app,
         "ofull",
         "GET",
-        &format!("/$/ontology/ont/hierarchy?{selection}"),
+        &format!("/api/v1/datasets/ont/ontology/hierarchy?{selection}"),
         &json!(null),
     )
     .await;
@@ -297,7 +302,8 @@ async fn strict_materialized_browser_never_reveals_hidden_import_inputs() {
         } else {
             ""
         };
-        let uri = format!("/$/ontology/ont/{route}?{selection}&sourceId={pin}{extra}");
+        let uri =
+            format!("/api/v1/datasets/ont/ontology/{route}?{selection}&sourceId={pin}{extra}");
         let denied = as_user(&app, "oopen", "GET", &uri, &json!(null)).await;
         assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
         assert_eq!(denied.headers[header::CACHE_CONTROL], "no-store");
@@ -317,7 +323,7 @@ async fn as_user(app: &Router, user: &str, method: &str, uri: &str, body: &J) ->
 #[tokio::test]
 async fn the_ontology_holds_only_what_the_caller_reads() {
     let (_dir, app) = server();
-    let uri = format!("/$/ontology/ont/axioms?{OPEN}&type=SubClassOf");
+    let uri = format!("/api/v1/datasets/ont/ontology/axioms?{OPEN}&type=SubClassOf");
     let r = as_user(&app, "ofull", "GET", &uri, &json!(null)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["total"], 1);
@@ -334,7 +340,7 @@ async fn the_ontology_holds_only_what_the_caller_reads() {
         &app,
         "oopen",
         "GET",
-        &format!("/$/ontology/ont?{OPEN}"),
+        &format!("/api/v1/datasets/ont/ontology?{OPEN}"),
         &json!(null),
     )
     .await;
@@ -351,14 +357,14 @@ async fn the_ontology_holds_only_what_the_caller_reads() {
         &app,
         "oopen",
         "POST",
-        "/$/ontology/ont/check",
+        "/api/v1/datasets/ont/ontology/check",
         &json!({"graph": "http://ex/open"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(!r.text().contains("Hidden"), "{}", r.text());
     // the entity routes read through the same view
-    let a = format!("/$/ontology/ont/entity?{OPEN}&iri=http%3A%2F%2Fex%2FA");
+    let a = format!("/api/v1/datasets/ont/ontology/entity?{OPEN}&iri=http%3A%2F%2Fex%2FA");
     let r = as_user(&app, "ofull", "GET", &a, &json!(null)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("Hidden"), "{}", r.text());
@@ -369,7 +375,7 @@ async fn the_ontology_holds_only_what_the_caller_reads() {
         &app,
         "oopen",
         "GET",
-        &format!("/$/ontology/ont/entity?{OPEN}&iri=http%3A%2F%2Fex%2FHidden"),
+        &format!("/api/v1/datasets/ont/ontology/entity?{OPEN}&iri=http%3A%2F%2Fex%2FHidden"),
         &json!(null),
     )
     .await;
@@ -378,7 +384,7 @@ async fn the_ontology_holds_only_what_the_caller_reads() {
         &app,
         "oopen",
         "GET",
-        &format!("/$/ontology/ont/entities?{OPEN}"),
+        &format!("/api/v1/datasets/ont/ontology/entities?{OPEN}"),
         &json!(null),
     )
     .await;
@@ -390,15 +396,36 @@ async fn the_ontology_holds_only_what_the_caller_reads() {
 async fn edits_need_write_on_the_graph() {
     let (_dir, app) = server();
     let add = json!({"graph": "http://ex/open", "add": [{"type": "SubClassOf", "subClass": "http://ex/B", "superClass": "http://ex/A"}]});
-    let r = as_user(&app, "oread", "POST", "/$/ontology/ont/axioms", &add).await;
+    let r = as_user(
+        &app,
+        "oread",
+        "POST",
+        "/api/v1/datasets/ont/ontology/axioms",
+        &add,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
-    let r = as_user(&app, "oopen", "POST", "/$/ontology/ont/axioms", &add).await;
+    let r = as_user(
+        &app,
+        "oopen",
+        "POST",
+        "/api/v1/datasets/ont/ontology/axioms",
+        &add,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // an axiom the readable graphs do not hold, sent to a graph the caller cannot write
     let other = json!({"graph": "http://ex/open", "target": "http://ex/secret", "add": [{"type": "SubClassOf", "subClass": "http://ex/A", "superClass": "http://ex/B"}]});
-    let r = as_user(&app, "oopen", "POST", "/$/ontology/ont/axioms", &other).await;
+    let r = as_user(
+        &app,
+        "oopen",
+        "POST",
+        "/api/v1/datasets/ont/ontology/axioms",
+        &other,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
-    let uri = "/$/ontology/ont/axioms?graph=http%3A%2F%2Fex%2Fsecret&type=SubClassOf&imports=false";
+    let uri = "/api/v1/datasets/ont/ontology/axioms?graph=http%3A%2F%2Fex%2Fsecret&type=SubClassOf&imports=false";
     let r = as_user(&app, "ofull", "GET", uri, &json!(null)).await;
     assert_eq!(r.json()["total"], 1, "{}", r.text());
 }
@@ -406,7 +433,9 @@ async fn edits_need_write_on_the_graph() {
 #[tokio::test]
 async fn removing_an_entity_needs_write_on_its_graphs() {
     let (_dir, app) = server();
-    let b = format!("/$/ontology/ont/entity?{OPEN}&imports=false&iri=http%3A%2F%2Fex%2FB");
+    let b = format!(
+        "/api/v1/datasets/ont/ontology/entity?{OPEN}&imports=false&iri=http%3A%2F%2Fex%2FB"
+    );
     let r = as_user(&app, "oread", "DELETE", &b, &json!(null)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     let r = as_user(
@@ -423,7 +452,7 @@ async fn removing_an_entity_needs_write_on_its_graphs() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["removed"], 1, "{}", r.text());
     // but not where the removal would delete a triple of a graph it cannot write
-    let a = "/$/ontology/ont/entity?graph=http%3A%2F%2Fex%2Fsecret&imports=false&iri=http%3A%2F%2Fex%2FA";
+    let a = "/api/v1/datasets/ont/ontology/entity?graph=http%3A%2F%2Fex%2Fsecret&imports=false&iri=http%3A%2F%2Fex%2FA";
     let r = as_user(&app, "oopen", "DELETE", a, &json!(null)).await;
     assert!(
         r.status == StatusCode::FORBIDDEN || r.json()["removed"] == 0,
@@ -435,7 +464,7 @@ async fn removing_an_entity_needs_write_on_its_graphs() {
         &app,
         "ofull",
         "GET",
-        "/$/ontology/ont/axioms?graph=http%3A%2F%2Fex%2Fsecret&imports=false&type=SubClassOf",
+        "/api/v1/datasets/ont/ontology/axioms?graph=http%3A%2F%2Fex%2Fsecret&imports=false&type=SubClassOf",
         &json!(null),
     )
     .await;
@@ -446,11 +475,25 @@ async fn removing_an_entity_needs_write_on_its_graphs() {
 async fn classify_reads_the_callers_view_and_writes_need_write() {
     let (_dir, app) = server();
     let about = json!({"graph": "http://ex/open", "about": "http://ex/A"});
-    let r = as_user(&app, "ofull", "POST", "/$/ontology/ont/classify", &about).await;
+    let r = as_user(
+        &app,
+        "ofull",
+        "POST",
+        "/api/v1/datasets/ont/ontology/classify",
+        &about,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("Hidden"), "{}", r.text());
     // a reader limited to one graph classifies what it reads, without the import it cannot read
-    let r = as_user(&app, "oopen", "POST", "/$/ontology/ont/classify", &about).await;
+    let r = as_user(
+        &app,
+        "oopen",
+        "POST",
+        "/api/v1/datasets/ont/ontology/classify",
+        &about,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(!r.text().contains("Hidden"), "{}", r.text());
     assert_eq!(r.json()["reused"], false, "{}", r.text());
@@ -459,18 +502,39 @@ async fn classify_reads_the_callers_view_and_writes_need_write() {
         &app,
         "oread",
         "POST",
-        "/$/ontology/ont/classify",
+        "/api/v1/datasets/ont/ontology/classify",
         &json!({}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let write = json!({"graph": "http://ex/open", "target": "http://ex/tax"});
-    let r = as_user(&app, "oread", "POST", "/$/ontology/ont/classify", &write).await;
+    let r = as_user(
+        &app,
+        "oread",
+        "POST",
+        "/api/v1/datasets/ont/ontology/classify",
+        &write,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     // a writer limited to one graph cannot write another
-    let r = as_user(&app, "oopen", "POST", "/$/ontology/ont/classify", &write).await;
+    let r = as_user(
+        &app,
+        "oopen",
+        "POST",
+        "/api/v1/datasets/ont/ontology/classify",
+        &write,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
-    let r = as_user(&app, "ofull", "POST", "/$/ontology/ont/classify", &write).await;
+    let r = as_user(
+        &app,
+        "ofull",
+        "POST",
+        "/api/v1/datasets/ont/ontology/classify",
+        &write,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["written"]["committed"], true, "{}", r.text());
 }
@@ -479,19 +543,47 @@ async fn classify_reads_the_callers_view_and_writes_need_write() {
 async fn dl_query_and_parse_read_the_callers_view() {
     let (_dir, app) = server();
     let q = json!({"graph": "http://ex/open", "expression": "A", "answers": ["superclasses"]});
-    let r = as_user(&app, "ofull", "POST", "/$/ontology/ont/dl-query", &q).await;
+    let r = as_user(
+        &app,
+        "ofull",
+        "POST",
+        "/api/v1/datasets/ont/ontology/dl-query",
+        &q,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("Hidden"), "{}", r.text());
     // a reader limited to one graph queries what it reads, without the import it cannot read
-    let r = as_user(&app, "oopen", "POST", "/$/ontology/ont/dl-query", &q).await;
+    let r = as_user(
+        &app,
+        "oopen",
+        "POST",
+        "/api/v1/datasets/ont/ontology/dl-query",
+        &q,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(!r.text().contains("Hidden"), "{}", r.text());
     // and the names it cannot read do not resolve
     let p = json!({"graph": "http://ex/open", "text": "Hidden"});
-    let r = as_user(&app, "oopen", "POST", "/$/ontology/ont/parse", &p).await;
+    let r = as_user(
+        &app,
+        "oopen",
+        "POST",
+        "/api/v1/datasets/ont/ontology/parse",
+        &p,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert_eq!(r.json()["reason"], "unknown", "{}", r.text());
-    let r = as_user(&app, "oread", "POST", "/$/ontology/ont/parse", &p).await;
+    let r = as_user(
+        &app,
+        "oread",
+        "POST",
+        "/api/v1/datasets/ont/ontology/parse",
+        &p,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
@@ -499,7 +591,7 @@ async fn dl_query_and_parse_read_the_callers_view() {
 async fn a_module_is_cut_from_the_callers_view() {
     let (_dir, app) = server();
     let q = json!({"graph": "http://ex/open", "seed": ["http://ex/A"], "kind": "bot"});
-    let uri = "/$/ontology/ont/module";
+    let uri = "/api/v1/datasets/ont/ontology/module";
     let r = as_user(&app, "ofull", "POST", uri, &q).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("http://ex/Hidden"), "{}", r.text());
@@ -525,7 +617,7 @@ async fn a_module_is_cut_from_the_callers_view() {
 async fn guards_are_compiled_from_the_callers_view() {
     let (_dir, app) = server();
     let q = json!({"graph": "http://ex/open"});
-    let uri = "/$/ontology/ont/guards";
+    let uri = "/api/v1/datasets/ont/ontology/guards";
     let r = as_user(&app, "ofull", "POST", uri, &q).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("http://ex/Hidden"), "{}", r.text());
@@ -540,7 +632,7 @@ async fn guards_are_compiled_from_the_callers_view() {
 #[tokio::test]
 async fn the_entity_search_holds_only_what_the_caller_reads() {
     let (_dir, app) = server();
-    let uri = format!("/$/ontology/ont/search?{OPEN}&q=hidd");
+    let uri = format!("/api/v1/datasets/ont/ontology/search?{OPEN}&q=hidd");
     let r = as_user(&app, "ofull", "GET", &uri, &json!(null)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
@@ -558,7 +650,7 @@ async fn the_entity_search_holds_only_what_the_caller_reads() {
         &app,
         "oopen",
         "GET",
-        &format!("/$/ontology/ont/search?{OPEN}&q=A"),
+        &format!("/api/v1/datasets/ont/ontology/search?{OPEN}&q=A"),
         &json!(null),
     )
     .await;
@@ -574,7 +666,7 @@ async fn the_entity_search_holds_only_what_the_caller_reads() {
 async fn the_browser_routes_hold_only_what_the_caller_reads() {
     let (_dir, app) = server();
     let a = "iri=http%3A%2F%2Fex%2FA";
-    let tree = format!("/$/ontology/ont/hierarchy?{OPEN}&{a}&ancestors=true");
+    let tree = format!("/api/v1/datasets/ont/ontology/hierarchy?{OPEN}&{a}&ancestors=true");
     let r = as_user(&app, "ofull", "GET", &tree, &json!(null)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
@@ -588,7 +680,7 @@ async fn the_browser_routes_hold_only_what_the_caller_reads() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["ancestors"]["nodes"], json!([]), "{}", r.text());
     assert!(!r.text().contains("Hidden"), "{}", r.text());
-    let term = format!("/$/ontology/ont/term?{OPEN}&{a}");
+    let term = format!("/api/v1/datasets/ont/ontology/term?{OPEN}&{a}");
     let r = as_user(&app, "ofull", "GET", &term, &json!(null)).await;
     assert!(r.text().contains("Hidden"), "{}", r.text());
     let r = as_user(&app, "oopen", "GET", &term, &json!(null)).await;
@@ -608,7 +700,7 @@ async fn the_browser_routes_hold_only_what_the_caller_reads() {
         &app,
         "oopen",
         "GET",
-        &format!("/$/ontology/ont/term?{OPEN}&iri=http%3A%2F%2Fex%2FHidden"),
+        &format!("/api/v1/datasets/ont/ontology/term?{OPEN}&iri=http%3A%2F%2Fex%2FHidden"),
         &json!(null),
     )
     .await;
@@ -620,7 +712,7 @@ async fn the_browser_routes_hold_only_what_the_caller_reads() {
 #[tokio::test]
 async fn ontology_metrics_respect_graph_grants_and_remain_read_only() {
     let (_dir, app) = server();
-    let uri = format!("/$/ontology/ont?{OPEN}&metrics=true");
+    let uri = format!("/api/v1/datasets/ont/ontology?{OPEN}&metrics=true");
     let full = as_user(&app, "oread", "GET", &uri, &json!(null)).await;
     assert_eq!(full.status, StatusCode::OK, "{}", full.text());
     assert_eq!(full.json()["metrics"]["entities"]["Class"], 3);
@@ -639,7 +731,7 @@ async fn ontology_metrics_respect_graph_grants_and_remain_read_only() {
 #[tokio::test]
 async fn individual_pages_preserve_graph_grants_and_read_only_access() {
     let (_dir, app) = server();
-    let uri = format!("/$/ontology/ont/individuals?{OPEN}");
+    let uri = format!("/api/v1/datasets/ont/ontology/individuals?{OPEN}");
     let full = as_user(&app, "oread", "GET", &uri, &json!(null)).await;
     assert_eq!(full.status, StatusCode::OK, "{}", full.text());
     assert_eq!(full.json()["groups"].as_array().unwrap().len(), 2);
@@ -669,13 +761,20 @@ async fn the_import_map_needs_admin_and_shows_readers_their_graphs() {
     // http://ex/empty holds no triples on this branch, so only administrators see its entry
     let set = json!({"set": {"http://ex/x": "http://ex/secret", "http://ex/y": "http://ex/open", "http://ex/secret": "http://ex/secret", "http://ex/z": "http://ex/empty"}});
     for user in ["ofull", "oopen", "oread"] {
-        let r = as_user(&app, user, "PATCH", "/$/ontology/ont/imports", &set).await;
+        let r = as_user(
+            &app,
+            user,
+            "PATCH",
+            "/api/v1/datasets/ont/ontology/imports",
+            &set,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{user}: {}", r.text());
         let r = as_user(
             &app,
             user,
             "POST",
-            "/$/ontology/ont/imports/fetch",
+            "/api/v1/datasets/ont/ontology/imports/fetch",
             &json!({"iri": "http://ex/x"}),
         )
         .await;
@@ -684,7 +783,7 @@ async fn the_import_map_needs_admin_and_shows_readers_their_graphs() {
             &app,
             user,
             "POST",
-            "/$/ontology/ont/imports/catalog",
+            "/api/v1/datasets/ont/ontology/imports/catalog",
             &json!({}),
         )
         .await;
@@ -694,7 +793,7 @@ async fn the_import_map_needs_admin_and_shows_readers_their_graphs() {
         &app,
         "alice",
         "GET",
-        "/$/ontology/ont/imports",
+        "/api/v1/datasets/ont/ontology/imports",
         &json!(null),
     )
     .await;
@@ -702,7 +801,7 @@ async fn the_import_map_needs_admin_and_shows_readers_their_graphs() {
     let r = call(
         &app,
         "PATCH",
-        "/$/ontology/ont/imports",
+        "/api/v1/datasets/ont/ontology/imports",
         &[
             ("authorization", &b("alice")),
             ("content-type", "application/json"),
@@ -725,7 +824,7 @@ async fn the_import_map_needs_admin_and_shows_readers_their_graphs() {
         &app,
         "oread",
         "GET",
-        "/$/ontology/ont/imports",
+        "/api/v1/datasets/ont/ontology/imports",
         &json!(null),
     )
     .await;
@@ -737,7 +836,7 @@ async fn the_import_map_needs_admin_and_shows_readers_their_graphs() {
         &app,
         "oopen",
         "GET",
-        "/$/ontology/ont/imports",
+        "/api/v1/datasets/ont/ontology/imports",
         &json!(null),
     )
     .await;
@@ -749,7 +848,7 @@ async fn the_import_map_needs_admin_and_shows_readers_their_graphs() {
         &app,
         "oopen",
         "GET",
-        &format!("/$/ontology/ont?{OPEN}"),
+        &format!("/api/v1/datasets/ont/ontology?{OPEN}"),
         &json!(null),
     )
     .await;
@@ -767,7 +866,7 @@ async fn the_import_map_needs_admin_and_shows_readers_their_graphs() {
         &app,
         "ofull",
         "GET",
-        &format!("/$/ontology/ont?{OPEN}"),
+        &format!("/api/v1/datasets/ont/ontology?{OPEN}"),
         &json!(null),
     )
     .await;
@@ -799,7 +898,7 @@ async fn ontology_patterns_preview_reads_and_apply_enforces_write_grants() {
     let r = call(
         &app,
         "POST",
-        "/$/ontology/ont/patterns/preview",
+        "/api/v1/datasets/ont/ontology/patterns/preview",
         &[("content-type", "application/json")],
         &payload.to_string(),
     )
@@ -808,7 +907,7 @@ async fn ontology_patterns_preview_reads_and_apply_enforces_write_grants() {
     let r = call(
         &app,
         "POST",
-        "/$/ontology/ont/patterns/apply",
+        "/api/v1/datasets/ont/ontology/patterns/apply",
         &[("content-type", "application/json")],
         &payload.to_string(),
     )
@@ -820,7 +919,7 @@ async fn ontology_patterns_preview_reads_and_apply_enforces_write_grants() {
         &app,
         "oread",
         "POST",
-        "/$/ontology/ont/patterns/preview",
+        "/api/v1/datasets/ont/ontology/patterns/preview",
         &payload,
     )
     .await;
@@ -830,7 +929,7 @@ async fn ontology_patterns_preview_reads_and_apply_enforces_write_grants() {
         &app,
         "oread",
         "POST",
-        "/$/ontology/ont/patterns/apply",
+        "/api/v1/datasets/ont/ontology/patterns/apply",
         &payload,
     )
     .await;
@@ -844,7 +943,7 @@ async fn ontology_patterns_preview_reads_and_apply_enforces_write_grants() {
         &app,
         "oopen",
         "POST",
-        "/$/ontology/ont/patterns/apply",
+        "/api/v1/datasets/ont/ontology/patterns/apply",
         &secret_payload,
     )
     .await;
@@ -866,7 +965,7 @@ async fn ontology_patterns_preview_reads_and_apply_enforces_write_grants() {
         &app,
         "oopen",
         "POST",
-        "/$/ontology/ont/patterns/apply",
+        "/api/v1/datasets/ont/ontology/patterns/apply",
         &secret_bad_payload,
     )
     .await;
@@ -882,7 +981,7 @@ async fn ontology_patterns_preview_reads_and_apply_enforces_write_grants() {
         &app,
         "ofull",
         "POST",
-        "/$/ontology/ont/patterns/apply",
+        "/api/v1/datasets/ont/ontology/patterns/apply",
         &payload,
     )
     .await;

@@ -330,7 +330,7 @@ fn a_confirmed_configuration_is_built() {
     let seen = seen.lock().unwrap();
     assert!(
         seen.iter()
-            .any(|l| l.starts_with("POST /$/graphrag/org/build?config=internal")),
+            .any(|l| l.starts_with("POST /api/v1/datasets/org/ai/graphrag/build?config=internal")),
         "{seen:?}"
     );
 }

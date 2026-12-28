@@ -13,6 +13,7 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::json;
 use sparkles_runtime::auth::ROUTES;
+use sparkles_runtime::http::catalog::{CATALOG, SETTINGS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -25,17 +26,6 @@ const NS: &str = "https://canary.example/";
 const DOC: &str = "https://canary.example/Doc";
 const SALARY: &str = "urn:protected:salary";
 
-/// The methods probed on a route that takes any.
-const ANY: &[&str] = &["GET", "POST", "PUT", "DELETE"];
-
-fn methods_of(route: &str) -> &'static [&'static str] {
-    match ROUTES.iter().find(|(r, _)| *r == route) {
-        Some((_, ["*"])) => ANY,
-        Some((_, methods)) => methods,
-        None => &[],
-    }
-}
-
 #[test]
 fn every_route_is_classified() {
     let mut classified: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -46,13 +36,25 @@ fn every_route_is_classified() {
             .extend(row.methods.split(' '));
     }
     let mut wrong = Vec::new();
-    for (route, _) in ROUTES {
+    // The settings route resolves each kind separately, with its own permissions.
+    let mut check = |route: &str, mut want: Vec<&str>| {
         let mut have = classified.remove(route).unwrap_or_default();
         have.sort_unstable();
-        let mut want = methods_of(route).to_vec();
         want.sort_unstable();
         if have != want {
             wrong.push(format!("{route}: serves {want:?}, classified {have:?}"));
+        }
+    };
+    for (route, methods) in ROUTES.iter() {
+        if *route == SETTINGS {
+            for (kind, setting) in &CATALOG.dataset_settings {
+                check(
+                    &route.replace("{kind}", kind),
+                    setting.methods.keys().map(String::as_str).collect(),
+                );
+            }
+        } else {
+            check(route, methods.clone());
         }
     }
     wrong.extend(
@@ -317,7 +319,13 @@ async fn server(h: Hidden) -> AuthServer {
         format!("DELETE {late}"),
     ] {
         let update = format!("{PREFIXES}{update}");
-        set_up("POST", "/canary/update", matrix::SPARQL_UPDATE, update).await;
+        set_up(
+            "POST",
+            "/api/v1/datasets/canary/update",
+            matrix::SPARQL_UPDATE,
+            update,
+        )
+        .await;
     }
     let vocabulary = |id: &str, prefix: &str, ns: String, graphs: &[&str]| {
         let graphs: Vec<J> = graphs
@@ -349,54 +357,70 @@ async fn server(h: Hidden) -> AuthServer {
         ] }] });
     let view = format!("SELECT ?s ?o WHERE {{ GRAPH <{g}> {{ ?s <{NS}knows> ?o }} }}");
     for (method, uri, body) in [
-        ("PUT", "/$/text/canary", json!({})),
-        ("PUT", "/$/geo/canary", json!({})),
-        ("PUT", "/$/cypher/canary", json!({})),
+        ("PUT", "/api/v1/datasets/canary/indexes/text", json!({})),
+        ("PUT", "/api/v1/datasets/canary/indexes/geo", json!({})),
+        ("PUT", "/api/v1/datasets/canary/settings/cypher", json!({})),
         (
             "POST",
-            "/$/reason/canary",
+            "/api/v1/datasets/canary/reasoning",
             json!({ "profile": "rdfs", "dataGraphs": [PUBLIC, g], "ontologyGraphs": [PUBLIC, g] }),
         ),
         (
             "PUT",
-            "/$/views/canary/v1",
+            "/api/v1/datasets/canary/views/v1",
             json!({ "query": view, "principal": "cadmin" }),
         ),
         (
             "PUT",
-            "/$/queries/canary/q1",
+            "/api/v1/datasets/canary/stored-queries/q1",
             json!({ "query": "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }" }),
         ),
         (
             "PUT",
-            "/$/algo/canary/projections/p1",
+            "/api/v1/datasets/canary/algorithms/projections/p1",
             json!({ "predicates": [format!("{NS}knows")] }),
         ),
-        ("POST", "/$/snapshots/canary", json!({ "name": "s1" })),
-        ("POST", "/$/branches/canary", json!({ "name": "b1" })),
         (
             "POST",
-            "/$/resources",
+            "/api/v1/datasets/canary/snapshots",
+            json!({ "name": "s1" }),
+        ),
+        (
+            "POST",
+            "/api/v1/datasets/canary/branches",
+            json!({ "name": "b1" }),
+        ),
+        (
+            "POST",
+            "/api/v1/server/catalog/resources",
             vocabulary("pubres", "ex", NS.into(), &[PUBLIC]),
         ),
         (
             "POST",
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             vocabulary("hidres", "hid", hidden_ns, &[g]),
         ),
         (
             "POST",
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
             vocabulary("mixres", "mix", mixed_ns, &[PUBLIC, g]),
         ),
-        ("POST", "/$/resources", source("pubsrc", "CC-BY-4.0")),
         (
             "POST",
-            "/$/resources",
+            "/api/v1/server/catalog/resources",
+            source("pubsrc", "CC-BY-4.0"),
+        ),
+        (
+            "POST",
+            "/api/v1/server/catalog/resources",
             source(&hidden_source, h.graph_license),
         ),
-        ("POST", "/$/resources", built),
-        ("PUT", "/$/source-grants", json!({ "grants": grants })),
+        ("POST", "/api/v1/server/catalog/resources", built),
+        (
+            "PUT",
+            "/api/v1/server/catalog/grants",
+            json!({ "grants": grants }),
+        ),
     ] {
         set_up(method, uri, matrix::JSON, body.to_string()).await;
     }
@@ -405,7 +429,13 @@ async fn server(h: Hidden) -> AuthServer {
          \"http://www.w3.org/2000/01/rdf-schema#\")\n\
          type Doc {{ label: [String!]! @rdf(iri: \"rdfs:label\") knows: [Doc!]! }}\n"
     );
-    set_up("PUT", "/$/graphql/canary", "application/graphql", sdl).await;
+    set_up(
+        "PUT",
+        "/api/v1/datasets/canary/graphql/config",
+        "application/graphql",
+        sdl,
+    )
+    .await;
     s
 }
 
@@ -528,6 +558,10 @@ fn unexpected(acl: Acl, statuses: &BTreeMap<&str, Vec<u16>>) -> Option<&'static 
             .iter()
             .any(|s| *s != 404)
             .then_some("the route is served by this crate"),
+        Acl::MethodElsewhere => admin
+            .iter()
+            .any(|s| *s != 405)
+            .then_some("expected a local route with this method absent"),
     };
     // the catalog and linked data have public parts, whose rows say `Open`
     wrong.or(
@@ -553,7 +587,9 @@ async fn no_answer_depends_on_hidden_data() {
     let (a, b, c) = tokio::join!(server(BASE), server(OTHER_GRAPH), server(OTHER_TRIPLES));
     let servers = [a, b, c];
     let mut wrong = Vec::new();
-    for row in matrix() {
+    let requests = matrix().into_iter().map(|row| (row, false));
+    let previews = matrix::previews().into_iter().map(|row| (row, true));
+    for (row, preview) in requests.chain(previews) {
         let mut statuses: BTreeMap<&str, Vec<u16>> = BTreeMap::from([("alice", Vec::new())]);
         let mut shown = BTreeSet::new();
         let probes = row.probes();
@@ -588,7 +624,7 @@ async fn no_answer_depends_on_hidden_data() {
                 }
             }
             // the administrator only reads, so that the data stays the same
-            if row.acl.controlled(p.method) {
+            if preview || row.acl.controlled(p.method) {
                 for (i, s) in servers.iter().enumerate() {
                     let r = send(&s.app, Some("alice"), p).await;
                     if i == 0 {
@@ -653,7 +689,9 @@ async fn the_catalog_shows_each_caller_the_graphs_it_reads() {
             }
         };
         let names = shown(json!(PUBLIC), json!(SECRET));
-        let r = get(user, "/$/resources/dsres/license").await.json();
+        let r = get(user, "/api/v1/server/catalog/resources/dsres/license")
+            .await
+            .json();
         assert_eq!(
             r["graphs"],
             json!(shown(public.clone(), secret.clone())),
@@ -703,16 +741,24 @@ async fn the_catalog_shows_each_caller_the_graphs_it_reads() {
         if reads_secret {
             want += &part("zqgraphasrc", "ODbL-1.0", "share-alike", SECRET);
         }
-        let notice = get(user, "/$/resources/dsres/notice").await.text();
+        let notice = get(user, "/api/v1/server/catalog/resources/dsres/notice")
+            .await
+            .text();
         assert_eq!(notice, want, "{user}");
 
-        let r = get(user, "/$/resources/dsres").await.json();
+        let r = get(user, "/api/v1/server/catalog/resources/dsres")
+            .await
+            .json();
         let graphs = each(&r["versions"][0]["graphs"], "graph");
         assert_eq!(json!(graphs), json!(names), "{user}");
-        let r = get(user, "/$/resources/mixres").await.json();
+        let r = get(user, "/api/v1/server/catalog/resources/mixres")
+            .await
+            .json();
         assert_eq!(json!(each(&r["graphs"], "graph")), json!(names), "{user}");
 
-        let r = get(user, "/$/resources/mixres/header").await.json();
+        let r = get(user, "/api/v1/server/catalog/resources/mixres/header")
+            .await
+            .json();
         assert_eq!(json!(each(&r["graphs"], "graph")), json!(names), "{user}");
         assert_eq!(r["graphs"][0]["header"], format!("{NS}onto"), "{user}: {r}");
         if reads_secret {

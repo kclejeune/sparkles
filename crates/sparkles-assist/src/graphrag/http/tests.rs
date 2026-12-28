@@ -55,7 +55,7 @@ async fn enable(app: &axum::Router) {
 async fn finished(app: &axum::Router, id: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let (_, t) = call(app, "GET", &format!("/$/tasks/{id}"), None).await;
+        let (_, t) = call(app, "GET", &format!("/api/v1/server/tasks/{id}"), None).await;
         let state = t["state"].as_str().unwrap_or("").to_string();
         if state != "running" && state != "queued" {
             return t;
@@ -73,7 +73,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     let (s, b) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/build",
+        "/api/v1/datasets/org/ai/graphrag/build",
         Some(json!({ "confirm": true })),
     )
     .await;
@@ -83,7 +83,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     let (s, task) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/build",
+        "/api/v1/datasets/org/ai/graphrag/build",
         Some(json!({ "confirm": true })),
     )
     .await;
@@ -93,7 +93,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     assert_eq!(t["state"], "done", "{t}");
     assert_eq!(t["detail"]["written"], 2, "{t}");
 
-    let (s, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let (s, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(st["available"], true, "{st}");
     assert_eq!(st["reports"]["unreviewed"], 2, "{st}");
@@ -101,7 +101,13 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     assert!(st["lastBuild"]["sourceCommit"].is_u64(), "{st}");
     assert!(st["budget"]["usedToday"].as_u64().unwrap() > 0, "{st}");
 
-    let (_, list) = call(&f.app, "GET", "/$/graphrag/org/communities", None).await;
+    let (_, list) = call(
+        &f.app,
+        "GET",
+        "/api/v1/datasets/org/ai/graphrag/communities",
+        None,
+    )
+    .await;
     let cs = list["communities"].as_array().unwrap();
     assert_eq!(cs.len(), 2, "{list}");
     let c = cs[0]["iri"].as_str().unwrap().to_string();
@@ -109,7 +115,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     assert_eq!(cs[0]["report"]["title"], "A community");
 
     let uri = format!(
-        "/$/graphrag/org/community?iri={}",
+        "/api/v1/datasets/org/ai/graphrag/community?iri={}",
         percent_encoding::utf8_percent_encode(&c, percent_encoding::NON_ALPHANUMERIC)
     );
     let (s, one) = call(&f.app, "GET", &uri, None).await;
@@ -127,7 +133,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     let (s, m) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/memberships",
+        "/api/v1/datasets/org/ai/graphrag/memberships",
         Some(json!({ "nodes": members, "level": 0 })),
     )
     .await;
@@ -145,7 +151,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     let (s, m) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/memberships",
+        "/api/v1/datasets/org/ai/graphrag/memberships",
         Some(json!({ "nodes": members, "level": 7 })),
     )
     .await;
@@ -154,7 +160,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     let (s, _) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/memberships",
+        "/api/v1/datasets/org/ai/graphrag/memberships",
         Some(json!({ "nodes": ["not an iri"] })),
     )
     .await;
@@ -166,13 +172,13 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     let (s, _) = call(
         &f.app,
         "GET",
-        "/$/graphrag/org/community?iri=urn:nope",
+        "/api/v1/datasets/org/ai/graphrag/community?iri=urn:nope",
         None,
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    let (_, inbox) = call(&f.app, "GET", "/$/memory/org/inbox", None).await;
+    let (_, inbox) = call(&f.app, "GET", "/api/v1/datasets/org/memory/inbox", None).await;
     assert_eq!(inbox["communities"]["unreviewed"], 2, "{inbox}");
     assert_eq!(
         inbox["communities"]["reports"].as_array().map(Vec::len),
@@ -183,18 +189,18 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     let (s, r) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/review",
+        "/api/v1/datasets/org/ai/graphrag/review",
         Some(json!({ "report": rep, "status": "rejected" })),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{r}");
-    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let (_, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
     assert_eq!(st["reports"]["rejected"], 1, "{st}");
     assert_eq!(st["reports"]["unreviewed"], 1, "{st}");
     let (s, _) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/review",
+        "/api/v1/datasets/org/ai/graphrag/review",
         Some(json!({ "report": rep, "status": "stale" })),
     )
     .await;
@@ -204,7 +210,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     let (s, r) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/review",
+        "/api/v1/datasets/org/ai/graphrag/review",
         Some(json!({ "report": rep, "title": "The x team" })),
     )
     .await;
@@ -221,7 +227,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
         new["activity"].is_null(),
         "a person's edit has no model activity: {one}"
     );
-    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let (_, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
     assert_eq!(st["reports"]["reviewed"], 1, "{st}");
     assert_eq!(
         st["reports"]["rejected"], 0,
@@ -238,11 +244,11 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
 
     // Regression (P2 #1): invoking a non-assist MCP REST tool constructs an `McpServer`;
     // it must NOT overwrite the combined MCP+GraphRAG metrics callback before the scrape
-    // (tested here WITHOUT calling `/$/memory/org/inbox` in between).
+    // (tested here WITHOUT calling `/api/v1/datasets/org/memory/inbox` in between).
     let (s, checked) = call(
         &f.app,
         "POST",
-        "/org/check",
+        "/api/v1/datasets/org/sparql/check",
         Some(json!({ "query": "SELECT * WHERE { ?s ?p ?o } LIMIT 1" })),
     )
     .await;
@@ -258,7 +264,7 @@ async fn a_build_runs_as_a_task_and_its_reports_can_be_read_and_reviewed() {
     );
 
     // the inbox lists the report that waits, and the metrics count the statuses
-    let (s, inbox) = call(&f.app, "GET", "/$/memory/org/inbox", None).await;
+    let (s, inbox) = call(&f.app, "GET", "/api/v1/datasets/org/memory/inbox", None).await;
     assert_eq!(s, StatusCode::OK, "{inbox}");
     let c = &inbox["communities"];
     assert_eq!(c["available"], true, "{inbox}");
@@ -283,16 +289,28 @@ async fn a_build_waits_for_its_confirmation() {
     let f = fixture(3);
     f.allow_rows().await;
     enable(&f.app).await;
-    let (s, task) = call(&f.app, "POST", "/$/graphrag/org/build", Some(json!({}))).await;
+    let (s, task) = call(
+        &f.app,
+        "POST",
+        "/api/v1/datasets/org/ai/graphrag/build",
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{task}");
     let id = task["id"].as_str().unwrap().to_string();
     // a second build of the dataset is refused while the first runs
-    let (s, _) = call(&f.app, "POST", "/$/graphrag/org/refresh", Some(json!({}))).await;
+    let (s, _) = call(
+        &f.app,
+        "POST",
+        "/api/v1/datasets/org/ai/graphrag/refresh",
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT);
     let (s, _) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/confirm",
+        "/api/v1/datasets/org/ai/graphrag/confirm",
         Some(json!({ "task": "nope" })),
     )
     .await;
@@ -300,7 +318,7 @@ async fn a_build_waits_for_its_confirmation() {
     // the estimate shows in the task while it waits
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let (_, t) = call(&f.app, "GET", &format!("/$/tasks/{id}"), None).await;
+        let (_, t) = call(&f.app, "GET", &format!("/api/v1/server/tasks/{id}"), None).await;
         if t["detail"]["phase"] == "awaiting-confirmation" {
             assert!(t["detail"]["estimate"].is_object(), "{t}");
             break;
@@ -314,7 +332,7 @@ async fn a_build_waits_for_its_confirmation() {
         let (s, _) = call(
             &f.app,
             "POST",
-            "/$/graphrag/org/confirm",
+            "/api/v1/datasets/org/ai/graphrag/confirm",
             Some(json!({ "task": id })),
         )
         .await;
@@ -339,13 +357,13 @@ async fn the_last_run_shows_only_for_its_own_graph() {
     let (_, task) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/build",
+        "/api/v1/datasets/org/ai/graphrag/build",
         Some(json!({ "confirm": true })),
     )
     .await;
     let t = finished(&f.app, task["id"].as_str().unwrap()).await;
     assert_eq!(t["state"], "done", "{t}");
-    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let (_, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
     assert!(st["lastBuild"].is_object(), "{st}");
     assert_eq!(
         patch(
@@ -356,7 +374,7 @@ async fn the_last_run_shows_only_for_its_own_graph() {
         .await,
         StatusCode::OK
     );
-    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let (_, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
     assert!(st.get("lastBuild").is_none(), "{st}");
 }
 
@@ -373,7 +391,7 @@ async fn the_overview_groups_the_dataset_by_a_built_hierarchy() {
     let (_, task) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/build",
+        "/api/v1/datasets/org/ai/graphrag/build",
         Some(json!({ "confirm": true })),
     )
     .await;
@@ -381,7 +399,13 @@ async fn the_overview_groups_the_dataset_by_a_built_hierarchy() {
     assert_eq!(t["state"], "done", "{t}");
     let requests = f.mock.requests().len();
 
-    let (_, list) = call(&f.app, "GET", "/$/graphrag/org/communities", None).await;
+    let (_, list) = call(
+        &f.app,
+        "GET",
+        "/api/v1/datasets/org/ai/graphrag/communities",
+        None,
+    )
+    .await;
     let stored: Vec<&Value> = list["communities"]
         .as_array()
         .unwrap()
@@ -392,7 +416,7 @@ async fn the_overview_groups_the_dataset_by_a_built_hierarchy() {
     let (s, top) = call(
         &f.app,
         "POST",
-        "/$/graph/org/groups",
+        "/api/v1/datasets/org/graph/groups",
         Some(json!({ "by": { "reports": {} } })),
     )
     .await;
@@ -418,7 +442,7 @@ async fn the_overview_groups_the_dataset_by_a_built_hierarchy() {
         let (s, m) = call(
             &f.app,
             "POST",
-            "/$/graph/org/groups",
+            "/api/v1/datasets/org/graph/groups",
             Some(json!({ "within": { "group": g["id"] } })),
         )
         .await;
@@ -484,7 +508,7 @@ async fn the_overview_groups_the_dataset_by_a_built_hierarchy() {
     let (_, other) = call(
         &f.app,
         "POST",
-        "/$/graph/org/groups",
+        "/api/v1/datasets/org/graph/groups",
         Some(json!({ "by": { "reports": {} } })),
     )
     .await;
@@ -498,7 +522,7 @@ async fn memberships_on_a_branch_say_they_are_not_available() {
     let (s, b) = call(
         &f.app,
         "POST",
-        "/$/branches/org",
+        "/api/v1/datasets/org/branches",
         Some(json!({ "name": "dev" })),
     )
     .await;
@@ -506,7 +530,7 @@ async fn memberships_on_a_branch_say_they_are_not_available() {
     let (s, m) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/memberships?branch=dev",
+        "/api/v1/datasets/org/ai/graphrag/memberships?branch=dev",
         Some(json!({ "nodes": ["http://ex/a"] })),
     )
     .await;
@@ -535,8 +559,8 @@ async fn unreadable_records_are_reported_and_not_shown_as_empty() {
     let db = dir.path().join("db");
     let f = fixture(3);
     on_disk(&f, &db).await;
-    let status = || call(&f.app, "GET", "/$/graphrag/disk", None);
-    let inbox = || call(&f.app, "GET", "/$/memory/disk/inbox", None);
+    let status = || call(&f.app, "GET", "/api/v1/datasets/disk/ai/graphrag", None);
+    let inbox = || call(&f.app, "GET", "/api/v1/datasets/disk/memory/inbox", None);
     let (_, st) = status().await;
     assert_eq!(st["budget"]["usedToday"], 0, "{st}");
     assert_eq!(st["anomalies"], json!([]), "{st}");
@@ -664,7 +688,7 @@ async fn build(app: &axum::Router, query: &str) -> Value {
     let (s, task) = call(
         app,
         "POST",
-        &format!("/$/graphrag/org/build{query}"),
+        &format!("/api/v1/datasets/org/ai/graphrag/build{query}"),
         Some(json!({ "confirm": true })),
     )
     .await;
@@ -684,7 +708,7 @@ async fn configurations_share_the_datasets_daily_budget() {
     assert_eq!(t["state"], "done", "{t}");
     assert_eq!(t["detail"]["configuration"]["name"], "external", "{t}");
     assert_eq!(t["detail"]["written"], 2, "{t}");
-    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let (_, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
     let used = st["budget"]["usedToday"].as_u64().unwrap();
     assert!(used > 0, "{st}");
     assert_eq!(st["budget"]["configuration"]["usedToday"], used, "{st}");
@@ -717,8 +741,20 @@ async fn configurations_share_the_datasets_daily_budget() {
     put(&f.app, two(json!({ "tokensPerDay": 2_000_000 }), json!({}))).await;
     let t = build(&f.app, "?config=internal").await;
     assert_eq!(t["detail"]["written"], 2, "{t}");
-    let (_, i) = call(&f.app, "GET", "/$/graphrag/org?config=internal", None).await;
-    let (_, e) = call(&f.app, "GET", "/$/graphrag/org?config=external", None).await;
+    let (_, i) = call(
+        &f.app,
+        "GET",
+        "/api/v1/datasets/org/ai/graphrag?config=internal",
+        None,
+    )
+    .await;
+    let (_, e) = call(
+        &f.app,
+        "GET",
+        "/api/v1/datasets/org/ai/graphrag?config=external",
+        None,
+    )
+    .await;
     let own = |v: &Value| v["budget"]["configuration"]["usedToday"].as_u64().unwrap();
     assert_eq!(own(&e), used);
     assert!(own(&i) > 0);
@@ -733,12 +769,18 @@ async fn a_waiting_run_keeps_its_configuration_through_a_rename() {
     let f = fixture(4);
     f.allow_rows().await;
     put(&f.app, two(json!({}), json!({}))).await;
-    let (s, task) = call(&f.app, "POST", "/$/graphrag/org/build", None).await;
+    let (s, task) = call(
+        &f.app,
+        "POST",
+        "/api/v1/datasets/org/ai/graphrag/build",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{task}");
     let id = task["id"].as_str().unwrap().to_string();
     let deadline = Instant::now() + Duration::from_secs(60);
     let before = loop {
-        let (_, t) = call(&f.app, "GET", &format!("/$/tasks/{id}"), None).await;
+        let (_, t) = call(&f.app, "GET", &format!("/api/v1/server/tasks/{id}"), None).await;
         if t["detail"]["phase"] == "awaiting-confirmation" {
             break t["detail"]["configuration"].clone();
         }
@@ -763,7 +805,7 @@ async fn a_waiting_run_keeps_its_configuration_through_a_rename() {
     let confirm = |q: &'static str| {
         let (app, id) = (f.app.clone(), id.clone());
         async move {
-            let uri = format!("/$/graphrag/org/confirm{q}");
+            let uri = format!("/api/v1/datasets/org/ai/graphrag/confirm{q}");
             call(&app, "POST", &uri, Some(json!({ "task": id }))).await
         }
     };
@@ -789,7 +831,7 @@ async fn a_waiting_run_keeps_its_configuration_through_a_rename() {
         let (_, v) = call(
             &f.app,
             "GET",
-            &format!("/$/graphrag/org/communities{q}"),
+            &format!("/api/v1/datasets/org/ai/graphrag/communities{q}"),
             None,
         )
         .await;
@@ -805,7 +847,13 @@ async fn only_an_edit_of_its_own_configuration_ends_a_run() {
     f.allow_rows().await;
     for (extra, state) in [(json!({ "language": "fr" }), "done"), (json!({}), "failed")] {
         put(&f.app, two(json!({}), json!({}))).await;
-        let (_, task) = call(&f.app, "POST", "/$/graphrag/org/build", None).await;
+        let (_, task) = call(
+            &f.app,
+            "POST",
+            "/api/v1/datasets/org/ai/graphrag/build",
+            None,
+        )
+        .await;
         let id = task["id"].as_str().unwrap().to_string();
         let mut v = two(json!({}), extra);
         if state == "failed" {
@@ -813,7 +861,7 @@ async fn only_an_edit_of_its_own_configuration_ends_a_run() {
         }
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let (_, t) = call(&f.app, "GET", &format!("/$/tasks/{id}"), None).await;
+            let (_, t) = call(&f.app, "GET", &format!("/api/v1/server/tasks/{id}"), None).await;
             if t["detail"]["phase"] == "awaiting-confirmation" {
                 break;
             }
@@ -823,7 +871,13 @@ async fn only_an_edit_of_its_own_configuration_ends_a_run() {
         let (s, b) = put(&f.app, v).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         let body = json!({ "task": id });
-        call(&f.app, "POST", "/$/graphrag/org/confirm", Some(body)).await;
+        call(
+            &f.app,
+            "POST",
+            "/api/v1/datasets/org/ai/graphrag/confirm",
+            Some(body),
+        )
+        .await;
         let t = finished(&f.app, &id).await;
         assert_eq!(t["state"], state, "{t}");
     }
@@ -845,7 +899,7 @@ async fn ambiguous_configurations_are_refused() {
     let (s, b) = call(
         &f.app,
         "POST",
-        "/$/graphrag/org/build?config=external",
+        "/api/v1/datasets/org/ai/graphrag/build?config=external",
         None,
     )
     .await;
@@ -915,7 +969,7 @@ fn store(f: &super::super::build::tests::Fixture, v: &Value) {
 }
 
 async fn communities(app: &axum::Router, query: &str) -> Value {
-    let uri = format!("/$/graphrag/org/communities{query}");
+    let uri = format!("/api/v1/datasets/org/ai/graphrag/communities{query}");
     call(app, "GET", &uri, None).await.1
 }
 
@@ -942,7 +996,13 @@ async fn a_reports_graph_stays_with_its_configuration() {
     let list = communities(&f.app, "").await;
     let rep = list["communities"][0]["report"]["iri"].clone();
     let review = json!({ "report": rep, "status": "reviewed" });
-    let (s, b) = call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+    let (s, b) = call(
+        &f.app,
+        "POST",
+        "/api/v1/datasets/org/ai/graphrag/review",
+        Some(review),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let (external, internal) = (triples(&f, EXTERNAL), triples(&f, INTERNAL));
 
@@ -971,7 +1031,7 @@ async fn a_reports_graph_stays_with_its_configuration() {
         let (s, b) = put(&f.app, v.clone()).await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
         assert_eq!(b["code"], "report-graph-conflict", "{b}");
-        let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+        let (_, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
         assert_eq!(
             st["reports"]["reviewed"], 1,
             "the settings are unchanged: {st}"
@@ -981,23 +1041,29 @@ async fn a_reports_graph_stays_with_its_configuration() {
         for q in queries {
             let list = communities(&f.app, q).await;
             assert_eq!(list["available"], false, "{q}: {list}");
-            let (_, st) = call(&f.app, "GET", &format!("/$/graphrag/org{q}"), None).await;
+            let (_, st) = call(
+                &f.app,
+                "GET",
+                &format!("/api/v1/datasets/org/ai/graphrag{q}"),
+                None,
+            )
+            .await;
             assert_eq!(st["available"], false, "{q}: {st}");
             assert_eq!(st["enabled"], false, "{q}: {st}");
             let why = st["reason"].as_str().unwrap();
             assert!(why.starts_with("report-graph-conflict"), "{why}");
             for route in ["build", "refresh"] {
-                let uri = format!("/$/graphrag/org/{route}{q}");
+                let uri = format!("/api/v1/datasets/org/ai/graphrag/{route}{q}");
                 let (s, b) = call(&f.app, "POST", &uri, Some(json!({ "confirm": true }))).await;
                 assert_eq!(s, StatusCode::CONFLICT, "{b}");
                 assert_eq!(b["code"], "report-graph-conflict", "{b}");
             }
             let review = json!({ "report": rep, "status": "rejected" });
-            let uri = format!("/$/graphrag/org/review{q}");
+            let uri = format!("/api/v1/datasets/org/ai/graphrag/review{q}");
             let (s, _) = call(&f.app, "POST", &uri, Some(review)).await;
             assert_eq!(s, StatusCode::NOT_FOUND);
         }
-        let (_, inbox) = call(&f.app, "GET", "/$/memory/org/inbox", None).await;
+        let (_, inbox) = call(&f.app, "GET", "/api/v1/datasets/org/memory/inbox", None).await;
         assert!(inbox["communities"].is_null(), "{inbox}");
         assert_eq!(triples(&f, EXTERNAL), external);
         assert_eq!(triples(&f, INTERNAL), internal);
@@ -1005,11 +1071,17 @@ async fn a_reports_graph_stays_with_its_configuration() {
 
     // with the id, the rename keeps the reports and their reviews
     store(&f, &both);
-    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let (_, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
     renamed["configurations"]["partners"]["id"] = st["configuration"]["id"].clone();
     let (s, b) = put(&f.app, renamed.clone()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    let (_, st) = call(&f.app, "GET", "/$/graphrag/org?config=partners", None).await;
+    let (_, st) = call(
+        &f.app,
+        "GET",
+        "/api/v1/datasets/org/ai/graphrag?config=partners",
+        None,
+    )
+    .await;
     assert_eq!(st["reports"]["reviewed"], 1, "{st}");
 
     // a new configuration takes the graph once its reports are dropped
@@ -1072,14 +1144,20 @@ async fn a_refresh_rewrites_reports_of_another_language() {
     let list = communities(&f.app, "").await;
     let rep = list["communities"][0]["report"]["iri"].clone();
     let review = json!({ "report": rep, "status": "reviewed" });
-    call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+    call(
+        &f.app,
+        "POST",
+        "/api/v1/datasets/org/ai/graphrag/review",
+        Some(review),
+    )
+    .await;
 
     let mut v = two(json!({}), json!({}));
     v["configurations"]["external"]["language"] = json!("fr");
     let (s, b) = put(&f.app, v).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let refresh = || async {
-        let uri = "/$/graphrag/org/refresh";
+        let uri = "/api/v1/datasets/org/ai/graphrag/refresh";
         let (s, t) = call(&f.app, "POST", uri, Some(json!({ "confirm": true }))).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{t}");
         finished(&f.app, t["id"].as_str().unwrap()).await
@@ -1092,7 +1170,7 @@ async fn a_refresh_rewrites_reports_of_another_language() {
         gr("summary"),
     ));
     assert_eq!(langs, [["\"fr\""], ["\"fr\""]]);
-    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let (_, st) = call(&f.app, "GET", "/api/v1/datasets/org/ai/graphrag", None).await;
     assert_eq!(st["reports"]["unreviewed"], 2, "{st}");
     assert_eq!(st["reports"]["reviewed"], 0, "{st}");
     let ds = f.st.datasets().get("org").cloned().unwrap();
@@ -1148,7 +1226,13 @@ async fn migration_across_reload(settings: Value, expected_code: &str) {
     };
     let app = f.app.clone();
     let request = tokio::spawn(CURRENT.scope(probe, async move {
-        call(&app, "POST", "/$/graphrag/org/migrate", None).await
+        call(
+            &app,
+            "POST",
+            "/api/v1/datasets/org/ai/graphrag/migrate",
+            None,
+        )
+        .await
     }));
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
@@ -1184,13 +1268,31 @@ async fn a_migration_and_an_admission_take_turns() {
     f.allow_rows().await;
     enable(&f.app).await;
     let ds = f.st.datasets().get("org").cloned().unwrap();
-    let (s, task) = call(&f.app, "POST", "/$/graphrag/org/build", None).await;
+    let (s, task) = call(
+        &f.app,
+        "POST",
+        "/api/v1/datasets/org/ai/graphrag/build",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{task}");
-    let (s, b) = call(&f.app, "POST", "/$/graphrag/org/migrate", None).await;
+    let (s, b) = call(
+        &f.app,
+        "POST",
+        "/api/v1/datasets/org/ai/graphrag/migrate",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     assert!(!document(&f.st, &ds).is_named(), "nothing was migrated");
     let id = task["id"].as_str().unwrap();
-    call(&f.app, "DELETE", &format!("/$/tasks/{id}"), None).await;
+    call(
+        &f.app,
+        "POST",
+        &format!("/api/v1/server/tasks/{id}/cancel"),
+        None,
+    )
+    .await;
     finished(&f.app, id).await;
 
     // the request read the single form, and the migration holds the admission
@@ -1282,7 +1384,13 @@ async fn invalid_settings_expose_no_reports() {
             store(&f, bad);
             for q in ["", "?config=default"] {
                 let at = format!("{what}, legacy {legacy}, {q:?}");
-                let (_, st) = call(&f.app, "GET", &format!("/$/graphrag/org{q}"), None).await;
+                let (_, st) = call(
+                    &f.app,
+                    "GET",
+                    &format!("/api/v1/datasets/org/ai/graphrag{q}"),
+                    None,
+                )
+                .await;
                 assert_eq!(st["available"], false, "{at}: {st}");
                 assert_eq!(st["enabled"], false, "{at}: {st}");
                 assert!(st["reports"].is_null(), "{at}: {st}");
@@ -1292,7 +1400,7 @@ async fn invalid_settings_expose_no_reports() {
                 assert_eq!(list["available"], false, "{at}: {list}");
                 assert_eq!(list["communities"], json!([]), "{at}: {list}");
                 let review = json!({ "report": rep, "status": "rejected" });
-                let uri = format!("/$/graphrag/org/review{q}");
+                let uri = format!("/api/v1/datasets/org/ai/graphrag/review{q}");
                 let (s, b) = call(&f.app, "POST", &uri, Some(review)).await;
                 assert_eq!(s, StatusCode::NOT_FOUND, "{at}: {b}");
             }
@@ -1300,13 +1408,19 @@ async fn invalid_settings_expose_no_reports() {
             for q in ["", "?config=default", "?config=external"] {
                 for route in ["build", "refresh"] {
                     let at = format!("{what}, legacy {legacy}, {route}{q}");
-                    let uri = format!("/$/graphrag/org/{route}{q}");
+                    let uri = format!("/api/v1/datasets/org/ai/graphrag/{route}{q}");
                     let (s, b) = call(&f.app, "POST", &uri, None).await;
                     assert_eq!(s, StatusCode::BAD_REQUEST, "{at}: {b}");
                     assert_eq!(b["code"], "invalid-settings", "{at}: {b}");
                 }
             }
-            let (s, b) = call(&f.app, "GET", "/$/graphrag/org?config=external", None).await;
+            let (s, b) = call(
+                &f.app,
+                "GET",
+                "/api/v1/datasets/org/ai/graphrag?config=external",
+                None,
+            )
+            .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {b}");
             assert_eq!(b["code"], "invalid-settings", "{what}: {b}");
             assert_eq!(triples(&f, REPORTS), held, "{what}");
@@ -1344,10 +1458,16 @@ async fn a_graph_with_two_histories_belongs_to_neither() {
         async move {
             let list = communities(&app, q).await;
             assert_eq!(list["available"], false, "{q}: {list}");
-            let (_, st) = call(&app, "GET", &format!("/$/graphrag/org{q}"), None).await;
+            let (_, st) = call(
+                &app,
+                "GET",
+                &format!("/api/v1/datasets/org/ai/graphrag{q}"),
+                None,
+            )
+            .await;
             let why = st["reason"].as_str().unwrap_or_default();
             assert!(why.starts_with("report-graph-conflict"), "{q}: {st}");
-            let uri = format!("/$/graphrag/org/build{q}");
+            let uri = format!("/api/v1/datasets/org/ai/graphrag/build{q}");
             let (s, b) = call(&app, "POST", &uri, None).await;
             assert_eq!(s, StatusCode::CONFLICT, "{q}: {b}");
         }
@@ -1362,7 +1482,7 @@ async fn a_graph_with_two_histories_belongs_to_neither() {
     write(format!("ADD <{REPORTS}> TO <{EXTERNAL}>"));
     unavailable("?config=external").await;
     let review = json!({ "report": rep, "status": "rejected" });
-    let uri = "/$/graphrag/org/review?config=external";
+    let uri = "/api/v1/datasets/org/ai/graphrag/review?config=external";
     let (s, _) = call(&f.app, "POST", uri, Some(review)).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     // a settings write refuses the mixed graph too, also under a new name for it
@@ -1596,18 +1716,22 @@ async fn a_request_reads_the_state_whose_owner_it_checked() {
     let list = communities(&f.app, "").await;
     let community = list["communities"][0]["iri"].as_str().unwrap().to_string();
     let iri = percent_encoding::utf8_percent_encode(&community, percent_encoding::NON_ALPHANUMERIC);
-    let uri = format!("/$/graphrag/org/community?iri={iri}");
+    let uri = format!("/api/v1/datasets/org/ai/graphrag/community?iri={iri}");
     let (_, one) = call(&f.app, "GET", &uri, None).await;
     let member = one["members"][0]["iri"].clone();
     assert!(member.is_string(), "{one}");
     let nodes = json!({ "nodes": [member], "level": 0 });
 
     for (method, uri, body) in [
-        ("GET", "/$/graphrag/org", None),
-        ("GET", "/$/graphrag/org/communities", None),
+        ("GET", "/api/v1/datasets/org/ai/graphrag", None),
+        ("GET", "/api/v1/datasets/org/ai/graphrag/communities", None),
         ("GET", uri.as_str(), None),
-        ("POST", "/$/graphrag/org/memberships", Some(nodes)),
-        ("GET", "/$/memory/org/inbox", None),
+        (
+            "POST",
+            "/api/v1/datasets/org/ai/graphrag/memberships",
+            Some(nodes),
+        ),
+        ("GET", "/api/v1/datasets/org/memory/inbox", None),
     ] {
         // the inbox also counts what is not about reports
         let part = |(s, v): (StatusCode, Value)| match uri.ends_with("inbox") {
@@ -1654,13 +1778,25 @@ async fn a_review_is_written_only_to_the_reports_of_its_configuration() {
         expected.dedup();
         write_at(&ds, point, &mix);
         let review = json!({ "report": rep, "status": "rejected" });
-        let (s, b) = call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+        let (s, b) = call(
+            &f.app,
+            "POST",
+            "/api/v1/datasets/org/ai/graphrag/review",
+            Some(review),
+        )
+        .await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{point:?}: {b}");
         assert_eq!(triples(&f, EXTERNAL), expected, "{point:?}");
         write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
     }
     let review = json!({ "report": rep, "status": "rejected" });
-    let (s, b) = call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+    let (s, b) = call(
+        &f.app,
+        "POST",
+        "/api/v1/datasets/org/ai/graphrag/review",
+        Some(review),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
@@ -1699,7 +1835,7 @@ async fn a_review_does_not_bring_back_dropped_reports() {
             let at = format!("{review}, {removal}");
             let commits = ds.store.snapshot().commit;
             write_at(&ds, ReadPoint::Publish, &removal);
-            let uri = "/$/graphrag/org/review";
+            let uri = "/api/v1/datasets/org/ai/graphrag/review";
             let (s, b) = call(&f.app, "POST", uri, Some(review.clone())).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{at}: {b}");
             assert_eq!(triples(&f, EXTERNAL).is_empty(), empty, "{at}");
@@ -1707,7 +1843,13 @@ async fn a_review_does_not_bring_back_dropped_reports() {
             assert_eq!(ds.store.snapshot().commit, commits + 1, "{at}");
             write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
         }
-        let (s, b) = call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+        let (s, b) = call(
+            &f.app,
+            "POST",
+            "/api/v1/datasets/org/ai/graphrag/review",
+            Some(review),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK, "{b}");
         write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
     }
@@ -1816,7 +1958,13 @@ async fn the_overview_shows_no_unavailable_reports() {
     let groups = |body: Value| {
         let app = f.app.clone();
         async move {
-            let (s, b) = call(&app, "POST", "/$/graph/org/groups", Some(body)).await;
+            let (s, b) = call(
+                &app,
+                "POST",
+                "/api/v1/datasets/org/graph/groups",
+                Some(body),
+            )
+            .await;
             assert_eq!(s, StatusCode::OK, "{b}");
             b
         }

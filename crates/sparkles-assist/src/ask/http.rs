@@ -1,10 +1,10 @@
-//! `POST /{ds}/ask` (spec C18 §5): the asking pipeline for the UI's Ask bar, as
+//! `POST /api/v1/datasets/{ds}/ai/asks` (spec C18 §5): the asking pipeline for the UI's Ask bar, as
 //! server-sent events or, with `Accept: application/json`, as one object.
 //!
 //! The pipeline runs as the caller over the caller's view, with the dataset's role
 //! lists and limits from `assistant.json`. Each event of §5.2 is sent as it happens, and
 //! a client that goes away cancels the pipeline at its next step. The finished ask is
-//! counted for the budgets and `GET /$/models/usage`, and kept in the caller's history
+//! counted for the budgets and `GET /api/v1/server/models/usage`, and kept in the caller's history
 //! when the dataset keeps one.
 
 use super::{AskMode, AskOptions, Turn, stored_ask};
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/{ds}/ask", post(ask_route))
+    Router::new().route("/api/v1/datasets/{ds}/ai/asks", post(ask_route))
 }
 
 #[derive(Deserialize)]

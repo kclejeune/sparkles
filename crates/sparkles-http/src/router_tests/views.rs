@@ -17,7 +17,7 @@ fn req(method: &str, uri: &str, body: &str) -> Request<Body> {
 async fn views_are_defined_read_and_removed() {
     let s = server();
     let body = serde_json::json!({ "query": TEAM }).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/types", &body)).await;
+    let r = send(&s.app, req("PUT", "/api/v1/datasets/ds/views/types", &body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let j = r.json();
     assert!(j["plan"].is_object(), "{j}");
@@ -35,17 +35,21 @@ async fn views_are_defined_read_and_removed() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let rows = r.json()["results"]["bindings"].as_array().unwrap().len();
     assert_eq!(rows, 2, "{}", r.text());
-    let r = send(&s.app, req("GET", "/$/views/ds", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views", "")).await;
     let j = r.json();
     assert_eq!(j["views"][0]["name"], "types");
     assert_eq!(j["views"][0]["state"], "current", "{j}");
-    let r = send(&s.app, req("GET", "/$/views/ds/types", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/types", "")).await;
     assert_eq!(r.json()["columns"], serde_json::json!(["who", "n"]));
-    let r = send(&s.app, req("POST", "/$/views/ds/types/rebuild", "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/views/types/rebuild", ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
-    let r = send(&s.app, req("DELETE", "/$/views/ds/types", "")).await;
+    let r = send(&s.app, req("DELETE", "/api/v1/datasets/ds/views/types", "")).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = send(&s.app, req("GET", "/$/views/ds/types", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/types", "")).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.json()["code"], "view-not-found");
 }
@@ -82,7 +86,11 @@ async fn views_refuse_what_they_cannot_keep() {
             "commit-maintenance",
         ),
     ] {
-        let r = send(&s.app, req("PUT", "/$/views/ds/v", &body.to_string())).await;
+        let r = send(
+            &s.app,
+            req("PUT", "/api/v1/datasets/ds/views/v", &body.to_string()),
+        )
+        .await;
         let status = if code == "view-graph" {
             StatusCode::CONFLICT
         } else {
@@ -95,7 +103,7 @@ async fn views_refuse_what_they_cannot_keep() {
         &s.app,
         req(
             "PUT",
-            "/$/views/ds/v",
+            "/api/v1/datasets/ds/views/v",
             r#"{"query":"SELECT * {}","colour":1}"#,
         ),
     )
@@ -134,7 +142,7 @@ async fn wait_task(st: &AppState, id: &str) -> sparkles_runtime::state::Task {
 async fn graph_views_write_their_graph() {
     let s = server();
     let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    let r = send(&s.app, req("PUT", "/api/v1/datasets/ds/views/copy", &body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let j = r.json();
     assert_eq!(j["outputGraph"], OUT, "{j}");
@@ -144,7 +152,7 @@ async fn graph_views_write_their_graph() {
         ("view-build", "done")
     );
     assert_eq!(held(&s, OUT), 2);
-    let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/copy", "")).await;
     let j = r.json();
     let ds = s.state.get("ds").unwrap();
     let head = ds.store.head_commit();
@@ -152,7 +160,7 @@ async fn graph_views_write_their_graph() {
     assert_eq!(j["outputCommit"], head.seq, "{j}");
     // the definition of a GET answer can be sent back
     let same = j["definition"].to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &same)).await;
+    let r = send(&s.app, req("PUT", "/api/v1/datasets/ds/views/copy", &same)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
 
@@ -171,13 +179,17 @@ async fn graph_views_write_their_graph() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/views/copy/rebuild", ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
     assert_eq!(task.state, "done", "{:?}", task.message);
     assert_eq!(held(&s, OUT), 3);
 
-    let r = send(&s.app, req("GET", "/$/view-graphs/ds", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/view-graphs", "")).await;
     assert_eq!(
         r.json()["graphs"],
         serde_json::json!([{ "graph": OUT, "view": "copy", "undeclassified": true }])
@@ -185,22 +197,38 @@ async fn graph_views_write_their_graph() {
     let release = serde_json::json!({ "graph": OUT }).to_string();
     let r = send(
         &s.app,
-        req("POST", "/$/view-graphs/ds/declassify", &release),
+        req(
+            "POST",
+            "/api/v1/datasets/ds/view-graphs/declassify",
+            &release,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
-    let r = send(&s.app, req("DELETE", "/$/views/ds/copy?dropGraph=true", "")).await;
+    let r = send(
+        &s.app,
+        req(
+            "DELETE",
+            "/api/v1/datasets/ds/views/copy?dropGraph=true",
+            "",
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     assert_eq!(held(&s, OUT), 0);
     for status in [StatusCode::OK, StatusCode::NOT_FOUND] {
         let r = send(
             &s.app,
-            req("POST", "/$/view-graphs/ds/declassify", &release),
+            req(
+                "POST",
+                "/api/v1/datasets/ds/view-graphs/declassify",
+                &release,
+            ),
         )
         .await;
         assert_eq!(r.status, status, "{}", r.text());
     }
-    let r = send(&s.app, req("GET", "/$/view-graphs/ds", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/view-graphs", "")).await;
     assert_eq!(r.json()["graphs"], serde_json::json!([]));
 }
 
@@ -209,29 +237,34 @@ async fn graph_views_write_their_graph() {
 #[tokio::test]
 async fn undeclassified_view_graphs_are_not_replicated() {
     let s = server_with_type(DbType::Persistent);
+    let peer = crate::runtime_tests::replication::peer_router(s.state.clone());
     let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    let r = send(&s.app, req("PUT", "/api/v1/datasets/ds/views/copy", &body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
     for (method, path) in [
         ("GET", "/api/v1/datasets/ds/replication/commits?after=0"),
         ("POST", "/api/v1/datasets/ds/replication/captures"),
     ] {
-        let r = send(&s.app, req(method, path, "")).await;
+        let r = send(&peer, req(method, path, "")).await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{path}: {}", r.text());
         assert_eq!(r.json()["code"], "declassify-required", "{}", r.text());
     }
-    let r = send(&s.app, req("DELETE", "/$/views/ds/copy", "")).await;
+    let r = send(&s.app, req("DELETE", "/api/v1/datasets/ds/views/copy", "")).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     let release = serde_json::json!({ "graph": OUT }).to_string();
     let r = send(
         &s.app,
-        req("POST", "/$/view-graphs/ds/declassify", &release),
+        req(
+            "POST",
+            "/api/v1/datasets/ds/view-graphs/declassify",
+            &release,
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = send(
-        &s.app,
+        &peer,
         req("POST", "/api/v1/datasets/ds/replication/captures", ""),
     )
     .await;
@@ -243,6 +276,7 @@ async fn undeclassified_view_graphs_are_not_replicated() {
 #[tokio::test]
 async fn a_capture_checks_the_marks_it_holds() {
     let s = server_with_type(DbType::Persistent);
+    let peer = crate::runtime_tests::replication::peer_router(s.state.clone());
     let ds = s.state.get("ds").unwrap();
     let first = std::sync::atomic::AtomicBool::new(true);
     ds.store.set_failpoint(
@@ -258,7 +292,7 @@ async fn a_capture_checks_the_marks_it_holds() {
         })),
     );
     let r = send(
-        &s.app,
+        &peer,
         req("POST", "/api/v1/datasets/ds/replication/captures", ""),
     )
     .await;
@@ -284,16 +318,20 @@ async fn a_cancelled_view_build_is_suspended() {
         .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
         .unwrap();
     let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    let r = send(&s.app, req("PUT", "/api/v1/datasets/ds/views/copy", &body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     assert_eq!(r.json()["state"], "building", "{}", r.text());
     let id = r.json()["task"].as_str().unwrap().to_string();
-    let r = send(&s.app, req("DELETE", &format!("/$/tasks/{id}"), "")).await;
+    let r = send(
+        &s.app,
+        req("POST", &format!("/api/v1/server/tasks/{id}/cancel"), ""),
+    )
+    .await;
     assert!(r.status.is_success(), "{}", r.text());
     let task = wait_task(&s.state, &id).await;
     assert_eq!(task.state, "cancelled", "{:?}", task.message);
     drop(pause);
-    let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/copy", "")).await;
     assert_eq!(r.json()["state"], "suspended", "{}", r.text());
     assert!(
         r.json()["reason"]
@@ -304,7 +342,11 @@ async fn a_cancelled_view_build_is_suspended() {
         r.text()
     );
     assert_eq!(held(&s, OUT), 0);
-    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/views/copy/rebuild", ""),
+    )
+    .await;
     let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
     assert_eq!(task.state, "done", "{:?}", task.message);
     assert_eq!(held(&s, OUT), 2);
@@ -330,7 +372,7 @@ async fn cancelling_an_old_view_build_keeps_the_rebuild() {
     let ds = s.state.get("ds").unwrap();
     let views = ds.dataset.inner_state().views.clone();
     let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    let r = send(&s.app, req("PUT", "/api/v1/datasets/ds/views/copy", &body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let first = r.json()["task"].as_str().unwrap().to_string();
     // the evaluation runs without its task
@@ -343,12 +385,20 @@ async fn cancelling_an_old_view_build_keeps_the_rebuild() {
     let pause = views
         .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
         .unwrap();
-    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/views/copy/rebuild", ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let second = r.json()["task"].as_str().unwrap().to_string();
-    let r = send(&s.app, req("DELETE", &format!("/$/tasks/{first}"), "")).await;
+    let r = send(
+        &s.app,
+        req("POST", &format!("/api/v1/server/tasks/{first}/cancel"), ""),
+    )
+    .await;
     assert_eq!(r.json()["state"], "cancelled", "{}", r.text());
-    let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/copy", "")).await;
     assert_eq!(r.json()["state"], "building", "{}", r.text());
     drop(pause);
     drop(release);
@@ -369,7 +419,15 @@ async fn a_queued_view_build_reports_its_own_result() {
         let (release, _) = take_the_slot(&s);
         let ds = s.state.get("ds").unwrap();
         let views = ds.dataset.inner_state().views.clone();
-        let r = send(&s.app, req("PUT", "/$/views/ds/v", &definition.to_string())).await;
+        let r = send(
+            &s.app,
+            req(
+                "PUT",
+                "/api/v1/datasets/ds/views/v",
+                &definition.to_string(),
+            ),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
         let first = r.json()["task"].as_str().unwrap().to_string();
         let waiting = views.clone();
@@ -380,13 +438,21 @@ async fn a_queued_view_build_reports_its_own_result() {
         let pause = views
             .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
             .unwrap();
-        let r = send(&s.app, req("POST", "/$/views/ds/v/rebuild", "")).await;
+        let r = send(
+            &s.app,
+            req("POST", "/api/v1/datasets/ds/views/v/rebuild", ""),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         let second = r.json()["task"].as_str().unwrap().to_string();
-        let r = send(&s.app, req("DELETE", &format!("/$/tasks/{second}"), "")).await;
+        let r = send(
+            &s.app,
+            req("POST", &format!("/api/v1/server/tasks/{second}/cancel"), ""),
+        )
+        .await;
         assert_eq!(r.json()["state"], "cancelled", "{}", r.text());
         drop(pause);
-        let r = send(&s.app, req("GET", "/$/views/ds/v", "")).await;
+        let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/v", "")).await;
         assert_eq!(r.json()["state"], "suspended", "{}", r.text());
         drop(release);
         let task = wait_task(&s.state, &first).await;
@@ -419,8 +485,8 @@ async fn a_view_build_that_is_not_admitted_is_suspended() {
         .unwrap();
     let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
     for (method, path) in [
-        ("PUT", "/$/views/ds/copy"),
-        ("POST", "/$/views/ds/copy/rebuild"),
+        ("PUT", "/api/v1/datasets/ds/views/copy"),
+        ("POST", "/api/v1/datasets/ds/views/copy/rebuild"),
     ] {
         let r = send(&s.app, req(method, path, &body)).await;
         assert!(r.status.is_success(), "{method}: {}", r.text());
@@ -429,7 +495,7 @@ async fn a_view_build_that_is_not_admitted_is_suspended() {
         }
         let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
         assert_eq!(task.state, "cancelled", "{method}: {:?}", task.message);
-        let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+        let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/copy", "")).await;
         assert_eq!(r.json()["state"], "suspended", "{method}: {}", r.text());
     }
     drop(pause);
@@ -441,7 +507,11 @@ async fn a_view_build_that_is_not_admitted_is_suspended() {
     }
     drop(release);
     wait_task(&s.state, &blocker.id).await;
-    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/views/copy/rebuild", ""),
+    )
+    .await;
     let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
     assert_eq!(task.state, "done", "{:?}", task.message);
     assert_eq!(held(&s, OUT), 2);
@@ -459,16 +529,20 @@ async fn a_view_build_cancelled_in_the_queue_is_suspended() {
         .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
         .unwrap();
     let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    let r = send(&s.app, req("PUT", "/api/v1/datasets/ds/views/copy", &body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let id = r.json()["task"].as_str().unwrap().to_string();
     let head = ds.store.head_commit().seq;
     assert_eq!(s.state.task_queue.counts(), (1, 1));
-    let r = send(&s.app, req("DELETE", &format!("/$/tasks/{id}"), "")).await;
+    let r = send(
+        &s.app,
+        req("POST", &format!("/api/v1/server/tasks/{id}/cancel"), ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(r.json()["state"], "cancelled", "{}", r.text());
     // the view is suspended when the task has ended, before any round could run
-    let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/copy", "")).await;
     assert_eq!(r.json()["state"], "suspended", "{}", r.text());
     drop(pause);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -476,7 +550,11 @@ async fn a_view_build_cancelled_in_the_queue_is_suspended() {
     assert_eq!(ds.store.head_commit().seq, head);
     drop(release);
     wait_task(&s.state, &blocker.id).await;
-    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/views/copy/rebuild", ""),
+    )
+    .await;
     let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
     assert_eq!(task.state, "done", "{:?}", task.message);
     assert_eq!(held(&s, OUT), 2);
@@ -524,7 +602,7 @@ async fn live_queries_stream_snapshots_and_diffs() {
         .app
         .clone()
         .oneshot(
-            Request::get(format!("/ds/live?query={}", enc(q)))
+            Request::get(format!("/api/v1/datasets/ds/live?query={}", enc(q)))
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
@@ -564,10 +642,14 @@ async fn live_queries_stream_snapshots_and_diffs() {
         .app
         .clone()
         .oneshot(
-            Request::get(format!("/ds/live?query={}&after={}", enc(q), j["commit"]))
-                .header("last-event-id", start.to_string())
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!(
+                "/api/v1/datasets/ds/live?query={}&after={}",
+                enc(q),
+                j["commit"]
+            ))
+            .header("last-event-id", start.to_string())
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -579,7 +661,7 @@ async fn live_queries_stream_snapshots_and_diffs() {
     let r = send(
         &s.app,
         Request::get(format!(
-            "/ds/live?query={}",
+            "/api/v1/datasets/ds/live?query={}",
             enc("SELECT (RAND() AS ?r) {}")
         ))
         .body(Body::empty())
@@ -600,9 +682,12 @@ async fn live_cancelled_coalesced_diff_keeps_the_snapshot_checkpoint() {
         .app
         .clone()
         .oneshot(
-            Request::get(format!("/ds/live?query={}&coalesceMs=10", enc(q)))
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!(
+                "/api/v1/datasets/ds/live?query={}&coalesceMs=10",
+                enc(q)
+            ))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -705,7 +790,7 @@ async fn live_reconnect_only_checkpoints_complete_replacements() {
             original,
         ),
     ] {
-        let uri = format!("/ds/live?query={}{cursor}", enc(q));
+        let uri = format!("/api/v1/datasets/ds/live?query={}{cursor}", enc(q));
         let mut last_id: Option<u64> = None;
         // Keep a second subscriber to observe when the circuit catches up,
         // without assuming that a write and its incremental pass are synchronous.
@@ -813,28 +898,40 @@ async fn people(s: &Server, q: &str) -> Vec<String> {
 #[tokio::test]
 async fn views_and_live_queries_run_with_rdfs_on_read() {
     let s = server();
-    let r = send(&s.app, req("PUT", "/$/rdfs/ds", r#"{"graph":"default"}"#)).await;
+    let r = send(
+        &s.app,
+        req(
+            "PUT",
+            "/api/v1/datasets/ds/settings/rdfs",
+            r#"{"graph":"default"}"#,
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let q = "PREFIX ex: <http://example.org/> SELECT ?p WHERE { ?p a ex:Person }";
     let body = serde_json::json!({ "query": q }).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/people", &body)).await;
+    let r = send(
+        &s.app,
+        req("PUT", "/api/v1/datasets/ds/views/people", &body),
+    )
+    .await;
     assert!(r.status.is_success(), "{}", r.text());
     let read = "PREFIX view: <urn:x-sparkles:view#> SELECT ?p WHERE { SERVICE view:read { [] view:name \"people\" ; view:bind ?p } }";
     assert_eq!(people(&s, read).await, people(&s, q).await);
     assert_eq!(people(&s, q).await.len(), 2);
-    let r = send(&s.app, req("GET", "/$/views/ds/people", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/people", "")).await;
     let j = r.json();
     assert_eq!(j["evaluation"], "incremental", "{j}");
     assert!(!j["plan"].to_string().contains("Student"), "{j}");
     assert!(j.get("evaluationReason").is_none());
-    let r = send(&s.app, req("GET", "/$/views/ds", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views", "")).await;
     assert_eq!(r.json()["views"][0]["evaluation"], "incremental");
 
     let res = s
         .app
         .clone()
         .oneshot(
-            Request::get(format!("/ds/live?query={}", enc(q)))
+            Request::get(format!("/api/v1/datasets/ds/live?query={}", enc(q)))
                 .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
@@ -864,14 +961,18 @@ async fn views_and_live_queries_run_with_rdfs_on_read() {
     assert_eq!(people(&s, read).await, people(&s, q).await);
 
     // RDFS on read off: the students leave the stream and the view
-    let r = send(&s.app, req("DELETE", "/$/rdfs/ds", "")).await;
+    let r = send(
+        &s.app,
+        req("DELETE", "/api/v1/datasets/ds/settings/rdfs", ""),
+    )
+    .await;
     assert!(r.status.is_success(), "{}", r.text());
     let (ev, data, _) = next(&mut stream, &mut buf).await;
     assert_eq!(ev, "diff", "{data}");
     let j: J = serde_json::from_str(&data).unwrap();
     assert_eq!(j["removed"].as_array().unwrap().len(), 2, "{j}");
     assert_eq!(people(&s, read).await, ["http://example.org/bob"]);
-    let r = send(&s.app, req("GET", "/$/views/ds/people", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/people", "")).await;
     let j = r.json();
     assert_eq!(j["evaluation"], "incremental", "{j}");
     assert!(!j["plan"].to_string().contains("Student"), "{j}");
@@ -888,8 +989,8 @@ async fn a_read_only_server_refuses_rebuilds() {
     drop(st.create("ds", DbType::Mem).unwrap());
     st.read_only = true;
     let app = router(Arc::new(st));
-    let r = send(&app, req("POST", "/$/views/ds/v/rebuild", "")).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = send(&app, req("POST", "/api/v1/datasets/ds/views/v/rebuild", "")).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
 }
 
 /// An internal circuit that server code attached (spec F13 §3.6) is not a view: the
@@ -908,13 +1009,13 @@ async fn internal_circuits_stay_out_of_the_routes() {
         )
         .unwrap();
     let start = c.commit();
-    let r = send(&s.app, req("GET", "/$/views/ds", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views", "")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["views"], serde_json::json!([]), "{}", r.text());
     for (method, uri) in [
-        ("GET", "/$/views/ds/internal"),
-        ("DELETE", "/$/views/ds/internal"),
-        ("POST", "/$/views/ds/internal/rebuild"),
+        ("GET", "/api/v1/datasets/ds/views/internal"),
+        ("DELETE", "/api/v1/datasets/ds/views/internal"),
+        ("POST", "/api/v1/datasets/ds/views/internal/rebuild"),
     ] {
         let r = send(&s.app, req(method, uri, "")).await;
         assert_eq!(
@@ -938,9 +1039,17 @@ async fn internal_circuits_stay_out_of_the_routes() {
     // a view of the same name and question is another object, and removing it leaves
     // the internal circuit counting
     let body = serde_json::json!({ "query": "SELECT ?s ?p ?o WHERE { ?s ?p ?o }" }).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/internal", &body)).await;
+    let r = send(
+        &s.app,
+        req("PUT", "/api/v1/datasets/ds/views/internal", &body),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let r = send(&s.app, req("DELETE", "/$/views/ds/internal", "")).await;
+    let r = send(
+        &s.app,
+        req("DELETE", "/api/v1/datasets/ds/views/internal", ""),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     let r = send(
         &s.app,
@@ -1012,9 +1121,13 @@ async fn live_wide_ordered_pages_pin_one_commit_and_reset_oversized_changes() {
     let q = "SELECT ?s ?v WHERE { ?s <urn:wide> ?v } ORDER BY ?s LIMIT 4";
     let open = |after: &str| {
         s.app.clone().oneshot(
-            Request::get(format!("/ds/live?query={}{}", enc(q), after))
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!(
+                "/api/v1/datasets/ds/live?query={}{}",
+                enc(q),
+                after
+            ))
+            .body(Body::empty())
+            .unwrap(),
         )
     };
     let mut body = open("").await.unwrap().into_body().into_data_stream();
@@ -1073,9 +1186,12 @@ async fn live_response_pressure_waits_then_resumes_the_same_snapshot() {
     let s = server();
     let open = || {
         s.app.clone().oneshot(
-            Request::get(format!("/ds/live?query={}&after=999999999", enc(TEAM)))
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!(
+                "/api/v1/datasets/ds/live?query={}&after=999999999",
+                enc(TEAM)
+            ))
+            .body(Body::empty())
+            .unwrap(),
         )
     };
     let response = open().await.unwrap();
@@ -1119,7 +1235,7 @@ async fn live_websocket_multiplexes_and_releases_shared_capacity() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(axum::serve(listener, app.clone()).into_future());
-    let (mut socket, _) = connect_async(format!("ws://{addr}/ds/live/ws"))
+    let (mut socket, _) = connect_async(format!("ws://{addr}/api/v1/datasets/ds/live/ws"))
         .await
         .unwrap();
     let ask = "ASK { ?s ?p ?o }";
@@ -1142,7 +1258,7 @@ async fn live_websocket_multiplexes_and_releases_shared_capacity() {
     }
     let resp = app
         .oneshot(
-            Request::get(format!("/ds/live?query={}", enc(ask)))
+            Request::get(format!("/api/v1/datasets/ds/live?query={}", enc(ask)))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1240,7 +1356,7 @@ async fn historical_view_reads_identify_snapshot_evaluation() {
         })
         .unwrap();
     let body = serde_json::json!({"query":TEAM,"keepCommits":1}).to_string();
-    let r = send(&s.app, req("PUT", "/$/views/ds/types", &body)).await;
+    let r = send(&s.app, req("PUT", "/api/v1/datasets/ds/views/types", &body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let read = r#"PREFIX view: <urn:x-sparkles:view#> SELECT ?p WHERE { SERVICE view:read { [] view:name "types" ; view:bind ?who } BIND (?who AS ?p) }"#;
     assert_eq!(people(&s, read).await.len(), 2);
@@ -1307,9 +1423,12 @@ async fn live_branch_rename_invalidates_websocket_and_sse_even_after_rename_back
     let response = app
         .clone()
         .oneshot(
-            Request::get(format!("/ds@dev/live?query={}", enc("ASK { ?s ?p ?o }")))
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!(
+                "/api/v1/datasets/ds/live?branch=dev&query={}",
+                enc("ASK { ?s ?p ?o }")
+            ))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -1320,9 +1439,10 @@ async fn live_branch_rename_invalidates_websocket_and_sse_even_after_rename_back
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(axum::serve(listener, app).into_future());
-    let (mut socket, _) = connect_async(format!("ws://{addr}/ds@dev/live/ws"))
-        .await
-        .unwrap();
+    let (mut socket, _) =
+        connect_async(format!("ws://{addr}/api/v1/datasets/ds/live/ws?branch=dev"))
+            .await
+            .unwrap();
     for (old, new) in [("dev", "private"), ("private", "dev")] {
         main.dataset.rename_branch(old, new).unwrap();
         st.renamed_branch(&main, old, new);
@@ -1426,12 +1546,12 @@ async fn failed_views_and_vector_indexes_show_no_causes() {
     };
 
     let body = serde_json::json!({ "query": "SELECT ?s ?o { ?s <urn:p> ?o }" }).to_string();
-    let r = send(&app, req("PUT", "/$/views/ds/broken", &body)).await;
+    let r = send(&app, req("PUT", "/api/v1/datasets/ds/views/broken", &body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let task = wait_task(&st, r.json()["task"].as_str().unwrap()).await;
     assert_eq!(task.state, "failed", "{task:?}");
-    let one = get_json(&app, "/$/views/ds/broken").await;
-    let all = get_json(&app, "/$/views/ds").await;
+    let one = get_json(&app, "/api/v1/datasets/ds/views/broken").await;
+    let all = get_json(&app, "/api/v1/datasets/ds/views").await;
     for view in [&one, &all["views"][0]] {
         assert_eq!(view["state"], "failed", "{view}");
         assert_eq!(view["code"], "view-failed", "{view}");
@@ -1446,17 +1566,29 @@ async fn failed_views_and_vector_indexes_show_no_causes() {
     for (k, v) in one["definition"].as_object().unwrap() {
         again[k] = v.clone();
     }
-    let r = send(&app, req("PUT", "/$/views/ds/broken", &again.to_string())).await;
+    let r = send(
+        &app,
+        req(
+            "PUT",
+            "/api/v1/datasets/ds/views/broken",
+            &again.to_string(),
+        ),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     wait_task(&st, r.json()["task"].as_str().unwrap()).await;
 
     let body = serde_json::json!({ "predicate": "urn:v", "dimension": 2 }).to_string();
-    let r = send(&app, req("PUT", "/$/vector/ds/broken", &body)).await;
+    let r = send(
+        &app,
+        req("PUT", "/api/v1/datasets/ds/indexes/vector/broken", &body),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let task = wait_task(&st, r.json()["task"]["id"].as_str().unwrap()).await;
     assert_eq!(task.state, "failed", "{task:?}");
-    let one = get_json(&app, "/$/vector/ds/broken").await;
-    let all = get_json(&app, "/$/vector/ds").await;
+    let one = get_json(&app, "/api/v1/datasets/ds/indexes/vector/broken").await;
+    let all = get_json(&app, "/api/v1/datasets/ds/indexes/vector").await;
     for index in [&one, &all["indexes"][0]] {
         assert_eq!(index["state"], "failed", "{index}");
         assert_eq!(index["code"], "index-failed", "{index}");
@@ -1485,7 +1617,10 @@ async fn live_ordered_queries_coalesce_and_resume_with_positions() {
         .unwrap();
     let q = "SELECT ?s WHERE { ?s <urn:rank> ?r } ORDER BY ?r LIMIT 3";
     let open = |last: Option<String>| {
-        let mut r = Request::get(format!("/ds/live?query={}&coalesceMs=700", enc(q)));
+        let mut r = Request::get(format!(
+            "/api/v1/datasets/ds/live?query={}&coalesceMs=700",
+            enc(q)
+        ));
         if let Some(id) = last {
             r = r.header("last-event-id", id);
         }
@@ -1562,7 +1697,11 @@ async fn commit_views_follow_the_write_or_refuse_it() {
         "onFailure": "reject",
         "memoryBytes": 65536,
     });
-    let r = send(&s.app, req("PUT", "/$/views/ds/notes", &body.to_string())).await;
+    let r = send(
+        &s.app,
+        req("PUT", "/api/v1/datasets/ds/views/notes", &body.to_string()),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     assert_eq!(r.json()["definition"]["maintenance"], "commit");
     assert_eq!(r.json()["definition"]["onFailure"], "reject");
@@ -1585,7 +1724,7 @@ async fn commit_views_follow_the_write_or_refuse_it() {
     let r = write("\"short\"".into()).await;
     assert!(r.status.is_success(), "{}", r.text());
     let head = ds.store.head_commit().seq;
-    let r = send(&s.app, req("GET", "/$/views/ds/notes", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/notes", "")).await;
     assert_eq!(r.json()["state"], "current", "{}", r.text());
     assert_eq!(r.json()["commit"], head);
     assert_eq!(r.json()["rows"], 1);
@@ -1601,6 +1740,6 @@ async fn commit_views_follow_the_write_or_refuse_it() {
     );
     let r = write("\"another\"".into()).await;
     assert!(r.status.is_success(), "{}", r.text());
-    let r = send(&s.app, req("GET", "/$/views/ds/notes", "")).await;
+    let r = send(&s.app, req("GET", "/api/v1/datasets/ds/views/notes", "")).await;
     assert_eq!(r.json()["rows"], 2, "{}", r.text());
 }

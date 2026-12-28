@@ -1,5 +1,5 @@
 //! Stored mappings (spec F19 §2.2 and §8): `/$/mappings/{ds}[/{name}[/versions]]`
-//! manages them and `POST /{ds}/mappings/{name}/run` runs one into the dataset.
+//! manages them and `POST /api/v1/datasets/{ds}/mappings/{name}/run` runs one into the dataset.
 //!
 //! A stored mapping's body is its text, with `Content-Type` naming its kind. A run
 //! reads the multipart file parts its logical sources name and the server's
@@ -100,7 +100,7 @@ fn stored_json(
     j
 }
 
-/// `GET /$/mappings/{ds}`
+/// `GET /api/v1/datasets/{ds}/mappings`
 pub(super) async fn list(st: St, Path(ds_name): Path<String>) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &ds_name)?;
     let mappings: Vec<J> = ds
@@ -134,7 +134,7 @@ fn version_param(params: &Params) -> ApiResult<Option<u64>> {
         .transpose()
 }
 
-/// `GET /$/mappings/{ds}/{name}`: the JSON description with the text, or the text
+/// `GET /api/v1/datasets/{ds}/mappings/{name}`: the JSON description with the text, or the text
 /// alone with the kind's media type when the client asks for it.
 pub(super) async fn get_mapping(
     st: St,
@@ -166,7 +166,7 @@ pub(super) async fn get_mapping(
     Ok(r)
 }
 
-/// `GET /$/mappings/{ds}/{name}/versions`
+/// `GET /api/v1/datasets/{ds}/mappings/{name}/versions`
 pub(super) async fn versions(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -186,7 +186,7 @@ fn precondition(headers: &HeaderMap, exists: bool) -> ApiResult<Option<u64>> {
     super::version::precondition(headers, exists, "the stored mapping does not exist")
 }
 
-/// `PUT /$/mappings/{ds}/{name}`: the mapping text, with `Content-Type` naming its kind
+/// `PUT /api/v1/datasets/{ds}/mappings/{name}`: the mapping text, with `Content-Type` naming its kind
 /// (or `kind=`), `description=` and `Sparkles-Commit-Message`.
 pub(super) async fn put_mapping(
     st: St,
@@ -197,7 +197,7 @@ pub(super) async fn put_mapping(
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let params = Params::from_query(&uri);
@@ -266,14 +266,14 @@ pub(super) async fn put_mapping(
     .await
 }
 
-/// `DELETE /$/mappings/{ds}/{name}`
+/// `DELETE /api/v1/datasets/{ds}/mappings/{name}`
 pub(super) async fn delete_mapping(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let exists = ds.dataset.mappings().get(&name, None).is_some();
@@ -492,7 +492,7 @@ impl Accepted {
     }
 }
 
-/// `POST /{ds}/mappings/{name}/run`: run a stored mapping and commit once.
+/// `POST /api/v1/datasets/{ds}/mappings/{name}/run`: run a stored mapping and commit once.
 pub(super) async fn run(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -501,7 +501,7 @@ pub(super) async fn run(
     request: axum::extract::Request,
 ) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &ds_name)?;
     let params = Params::from_query(&uri);
@@ -912,7 +912,7 @@ async fn run_or_task(
                 .find(|current| current.id == task.id)
                 .cloned()
                 .unwrap_or(task);
-            Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+            Ok(sparkles_runtime::http::tasks_ctx::accepted(snapshot))
         }
     }
 }

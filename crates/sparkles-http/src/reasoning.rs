@@ -14,7 +14,7 @@ pub(super) async fn reason(
     let query = Params::from_query(&uri);
     let dry = dry_run::parse(&st, &query, &headers)?;
     if st.read_only && !(dry.is_some() && st.allow_dry_runs) {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let revision = ds.dataset.query_config_revision();
@@ -310,10 +310,10 @@ pub(super) async fn reason(
         revision,
         Some(principal),
     );
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(sparkles_runtime::http::tasks_ctx::accepted(task))
 }
 
-/// `POST /$/reason/{ds}?dryRun=true`: what the run would change in the inferred graph.
+/// `POST /api/v1/datasets/{ds}/reasoning?dryRun=true`: what the run would change in the inferred graph.
 /// It answers the request itself instead of starting a task, so that a client that
 /// disconnects stops it, and it holds the writer lock no longer than an update may run.
 #[cfg(feature = "reasoning")]
@@ -362,7 +362,7 @@ async fn preview(
 #[cfg(feature = "reasoning")]
 pub(super) async fn unreason(State(st): St, Path(name): Path<String>) -> ApiResult {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let st2 = st.clone();
@@ -390,7 +390,7 @@ pub(super) async fn unreason() -> ApiResult {
     ))
 }
 
-/// `PUT /$/reason/{ds}/auto`: the dataset's own automatic re-run setting,
+/// `PUT /api/v1/datasets/{ds}/settings/reason-auto`: the dataset's own automatic re-run setting,
 /// `{"enabled": bool, "debounceSeconds"?: number, "maxDelaySeconds"?: number}`. Answers
 /// with the reasoning status.
 pub(super) async fn reason_auto_set(
@@ -434,7 +434,7 @@ pub(super) async fn reason_auto_set(
     set_auto(&st, &name, Some(setting)).await
 }
 
-/// `DELETE /$/reason/{ds}/auto`: the dataset follows the server's `--auto-reason`
+/// `DELETE /api/v1/datasets/{ds}/settings/reason-auto`: the dataset follows the server's `--auto-reason`
 /// again.
 pub(super) async fn reason_auto_clear(
     State(st): St,
@@ -462,7 +462,7 @@ async fn set_auto(
     auto: Option<sparkles_runtime::state::AutoSetting>,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(st, name)?;
     let st2 = st.clone();
@@ -507,7 +507,7 @@ fn write_query_setting(
     Ok(())
 }
 
-/// `PUT /$/reason/{ds}/query`: the dataset's query-time reasoning setting (spec F17
+/// `PUT /api/v1/datasets/{ds}/settings/reason-query`: the dataset's query-time reasoning setting (spec F17
 /// §2.2): the mode of a query that names none, the profile and rules that derive on
 /// demand, the input graphs, the derivation budget and whether `auto` reads a stale
 /// materialization. Answers with the setting as `GET` does.
@@ -518,7 +518,7 @@ pub(super) async fn reason_query_set(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let setting: sparkles::reasoning::QuerySetting = serde_json::from_slice(&body)
@@ -534,7 +534,7 @@ pub(super) async fn reason_query_set(
     .await
 }
 
-/// `GET /$/reason/{ds}/query`: the query-time reasoning setting, with the status of the
+/// `GET /api/v1/datasets/{ds}/settings/reason-query`: the query-time reasoning setting, with the status of the
 /// cache of derived tables for callers with the metrics permission, and under `owl-ql`
 /// the profile check of the ontology the caller reads.
 pub(super) async fn reason_query_get(
@@ -546,7 +546,7 @@ pub(super) async fn reason_query_get(
     blocking(move || Ok(Json(query_setting_json(Some(&*st), &ds, &p)))).await
 }
 
-/// `DELETE /$/reason/{ds}/query`: queries read the materialized inferences again, and
+/// `DELETE /api/v1/datasets/{ds}/settings/reason-query`: queries read the materialized inferences again, and
 /// derivation on demand needs a profile or a materialization.
 pub(super) async fn reason_query_clear(
     State(st): St,
@@ -554,7 +554,7 @@ pub(super) async fn reason_query_clear(
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Json<J>> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {
@@ -564,7 +564,7 @@ pub(super) async fn reason_query_clear(
     .await
 }
 
-/// The query-time reasoning setting as `GET /$/reason/{ds}/query` answers it: the
+/// The query-time reasoning setting as `GET /api/v1/datasets/{ds}/settings/reason-query` answers it: the
 /// setting's members, `tables`, the process-wide cache of derived tables, for a caller
 /// with the metrics permission, and, with `st`, `owlQl`, the axioms the OWL 2 QL
 /// rewriting reads and ignores in the graphs the caller reads.
@@ -600,7 +600,7 @@ fn query_setting_json(st: Option<&AppState>, ds: &Dataset, p: &Principal) -> J {
     body
 }
 
-/// `GET /$/reason/{ds}`: the reasoning status, with the freshness of the inferences.
+/// `GET /api/v1/datasets/{ds}/reasoning`: the reasoning status, with the freshness of the inferences.
 pub(super) async fn reason_status(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &name)?;
     Ok(Json(
@@ -611,7 +611,7 @@ pub(super) async fn reason_status(State(st): St, Path(name): Path<String>) -> Ap
     ))
 }
 
-/// `GET /$/reason/{ds}/diagnostics`: inconsistency checks over data (and inferences).
+/// `GET /api/v1/datasets/{ds}/reasoning/diagnostics`: inconsistency checks over data (and inferences).
 #[cfg(feature = "reasoning")]
 pub(super) async fn reason_diagnostics(
     State(st): St,

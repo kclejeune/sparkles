@@ -1,9 +1,9 @@
 //! The routes of the resource catalog (spec C30, phase 1).
 //!
-//! Authorization: the route table in `auth/routes.rs` admits any caller to `/$/resources`,
+//! Authorization: the route table in `auth/routes.rs` admits any caller to `/api/v1/server/catalog/resources`,
 //! and each handler asks [`super::grants`] for the caller's view before it reads the
 //! catalog. A hidden id answers as one that does not exist. `POST
-//! /$/resources/{id}/install/{ds}` also needs `admin` on `{ds}`. Writes answer `403 server-read-only` on a `--read-only` server. Errors are
+//! /api/v1/datasets/{ds}/catalog/resources/{id}/install` also needs `admin` on `{ds}`. Writes answer `403 server-read-only` on a `--read-only` server. Errors are
 //! `{error, code}`, and a catalog file this build does not read is `503
 //! catalog-unreadable` on every route.
 
@@ -31,40 +31,64 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/resources", get(list).post(create))
-        .route("/$/resources/{id}", get(read).put(replace).delete(remove))
-        .route("/$/resources/{id}/versions", post(add_version))
+        .route("/api/v1/server/catalog/resources", get(list).post(create))
         .route(
-            "/$/resources/{id}/versions/{version}",
+            "/api/v1/server/catalog/resources/{id}",
+            get(read).put(replace).delete(remove),
+        )
+        .route(
+            "/api/v1/server/catalog/resources/{id}/versions",
+            post(add_version),
+        )
+        .route(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}",
             axum::routing::delete(remove_version),
         )
         .route(
-            "/$/resources/{id}/acceptance",
+            "/api/v1/server/catalog/resources/{id}/acceptance",
             post(accept).delete(withdraw),
         )
-        .route("/$/resources/{id}/license", get(license))
-        .route("/$/resources/{id}/notice", get(notice))
-        .route("/$/resources/{id}/header", get(header_read))
-        .route("/$/resources/{id}/usage", get(super::usage::read))
-        .route("/$/resources/{id}/check", post(super::monitor::check_now))
         .route(
-            "/$/resources/{id}/schedule",
+            "/api/v1/server/catalog/resources/{id}/license",
+            get(license),
+        )
+        .route("/api/v1/server/catalog/resources/{id}/notice", get(notice))
+        .route(
+            "/api/v1/server/catalog/resources/{id}/header",
+            get(header_read),
+        )
+        .route(
+            "/api/v1/server/catalog/resources/{id}/usage",
+            get(super::usage::read),
+        )
+        .route(
+            "/api/v1/server/catalog/resources/{id}/check",
+            post(super::monitor::check_now),
+        )
+        .route(
+            "/api/v1/server/catalog/resources/{id}/schedule",
             get(super::monitor::read_schedule).put(super::monitor::write_schedule),
         )
         .route(
-            "/$/resources/{id}/versions/{version}/fetch",
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/fetch",
             post(super::monitor::fetch),
         )
         .route(
-            "/$/resources/{id}/versions/{version}/mirror",
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/mirror",
             post(super::mirror::mirror),
         )
-        .route("/$/resources/{id}/versions/{version}/retire", post(retire))
         .route(
-            "/$/resources/{id}/recipes",
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/retire",
+            post(retire),
+        )
+        .route(
+            "/api/v1/server/catalog/resources/{id}/recipes",
             get(crate::linked_data::http::recipes),
         )
-        .route("/$/resources/{id}/install/{ds}", post(install))
+        .route(
+            "/api/v1/datasets/{ds}/catalog/resources/{id}/install",
+            post(install),
+        )
         .merge(super::manager::routes())
 }
 
@@ -230,7 +254,7 @@ fn answer(st: &AppState, view: &View, r: &Resource, status: StatusCode) -> Respo
         resp.headers_mut().insert(header::ETAG, v);
     }
     if status == StatusCode::CREATED
-        && let Ok(v) = HeaderValue::from_str(&format!("/$/resources/{}", r.id))
+        && let Ok(v) = HeaderValue::from_str(&format!("/api/v1/server/catalog/resources/{}", r.id))
     {
         resp.headers_mut().insert(header::LOCATION, v);
     }
@@ -304,7 +328,7 @@ pub(super) fn listing(st: &AppState, view: &View, c: CatalogFile) -> Value {
     json!({ "resources": resources, "access": access(st, view) })
 }
 
-/// `GET /$/resources`: every resource that the caller sees, as JSON or in DCAT.
+/// `GET /api/v1/server/catalog/resources`: every resource that the caller sees, as JSON or in DCAT.
 async fn list(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -324,7 +348,7 @@ async fn list(
     .await
 }
 
-/// `POST /$/resources`: add a resource, with any initial versions.
+/// `POST /api/v1/server/catalog/resources`: add a resource, with any initial versions.
 async fn create(State(st): St, p: Extension<Principal>, body: Bytes) -> ApiResult {
     writable(&st)?;
     let mut m = object(&body)?;
@@ -352,7 +376,7 @@ async fn create(State(st): St, p: Extension<Principal>, body: Bytes) -> ApiResul
     .await
 }
 
-/// `GET /$/resources/{id}`: one resource, as JSON with its `ETag`, or in DCAT.
+/// `GET /api/v1/server/catalog/resources/{id}`: one resource, as JSON with its `ETag`, or in DCAT.
 async fn read(
     State(st): St,
     Path(id): Path<String>,
@@ -374,7 +398,7 @@ async fn read(
     .await
 }
 
-/// `PUT /$/resources/{id}`: replace the descriptive members.
+/// `PUT /api/v1/server/catalog/resources/{id}`: replace the descriptive members.
 async fn replace(
     State(st): St,
     Path(id): Path<String>,
@@ -388,7 +412,7 @@ async fn replace(
     let mut m = object(&body)?;
     if m.contains_key("versions") {
         return Err(bad(
-            "versions change with POST /$/resources/{id}/versions and DELETE /$/resources/{id}/versions/{version}",
+            "versions change with POST /api/v1/server/catalog/resources/{id}/versions and DELETE /api/v1/server/catalog/resources/{id}/versions/{version}",
         ));
     }
     if let Some(v) = m.remove("id")
@@ -410,7 +434,7 @@ async fn replace(
     .await
 }
 
-/// `DELETE /$/resources/{id}`
+/// `DELETE /api/v1/server/catalog/resources/{id}`
 async fn remove(
     State(st): St,
     Path(id): Path<String>,
@@ -430,7 +454,7 @@ async fn remove(
     .await
 }
 
-/// `POST /$/resources/{id}/versions`: add a version, which never changes afterwards.
+/// `POST /api/v1/server/catalog/resources/{id}/versions`: add a version, which never changes afterwards.
 async fn add_version(
     State(st): St,
     Path(id): Path<String>,
@@ -450,7 +474,7 @@ async fn add_version(
     .await
 }
 
-/// `POST /$/resources/{id}/versions/{version}/retire`
+/// `POST /api/v1/server/catalog/resources/{id}/versions/{version}/retire`
 async fn retire(
     State(st): St,
     Path((id, version)): Path<(String, String)>,
@@ -470,7 +494,7 @@ async fn retire(
     .await
 }
 
-/// `DELETE /$/resources/{id}/versions/{version}`
+/// `DELETE /api/v1/server/catalog/resources/{id}/versions/{version}`
 async fn remove_version(
     State(st): St,
     Path((id, version)): Path<(String, String)>,
@@ -488,7 +512,7 @@ async fn remove_version(
     .await
 }
 
-/// `POST /$/resources/{id}/acceptance`: record the caller's acceptance of restricted
+/// `POST /api/v1/server/catalog/resources/{id}/acceptance`: record the caller's acceptance of restricted
 /// terms.
 async fn accept(State(st): St, Path(id): Path<String>, p: Extension<Principal>) -> ApiResult {
     let view = view(&st, &p);
@@ -503,7 +527,7 @@ async fn accept(State(st): St, Path(id): Path<String>, p: Extension<Principal>) 
     .await
 }
 
-/// `DELETE /$/resources/{id}/acceptance`
+/// `DELETE /api/v1/server/catalog/resources/{id}/acceptance`
 async fn withdraw(State(st): St, Path(id): Path<String>, p: Extension<Principal>) -> ApiResult {
     let view = view(&st, &p);
     view.reads(&id)?;
@@ -563,7 +587,7 @@ fn license_report(
     Ok(rep)
 }
 
-/// `GET /$/resources/{id}/license`: the obligations of a version and the gate's verdict.
+/// `GET /api/v1/server/catalog/resources/{id}/license`: the obligations of a version and the gate's verdict.
 async fn license(
     State(st): St,
     Path(id): Path<String>,
@@ -577,7 +601,7 @@ async fn license(
     .await
 }
 
-/// `GET /$/resources/{id}/notice`: the NOTICE of a version, as plain text.
+/// `GET /api/v1/server/catalog/resources/{id}/notice`: the NOTICE of a version, as plain text.
 async fn notice(
     State(st): St,
     Path(id): Path<String>,
@@ -733,7 +757,7 @@ pub fn disagreements(r: &Resource, h: &BTreeMap<&str, Option<String>>) -> Vec<St
     out
 }
 
-/// `GET /$/resources/{id}/header`: the header of each graph that holds a vocabulary,
+/// `GET /api/v1/server/catalog/resources/{id}/header`: the header of each graph that holds a vocabulary,
 /// read under the caller's grants, and where it disagrees with the catalog.
 async fn header_read(
     State(st): St,
@@ -944,18 +968,18 @@ pub static BEFORE_INSTALL_WRITE: parking_lot::Mutex<BTreeMap<String, Box<dyn FnO
 /// plan and its write.
 const INSTALL_ATTEMPTS: usize = 4;
 
-/// `POST /$/resources/{id}/install/{ds}`: bind the namespaces of a vocabulary and of its
+/// `POST /api/v1/datasets/{ds}/catalog/resources/{id}/install`: bind the namespaces of a vocabulary and of its
 /// imports as prefixes of a dataset in one write. The write carries the entity tag of
 /// the prefixes the plan read, so a concurrent change makes it plan again rather than
 /// overwrite a binding it did not see.
 async fn install(
     State(st): St,
-    Path((id, ds_name)): Path<(String, String)>,
+    Path((ds_name, id)): Path<(String, String)>,
     p: Extension<Principal>,
     uri: Uri,
 ) -> ApiResult {
     let view = view(&st, &p);
-    view.reads(&id)?;
+    view.changes(&id)?;
     writable(&st)?;
     let replace = query(&uri)
         .get("replace")

@@ -10,7 +10,7 @@
 //!   `extract` role with escalation along its list (§7.4), linking (§7.5) and
 //!   `assert_facts` with a span for every fact (§7.6), in the review modes of §7.7.
 //! - [`csv`] drafts a C05 mapping for a table from its header and a sample (§7.8).
-//! - [`http`] serves `POST /$/ingest/{ds}` as a task with progress, usage and a result,
+//! - [`http`] serves `POST /api/v1/datasets/{ds}/ai/ingestions` as a task with progress, usage and a result,
 //!   and `sparkles ingest` ([`cli`]) runs the same pipeline on a database directory.
 //!
 //! Every tool runs through the MCP server as the caller, over the caller's view, so an

@@ -110,7 +110,7 @@ pub(super) async fn apply(
         return Ok(denied);
     }
     if st.read_only && !st.allow_dry_runs {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);

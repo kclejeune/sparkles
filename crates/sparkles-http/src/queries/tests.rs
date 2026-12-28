@@ -85,7 +85,7 @@ async fn send(app: &Router, req: Request<Body>) -> Resp {
 }
 
 async fn put(app: &Router, name: &str, def: J, extra: &[(&str, &str)]) -> Resp {
-    let mut r = Request::put(format!("/$/queries/t/{name}"))
+    let mut r = Request::put(format!("/api/v1/datasets/t/stored-queries/{name}"))
         .header(header::CONTENT_TYPE, "application/json");
     for (k, v) in extra {
         r = r.header(*k, *v);
@@ -141,21 +141,41 @@ async fn define_and_run() {
     assert_eq!(j["changed"], true);
     assert_eq!(r.header("etag"), "\"v1\"");
     // runs, with the default and with a value
-    let r = get(&s.app, "/t/queries/adults", "text/csv").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults/run",
+        "text/csv",
+    )
+    .await;
     assert_eq!(column(&r), ["Ann", "Cy"]);
     assert_eq!(r.header("sparkles-query-version"), "1");
     assert!(!r.header("sparkles-commit").is_empty());
-    let r = get(&s.app, "/t/queries/adults?minAge=40", "text/csv").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults/run?minAge=40",
+        "text/csv",
+    )
+    .await;
     assert_eq!(column(&r), ["Cy"]);
-    let r = get(&s.app, "/t/queries/adults?%24minAge=0", "text/csv").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults/run?%24minAge=0",
+        "text/csv",
+    )
+    .await;
     assert_eq!(column(&r), ["Ann", "Bob", "Cy"]);
     // SPARQL JSON by default
-    let r = get(&s.app, "/t/queries/adults", "*/*").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults/run",
+        "*/*",
+    )
+    .await;
     assert_eq!(r.json()["results"]["bindings"].as_array().unwrap().len(), 2);
     // a form body and a JSON body
     let r = send(
         &s.app,
-        Request::post("/t/queries/adults")
+        Request::post("/api/v1/datasets/t/stored-queries/adults/run")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::ACCEPT, "text/csv")
             .body(Body::from("minAge=40"))
@@ -165,7 +185,7 @@ async fn define_and_run() {
     assert_eq!(column(&r), ["Cy"]);
     let r = send(
         &s.app,
-        Request::post("/t/queries/adults")
+        Request::post("/api/v1/datasets/t/stored-queries/adults/run")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/csv")
             .body(Body::from(r#"{"minAge": 20}"#))
@@ -174,11 +194,13 @@ async fn define_and_run() {
     .await;
     assert_eq!(column(&r), ["Ann", "Cy"]);
     // the listing and the definition
-    let l = get(&s.app, "/$/queries/t", "*/*").await.json();
+    let l = get(&s.app, "/api/v1/datasets/t/stored-queries", "*/*")
+        .await
+        .json();
     assert_eq!(l["queries"][0]["name"], "adults");
     assert_eq!(l["queries"][0]["parameters"]["minAge"]["type"], "integer");
     assert!(l["queries"][0].get("query").is_none());
-    let d = get(&s.app, "/$/queries/t/adults", "*/*").await;
+    let d = get(&s.app, "/api/v1/datasets/t/stored-queries/adults", "*/*").await;
     assert_eq!(d.json()["query"], ADULTS);
     assert_eq!(d.header("etag"), "\"v1\"");
     // the file is in the database directory
@@ -196,7 +218,12 @@ async fn values_are_checked_and_never_change_the_query() {
         ("nope=1", "unknown parameter 'nope'"),
         ("minAge=1&%24minAge=2", "list"),
     ] {
-        let r = get(&s.app, &format!("/t/queries/adults?{q}"), "*/*").await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/stored-queries/adults/run?{q}"),
+            "*/*",
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}: {}", r.body);
         assert!(r.body.contains(want), "{q}: {}", r.body);
     }
@@ -208,23 +235,38 @@ async fn values_are_checked_and_never_change_the_query() {
         put(&s.app, "byname", by_name, &[]).await.status,
         StatusCode::CREATED
     );
-    let r = get(&s.app, "/t/queries/byname?name=Ann", "text/csv").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/byname/run?name=Ann",
+        "text/csv",
+    )
+    .await;
     assert_eq!(column(&r), ["http://ex.org/a"]);
     let evil = "Ann\" } UNION { ?p ?q ?r } #";
     let r = get(
         &s.app,
         &format!(
-            "/t/queries/byname?name={}",
+            "/api/v1/datasets/t/stored-queries/byname/run?name={}",
             form_urlencoded::byte_serialize(evil.as_bytes()).collect::<String>()
         ),
         "text/csv",
     )
     .await;
     assert!(column(&r).is_empty(), "{}", r.body);
-    let r = get(&s.app, "/t/queries/byname", "*/*").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/byname/run",
+        "*/*",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("missing parameter 'name'"), "{}", r.body);
-    let r = get(&s.app, "/t/queries/missing", "*/*").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/missing/run",
+        "*/*",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -251,12 +293,18 @@ async fn versions_and_preconditions() {
     let r = put(&s.app, "adults", adults(), &[("if-match", "\"v1\"")]).await;
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
     // a GET answer can be sent back
-    let back = get(&s.app, "/$/queries/t/adults", "*/*").await.json();
-    let r = put(&s.app, "adults", back, &[]).await.json();
-    assert_eq!(r["changed"], false, "{r}");
-    let v = get(&s.app, "/$/queries/t/adults/versions", "*/*")
+    let back = get(&s.app, "/api/v1/datasets/t/stored-queries/adults", "*/*")
         .await
         .json();
+    let r = put(&s.app, "adults", back, &[]).await.json();
+    assert_eq!(r["changed"], false, "{r}");
+    let v = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults/versions",
+        "*/*",
+    )
+    .await
+    .json();
     let nums: Vec<u64> = v["versions"]
         .as_array()
         .unwrap()
@@ -264,11 +312,20 @@ async fn versions_and_preconditions() {
         .map(|x| x["version"].as_u64().unwrap())
         .collect();
     assert_eq!(nums, [2, 1]);
-    let old = get(&s.app, "/$/queries/t/adults?version=1", "*/*")
-        .await
-        .json();
+    let old = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults?version=1",
+        "*/*",
+    )
+    .await
+    .json();
     assert_eq!(old["description"], "People at least minAge years old");
-    let r = get(&s.app, "/t/queries/adults?version=1&minAge=40", "text/csv").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults/run?version=1&minAge=40",
+        "text/csv",
+    )
+    .await;
     assert_eq!(r.header("sparkles-query-version"), "1");
     assert_eq!(
         r.header("sparkles-query-digest"),
@@ -277,7 +334,7 @@ async fn versions_and_preconditions() {
     // delete, conditionally
     let r = send(
         &s.app,
-        Request::delete("/$/queries/t/adults")
+        Request::delete("/api/v1/datasets/t/stored-queries/adults")
             .header("if-match", "\"v1\"")
             .body(Body::empty())
             .unwrap(),
@@ -286,14 +343,16 @@ async fn versions_and_preconditions() {
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
     let r = send(
         &s.app,
-        Request::delete("/$/queries/t/adults")
+        Request::delete("/api/v1/datasets/t/stored-queries/adults")
             .body(Body::empty())
             .unwrap(),
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        get(&s.app, "/$/queries/t/adults", "*/*").await.status,
+        get(&s.app, "/api/v1/datasets/t/stored-queries/adults", "*/*")
+            .await
+            .status,
         StatusCode::NOT_FOUND
     );
 }
@@ -331,7 +390,12 @@ async fn the_definition_names_the_default_format() {
     let mut d = adults();
     d["results"] = "csv".into();
     put(&s.app, "adults", d, &[]).await;
-    let r = get(&s.app, "/t/queries/adults", "*/*").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults/run",
+        "*/*",
+    )
+    .await;
     assert!(
         r.header("content-type").starts_with("text/csv"),
         "{}",
@@ -339,12 +403,17 @@ async fn the_definition_names_the_default_format() {
     );
     let r = get(
         &s.app,
-        "/t/queries/adults",
+        "/api/v1/datasets/t/stored-queries/adults/run",
         "application/sparql-results+json",
     )
     .await;
     assert!(r.header("content-type").contains("json"));
-    let r = get(&s.app, "/t/queries/adults?format=tsv", "*/*").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/adults/run?format=tsv",
+        "*/*",
+    )
+    .await;
     assert!(
         r.header("content-type")
             .starts_with("text/tab-separated-values")
@@ -359,7 +428,12 @@ async fn the_definition_names_the_default_format() {
         put(&s.app, "knows", g, &[]).await.status,
         StatusCode::CREATED
     );
-    let r = get(&s.app, "/t/queries/knows?who=ex:a", "*/*").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/knows/run?who=ex:a",
+        "*/*",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(
         r.body.trim(),
@@ -442,10 +516,12 @@ async fn a_stored_run_reads_its_body_under_the_limit_of_its_kind() {
     let body = json!({ "who": values }).to_string();
     assert!(body.len() > 256);
     let run = |name: &str, query: &str| {
-        Request::post(format!("/t/queries/{name}{query}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.clone()))
-            .unwrap()
+        Request::post(format!(
+            "/api/v1/datasets/t/stored-queries/{name}/run{query}"
+        ))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.clone()))
+        .unwrap()
     };
     let r = send(&app, run("names", "")).await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
@@ -484,9 +560,11 @@ fn retire() -> J {
 async fn run_retire(app: &Router, query: &str) -> Resp {
     send(
         app,
-        Request::post(format!("/t/queries/retire?{query}"))
-            .body(Body::empty())
-            .unwrap(),
+        Request::post(format!(
+            "/api/v1/datasets/t/stored-queries/retire/run?{query}"
+        ))
+        .body(Body::empty())
+        .unwrap(),
     )
     .await
 }
@@ -523,7 +601,7 @@ async fn a_precondition_refuses_a_stored_update() {
     assert_eq!(r.header("sparkles-query-version"), "1");
     assert_eq!(r.header("sparkles-query-digest").len(), 64);
     // the commit names the definition that made it
-    let log = get(&s.app, "/$/commits/t", "*/*").await;
+    let log = get(&s.app, "/api/v1/datasets/t/commits", "*/*").await;
     assert!(
         log.body.contains("stored update retire (version 1)"),
         "{}",
@@ -594,9 +672,11 @@ async fn a_reviewed_update_is_refused_on_main() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let r = send(
         &s.app,
-        Request::post(format!("/t@dev/queries/retire?{ANN}"))
-            .body(Body::empty())
-            .unwrap(),
+        Request::post(format!(
+            "/api/v1/datasets/t/stored-queries/retire/run?branch=dev&{ANN}"
+        ))
+        .body(Body::empty())
+        .unwrap(),
     )
     .await;
     // the branch has no definition of its own, so it runs the one of main
@@ -612,7 +692,7 @@ async fn a_reviewed_update_is_refused_on_main() {
     .await;
     let r = send(
         &s.app,
-        Request::post("/t@dev/queries/all")
+        Request::post("/api/v1/datasets/t/stored-queries/all/run?branch=dev")
             .body(Body::empty())
             .unwrap(),
     )
@@ -638,11 +718,16 @@ async fn a_metric_answers_its_approved_version() {
     let r = put(&s.app, "ages", ages("draft"), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     assert_eq!(r.json()["metric"]["fanOut"], "refuse");
-    let r = get(&s.app, "/t/queries/ages", "*/*").await;
+    let r = get(&s.app, "/api/v1/datasets/t/stored-queries/ages/run", "*/*").await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(r.json()["code"], "metric-not-approved");
     // a named version runs as it is, so that a reviewer can check it
-    let r = get(&s.app, "/t/queries/ages?version=1", "*/*").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/ages/run?version=1",
+        "*/*",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["status"], "draft");
     put(&s.app, "ages", ages("approved"), &[]).await;
@@ -650,7 +735,7 @@ async fn a_metric_answers_its_approved_version() {
     let mut draft = ages("draft");
     draft["metric"]["unit"] = "months".into();
     put(&s.app, "ages", draft, &[]).await;
-    let r = get(&s.app, "/t/queries/ages", "*/*").await;
+    let r = get(&s.app, "/api/v1/datasets/t/stored-queries/ages/run", "*/*").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let head = s.state.datasets()["t"].store.head_commit().seq;
     assert_eq!(r.header("content-type"), "application/json");
@@ -674,13 +759,18 @@ async fn a_metric_groups_by_its_dimensions() {
     let json_run = |body: J| {
         send(
             &s.app,
-            Request::post("/t/queries/ages")
+            Request::post("/api/v1/datasets/t/stored-queries/ages/run")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
     };
-    let r = get(&s.app, "/t/queries/ages?by=knows", "*/*").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/stored-queries/ages/run?by=knows",
+        "*/*",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let j = r.json();
     let rows: Vec<(&J, &J)> = j["rows"]
@@ -708,7 +798,12 @@ async fn a_metric_groups_by_its_dimensions() {
             "metric-dimension",
         ),
     ] {
-        let r = get(&s.app, &format!("/t/queries/ages?{query}"), "*/*").await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/stored-queries/ages/run?{query}"),
+            "*/*",
+        )
+        .await;
         assert_eq!(r.status, status, "{query}: {}", r.body);
         assert_eq!(r.json()["code"], code, "{query}");
     }
@@ -718,7 +813,12 @@ async fn a_metric_groups_by_its_dimensions() {
         "default-graph-uri=http://ex.org/g",
         "nope=1",
     ] {
-        let r = get(&s.app, &format!("/t/queries/ages?{query}"), "*/*").await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/stored-queries/ages/run?{query}"),
+            "*/*",
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}: {}", r.body);
     }
     assert_eq!(
@@ -736,11 +836,16 @@ async fn a_metric_refuses_a_fact_it_would_count_twice() {
     ds.dataset
         .update("INSERT DATA { <http://ex.org/a> <http://ex.org/age> 31 }")
         .unwrap();
-    let r = get(&s.app, "/t/queries/ages", "*/*").await;
+    let r = get(&s.app, "/api/v1/datasets/t/stored-queries/ages/run", "*/*").await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
     assert_eq!(r.json()["code"], "metric-fan-out");
     // the earlier commit still answers
-    let r = get(&s.app, &format!("/t/queries/ages?at={before}"), "*/*").await;
+    let r = get(
+        &s.app,
+        &format!("/api/v1/datasets/t/stored-queries/ages/run?at={before}"),
+        "*/*",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["commit"], before);
 }
@@ -749,7 +854,7 @@ async fn a_metric_refuses_a_fact_it_would_count_twice() {
 async fn a_metric_keeps_to_the_result_byte_limit() {
     let s = server();
     put(&s.app, "ages", ages("approved"), &[]).await;
-    let r = get(&s.app, "/t/queries/ages", "*/*").await;
+    let r = get(&s.app, "/api/v1/datasets/t/stored-queries/ages/run", "*/*").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let size = r.body.len();
     for (limit, status) in [
@@ -759,7 +864,10 @@ async fn a_metric_keeps_to_the_result_byte_limit() {
         let s = server_with(|st| st.limits.max_result_bytes = Some(limit as u64));
         put(&s.app, "ages", ages("approved"), &[]).await;
         // a request lowers the server's limit and never raises it
-        for uri in ["/t/queries/ages", "/t/queries/ages?max-result-mb=1"] {
+        for uri in [
+            "/api/v1/datasets/t/stored-queries/ages/run",
+            "/api/v1/datasets/t/stored-queries/ages/run?max-result-mb=1",
+        ] {
             let r = get(&s.app, uri, "*/*").await;
             assert_eq!(r.status, status, "{uri}: {}", r.body);
         }

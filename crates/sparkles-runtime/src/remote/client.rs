@@ -25,7 +25,7 @@ pub fn login(
         token: None,
         http: super::client()?,
     };
-    let resp = r.check(r.req(Method::GET, "/$/auth/config").send(), None)?;
+    let resp = r.check(r.req(Method::GET, "/api/v1/auth/config").send(), None)?;
     let config = resp.json_value()?;
     if config["enabled"] != true {
         println!("{base} does not require authentication");
@@ -54,7 +54,7 @@ pub fn login(
         ..r
     };
     let who = r
-        .check(r.req(Method::GET, "/$/whoami").send(), None)
+        .check(r.req(Method::GET, "/api/v1/auth/me").send(), None)
         .context("the token does not work")?
         .json_value()?;
     // a token acts for its owner: show who that is
@@ -104,7 +104,10 @@ pub fn logout(server: Option<&str>, insecure: bool) -> Result<()> {
     if r.token.is_none() {
         bail!("not logged in to {}", r.base);
     }
-    match r.check(r.req(Method::DELETE, "/$/auth/tokens/self").send(), None) {
+    match r.check(
+        r.req(Method::DELETE, "/api/v1/auth/tokens/self").send(),
+        None,
+    ) {
         Ok(_) => {}
         Err(e) => eprintln!("warning: the token was not revoked on the server: {e:#}"),
     }
@@ -147,7 +150,7 @@ pub fn status(server: Option<&str>, insecure: bool) -> Result<()> {
             println!("  not logged in");
             continue;
         }
-        match r.check(r.req(Method::GET, "/$/whoami").send(), None) {
+        match r.check(r.req(Method::GET, "/api/v1/auth/me").send(), None) {
             Ok(resp) => {
                 let w = resp.json_value()?;
                 if r.token.is_none() && w["principal"]["kind"] == "anonymous" {
@@ -219,7 +222,7 @@ pub fn token_create(
     }
     let j = r
         .check(
-            r.req(Method::POST, "/$/auth/tokens")
+            r.req(Method::POST, "/api/v1/auth/tokens")
                 .header("content-type", "application/json")
                 .body(body.to_string())
                 .send(),
@@ -239,9 +242,9 @@ pub fn token_create(
 pub fn token_list(server: Option<&str>, insecure: bool, all: bool) -> Result<()> {
     let r = Remote::open(server, insecure)?;
     let path = if all {
-        "/$/auth/tokens?all=true"
+        "/api/v1/auth/tokens?all=true"
     } else {
-        "/$/auth/tokens"
+        "/api/v1/auth/tokens"
     };
     let j = r.get_json(path)?;
     let short = |s: &J| {
@@ -293,7 +296,7 @@ pub fn token_list(server: Option<&str>, insecure: bool, all: bool) -> Result<()>
 pub fn token_revoke(server: Option<&str>, insecure: bool, id: &str) -> Result<()> {
     let r = Remote::open(server, insecure)?;
     let path = format!(
-        "/$/auth/tokens/{}",
+        "/api/v1/auth/tokens/{}",
         percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC)
     );
     r.check(r.req(Method::DELETE, &path).send(), None)?;

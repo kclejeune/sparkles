@@ -411,7 +411,7 @@ pub(super) fn coverage() -> Obj {
         .desc("Counts of the facts with the entity as subject in your view, at most 100. capped marks lower bounds. review appears when the dataset names agent memory graphs")
 }
 
-/// The output of `why_empty` and the body of `POST /{ds}/sparql/diagnose`.
+/// The output of `why_empty` and the body of `POST /api/v1/datasets/{ds}/sparql/diagnose`.
 pub fn why_empty_output() -> Value {
     let step = obj_req("kind text solutions")
         .e("kind", "pattern join filter")

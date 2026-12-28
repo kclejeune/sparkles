@@ -1,4 +1,4 @@
-//! `POST /{ds}/shex`: ShEx validation of a dataset's data graph. The schema is the body
+//! `POST /api/v1/datasets/{ds}/validation/shex`: ShEx validation of a dataset's data graph. The schema is the body
 //! (`text/shex`, ShExJ, or ShExR in an RDF syntax: `text/turtle`, `application/n-triples`,
 //! `application/rdf+xml`, `application/trig`, `application/n-quads`) with the shape map
 //! in the query string (`map`, or `node` with `shape`), or the body is a JSON envelope
@@ -332,7 +332,7 @@ mod enabled {
         }
     }
 
-    /// `POST /{ds}/shex`.
+    /// `POST /api/v1/datasets/{ds}/validation/shex`.
     pub async fn shex(
         axum::extract::State(st): St,
         Path(name): Path<String>,

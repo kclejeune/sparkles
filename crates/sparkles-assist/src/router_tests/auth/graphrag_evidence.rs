@@ -540,7 +540,7 @@ async fn reports_under_a_policy_cite_claims_and_decisions() {
         &e.s.app,
         "GET",
         &format!(
-            "/$/graphrag/ev/community?iri={}",
+            "/api/v1/datasets/ev/ai/graphrag/community?iri={}",
             c.replace(':', "%3A").replace('/', "%2F")
         ),
         &[("authorization", &b("rad"))],
@@ -880,7 +880,7 @@ async fn edits_keep_their_pairs_and_mismatches_are_rewritten() {
     let res = call(
         &e.s.app,
         "POST",
-        "/$/graphrag/ev/review",
+        "/api/v1/datasets/ev/ai/graphrag/review",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -1018,7 +1018,7 @@ async fn readers_need_the_evidence_graphs() {
             &e.s.app,
             "GET",
             &format!(
-                "/$/graphrag/ev/community?iri={}",
+                "/api/v1/datasets/ev/ai/graphrag/community?iri={}",
                 c.replace(':', "%3A").replace('/', "%2F")
             ),
             &[("authorization", &b(user))],
@@ -1531,7 +1531,7 @@ async fn declared_drift_refuses_policy_build_and_refresh_before_model_calls() {
     assert!(e.mock.requests().is_empty());
 }
 
-/// Item 810: `POST /{ds}/claims/dependents` and MCP `find_evidence_dependents` return
+/// Item 810: `POST /api/v1/datasets/{ds}/claims/dependents` and MCP `find_evidence_dependents` return
 /// community reports (including human edits via `gr:editOf` and transitive parent
 /// reports) whose activity used a changed claim or decision, strictly through the
 /// C22 §6 disclosure guard and caller visibility without leaking protected reports.
@@ -1585,7 +1585,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
     let edited = call(
         &e.s.app,
         "POST",
-        "/$/graphrag/ev/review",
+        "/api/v1/datasets/ev/ai/graphrag/review",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -1602,7 +1602,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
     let x_edit = e.report_of("http://ex/x0");
     assert_ne!(x_edit, x_orig);
 
-    // Withdraw claim `a` and query `POST /ev/claims/dependents`.
+    // Withdraw claim `a` and query `POST /api/v1/datasets/ev/claims/dependents`.
     withdraw(&ds, &a);
     let body = serde_json::json!({ "changed": [a.0.as_str()], "transitive": true }).to_string();
 
@@ -1611,7 +1611,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
         let res = call(
             &e.s.app,
             "POST",
-            "/ev/claims/dependents",
+            "/api/v1/datasets/ev/claims/dependents",
             &[
                 ("authorization", &b(user)),
                 ("content-type", "application/json"),
@@ -1643,7 +1643,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
         let res = call(
             &e.s.app,
             "POST",
-            "/ev/claims/dependents",
+            "/api/v1/datasets/ev/claims/dependents",
             &[
                 ("authorization", &b("rad")),
                 ("content-type", "application/json"),
@@ -1666,7 +1666,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
     let res = call(
         &e.s.app,
         "POST",
-        "/ev/claims/dependents",
+        "/api/v1/datasets/ev/claims/dependents",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -1683,7 +1683,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
         let res = call(
             &e.s.app,
             "POST",
-            "/ev/claims/dependents",
+            "/api/v1/datasets/ev/claims/dependents",
             &[
                 ("authorization", &b(user)),
                 ("content-type", "application/json"),
@@ -1714,7 +1714,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
     let http_proven = call(
         &e.s.app,
         "POST",
-        "/ev/claims/dependents",
+        "/api/v1/datasets/ev/claims/dependents",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -1736,7 +1736,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
     let rhide_after = call(
         &e.s.app,
         "POST",
-        "/ev/claims/dependents",
+        "/api/v1/datasets/ev/claims/dependents",
         &[
             ("authorization", &b("rhide")),
             ("content-type", "application/json"),
@@ -1749,7 +1749,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
     let rad_after = call(
         &e.s.app,
         "POST",
-        "/ev/claims/dependents",
+        "/api/v1/datasets/ev/claims/dependents",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -1763,7 +1763,7 @@ async fn claims_dependents_finds_guarded_reports_and_enforces_disclosure_guard()
 
 /// Item 810: A caller whose grants cover the footprint but omit the reports graph itself,
 /// or whose `?user` binding in a triple protection pattern differs from the build
-/// principal, never sees protected reports in `POST /{ds}/claims/dependents`.
+/// principal, never sees protected reports in `POST /api/v1/datasets/{ds}/claims/dependents`.
 #[tokio::test(flavor = "multi_thread")]
 async fn claims_dependents_denies_missing_report_grant_and_mismatched_user_pattern() {
     let h = |u: &str| hash_password_with(&format!("{u}-pw"), 8, 1, 1).unwrap();
@@ -1870,7 +1870,7 @@ graphs = ["{ORG}", "{CLAIMS}", "{DECISIONS}", "{SUPPORTS}", "{ACCEPTED}"]
     let rp_res = call(
         &e.s.app,
         "POST",
-        "/ev/claims/dependents",
+        "/api/v1/datasets/ev/claims/dependents",
         &[
             ("authorization", &b("rp")),
             ("content-type", "application/json"),
@@ -1896,7 +1896,7 @@ graphs = ["{ORG}", "{CLAIMS}", "{DECISIONS}", "{SUPPORTS}", "{ACCEPTED}"]
         let res = call(
             &e.s.app,
             "POST",
-            "/ev/claims/dependents",
+            "/api/v1/datasets/ev/claims/dependents",
             &[
                 ("authorization", &b(user)),
                 ("content-type", "application/json"),
@@ -1921,7 +1921,7 @@ graphs = ["{ORG}", "{CLAIMS}", "{DECISIONS}", "{SUPPORTS}", "{ACCEPTED}"]
     let rp_without_footprint = call(
         &e.s.app,
         "POST",
-        "/ev/claims/dependents",
+        "/api/v1/datasets/ev/claims/dependents",
         &[
             ("authorization", &b("rp")),
             ("content-type", "application/json"),
@@ -1983,7 +1983,7 @@ async fn claims_dependents_transitive_parent_report_through_http_and_mcp() {
     let direct = call(
         &e.s.app,
         "POST",
-        "/ev/claims/dependents",
+        "/api/v1/datasets/ev/claims/dependents",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -2005,7 +2005,7 @@ async fn claims_dependents_transitive_parent_report_through_http_and_mcp() {
     let http_proven = call(
         &e.s.app,
         "POST",
-        "/ev/claims/dependents",
+        "/api/v1/datasets/ev/claims/dependents",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -2437,7 +2437,7 @@ async fn private_check_preparation_is_ordered_with_restore_reservation() {
     .unwrap();
 }
 
-/// Item 811: authenticated `POST /ev/ask` (global mode) and `community_reports` enforce
+/// Item 811: authenticated `POST /api/v1/datasets/ev/ai/asks` (global mode) and `community_reports` enforce
 /// `reviewPolicy` grants, `matchingPolicy` grants, configuration history activation, and
 /// the C22 disclosure footprint without leaking hidden reports.
 #[tokio::test(flavor = "multi_thread")]
@@ -2477,7 +2477,7 @@ async fn global_ask_and_community_reports_enforce_policy_and_footprint_authoriza
     let res = call(
         &unact.s.app,
         "POST",
-        "/ev/ask",
+        "/api/v1/datasets/ev/ai/asks",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -2653,12 +2653,12 @@ async fn global_ask_and_community_reports_enforce_policy_and_footprint_authoriza
     let resolved_ents = tool_out["resolution"]["entities"].as_array().unwrap();
     assert!(!resolved_ents.is_empty(), "{tool_out}");
 
-    // 2) `POST /ev/ask` in global mode as `rad` succeeds with policy-filtered reports
+    // 2) `POST /api/v1/datasets/ev/ai/asks` in global mode as `rad` succeeds with policy-filtered reports
     //    and resolved identities.
     let res = call(
         &e.s.app,
         "POST",
-        "/ev/ask",
+        "/api/v1/datasets/ev/ai/asks",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),
@@ -2700,7 +2700,7 @@ async fn global_ask_and_community_reports_enforce_policy_and_footprint_authoriza
         let res = call(
             &e.s.app,
             "POST",
-            "/ev/ask",
+            "/api/v1/datasets/ev/ai/asks",
             &[
                 ("authorization", &b("rnodec")),
                 ("content-type", "application/json"),
@@ -2726,7 +2726,7 @@ async fn global_ask_and_community_reports_enforce_policy_and_footprint_authoriza
     let res = call(
         &e.s.app,
         "POST",
-        "/ev/ask",
+        "/api/v1/datasets/ev/ai/asks",
         &[
             ("authorization", &b("rnoclaims")),
             ("content-type", "application/json"),
@@ -2793,7 +2793,7 @@ async fn global_ask_and_community_reports_enforce_policy_and_footprint_authoriza
     let res = call(
         &e.s.app,
         "POST",
-        "/ev/ask",
+        "/api/v1/datasets/ev/ai/asks",
         &[
             ("authorization", &b("rad")),
             ("content-type", "application/json"),

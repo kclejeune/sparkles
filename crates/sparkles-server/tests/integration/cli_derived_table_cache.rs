@@ -49,7 +49,7 @@ impl Server {
             );
             if server
                 .client
-                .get(format!("{}/$/ready", server.base))
+                .get(format!("{}/api/v1/server/ready", server.base))
                 .send()
                 .is_ok_and(|r| r.status().is_success())
             {
@@ -135,7 +135,7 @@ fn serve_applies_the_cache_budget_and_reports_retained_usage() {
             assert!(cache["hits"].as_u64().unwrap() > 0);
         }
         assert_eq!(&server.json("/$/stats/ds")["derivedTableCache"], cache);
-        let memory = server.json("/$/server/memory");
+        let memory = server.json("/api/v1/server/memory");
         assert_eq!(&memory["caches"]["derivedTable"], cache);
         assert_eq!(memory["pool"]["capacityBytes"], 64u64 << 20);
     }

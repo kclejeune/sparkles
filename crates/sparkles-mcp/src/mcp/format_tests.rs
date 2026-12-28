@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// What `sparkles fmt` and `POST /$/format` make of `text`.
+/// What `sparkles fmt` and `POST /api/v1/tools/format` make of `text`.
 fn formatted(text: &str, lang: sparkles_fmt::Language) -> String {
     sparkles_fmt::format(text, lang, &sparkles_fmt::Options::default())
         .unwrap()
@@ -83,7 +83,7 @@ async fn options_and_warnings() {
         (w["line"].as_u64(), w["column"].as_u64()),
         (Some(1), Some(21))
     );
-    // style options use the camelCase names of POST /$/format
+    // style options use the camelCase names of POST /api/v1/tools/format
     let q = "SELECT ?s WHERE { ?s ?p ?o }";
     let r = c
         .structured(

@@ -116,7 +116,7 @@ fn sub(a: &str, b: J) -> J {
 #[tokio::test]
 async fn the_summary_counts_the_terminology() {
     let s = server();
-    let r = get(&s.app, "/$/ontology/t").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["header"]["iri"], "http://ex.org/o");
@@ -132,9 +132,9 @@ async fn the_summary_counts_the_terminology() {
     let tag = r.headers[header::ETAG].to_str().unwrap();
     assert!(tag.ends_with(":owl\""), "{tag}");
     // a parameter that does not parse is a 400
-    let r = get(&s.app, "/$/ontology/t?mode=loose").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?mode=loose").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = get(&s.app, "/$/ontology/missing").await;
+    let r = get(&s.app, "/api/v1/datasets/missing/ontology").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -143,8 +143,8 @@ async fn the_summary_counts_the_terminology() {
 #[tokio::test]
 async fn the_summary_head_answers_the_header_and_counts() {
     let s = server();
-    let full = get(&s.app, "/$/ontology/t").await.json();
-    let r = get(&s.app, "/$/ontology/t?view=head").await;
+    let full = get(&s.app, "/api/v1/datasets/t/ontology").await.json();
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?view=head").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["view"], "head");
@@ -173,17 +173,17 @@ async fn the_summary_head_answers_the_header_and_counts() {
     let r = send(
         &s.app,
         "GET",
-        "/$/ontology/t?view=head",
+        "/api/v1/datasets/t/ontology?view=head",
         &[("if-none-match", &tag)],
         "",
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_MODIFIED);
-    let r = get(&s.app, "/$/ontology/t?view=full").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?view=full").await;
     assert_eq!(r.json()["axioms"], full["axioms"]);
     for bad in [
-        "/$/ontology/t?view=light",
-        "/$/ontology/t?view=head&metrics=true",
+        "/api/v1/datasets/t/ontology?view=light",
+        "/api/v1/datasets/t/ontology?view=head&metrics=true",
     ] {
         assert_eq!(
             get(&s.app, bad).await.status,
@@ -197,7 +197,7 @@ async fn the_summary_head_answers_the_header_and_counts() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[ct, ("if-match", &tag)],
         &body,
     )
@@ -206,7 +206,7 @@ async fn the_summary_head_answers_the_header_and_counts() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[ct, ("if-match", &tag)],
         &body,
     )
@@ -255,12 +255,13 @@ async fn check_assertion_pages_after_compaction(graph: &str, expected_count: usi
         .unwrap();
     let graph_id = || ds.dataset.snapshot().lookup_iri(graph).unwrap();
     let old_id = (graph != "default").then(graph_id);
-    let summary_path = format!("/$/ontology/h?graph={graph}");
+    let summary_path = format!("/api/v1/datasets/h/ontology?graph={graph}");
     let summary = get(&s.app, &summary_path).await;
     assert_eq!(get(&s.app, &summary_path).await.json()["cached"], true);
     let tag = summary.headers[header::ETAG].to_str().unwrap();
     let headers = [("if-match", tag)];
-    let path = format!("/$/ontology/h/axioms?graph={graph}&assertions=true&limit=100");
+    let path =
+        format!("/api/v1/datasets/h/ontology/axioms?graph={graph}&assertions=true&limit=100");
     let first = send(&s.app, "GET", &path, &headers, "").await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.text());
     assert_eq!(first.json()["next"], 100);
@@ -323,7 +324,7 @@ async fn check_assertion_pages_after_compaction(graph: &str, expected_count: usi
 #[tokio::test]
 async fn axioms_page_and_filter() {
     let s = server();
-    let r = get(&s.app, "/$/ontology/t/axioms?type=SubClassOf").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology/axioms?type=SubClassOf").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["total"], 2);
@@ -339,13 +340,18 @@ async fn axioms_page_and_filter() {
     );
     assert_eq!(j["axioms"][0]["graph"], "default");
     // pages
-    let j = get(&s.app, "/$/ontology/t/axioms?limit=3").await.json();
+    let j = get(&s.app, "/api/v1/datasets/t/ontology/axioms?limit=3")
+        .await
+        .json();
     assert_eq!(j["axioms"].as_array().unwrap().len(), 3);
     assert_eq!(j["next"], 3);
     let total = j["total"].as_u64().unwrap();
     let j = get(
         &s.app,
-        &format!("/$/ontology/t/axioms?limit=3&offset={}", total - 1),
+        &format!(
+            "/api/v1/datasets/t/ontology/axioms?limit=3&offset={}",
+            total - 1
+        ),
     )
     .await
     .json();
@@ -355,21 +361,34 @@ async fn axioms_page_and_filter() {
     let about = enc("http://ex.org/ada");
     let j = get(
         &s.app,
-        &format!("/$/ontology/t/axioms?about={about}&assertions=true"),
+        &format!("/api/v1/datasets/t/ontology/axioms?about={about}&assertions=true"),
     )
     .await
     .json();
     assert_eq!(j["total"], 2, "{j}");
     let unknown = enc("http://ex.org/nobody");
-    let r = get(&s.app, &format!("/$/ontology/t/axioms?about={unknown}")).await;
+    let r = get(
+        &s.app,
+        &format!("/api/v1/datasets/t/ontology/axioms?about={unknown}"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // the functional-style document
-    let r = get(&s.app, "/$/ontology/t/axioms?format=ofn&type=SubClassOf").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/ontology/axioms?format=ofn&type=SubClassOf",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
     let text = r.text();
     assert!(text.contains("Ontology(<http://ex.org/o>"), "{text}");
     assert!(text.contains("SubClassOf(:Professor :Person)"), "{text}");
-    assert!(get(&s.app, "/$/ontology/t/axioms?type=Nope").await.status == StatusCode::BAD_REQUEST);
+    assert!(
+        get(&s.app, "/api/v1/datasets/t/ontology/axioms?type=Nope")
+            .await
+            .status
+            == StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -377,7 +396,7 @@ async fn checks_report_each_profile() {
     let s = server();
     let r = post(
         &s.app,
-        "/$/ontology/t/check",
+        "/api/v1/datasets/t/ontology/check",
         json!({"profiles": ["el", "ql", "rl", "dl"]}),
     )
     .await;
@@ -407,11 +426,26 @@ async fn checks_report_each_profile() {
             .starts_with("SubClassOf(")
     );
     // the default is DL; a strict read refuses the undeclared individuals' property
-    let r = post(&s.app, "/$/ontology/t/check", json!({"mode": "strict"})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/check",
+        json!({"mode": "strict"}),
+    )
+    .await;
     assert_eq!(r.json()["reports"].as_array().unwrap().len(), 1);
-    let r = post(&s.app, "/$/ontology/t/check", json!({"profiles": ["xl"]})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/check",
+        json!({"profiles": ["xl"]}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = post(&s.app, "/$/ontology/t/check", json!({"nonsense": 1})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/check",
+        json!({"nonsense": 1}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
@@ -419,13 +453,18 @@ async fn checks_report_each_profile() {
 async fn edits_add_and_remove_axioms() {
     let s = server();
     let added = sub("http://ex.org/Lecturer", json!("http://ex.org/Person"));
-    let r = post(&s.app, "/$/ontology/t/axioms", json!({"add": [added]})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/axioms",
+        json!({"add": [added]}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["added"], 2, "{j}");
     assert_eq!(j["declared"], json!(["Class(:Lecturer)"]));
     assert!(r.headers.contains_key("sparkles-commit"), "{:?}", r.headers);
-    let j = get(&s.app, "/$/ontology/t/axioms?type=SubClassOf")
+    let j = get(&s.app, "/api/v1/datasets/t/ontology/axioms?type=SubClassOf")
         .await
         .json();
     assert_eq!(j["total"], 3);
@@ -436,7 +475,7 @@ async fn edits_add_and_remove_axioms() {
     );
     let r = post(
         &s.app,
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         json!({"remove": [restriction, added]}),
     )
     .await;
@@ -446,13 +485,13 @@ async fn edits_add_and_remove_axioms() {
         (Some(2), Some(5)),
         "{j}"
     );
-    let j = get(&s.app, "/$/ontology/t").await.json();
+    let j = get(&s.app, "/api/v1/datasets/t/ontology").await.json();
     assert_eq!(j["axioms"]["SubClassOf"], 1);
     assert_eq!(j["unmapped"], 0);
     // removing what is not there is not an error
     let r = post(
         &s.app,
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         json!({"remove": [sub("http://ex.org/A", json!("http://ex.org/B"))]}),
     )
     .await;
@@ -464,13 +503,18 @@ async fn edits_add_and_remove_axioms() {
 async fn edits_refuse_bad_axioms_and_stale_tags() {
     let s = server();
     let bad = json!({"type": "DisjointClasses", "classes": ["http://ex.org/A"]});
-    let r = post(&s.app, "/$/ontology/t/axioms", json!({"add": [bad]})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/axioms",
+        json!({"add": [bad]}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["code"], "invalid-axiom");
-    let r = post(&s.app, "/$/ontology/t/axioms", json!({})).await;
+    let r = post(&s.app, "/api/v1/datasets/t/ontology/axioms", json!({})).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     // If-Match names the summary's commit
-    let tag = get(&s.app, "/$/ontology/t").await.headers[header::ETAG]
+    let tag = get(&s.app, "/api/v1/datasets/t/ontology").await.headers[header::ETAG]
         .to_str()
         .unwrap()
         .to_string();
@@ -479,7 +523,7 @@ async fn edits_refuse_bad_axioms_and_stale_tags() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[ct, ("if-match", &tag)],
         &body,
     )
@@ -488,7 +532,7 @@ async fn edits_refuse_bad_axioms_and_stale_tags() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[ct, ("if-match", &tag)],
         &body,
     )
@@ -500,9 +544,14 @@ async fn edits_refuse_bad_axioms_and_stale_tags() {
 async fn a_dry_run_commits_nothing() {
     let s = server();
     let body = json!({"add": [sub("http://ex.org/A", json!("http://ex.org/B"))]});
-    let r = post(&s.app, "/$/ontology/t/axioms?dryRun=true", body).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/axioms?dryRun=true",
+        body,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let j = get(&s.app, "/$/ontology/t/axioms?type=SubClassOf")
+    let j = get(&s.app, "/api/v1/datasets/t/ontology/axioms?type=SubClassOf")
         .await
         .json();
     assert_eq!(j["total"], 2);
@@ -537,7 +586,7 @@ async fn diffs_the_axioms_of_two_commits() {
     let start = s._state.get("h").unwrap().store.head_commit().seq;
     let r = post(
         &s.app,
-        "/$/ontology/h/axioms",
+        "/api/v1/datasets/h/ontology/axioms",
         json!({
             "add": [sub("http://ex.org/Course", json!("http://www.w3.org/2002/07/owl#Thing"))],
             "remove": [sub("http://ex.org/Professor", json!("http://ex.org/Person"))],
@@ -545,7 +594,11 @@ async fn diffs_the_axioms_of_two_commits() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get(&s.app, &format!("/$/ontology/h/diff?from={start}")).await;
+    let r = get(
+        &s.app,
+        &format!("/api/v1/datasets/h/ontology/diff?from={start}"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["from"], start);
@@ -561,7 +614,7 @@ async fn diffs_the_axioms_of_two_commits() {
     let head = s._state.get("h").unwrap().store.head_commit().seq;
     let r = get(
         &s.app,
-        &format!("/$/ontology/h/diff?from={head}&to={start}&format=text"),
+        &format!("/api/v1/datasets/h/ontology/diff?from={head}&to={start}&format=text"),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -585,7 +638,7 @@ async fn diffs_the_axioms_of_two_commits() {
         .unwrap();
     let r = get(
         &s.app,
-        &format!("/$/ontology/h/diff?from={head}&assertions=true"),
+        &format!("/api/v1/datasets/h/ontology/diff?from={head}&assertions=true"),
     )
     .await;
     let j = r.json();
@@ -593,13 +646,13 @@ async fn diffs_the_axioms_of_two_commits() {
     assert_eq!(j["added"][0]["type"], "ClassAssertion", "{j}");
     // from is required and at does not apply
     assert_eq!(
-        get(&s.app, "/$/ontology/h/diff").await.status,
+        get(&s.app, "/api/v1/datasets/h/ontology/diff").await.status,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
         get(
             &s.app,
-            &format!("/$/ontology/h/diff?from={start}&at={start}")
+            &format!("/api/v1/datasets/h/ontology/diff?from={start}&at={start}")
         )
         .await
         .status,
@@ -613,7 +666,7 @@ async fn an_entity_diff_keeps_the_axioms_that_mention_it() {
     let start = s._state.get("h").unwrap().store.head_commit().seq;
     let r = post(
         &s.app,
-        "/$/ontology/h/axioms",
+        "/api/v1/datasets/h/ontology/axioms",
         json!({
             "add": [sub("http://ex.org/Course", json!("http://www.w3.org/2002/07/owl#Thing"))],
             "remove": [sub("http://ex.org/Professor", json!("http://ex.org/Person"))],
@@ -621,7 +674,12 @@ async fn an_entity_diff_keeps_the_axioms_that_mention_it() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let diff = |entity: &str| format!("/$/ontology/h/diff?from={start}&entity={}", enc(entity));
+    let diff = |entity: &str| {
+        format!(
+            "/api/v1/datasets/h/ontology/diff?from={start}&entity={}",
+            enc(entity)
+        )
+    };
     let r = get(&s.app, &diff("http://ex.org/Course")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
@@ -684,7 +742,7 @@ Ontology(<http://ex.org/g-onto>
     assert!(r.status.is_success(), "{} {}", r.status, r.text());
     let r = get(
         &s.app,
-        "/$/ontology/t/axioms?graph=http%3A%2F%2Fex.org%2Fg&type=SubClassOf",
+        "/api/v1/datasets/t/ontology/axioms?graph=http%3A%2F%2Fex.org%2Fg&type=SubClassOf",
     )
     .await;
     let j = r.json();
@@ -706,11 +764,11 @@ Ontology(<http://ex.org/g-onto>
 async fn inferred_views_say_what_they_read() {
     let s = server();
     // without a materialization the view reads the asserted axioms and says so
-    let r = get(&s.app, "/$/ontology/t?inferences=true").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?inferences=true").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["inferences"], json!({"included": false}));
     assert!(
-        get(&s.app, "/$/ontology/t")
+        get(&s.app, "/api/v1/datasets/t/ontology")
             .await
             .json()
             .get("inferences")
@@ -718,7 +776,7 @@ async fn inferred_views_say_what_they_read() {
     );
     let r = post(
         &s.app,
-        "/$/ontology/t/check",
+        "/api/v1/datasets/t/ontology/check",
         json!({"inferences": true, "profiles": ["rl"]}),
     )
     .await;
@@ -727,7 +785,7 @@ async fn inferred_views_say_what_they_read() {
     // an edit changes the asserted axioms only
     let r = post(
         &s.app,
-        "/$/ontology/t/axioms?inferences=true",
+        "/api/v1/datasets/t/ontology/axioms?inferences=true",
         json!({"add": [sub("http://ex.org/Course", json!("http://ex.org/Thing"))]}),
     )
     .await;
@@ -737,13 +795,17 @@ async fn inferred_views_say_what_they_read() {
 #[tokio::test]
 async fn entity_routes_answer_the_accessors() {
     let s = server();
-    let r = get(&s.app, "/$/ontology/t/entities?kind=Class").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology/entities?kind=Class").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["total"], 3, "{}", r.text());
-    let r = get(&s.app, "/$/ontology/t/entities?kind=Thing").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology/entities?kind=Thing").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     let prof = enc("http://ex.org/Professor");
-    let r = get(&s.app, &format!("/$/ontology/t/entity?iri={prof}")).await;
+    let r = get(
+        &s.app,
+        &format!("/api/v1/datasets/t/ontology/entity?iri={prof}"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["kinds"], json!(["Class"]));
@@ -755,7 +817,7 @@ async fn entity_routes_answer_the_accessors() {
     assert_eq!(j["class"]["instances"], json!([]));
     let r = get(
         &s.app,
-        &format!("/$/ontology/t/entity?iri={prof}&assertions=true"),
+        &format!("/api/v1/datasets/t/ontology/entity?iri={prof}&assertions=true"),
     )
     .await;
     assert_eq!(
@@ -765,7 +827,7 @@ async fn entity_routes_answer_the_accessors() {
     let r = get(
         &s.app,
         &format!(
-            "/$/ontology/t/entity?iri={}&assertions=true",
+            "/api/v1/datasets/t/ontology/entity?iri={}&assertions=true",
             enc("http://ex.org/ada")
         ),
     )
@@ -784,17 +846,20 @@ async fn entity_routes_answer_the_accessors() {
     );
     let r = get(
         &s.app,
-        &format!("/$/ontology/t/entity?iri={}", enc("http://ex.org/nobody")),
+        &format!(
+            "/api/v1/datasets/t/ontology/entity?iri={}",
+            enc("http://ex.org/nobody")
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     let r = get(
         &s.app,
-        &format!("/$/ontology/t/entity?iri={prof}&kind=ObjectProperty"),
+        &format!("/api/v1/datasets/t/ontology/entity?iri={prof}&kind=ObjectProperty"),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-    let r = get(&s.app, "/$/ontology/t/entity").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology/entity").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 }
 
@@ -802,7 +867,7 @@ async fn entity_routes_answer_the_accessors() {
 async fn classify_answers_the_taxonomy_and_writes_it() {
     let s = server();
     // the default reads the assertions about :ada with the terminology, and is complete
-    let all = post(&s.app, "/$/ontology/t/classify", json!({}))
+    let all = post(&s.app, "/api/v1/datasets/t/ontology/classify", json!({}))
         .await
         .json();
     assert_eq!(
@@ -817,7 +882,7 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
     );
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": false, "about": "http://ex.org/Professor", "nodes": true, "limit": 2}),
     )
     .await;
@@ -837,16 +902,20 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
         "{j}"
     );
     assert_eq!(j["excluded"][0]["rule"], "assertion-not-read", "{j}");
-    let query = post(&s.app, "/$/ontology/t/classify?assertions=false", json!({}))
-        .await
-        .json();
+    let query = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/classify?assertions=false",
+        json!({}),
+    )
+    .await
+    .json();
     assert_eq!(
         query["excluded"][0]["rule"], "assertion-not-read",
         "{query}"
     );
     let with_assertions = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": true}),
     )
     .await
@@ -872,40 +941,45 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
     // and reused independently
     let j = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": false}),
     )
     .await
     .json();
     assert_eq!(j["reused"], true, "{j}");
-    let j = post(&s.app, "/$/ontology/t/classify", json!({}))
+    let j = post(&s.app, "/api/v1/datasets/t/ontology/classify", json!({}))
         .await
         .json();
     assert_eq!(j["reused"], true, "{j}");
     // a class the ontology does not mention, a member the route does not take, inferences
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"about": "http://ex.org/Nobody"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"profiles": ["el"]}),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"inferences": true}),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     // the taxonomy in functional-style syntax
-    let r = post(&s.app, "/$/ontology/t/classify?format=ofn", json!({})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/classify?format=ofn",
+        json!({}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(
         r.headers[header::CONTENT_TYPE]
@@ -925,28 +999,33 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
     // the functional-style form answers a classification without a write
     let r = post(
         &s.app,
-        "/$/ontology/t/classify?format=ofn",
+        "/api/v1/datasets/t/ontology/classify?format=ofn",
         json!({"target": "http://ex.org/tax"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     // a write commits the taxonomy to the target graph, and a dry run commits nothing
     let body = json!({"target": "http://ex.org/tax", "message": "classified"});
-    let r = post(&s.app, "/$/ontology/t/classify?dryRun=true", body.clone()).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/classify?dryRun=true",
+        body.clone(),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = get(
         &s.app,
-        "/$/ontology/t/axioms?graph=http%3A%2F%2Fex.org%2Ftax",
+        "/api/v1/datasets/t/ontology/axioms?graph=http%3A%2F%2Fex.org%2Ftax",
     )
     .await
     .json();
     assert_eq!(j["total"], 0, "{j}");
-    let r = post(&s.app, "/$/ontology/t/classify", body).await;
+    let r = post(&s.app, "/api/v1/datasets/t/ontology/classify", body).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["written"]["committed"], true, "{}", r.text());
     let j = get(
         &s.app,
-        "/$/ontology/t/axioms?type=SubClassOf&graph=http%3A%2F%2Fex.org%2Ftax",
+        "/api/v1/datasets/t/ontology/axioms?type=SubClassOf&graph=http%3A%2F%2Fex.org%2Ftax",
     )
     .await
     .json();
@@ -956,7 +1035,7 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
 #[tokio::test]
 async fn kept_classification_get_is_fresh_read_only_and_pins_pages() {
     let s = server();
-    let uri = "/$/ontology/t/classification";
+    let uri = "/api/v1/datasets/t/ontology/classification";
     let first = get(&s.app, uri).await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.text());
     assert_eq!(first.headers[header::CACHE_CONTROL], "no-store");
@@ -966,7 +1045,7 @@ async fn kept_classification_get_is_fresh_read_only_and_pins_pages() {
     // the dataset keeps the classification of the terminology alone
     let classified = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": false}),
     )
     .await;
@@ -1063,7 +1142,11 @@ async fn kept_classification_http_selectors_refuse_ambiguous_or_computing_inputs
         "resultId=bogus",
         "unknown=x",
     ] {
-        let r = get(&s.app, &format!("/$/ontology/t/classification?{query}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/ontology/classification?{query}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}: {}", r.text());
         assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
     }
@@ -1150,7 +1233,7 @@ async fn kept_classification_http_selectors_refuse_ambiguous_or_computing_inputs
         let r = send(
             &s.app,
             "POST",
-            &format!("/$/ontology/t/classify{query}"),
+            &format!("/api/v1/datasets/t/ontology/classify{query}"),
             &ct,
             body,
         )
@@ -1163,7 +1246,9 @@ async fn kept_classification_http_selectors_refuse_ambiguous_or_computing_inputs
         );
     }
     assert_eq!(
-        get(&s.app, "/$/ontology/t/classification").await.json()["status"],
+        get(&s.app, "/api/v1/datasets/t/ontology/classification")
+            .await
+            .json()["status"],
         "unavailable"
     );
     assert_eq!(dataset.store.snapshot().commit, head);
@@ -1177,7 +1262,7 @@ async fn kept_classification_http_selectors_refuse_ambiguous_or_computing_inputs
         "invalid selectors must not map or warm the ontology"
     );
     // the dataset keeps the classification of the terminology alone
-    let r = post(&s.app, "/$/ontology/t/classify", json!({"projection":"frame", "about":"http://ex.org/Professor", "nodes":false,"offset":0,"target":null,"limit":1,"lang":["en"],"assertions":false})).await;
+    let r = post(&s.app, "/api/v1/datasets/t/ontology/classify", json!({"projection":"frame", "about":"http://ex.org/Professor", "nodes":false,"offset":0,"target":null,"limit":1,"lang":["en"],"assertions":false})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert!(j.get("nodes").is_none() && j.get("class").is_none(), "{j}");
@@ -1199,33 +1284,43 @@ async fn kept_classification_http_branch_and_retained_history_are_exact() {
     // the dataset keeps the classification of the terminology alone
     let run = post(
         &s.app,
-        "/$/ontology/h/classify?branch=kept-dev",
+        "/api/v1/datasets/h/ontology/classify?branch=kept-dev",
         json!({"assertions": false}),
     )
     .await;
     assert_eq!(run.status, StatusCode::OK, "{}", run.text());
-    let read = get(&s.app, "/$/ontology/h/classification?branch=kept-dev").await;
+    let read = get(
+        &s.app,
+        "/api/v1/datasets/h/ontology/classification?branch=kept-dev",
+    )
+    .await;
     assert_eq!(read.status, StatusCode::OK, "{}", read.text());
     assert_eq!(read.headers["sparkles-branch"], "kept-dev");
     let j = read.json();
     assert_eq!(j["status"], "available");
     assert_eq!(
-        get(&s.app, "/$/ontology/h/classification").await.json()["status"],
+        get(&s.app, "/api/v1/datasets/h/ontology/classification")
+            .await
+            .json()["status"],
         "unavailable"
     );
     let edit = post(
         &s.app,
-        "/$/ontology/h/axioms?branch=kept-dev",
+        "/api/v1/datasets/h/ontology/axioms?branch=kept-dev",
         json!({"add":[sub("http://ex.org/Lecturer", json!("http://ex.org/Person"))]}),
     )
     .await;
     assert_eq!(edit.status, StatusCode::OK, "{}", edit.text());
-    let current = get(&s.app, "/$/ontology/h/classification?branch=kept-dev").await;
+    let current = get(
+        &s.app,
+        "/api/v1/datasets/h/ontology/classification?branch=kept-dev",
+    )
+    .await;
     assert_eq!(current.json()["status"], "mismatch");
     let pinned = get(
         &s.app,
         &format!(
-            "/$/ontology/h/classification?branch=kept-dev&at=commit:{}&resultId={}",
+            "/api/v1/datasets/h/ontology/classification?branch=kept-dev&at=commit:{}&resultId={}",
             j["commit"],
             j["result"]["resultId"].as_str().unwrap()
         ),
@@ -1242,12 +1337,12 @@ async fn kept_classification_http_branch_and_retained_history_are_exact() {
     let iri = enc("http://ex.org/Professor");
     let entity = get(
         &s.app,
-        &format!("/$/ontology/h/entity?kind=Class&iri={iri}&{selection}"),
+        &format!("/api/v1/datasets/h/ontology/entity?kind=Class&iri={iri}&{selection}"),
     )
     .await;
     let axioms = get(
         &s.app,
-        &format!("/$/ontology/h/axioms?about={iri}&{selection}"),
+        &format!("/api/v1/datasets/h/ontology/axioms?about={iri}&{selection}"),
     )
     .await;
     for r in [&entity, &axioms] {
@@ -1347,7 +1442,7 @@ async fn whole_over_http(inconsistent: bool) -> (serde_json::Value, f64) {
     let t = std::time::Instant::now();
     let full = post(
         &server_of(&cases(case_count(), inconsistent)).app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         body,
     )
     .await
@@ -1381,7 +1476,7 @@ async fn stopped_over_http(
     let s = server_with_memory(&cases(case_count(), inconsistent), memory);
     let r = post(
         &s.app,
-        &format!("/$/ontology/t/classify{query}"),
+        &format!("/api/v1/datasets/t/ontology/classify{query}"),
         json!({"partial": true, "threads": 1, "limit": 10000}),
     )
     .await;
@@ -1564,21 +1659,21 @@ async fn classify_answers_in_part_under_a_deadline() {
     // a partial answer cannot be written or answered as a functional-style document
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"partial": true, "target": "http://ex.org/tax"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     let r = post(
         &s.app,
-        "/$/ontology/t/classify?format=ofn&partial=true",
+        "/api/v1/datasets/t/ontology/classify?format=ofn&partial=true",
         json!({}),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"expansion": "greedy"}),
     )
     .await;
@@ -1587,7 +1682,7 @@ async fn classify_answers_in_part_under_a_deadline() {
     for e in ["cautious", "eager"] {
         let j = post(
             &s.app,
-            "/$/ontology/t/classify",
+            "/api/v1/datasets/t/ontology/classify",
             json!({"partial": true, "expansion": e, "assertions": true}),
         )
         .await
@@ -1636,7 +1731,7 @@ async fn partial_classification_reports_per_class_incomplete_on_frame_and_about(
         let s = server_with_memory(&data, Some(budget));
         let r = post(
             &s.app,
-            "/$/ontology/t/classify",
+            "/api/v1/datasets/t/ontology/classify",
             json!({"partial": true, "threads": 1, "limit": 10000}),
         )
         .await;
@@ -1667,7 +1762,7 @@ async fn partial_classification_reports_per_class_incomplete_on_frame_and_about(
     let s = server_with_memory(&data, Some(budget));
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"partial": true, "threads": 1, "limit": 1, "about": open_iri}),
     )
     .await;
@@ -1684,7 +1779,7 @@ async fn partial_classification_reports_per_class_incomplete_on_frame_and_about(
     let s = server_with_memory(&data, Some(budget));
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"projection": "frame", "about": open_iri, "partial": true, "threads": 1, "limit": 10}),
     )
     .await;
@@ -1714,7 +1809,7 @@ async fn partial_classification_reports_per_class_incomplete_on_frame_and_about(
     let s = server_of(&data);
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"about": open_iri, "threads": 1}),
     )
     .await;
@@ -1722,7 +1817,7 @@ async fn partial_classification_reports_per_class_incomplete_on_frame_and_about(
     assert_eq!(r.json()["class"]["incomplete"], false);
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"projection": "frame", "about": open_iri, "threads": 1}),
     )
     .await;
@@ -1773,7 +1868,7 @@ async fn classify_answers_in_part_for_el_and_horn_under_budgets() {
     for (tier, data) in [("el", el_body), ("horn", horn_body)] {
         let full = post(
             &server_of(&data).app,
-            "/$/ontology/t/classify",
+            "/api/v1/datasets/t/ontology/classify",
             json!({"partial": true, "threads": 1, "limit": 10000}),
         )
         .await
@@ -1787,7 +1882,7 @@ async fn classify_answers_in_part_for_el_and_horn_under_budgets() {
             let s = server_with_memory(&data, Some(estimate * k / 20));
             let r = post(
                 &s.app,
-                "/$/ontology/t/classify",
+                "/api/v1/datasets/t/ontology/classify",
                 json!({"partial": true, "threads": 1, "limit": 10000}),
             )
             .await;
@@ -1875,7 +1970,7 @@ async fn edits_list_what_they_wrote_and_their_inverse_restores_the_graph() {
     let present = sub("http://ex.org/Professor", json!("http://ex.org/Person"));
     let r = post(
         &s.app,
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         json!({"add": [added, present]}),
     )
     .await;
@@ -1893,7 +1988,7 @@ async fn edits_list_what_they_wrote_and_their_inverse_restores_the_graph() {
     assert_eq!(j["axiomsTruncated"], false);
     assert_eq!(j["addedAxioms"][0]["ofn"], "SubClassOf(:Lecturer :Person)");
     // the inverse removes the two axioms and nothing else
-    let r = post(&s.app, "/$/ontology/t/axioms", inverse(&j)).await;
+    let r = post(&s.app, "/api/v1/datasets/t/ontology/axioms", inverse(&j)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["removed"], 2, "{}", r.text());
     assert_eq!(quads(&s.app, "t").await, before);
@@ -1905,7 +2000,7 @@ async fn edits_list_what_they_wrote_and_their_inverse_restores_the_graph() {
                          "value": {"@value": "by definition", "@language": "en"}}]});
     let r = post(
         &s.app,
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         json!({"remove": [present], "add": [annotated]}),
     )
     .await;
@@ -1927,7 +2022,7 @@ async fn edits_list_what_they_wrote_and_their_inverse_restores_the_graph() {
     assert!(node.starts_with("_:"), "{new:?}");
     assert!(new.iter().all(|q| q.starts_with(node)), "{new:?}");
     // and its inverse restores the graph exactly
-    let r = post(&s.app, "/$/ontology/t/axioms", inverse(&j)).await;
+    let r = post(&s.app, "/api/v1/datasets/t/ontology/axioms", inverse(&j)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(quads(&s.app, "t").await, before);
 }
@@ -1935,7 +2030,7 @@ async fn edits_list_what_they_wrote_and_their_inverse_restores_the_graph() {
 #[tokio::test]
 async fn entities_are_removed_with_their_axioms() {
     let s = server();
-    let course = "/$/ontology/t/entity?iri=http%3A%2F%2Fex.org%2FCourse";
+    let course = "/api/v1/datasets/t/ontology/entity?iri=http%3A%2F%2Fex.org%2FCourse";
     let before = quads(&s.app, "t").await;
     let r = send(
         &s.app,
@@ -1966,7 +2061,7 @@ async fn entities_are_removed_with_their_axioms() {
     )
     .await;
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
-    let tag = get(&s.app, "/$/ontology/t").await.headers[header::ETAG]
+    let tag = get(&s.app, "/api/v1/datasets/t/ontology").await.headers[header::ETAG]
         .to_str()
         .unwrap()
         .to_string();
@@ -1992,11 +2087,13 @@ async fn entities_are_removed_with_their_axioms() {
         "{j}"
     );
     assert_eq!(get(&s.app, course).await.status, StatusCode::NOT_FOUND);
-    let c = get(&s.app, "/$/commits/t?limit=1").await.json();
+    let c = get(&s.app, "/api/v1/datasets/t/commits?limit=1")
+        .await
+        .json();
     assert_eq!(c["commits"][0]["message"], "drop courses", "{c}");
     // adding back what it removed restores the graph's axioms
     let back = json!({"add": j["removedAxioms"].as_array().unwrap().iter().map(|a| a["axiom"].clone()).collect::<Vec<_>>(), "declare": false});
-    let r = post(&s.app, "/$/ontology/t/axioms", back).await;
+    let r = post(&s.app, "/api/v1/datasets/t/ontology/axioms", back).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(get(&s.app, course).await.status, StatusCode::OK);
     assert_eq!(quads(&s.app, "t").await.len(), before.len());
@@ -2004,7 +2101,7 @@ async fn entities_are_removed_with_their_axioms() {
     let r = send(
         &s.app,
         "DELETE",
-        "/$/ontology/t/entity?iri=http%3A%2F%2Fex.org%2FNone",
+        "/api/v1/datasets/t/ontology/entity?iri=http%3A%2F%2Fex.org%2FNone",
         &[],
         "",
     )
@@ -2012,7 +2109,14 @@ async fn entities_are_removed_with_their_axioms() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["removed"], 0);
     assert_eq!(r.json()["committed"], false);
-    let r = send(&s.app, "DELETE", "/$/ontology/t/entity", &[], "").await;
+    let r = send(
+        &s.app,
+        "DELETE",
+        "/api/v1/datasets/t/ontology/entity",
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     let r = send(
         &s.app,
@@ -2034,11 +2138,11 @@ async fn the_ontology_routes_work_on_a_branch() {
         .dataset
         .create_branch("dev", &Default::default())
         .unwrap();
-    let main_tag = get(&s.app, "/$/ontology/h").await.headers[header::ETAG]
+    let main_tag = get(&s.app, "/api/v1/datasets/h/ontology").await.headers[header::ETAG]
         .to_str()
         .unwrap()
         .to_string();
-    let r = get(&s.app, "/$/ontology/h?branch=dev").await;
+    let r = get(&s.app, "/api/v1/datasets/h/ontology?branch=dev").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.headers["sparkles-branch"], "dev");
     let dev_tag = r.headers[header::ETAG].to_str().unwrap().to_string();
@@ -2050,7 +2154,7 @@ async fn the_ontology_routes_work_on_a_branch() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/h/axioms?branch=dev",
+        "/api/v1/datasets/h/ontology/axioms?branch=dev",
         &[ct, ("if-match", &main_tag)],
         &body,
     )
@@ -2059,7 +2163,7 @@ async fn the_ontology_routes_work_on_a_branch() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/h/axioms?branch=dev",
+        "/api/v1/datasets/h/ontology/axioms?branch=dev",
         &[ct, ("if-match", &dev_tag)],
         &body,
     )
@@ -2068,19 +2172,22 @@ async fn the_ontology_routes_work_on_a_branch() {
     let lecturer = "iri=http%3A%2F%2Fex.org%2FLecturer";
     let r = get(
         &s.app,
-        &format!("/$/ontology/h/entity?branch=dev&{lecturer}"),
+        &format!("/api/v1/datasets/h/ontology/entity?branch=dev&{lecturer}"),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
-        get(&s.app, &format!("/$/ontology/h/entity?{lecturer}"))
-            .await
-            .status,
+        get(
+            &s.app,
+            &format!("/api/v1/datasets/h/ontology/entity?{lecturer}")
+        )
+        .await
+        .status,
         StatusCode::NOT_FOUND
     );
     for uri in [
-        "/$/ontology/h/entities?branch=dev&kind=Class",
-        "/$/ontology/h/axioms?branch=dev&type=SubClassOf",
+        "/api/v1/datasets/h/ontology/entities?branch=dev&kind=Class",
+        "/api/v1/datasets/h/ontology/axioms?branch=dev&type=SubClassOf",
     ] {
         let r = get(&s.app, uri).await;
         assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
@@ -2088,17 +2195,22 @@ async fn the_ontology_routes_work_on_a_branch() {
     }
     let r = post(
         &s.app,
-        "/$/ontology/h/classify?branch=dev",
+        "/api/v1/datasets/h/ontology/classify?branch=dev",
         json!({"about": "http://ex.org/Lecturer"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = post(&s.app, "/$/ontology/h/check?branch=dev", json!({})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/check?branch=dev",
+        json!({}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = send(
         &s.app,
         "DELETE",
-        &format!("/$/ontology/h/entity?branch=dev&{lecturer}"),
+        &format!("/api/v1/datasets/h/ontology/entity?branch=dev&{lecturer}"),
         &[],
         "",
     )
@@ -2115,14 +2227,14 @@ async fn the_ontology_routes_work_on_a_branch() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/h/axioms?branch=dev",
+        "/api/v1/datasets/h/ontology/axioms?branch=dev",
         &[ct],
         &body,
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(r.json()["code"], "branch-protected", "{}", r.text());
-    let r = get(&s.app, "/$/ontology/h?branch=nope").await;
+    let r = get(&s.app, "/api/v1/datasets/h/ontology?branch=nope").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
@@ -2131,7 +2243,7 @@ async fn edits_take_functional_syntax() {
     let s = server();
     let r = post(
         &s.app,
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         json!({"add": ["SubClassOf(<http://ex.org/Tutor> ObjectSomeValuesFrom(<http://ex.org/teaches> <http://ex.org/Course>))"]}),
     )
     .await;
@@ -2144,7 +2256,7 @@ async fn edits_take_functional_syntax() {
     );
     let r = post(
         &s.app,
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         json!({"add": ["SubClassOf(<http://ex.org/Tutor>"]}),
     )
     .await;
@@ -2157,7 +2269,7 @@ async fn parse_reads_manchester_and_reports_the_span() {
     let s = server();
     let r = post(
         &s.app,
-        "/$/ontology/t/parse",
+        "/api/v1/datasets/t/ontology/parse",
         json!({"text": "Person and teaches some Course"}),
     )
     .await;
@@ -2176,7 +2288,7 @@ async fn parse_reads_manchester_and_reports_the_span() {
     );
     let r = post(
         &s.app,
-        "/$/ontology/t/parse",
+        "/api/v1/datasets/t/ontology/parse",
         json!({"text": "Professor SubClassOf Person", "as": "axiom"}),
     )
     .await;
@@ -2185,7 +2297,7 @@ async fn parse_reads_manchester_and_reports_the_span() {
     // the span counts UTF-16 code units: the emoji before the name takes two
     let r = post(
         &s.app,
-        "/$/ontology/t/parse",
+        "/api/v1/datasets/t/ontology/parse",
         json!({"text": "'😀' or Robot"}),
     )
     .await;
@@ -2200,12 +2312,17 @@ async fn parse_reads_manchester_and_reports_the_span() {
     );
     let r = post(
         &s.app,
-        "/$/ontology/t/parse",
+        "/api/v1/datasets/t/ontology/parse",
         json!({"text": "x", "as": "frame"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    let r = post(&s.app, "/$/ontology/t/parse", json!({"txt": "x"})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/parse",
+        json!({"txt": "x"}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 }
 
@@ -2214,7 +2331,7 @@ async fn dl_query_answers_with_the_reasoning_used() {
     let s = server();
     let r = post(
         &s.app,
-        "/$/ontology/t/dl-query",
+        "/api/v1/datasets/t/ontology/dl-query",
         json!({"expression": "teaches some Course"}),
     )
     .await;
@@ -2239,7 +2356,7 @@ async fn dl_query_answers_with_the_reasoning_used() {
     // the functional-style and JSON forms, and the RL engine by name
     let r = post(
         &s.app,
-        "/$/ontology/t/dl-query",
+        "/api/v1/datasets/t/ontology/dl-query",
         json!({
             "expression": "ObjectSomeValuesFrom(<http://ex.org/teaches> <http://ex.org/Course>)",
             "syntax": "functional",
@@ -2255,7 +2372,7 @@ async fn dl_query_answers_with_the_reasoning_used() {
     assert!(j.get("superclasses").is_none(), "{j}");
     let r = post(
         &s.app,
-        "/$/ontology/t/dl-query",
+        "/api/v1/datasets/t/ontology/dl-query",
         json!({"expression": {"type": "ObjectSomeValuesFrom", "property": "http://ex.org/teaches", "class": "http://ex.org/Course"}, "answers": "subclasses"}),
     )
     .await;
@@ -2263,7 +2380,7 @@ async fn dl_query_answers_with_the_reasoning_used() {
     // an expression that does not read, an answer and an engine the route does not know
     let r = post(
         &s.app,
-        "/$/ontology/t/dl-query",
+        "/api/v1/datasets/t/ontology/dl-query",
         json!({"expression": "teaches some"}),
     )
     .await;
@@ -2274,7 +2391,7 @@ async fn dl_query_answers_with_the_reasoning_used() {
         json!({"expression": "Course", "reasoning": "dl"}),
         json!({}),
     ] {
-        let r = post(&s.app, "/$/ontology/t/dl-query", body).await;
+        let r = post(&s.app, "/api/v1/datasets/t/ontology/dl-query", body).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     }
 }
@@ -2282,7 +2399,7 @@ async fn dl_query_answers_with_the_reasoning_used() {
 #[tokio::test]
 async fn a_locality_module_is_extracted_or_refused_whole() {
     let s = server();
-    let uri = "/$/ontology/t/module";
+    let uri = "/api/v1/datasets/t/ontology/module";
     let r = post(
         &s.app,
         uri,
@@ -2343,7 +2460,7 @@ async fn a_locality_module_is_extracted_or_refused_whole() {
 #[tokio::test]
 async fn guards_answer_shapes_and_what_they_leave() {
     let s = server();
-    let uri = "/$/ontology/t/guards";
+    let uri = "/api/v1/datasets/t/ontology/guards";
     let r = post(&s.app, uri, json!({"severity": "warning"})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.headers.contains_key("sparkles-commit"), "{:?}", r.headers);
@@ -2381,7 +2498,7 @@ async fn guards_answer_shapes_and_what_they_leave() {
 #[tokio::test]
 async fn the_entity_search_ranks_typeahead_hits() {
     let s = server();
-    let r = get(&s.app, "/$/ontology/t/search?q=prof").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology/search?q=prof").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.headers.contains_key("sparkles-commit"));
     let j = r.json();
@@ -2392,23 +2509,31 @@ async fn the_entity_search_ranks_typeahead_hits() {
     assert_eq!(j["results"][0]["match"]["highlight"], json!([[0, 4]]));
     assert_eq!(j["index"], "built");
     // a typo, a kind filter, a page and the languages of Accept-Language
-    let j = get(&s.app, "/$/ontology/t/search?q=Profesor").await.json();
-    assert_eq!(j["results"][0]["match"]["kind"], "fuzzy", "{j}");
-    assert_eq!(j["index"], "current");
-    let j = get(&s.app, "/$/ontology/t/search?q=teach&kind=property")
+    let j = get(&s.app, "/api/v1/datasets/t/ontology/search?q=Profesor")
         .await
         .json();
+    assert_eq!(j["results"][0]["match"]["kind"], "fuzzy", "{j}");
+    assert_eq!(j["index"], "current");
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/t/ontology/search?q=teach&kind=property",
+    )
+    .await
+    .json();
     assert_eq!(j["results"][0]["iri"], "http://ex.org/teaches", "{j}");
     assert_eq!(
-        get(&s.app, "/$/ontology/t/search?q=teach&kind=class")
-            .await
-            .json()["results"],
+        get(
+            &s.app,
+            "/api/v1/datasets/t/ontology/search?q=teach&kind=class"
+        )
+        .await
+        .json()["results"],
         json!([])
     );
     let r = send(
         &s.app,
         "GET",
-        "/$/ontology/t/search?q=teaching",
+        "/api/v1/datasets/t/ontology/search?q=teaching",
         &[("accept-language", "fr-CH, fr;q=0.9, en;q=0.5, *;q=0.1")],
         "",
     )
@@ -2424,7 +2549,7 @@ async fn the_entity_search_ranks_typeahead_hits() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    let j = get(&s.app, "/$/ontology/t/search?q=lect&limit=1")
+    let j = get(&s.app, "/api/v1/datasets/t/ontology/search?q=lect&limit=1")
         .await
         .json();
     assert_eq!(j["results"][0]["label"], "lecturer", "{j}");
@@ -2432,13 +2557,13 @@ async fn the_entity_search_ranks_typeahead_hits() {
     assert_ne!(j["index"], "current", "{j}");
     // bad requests
     for uri in [
-        "/$/ontology/t/search",
-        "/$/ontology/t/search?q=x&limit=0",
-        "/$/ontology/t/search?q=x&limit=101",
-        "/$/ontology/t/search?q=x&kind=planet",
-        "/$/ontology/t/search?q=x&lang=not_a_tag!",
-        "/$/ontology/t/search?q=x&at=commit:bad",
-        "/$/ontology/t/search?q=x&offset=10000",
+        "/api/v1/datasets/t/ontology/search",
+        "/api/v1/datasets/t/ontology/search?q=x&limit=0",
+        "/api/v1/datasets/t/ontology/search?q=x&limit=101",
+        "/api/v1/datasets/t/ontology/search?q=x&kind=planet",
+        "/api/v1/datasets/t/ontology/search?q=x&lang=not_a_tag!",
+        "/api/v1/datasets/t/ontology/search?q=x&at=commit:bad",
+        "/api/v1/datasets/t/ontology/search?q=x&offset=10000",
     ] {
         let r = get(&s.app, uri).await;
         assert!(
@@ -2461,23 +2586,29 @@ async fn the_entity_search_reads_the_branch_asked_for() {
         .unwrap();
     let r = post(
         &s.app,
-        "/$/ontology/h/axioms?branch=dev",
+        "/api/v1/datasets/h/ontology/axioms?branch=dev",
         json!({"add": [sub("http://ex.org/Lecturer", json!("http://ex.org/Person"))]}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get(&s.app, "/$/ontology/h/search?q=lectur&branch=dev").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/h/ontology/search?q=lectur&branch=dev",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.headers["sparkles-branch"], "dev");
     assert_eq!(r.json()["results"][0]["iri"], "http://ex.org/Lecturer");
-    let j = get(&s.app, "/$/ontology/h/search?q=lectur").await.json();
+    let j = get(&s.app, "/api/v1/datasets/h/ontology/search?q=lectur")
+        .await
+        .json();
     assert_eq!(j["results"], json!([]), "{j}");
 }
 
 #[tokio::test]
 async fn the_hierarchy_answers_one_level_at_a_time() {
     let s = server();
-    let r = get(&s.app, "/$/ontology/t/hierarchy").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology/hierarchy").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.headers.contains_key("sparkles-commit"));
     let tag = r.headers[header::ETAG].to_str().unwrap().to_string();
@@ -2500,7 +2631,7 @@ async fn the_hierarchy_answers_one_level_at_a_time() {
     let r = send(
         &s.app,
         "GET",
-        "/$/ontology/t/hierarchy",
+        "/api/v1/datasets/t/ontology/hierarchy",
         &[("if-none-match", &tag)],
         "",
     )
@@ -2508,8 +2639,11 @@ async fn the_hierarchy_answers_one_level_at_a_time() {
     assert_eq!(r.status, StatusCode::NOT_MODIFIED);
     // each route's own tag is a valid precondition of a read
     for uri in [
-        "/$/ontology/t/hierarchy".to_string(),
-        format!("/$/ontology/t/term?iri={}", enc("http://ex.org/Person")),
+        "/api/v1/datasets/t/ontology/hierarchy".to_string(),
+        format!(
+            "/api/v1/datasets/t/ontology/term?iri={}",
+            enc("http://ex.org/Person")
+        ),
     ] {
         let tag = get(&s.app, &uri).await.headers[header::ETAG]
             .to_str()
@@ -2521,7 +2655,7 @@ async fn the_hierarchy_answers_one_level_at_a_time() {
     let j = get(
         &s.app,
         &format!(
-            "/$/ontology/t/hierarchy?iri={}&ancestors=true",
+            "/api/v1/datasets/t/ontology/hierarchy?iri={}&ancestors=true",
             enc("http://ex.org/Professor")
         ),
     )
@@ -2534,15 +2668,18 @@ async fn the_hierarchy_answers_one_level_at_a_time() {
         j["ancestors"]["edges"],
         json!([["http://ex.org/Professor", "http://ex.org/Person"]])
     );
-    let j = get(&s.app, "/$/ontology/t/hierarchy?kind=objectProperty")
-        .await
-        .json();
+    let j = get(
+        &s.app,
+        "/api/v1/datasets/t/ontology/hierarchy?kind=objectProperty",
+    )
+    .await
+    .json();
     assert_eq!(j["children"][0]["iri"], "http://ex.org/teaches", "{j}");
     for uri in [
-        "/$/ontology/t/hierarchy?kind=planet",
-        "/$/ontology/t/hierarchy?limit=0",
-        "/$/ontology/t/hierarchy?limit=x",
-        "/$/ontology/t/hierarchy?inferences=true",
+        "/api/v1/datasets/t/ontology/hierarchy?kind=planet",
+        "/api/v1/datasets/t/ontology/hierarchy?limit=0",
+        "/api/v1/datasets/t/ontology/hierarchy?limit=x",
+        "/api/v1/datasets/t/ontology/hierarchy?inferences=true",
     ] {
         let r = get(&s.app, uri).await;
         assert!(
@@ -2554,7 +2691,10 @@ async fn the_hierarchy_answers_one_level_at_a_time() {
     }
     let r = get(
         &s.app,
-        &format!("/$/ontology/t/hierarchy?iri={}", enc("http://ex.org/none")),
+        &format!(
+            "/api/v1/datasets/t/ontology/hierarchy?iri={}",
+            enc("http://ex.org/none")
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
@@ -2564,7 +2704,11 @@ async fn the_hierarchy_answers_one_level_at_a_time() {
 async fn the_term_route_describes_one_entity_and_downloads_it() {
     let s = server();
     let iri = enc("http://ex.org/Professor");
-    let r = get(&s.app, &format!("/$/ontology/t/term?iri={iri}")).await;
+    let r = get(
+        &s.app,
+        &format!("/api/v1/datasets/t/ontology/term?iri={iri}"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["iri"], "http://ex.org/Professor");
@@ -2588,7 +2732,10 @@ async fn the_term_route_describes_one_entity_and_downloads_it() {
     // the course is mentioned by the professor's restriction
     let j = get(
         &s.app,
-        &format!("/$/ontology/t/term?iri={}", enc("http://ex.org/Course")),
+        &format!(
+            "/api/v1/datasets/t/ontology/term?iri={}",
+            enc("http://ex.org/Course")
+        ),
     )
     .await
     .json();
@@ -2602,7 +2749,11 @@ async fn the_term_route_describes_one_entity_and_downloads_it() {
         ("jsonld", "application/ld+json", "@id"),
         ("ofn", "text/owl-functional", "SubClassOf("),
     ] {
-        let r = get(&s.app, &format!("/$/ontology/t/term?iri={iri}&format={f}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/ontology/term?iri={iri}&format={f}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{f}: {}", r.text());
         assert!(
             r.headers[header::CONTENT_TYPE]
@@ -2621,9 +2772,9 @@ async fn the_term_route_describes_one_entity_and_downloads_it() {
         assert!(r.text().contains(needle), "{f}: {}", r.text());
     }
     for uri in [
-        "/$/ontology/t/term".to_string(),
-        format!("/$/ontology/t/term?iri={iri}&format=xls"),
-        format!("/$/ontology/t/term?iri={iri}&mentions=999999"),
+        "/api/v1/datasets/t/ontology/term".to_string(),
+        format!("/api/v1/datasets/t/ontology/term?iri={iri}&format=xls"),
+        format!("/api/v1/datasets/t/ontology/term?iri={iri}&mentions=999999"),
     ] {
         let r = get(&s.app, &uri).await;
         assert!(
@@ -2635,7 +2786,10 @@ async fn the_term_route_describes_one_entity_and_downloads_it() {
     }
     let r = get(
         &s.app,
-        &format!("/$/ontology/t/term?iri={}", enc("http://ex.org/none")),
+        &format!(
+            "/api/v1/datasets/t/ontology/term?iri={}",
+            enc("http://ex.org/none")
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
@@ -2652,7 +2806,7 @@ async fn the_browser_routes_read_the_branch_asked_for() {
         .unwrap();
     let r = post(
         &s.app,
-        "/$/ontology/h/axioms?branch=dev",
+        "/api/v1/datasets/h/ontology/axioms?branch=dev",
         json!({"add": [sub("http://ex.org/Lecturer", json!("http://ex.org/Person"))]}),
     )
     .await;
@@ -2660,7 +2814,7 @@ async fn the_browser_routes_read_the_branch_asked_for() {
     let person = enc("http://ex.org/Person");
     let r = get(
         &s.app,
-        &format!("/$/ontology/h/hierarchy?iri={person}&branch=dev"),
+        &format!("/api/v1/datasets/h/ontology/hierarchy?iri={person}&branch=dev"),
     )
     .await;
     assert_eq!(r.headers["sparkles-branch"], "dev");
@@ -2674,9 +2828,12 @@ async fn the_browser_routes_read_the_branch_asked_for() {
         kids.contains(&"http://ex.org/Lecturer".to_string()),
         "{kids:?}"
     );
-    let j = get(&s.app, &format!("/$/ontology/h/hierarchy?iri={person}"))
-        .await
-        .json();
+    let j = get(
+        &s.app,
+        &format!("/api/v1/datasets/h/ontology/hierarchy?iri={person}"),
+    )
+    .await
+    .json();
     assert!(
         !j["children"]
             .as_array()
@@ -2688,7 +2845,7 @@ async fn the_browser_routes_read_the_branch_asked_for() {
     let r = get(
         &s.app,
         &format!(
-            "/$/ontology/h/term?iri={}&branch=dev",
+            "/api/v1/datasets/h/ontology/term?iri={}&branch=dev",
             enc("http://ex.org/Lecturer")
         ),
     )
@@ -2696,7 +2853,10 @@ async fn the_browser_routes_read_the_branch_asked_for() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = get(
         &s.app,
-        &format!("/$/ontology/h/term?iri={}", enc("http://ex.org/Lecturer")),
+        &format!(
+            "/api/v1/datasets/h/ontology/term?iri={}",
+            enc("http://ex.org/Lecturer")
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
@@ -2705,13 +2865,13 @@ async fn the_browser_routes_read_the_branch_asked_for() {
 #[tokio::test]
 async fn metrics_include_assertions_at_the_requested_revision_and_have_their_own_tag() {
     let s = persistent();
-    let ordinary = get(&s.app, "/$/ontology/h").await;
+    let ordinary = get(&s.app, "/api/v1/datasets/h/ontology").await;
     let commit = ordinary.json()["commit"].as_u64().unwrap();
     let tag = ordinary.headers[header::ETAG].to_str().unwrap();
     let r = send(
         &s.app,
         "GET",
-        "/$/ontology/h?metrics=true",
+        "/api/v1/datasets/h/ontology?metrics=true",
         &[("if-none-match", tag)],
         "",
     )
@@ -2734,13 +2894,15 @@ async fn metrics_include_assertions_at_the_requested_revision_and_have_their_own
     assert!(update.status.is_success(), "{}", update.text());
     let pinned = get(
         &s.app,
-        &format!("/$/ontology/h?metrics=true&at=commit:{commit}"),
+        &format!("/api/v1/datasets/h/ontology?metrics=true&at=commit:{commit}"),
     )
     .await;
     assert_eq!(pinned.status, StatusCode::OK, "{}", pinned.text());
     assert_eq!(pinned.json()["metrics"], j["metrics"]);
     assert_eq!(
-        get(&s.app, "/$/ontology/h?metrics=maybe").await.status,
+        get(&s.app, "/api/v1/datasets/h/ontology?metrics=maybe")
+            .await
+            .status,
         StatusCode::BAD_REQUEST
     );
 }
@@ -2748,7 +2910,7 @@ async fn metrics_include_assertions_at_the_requested_revision_and_have_their_own
 #[tokio::test]
 async fn individuals_route_pages_and_locates_with_revision_receipts() {
     let s = server();
-    let root = get(&s.app, "/$/ontology/t/individuals").await;
+    let root = get(&s.app, "/api/v1/datasets/t/ontology/individuals").await;
     assert_eq!(root.status, StatusCode::OK, "{}", root.text());
     assert!(root.json()["individuals"].as_array().unwrap().is_empty());
     assert_eq!(root.json()["groups"][0]["type"], J::Null); // :logic only occurs as an object
@@ -2757,7 +2919,7 @@ async fn individuals_route_pages_and_locates_with_revision_receipts() {
         "http://ex.org/Professor"
     );
     let uri = format!(
-        "/$/ontology/t/individuals?type={}&limit=1",
+        "/api/v1/datasets/t/ontology/individuals?type={}&limit=1",
         enc("http://ex.org/Professor")
     );
     let r = get(&s.app, &uri).await;
@@ -2770,7 +2932,10 @@ async fn individuals_route_pages_and_locates_with_revision_receipts() {
     );
     let located = get(
         &s.app,
-        &format!("/$/ontology/t/individuals?iri={}", enc("http://ex.org/ada")),
+        &format!(
+            "/api/v1/datasets/t/ontology/individuals?iri={}",
+            enc("http://ex.org/ada")
+        ),
     )
     .await;
     assert_eq!(
@@ -2787,7 +2952,11 @@ async fn individuals_route_pages_and_locates_with_revision_receipts() {
         "untyped=true&type=http%3A%2F%2Fex.org%2FProfessor",
         "inferences=true",
     ] {
-        let r = get(&s.app, &format!("/$/ontology/t/individuals?{bad}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/ontology/individuals?{bad}"),
+        )
+        .await;
         assert!(
             r.status.is_client_error(),
             "{bad}: {} {}",
@@ -2798,7 +2967,7 @@ async fn individuals_route_pages_and_locates_with_revision_receipts() {
     let absent = get(
         &s.app,
         &format!(
-            "/$/ontology/t/individuals?iri={}",
+            "/api/v1/datasets/t/ontology/individuals?iri={}",
             enc("http://ex.org/Professor")
         ),
     )
@@ -2815,15 +2984,18 @@ async fn individual_pages_read_only_the_selected_branch_and_retained_revision() 
         .dataset
         .create_branch("individual-dev", &Default::default())
         .unwrap();
-    let before = get(&s.app, "/$/ontology/h/individuals?branch=individual-dev")
-        .await
-        .json()["commit"]
+    let before = get(
+        &s.app,
+        "/api/v1/datasets/h/ontology/individuals?branch=individual-dev",
+    )
+    .await
+    .json()["commit"]
         .as_u64()
         .unwrap();
-    let r = post(&s.app, "/$/ontology/h/axioms?branch=individual-dev", json!({"add": [{"type":"ClassAssertion", "class":"http://ex.org/Person", "individual":"http://ex.org/new-person"}]})).await;
+    let r = post(&s.app, "/api/v1/datasets/h/ontology/axioms?branch=individual-dev", json!({"add": [{"type":"ClassAssertion", "class":"http://ex.org/Person", "individual":"http://ex.org/new-person"}]})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let base = format!(
-        "/$/ontology/h/individuals?type={}",
+        "/api/v1/datasets/h/ontology/individuals?type={}",
         enc("http://ex.org/Person")
     );
     let dev = get(&s.app, &format!("{base}&branch=individual-dev")).await;
@@ -2854,7 +3026,7 @@ async fn inferred_browse_materialization_sources_are_read_only_pinned_and_never_
         .unwrap();
     let commit = ds.store.head_commit().seq;
     let uri = format!(
-        "/$/ontology/t/hierarchy?inferences=true&at=commit:{commit}&iri={}",
+        "/api/v1/datasets/t/ontology/hierarchy?inferences=true&at=commit:{commit}&iri={}",
         enc("http://ex.org/Person")
     );
     let page = send(&s.app, "GET", &uri, &[("if-none-match", "*")], "").await;
@@ -2868,7 +3040,7 @@ async fn inferred_browse_materialization_sources_are_read_only_pinned_and_never_
     let term = get(
         &s.app,
         &format!(
-            "/$/ontology/t/term?inferences=true&at=commit:{commit}&sourceId={pin}&iri={}",
+            "/api/v1/datasets/t/ontology/term?inferences=true&at=commit:{commit}&sourceId={pin}&iri={}",
             enc("http://ex.org/ada")
         ),
     )
@@ -2878,7 +3050,7 @@ async fn inferred_browse_materialization_sources_are_read_only_pinned_and_never_
     assert_eq!(term.headers[header::CACHE_CONTROL], "no-store");
     let kept = get(
         &s.app,
-        &format!("/$/ontology/t/classification?at=commit:{commit}"),
+        &format!("/api/v1/datasets/t/ontology/classification?at=commit:{commit}"),
     )
     .await;
     assert_eq!(kept.json()["status"], "unavailable");
@@ -2911,7 +3083,7 @@ async fn workbench_reads_keep_taxonomy_and_materialization_sources_distinct() {
     // the Workbench classifies the terminology alone, which the dataset keeps
     let classify = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": false}),
     )
     .await;
@@ -2919,7 +3091,7 @@ async fn workbench_reads_keep_taxonomy_and_materialization_sources_distinct() {
     let report = get(
         &s.app,
         &format!(
-            "/$/ontology/t/entity?classification=kept&kind=Class&iri={}&at=commit:{commit}",
+            "/api/v1/datasets/t/ontology/entity?classification=kept&kind=Class&iri={}&at=commit:{commit}",
             enc("http://ex.org/teaches")
         ),
     )
@@ -2933,7 +3105,7 @@ async fn workbench_reads_keep_taxonomy_and_materialization_sources_distinct() {
     let axioms = get(
         &s.app,
         &format!(
-            "/$/ontology/t/axioms?classification=kept&about={}&at=commit:{commit}&resultId={id}",
+            "/api/v1/datasets/t/ontology/axioms?classification=kept&about={}&at=commit:{commit}&resultId={id}",
             enc("http://ex.org/teaches")
         ),
     )
@@ -2955,7 +3127,7 @@ async fn workbench_reads_keep_taxonomy_and_materialization_sources_distinct() {
     ] {
         let r = get(
             &s.app,
-            &format!("/$/ontology/t/{path}&inferences=true&at=commit:{commit}"),
+            &format!("/api/v1/datasets/t/ontology/{path}&inferences=true&at=commit:{commit}"),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
@@ -2975,10 +3147,10 @@ async fn workbench_reads_keep_taxonomy_and_materialization_sources_distinct() {
 async fn inferred_browse_rejects_ambiguous_and_non_json_selectors_before_reading() {
     let s = server();
     for uri in [
-        "/$/ontology/t/hierarchy?inferences=false&inferences=true&at=commit:1",
-        "/$/ontology/t/hierarchy?inferences=true&at=commit:1&at=commit:2",
-        "/$/ontology/t/hierarchy?inferences=true&at=commit:1&unknown=true",
-        "/$/ontology/t/term?inferences=true&at=commit:1&iri=urn:A&format=ttl",
+        "/api/v1/datasets/t/ontology/hierarchy?inferences=false&inferences=true&at=commit:1",
+        "/api/v1/datasets/t/ontology/hierarchy?inferences=true&at=commit:1&at=commit:2",
+        "/api/v1/datasets/t/ontology/hierarchy?inferences=true&at=commit:1&unknown=true",
+        "/api/v1/datasets/t/ontology/term?inferences=true&at=commit:1&iri=urn:A&format=ttl",
     ] {
         let response = get(&s.app, uri).await;
         assert_eq!(
@@ -3051,7 +3223,7 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
           GRAPH <urn:local> { <http://ex.org/Extra> a <http://www.w3.org/2002/07/owl#Class> } }",
     )
     .await;
-    let r = get(&s.app, "/$/ontology/t").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology").await;
     let before = r.json();
     let tag = r.headers[header::ETAG].to_str().unwrap().to_string();
     assert!(tag.ends_with(":owl\""), "{tag}");
@@ -3061,7 +3233,7 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
         (json!([]), J::Null)
     );
     // the map
-    let r = get(&s.app, "/$/ontology/t/imports").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology/imports").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let rev = r.headers[header::ETAG].to_str().unwrap().to_string();
     assert_eq!(r.json()["entries"], json!([]));
@@ -3070,7 +3242,7 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     let r = send(
         &s.app,
         "PATCH",
-        "/$/ontology/t/imports",
+        "/api/v1/datasets/t/ontology/imports",
         &[ct, ("if-match", &rev)],
         &patch,
     )
@@ -3087,7 +3259,7 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
         let r = send(
             &s.app,
             "PATCH",
-            "/$/ontology/t/imports",
+            "/api/v1/datasets/t/ontology/imports",
             &headers,
             r#"{"remove": ["http://ex.org/lib"]}"#,
         )
@@ -3103,7 +3275,7 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     let r = send(
         &s.app,
         "PATCH",
-        "/$/ontology/t/imports",
+        "/api/v1/datasets/t/ontology/imports",
         &[ct, ("if-match", &rev)],
         &patch,
     )
@@ -3112,14 +3284,14 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     let r = send(
         &s.app,
         "PATCH",
-        "/$/ontology/t/imports",
+        "/api/v1/datasets/t/ontology/imports",
         &[ct, ("if-match", &current)],
         r#"{"set": {"http://ex.org/x": "not an iri"}}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     // the read follows the map, and its tag changes without a commit
-    let r = get(&s.app, "/$/ontology/t").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology").await;
     let after = r.json();
     assert_eq!(after["commit"], before["commit"]);
     let mapped = r.headers[header::ETAG].to_str().unwrap().to_string();
@@ -3141,7 +3313,7 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
             > before["entities"]["Class"].as_u64().unwrap()
     );
     // without imports nothing changes, and the tag has no digest
-    let r = get(&s.app, "/$/ontology/t?imports=false").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=false").await;
     assert!(
         r.headers[header::ETAG]
             .to_str()
@@ -3153,7 +3325,8 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     // A pager pinned to the previous summary cannot mix the two maps,
     // even though neither the dataset identity nor its commit moved.
     for format in ["json", "ofn"] {
-        let path = format!("/$/ontology/t/axioms?assertions=true&format={format}&offset=1");
+        let path =
+            format!("/api/v1/datasets/t/ontology/axioms?assertions=true&format={format}&offset=1");
         let page = send(&s.app, "GET", &path, &[("if-match", &tag)], "").await;
         assert_eq!(
             page.status,
@@ -3168,7 +3341,7 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     let stale = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[ct, ("if-match", &tag)],
         &body.to_string(),
     )
@@ -3180,13 +3353,13 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
         stale.text()
     );
     assert_eq!(
-        get(&s.app, "/$/ontology/t").await.json()["commit"],
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
         before["commit"]
     );
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[ct, ("if-match", &mapped)],
         &body.to_string(),
     )
@@ -3196,7 +3369,7 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[ct, ("if-match", &mapped)],
         &body.to_string(),
     )
@@ -3206,14 +3379,14 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     let r = send(
         &s.app,
         "PATCH",
-        "/$/ontology/t/imports",
+        "/api/v1/datasets/t/ontology/imports",
         &[ct, ("if-match", &current)],
         r#"{"remove": ["http://ex.org/lib"]}"#,
     )
     .await;
     assert_eq!(r.json()["entries"], json!([]));
     let e = edge(
-        &get(&s.app, "/$/ontology/t").await.json(),
+        &get(&s.app, "/api/v1/datasets/t/ontology").await.json(),
         "http://ex.org/lib",
     )
     .clone();
@@ -3261,7 +3434,7 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/imports/catalog",
+        "/api/v1/datasets/t/ontology/imports/catalog",
         &[(header::CONTENT_TYPE.as_str(), &ct)],
         &body,
     )
@@ -3283,7 +3456,9 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
         skipped,
         ["rewriteURI http://ex.org/r/", "uri http://ex.org/gone"]
     );
-    let map = get(&s.app, "/$/ontology/t/imports").await.json();
+    let map = get(&s.app, "/api/v1/datasets/t/ontology/imports")
+        .await
+        .json();
     let entries: Vec<(String, String, String)> = map["entries"]
         .as_array()
         .unwrap()
@@ -3317,7 +3492,7 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
             .unwrap()
             .starts_with("sha256:")
     );
-    let summary = get(&s.app, "/$/ontology/t").await.json();
+    let summary = get(&s.app, "/api/v1/datasets/t/ontology").await.json();
     assert_eq!(edge(&summary, "http://ex.org/lib")["via"], "map");
     assert_eq!(
         edge(&summary, "http://ex.org/mirror")["graphs"],
@@ -3327,7 +3502,7 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/imports/catalog",
+        "/api/v1/datasets/t/ontology/imports/catalog",
         &[(header::CONTENT_TYPE.as_str(), &ct)],
         &body,
     )
@@ -3343,7 +3518,7 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/imports/catalog",
+        "/api/v1/datasets/t/ontology/imports/catalog",
         &[(header::CONTENT_TYPE.as_str(), &ct2)],
         &body2,
     )
@@ -3358,7 +3533,7 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/imports/catalog",
+        "/api/v1/datasets/t/ontology/imports/catalog",
         &[(header::CONTENT_TYPE.as_str(), &ct3)],
         &body3,
     )
@@ -3373,16 +3548,19 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/t/imports/catalog",
+        "/api/v1/datasets/t/ontology/imports/catalog",
         &[(header::CONTENT_TYPE.as_str(), &ct4)],
         &body4,
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
+        commit
+    );
     // an entry as the map gives it (and as an import-map-unwritten answer lists it) can be
     // set again whole, keeping its source, file and digest
-    let r = get(&s.app, "/$/ontology/t/imports").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology/imports").await;
     let rev = r.headers[header::ETAG].to_str().unwrap().to_string();
     let lib_entry = r.json()["entries"][0].clone();
     assert_eq!(lib_entry["iri"], "http://ex.org/lib");
@@ -3390,7 +3568,7 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
     let r = send(
         &s.app,
         "PATCH",
-        "/$/ontology/t/imports",
+        "/api/v1/datasets/t/ontology/imports",
         &[ct, ("if-match", &rev)],
         r#"{"remove": ["http://ex.org/lib"]}"#,
     )
@@ -3401,7 +3579,7 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
     let r = send(
         &s.app,
         "PATCH",
-        "/$/ontology/t/imports",
+        "/api/v1/datasets/t/ontology/imports",
         &[ct, ("if-match", &rev)],
         &replay,
     )
@@ -3413,7 +3591,7 @@ async fn a_catalog_loads_its_files_and_maps_its_entries() {
     let r = send(
         &s.app,
         "PATCH",
-        "/$/ontology/t/imports",
+        "/api/v1/datasets/t/ontology/imports",
         &[ct, ("if-match", &rev)],
         r#"{"set": {"http://ex.org/q": {"graph": "urn:g", "source": "fetch", "other": 1}}}"#,
     )
@@ -3436,7 +3614,7 @@ async fn a_protected_branch_refuses_a_catalog_and_a_fetch() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/h/imports/catalog?branch=dev",
+        "/api/v1/datasets/h/ontology/imports/catalog?branch=dev",
         &[(header::CONTENT_TYPE.as_str(), &ct)],
         &body,
     )
@@ -3451,7 +3629,7 @@ async fn a_protected_branch_refuses_a_catalog_and_a_fetch() {
     let r = send(
         &s.app,
         "POST",
-        "/$/ontology/h/imports/catalog?branch=dev",
+        "/api/v1/datasets/h/ontology/imports/catalog?branch=dev",
         &[(header::CONTENT_TYPE.as_str(), &ct)],
         &body,
     )
@@ -3459,13 +3637,15 @@ async fn a_protected_branch_refuses_a_catalog_and_a_fetch() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     let r = post(
         &s.app,
-        "/$/ontology/h/imports/fetch?branch=dev",
+        "/api/v1/datasets/h/ontology/imports/fetch?branch=dev",
         json!({"iri": "http://ex.org/far"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(
-        get(&s.app, "/$/ontology/h/imports").await.json()["entries"],
+        get(&s.app, "/api/v1/datasets/h/ontology/imports")
+            .await
+            .json()["entries"],
         json!([])
     );
 }
@@ -3501,7 +3681,7 @@ async fn a_fetch_loads_an_import_and_a_refresh_of_the_same_document_commits_noth
     let location = format!("http://127.0.0.1:{port}/far.ttl");
     let r = post(
         &s.app,
-        "/$/ontology/t/imports/fetch",
+        "/api/v1/datasets/t/ontology/imports/fetch",
         json!({"iri": "http://ex.org/far", "location": location}),
     )
     .await;
@@ -3518,7 +3698,7 @@ async fn a_fetch_loads_an_import_and_a_refresh_of_the_same_document_commits_noth
             .unwrap()
             .starts_with("sha256:")
     );
-    let summary = get(&s.app, "/$/ontology/t").await.json();
+    let summary = get(&s.app, "/api/v1/datasets/t/ontology").await.json();
     assert_eq!(
         edge(&summary, "http://ex.org/far")["graphs"],
         json!(["http://ex.org/far"])
@@ -3526,20 +3706,20 @@ async fn a_fetch_loads_an_import_and_a_refresh_of_the_same_document_commits_noth
     // a refresh reads the recorded location again
     let r = post(
         &s.app,
-        "/$/ontology/t/imports/fetch",
+        "/api/v1/datasets/t/ontology/imports/fetch",
         json!({"iri": "http://ex.org/far"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["changed"], false);
     assert_eq!(
-        get(&s.app, "/$/ontology/t").await.json()["commit"],
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
         summary["commit"]
     );
     // only http and https locations are fetched
     let r = post(
         &s.app,
-        "/$/ontology/t/imports/fetch",
+        "/api/v1/datasets/t/ontology/imports/fetch",
         json!({"iri": "http://ex.org/x", "location": "file:///etc/passwd"}),
     )
     .await;
@@ -3550,19 +3730,24 @@ async fn a_fetch_loads_an_import_and_a_refresh_of_the_same_document_commits_noth
 async fn the_outbound_policy_refuses_a_fetch_and_nothing_changes() {
     let port = serve_turtle("<urn:a> <urn:b> <urn:c> .", "\"v1\"");
     let s = server_with_outbound(false);
-    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
+    let commit = get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"].clone();
     let r = post(
         &s.app,
-        "/$/ontology/t/imports/fetch",
+        "/api/v1/datasets/t/ontology/imports/fetch",
         json!({"iri": "http://ex.org/far", "location": format!("http://127.0.0.1:{port}/x.ttl")}),
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(
-        get(&s.app, "/$/ontology/t/imports").await.json()["entries"],
+        get(&s.app, "/api/v1/datasets/t/ontology/imports")
+            .await
+            .json()["entries"],
         json!([])
     );
-    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
+        commit
+    );
 }
 
 /// A classification that leaves an axiom out is not complete, names the classes it may
@@ -3587,7 +3772,7 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
     );
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": true}),
     )
     .await;
@@ -3601,7 +3786,7 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
     assert_eq!(j["consistency"], "consistent", "{j}");
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": true, "strict": true}),
     )
     .await;
@@ -3618,7 +3803,7 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
     // strict as a query parameter refuses a terminology-only run that leaves assertions unread
     let r = post(
         &s.app,
-        "/$/ontology/t/classify?strict=true&assertions=false",
+        "/api/v1/datasets/t/ontology/classify?strict=true&assertions=false",
         json!({}),
     )
     .await;
@@ -3642,7 +3827,7 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
     );
     let r = post(
         &complete.app,
-        "/$/ontology/t/classify?strict=true",
+        "/api/v1/datasets/t/ontology/classify?strict=true",
         json!({}),
     )
     .await;
@@ -3653,7 +3838,7 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
 const DL663_TRAILING_SUPERROLES: &str = include_str!(
     "../../../sparkles-owl/tests/fixtures/dl663_top_chain_default/03-trailing-superroles.ofn"
 );
-const DL663_CLASSIFY: &str = "/$/ontology/t/classify?graph=urn%3Adl663%3Ainput";
+const DL663_CLASSIFY: &str = "/api/v1/datasets/t/ontology/classify?graph=urn%3Adl663%3Ainput";
 const DL663_GAP: &str = "property chains through the top object property";
 
 async fn dl663_classification_server() -> Server {
@@ -3774,7 +3959,11 @@ async fn dl663_http_strict_refusal_leaves_the_target_unpublished() {
     );
     assert_eq!(ds.store.head_commit().seq, head);
 
-    let r = get(&s.app, "/$/ontology/t/axioms?graph=urn%3Adl663%3Atarget").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/ontology/axioms?graph=urn%3Adl663%3Atarget",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["total"], 0);
     println!("dl663 ok: HTTP strict leaves target unpublished");
@@ -3801,7 +3990,12 @@ async fn patterns_preview_dry_run_and_atomic_apply_robot_and_dosdp() {
     });
 
     // 1. Preview returns generated axioms, diff summary, ETag, and leaves dataset unchanged.
-    let prev = post(&s.app, "/$/ontology/t/patterns/preview", robot_body.clone()).await;
+    let prev = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/patterns/preview",
+        robot_body.clone(),
+    )
+    .await;
     assert_eq!(prev.status, StatusCode::OK, "{}", prev.text());
     let etag = prev
         .headers
@@ -3828,7 +4022,7 @@ async fn patterns_preview_dry_run_and_atomic_apply_robot_and_dosdp() {
     let dry = send(
         &s.app,
         "POST",
-        "/$/ontology/t/patterns/apply?dryRun=true",
+        "/api/v1/datasets/t/ontology/patterns/apply?dryRun=true",
         &[("content-type", "application/json"), ("if-match", &etag)],
         &dry_body.to_string(),
     )
@@ -3843,7 +4037,7 @@ async fn patterns_preview_dry_run_and_atomic_apply_robot_and_dosdp() {
     let applied = send(
         &s.app,
         "POST",
-        "/$/ontology/t/patterns/apply?receipt=true",
+        "/api/v1/datasets/t/ontology/patterns/apply?receipt=true",
         &[("content-type", "application/json"), ("if-match", &etag)],
         &dry_body.to_string(),
     )
@@ -3859,7 +4053,7 @@ async fn patterns_preview_dry_run_and_atomic_apply_robot_and_dosdp() {
     let stale = send(
         &s.app,
         "POST",
-        "/$/ontology/t/patterns/apply",
+        "/api/v1/datasets/t/ontology/patterns/apply",
         &[("content-type", "application/json"), ("if-match", &etag)],
         &dry_body.to_string(),
     )
@@ -3888,7 +4082,12 @@ async fn patterns_preview_dry_run_and_atomic_apply_robot_and_dosdp() {
             }]
         }
     });
-    let aborted = post(&s.app, "/$/ontology/t/patterns/apply", dosdp_err.clone()).await;
+    let aborted = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/patterns/apply",
+        dosdp_err.clone(),
+    )
+    .await;
     assert_eq!(
         aborted.status,
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -3900,7 +4099,12 @@ async fn patterns_preview_dry_run_and_atomic_apply_robot_and_dosdp() {
 
     let mut dosdp_skip = dosdp_err;
     dosdp_skip["onError"] = json!("skip");
-    let skipped = post(&s.app, "/$/ontology/t/patterns/apply", dosdp_skip).await;
+    let skipped = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/patterns/apply",
+        dosdp_skip,
+    )
+    .await;
     assert_eq!(skipped.status, StatusCode::OK, "{}", skipped.text());
     let sj = skipped.json();
     assert_eq!(sj["committed"], true, "{sj}");
@@ -3928,7 +4132,12 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
         },
         "declare": true
     });
-    let first_prev = post(&s.app, "/$/ontology/h/patterns/preview", ind_body.clone()).await;
+    let first_prev = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/preview",
+        ind_body.clone(),
+    )
+    .await;
     assert_eq!(first_prev.status, StatusCode::OK, "{}", first_prev.text());
     let fpj = first_prev.json();
     assert_eq!(fpj["valid"], true);
@@ -3938,7 +4147,7 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
     // Dry-run with changes=50 returns triple sample quads.
     let dry = post(
         &s.app,
-        "/$/ontology/h/patterns/apply?dryRun=true&changes=50",
+        "/api/v1/datasets/h/ontology/patterns/apply?dryRun=true&changes=50",
         ind_body.clone(),
     )
     .await;
@@ -3949,11 +4158,21 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
         "dryRun with changes=50 must return quads: {dj}"
     );
 
-    let applied = post(&s.app, "/$/ontology/h/patterns/apply", ind_body.clone()).await;
+    let applied = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/apply",
+        ind_body.clone(),
+    )
+    .await;
     assert_eq!(applied.status, StatusCode::OK, "{}", applied.text());
     assert_eq!(applied.json()["committed"], true);
 
-    let second_prev = post(&s.app, "/$/ontology/h/patterns/preview", ind_body).await;
+    let second_prev = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/preview",
+        ind_body,
+    )
+    .await;
     assert_eq!(second_prev.status, StatusCode::OK, "{}", second_prev.text());
     let spj = second_prev.json();
     assert_eq!(
@@ -3976,12 +4195,17 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
         },
         "onError": "skip"
     });
-    let skip_resp = post(&s.app, "/$/ontology/h/patterns/apply", partial_row).await;
+    let skip_resp = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/apply",
+        partial_row,
+    )
+    .await;
     assert_eq!(skip_resp.status, StatusCode::OK, "{}", skip_resp.text());
     let sj = skip_resp.json();
     assert_eq!(sj["committed"], true, "{sj}");
     assert_eq!(sj["pattern"]["rowsWithErrors"], 1);
-    let entities = get(&s.app, "/$/ontology/h/entities?kind=Class")
+    let entities = get(&s.app, "/api/v1/datasets/h/ontology/entities?kind=Class")
         .await
         .json();
     let entity_text = entities.to_string();
@@ -4004,7 +4228,12 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
         },
         "onError": "skip"
     });
-    let struct_resp = post(&s.app, "/$/ontology/h/patterns/apply", structural_err).await;
+    let struct_resp = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/apply",
+        structural_err,
+    )
+    .await;
     assert_eq!(
         struct_resp.status,
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -4026,7 +4255,7 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
     let stale_resp = send(
         &s.app,
         "POST",
-        "/$/ontology/h/patterns/apply",
+        "/api/v1/datasets/h/ontology/patterns/apply",
         &[
             ("content-type", "application/json"),
             ("if-match", &stale_tag),
@@ -4052,7 +4281,7 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
     });
     let prev_before_import = post(
         &s.app,
-        "/$/ontology/h/patterns/preview",
+        "/api/v1/datasets/h/ontology/patterns/preview",
         valid_pattern.clone(),
     )
     .await;
@@ -4061,13 +4290,13 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
         .to_str()
         .unwrap()
         .to_string();
-    let imp_get = get(&s.app, "/$/ontology/h/imports").await;
+    let imp_get = get(&s.app, "/api/v1/datasets/h/ontology/imports").await;
     assert_eq!(imp_get.status, StatusCode::OK, "{}", imp_get.text());
     let imp_etag = imp_get.headers[header::ETAG].to_str().unwrap().to_string();
     let patch_imp = send(
         &s.app,
         "PATCH",
-        "/$/ontology/h/imports",
+        "/api/v1/datasets/h/ontology/imports",
         &[
             ("content-type", "application/json"),
             ("if-match", &imp_etag),
@@ -4079,7 +4308,7 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
     let apply_after_import = send(
         &s.app,
         "POST",
-        "/$/ontology/h/patterns/apply",
+        "/api/v1/datasets/h/ontology/patterns/apply",
         &[
             ("content-type", "application/json"),
             ("if-match", &tag_before),
@@ -4101,7 +4330,7 @@ async fn patterns_preview_assertion_parity_row_atomicity_and_refusal_ordering() 
     ds.dataset.set_branch_protected("locked", true).unwrap();
     let prot_resp = post(
         &s.app,
-        "/$/ontology/h/patterns/apply?branch=locked",
+        "/api/v1/datasets/h/ontology/patterns/apply?branch=locked",
         invalid_pattern,
     )
     .await;
@@ -4135,16 +4364,20 @@ async fn patterns_apply_refuses_read_only_server() {
         "spec": { "mode": "robot", "headerTemplateRow": true, "prefixes": { "ex": "http://ex.org/" } }
     });
     assert_eq!(
-        post(&app, "/$/ontology/ro/patterns/preview", body.clone())
-            .await
-            .status,
-        StatusCode::OK
+        post(
+            &app,
+            "/api/v1/datasets/ro/ontology/patterns/preview",
+            body.clone()
+        )
+        .await
+        .status,
+        StatusCode::CONFLICT
     );
     assert_eq!(
-        post(&app, "/$/ontology/ro/patterns/apply", body)
+        post(&app, "/api/v1/datasets/ro/ontology/patterns/apply", body)
             .await
             .status,
-        StatusCode::FORBIDDEN
+        StatusCode::CONFLICT
     );
 }
 
@@ -4177,7 +4410,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
 
     let prev_507 = post(
         &s.app,
-        "/$/ontology/h/patterns/preview",
+        "/api/v1/datasets/h/ontology/patterns/preview",
         over_triples_body.clone(),
     )
     .await;
@@ -4191,7 +4424,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
 
     let apply_abort_507 = post(
         &s.app,
-        "/$/ontology/h/patterns/apply",
+        "/api/v1/datasets/h/ontology/patterns/apply",
         over_triples_body.clone(),
     )
     .await;
@@ -4206,7 +4439,12 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
 
     let mut over_skip = over_triples_body.clone();
     over_skip["onError"] = json!("skip");
-    let apply_skip_507 = post(&s.app, "/$/ontology/h/patterns/apply", over_skip).await;
+    let apply_skip_507 = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/apply",
+        over_skip,
+    )
+    .await;
     assert_eq!(
         apply_skip_507.status,
         StatusCode::INSUFFICIENT_STORAGE,
@@ -4218,7 +4456,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
 
     let dry_507 = post(
         &s.app,
-        "/$/ontology/h/patterns/apply?dryRun=true",
+        "/api/v1/datasets/h/ontology/patterns/apply?dryRun=true",
         over_triples_body,
     )
     .await;
@@ -4251,7 +4489,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     let dry_stale = send(
         &s.app,
         "POST",
-        "/$/ontology/h/patterns/apply?dryRun=true",
+        "/api/v1/datasets/h/ontology/patterns/apply?dryRun=true",
         &[
             ("content-type", "application/json"),
             ("if-match", &stale_tag),
@@ -4292,7 +4530,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     });
     let prev_pref = post(
         &s.app,
-        "/$/ontology/h/patterns/preview",
+        "/api/v1/datasets/h/ontology/patterns/preview",
         prefix_body.clone(),
     )
     .await;
@@ -4313,7 +4551,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     let apply_rebound = send(
         &s.app,
         "POST",
-        "/$/ontology/h/patterns/apply",
+        "/api/v1/datasets/h/ontology/patterns/apply",
         &[
             ("content-type", "application/json"),
             ("if-match", &pref_tag),
@@ -4334,13 +4572,13 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     //    captured after acquiring the writer lock.
     let prev_q = post(
         &s.app,
-        "/$/ontology/h/patterns/preview",
+        "/api/v1/datasets/h/ontology/patterns/preview",
         prefix_body.clone(),
     )
     .await;
     assert_eq!(prev_q.status, StatusCode::OK);
     let tag_q = prev_q.headers[header::ETAG].to_str().unwrap().to_string();
-    let imp_get = get(&s.app, "/$/ontology/h/imports").await;
+    let imp_get = get(&s.app, "/api/v1/datasets/h/ontology/imports").await;
     let imp_etag = imp_get.headers[header::ETAG].to_str().unwrap().to_string();
 
     // Hold the dataset writer lock so the apply task queues behind it.
@@ -4358,7 +4596,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
         send(
             &app_clone,
             "POST",
-            "/$/ontology/h/patterns/apply",
+            "/api/v1/datasets/h/ontology/patterns/apply",
             &[
                 ("content-type", "application/json"),
                 ("if-match", &tag_q_clone),
@@ -4373,7 +4611,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     let patch_imp = send(
         &s.app,
         "PATCH",
-        "/$/ontology/h/imports",
+        "/api/v1/datasets/h/ontology/imports",
         &[
             ("content-type", "application/json"),
             ("if-match", &imp_etag),
@@ -4410,7 +4648,12 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
         };
         *s._state.pattern_test_limits.lock() = Some((lim, 512));
     }
-    let prev_budget = post(&s.app, "/$/ontology/h/patterns/preview", long_ns_body).await;
+    let prev_budget = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/preview",
+        long_ns_body,
+    )
+    .await;
     assert_eq!(prev_budget.status, StatusCode::OK, "{}", prev_budget.text());
     let pbj = prev_budget.json();
     assert_eq!(pbj["valid"], false, "{pbj}");
@@ -4437,7 +4680,12 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
             "prefixes": { "ex": "http://ex.org/" }
         }
     });
-    let prev_rep = post(&s.app, "/$/ontology/h/patterns/preview", rep_ann_body).await;
+    let prev_rep = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/preview",
+        rep_ann_body,
+    )
+    .await;
     assert_eq!(prev_rep.status, StatusCode::OK, "{}", prev_rep.text());
     let prj = prev_rep.json();
     assert_eq!(prj["valid"], false, "{prj}");
@@ -4468,7 +4716,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     });
     let prev_capped = post(
         &s.app,
-        "/$/ontology/h/patterns/preview",
+        "/api/v1/datasets/h/ontology/patterns/preview",
         small_ok_body.clone(),
     )
     .await;
@@ -4492,7 +4740,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     let long_label = "L".repeat(2_000);
     let add_long_label = post(
         &s.app,
-        "/$/ontology/h/axioms",
+        "/api/v1/datasets/h/ontology/axioms",
         json!({
             "add": [format!("AnnotationAssertion(rdfs:label <http://ex.org/Person> \"{long_label}\")")]
         }),
@@ -4510,7 +4758,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     }
     let prev_long_label = post(
         &s.app,
-        "/$/ontology/h/patterns/preview",
+        "/api/v1/datasets/h/ontology/patterns/preview",
         small_ok_body.clone(),
     )
     .await;
@@ -4536,7 +4784,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     }
     let apply_capped = post(
         &s.app,
-        "/$/ontology/h/patterns/apply",
+        "/api/v1/datasets/h/ontology/patterns/apply",
         small_ok_body.clone(),
     )
     .await;
@@ -4572,7 +4820,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     });
     let apply_receipt_capped = post(
         &s.app,
-        "/$/ontology/h/patterns/apply?receipt=true",
+        "/api/v1/datasets/h/ontology/patterns/apply?receipt=true",
         receipt_body,
     )
     .await;
@@ -4600,7 +4848,7 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
     // are both caught under tight expanded-byte limits on HTTP preview.
     let add_dp = post(
         &s.app,
-        "/$/ontology/h/axioms",
+        "/api/v1/datasets/h/ontology/axioms",
         json!({ "add": ["Declaration(DataProperty(<http://ex.org/score>))"] }),
     )
     .await;
@@ -4624,7 +4872,12 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
             }]
         }
     });
-    let prev_ofn_comment = post(&s.app, "/$/ontology/h/patterns/preview", ofn_comment_body).await;
+    let prev_ofn_comment = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/preview",
+        ofn_comment_body,
+    )
+    .await;
     assert_eq!(
         prev_ofn_comment.status,
         StatusCode::OK,
@@ -4652,7 +4905,12 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
             "prefixes": { "ex": "http://ex.org/", "p": format!("http://ex.org/{}/", "q".repeat(500)) }
         }
     });
-    let prev_dp_lit = post(&s.app, "/$/ontology/h/patterns/preview", dp_lit_body).await;
+    let prev_dp_lit = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/preview",
+        dp_lit_body,
+    )
+    .await;
     assert_eq!(prev_dp_lit.status, StatusCode::OK, "{}", prev_dp_lit.text());
     let pdlj = prev_dp_lit.json();
     assert_eq!(pdlj["valid"], false, "{pdlj}");
@@ -4685,7 +4943,12 @@ async fn patterns_r2_triple_limit_parity_dry_run_precondition_prefix_etag_and_re
             }]
         }
     });
-    let prev_multi = post(&s.app, "/$/ontology/h/patterns/preview", multi_triple_body).await;
+    let prev_multi = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/patterns/preview",
+        multi_triple_body,
+    )
+    .await;
     assert_eq!(
         prev_multi.status,
         StatusCode::INSUFFICIENT_STORAGE,
@@ -4714,7 +4977,7 @@ async fn patterns_r4_shacl_warn_receipt_respects_response_cap() {
     let put_guard = send(
         &s.app,
         "PUT",
-        "/$/validation/h",
+        "/api/v1/datasets/h/settings/validation",
         &[("content-type", "application/json")],
         &json!({
             "mode": "warn",
@@ -4741,7 +5004,7 @@ async fn patterns_r4_shacl_warn_receipt_respects_response_cap() {
     });
     let apply_warn_capped = post(
         &s.app,
-        "/$/ontology/h/patterns/apply?receipt=true",
+        "/api/v1/datasets/h/ontology/patterns/apply?receipt=true",
         shacl_apply_body,
     )
     .await;
@@ -4792,7 +5055,7 @@ async fn patterns_r4_shacl_warn_receipt_respects_response_cap() {
     });
     let apply_warn_ultra_tight = post(
         &s.app,
-        "/$/ontology/h/patterns/apply?receipt=true",
+        "/api/v1/datasets/h/ontology/patterns/apply?receipt=true",
         shacl_tight_body,
     )
     .await;
@@ -4818,7 +5081,14 @@ async fn patterns_r4_shacl_warn_receipt_respects_response_cap() {
     assert!(awuj["commit"].is_object(), "{awuj}");
     assert!(awuj.get("validation").is_none(), "{awuj}");
 
-    let del_guard = send(&s.app, "DELETE", "/$/validation/h", &[], "").await;
+    let del_guard = send(
+        &s.app,
+        "DELETE",
+        "/api/v1/datasets/h/settings/validation",
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(
         del_guard.status,
         StatusCode::NO_CONTENT,
@@ -4859,7 +5129,7 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     // Default classification uses Horn rules and derives :A subClassOf :D.
     let full = post(
         &app,
-        "/$/ontology/horn/classify",
+        "/api/v1/datasets/horn/ontology/classify",
         json!({"about": "http://ex.org/A"}),
     )
     .await;
@@ -4880,7 +5150,7 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     // EL-only classification reproduces ELK: leaves out ObjectAllValuesFrom and omits :D.
     let elk = post(
         &app,
-        "/$/ontology/horn/classify",
+        "/api/v1/datasets/horn/ontology/classify",
         json!({"about": "http://ex.org/A", "elOnly": true}),
     )
     .await;
@@ -4903,7 +5173,7 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     // Both stay cached under their own keys without clobbering each other.
     let full2 = post(
         &app,
-        "/$/ontology/horn/classify",
+        "/api/v1/datasets/horn/ontology/classify",
         json!({"about": "http://ex.org/A"}),
     )
     .await;
@@ -4912,7 +5182,7 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
 
     let elk2 = post(
         &app,
-        "/$/ontology/horn/classify?elOnly=true",
+        "/api/v1/datasets/horn/ontology/classify?elOnly=true",
         json!({"about": "http://ex.org/A"}),
     )
     .await;
@@ -4923,7 +5193,7 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     // Frame projection with elOnly=true reports elOnly=true and keeps the EL-only pin.
     let frame = post(
         &app,
-        "/$/ontology/horn/classify",
+        "/api/v1/datasets/horn/ontology/classify",
         json!({"projection": "frame", "about": "http://ex.org/A", "elOnly": true}),
     )
     .await;
@@ -4936,14 +5206,18 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     );
 
     // GET /classification separates elOnly=false vs elOnly=true within the assertions slot.
-    let kept_full = get(&app, "/$/ontology/horn/classification?assertions=true").await;
+    let kept_full = get(
+        &app,
+        "/api/v1/datasets/horn/ontology/classification?assertions=true",
+    )
+    .await;
     assert_eq!(kept_full.json()["status"], "available");
     assert_eq!(kept_full.json()["result"]["elOnly"], false);
     assert_eq!(kept_full.json()["result"]["resultId"], fj["resultId"]);
 
     let kept_elk = get(
         &app,
-        "/$/ontology/horn/classification?assertions=true&elOnly=true",
+        "/api/v1/datasets/horn/ontology/classification?assertions=true&elOnly=true",
     )
     .await;
     assert_eq!(kept_elk.json()["status"], "available");
@@ -4951,11 +5225,16 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     assert_eq!(kept_elk.json()["result"]["resultId"], ej["resultId"]);
 
     // Strict mode succeeds for full and refuses EL-only (422 classification-incomplete).
-    let strict_full = post(&app, "/$/ontology/horn/classify", json!({"strict": true})).await;
+    let strict_full = post(
+        &app,
+        "/api/v1/datasets/horn/ontology/classify",
+        json!({"strict": true}),
+    )
+    .await;
     assert_eq!(strict_full.status, StatusCode::OK, "{}", strict_full.text());
     let strict_elk = post(
         &app,
-        "/$/ontology/horn/classify",
+        "/api/v1/datasets/horn/ontology/classify",
         json!({"strict": true, "elOnly": true}),
     )
     .await;
@@ -4971,15 +5250,18 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     // GET /classification, projection classify, and ordinary POST /classify (leaving target
     // writes uncommitted).
     assert_eq!(
-        get(&app, "/$/ontology/horn/classification?elOnly=maybe")
-            .await
-            .status,
+        get(
+            &app,
+            "/api/v1/datasets/horn/ontology/classification?elOnly=maybe"
+        )
+        .await
+        .status,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
         post(
             &app,
-            "/$/ontology/horn/classify?projection=frame&elOnly=true",
+            "/api/v1/datasets/horn/ontology/classify?projection=frame&elOnly=true",
             json!({"about": "http://ex.org/A", "elOnly": true}),
         )
         .await
@@ -4989,19 +5271,19 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     let head_before = ds.store.snapshot().commit;
     for (uri, body) in [
         (
-            "/$/ontology/horn/classify?elOnly=treu",
+            "/api/v1/datasets/horn/ontology/classify?elOnly=treu",
             json!({"about": "http://ex.org/A", "target": "urn:elk:bad-target"}),
         ),
         (
-            "/$/ontology/horn/classify?elOnly=false&elOnly=true",
+            "/api/v1/datasets/horn/ontology/classify?elOnly=false&elOnly=true",
             json!({"about": "http://ex.org/A", "target": "urn:elk:bad-target"}),
         ),
         (
-            "/$/ontology/horn/classify?elOnly=true",
+            "/api/v1/datasets/horn/ontology/classify?elOnly=true",
             json!({"about": "http://ex.org/A", "elOnly": false, "target": "urn:elk:bad-target"}),
         ),
         (
-            "/$/ontology/horn/classify?elOnly=true",
+            "/api/v1/datasets/horn/ontology/classify?elOnly=true",
             json!({"about": "http://ex.org/A", "elOnly": true, "target": "urn:elk:bad-target"}),
         ),
     ] {
@@ -5017,7 +5299,7 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     // DL query: default reasoning="el" derives :A; elOnly=true reproduces ELK and omits :A.
     let q_horn = post(
         &app,
-        "/$/ontology/horn/dl-query",
+        "/api/v1/datasets/horn/ontology/dl-query",
         json!({"expression": "r some (B and C)", "reasoning": "el", "answers": ["subclasses"]}),
     )
     .await;
@@ -5028,7 +5310,7 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
 
     let q_elk = post(
         &app,
-        "/$/ontology/horn/dl-query",
+        "/api/v1/datasets/horn/ontology/dl-query",
         json!({"expression": "r some (B and C)", "elOnly": true, "answers": ["subclasses"]}),
     )
     .await;
@@ -5041,7 +5323,7 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     // elOnly=true with reasoning="rl" is 400.
     let q_bad = post(
         &app,
-        "/$/ontology/horn/dl-query",
+        "/api/v1/datasets/horn/ontology/dl-query",
         json!({"expression": "r some (B and C)", "reasoning": "rl", "elOnly": true}),
     )
     .await;
@@ -5052,10 +5334,10 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
 async fn kept_entity_and_axioms_routes_read_the_kept_classification_without_classifying() {
     let s = server();
     let entity = format!(
-        "/$/ontology/t/entity?iri={}&classification=kept",
+        "/api/v1/datasets/t/ontology/entity?iri={}&classification=kept",
         enc("http://ex.org/Professor")
     );
-    let axioms = "/$/ontology/t/axioms?classification=kept";
+    let axioms = "/api/v1/datasets/t/ontology/axioms?classification=kept";
     // misses classify nothing, answer the status and keep the asserted accessors
     let e = get(&s.app, &entity).await;
     assert_eq!(e.status, StatusCode::OK, "{}", e.text());
@@ -5072,13 +5354,15 @@ async fn kept_entity_and_axioms_routes_read_the_kept_classification_without_clas
     // the dataset keeps the classification of the terminology alone
     let classified = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": false}),
     )
     .await;
     assert_eq!(classified.status, StatusCode::OK, "{}", classified.text());
     assert_eq!(classified.json()["reused"], false);
-    let kept = get(&s.app, "/$/ontology/t/classification").await.json();
+    let kept = get(&s.app, "/api/v1/datasets/t/ontology/classification")
+        .await
+        .json();
     let id = kept["result"]["resultId"].as_str().unwrap().to_string();
     let e = send(&s.app, "GET", &entity, &[("if-none-match", "*")], "").await;
     assert_eq!(e.status, StatusCode::OK, "{}", e.text());
@@ -5145,7 +5429,11 @@ async fn kept_entity_and_axioms_routes_read_the_kept_classification_without_clas
         "classification=kept&offset=1",
         "classification=kept&resultId=bogus",
     ] {
-        let r = get(&s.app, &format!("/$/ontology/t/axioms?{query}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/ontology/axioms?{query}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}: {}", r.text());
     }
     for query in [
@@ -5156,7 +5444,7 @@ async fn kept_entity_and_axioms_routes_read_the_kept_classification_without_clas
         let r = get(
             &s.app,
             &format!(
-                "/$/ontology/t/entity?iri={}&{query}",
+                "/api/v1/datasets/t/ontology/entity?iri={}&{query}",
                 enc("http://ex.org/Professor")
             ),
         )
@@ -5167,7 +5455,7 @@ async fn kept_entity_and_axioms_routes_read_the_kept_classification_without_clas
     let plain = get(
         &s.app,
         &format!(
-            "/$/ontology/t/entity?iri={}",
+            "/api/v1/datasets/t/ontology/entity?iri={}",
             enc("http://ex.org/Professor")
         ),
     )
@@ -5182,23 +5470,25 @@ async fn kept_route_refusals_are_never_cached_and_take_strict_selectors() {
     // a refusal before the read, a missing dataset included, is no-store too
     for (uri, status) in [
         (
-            "/$/ontology/missing/axioms?classification=kept".to_string(),
+            "/api/v1/datasets/missing/ontology/axioms?classification=kept".to_string(),
             StatusCode::NOT_FOUND,
         ),
         (
-            format!("/$/ontology/missing/entity?iri={professor}&classification=kept"),
+            format!("/api/v1/datasets/missing/ontology/entity?iri={professor}&classification=kept"),
             StatusCode::NOT_FOUND,
         ),
         (
-            "/$/ontology/t/axioms?classification=kept&offset=1".to_string(),
+            "/api/v1/datasets/t/ontology/axioms?classification=kept&offset=1".to_string(),
             StatusCode::BAD_REQUEST,
         ),
         (
-            format!("/$/ontology/t/entity?iri={professor}&classification=kept&limit=1001"),
+            format!(
+                "/api/v1/datasets/t/ontology/entity?iri={professor}&classification=kept&limit=1001"
+            ),
             StatusCode::BAD_REQUEST,
         ),
         (
-            "/$/ontology/t/axioms?classification=bogus".to_string(),
+            "/api/v1/datasets/t/ontology/axioms?classification=bogus".to_string(),
             StatusCode::BAD_REQUEST,
         ),
     ] {
@@ -5214,7 +5504,11 @@ async fn kept_route_refusals_are_never_cached_and_take_strict_selectors() {
         "classification=kept&type=SubClassOf&type=EquivalentClasses",
         "classification=kept&about=urn:a&about=urn:b",
     ] {
-        let r = get(&s.app, &format!("/$/ontology/t/axioms?{query}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/ontology/axioms?{query}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}: {}", r.text());
         assert_eq!(r.headers[header::CACHE_CONTROL], "no-store", "{query}");
     }
@@ -5226,7 +5520,7 @@ async fn kept_route_refusals_are_never_cached_and_take_strict_selectors() {
     ] {
         let r = get(
             &s.app,
-            &format!("/$/ontology/t/entity?iri={professor}&{query}"),
+            &format!("/api/v1/datasets/t/ontology/entity?iri={professor}&{query}"),
         )
         .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}: {}", r.text());
@@ -5234,19 +5528,23 @@ async fn kept_route_refusals_are_never_cached_and_take_strict_selectors() {
     // the selectors that are written once and as booleans are answered
     let r = get(
         &s.app,
-        "/$/ontology/t/axioms?classification=kept&inferences=false&assertions=false",
+        "/api/v1/datasets/t/ontology/axioms?classification=kept&inferences=false&assertions=false",
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // an asserted read keeps its own path and caching
-    let r = get(&s.app, "/$/ontology/missing/axioms").await;
+    let r = get(&s.app, "/api/v1/datasets/missing/ontology/axioms").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(
         r.headers
             .get(header::CACHE_CONTROL)
             .is_none_or(|v| v.as_bytes() != b"no-store")
     );
-    let r = get(&s.app, "/$/ontology/t/axioms?assertions=true&limit=1").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/ontology/axioms?assertions=true&limit=1",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(
         r.headers
@@ -5255,7 +5553,7 @@ async fn kept_route_refusals_are_never_cached_and_take_strict_selectors() {
     );
 }
 
-/// The default of counting (roadmap item 896): `/$/ontology/{ds}/classify` takes a minimum
+/// The default of counting (roadmap item 896): `/api/v1/datasets/{ds}/ontology/classify` takes a minimum
 /// of three and a maximum of two into its case analysis and answers in full.
 #[tokio::test]
 async fn classify_counts_by_default() {
@@ -5273,7 +5571,7 @@ async fn classify_counts_by_default() {
 ",
         None,
     );
-    let r = post(&s.app, "/$/ontology/t/classify", json!({})).await;
+    let r = post(&s.app, "/api/v1/datasets/t/ontology/classify", json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["complete"], true, "{j}");
@@ -5284,7 +5582,7 @@ async fn classify_counts_by_default() {
 #[tokio::test]
 async fn kept_classification_http_assertions_slot_is_isolated_and_reused() {
     let s = server();
-    let uri = "/$/ontology/t/classification";
+    let uri = "/api/v1/datasets/t/ontology/classification";
 
     // Initially neither terminology-only nor assertions kept slot exists.
     let miss_tbox = get(&s.app, uri).await;
@@ -5296,7 +5594,7 @@ async fn kept_classification_http_assertions_slot_is_isolated_and_reused() {
     // Classify with assertions=true: kept in its own slot, invisible to default GET.
     let c1 = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": true}),
     )
     .await;
@@ -5315,7 +5613,7 @@ async fn kept_classification_http_assertions_slot_is_isolated_and_reused() {
     // Repeating POST classify with assertions=true reuses the kept publication.
     let c2 = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": true}),
     )
     .await;
@@ -5325,7 +5623,7 @@ async fn kept_classification_http_assertions_slot_is_isolated_and_reused() {
     // Also classify with assertions=true & elOnly=true: separate slot, cross-slot pin mismatches.
     let c_el = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": true, "elOnly": true}),
     )
     .await;
@@ -5349,7 +5647,7 @@ async fn kept_classification_http_assertions_slot_is_isolated_and_reused() {
     assert_eq!(cross.json()["reason"], "resultChanged");
 }
 
-/// The default of rooted classification (roadmap item 823): `/$/ontology/{ds}/classify`
+/// The default of rooted classification (roadmap item 823): `/api/v1/datasets/{ds}/ontology/classify`
 /// takes individuals and unions together into the rooted run and answers in full.
 #[tokio::test]
 async fn classify_is_rooted_by_default() {
@@ -5371,7 +5669,7 @@ async fn classify_is_rooted_by_default() {
     );
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"assertions": true, "about": "http://ex.org/K"}),
     )
     .await;
@@ -5407,7 +5705,7 @@ async fn a_read_with_imports_fetch_fetches_missing_imports_first() {
     )
     .await;
     // a plain read leaves the import unresolved
-    let plain = get(&s.app, "/$/ontology/t").await.json();
+    let plain = get(&s.app, "/api/v1/datasets/t/ontology").await.json();
     assert_eq!(edge(&plain, &far)["graphs"], json!([]));
     for selector in [
         "individuals?type=urn:C&untyped=true",
@@ -5418,14 +5716,18 @@ async fn a_read_with_imports_fetch_fetches_missing_imports_first() {
         "individuals?sourceId=invalid",
         "search?q=text&offset=10000&limit=100",
     ] {
-        let r = get(&s.app, &format!("/$/ontology/t/{selector}&imports=fetch")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/ontology/{selector}&imports=fetch"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{selector} {}", r.text());
         assert_eq!(
-            get(&s.app, "/$/ontology/t").await.json()["commit"],
+            get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
             plain["commit"]
         );
     }
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["fetchedImports"], json!([far]));
@@ -5433,12 +5735,17 @@ async fn a_read_with_imports_fetch_fetches_missing_imports_first() {
     assert_eq!(edge(&j, &far)["graphs"], json!([far]));
     assert!(j["commit"].as_u64() > plain["commit"].as_u64());
     // the fetch is recorded in the import map, so the next read fetches nothing
-    let again = get(&s.app, "/$/ontology/t?imports=fetch&view=head")
-        .await
-        .json();
+    let again = get(
+        &s.app,
+        "/api/v1/datasets/t/ontology?imports=fetch&view=head",
+    )
+    .await
+    .json();
     assert_eq!(again["fetchedImports"], json!([]));
     assert_eq!(again["commit"], j["commit"]);
-    let entries = get(&s.app, "/$/ontology/t/imports").await.json();
+    let entries = get(&s.app, "/api/v1/datasets/t/ontology/imports")
+        .await
+        .json();
     assert_eq!(entries["entries"][0]["iri"], far);
     for path in [
         "axioms",
@@ -5459,7 +5766,7 @@ async fn a_read_with_imports_fetch_fetches_missing_imports_first() {
         };
         let r = get(
             &s.app,
-            &format!("/$/ontology/t/{path}{sep}imports=fetch{args}"),
+            &format!("/api/v1/datasets/t/ontology/{path}{sep}imports=fetch{args}"),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{path} {}", r.text());
@@ -5469,7 +5776,7 @@ async fn a_read_with_imports_fetch_fetches_missing_imports_first() {
     // the check read takes it too
     let r = post(
         &s.app,
-        "/$/ontology/t/check",
+        "/api/v1/datasets/t/ontology/check",
         json!({"imports": "fetch", "profiles": ["el"]}),
     )
     .await;
@@ -5491,12 +5798,19 @@ async fn a_read_with_imports_fetch_keeps_the_fetch_guards() {
         ),
     )
     .await;
-    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let commit = get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"].clone();
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
-    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
+        commit
+    );
     // a past state cannot fetch, since the fetch writes the head
-    let r = get(&s.app, "/$/ontology/t?imports=fetch&at=commit:1").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/ontology?imports=fetch&at=commit:1",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     for path in [
         "axioms",
@@ -5515,7 +5829,7 @@ async fn a_read_with_imports_fetch_keeps_the_fetch_guards() {
         } else {
             ""
         };
-        let url = format!("/$/ontology/t/{path}?imports=fetch{args}");
+        let url = format!("/api/v1/datasets/t/ontology/{path}?imports=fetch{args}");
         let r = get(&s.app, &url).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.text());
         let r = send(&s.app, "HEAD", &url, &[], "").await;
@@ -5533,7 +5847,7 @@ async fn a_read_with_imports_fetch_keeps_the_fetch_guards() {
         ),
     )
     .await;
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["fetchedImports"], json!([]));
@@ -5559,7 +5873,7 @@ async fn a_read_with_imports_fetch_warns_on_a_dead_import_and_shares_one_budget(
         ),
     )
     .await;
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["fetchedImports"], json!([]));
@@ -5588,7 +5902,12 @@ async fn a_read_with_imports_fetch_warns_on_a_dead_import_and_shares_one_budget(
     .await;
     // each alone fits: the explicit fetch has a budget of its own
     for iri in [&a, &b] {
-        let r = post(&s.app, "/$/ontology/t/imports/fetch", json!({ "iri": iri })).await;
+        let r = post(
+            &s.app,
+            "/api/v1/datasets/t/ontology/imports/fetch",
+            json!({ "iri": iri }),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     }
     let s = server_with_policy(|p| {
@@ -5604,7 +5923,7 @@ async fn a_read_with_imports_fetch_warns_on_a_dead_import_and_shares_one_budget(
     )
     .await;
     // one read spends the budget on the first and fails on the second
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert!(
         !r.status.is_success() && r.status != StatusCode::BAD_REQUEST,
         "{} {}",
@@ -5629,11 +5948,11 @@ async fn a_read_with_imports_fetch_is_fenced_on_a_demoted_dataset() {
     ds.store
         .set_role(sparkles::replication::Role::Demoted)
         .unwrap();
-    let r = get(&s.app, "/$/ontology/r?imports=fetch").await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = get(&s.app, "/api/v1/datasets/r/ontology?imports=fetch").await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert_eq!(r.json()["code"], "demoted", "{}", r.text());
     // a plain read still answers
-    let r = get(&s.app, "/$/ontology/r").await;
+    let r = get(&s.app, "/api/v1/datasets/r/ontology").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
@@ -5710,7 +6029,7 @@ async fn a_read_with_imports_fetch_never_replaces_a_graph_filled_meanwhile() {
     let far = format!("http://127.0.0.1:{port}/far.ttl");
     slot.set(far.clone()).unwrap();
     import(&s, "t", &[&far]).await;
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert_eq!(j["fetchedImports"], json!([]), "{j}");
@@ -5746,7 +6065,9 @@ async fn a_read_with_imports_fetch_never_replaces_a_graph_filled_meanwhile() {
         false
     );
     // and the map records no fetch
-    let entries = get(&s.app, "/$/ontology/t/imports").await.json();
+    let entries = get(&s.app, "/api/v1/datasets/t/ontology/imports")
+        .await
+        .json();
     assert_eq!(entries["entries"], json!([]), "{entries}");
 }
 
@@ -5764,7 +6085,9 @@ async fn a_read_with_imports_fetch_resolves_again_after_each_fetch() {
         format!("http://127.0.0.1:{b}/b.ttl"),
     );
     import(&s, "t", &[&a, &b]).await;
-    let rev = get(&s.app, "/$/ontology/t/imports").await.headers[header::ETAG]
+    let rev = get(&s.app, "/api/v1/datasets/t/ontology/imports")
+        .await
+        .headers[header::ETAG]
         .to_str()
         .unwrap()
         .to_string();
@@ -5772,13 +6095,13 @@ async fn a_read_with_imports_fetch_resolves_again_after_each_fetch() {
     let r = send(
         &s.app,
         "PATCH",
-        "/$/ontology/t/imports",
+        "/api/v1/datasets/t/ontology/imports",
         &[("content-type", "application/json"), ("if-match", &rev)],
         &patch,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     // the first in IRI order is fetched, after which the other resolves to its graph
@@ -5828,7 +6151,7 @@ async fn a_read_with_imports_fetch_fetches_only_admitted_imports() {
         .collect();
     let refs: Vec<&str> = iris.iter().map(String::as_str).collect();
     import(&s, "t", &refs).await;
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let warnings = r.json()["fetchWarnings"].as_array().unwrap().clone();
     // one warning for each admitted import that could not be fetched, none for the rest
@@ -5858,7 +6181,7 @@ async fn a_read_with_imports_fetch_fails_on_a_spent_time_budget() {
         p.timeout = Duration::from_secs(20);
     });
     import(&s, "t", &[&far]).await;
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text());
     assert_eq!(r.json()["code"], "outbound-time-budget", "{}", r.text());
     // one request's own timeout is the document's server's, so the read warns
@@ -5868,7 +6191,7 @@ async fn a_read_with_imports_fetch_fails_on_a_spent_time_budget() {
         p.request_timeout = Duration::from_secs(20);
     });
     import(&s, "t", &[&far]).await;
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
         r.json()["fetchWarnings"].as_array().unwrap().len(),
@@ -5907,16 +6230,19 @@ async fn a_read_with_imports_fetch_fails_on_a_refused_write() {
     let r = send(
         &s.app,
         "PUT",
-        "/$/validation/g",
+        "/api/v1/datasets/g/settings/validation",
         &[("content-type", "application/json")],
         &cfg.to_string(),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let commit = get(&s.app, "/$/ontology/g").await.json()["commit"].clone();
-    let r = get(&s.app, "/$/ontology/g?imports=fetch").await;
+    let commit = get(&s.app, "/api/v1/datasets/g/ontology").await.json()["commit"].clone();
+    let r = get(&s.app, "/api/v1/datasets/g/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
-    assert_eq!(get(&s.app, "/$/ontology/g").await.json()["commit"], commit);
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/g/ontology").await.json()["commit"],
+        commit
+    );
 }
 
 /// A HEAD request never fetches: it answers a GET's headers, and a GET is the request
@@ -5927,12 +6253,22 @@ async fn a_head_request_never_fetches_imports() {
     let far = format!("http://127.0.0.1:{port}/far.ttl");
     let s = server_with_outbound(true);
     import(&s, "t", &[&far]).await;
-    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
-    let r = send(&s.app, "HEAD", "/$/ontology/t?imports=fetch", &[], "").await;
+    let commit = get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"].clone();
+    let r = send(
+        &s.app,
+        "HEAD",
+        "/api/v1/datasets/t/ontology?imports=fetch",
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
+        commit
+    );
     // a plain HEAD still answers
-    let r = send(&s.app, "HEAD", "/$/ontology/t", &[], "").await;
+    let r = send(&s.app, "HEAD", "/api/v1/datasets/t/ontology", &[], "").await;
     assert_eq!(r.status, StatusCode::OK);
 }
 
@@ -5944,18 +6280,18 @@ async fn a_fetching_read_checks_its_preconditions_before_it_fetches() {
     let port = serve_turtle(FAR, "\"v1\"");
     let far = format!("http://127.0.0.1:{port}/far.ttl");
     let s = server_with_outbound(true);
-    let stale = get(&s.app, "/$/ontology/t").await.headers[header::ETAG]
+    let stale = get(&s.app, "/api/v1/datasets/t/ontology").await.headers[header::ETAG]
         .to_str()
         .unwrap()
         .to_string();
     import(&s, "t", &[&far]).await;
-    let r = get(&s.app, "/$/ontology/t").await;
+    let r = get(&s.app, "/api/v1/datasets/t/ontology").await;
     let current = r.headers[header::ETAG].to_str().unwrap().to_string();
     let commit = r.json()["commit"].clone();
     for (h, tag) in [("if-match", &stale), ("if-none-match", &current)] {
         for uri in [
-            "/$/ontology/t?imports=fetch",
-            "/$/ontology/t?imports=fetch&view=head",
+            "/api/v1/datasets/t/ontology?imports=fetch",
+            "/api/v1/datasets/t/ontology?imports=fetch&view=head",
         ] {
             let r = send(&s.app, "GET", uri, &[(h, tag)], "").await;
             assert_eq!(
@@ -5968,7 +6304,7 @@ async fn a_fetching_read_checks_its_preconditions_before_it_fetches() {
         let r = send(
             &s.app,
             "POST",
-            "/$/ontology/t/check",
+            "/api/v1/datasets/t/ontology/check",
             &[(h, tag), ("content-type", "application/json")],
             r#"{"imports": "fetch", "profiles": ["el"]}"#,
         )
@@ -5980,16 +6316,21 @@ async fn a_fetching_read_checks_its_preconditions_before_it_fetches() {
             r.text()
         );
     }
-    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
     assert_eq!(
-        get(&s.app, "/$/ontology/t/imports").await.json()["entries"],
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
+        commit
+    );
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/t/ontology/imports")
+            .await
+            .json()["entries"],
         json!([])
     );
     // the current tag lets the read fetch
     let r = send(
         &s.app,
         "GET",
-        "/$/ontology/t?imports=fetch",
+        "/api/v1/datasets/t/ontology?imports=fetch",
         &[("if-match", &current)],
         "",
     )
@@ -6062,9 +6403,9 @@ async fn a_read_with_imports_fetch_stops_when_its_client_goes_away() {
         p.timeout = Duration::from_secs(20);
     });
     import(&s, "t", &[&a, &b]).await;
-    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
+    let commit = get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"].clone();
     // the client goes away once the first download has reached its server
-    let mut read = Box::pin(get(&s.app, "/$/ontology/t?imports=fetch"));
+    let mut read = Box::pin(get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch"));
     let first = tokio::task::spawn_blocking(move || {
         let first = events.recv_timeout(Duration::from_secs(20));
         (first, events)
@@ -6088,8 +6429,13 @@ async fn a_read_with_imports_fetch_stops_when_its_client_goes_away() {
     .await
     .unwrap();
     assert_eq!(seen, [(port, false)]);
-    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
-    let entries = get(&s.app, "/$/ontology/t/imports").await.json();
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
+        commit
+    );
+    let entries = get(&s.app, "/api/v1/datasets/t/ontology/imports")
+        .await
+        .json();
     assert_eq!(entries["entries"], json!([]), "{entries}");
 }
 
@@ -6105,11 +6451,14 @@ async fn a_read_with_imports_fetch_fails_when_a_body_spends_the_time_budget() {
         p.timeout = Duration::from_secs(20);
     });
     import(&s, "t", &[&far]).await;
-    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
-    let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
+    let commit = get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"].clone();
+    let r = get(&s.app, "/api/v1/datasets/t/ontology?imports=fetch").await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text());
     assert_eq!(r.json()["code"], "outbound-time-budget", "{}", r.text());
-    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
+        commit
+    );
 }
 
 /// The read's own deadline bounds its fetches: a document slower than the read's
@@ -6120,24 +6469,35 @@ async fn a_read_with_imports_fetch_stops_at_the_read_deadline() {
     let far = format!("http://127.0.0.1:{slow}/far.ttl");
     let s = server_with_outbound(true);
     import(&s, "t", &[&far]).await;
-    let commit = get(&s.app, "/$/ontology/t").await.json()["commit"].clone();
+    let commit = get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"].clone();
     let started = std::time::Instant::now();
-    let r = get(&s.app, "/$/ontology/t?imports=fetch&timeout=0.3").await;
+    let r = get(
+        &s.app,
+        "/api/v1/datasets/t/ontology?imports=fetch&timeout=0.3",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
-    let entries = get(&s.app, "/$/ontology/t/imports").await.json();
+    assert_eq!(
+        get(&s.app, "/api/v1/datasets/t/ontology").await.json()["commit"],
+        commit
+    );
+    let entries = get(&s.app, "/api/v1/datasets/t/ontology/imports")
+        .await
+        .json();
     assert_eq!(entries["entries"], json!([]), "{entries}");
 }
 
 #[tokio::test]
 async fn diagram_and_manchester_document_round_trip() {
     let s = server();
-    let j = get(&s.app, "/$/ontology/t?view=diagram").await.json();
+    let j = get(&s.app, "/api/v1/datasets/t/ontology?view=diagram")
+        .await
+        .json();
     assert_eq!(j["truncated"], false, "{j}");
     assert!(
         j["edges"]
@@ -6151,14 +6511,14 @@ async fn diagram_and_manchester_document_round_trip() {
             "Prefix: : <http://ex.org/> Ontology: <urn:o> Class: :A SubClassOf: :B Class: :B";
         let r = post(
             &s.app,
-            "/$/ontology/t/parse",
+            "/api/v1/datasets/t/ontology/parse",
             json!({"as":"document","text":text}),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let again = post(
             &s.app,
-            "/$/ontology/t/parse",
+            "/api/v1/datasets/t/ontology/parse",
             json!({"as":"document","text":r.json()["manchester"]}),
         )
         .await;
@@ -6172,14 +6532,14 @@ async fn semantic_diff_checks_the_opposite_revision_and_search_keeps_the_live_in
     let rev = s._state.get("h").unwrap().store.head_commit().seq;
     let r = post(
         &s.app,
-        "/$/ontology/h/axioms",
+        "/api/v1/datasets/h/ontology/axioms",
         json!({"add":[sub("http://ex.org/Person",json!("http://ex.org/Course"))]}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = get(
         &s.app,
-        &format!("/$/ontology/h/diff?semantic=true&from={rev}&assertions=true"),
+        &format!("/api/v1/datasets/h/ontology/diff?semantic=true&from={rev}&assertions=true"),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -6194,13 +6554,13 @@ async fn semantic_diff_checks_the_opposite_revision_and_search_keeps_the_live_in
     );
     let r = get(
         &s.app,
-        &format!("/$/ontology/h/search?q=prof&at=commit:{rev}"),
+        &format!("/api/v1/datasets/h/ontology/search?q=prof&at=commit:{rev}"),
     )
     .await;
     assert_eq!(r.json()["commit"], rev);
     assert_eq!(r.json()["index"], "built");
     let goal = json!({"justify":"SubClassOf(<http://ex.org/Professor> <http://ex.org/Course>)"});
-    let r = post(&s.app, "/$/ontology/h/classify", goal).await;
+    let r = post(&s.app, "/api/v1/datasets/h/ontology/classify", goal).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["support"].as_array().unwrap().len(), 2);
 }
@@ -6208,25 +6568,32 @@ async fn semantic_diff_checks_the_opposite_revision_and_search_keeps_the_live_in
 #[tokio::test]
 async fn refactor_preview_and_usage_check_preserve_the_head() {
     let s = server();
-    let read = get(&s.app, "/$/ontology/t").await;
+    let read = get(&s.app, "/api/v1/datasets/t/ontology").await;
     let tag = read.headers[header::ETAG].to_str().unwrap();
     let op = json!({"refactor":{"op":"rename","iri":"http://ex.org/Professor","replacement":"urn:Teacher"}});
-    let preview = post(&s.app, "/$/ontology/t/axioms?dryRun=true", op.clone()).await;
+    let preview = post(
+        &s.app,
+        "/api/v1/datasets/t/ontology/axioms?dryRun=true",
+        op.clone(),
+    )
+    .await;
     assert_eq!(preview.status, StatusCode::OK, "{}", preview.text());
     let write = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("if-match", tag), ("content-type", "application/json")],
         &op.to_string(),
     )
     .await;
     assert_eq!(write.status, StatusCode::OK, "{}", write.text());
-    let found = get(&s.app, "/$/ontology/t/search?q=Teacher").await.json();
+    let found = get(&s.app, "/api/v1/datasets/t/ontology/search?q=Teacher")
+        .await
+        .json();
     assert_eq!(found["results"][0]["iri"], "urn:Teacher");
     let denied = post(
         &s.app,
-        "/$/ontology/t/axioms?dryRun=true",
+        "/api/v1/datasets/t/ontology/axioms?dryRun=true",
         json!({"refactor":{"op":"delete","iri":"urn:Teacher"}}),
     )
     .await;
@@ -6236,12 +6603,12 @@ async fn refactor_preview_and_usage_check_preserve_the_head() {
 #[tokio::test]
 async fn move_checks_the_source_and_commits_both_graphs_together() {
     let s = server();
-    let read = get(&s.app, "/$/ontology/t").await;
+    let read = get(&s.app, "/api/v1/datasets/t/ontology").await;
     let tag = read.headers[header::ETAG].to_str().unwrap();
     let action = |name: &str| json!({"refactor":{"op":"move", "target":"urn:archive", "axioms":[format!("SubClassOf(<http://ex.org/{name}> <http://ex.org/Person>)")]}});
     let missing = post(
         &s.app,
-        "/$/ontology/t/axioms?dryRun=true",
+        "/api/v1/datasets/t/ontology/axioms?dryRun=true",
         action("Missing"),
     )
     .await;
@@ -6249,14 +6616,18 @@ async fn move_checks_the_source_and_commits_both_graphs_together() {
     let write = send(
         &s.app,
         "POST",
-        "/$/ontology/t/axioms",
+        "/api/v1/datasets/t/ontology/axioms",
         &[("if-match", tag), ("content-type", "application/json")],
         &action("Professor").to_string(),
     )
     .await;
     assert_eq!(write.status, StatusCode::OK, "{}", write.text());
     for (scope, expected) in [("default", false), ("urn:archive", true)] {
-        let r = get(&s.app, &format!("/$/ontology/t/axioms?graph={scope}")).await;
+        let r = get(
+            &s.app,
+            &format!("/api/v1/datasets/t/ontology/axioms?graph={scope}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert_eq!(
             r.json()["axioms"]
@@ -6280,7 +6651,7 @@ async fn external_dl_adapter_round_trip() {
     let s = server();
     let r = post(
         &s.app,
-        "/$/ontology/t/classify",
+        "/api/v1/datasets/t/ontology/classify",
         json!({"engine":"external"}),
     )
     .await;
@@ -6293,7 +6664,7 @@ async fn external_dl_adapter_round_trip() {
     }));
     let r = post(
         &s.app,
-        "/$/ontology/t/classify?receipt=true",
+        "/api/v1/datasets/t/ontology/classify?receipt=true",
         json!({"engine":"external","target":"urn:dl"}),
     )
     .await;
@@ -6314,7 +6685,7 @@ async fn semantic_diff_recognizes_an_empty_subclass_of_a_new_class() {
     let s = persistent();
     let r = post(
         &s.app,
-        "/$/ontology/h/axioms",
+        "/api/v1/datasets/h/ontology/axioms",
         json!({"add":[sub("urn:Empty",json!("http://www.w3.org/2002/07/owl#Nothing"))]}),
     )
     .await;
@@ -6322,14 +6693,14 @@ async fn semantic_diff_recognizes_an_empty_subclass_of_a_new_class() {
     let rev = s._state.get("h").unwrap().store.head_commit().seq;
     let r = post(
         &s.app,
-        "/$/ontology/h/axioms",
+        "/api/v1/datasets/h/ontology/axioms",
         json!({"add":[sub("urn:Empty",json!("urn:New"))]}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = get(
         &s.app,
-        &format!("/$/ontology/h/diff?semantic=true&from={rev}"),
+        &format!("/api/v1/datasets/h/ontology/diff?semantic=true&from={rev}"),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -6358,15 +6729,18 @@ async fn semantic_diff_separates_equal_commit_numbers_on_two_branches() {
     for (branch, class) in [("main", "First"), ("review", "Second")] {
         let response = post(
             &s.app,
-            &format!("/$/ontology/h/axioms?branch={branch}"),
+            &format!("/api/v1/datasets/h/ontology/axioms?branch={branch}"),
             json!({"add":[sub(&format!("http://ex.org/{class}"),json!("http://ex.org/Person"))]}),
         )
         .await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.text());
         commits.push(
-            get(&s.app, &format!("/$/ontology/h?branch={branch}"))
-                .await
-                .json()["commit"]
+            get(
+                &s.app,
+                &format!("/api/v1/datasets/h/ontology?branch={branch}"),
+            )
+            .await
+            .json()["commit"]
                 .as_u64()
                 .unwrap(),
         );
@@ -6375,7 +6749,7 @@ async fn semantic_diff_separates_equal_commit_numbers_on_two_branches() {
         ("main", "review", "First", "Second", commits[0], commits[1]),
         ("review", "main", "Second", "First", commits[1], commits[0]),
     ] {
-        let r = get(&s.app, &format!("/$/ontology/h/diff?fromBranch={from_branch}&toBranch={to_branch}&from={a}&to={b}&semantic=true&assertions=true")).await;
+        let r = get(&s.app, &format!("/api/v1/datasets/h/ontology/diff?fromBranch={from_branch}&toBranch={to_branch}&from={a}&to={b}&semantic=true&assertions=true")).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let j = r.json();
         assert_eq!(j["fromBranch"], from_branch);

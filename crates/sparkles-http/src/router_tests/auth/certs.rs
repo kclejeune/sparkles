@@ -46,7 +46,7 @@ fn peer(auth: &Arc<ClientAuth>, pem: &str) -> Peer {
 }
 
 async fn whoami(s: &AuthServer, peer: Peer) -> J {
-    call_from(&s.app, peer, "GET", "/$/whoami", &[], "")
+    call_from(&s.app, peer, "GET", "/api/v1/auth/me", &[], "")
         .await
         .json()
 }
@@ -68,7 +68,7 @@ async fn a_card_is_its_mapped_user() {
         &s.app,
         card,
         "GET",
-        "/$/whoami",
+        "/api/v1/auth/me",
         &[("authorization", &alice)],
         "",
     )
@@ -177,7 +177,7 @@ async fn a_token_ends_with_the_mapping_that_minted_it() {
         &s.app,
         card,
         "POST",
-        "/$/auth/tokens",
+        "/api/v1/auth/tokens",
         &[("content-type", "application/json")],
         r#"{"name":"ci"}"#,
     )

@@ -1,4 +1,4 @@
-//! `GET /$/commit-graph/{ds}`: the commits of several branches with their parents, newest
+//! `GET /api/v1/datasets/{ds}/commit-graph`: the commits of several branches with their parents, newest
 //! first, one page at a time, for the History panel's graph view
 //! ([F09](../../../../docs/specs/F09-branches-and-merges.md) §2.9).
 
@@ -21,7 +21,7 @@ fn bad(msg: impl Into<String>) -> ApiError {
     )
 }
 
-/// `GET /$/commit-graph/{ds}?branches=&before=&limit=`. `branches` names the branches to
+/// `GET /api/v1/datasets/{ds}/commit-graph?branches=&before=&limit=`. `branches` names the branches to
 /// draw, comma-separated or repeated, and defaults to every branch the caller may read.
 /// Each commit names the branch that made it and its parents. A caller whose grants
 /// cover some graphs only sees the commits without their counts, as in `/$/commits`.
@@ -143,7 +143,7 @@ pub async fn get(
         })
         .collect();
     let next = g.next.map(|n| {
-        let mut q = format!("/$/commit-graph/{name}?before={n}&limit={limit}");
+        let mut q = format!("/api/v1/datasets/{name}/commit-graph?before={n}&limit={limit}");
         if !asked.is_empty() {
             q.push_str("&branches=");
             q.push_str(

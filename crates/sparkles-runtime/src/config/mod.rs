@@ -180,6 +180,7 @@ pub struct Inline {
 /// A candidate is published only inside the runtime generation transaction.
 #[derive(Default)]
 pub struct Candidate {
+    pub registry: Option<Registry>,
     pub inline: Inline,
     pub settings: Option<PathBuf>,
     pub models: Option<PathBuf>,

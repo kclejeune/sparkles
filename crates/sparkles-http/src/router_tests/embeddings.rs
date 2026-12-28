@@ -9,14 +9,18 @@ use sparkles::vector::embed::{EmbeddingConfig, Environment, SecretSource};
 const DIM: usize = 8;
 
 fn put(name: &str, body: &J) -> Request<Body> {
-    json_req("PUT", &format!("/$/vector/ds/{name}"), body.to_string())
+    json_req(
+        "PUT",
+        &format!("/api/v1/datasets/ds/indexes/vector/{name}"),
+        body.to_string(),
+    )
 }
 
 /// Poll the index's status until its embedding is idle and caught up.
 async fn caught_up(app: &Router, name: &str) -> J {
     let mut last = J::Null;
     for _ in 0..500 {
-        last = get_json(app, &format!("/$/vector/ds/{name}")).await;
+        last = get_json(app, &format!("/api/v1/datasets/ds/indexes/vector/{name}")).await;
         let e = &last["embedding"];
         if e["state"] == "idle" && e["appliedSeq"] == e["headSeq"] {
             return last;
@@ -145,7 +149,7 @@ async fn embedding_indexes_through_the_api() {
     let before = mock.state().inputs.len();
     let r = send(
         &s.app,
-        Request::post("/$/vector/ds/names/reembed")
+        Request::post("/api/v1/datasets/ds/indexes/vector/names/reembed")
             .body(Body::empty())
             .unwrap(),
     )
@@ -155,7 +159,7 @@ async fn embedding_indexes_through_the_api() {
     assert_eq!(mock.state().inputs.len(), before + 3);
     let r = send(
         &s.app,
-        Request::post("/$/vector/ds/nope/reembed")
+        Request::post("/api/v1/datasets/ds/indexes/vector/nope/reembed")
             .body(Body::empty())
             .unwrap(),
     )
@@ -176,14 +180,20 @@ fn the_api_checks_endpoints_against_the_outbound_policy() {
     assert!(sparkles_runtime::vector::check_embedding(&strict, &e).is_err());
 }
 
-/// `PUT /$/vector/{ds}/{name}` without a `dimension` takes that of the vectors the
+/// `PUT /api/v1/datasets/{ds}/indexes/vector/{name}` without a `dimension` takes that of the vectors the
 /// predicate holds at the head, including ones a SPARQL update inserted that no
 /// compaction has folded in. A duplicate member is still refused, with or without a
 /// dimension to infer.
 #[tokio::test(flavor = "multi_thread")]
 async fn vector_put_infers_the_dimension_from_the_live_head() {
     let s = server_with_type(DbType::Persistent);
-    let put_raw = |name: &str, body: &str| json_req("PUT", &format!("/$/vector/ds/{name}"), body);
+    let put_raw = |name: &str, body: &str| {
+        json_req(
+            "PUT",
+            &format!("/api/v1/datasets/ds/indexes/vector/{name}"),
+            body,
+        )
+    };
     // no vectors yet, and no model to ask
     let r = send(
         &s.app,

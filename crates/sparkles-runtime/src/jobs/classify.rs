@@ -6,7 +6,7 @@
 //! When the server starts to drain, the worker stops its runs, which record a transient
 //! failure that another attempt takes up after the retry policy's backoff.
 //!
-//! `GET`, `PUT` and `DELETE /$/ontology/{ds}/auto` read and change the dataset's automatic
+//! `GET`, `PUT` and `DELETE /api/v1/datasets/{ds}/settings/ontology-auto` read and change the dataset's automatic
 //! classification, which the main dataset's `ontology-classify.json` keeps. While it is on,
 //! the worker submits a run of the named definition once the head has not changed for the
 //! debounce, or the maximum delay after the classified commit went stale while writes
@@ -32,7 +32,7 @@ pub const DEFAULT_DEBOUNCE_SECONDS: f64 = 5.0;
 /// The longest debounce or maximum delay, one year.
 const MAX_SECONDS: f64 = 86_400.0 * 365.0;
 
-/// What `ontology-classify.json` holds and `PUT /$/ontology/{ds}/auto` takes.
+/// What `ontology-classify.json` holds and `PUT /api/v1/datasets/{ds}/settings/ontology-auto` takes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AutoSetting {
@@ -181,7 +181,7 @@ fn last_checkpoint(ds: &Dataset, definition: &str) -> sparkles::Result<Option<Cl
         .max_by_key(|c| c.commit))
 }
 
-/// `GET /$/ontology/{ds}/auto`: the automatic classification and the commit the latest
+/// `GET /api/v1/datasets/{ds}/settings/ontology-auto`: the automatic classification and the commit the latest
 /// successful run classified.
 /// A caller who reads only some graphs sees the setting's timing and definition, but not
 /// the payload's graphs or the counts of the whole ontology.
@@ -206,7 +206,7 @@ pub async fn get_auto(
     .await
 }
 
-/// `PUT /$/ontology/{ds}/auto`: `{"enabled": bool, "definition"?: name, "payload"?: object,
+/// `PUT /api/v1/datasets/{ds}/settings/ontology-auto`: `{"enabled": bool, "definition"?: name, "payload"?: object,
 /// "debounceSeconds"?: number, "maxDelaySeconds"?: number}`. The definition, `classify` by
 /// default, must be an enabled `classify` definition of the dataset's jobs settings.
 pub async fn put_auto(
@@ -268,7 +268,7 @@ pub async fn put_auto(
     .await
 }
 
-/// `DELETE /$/ontology/{ds}/auto`: turn the automatic classification off.
+/// `DELETE /api/v1/datasets/{ds}/settings/ontology-auto`: turn the automatic classification off.
 pub async fn delete_auto(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     writable(&st)?;
     let ds = main_dataset(&st, &name)?;

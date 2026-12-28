@@ -127,6 +127,11 @@ pub struct ServeArgs {
     /// Reject updates, uploads and admin changes
     #[arg(long, help_heading = "Authentication and access")]
     pub read_only: bool,
+    /// Freeze runtime configuration edits while allowing data operations.
+    #[arg(long)]
+    pub lock_config: bool,
+    #[arg(skip)]
+    registry: sparkles_runtime::config::Registry,
     /// Admit dry runs on a read-only server while refusing commits.
     #[arg(long, help_heading = "Authentication and access")]
     pub allow_dry_runs: bool,
@@ -152,7 +157,7 @@ pub struct ServeArgs {
     /// its secrets. Read again on SIGHUP, together with --model-config
     #[arg(long, value_name = "FILE", help_heading = "Datasets and storage")]
     pub settings: Option<PathBuf>,
-    /// Seal the runtime secret values of `/$/server/secrets` in the data directory
+    /// Seal the runtime secret values of `/api/v1/server/secrets` in the data directory
     /// with file:PATH, ring-file:PATH (JSON format 1, primary first), env:VAR, credential:NAME
     /// (in $CREDENTIALS_DIRECTORY) or command:CMD. The key is 32 bytes as 64
     /// hexadecimal digits or base64. Without it the server uses the credential
@@ -231,7 +236,7 @@ pub struct ServeArgs {
     pub validate: Vec<String>,
     /// Answer a dataset's queries over the RDFS closure of its graphs with respect to
     /// the schema in FILE, as Fuseki's --rdfs does (NAME=FILE, repeatable); the
-    /// setting is kept like one made with PUT /$/rdfs/{ds}
+    /// setting is kept like one made with PUT /api/v1/datasets/{ds}/settings/rdfs
     #[arg(
         long,
         value_name = "NAME=FILE",
@@ -240,7 +245,7 @@ pub struct ServeArgs {
     pub rdfs: Vec<String>,
     /// Set a dataset's query-time reasoning profile at startup (NAME=PROFILE,
     /// repeatable; spec F17 §2.2): rdfs, rdfs-simple, owl-rl or a Jena rules file as
-    /// rules:FILE. The setting is kept like one made with PUT /$/reason/{ds}/query,
+    /// rules:FILE. The setting is kept like one made with PUT /api/v1/datasets/{ds}/reasoning/query,
     /// and a setting the dataset already has keeps its other members
     #[arg(
         long,
@@ -402,7 +407,7 @@ pub struct ServeArgs {
     )]
     pub shutdown_grace: f64,
     /// Report ready while a dataset that failed to open stays closed; the server is
-    /// still `degraded` in GET /$/ready
+    /// still `degraded` in GET /api/v1/server/ready
     #[arg(long, help_heading = "Datasets and storage")]
     pub ready_ignore_failed: bool,
     /// What the licence gate of the resource catalog does with data that may not be
@@ -671,7 +676,7 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub stream_transfer_timeout: Option<Duration>,
-    /// The most live queries (`GET /{ds}/live`) running at once across all datasets
+    /// The most live queries (`GET /api/v1/datasets/{ds}/live`) running at once across all datasets
     #[arg(
         long,
         value_name = "N",
@@ -754,7 +759,7 @@ pub struct ServeArgs {
     #[cfg(feature = "fmt")]
     #[arg(long, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
     pub format_memory_mb: Option<u64>,
-    /// Seconds a POST /$/format request may take, waiting for a slot included
+    /// Seconds a POST /api/v1/tools/format request may take, waiting for a slot included
     #[cfg(feature = "fmt")]
     #[arg(
         long,
@@ -832,7 +837,7 @@ pub struct ServeArgs {
     pub max_mem_dataset_mb: Option<u64>,
     /// Default storage quota of a persistent dataset, in MiB of its directory on
     /// disk: a write that would take a dataset past it is refused with 507 (0:
-    /// unlimited); PUT /$/quota/{ds} or `sparkles quota` sets one per dataset
+    /// unlimited); PUT /api/v1/datasets/{ds}/settings/quota or `sparkles quota` sets one per dataset
     #[arg(long, default_value_t = 0, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
     pub max_dataset_mb: u64,
     /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
@@ -993,6 +998,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         timeout,
         max_timeout,
         read_only,
+        lock_config,
+        registry,
         allow_dry_runs,
         max_bulk_preview_quads,
         no_service,
@@ -1312,6 +1319,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         st.backup = Some(Arc::new(b));
     }
     st.read_only = read_only;
+    st.config_registry = registry;
+    st.config_registry.lock_config = lock_config;
+    st.config_registry.read_only = read_only;
     st.allow_dry_runs = allow_dry_runs;
     st.max_bulk_preview_quads = max_bulk_preview_quads;
     st.allow_service = !no_service;

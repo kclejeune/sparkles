@@ -105,7 +105,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         "message": string(),
         "dryRun": nullable("boolean"),
         "changes": int(),
-        "gateOverride": any_object("An administrator's override of a failing merge gate, as `POST /$/merge/{ds}` takes it."),
+        "gateOverride": any_object("An administrator's override of a failing merge gate, as `POST /api/v1/datasets/{ds}/merge` takes it."),
         "expect": closed_schema! { "target": int() },
     }};
     put_obj! { put, "MergePreview", "The write preview of a dry-run merge, with the merge report under `merge`.", a => {

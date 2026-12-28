@@ -521,7 +521,13 @@ fn check_ingest_confirmation(
 /// admin writes are.
 pub fn refuse_read_only(st: &AppState) -> ApiResult<()> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(crate::config::Refusal::ServerReadOnly.into());
+    }
+    if st.config_registry.lock_config {
+        return Err(crate::config::Refusal::LockedByConfig {
+            scope: crate::config::Domain::Settings,
+        }
+        .into());
     }
     Ok(())
 }
@@ -692,7 +698,28 @@ async fn get_kind(
                 "reading the graphrag settings of this dataset requires dataset admin",
             ));
         }
-        Ok(with_etag(&r, &ds.name))
+        let extra = match kind.name {
+            "assistant" => {
+                crate::assistant::settings_json(&st, &crate::assistant::settings(&st, &ds))
+            }
+            "memory" => json!(crate::assist::memory_settings(&st, &ds)),
+            "prefixes" => json!({"prefixes":super::prefixes::effective(&st,&ds)}),
+            _ => return Ok(with_etag(&r, &ds.name)),
+        };
+        let mut value = r.json(&ds.name);
+        if let (Some(obj), Value::Object(fields)) = (value.as_object_mut(), extra) {
+            for (key, value) in fields {
+                if key == "status"
+                    && let Some(status) = obj.get_mut("status").and_then(Value::as_object_mut)
+                    && let Some(details) = value.as_object()
+                {
+                    status.extend(details.clone());
+                } else {
+                    obj.entry(key).or_insert(value);
+                }
+            }
+        }
+        Ok(tagged(Json(value).into_response(), &r.etag))
     })
     .await
 }

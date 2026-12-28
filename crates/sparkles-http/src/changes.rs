@@ -1,4 +1,4 @@
-//! `GET /{ds}/changes`: a change feed, the commits after a given one with their net
+//! `GET /api/v1/datasets/{ds}/change-feed`: a change feed, the commits after a given one with their net
 //! changes.
 //!
 //! `after` takes the selectors of `at` and defaults to the head. A page lists at most

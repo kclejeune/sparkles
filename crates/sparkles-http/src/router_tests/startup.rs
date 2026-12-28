@@ -119,9 +119,12 @@ async fn idle_readiness_does_not_open_a_dataset_but_a_branch_query_does() {
     eventually("lazy registration", || opening.is_finished());
     opening.stop_and_join();
     let app = router(st.clone());
-    let ready = get_json(&app, "/$/ready").await;
+    let ready = get_json(&app, "/api/v1/server/ready").await;
     assert_eq!(state_of(&ready, "ds"), "idle");
-    assert_eq!(get_uri(&app, "/$/ready/ds").await.status, StatusCode::OK);
+    assert_eq!(
+        get_uri(&app, "/api/v1/datasets/ds/ready").await.status,
+        StatusCode::OK
+    );
     assert!(st.get("ds").is_none());
     let query = enc("ASK { <urn:dev> <urn:p> 2 }");
     let result = get_json(&app, &format!("/ds@dev/sparql?query={query}")).await;
@@ -140,7 +143,7 @@ async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_
     let ask = |ds: &str| format!("{base}/{ds}/sparql?query=ASK%7B%7D");
 
     // bound before anything opens: every dataset is opening, and none is a 404
-    let (s, _, r) = fetch(&c, format!("{base}/$/ready")).await;
+    let (s, _, r) = fetch(&c, format!("{base}/api/v1/server/ready")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{r}");
     assert_eq!(r["status"], "starting", "{r}");
     for n in ["bad", "fast", "slow"] {
@@ -181,7 +184,7 @@ async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_
     assert_eq!(r["code"], "dataset-failed", "{r}");
     assert_eq!(r["kind"], "corrupt", "{r}");
     assert!(h.get("retry-after").is_none());
-    let (s, _, r) = fetch(&c, format!("{base}/$/ready")).await;
+    let (s, _, r) = fetch(&c, format!("{base}/api/v1/server/ready")).await;
     assert_eq!(
         (s, r["status"].as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("starting"))
@@ -189,7 +192,7 @@ async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_
     assert_eq!(state_of(&r, "fast"), "open");
     assert_eq!(state_of(&r, "slow"), "opening");
     assert_eq!(state_of(&r, "bad"), "failed");
-    let (s, _, r) = fetch(&c, format!("{base}/$/ready/slow")).await;
+    let (s, _, r) = fetch(&c, format!("{base}/api/v1/datasets/slow/ready")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r["datasets"][0]["state"], "opening", "{r}");
 
@@ -201,7 +204,9 @@ async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_
         .unwrap();
     assert_eq!(r.status().as_u16(), 503);
     let r = c
-        .post(format!("{base}/$/datasets/slow/rename?name=other"))
+        .patch(format!("{base}/api/v1/datasets/slow"))
+        .header("content-type", "application/json")
+        .body(r#"{"name":"other"}"#)
         .send()
         .await
         .unwrap();
@@ -245,7 +250,7 @@ async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_
     );
     assert!(st.catalog.refusal("bad").is_some());
     // a dataset that failed leaves the server degraded and not ready
-    let (s, _, r) = fetch(&c, format!("{base}/$/ready")).await;
+    let (s, _, r) = fetch(&c, format!("{base}/api/v1/server/ready")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{r}");
     assert_eq!(r["status"], "degraded", "{r}");
     let bad = r["datasets"]
@@ -302,7 +307,13 @@ async fn ready_ignore_failed_reports_ready_while_degraded() {
         st.phase() == sparkles_runtime::obs::Phase::Ready
     });
     opening.stop_and_join();
-    let r = send(&app, Request::get("/$/ready").body(Body::empty()).unwrap()).await;
+    let r = send(
+        &app,
+        Request::get("/api/v1/server/ready")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["status"], "degraded");
     let r = send(
@@ -516,7 +527,9 @@ async fn startup_configuration_is_installed_before_a_dataset_serves() {
     assert_eq!(r.json()["code"], "dataset-opening");
     let r = send(
         &app,
-        Request::get("/$/ready/cfg").body(Body::empty()).unwrap(),
+        Request::get("/api/v1/datasets/cfg/ready")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(r.json()["datasets"][0]["state"], "opening", "{}", r.text());
@@ -578,7 +591,7 @@ async fn names_that_startup_attaches_are_reserved() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     let r = send(
         &app,
-        Request::post("/$/datasets/a/rename")
+        Request::patch("/api/v1/datasets/a")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"name": "scratch"}"#))
             .unwrap(),
@@ -905,7 +918,7 @@ async fn startup_enforcement_failure_keeps_dataset_unavailable_for_writes() {
     });
 
     // Readiness is degraded and reports `fast` as failed.
-    let (s, _, ready) = fetch(&c, format!("{base}/$/ready")).await;
+    let (s, _, ready) = fetch(&c, format!("{base}/api/v1/server/ready")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
     assert_eq!(ready["status"], "degraded", "{ready}");
     assert_eq!(state_of(&ready, "fast"), "failed", "{ready}");
@@ -971,7 +984,7 @@ async fn startup_persistence_error_during_enforcement_keeps_dataset_unavailable(
         st.phase() == sparkles_runtime::obs::Phase::Ready
     });
 
-    let (s, _, ready) = fetch(&c, format!("{base}/$/ready")).await;
+    let (s, _, ready) = fetch(&c, format!("{base}/api/v1/server/ready")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
     assert_eq!(ready["status"], "degraded", "{ready}");
     assert_eq!(state_of(&ready, "fast"), "failed", "{ready}");
@@ -1071,7 +1084,7 @@ async fn slow_handler_keeps_its_models_without_blocking_reload_or_probes() {
     tokio::time::timeout(Duration::from_secs(2), async {
         let reload = tokio::spawn(Arc::new(src).reload(st.clone()));
         tokio::task::yield_now().await;
-        for path in ["/$/ping", "/$/ready"] {
+        for path in ["/$/ping", "/api/v1/server/ready"] {
             let result = app
                 .clone()
                 .oneshot(req("GET", path, None, ""))
@@ -1122,8 +1135,8 @@ async fn readiness_tracks_a_live_wal_scan_until_publication() {
         |e| panic!("{e}"),
     );
     gate.wait_entered("ds");
-    let all = get_uri(&app, "/$/ready").await;
-    let one = get_uri(&app, "/$/ready/ds").await;
+    let all = get_uri(&app, "/api/v1/server/ready").await;
+    let one = get_uri(&app, "/api/v1/datasets/ds/ready").await;
     let query = get_uri(&app, "/ds/sparql?query=ASK%7B%7D").await;
     gate.release("ds");
     assert_eq!(query.json()["code"], "dataset-opening");
@@ -1142,7 +1155,7 @@ async fn readiness_tracks_a_live_wal_scan_until_publication() {
     }
     eventually("replay finishes", || opening.is_finished());
     opening.stop_and_join();
-    let doc = get_json(&app, "/$/ready/ds").await;
+    let doc = get_json(&app, "/api/v1/datasets/ds/ready").await;
     assert_eq!(doc["datasets"][0]["state"], "open");
     assert!(doc["datasets"][0].get("replay").is_none());
     assert!(st.catalog.replay_progress("ds").is_none());
@@ -1165,21 +1178,21 @@ async fn degraded_indexes_leave_rdf_available_under_require_all() {
             "text.json",
             r#"{"format":999}"#,
             r#"SELECT ?s WHERE { ?s <http://jena.apache.org/text#query> "hello" }"#,
-            "/ds/text?q=hello",
+            "/api/v1/datasets/ds/search/text?q=hello",
         ),
         (
             "vector",
             "vector.json",
             "broken",
             r#"SELECT ?s WHERE { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:p> "hello" 1) }"#,
-            "/$/vector/ds/items/recall",
+            "/api/v1/datasets/ds/indexes/vector/items/recall",
         ),
         (
             "geo",
             "geo.json",
             r#"{"formatVersion":999}"#,
             "SELECT ?s WHERE { ?s <http://jena.apache.org/spatial#withinBox> (0 0 5 5) }",
-            "/ds/geo?bbox=0,0,5,5",
+            "/api/v1/datasets/ds/search/geo?bbox=0,0,5,5",
         ),
     ] {
         let dir = data_dir(&["ds"], false);
@@ -1194,7 +1207,7 @@ async fn degraded_indexes_leave_rdf_available_under_require_all() {
         opening.stop_and_join();
         assert!(st.catalog.refusals().is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
-        let ready = get_json(&app, "/$/ready").await;
+        let ready = get_json(&app, "/api/v1/server/ready").await;
         assert_eq!(ready["status"], "degraded", "{ready}");
         assert_eq!(ready["ready"], true);
         let item = &ready["datasets"][0];
@@ -1211,12 +1224,12 @@ async fn degraded_indexes_leave_rdf_available_under_require_all() {
             "{ready}"
         );
         for path in [
-            "/$/ready/ds",
+            "/api/v1/datasets/ds/ready",
             "/$/server",
             "/$/datasets",
             "/$/datasets/ds",
             "/$/stats/ds",
-            &format!("/$/{index}/ds"),
+            &format!("/api/v1/datasets/ds/indexes/{index}"),
         ] {
             let doc = get_json(&app, path).await;
             let ds = if doc["datasets"].is_array() {

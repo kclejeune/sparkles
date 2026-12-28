@@ -346,9 +346,9 @@ pub enum Op {
     Admin,
     /// a message to the MCP endpoint (`/mcp`)
     Mcp,
-    /// a GraphQL request (`/{ds}/graphql`)
+    /// a GraphQL request (`/api/v1/datasets/{ds}/graphql`)
     Graphql,
-    /// a Cypher query (`/{ds}/cypher`)
+    /// a Cypher query (`/api/v1/datasets/{ds}/cypher`)
     Cypher,
     Other,
 }
@@ -507,7 +507,7 @@ fn quiet(route: Option<&str>) -> bool {
             || r == "/ui"
             || r.starts_with("/ui/")
             || r == "/$/ping"
-            || r.starts_with("/$/ready")
+            || r.starts_with("/api/v1/server/ready")
             || r == "/$/metrics"
     })
 }
@@ -519,20 +519,23 @@ fn route_op(route: Option<&str>, req: &Request) -> Op {
     if r == "/mcp" {
         return Op::Mcp;
     }
-    if r.starts_with("/$/") || r.starts_with("/api/v1/") || r == "/ld" || r.starts_with("/ld/") {
-        return Op::Admin;
-    }
     match r {
-        "/{ds}/sparql" | "/{ds}/query" | "/{ds}/sparql/diff" | "/{ds}/queries/{name}" => Op::Query,
-        "/{ds}/update" => Op::Update,
-        "/{ds}/data" | "/{ds}/get" | "/{ds}/{*graph}" => Op::Gsp,
-        "/{ds}/upload" | "/{ds}/mappings/{name}/run" => Op::Upload,
-        "/{ds}/patch" => Op::Patch,
-        "/{ds}/shacl" => Op::Shacl,
-        "/{ds}/shex" => Op::Shex,
-        "/{ds}/explain" => Op::Explain,
-        "/{ds}/graphql" | "/{ds}/graphql/schema" => Op::Graphql,
-        "/{ds}/cypher" => Op::Cypher,
+        "/api/v1/datasets/{ds}/sparql"
+        | "/{ds}/sparql"
+        | "/{ds}/query"
+        | "/api/v1/datasets/{ds}/sparql/diff"
+        | "/api/v1/datasets/{ds}/stored-queries/{name}/run" => Op::Query,
+        "/api/v1/datasets/{ds}/update" | "/{ds}/update" => Op::Update,
+        "/api/v1/datasets/{ds}/data" | "/{ds}/data" | "/{ds}/get" | "/{ds}/{*graph}" => Op::Gsp,
+        "/api/v1/datasets/{ds}/upload"
+        | "/{ds}/upload"
+        | "/api/v1/datasets/{ds}/mappings/{name}/run" => Op::Upload,
+        "/api/v1/datasets/{ds}/patch" | "/{ds}/patch" => Op::Patch,
+        "/api/v1/datasets/{ds}/validation/shacl" | "/{ds}/shacl" => Op::Shacl,
+        "/api/v1/datasets/{ds}/validation/shex" => Op::Shex,
+        "/api/v1/datasets/{ds}/sparql/plan" => Op::Explain,
+        "/api/v1/datasets/{ds}/graphql" | "/api/v1/datasets/{ds}/graphql/schema" => Op::Graphql,
+        "/api/v1/datasets/{ds}/cypher" => Op::Cypher,
         "/{ds}" => {
             let q = req.uri().query().unwrap_or("");
             let has = |k: &str| form_urlencoded::parse(q.as_bytes()).any(|(a, _)| a == k);
@@ -550,6 +553,13 @@ fn route_op(route: Option<&str>, req: &Request) -> Op {
             } else {
                 Op::Gsp
             }
+        }
+        _ if r.starts_with("/$/")
+            || r.starts_with("/api/v1/")
+            || r == "/ld"
+            || r.starts_with("/ld/") =>
+        {
+            Op::Admin
         }
         _ => Op::Other,
     }
@@ -3475,7 +3485,7 @@ fn ready_for(st: &AppState, p: &crate::auth::Principal) -> (bool, J) {
             datasets.push((d.name.clone(), v));
         }
     }
-    // Bootstrapping replicas not yet opened in AppState make `/$/ready` return 503.
+    // Bootstrapping replicas not yet opened in AppState make `/api/v1/server/ready` return 503.
     for (name, fh) in st.replication.followers.read().iter() {
         if !seen_names.contains(name) {
             ok = false;
@@ -3534,7 +3544,7 @@ fn ready_response(ok: bool, body: J) -> Response {
         .into_response()
 }
 
-/// `GET /$/ready`: 200 when ready, else 503; the body is always `ReadyInfo`.
+/// `GET /api/v1/server/ready`: 200 when ready, else 503; the body is always `ReadyInfo`.
 pub async fn ready_endpoint(
     State(st): State<Arc<AppState>>,
     axum::Extension(p): axum::Extension<crate::auth::Principal>,
@@ -3545,7 +3555,7 @@ pub async fn ready_endpoint(
     ready_response(ok, body)
 }
 
-/// `GET /$/ready/{ds}`: readiness of the server and one dataset; 404 if unknown.
+/// `GET /api/v1/datasets/{ds}/ready`: readiness of the server and one dataset; 404 if unknown.
 pub async fn ready_dataset(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,

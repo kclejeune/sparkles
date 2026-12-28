@@ -1,14 +1,14 @@
 //! The ingestion routes (spec C18 §10):
 //!
-//! - `POST /$/ingest/{ds}` starts an ingestion task from an uploaded file (multipart,
+//! - `POST /api/v1/datasets/{ds}/ai/ingestions` starts an ingestion task from an uploaded file (multipart,
 //!   with the options as fields), or from JSON with `text` or a `url` that the server
 //!   fetches through its outbound policy. It answers `202` with the task.
-//! - `GET /$/ingest/{ds}` lists the caller's tasks, and `GET /$/ingest/{ds}/{task}`
+//! - `GET /api/v1/datasets/{ds}/ai/ingestions` lists the caller's tasks, and `GET /api/v1/datasets/{ds}/ai/ingestions/{task}`
 //!   reads one with its progress, estimate, usage and result. `?wait=SECONDS` holds the
 //!   answer until the task ends or waits for the caller, at most 60 seconds.
-//! - `POST /$/ingest/{ds}/{task}/confirm` confirms an estimate above the dataset's
+//! - `POST /api/v1/datasets/{ds}/ai/ingestions/{task}/confirm` confirms an estimate above the dataset's
 //!   threshold, `POST …/approve` writes an approved preview to `main`, and
-//!   `DELETE /$/ingest/{ds}/{task}` cancels a running task or forgets a finished one.
+//!   `DELETE /api/v1/datasets/{ds}/ai/ingestions/{task}` cancels a running task or forgets a finished one.
 //!
 //! A task is visible to the principal that started it and to admins of the dataset.
 //! Every write runs through the tools as the caller, so the routes need only `read` on
@@ -38,19 +38,28 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/$/ingest/{ds}",
+            "/api/v1/datasets/{ds}/ai/ingestions",
             post(start).get(list).layer(DefaultBodyLimit::max(MAX_BODY)),
         )
-        .route("/$/ingest/{ds}/{task}", get(read).delete(cancel))
-        .route("/$/ingest/{ds}/{task}/confirm", post(confirm))
-        .route("/$/ingest/{ds}/{task}/approve", post(approve))
+        .route(
+            "/api/v1/datasets/{ds}/ai/ingestions/{task}",
+            get(read).delete(cancel),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/ingestions/{task}/confirm",
+            post(confirm),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/ai/ingestions/{task}/approve",
+            post(approve),
+        )
 }
 
 fn bad(m: impl Into<String>) -> crate::http::ApiError {
     err_code(StatusCode::BAD_REQUEST, "bad-argument", m)
 }
 
-/// The options of `POST /$/ingest/{ds}`, as JSON members or multipart fields.
+/// The options of `POST /api/v1/datasets/{ds}/ai/ingestions`, as JSON members or multipart fields.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Options {
@@ -151,7 +160,7 @@ async fn start(
     request: axum::extract::Request,
 ) -> ApiResult<Response> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     if st.get(&ds).is_none() {
         return Err(err_code(
@@ -337,7 +346,11 @@ async fn start(
         deadline,
         request_id(&headers),
     );
-    let loc = format!("/$/ingest/{}/{}", urlencode(&ds), task.id);
+    let loc = format!(
+        "/api/v1/datasets/{}/ai/ingestions/{}",
+        urlencode(&ds),
+        task.id
+    );
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, loc)],
@@ -527,7 +540,7 @@ async fn approve(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     let t = visible(&st, &p, &ds, &id)?;
     let approval = {

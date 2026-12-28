@@ -17,7 +17,7 @@ pub(super) async fn form(app: &Router, path: &str, body: &str) -> R {
 async fn poll(app: &Router, device_code: &str) -> R {
     form(
         app,
-        "/$/auth/token",
+        "/api/v1/auth/token",
         &format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={device_code}"),
     )
     .await
@@ -35,7 +35,12 @@ fn session_json<'a>(cookie: &'a str, csrf: &'a str) -> [(&'static str, &'a str);
 #[tokio::test]
 async fn device_flow() {
     let s = auth_server();
-    let start = form(&s.app, "/$/auth/device", "label=sparkles%20CLI&hostname=h").await;
+    let start = form(
+        &s.app,
+        "/api/v1/auth/device",
+        "label=sparkles%20CLI&hostname=h",
+    )
+    .await;
     assert_eq!(start.status, StatusCode::OK, "{}", start.text());
     let g = start.json();
     let device_code = g["device_code"].as_str().unwrap().to_string();
@@ -70,7 +75,7 @@ async fn device_flow() {
     let info = call(
         &s.app,
         "GET",
-        &format!("/$/auth/device/{}", user_code.to_lowercase()),
+        &format!("/api/v1/auth/device/{}", user_code.to_lowercase()),
         &[("cookie", &cookie)],
         "",
     )
@@ -82,7 +87,7 @@ async fn device_flow() {
     let ok = call(
         &s.app,
         "POST",
-        &format!("/$/auth/device/{user_code}/approve"),
+        &format!("/api/v1/auth/device/{user_code}/approve"),
         &session_json(&cookie, &csrf),
         r#"{"name":"laptop","datasets":{"*":"admin"},"server":["*"],"expiresIn":"30d"}"#,
     )
@@ -102,11 +107,11 @@ async fn device_flow() {
         "expired_token"
     );
     // the token works and lists as a device token
-    let who = get_as(&s.app, "/$/whoami", Some(&bearer(&token)))
+    let who = get_as(&s.app, "/api/v1/auth/me", Some(&bearer(&token)))
         .await
         .json();
     assert_eq!(who["server"], serde_json::json!(["server-admin"]));
-    let l = get_as(&s.app, "/$/auth/tokens", Some(&bearer(&token)))
+    let l = get_as(&s.app, "/api/v1/auth/tokens", Some(&bearer(&token)))
         .await
         .json();
     let t0 = &l["tokens"][0];
@@ -118,7 +123,7 @@ async fn device_flow() {
 async fn device_refusals() {
     let s = auth_server();
     let (cookie, csrf) = password_session(&s, "alice").await;
-    let start = form(&s.app, "/$/auth/device", "").await.json();
+    let start = form(&s.app, "/api/v1/auth/device", "").await.json();
     let (dc, uc) = (
         start["device_code"].as_str().unwrap().to_string(),
         start["user_code"].as_str().unwrap().to_string(),
@@ -127,7 +132,7 @@ async fn device_refusals() {
     let bearer_try = call(
         &s.app,
         "POST",
-        &format!("/$/auth/device/{uc}/approve"),
+        &format!("/api/v1/auth/device/{uc}/approve"),
         &[
             ("authorization", &b("alice")),
             ("content-type", "application/json"),
@@ -140,12 +145,12 @@ async fn device_refusals() {
         bearer_try.json()["error"],
         "this action requires signing in to the web UI"
     );
-    let anon = call(&s.app, "GET", &format!("/$/auth/device/{uc}"), &[], "").await;
+    let anon = call(&s.app, "GET", &format!("/api/v1/auth/device/{uc}"), &[], "").await;
     assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
     let deny = call(
         &s.app,
         "POST",
-        &format!("/$/auth/device/{uc}/deny"),
+        &format!("/api/v1/auth/device/{uc}/deny"),
         &session_json(&cookie, &csrf),
         "",
     )
@@ -154,7 +159,7 @@ async fn device_refusals() {
     assert_eq!(poll(&s.app, &dc).await.json()["error"], "access_denied");
 
     // expiry
-    let start = form(&s.app, "/$/auth/device", "").await.json();
+    let start = form(&s.app, "/api/v1/auth/device", "").await.json();
     let dc = start["device_code"].as_str().unwrap().to_string();
     s.auth().advance(601);
     assert_eq!(poll(&s.app, &dc).await.json()["error"], "expired_token");
@@ -164,7 +169,7 @@ async fn device_refusals() {
         let r = call(
             &s.app,
             "GET",
-            "/$/auth/device/AAAA-AAAA",
+            "/api/v1/auth/device/AAAA-AAAA",
             &[("cookie", &cookie)],
             "",
         )
@@ -174,7 +179,7 @@ async fn device_refusals() {
     let r = call(
         &s.app,
         "GET",
-        "/$/auth/device/AAAA-AAAA",
+        "/api/v1/auth/device/AAAA-AAAA",
         &[("cookie", &cookie)],
         "",
     )
@@ -185,7 +190,7 @@ async fn device_refusals() {
     let r = call(
         &s.app,
         "GET",
-        "/$/auth/device/AAAA-AAAA",
+        "/api/v1/auth/device/AAAA-AAAA",
         &[("cookie", &other)],
         "",
     )
@@ -196,7 +201,7 @@ async fn device_refusals() {
     let r = call(
         &s.app,
         "GET",
-        "/$/auth/device/AAAA-AAAA",
+        "/api/v1/auth/device/AAAA-AAAA",
         &[("cookie", &carol)],
         "",
     )
@@ -207,14 +212,14 @@ async fn device_refusals() {
         &s.app,
         Peer::Tcp("198.51.100.3:1".parse().unwrap()),
         "GET",
-        "/$/auth/device/AAAA-AAAA",
+        "/api/v1/auth/device/AAAA-AAAA",
         &[("cookie", &carol)],
         "",
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // the token endpoint rejects nonsense
-    let bad = form(&s.app, "/$/auth/token", "grant_type=password").await;
+    let bad = form(&s.app, "/api/v1/auth/token", "grant_type=password").await;
     assert_eq!(bad.json()["error"], "unsupported_grant_type");
 }
 
@@ -231,7 +236,7 @@ async fn loopback_flow() {
             call(
                 &app,
                 "POST",
-                "/$/auth/cli/authorize",
+                "/api/v1/auth/cli/authorize",
                 &session_json(&cookie, &csrf),
                 &format!(
                     r#"{{"port":{port},"state":"{state}","codeChallenge":"{challenge}","name":"laptop","label":"sparkles CLI","hostname":"h","expiresIn":"7d"}}"#
@@ -255,7 +260,7 @@ async fn loopback_flow() {
         async move {
             form(
                 &app,
-                "/$/auth/token",
+                "/api/v1/auth/token",
                 &format!(
                     "grant_type=authorization_code&code={code}&code_verifier={verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback"
                 ),
@@ -274,7 +279,7 @@ async fn loopback_flow() {
     let ok = exchange(code.clone(), verifier.clone()).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
     let token = ok.json()["access_token"].as_str().unwrap().to_string();
-    let l = get_as(&s.app, "/$/auth/tokens", Some(&bearer(&token)))
+    let l = get_as(&s.app, "/api/v1/auth/tokens", Some(&bearer(&token)))
         .await
         .json();
     assert!(

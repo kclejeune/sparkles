@@ -111,7 +111,7 @@ pub(super) async fn write(
     kind: TabularKind,
 ) -> ApiResult<Response> {
     if st.read_only && !st.allow_dry_runs {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
     }
     super::history::reject_at(&params)?;
     if params.get("mapping").is_none() && params.get("base").is_none() {

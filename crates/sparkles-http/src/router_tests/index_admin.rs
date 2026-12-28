@@ -27,7 +27,7 @@ async fn put(s: &Server, path: &str, body: &str, expected: StatusCode) -> J {
 #[tokio::test]
 async fn text_legacy_and_versioned_inputs_keep_omitted_languages_unstemmed() {
     let s = server();
-    let path = "/$/text/ds";
+    let path = "/api/v1/datasets/ds/indexes/text";
     for body in [r#"{"maxHits":42}"#, r#"{"format":1,"maxHits":42}"#] {
         put(&s, path, body, StatusCode::ACCEPTED).await;
         let status = get_json(&s.app, path).await;
@@ -45,7 +45,7 @@ async fn text_legacy_and_versioned_inputs_keep_omitted_languages_unstemmed() {
 #[tokio::test]
 async fn spatial_migration_preserves_explicit_legacy_wgs84_setting() {
     let s = server();
-    let path = "/$/geo/ds";
+    let path = "/api/v1/datasets/ds/indexes/geo";
     put(&s, path, "{}", StatusCode::ACCEPTED).await;
     assert_eq!(get_json(&s.app, path).await["config"]["wgs84"], true);
     let legacy: sparkles::geo::GeoConfig = serde_json::from_str(r#"{"formatVersion":1}"#).unwrap();
@@ -65,7 +65,7 @@ async fn spatial_migration_preserves_explicit_legacy_wgs84_setting() {
 #[tokio::test]
 async fn vector_admin_accepts_named_definitions_and_refuses_a_whole_file() {
     let s = server();
-    let path = "/$/vector/ds/example";
+    let path = "/api/v1/datasets/ds/indexes/vector/example";
     let definition = r#"{"predicate":"urn:vector","dimension":3}"#;
     let created = put(&s, path, definition, StatusCode::CREATED).await;
     assert_eq!(created["index"]["name"], "example");

@@ -29,6 +29,7 @@ use std::time::Duration;
 pub mod body;
 pub mod branch_ctx;
 pub mod caller;
+pub mod catalog;
 #[cfg(feature = "ontology")]
 pub mod coedit;
 pub mod conditional;

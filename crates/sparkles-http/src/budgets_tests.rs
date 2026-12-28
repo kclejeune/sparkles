@@ -260,7 +260,7 @@ async fn a_quota_refuses_writes_that_add_data_and_never_reads() {
             None,
         )])
         .unwrap();
-    let q = get(&app, "/$/quota/p").await.json();
+    let q = get(&app, "/api/v1/datasets/p/settings/quota").await.json();
     assert_eq!(q["dataset"], "p");
     assert_eq!(q["source"], "default");
     assert!(
@@ -268,7 +268,14 @@ async fn a_quota_refuses_writes_that_add_data_and_never_reads() {
         "{q}"
     );
     assert!(q["usedBytes"].as_u64().unwrap() > 0);
-    let put = |body: &str| req("PUT", "/$/quota/p", "application/json", body.to_string());
+    let put = |body: &str| {
+        req(
+            "PUT",
+            "/api/v1/datasets/p/settings/quota",
+            "application/json",
+            body.to_string(),
+        )
+    };
     let r = send(&app, put(r#"{"maxBytes": 1}"#)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["maxBytes"], 1);
@@ -337,7 +344,9 @@ async fn a_quota_refuses_writes_that_add_data_and_never_reads() {
     );
     let r = send(
         &app,
-        Request::delete("/$/quota/p").body(Body::empty()).unwrap(),
+        Request::delete("/api/v1/datasets/p/settings/quota")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
@@ -360,7 +369,7 @@ async fn a_quota_refuses_writes_that_add_data_and_never_reads() {
         &app,
         req(
             "PUT",
-            "/$/quota/c",
+            "/api/v1/datasets/c/settings/quota",
             "application/json",
             r#"{"maxBytes": 1}"#,
         ),
@@ -368,7 +377,9 @@ async fn a_quota_refuses_writes_that_add_data_and_never_reads() {
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert_eq!(
-        get(&app, "/$/quota/nope").await.status,
+        get(&app, "/api/v1/datasets/nope/settings/quota")
+            .await
+            .status,
         StatusCode::NOT_FOUND
     );
 }
@@ -386,7 +397,7 @@ async fn the_default_quota_covers_bulk_loads_and_clones() {
     let p = st.create("p", DbType::Persistent).unwrap();
     let limits = get(&app, "/$/server").await.json()["limits"].clone();
     assert_eq!(limits["maxDatasetBytes"], 1);
-    let q = get(&app, "/$/quota/p").await.json();
+    let q = get(&app, "/api/v1/datasets/p/settings/quota").await.json();
     assert_eq!(
         (q["maxBytes"].as_u64(), q["defaultMaxBytes"].as_u64()),
         (Some(1), Some(1))
@@ -408,7 +419,7 @@ async fn the_default_quota_covers_bulk_loads_and_clones() {
     // a clone gets the default quota, so this copy is refused and nothing is created
     let r = send(
         &app,
-        Request::post("/$/datasets/p/clone?name=copy")
+        Request::post("/api/v1/datasets/p/clone?name=copy")
             .body(Body::empty())
             .unwrap(),
     )
@@ -494,7 +505,7 @@ async fn streamed_sorts_spill_within_the_memory_budget_and_fail_with_the_spill_b
     assert_eq!(rows.len(), 120_000);
     assert_eq!(rows[0]["s"]["value"], "urn:s99999");
     assert_eq!(rows[119_999]["s"]["value"], "urn:s0");
-    let m = get(&app, "/$/server/memory").await.json();
+    let m = get(&app, "/api/v1/server/memory").await.json();
     assert_eq!(m["spill"]["enabled"], true, "{m}");
     assert!(m["spill"]["writtenBytes"].as_u64().unwrap() > 0, "{m}");
     assert_eq!(m["spill"]["reservedBytes"], 0, "{m}");

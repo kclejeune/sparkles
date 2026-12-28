@@ -1,4 +1,4 @@
-//! The quality record over HTTP: `/$/validation/{ds}/timeline`, `/results`, `/backfill`
+//! The quality record over HTTP: `/api/v1/datasets/{ds}/validation/timeline`, `/results`, `/backfill`
 //! and `/introduced`.
 
 use super::validation_tests::{Resp, SHAPES, enable, req, send, server, update};
@@ -36,7 +36,7 @@ async fn finished(app: &Router, r: Resp) -> J {
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let id = r.json()["id"].as_str().unwrap().to_string();
     for _ in 0..600 {
-        let t = ok(app, &format!("/$/tasks/{id}")).await;
+        let t = ok(app, &format!("/api/v1/server/tasks/{id}")).await;
         if t["finishedAt"].is_string() {
             assert_eq!(t["state"], "done", "{t}");
             return t["detail"].clone();
@@ -56,7 +56,7 @@ async fn the_timeline_and_the_results_follow_each_write() {
     write(&app, "INSERT DATA { ex:a ex:name 'A' }").await;
     write(&app, "INSERT DATA { ex:d a ex:Person }").await;
 
-    let t = ok(&app, "/$/validation/v/timeline?keys=true").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline?keys=true").await;
     assert_eq!(
         (&t["language"], &t["current"]),
         (&json!("shacl"), &json!(true))
@@ -90,7 +90,10 @@ async fn the_timeline_and_the_results_follow_each_write() {
     // a range and a limit
     let t = ok(
         &app,
-        &format!("/$/validation/v/timeline?from={}&limit=2", head - 3),
+        &format!(
+            "/api/v1/datasets/v/validation/timeline?from={}&limit=2",
+            head - 3
+        ),
     )
     .await;
     assert_eq!(
@@ -99,7 +102,7 @@ async fn the_timeline_and_the_results_follow_each_write() {
     );
     assert_eq!(t["entries"][1]["commit"], head);
 
-    let r = ok(&app, "/$/validation/v/results").await;
+    let r = ok(&app, "/api/v1/datasets/v/validation/results").await;
     assert_eq!(
         (&r["commit"], &r["conforms"]),
         (&json!(head), &json!(false))
@@ -118,12 +121,16 @@ async fn the_timeline_and_the_results_follow_each_write() {
     assert_eq!(by, [(head, 1), (head - 3, 1)]);
     assert!(r.get("results").is_none());
     // an earlier commit
-    let r = ok(&app, &format!("/$/validation/v/results?at={}", head - 2)).await;
+    let r = ok(
+        &app,
+        &format!("/api/v1/datasets/v/validation/results?at={}", head - 2),
+    )
+    .await;
     assert_eq!(r["groups"][0]["count"], 2);
     // one group's results
     let r = ok(
         &app,
-        &format!("/$/validation/v/results?shape={SHAPE}&path={NAME}&limit=1"),
+        &format!("/api/v1/datasets/v/validation/results?shape={SHAPE}&path={NAME}&limit=1"),
     )
     .await;
     assert_eq!(
@@ -144,7 +151,11 @@ async fn focus_nodes_are_answered_from_the_record() {
     .await;
     let form = "focus=http%3A%2F%2Fex.org%2Fa&focus=http%3A%2F%2Fex.org%2Fb";
     let ct = "application/x-www-form-urlencoded";
-    let r = send(&app, req("POST", "/$/validation/v/results", ct, form)).await;
+    let r = send(
+        &app,
+        req("POST", "/api/v1/datasets/v/validation/results", ct, form),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = r.json();
     assert_eq!(r["total"], 1);
@@ -165,7 +176,11 @@ async fn focus_nodes_are_answered_from_the_record() {
         assert_eq!(result[k], report["results"][0][k], "{k}: {report}");
     }
     let many = "focus=http%3A%2F%2Fex.org%2Fa&".repeat(1001);
-    let r = send(&app, req("POST", "/$/validation/v/results", ct, &many)).await;
+    let r = send(
+        &app,
+        req("POST", "/api/v1/datasets/v/validation/results", ct, &many),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
@@ -174,7 +189,7 @@ async fn focus_nodes_are_answered_from_the_record() {
 async fn gaps_and_missing_records() {
     let (_d, _st, app) = server(true);
     let none = "no-validation-record";
-    let r = get(&app, "/$/validation/v/timeline").await;
+    let r = get(&app, "/api/v1/datasets/v/validation/timeline").await;
     error(r, StatusCode::NOT_FOUND, none);
     enable(&app, "warn").await;
     write(&app, "INSERT DATA { ex:a a ex:Person }").await;
@@ -189,16 +204,16 @@ async fn gaps_and_missing_records() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    let t = ok(&app, "/$/validation/v/timeline").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline").await;
     let last = t["entries"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(
         (&last["gap"], &t["current"]),
         (&json!("bypassed"), &json!(false))
     );
-    let r = get(&app, "/$/validation/v/results").await;
+    let r = get(&app, "/api/v1/datasets/v/validation/results").await;
     error(r, StatusCode::NOT_FOUND, "not-recorded");
     write(&app, "INSERT DATA { ex:c a ex:Person }").await;
-    let t = ok(&app, "/$/validation/v/timeline").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline").await;
     let last = t["entries"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(last["introducedCount"], 2);
     assert_eq!(
@@ -207,7 +222,11 @@ async fn gaps_and_missing_records() {
     );
     // either of the two commits since the last validated one can have introduced them
     assert_eq!(last["after"], last["base"]);
-    let r = ok(&app, &format!("/$/validation/v/results?shape={SHAPE}")).await;
+    let r = ok(
+        &app,
+        &format!("/api/v1/datasets/v/validation/results?shape={SHAPE}"),
+    )
+    .await;
     let latest = &r["groups"][0]["introducedIn"][0];
     assert_eq!(
         (&latest["commit"], &latest["after"], &latest["count"]),
@@ -221,7 +240,9 @@ async fn gaps_and_missing_records() {
         .unwrap();
     assert_eq!(uncertain["introducedAfter"], last["base"]);
     let keys = json!({ "keys": [uncertain["key"]] });
-    let r = post(&app, "/$/validation/v/introduced", keys).await.json();
+    let r = post(&app, "/api/v1/datasets/v/validation/introduced", keys)
+        .await
+        .json();
     assert_eq!(
         (&r["results"][0]["exact"], &r["results"][0]["after"]),
         (&json!(false), &last["base"]),
@@ -234,22 +255,31 @@ async fn gaps_and_missing_records() {
         "keys=true&limit=1001",
         "language=owl",
     ] {
-        let r = get(&app, &format!("/$/validation/v/timeline?{bad}")).await;
+        let r = get(
+            &app,
+            &format!("/api/v1/datasets/v/validation/timeline?{bad}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
     }
     // the record can be turned off
     let c = json!({ "mode": "warn", "shapes": { "inline": SHAPES }, "record": false });
     let r = send(
         &app,
-        req("PUT", "/$/validation/v", "application/json", &c.to_string()),
+        req(
+            "PUT",
+            "/api/v1/datasets/v/settings/validation",
+            "application/json",
+            &c.to_string(),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = get(&app, "/$/validation/v/timeline").await;
+    let r = get(&app, "/api/v1/datasets/v/validation/timeline").await;
     error(r, StatusCode::NOT_FOUND, none);
     // and on again: the record starts with the state it is turned on with
     enable(&app, "warn").await;
-    let t = ok(&app, "/$/validation/v/timeline").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline").await;
     assert_eq!(t["entries"].as_array().unwrap().len(), 1, "{t}");
     assert_eq!(t["firstCommit"], t["head"]);
 }
@@ -263,15 +293,20 @@ async fn a_backfill_validates_earlier_commits() {
     write(&app, "INSERT DATA { ex:b a ex:Person }").await;
     write(&app, "INSERT DATA { ex:a ex:name 'A' }").await;
     enable(&app, "warn").await;
-    let r = ok(&app, "/$/validation/v/results").await;
+    let r = ok(&app, "/api/v1/datasets/v/validation/results").await;
     assert_eq!(r["groups"][0]["older"], 1);
-    let r = post(&app, "/$/validation/v/backfill", json!({ "every": 0 })).await;
+    let r = post(
+        &app,
+        "/api/v1/datasets/v/validation/backfill",
+        json!({ "every": 0 }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
-    let r = post(&app, "/$/validation/v/backfill", json!({})).await;
+    let r = post(&app, "/api/v1/datasets/v/validation/backfill", json!({})).await;
     let detail = finished(&app, r).await;
     assert_eq!(detail["to"], first + 1);
-    let t = ok(&app, "/$/validation/v/timeline").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline").await;
     assert_eq!(t["firstCommit"], 0);
     assert_eq!(t["recordedFrom"], first + 2);
     let of = |c: u64| {
@@ -287,7 +322,7 @@ async fn a_backfill_validates_earlier_commits() {
     assert_eq!(of(first + 1)["introducedCount"], 1);
     assert_eq!(of(first + 1)["bySeverity"]["violation"], 2);
     // the head's result has its introducing commit now
-    let r = ok(&app, "/$/validation/v/results").await;
+    let r = ok(&app, "/api/v1/datasets/v/validation/results").await;
     assert_eq!(r["groups"][0]["older"], 0, "{r}");
     assert_eq!(r["groups"][0]["introducedIn"][0]["commit"], first + 1);
 }
@@ -309,7 +344,7 @@ async fn a_search_finds_the_introducing_commit() {
     let group = json!({ "shape": SHAPE, "component": MIN_COUNT, "path": NAME });
     let r = post(
         &app,
-        "/$/validation/v/introduced",
+        "/api/v1/datasets/v/validation/introduced",
         json!({ "group": group }),
     )
     .await;
@@ -323,22 +358,30 @@ async fn a_search_finds_the_introducing_commit() {
     );
     assert!(r["validations"].as_u64().unwrap() <= 5, "{r}");
     // by key, and one that the record already names
-    let all = ok(&app, &format!("/$/validation/v/results?shape={SHAPE}")).await;
+    let all = ok(
+        &app,
+        &format!("/api/v1/datasets/v/validation/results?shape={SHAPE}"),
+    )
+    .await;
     let keys: Vec<&J> = all["results"]
         .as_array()
         .unwrap()
         .iter()
         .map(|r| &r["key"])
         .collect();
-    let r = post(&app, "/$/validation/v/introduced", json!({ "keys": keys }))
-        .await
-        .json();
+    let r = post(
+        &app,
+        "/api/v1/datasets/v/validation/introduced",
+        json!({ "keys": keys }),
+    )
+    .await
+    .json();
     assert_eq!(
         (&r["results"][0]["source"], &r["results"][1]["source"]),
         (&json!("search"), &json!("record"))
     );
     for bad in [json!({}), json!({ "keys": [] }), json!({ "keys": ["zz"] })] {
-        let r = post(&app, "/$/validation/v/introduced", bad).await;
+        let r = post(&app, "/api/v1/datasets/v/validation/introduced", bad).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
     }
 }
@@ -356,7 +399,12 @@ async fn combined_validation_has_a_record_for_each_language() {
     ]});
     let r = send(
         &app,
-        req("PUT", "/$/validation/v", "application/json", &c.to_string()),
+        req(
+            "PUT",
+            "/api/v1/datasets/v/settings/validation",
+            "application/json",
+            &c.to_string(),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -364,7 +412,7 @@ async fn combined_validation_has_a_record_for_each_language() {
     for (language, shape) in [("shacl", SHAPE), ("shex", "http://ex.org/S")] {
         let r = ok(
             &app,
-            &format!("/$/validation/v/results?language={language}"),
+            &format!("/api/v1/datasets/v/validation/results?language={language}"),
         )
         .await;
         assert_eq!(
@@ -382,7 +430,12 @@ async fn a_branch_continues_the_record_of_its_upstream() {
     let (_d, _st, app) = server(false);
     enable(&app, "warn").await;
     write(&app, "INSERT DATA { ex:a a ex:Person }").await;
-    let r = post(&app, "/$/branches/v", json!({ "name": "dev" })).await;
+    let r = post(
+        &app,
+        "/api/v1/datasets/v/branches",
+        json!({ "name": "dev" }),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let u = "INSERT DATA { <http://ex.org/b> a <http://ex.org/Person> }";
     let r = send(
@@ -391,8 +444,8 @@ async fn a_branch_continues_the_record_of_its_upstream() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    let main = ok(&app, "/$/validation/v/results").await;
-    let dev = ok(&app, "/$/validation/v/results?branch=dev").await;
+    let main = ok(&app, "/api/v1/datasets/v/validation/results").await;
+    let dev = ok(&app, "/api/v1/datasets/v/validation/results?branch=dev").await;
     assert_eq!(main["groups"][0]["count"], 1);
     let by: Vec<_> = dev["groups"][0]["introducedIn"]
         .as_array()
@@ -402,7 +455,7 @@ async fn a_branch_continues_the_record_of_its_upstream() {
         .collect();
     let head = main["head"].as_u64().unwrap();
     assert_eq!(by, [dev["head"].as_u64().unwrap(), head], "{dev}");
-    let t = ok(&app, "/$/validation/v/timeline?branch=dev").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline?branch=dev").await;
     assert!(
         t["entries"]
             .as_array()
@@ -423,13 +476,13 @@ async fn a_sampled_backfill_names_a_range_of_commits() {
     write(&app, "INSERT DATA { ex:a ex:name 'A' }").await;
     enable(&app, "warn").await;
     let body = json!({ "from": last - 2, "to": last, "every": 2 });
-    let r = post(&app, "/$/validation/v/backfill", body).await;
+    let r = post(&app, "/api/v1/datasets/v/validation/backfill", body).await;
     let detail = finished(&app, r).await;
     assert_eq!(
         (&detail["from"], &detail["to"], &detail["validated"]),
         (&json!(last - 2), &json!(last), &json!(2))
     );
-    let t = ok(&app, "/$/validation/v/timeline").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline").await;
     let e = &t["entries"][1];
     assert_eq!(
         (&e["commit"], &e["after"], &e["introducedCount"]),
@@ -437,9 +490,9 @@ async fn a_sampled_backfill_names_a_range_of_commits() {
         "{t}"
     );
     // the first commit is that of the backfill, whatever the range
-    let t = ok(&app, "/$/validation/v/timeline?to=0").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline?to=0").await;
     assert_eq!(t["firstCommit"], last - 2);
-    let r = ok(&app, "/$/validation/v/results").await;
+    let r = ok(&app, "/api/v1/datasets/v/validation/results").await;
     let by = &r["groups"][0]["introducedIn"][0];
     assert_eq!(
         (&by["commit"], &by["after"], &by["count"]),
@@ -458,17 +511,18 @@ async fn a_branch_from_an_earlier_commit_ends_its_record_there() {
     let head = st.get("v").unwrap().store.head_commit().seq;
     write(&app, "INSERT DATA { ex:d a ex:Person }").await;
     enable(&app, "warn").await;
-    let r = post(&app, "/$/validation/v/backfill", json!({})).await;
+    let r = post(&app, "/api/v1/datasets/v/validation/backfill", json!({})).await;
     finished(&app, r).await;
     let body = json!({ "name": "old", "at": format!("commit:{}", head - 1) });
-    let r = post(&app, "/$/branches/v", body).await;
+    let r = post(&app, "/api/v1/datasets/v/branches", body).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    let results = |at: u64| format!("/$/validation/v/results?branch=old&at=commit:{at}");
+    let results =
+        |at: u64| format!("/api/v1/datasets/v/validation/results?branch=old&at=commit:{at}");
     let r = ok(&app, &results(head - 1)).await;
     assert_eq!(r["groups"][0]["count"], 2, "{r}");
     let r = get(&app, &results(head)).await;
     assert_ne!(r.status, StatusCode::OK, "{}", r.text());
-    let t = ok(&app, "/$/validation/v/timeline?branch=old").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline?branch=old").await;
     let commits: Vec<_> = t["entries"]
         .as_array()
         .unwrap()
@@ -484,7 +538,7 @@ async fn a_branch_from_an_earlier_commit_ends_its_record_there() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    let r = ok(&app, "/$/validation/v/results?branch=old").await;
+    let r = ok(&app, "/api/v1/datasets/v/validation/results?branch=old").await;
     assert_eq!(
         (&r["head"], &r["groups"][0]["count"]),
         (&json!(head), &json!(2))
@@ -503,11 +557,16 @@ async fn another_configuration_at_a_commit_has_a_difference() {
     let c = json!({ "mode": "warn", "shapes": { "inline": more } });
     let r = send(
         &app,
-        req("PUT", "/$/validation/v", "application/json", &c.to_string()),
+        req(
+            "PUT",
+            "/api/v1/datasets/v/settings/validation",
+            "application/json",
+            &c.to_string(),
+        ),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let t = ok(&app, "/$/validation/v/timeline").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline").await;
     let e = t["entries"].as_array().unwrap();
     let (before, last) = (&e[e.len() - 2], &e[e.len() - 1]);
     assert_eq!(before["commit"], last["commit"]);
@@ -528,12 +587,12 @@ async fn each_configuration_has_its_own_revision() {
     let mut seen = std::collections::HashSet::new();
     for path in ["name", "age", "name"] {
         let c = json!({ "mode": "warn", "shapes": { "inline": SHAPES.replace("ex:name", &format!("ex:{path}")) } });
-        let uri = "/$/validation/v";
+        let uri = "/api/v1/datasets/v/settings/validation";
         let r = send(&app, req("PUT", uri, "application/json", &c.to_string())).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-        let t = ok(&app, "/$/validation/v/timeline?limit=1").await;
+        let t = ok(&app, "/api/v1/datasets/v/validation/timeline?limit=1").await;
         assert!(seen.insert(t["revision"].as_str().unwrap().to_string()));
-        let again = ok(&app, "/$/validation/v/timeline?limit=1").await;
+        let again = ok(&app, "/api/v1/datasets/v/validation/timeline?limit=1").await;
         assert_eq!(again["revision"], t["revision"]);
     }
 }
@@ -546,30 +605,34 @@ async fn results_of_a_superseded_configuration_are_not_those_of_the_head() {
     enable(&app, "warn").await;
     write(&app, "INSERT DATA { ex:a a ex:Person }").await;
     write(&app, "INSERT DATA { ex:b a ex:Person }").await;
-    let r = ok(&app, "/$/validation/v/results").await;
+    let r = ok(&app, "/api/v1/datasets/v/validation/results").await;
     let head = r["head"].as_u64().unwrap();
     let guard = st.get("v").unwrap().store.guard().unwrap();
     let log = guard
         .quality(sparkles::guard::GuardLanguage::Shacl)
         .unwrap();
     log.set_expected("another configuration");
-    let t = ok(&app, "/$/validation/v/timeline").await;
+    let t = ok(&app, "/api/v1/datasets/v/validation/timeline").await;
     assert_eq!(t["current"], false);
     for uri in [
-        "/$/validation/v/results".to_string(),
-        format!("/$/validation/v/results?at={head}"),
-        format!("/$/validation/v/results?shape={SHAPE}"),
+        "/api/v1/datasets/v/validation/results".to_string(),
+        format!("/api/v1/datasets/v/validation/results?at={head}"),
+        format!("/api/v1/datasets/v/validation/results?shape={SHAPE}"),
     ] {
         error(get(&app, &uri).await, StatusCode::NOT_FOUND, "not-recorded");
     }
     let body = json!({ "group": { "shape": SHAPE, "component": MIN_COUNT, "path": NAME } });
-    let r = post(&app, "/$/validation/v/introduced", body).await;
+    let r = post(&app, "/api/v1/datasets/v/validation/introduced", body).await;
     error(r, StatusCode::NOT_FOUND, "not-recorded");
     // an earlier commit has the results of its own configuration
-    let r = ok(&app, &format!("/$/validation/v/results?at={}", head - 1)).await;
+    let r = ok(
+        &app,
+        &format!("/api/v1/datasets/v/validation/results?at={}", head - 1),
+    )
+    .await;
     assert_eq!(r["groups"][0]["count"], 1);
     // the next write validates the head and records it
     write(&app, "INSERT DATA { ex:c a ex:Person }").await;
-    let r = ok(&app, "/$/validation/v/results").await;
+    let r = ok(&app, "/api/v1/datasets/v/validation/results").await;
     assert_eq!(r["groups"][0]["count"], 3);
 }

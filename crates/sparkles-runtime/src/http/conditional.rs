@@ -32,7 +32,7 @@ pub enum Target {
 pub const SPARKLES_COMMIT_MESSAGE: &str = "sparkles-commit-message";
 
 /// The serializations a tag can name, `owl`, the tag of the ontology summary
-/// (`GET /$/ontology/{ds}`), and `owl-head`, the tag of its head (`view=head`), which an
+/// (`GET /api/v1/datasets/{ds}/ontology`), and `owl-head`, the tag of its head (`view=head`), which an
 /// edit of its axioms can name, and `owl-tree` and `owl-term`, the tags of the ontology
 /// browser's hierarchy and term reads.
 const FORMATS: [&str; 12] = [
