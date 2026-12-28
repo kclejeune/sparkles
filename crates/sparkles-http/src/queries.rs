@@ -464,11 +464,7 @@ pub(super) async fn run(
 ) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
     let mut params = Params::from_query(&uri);
-    // URI controls are not stored parameters. A form or JSON body can
-    // still supply a binding of the same name.
-    params
-        .0
-        .retain(|(name, _)| !matches!(name.as_str(), "branch" | "minCommit" | "minCommitWait"));
+    let uri_len = params.0.len();
     let mut json_body = None;
     if method == Method::POST && !body.is_empty() {
         match content_type(&headers).as_str() {
@@ -500,6 +496,18 @@ pub(super) async fn run(
         stored = queries.approved_metric(&name, p.viewer(&ds.name, owner.as_deref()))?;
     }
     let writes = stored.definition.kind == DefKind::Update;
+    // Only filter URI controls. Writes never wait for replication, so an
+    // update can bind either wait parameter by declaring it in this version.
+    params
+        .0
+        .extract_if(..uri_len, |(name, _)| match name.as_str() {
+            "branch" => true,
+            "minCommit" | "minCommitWait" => {
+                !writes || !stored.definition.parameters.contains_key(name)
+            }
+            _ => false,
+        })
+        .for_each(drop);
     let admissible = check_admitted(&headers, &name, &stored, admitted);
     if writes && method == Method::POST {
         // a request whose dry-run flag does not parse asked for no preview

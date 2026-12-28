@@ -885,6 +885,37 @@ async fn a_metric_with_volatile_facts_is_not_stored() {
 }
 
 #[tokio::test]
+async fn stored_updates_bind_declared_replication_parameters_from_the_uri() {
+    let s = server();
+    let def = json!({
+        "kind": "update",
+        "query": "INSERT { <urn:run> <urn:commit> ?minCommit ; <urn:wait> ?minCommitWait } WHERE {}",
+        "parameters": {
+            "minCommit": { "type": "integer", "default": 1 },
+            "minCommitWait": { "type": "integer", "default": 2 }
+        }
+    });
+    let r = put(&s.app, "record", def, &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let r = send(
+        &s.app,
+        Request::post(
+            "/api/v1/datasets/t/stored-queries/record/run?minCommit=999999&minCommitWait=0",
+        )
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.body);
+    assert!(
+        s.state.datasets()["t"]
+            .dataset
+            .ask("ASK { <urn:run> <urn:commit> 999999 ; <urn:wait> 0 }")
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn resolved_stored_runs_wait_on_reads_and_fence_updates() {
     let s = server();
     assert_eq!(
