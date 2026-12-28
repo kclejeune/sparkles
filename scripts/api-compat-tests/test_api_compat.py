@@ -1653,6 +1653,16 @@ class CliBaselineSeparation(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('unapproved 0.1.0 baseline', err)
 
+    def test_pinned_cli_keeps_variant_inputs_optional(self):
+        commands = api.core_cli()['command']['commands']
+        archive = commands['dataset']['commands']['archive']['commands']['import']
+        self.assertFalse(archive['flags']['--file']['required'])
+        self.assertTrue(archive['flags']['--to']['required'])
+        validators = commands['graph']['commands']['validate']['commands']
+        for kind, flags in [('shacl', ['--shapes']), ('shex', ['--schema', '--shapes', '-s'])]:
+            for flag in flags:
+                self.assertFalse(validators[kind]['flags'][flag]['required'])
+
     def test_live_cli_detects_removal_and_rejects_stale_exception(self):
         live = copy.deepcopy(api.core_cli())
         flags = live['command']['commands']['index']['commands']['vector']['commands']['create']['flags']
