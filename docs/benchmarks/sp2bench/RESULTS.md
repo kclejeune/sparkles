@@ -19,15 +19,17 @@ completing `q5a` within 600 s and finishes `q4` in 12.2 s (2.5× faster than the
 
 Times are mean ± σ in ms under the [reference setup](../reference/README.md#setup), where
 Fluree's plain TSV SELECT responses are not format-matched against standard SPARQL TSV and
-ASK requests use JSON. Paired reruns supply `q11` (Sparkles/QLever), `q12a` (Sparkles/Jena)
-and `q12b` (Sparkles/Oxigraph/Jena), while isolated recovery runs supply Sparkles `q4`/`q6`
-and peer cells affected by the earlier concurrent answer check. See
-[Run environment](#run-environment) for exact sample counts and records.
+ASK requests use JSON. Sparkles cells come from the quiet-`forge` `27b2cd3` refresh
+([record.json](runs/2026-12-28-forge-27b2cd3/record.json) and
+[q2.json](runs/2026-12-28-forge-27b2cd3/q2.json)). Peer columns retain the prior `forge`
+baselines, where paired reruns supplied QLever `q11`, Jena `q12a`/`q12b` and Oxigraph
+`q12b` and isolated recovery runs supplied peer cells affected by the earlier concurrent
+answer check. See [Run environment](#run-environment) for exact sample counts and records.
 
 | query | sparkles (ms) | jena-fuseki (ms) | qlever (ms) | fluree (ms) | oxigraph (ms) |
 |---|---:|---:|---:|---:|---:|
 | q1 | **3.4 ± 0.1** | 8.3 ± 0.8 | 9.9 ± 1.6 | 3.7 ± 0.2 | 29.6 ± 5.7 |
-| q2 | **339.7 ± 21.8** § | 35233.4 ± 1583.9 | 3232.6 ± 20.3 ‡ | 3235.6 ± 38.1 | 40256.7 ± 93.7 |
+| q2 | 339.7 ± 21.8 § | 35233.4 ± 1583.9 | 3232.6 ± 20.3 ‡ | 3235.6 ± 38.1 | 40256.7 ± 93.7 |
 | q3a | **28.8 ± 1.2** | 1281.1 ± 497.7 | 236.8 ± 8.2 | 2519.7 ± 26.2 | 2868.4 ± 35.4 |
 | q3b | **4.8 ± 0.5** | 515.3 ± 40.1 | 9.9 ± 0.9 | 2088.3 ± 41.3 | 2035.7 ± 15.5 |
 | q3c | **3.9 ± 0.1** | 472.2 ± 10.5 | 7.3 ± 0.7 | 2161.0 ± 46.9 | 2030.6 ± 15.0 |
@@ -45,7 +47,7 @@ and peer cells affected by the earlier concurrent answer check. See
 | q12c | **3.5 ± 0.1** | 6.7 ± 0.2 | 5.2 ± 1.5 | 3.8 ± 0.1 | 3.7 ± 0.1 |
 
 ‡ Equal values returned as different RDF terms.
-§ Timed across 10 clean HTTP runs in [q2.json](runs/2026-12-28-forge-27b2cd3/q2.json); the harness's streamed TSV answer check declined blank nodes (`unsupported-stream-tsv`), while `q4`, `q5a`, `q6`, `q8` and `q12b` passed the independent data oracle.
+§ Unranked: timed across 10 clean HTTP runs in [q2.json](runs/2026-12-28-forge-27b2cd3/q2.json), but the harness's streamed TSV fingerprint check declined blank nodes (`unsupported-stream-tsv`, leaving `answer: null` in `record.json`). Meanwhile `q4`, `q5a`, `q6`, `q8` and `q12b` passed the independent data oracle.
 
 ### Complete answers and remaining limits
 

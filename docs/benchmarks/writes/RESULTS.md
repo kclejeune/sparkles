@@ -278,12 +278,12 @@ Sixteen `star-join` readers run for 30 s via `oha` while one unpaced writer inse
 
 | Mixed load | sparkles | jena-fuseki | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| 1.05M: reads/s | **2357.5** | 80.6 | 522.9 | 36.5 | 15.7 |
+| 1.05M: reads/s | **2358.0** | 80.6 | 522.9 | 36.5 | 15.7 |
 | 1.05M: read p50 / p99 (ms) | **6.5 / 11.4** | 193.8 / 376.2 | 26.9 / 36.3 | 423.0 / 739.7 | 935.4 / 2027.4 |
 | 1.05M: writes/s | 278.0 | 15.2 | 97.1 | 249.2 | **1276.9** |
 | 1.05M: write p50 / p99 (ms) | 3.4 / 6.4 | 67.9 / 86.6 | 6.2 / 30.5 | 3.8 / 14.2 | **0.8 / 1.0** |
 | 1.05M: failed reads / writes | 0 / 0 | 0 / 0 | 30034 / 1046 | 0 / 0 | 0 / 0 |
-| 10.5M: reads/s | **222.6** | 5.7 | 74.7 | 3.4 | 0 |
+| 10.5M: reads/s | **223.1** | 5.7 | 74.7 | 3.4 | 0 |
 | 10.5M: read p50 / p99 (ms) | **70.5 / 118.2** | 2704.1 / 3588.4 | 212.1 / 257.6 | 4284.9 / 6931.1 | — |
 | 10.5M: writes/s | 146.9 | 18.1 | 47.5 | 237.8 | **565.1** |
 | 10.5M: write p50 / p99 (ms) | 6.5 / 14.1 | 67.3 / 87.7 | 10.7 / 133.6 | 3.8 / 16.8 | **1.6 / 3.9** |
@@ -291,7 +291,7 @@ Sixteen `star-join` readers run for 30 s via `oha` while one unpaced writer inse
 
 *Measured on Forge (`27b2cd3` Sparkles refresh beside retained peer baselines). Revisions and records appear in [Run environment](#run-environment).*
 
-At 1.05M, QLever recorded 30,034 failed reads and 1,046 failed writes. At 10.5M, no Oxigraph read completed within 30 s. Earlier Forge runs pinned requests to performance cores (on `atlas`, that placement gave 195–253 writes/s vs 279–367 with `--request-cpus all`). The server now spreads across all CPUs once concurrency exceeds one request per performance core, reaching 2,357.5 reads/s and 278.0 writes/s at 1.05M on Forge and 222.6 reads/s at 10.5M.
+At 1.05M, QLever recorded 30,034 failed reads and 1,046 failed writes. At 10.5M, no Oxigraph read completed within 30 s. Earlier Forge runs pinned requests to performance cores (on `atlas`, that placement gave 195–253 writes/s vs 279–367 with `--request-cpus all`). The server now spreads across all CPUs once concurrency exceeds one request per performance core, reaching 2,358.0 reads/s and 278.0 writes/s at 1.05M on Forge and 223.1 reads/s at 10.5M.
 
 ### Sustained mixed write run, 10.5M triples
 

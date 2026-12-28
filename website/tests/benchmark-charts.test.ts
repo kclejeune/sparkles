@@ -409,7 +409,7 @@ describe("benchmark-charts extraction", () => {
     const qlNpd = qlTab.charts.find((c) => c.id === "reas-ql-npd")!;
     assert.equal(qlNpd.bars.find((b) => b.label === "Sparkles QL")!.value, 1.72);
     assert.equal(qlNpd.bars.find((b) => b.label === "Ontop 5.5.0")!.value, 119.43);
-    assert.match(qlNpd.caption!, /68\.78× geomean/);
+    assert.match(qlNpd.caption!, /69\.91× geomean/);
 
     const incrTab = reasoningTabs.find((t) => t.label === "Incremental Updates")!;
     assert.ok(incrTab, "expected Incremental Updates tab on benchmarks/owl-rl-ql");
@@ -1086,7 +1086,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
         ["-Infinity", /non-finite/i],
         ["6.4.5", /invalid plain-decimal/i],
       ] as const) {
-        fs.writeFileSync(sp2bPath, origSp2b.replace("**339.7 ± 21.8**", bad));
+        fs.writeFileSync(sp2bPath, origSp2b.replace("339.7 ± 21.8 §", bad));
         invalidateBenchmarkCharts();
         assert.throws(() => getBenchmarkCharts("benchmarks/sp2bench", tmpDocs), pattern);
       }

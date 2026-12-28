@@ -95,9 +95,11 @@ See [Run environment](#run-environment) for revisions and records.
   leaving both queries unranked because RDF 1.1 distinguishes lexical forms.
 - ‡ Oxigraph's `top-linked` answer check timed out at 300 s, leaving its timing unverified
   and unranked.
-- ¶ Sparkles and QLever `births-by-decade` come from the
-  [paired decimal-arithmetic run](#decimal-arithmetic-and-inline-dates) (80 matching groups,
-  Sparkles p95 25.6 ms due to one slow pass).
+- ¶ Sparkles cells in the 50M tables come from the quiet-`forge` `27b2cd3` refresh
+  ([50m-record.json](runs/2026-12-28-forge-27b2cd3/50m-record.json)); QLever's
+  `births-by-decade` cell comes from the earlier
+  [paired decimal-arithmetic run](#decimal-arithmetic-and-inline-dates) (80 matching groups)
+  and other peer cells retain the prior `forge` baselines.
 - § `export-1m` checks row counts only (1M rows) and is unranked.
 
 Throughput (16 `curl` workers, 64 requests, median of three batches) and single-pass load

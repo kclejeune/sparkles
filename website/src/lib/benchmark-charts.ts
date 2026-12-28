@@ -1266,9 +1266,9 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
 
   const sp2bTables = readDocTables(docsDir, "benchmarks/sp2bench/RESULTS.md");
   const sp2bTable = requireTable(sp2bTables, (t) => /SP²Bench on Forge/i.test(t.heading), "Overview SP2Bench");
-  const sp2bQ2Bars = engineBarsFromRow(
+  const sp2bQ5bBars = engineBarsFromRow(
     sp2bTable,
-    requireRow(sp2bTable, (r) => r[0] === "q2", "Overview SP2Bench q2"),
+    requireRow(sp2bTable, (r) => r[0] === "q5b", "Overview SP2Bench q5b"),
     FIVE_ENGINES,
     parsePositivePlainDecimal,
     fmtMs,
@@ -1395,14 +1395,14 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             methodHref: "/benchmarks/bsbm/#workload-method",
           },
           {
-            id: "overview-sp2b-q2",
-            title: "SP²Bench q2 · 10M triples",
-            subtitle: "Lower is better · log scale · large OPTIONAL join",
+            id: "overview-sp2b-q5b",
+            title: "SP²Bench q5b · 10M triples",
+            subtitle: "Lower is better · log scale · co-author join",
             direction: "lower",
             scale: "log",
-            headline: sp2bQ2Bars.find((b) => b.highlight)!.display,
-            badge: peerBadge(sp2bQ2Bars, "lower", { includeSecond: true }),
-            bars: sp2bQ2Bars,
+            headline: sp2bQ5bBars.find((b) => b.highlight)!.display,
+            badge: peerBadge(sp2bQ5bBars, "lower", { includeSecond: true }),
+            bars: sp2bQ5bBars,
             href: "/benchmarks/sp2bench/",
             hrefLabel: "SP²Bench report",
             methodHref: "/benchmarks/sp2bench/#workload-method",
@@ -2099,12 +2099,18 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
     title: string,
     desc: string,
     isCaution = false,
+    unranked = false,
   ): BenchmarkChart => {
     const row = requireRow(table, (r) => r[0] === q, `sp2b ${q}`);
-    const bars = engineBarsFromRow(table, row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
-    const sp = bars.find((b) => b.highlight)!;
+    const rawBars = engineBarsFromRow(table, row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
+    const sp = rawBars.find((b) => b.highlight)!;
+    const bars = unranked
+      ? rawBars.map((b) => (b.highlight ? { ...b, highlight: false, note: "unranked" } : b))
+      : rawBars;
     const scale = autoScale(bars);
-    const badge = peerBadge(bars, "lower") ?? "Only engine completing";
+    const badge = unranked
+      ? "Unranked · answer check skipped"
+      : (peerBadge(bars, "lower") ?? "Only engine completing");
     return {
       id,
       title,
@@ -2113,7 +2119,13 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
       scale,
       headline: sp.display,
       badge,
-      ...(isCaution ? { badgeTone: "caution" as const } : {}),
+      ...(unranked ? { badgeTone: "neutral" as const } : isCaution ? { badgeTone: "caution" as const } : {}),
+      ...(unranked
+        ? {
+            caption:
+              "Sparkles timed across 10 clean runs, but the streamed TSV fingerprint check declined blank nodes (unsupported-stream-tsv), leaving q2 unranked.",
+          }
+        : {}),
       bars,
     };
   };
@@ -2126,14 +2138,14 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
       {
         label: "Hard & Large Queries (8)",
         charts: [
-          makeQ(forgeTable, "sp2b-q2", "q2", "q2 · large OPTIONAL join", "full TSV response"),
+          makeQ(forgeTable, "sp2b-q2", "q2", "q2 · large OPTIONAL join (unranked)", "full TSV response · answer check skipped", false, true),
           makeQ(forgeTable, "sp2b-q4", "q4", "q4 · 41M-row self-join (1.82 GiB TSV)", "4 GiB response cap · peers timeout/error"),
           makeQ(forgeTable, "sp2b-q5a", "q5a", "q5a · co-author string filter", "385k rows · all 4 peers timeout"),
           makeQ(forgeTable, "sp2b-q5b", "q5b", "q5b · co-author join", "full TSV response"),
           makeQ(forgeTable, "sp2b-q6", "q6", "q6 · negation via OPTIONAL+!BOUND", "906k rows · QLever wrong answer"),
           makeQ(forgeTable, "sp2b-q7", "q7", "q7 · double negation", "Fuseki & Oxigraph timeout"),
           makeQ(forgeTable, "sp2b-q9", "q9", "q9 · schema-free UNION", "full TSV response"),
-          makeQ(forgeTable, "sp2b-q11", "q11", "q11 · ordered slice with OFFSET", "paired QLever recheck"),
+          makeQ(forgeTable, "sp2b-q11", "q11", "q11 · ordered slice with OFFSET", "full TSV response"),
         ],
       },
       {
@@ -2145,8 +2157,8 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
           makeQ(forgeTable, "sp2b-q3c", "q3c", "q3c · articles with isbn", "empty-result filter"),
           makeQ(forgeTable, "sp2b-q8", "q8", "q8 · Erdos-style co-author UNION", "QLever exceeds 8 GiB budget"),
           makeQ(forgeTable, "sp2b-q10", "q10", "q10 · Paul Erdos mentions", "reverse subject/object lookup"),
-          makeQ(forgeTable, "sp2b-q12a", "q12a", "q12a · ASK article & proceedings author names (paired)", "JSON ASK response"),
-          makeQ(forgeTable, "sp2b-q12b", "q12b", "q12b · ASK Erdős coauthor graph (tie)", "within 10% of Oxigraph", true),
+          makeQ(forgeTable, "sp2b-q12a", "q12a", "q12a · ASK article & proceedings author names", "JSON ASK response"),
+          makeQ(forgeTable, "sp2b-q12b", "q12b", "q12b · ASK Erdős coauthor graph", "Oxigraph leads (3.7 vs 4.3 ms)", true),
           makeQ(forgeTable, "sp2b-q12c", "q12c", "q12c · ASK specific person", "JSON ASK response"),
         ],
       },
@@ -2336,8 +2348,8 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
           makeFullQ(fullCold, "dbp-full-cold-class-counts", "class-counts", "class-counts cold latency", "Lower is better · post-eviction cold start"),
           makeFullQ(fullCold, "dbp-full-cold-abstract", "abstract-contains", "abstract-contains cold latency", "Lower is better · post-eviction cold start"),
           makeFullQ(fullCold, "dbp-full-cold-export-1m", "export-1m", "export-1m cold latency", "Lower is better · 1M-row cold export"),
-          makeFullQ(fullCold, "dbp-full-cold-outlink2", "outlink-classes-2", "outlink-classes-2 cold (tradeoff)", "Lower is better · QLever leads cold by 1.3×", true),
-          makeFullQ(fullCold, "dbp-full-cold-people", "people-no-birthdate", "people-no-birthdate cold (tie)", "Lower is better · within 10% of QLever"),
+          makeFullQ(fullCold, "dbp-full-cold-outlink2", "outlink-classes-2", "outlink-classes-2 cold latency", "Lower is better · post-eviction cold start"),
+          makeFullQ(fullCold, "dbp-full-cold-people", "people-no-birthdate", "people-no-birthdate cold latency", "Lower is better · post-eviction cold start"),
         ],
       },
       {
@@ -2911,9 +2923,9 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
       {
         label: "OWL 2 QL vs Ontop",
         charts: [
-          makeQl("reas-ql-lubm", /^LUBM$/i, "LUBM · 14/14 agreeing queries", "33.17× geomean · 14/14 exact bag match"),
-          makeQl("reas-ql-npd", /^NPD/i, "NPD · 26 exact bag-match queries", "68.78× geomean · 26/31 exact bag agreement in npd.ql-record.json"),
-          makeQl("reas-ql-o2b1", /^OWL2Bench\(1\)/i, "OWL2Bench(1) · 9 agreeing queries (excl. q20)", "31.39× geomean · q20 excluded (known extra reflexive rows)"),
+          makeQl("reas-ql-lubm", /^LUBM$/i, "LUBM · 14/14 agreeing queries", "33.44× geomean · 14/14 exact bag match"),
+          makeQl("reas-ql-npd", /^NPD/i, "NPD · 26 exact bag-match queries", "69.91× geomean · 26/31 exact bag agreement in npd.ql-record.json"),
+          makeQl("reas-ql-o2b1", /^OWL2Bench\(1\)/i, "OWL2Bench(1) · 9 agreeing queries (excl. q20)", "39.21× geomean · q20 excluded (known extra reflexive rows)"),
           makeQl("reas-ql-o2b5", /^OWL2Bench\(5\)/i, "OWL2Bench(5) · 9 agreeing queries (excl. q20)", "20.16× geomean · q20 excluded (known extra reflexive rows)"),
           makeQlMedian("reas-ql-lubm-med", /^LUBM$/i, "LUBM · median query latency", "14/14 exact bag match"),
           makeQlMedian("reas-ql-npd-med", /^NPD/i, "NPD · median query latency", "26 exact bag-match queries"),
@@ -4414,7 +4426,7 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: "All nine spatial queries are Sparkles-only means ± σ with identical coordinate-normalized answers; R-tree builds in 0.54 s (13.8 MiB).",
+    footnote: "All nine spatial queries are Sparkles-only means ± σ on quiet forge with identical coordinate-normalized answers; load takes 0.62 s and the R-tree builds in 1.21 s (0.9 MiB in-memory geometry state, 86.3 MiB mapped files).",
   };
 }
 

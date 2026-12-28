@@ -21,15 +21,16 @@ only the queries with exact bag agreement in each suite.
 
 | Suite | Exact bag agreement | Queries timed | Sparkles total (s) | Ontop total (s) | Sparkles median (ms) | Ontop median (ms) | Geomean speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| LUBM | 14 / 14 | 14 | **0.90** | 30.17 | **64.4** | 2,119.0 | 33.17× |
-| NPD (exact bag match) | 26 / 31 | 26 | **1.72** | 119.43 | **64.2** | 4,598.6 | **68.78×** |
-| OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | **0.58** | 22.73 | **64.4** | 2,519.9 | 31.39× |
+| LUBM | 14 / 14 | 14 | **0.90** | 30.17 | **64.4** | 2,119.0 | 33.44× |
+| NPD (exact bag match) | 26 / 31 | 26 | **1.72** | 119.43 | **64.2** | 4,598.6 | **69.91×** |
+| OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | **0.58** | 22.73 | **64.4** | 2,519.9 | 39.21× |
 | OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | **1.03** | 20.98 | **114.6** | 2,268.8 | 20.16× |
 
-On NPD, `npd.ql-record.json` establishes exact bag agreement on 26 of 31 queries with a 68.78×
-geomean speedup. Four additional queries (`q15`, `q17`, `q18` and `q19`) return identical
-row counts (892, 36, 76 and 7) with different result bags in the record,
-and `q12` returns 70 rows in Sparkles (64.9 ms) versus 69,664 rows in Ontop 5.5.0 (47.53 s).
+On NPD, `npd.ql-record.json` establishes exact bag agreement on 26 of 31 queries with a 69.91×
+geomean speedup against the retained Ontop 5.5.0 baseline. Four additional queries (`q15`,
+`q17`, `q18` and `q19`) return identical row counts (892, 36, 76 and 7) with different result
+bags in the record, and `q12` returns 70 rows in Sparkles (64.9 ms) versus 69,664 rows in
+Ontop 5.5.0 (47.46 s).
 On OWL2Bench `q20`, Sparkles QL rewriting returns extra reflexive self-pairs under
 `hasSameHomeTownWith` (6,490 vs 2,825 rows at one university and 41,079 vs 17,904 rows at
 five universities), so `q20` is excluded from both OWL2Bench geomeans. Sparkles also passes
