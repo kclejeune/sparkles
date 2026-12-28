@@ -67,7 +67,7 @@ impl<'a> Selectors<'a> {
                 "give either --loc PATH or --server URL --dataset NAME",
             )
         })?;
-        let dataset = qualified_dataset(self.remote_dataset()?, branch, "update")?;
+        let dataset = remote_dataset(self.dataset, branch, "update")?;
         remote_target(&server, dataset, self.insecure_http)
     }
 
@@ -96,7 +96,7 @@ impl<'a> Selectors<'a> {
         }
 
         if let Some(server) = self.server_with("query", ambient)? {
-            let dataset = qualified_dataset(self.remote_dataset()?, branch, "query")?;
+            let dataset = remote_dataset(self.dataset, branch, "query")?;
             return remote_target(&server, dataset, self.insecure_http);
         }
         if live {
@@ -140,11 +140,31 @@ impl<'a> Selectors<'a> {
             })
             .transpose()
     }
+}
 
-    fn remote_dataset(&self) -> Result<&'a str> {
-        self.dataset
-            .context("--dataset NAME is required with --server")
-    }
+/// Called only after selecting remote dataset mode. Local and endpoint requests
+/// never read the ambient dataset, even with a configured server.
+pub(crate) fn remote_dataset(
+    dataset: Option<&str>,
+    branch: Option<&str>,
+    command: &str,
+) -> Result<String> {
+    let ambient;
+    let dataset = match dataset {
+        Some(name) => name,
+        None => {
+            ambient = std::env::var("SPARKLES_DATASET").map_err(|error| match error {
+                std::env::VarError::NotPresent => {
+                    anyhow::anyhow!("--dataset NAME is required with --server")
+                }
+                std::env::VarError::NotUnicode(_) => {
+                    anyhow::anyhow!("SPARKLES_DATASET must be valid UTF-8")
+                }
+            })?;
+            &ambient
+        }
+    };
+    qualified_dataset(dataset, branch, command)
 }
 
 fn memory_query<'a>(data: &'a [PathBuf], branch: Option<&str>) -> Result<Target<QueryLocal<'a>>> {
@@ -498,11 +518,11 @@ impl ReadTarget {
             .server
             .or_else(|| std::env::var("SPARKLES_SERVER").ok())
             .context("provide --store or --server with --dataset")?;
-        let name = self
-            .dataset
-            .or_else(|| std::env::var("SPARKLES_DATASET").ok())
-            .context("--dataset is required with --server")?;
-        let dataset = qualified_dataset(&name, super::commands::branch::branch(), command)?;
+        let dataset = remote_dataset(
+            self.dataset.as_deref(),
+            super::commands::branch::explicit_branch(),
+            command,
+        )?;
         remote_target(&server, dataset, self.insecure_http)
     }
 }

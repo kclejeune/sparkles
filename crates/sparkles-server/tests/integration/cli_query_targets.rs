@@ -593,3 +593,51 @@ fn live_query_refuses_options_only_used_by_normal_queries() {
     }
     assert!(server.finish().is_empty());
 }
+
+#[cfg(feature = "auth")]
+#[test]
+fn dataset_default_applies_only_to_remote_dataset_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = HttpProbe::new(Some(("200 OK", r#"{"boolean":false}"#)));
+    let invoke = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sparkles"))
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("RUST_LOG", "off")
+            .env("NO_PROXY", "*")
+            .env_remove("SPARKLES_TOKEN")
+            .env("SPARKLES_SERVER", &probe.url)
+            .env("SPARKLES_DATASET", "ambient")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_ask(&invoke(&["query", "--results", "json", ASK]), false);
+    assert_ask(
+        &invoke(&["query", "--dataset", "explicit", "--results", "json", ASK]),
+        false,
+    );
+    expect(
+        &invoke(&[
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+        ]),
+        0,
+    );
+    assert_ask(
+        &invoke(&["query", "--loc", "db", "--results", "json", ASK]),
+        true,
+    );
+    let requests = probe.finish();
+    assert_eq!(requests.len(), 2);
+    for (request, name) in requests.iter().zip(["ambient", "explicit"]) {
+        assert!(
+            request
+                .line
+                .starts_with(&format!("POST /api/v1/datasets/{name}/sparql "))
+        );
+    }
+}

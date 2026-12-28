@@ -266,9 +266,8 @@ pub(crate) fn remote_dataset(
     if server.is_none() {
         bail!("give --loc (a local database) or --server URL --dataset NAME");
     }
-    let ds = dataset.context("--dataset NAME is required with --server")?;
-    super::target::exit_on_usage(super::target::qualified_dataset(
-        ds,
+    super::target::exit_on_usage(super::target::remote_dataset(
+        dataset,
         branch::explicit_branch(),
         command,
     ))

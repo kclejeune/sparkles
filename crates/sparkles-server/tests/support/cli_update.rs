@@ -13,6 +13,7 @@ pub fn run(dir: &Path, ambient: Option<&str>, args: &[&str]) -> Output {
         .env("RUST_LOG", "off")
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
+        .env_remove("SPARKLES_DATASET")
         .env_remove("SPARKLES_SERVER")
         .env_remove("SPARKLES_TOKEN")
         .env_remove("RUST_BACKTRACE")
