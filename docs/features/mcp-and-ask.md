@@ -12,18 +12,18 @@ To inspect grounded answers and cited steps in the browser, start a server and o
 
 ### Transports and tool profiles
 
-Sparkles serves MCP over stdio for local clients and over Streamable HTTP at `/$/mcp` when running `sparkles serve --mcp`.
+Sparkles serves MCP over stdio for local clients and over Streamable HTTP at `/mcp` when running `sparkles serve --mcp`.
 
 ```http
-POST /$/mcp
-GET  /$/mcp
+POST /mcp
+GET  /mcp
 ```
 
 Launch a read-only stdio MCP server against a local dataset, or expose MCP on a running HTTP server with OAuth 2.1 sign-in using an auth file that defines an `[oidc]` provider:
 
 ```sh
-sparkles mcp --loc ./catalog --profile explore
-sparkles serve --loc catalog=./catalog --auth-config ./auth.toml \
+sparkles ai mcp --store ./catalog --profile explore
+sparkles serve --mount catalog=./catalog --auth-config ./auth.toml \
   --mcp --mcp-profile explore --mcp-require-auth
 ```
 
@@ -44,23 +44,23 @@ Setting `agents.<name>.sparqlUpdates` to `"review"` in `memory.json` redirects `
 Ask pins one dataset snapshot, gathers bounded schema context and entity links visible to the caller, drafts SPARQL through a configured model provider, executes the query, and repairs empty or failing queries before returning an answer with row citations.
 
 ```http
-POST /{ds}/ask
-GET  /$/settings/{ds}/assistant
-PUT  /$/settings/{ds}/assistant
+POST /api/v1/datasets/{ds}/ai/asks
+GET  /api/v1/datasets/{ds}/settings/assistant
+PUT  /api/v1/datasets/{ds}/settings/assistant
 ```
 
 Ask a plain-language question against a running dataset over HTTP:
 
 ```sh
-curl -X POST http://localhost:3030/catalog/ask \
+curl -X POST http://localhost:3030/api/v1/datasets/catalog/ai/asks \
   -H 'Content-Type: application/json' \
   -d '{"question":"Which services depend on the primary billing database?"}'
 ```
 
-For quick terminal lookups against a local store, run `sparkles ask` directly:
+For quick terminal lookups against a local store, run `sparkles ai ask` directly:
 
 ```sh
-sparkles ask --loc ./catalog catalog "Which services depend on the primary billing database?"
+sparkles ai ask --store ./catalog "Which services depend on the primary billing database?"
 ```
 
 ![Ask answer view showing cited rows, generated SPARQL, and follow-up controls](../images/ask-answer.png)
@@ -75,14 +75,14 @@ In `/ui/ask`, active pages attach their current resource or query as context chi
 
 ## Model providers
 
-Ask, document extraction, and GraphRAG community summaries read ordered provider roles configured through `/$/server/settings/models` or `--model-config`. `GET /$/models` is read-only and lists the effective providers and roles.
+Ask, document extraction, and GraphRAG community summaries read ordered provider roles configured through `/api/v1/server/settings/models` or `--model-config`. `GET /api/v1/server/models` is read-only and lists the effective providers and roles.
 
 ```http
-GET /$/models
-PUT /$/server/settings/models
+GET /api/v1/server/models
+PUT /api/v1/server/settings/models
 ```
 
-Sparkles supports local Ollama instances alongside OpenAI-compatible and Anthropic endpoints using sealed named secrets. Per-dataset assistant settings at `/$/settings/{ds}/assistant` control whether query rows may leave the server, set per-request budgets and deadlines, and govern history retention.
+Sparkles supports local Ollama instances alongside OpenAI-compatible and Anthropic endpoints using sealed named secrets. Per-dataset assistant settings at `/api/v1/datasets/{ds}/settings/assistant` control whether query rows may leave the server, set per-request budgets and deadlines, and govern history retention.
 
 ![Models settings screen configuring provider endpoints, roles, and API key status](../images/models-settings.png)
 
@@ -91,6 +91,6 @@ Sparkles supports local Ollama instances alongside OpenAI-compatible and Anthrop
 - **Model requirement:** Ask requires a configured model provider; [Agent memory](agent-memory-and-graphrag.md) works without any model or API key.
 - **Semantic ambiguity:** verified SPARQL guarantees valid execution against the graph, though ambiguous phrasing or homonyms can still produce a misread query.
 - **Restricted Ask history:** reading saved Ask answers backed by GraphRAG reports or restricted policy views requires unrestricted read access when the backing projection cannot be verified.
-- **CLI cold context:** standalone `sparkles ask` runs rebuild schema grounding context on each invocation; persistent servers reuse cached dataset statistics.
+- **CLI cold context:** standalone `sparkles ai ask` runs rebuild schema grounding context on each invocation; persistent servers reuse cached dataset statistics.
 
 For exact MCP tool profiles, request payloads, and model config schemas, see [HTTP and protocol API](../reference/http-api.md) and [Config, flags, and environment](../reference/configuration.md). For cited agent memory and document ingestion, see [Agent memory, GraphRAG, and ingestion](agent-memory-and-graphrag.md).

@@ -11,19 +11,19 @@ Registration adds catalog records, and loading replaces `urn:example:dcat`,
 Register the records and check the plan before loading.
 
 ```sh
-sparkles source add --server "$SPARKLES_SERVER" skos.json
-sparkles source add --server "$SPARKLES_SERVER" prov.json
-sparkles source add --server "$SPARKLES_SERVER" dcat.json
-sparkles source add --server "$SPARKLES_SERVER" w3c-vocabularies.json
-sparkles source recipe --server "$SPARKLES_SERVER" w3c-vocabularies 1 > w3c-recipe.json
-sparkles source plan --server "$SPARKLES_SERVER" w3c-recipe.json
+sparkles dataset catalog add --server "$SPARKLES_SERVER" skos.json
+sparkles dataset catalog add --server "$SPARKLES_SERVER" prov.json
+sparkles dataset catalog add --server "$SPARKLES_SERVER" dcat.json
+sparkles dataset catalog add --server "$SPARKLES_SERVER" w3c-vocabularies.json
+sparkles dataset catalog recipe --server "$SPARKLES_SERVER" w3c-vocabularies 1 > w3c-recipe.json
+sparkles dataset catalog plan --server "$SPARKLES_SERVER" w3c-recipe.json
 ```
 
 If the plan names those three graphs, load the recipe and verify that each graph
 has triples.
 
 ```sh
-sparkles source load --server "$SPARKLES_SERVER" example-dataset w3c-recipe.json
+sparkles dataset catalog load --server "$SPARKLES_SERVER" --dataset example-dataset w3c-recipe.json
 sparkles query --server "$SPARKLES_SERVER" --dataset example-dataset \
   'SELECT ?g (COUNT(*) AS ?n) WHERE {
     VALUES ?g { <urn:example:dcat> <urn:example:prov> <urn:example:skos> }
@@ -34,7 +34,7 @@ sparkles query --server "$SPARKLES_SERVER" --dataset example-dataset \
 To install a vocabulary's named graph and namespaces directly, register its record and run:
 
 ```sh
-sparkles source bundle example-dataset skos 2009
+sparkles dataset catalog bundle --dataset example-dataset skos 2009
 ```
 
 The files [qudt.json](qudt.json) and [schema.json](schema.json) register QUDT and Schema.org releases.

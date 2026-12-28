@@ -14,10 +14,10 @@ Each dataset maintains a monotonic commit sequence (`1, 2, 3, ...`) with timesta
 
 ```http
 POST /{dataset}/update
-POST /$/snapshots/{dataset}
+POST /api/v1/datasets/{dataset}/snapshots
 GET  /{dataset}/sparql?at=snapshot:{name}
-GET  /$/commits/{dataset}
-PUT  /$/history/{dataset}
+GET  /api/v1/datasets/{dataset}/commits
+PUT  /api/v1/datasets/{dataset}/settings/retention
 ```
 
 Named snapshots pin a commit so background compaction keeps the data needed to reconstruct it. Write an initial book, pin commit 1 as `v1`, write a second book, and query `snapshot:v1` on a running server:
@@ -27,7 +27,7 @@ curl -X POST http://localhost:3030/catalog/update \
   -H 'content-type: application/sparql-update' \
   -d 'INSERT DATA { <urn:book:1> <urn:title> "Dune" }'
 
-curl -X POST http://localhost:3030/$/snapshots/catalog \
+curl -X POST http://localhost:3030/api/v1/datasets/catalog/snapshots \
   -H 'content-type: application/json' -d '{"name":"v1"}'
 
 curl -X POST http://localhost:3030/catalog/update \
@@ -55,7 +55,7 @@ Queries, explains, Graph Store reads, SHACL validation, stats, and schema discov
 History requires no extra work on the write path: Sparkles reconstructs past states from retained base generations and WAL replay. Configure a rolling retention window and disk cap per dataset, or materialize a frequently queried snapshot as its own base generation:
 
 ```sh
-curl -X PUT http://localhost:3030/$/history/catalog \
+curl -X PUT http://localhost:3030/api/v1/datasets/catalog/settings/retention \
   -H 'content-type: application/json' \
   -d '{"keepAge":"7d","maxBytes":21474836480}'
 ```
@@ -82,27 +82,27 @@ flowchart TD
 Target a branch over HTTP using the path suffix (`/{dataset}@{branch}/...`) or the `branch` query parameter. Responses from non-main branches return `Sparkles-Branch` and `Sparkles-Branch-Id` headers.
 
 ```http
-POST  /$/branches/{dataset}
-PATCH /$/branches/{dataset}/{name}
-GET   /$/merge/{dataset}?source={src}&target={dst}
-POST  /$/merge/{dataset}
-POST  /$/revert/{dataset}
-POST  /$/cherry-pick/{dataset}
+POST  /api/v1/datasets/{dataset}/branches
+PATCH /api/v1/datasets/{dataset}/branches/{name}
+POST  /api/v1/datasets/{dataset}/merge
+POST  /api/v1/datasets/{dataset}/revert
+POST  /api/v1/datasets/{dataset}/cherry-pick
 ```
 
-Fork `staging`, edit a title without modifying `main`, preview the merge, and publish it:
+Fork `staging`, edit a title without modifying `main`, preview the merge with `dryRun: true`, and publish it:
 
 ```sh
-curl -X POST http://localhost:3030/$/branches/catalog \
+curl -X POST http://localhost:3030/api/v1/datasets/catalog/branches \
   -H 'content-type: application/json' -d '{"name":"staging"}'
 
 curl -X POST http://localhost:3030/catalog@staging/update \
   -H 'content-type: application/sparql-update' \
   -d 'DELETE DATA { <urn:book:1> <urn:title> "Dune" }; INSERT DATA { <urn:book:1> <urn:title> "Dune (1965)" }'
 
-curl 'http://localhost:3030/$/merge/catalog?source=staging&target=main'
+curl -X POST http://localhost:3030/api/v1/datasets/catalog/merge \
+  -H 'content-type: application/json' -d '{"source":"staging","target":"main","dryRun":true}'
 
-curl -X POST http://localhost:3030/$/merge/catalog \
+curl -X POST http://localhost:3030/api/v1/datasets/catalog/merge \
   -H 'content-type: application/json' -d '{"source":"staging","target":"main"}'
 ```
 
@@ -125,13 +125,13 @@ Protect `main` by sending `{"protected":true}` to the branch settings route so w
 ## Diffs, patches, and sync
 
 ```http
-GET  /{dataset}/diff?from=snapshot:v1&to=head
-GET  /{dataset}/history?subject={iri}
-GET  /{dataset}/changes
-POST /{dataset}/sparql/diff
+GET  /api/v1/datasets/{dataset}/diff?from=snapshot:v1&to=head
+GET  /api/v1/datasets/{dataset}/changes?subject={iri}
+GET  /api/v1/datasets/{dataset}/change-feed
+POST /api/v1/datasets/{dataset}/sparql/diff
 POST /{dataset}/patch
-GET  /$/export/{dataset}?at=snapshot:{name}
-POST /$/git-sync/{dataset}/remotes/{remote}/sync
+GET  /api/v1/datasets/{dataset}/archive?at=snapshot:{name}
+POST /api/v1/datasets/{dataset}/git-sync/remotes/{remote}/sync
 ```
 
 ### Diffs, history queries, and change feeds
@@ -147,11 +147,11 @@ Apply text or binary RDF Thrift patches atomically through the patch route, hono
 To copy a pinned snapshot between hosts without syncing raw server directories, download a self-contained `.spkx` archive from the export route (or export offline) and clone from it:
 
 ```sh
-sparkles export --loc ./catalog --at snapshot:v1 -o catalog-v1.spkx
-sparkles clone --from-archive catalog-v1.spkx --to ./sandbox
+sparkles dataset archive export --store ./catalog --at snapshot:v1 --output catalog-v1.spkx
+sparkles dataset archive import --input catalog-v1.spkx --to ./sandbox
 ```
 
-For Git-backed review pipelines, `sparkles git export` serializes snapshots into deterministic per-graph Turtle or N-Quads files with dataset-wide RDFC-1.0 canonical blank nodes, and `sparkles git import` (or server Git sync webhooks) imports Git refs onto `git/<remote>/<ref>` tracking branches. Map each dataset to its own repository root with `--git-sync-dataset-root` for tenant isolation, because a shared root exposes every repository beneath it to all datasets.
+For Git-backed review pipelines, `branch git export` serializes snapshots into deterministic per-graph Turtle or N-Quads files with dataset-wide RDFC-1.0 canonical blank nodes, and `branch git import` (or server Git sync webhooks) imports Git refs onto `git/<remote>/<ref>` tracking branches. Map each dataset to its own repository root with `--git-sync-dataset-root` for tenant isolation, because a shared root exposes every repository beneath it to all datasets.
 
 ## Tradeoffs and limits
 

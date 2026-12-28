@@ -22,18 +22,18 @@ flowchart TD
 Manage named views, rebuild suspended circuits, inspect view-graph marks, and open live subscriptions through the server API:
 
 ```http
-GET|PUT|DELETE /$/views/{dataset}/{name}
-POST           /$/views/{dataset}/{name}/rebuild
-GET            /$/view-graphs/{dataset}
-POST           /$/view-graphs/{dataset}/declassify
-GET            /{dataset}/live
-GET            /{dataset}/live/ws
+GET|PUT|DELETE /api/v1/datasets/{dataset}/views/{name}
+POST           /api/v1/datasets/{dataset}/views/{name}/rebuild
+GET            /api/v1/datasets/{dataset}/view-graphs
+POST           /api/v1/datasets/{dataset}/view-graphs/declassify
+GET            /api/v1/datasets/{dataset}/live
+GET            /api/v1/datasets/{dataset}/live/ws
 ```
 
 Define a materialized view over a running dataset:
 
 ```sh
-curl -X PUT http://localhost:3030/$/views/org/active-teams \
+curl -X PUT http://localhost:3030/api/v1/datasets/org/views/active-teams \
   -H 'content-type: application/json' \
   -d '{"query":"SELECT ?team ?lead WHERE { ?team <urn:lead> ?lead }","branches":["main"]}'
 ```

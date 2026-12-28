@@ -44,10 +44,10 @@ ORDER BY ?service
 Before applying a patch batch on a live server, pin a pre-patch snapshot, stage changes on a branch, and preview conflicts or diffs over HTTP:
 
 ```http
-POST /$/snapshots/{ds}
-POST /$/branches/{ds}
-GET  /$/merge/{ds}?source=patch-1042&target=main
-GET  /{ds}/diff?from=snapshot:pre-patch&to=head
+POST /api/v1/datasets/{ds}/snapshots
+POST /api/v1/datasets/{ds}/branches
+POST /api/v1/datasets/{ds}/merge
+GET  /api/v1/datasets/{ds}/diff?from=snapshot:pre-patch&to=head
 ```
 
 In the browser, `/ui/datasets/{name}/merge` groups conflicting changes by subject so reviewers inspect per-triple choices before committing.

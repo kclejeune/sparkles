@@ -4,7 +4,7 @@ description: Methodology for ontology entity search benchmarks measuring typeahe
 
 # Ontology entity search
 
-This Sparkles-only suite measures `GET /$/ontology/{ds}/search` typeahead queries (exact and typo-tolerant), initial index builds, and incremental commit updates on ChEBI lite 256 and Gene Ontology 2026-07-26. See [Text, vector, entity, and spatial search](../../features/search-and-spatial.md) and the [ontology workbench spec](../../specs/U12-ontology-workbench/SPEC.md#ontology-browser-search) for search behavior and limits.
+This Sparkles-only suite measures `GET /api/v1/datasets/{ds}/ontology/search` typeahead queries (exact and typo-tolerant), initial index builds, and incremental commit updates on ChEBI lite 256 and Gene Ontology 2026-07-26. See [Text, vector, entity, and spatial search](../../features/search-and-spatial.md) and the [ontology workbench spec](../../specs/U12-ontology-workbench/SPEC.md#ontology-browser-search) for search behavior and limits.
 
 On quiet Atlas, median typeahead latency stays near 1 ms (0.99 ms on GO and 1.07 ms on ChEBI lite) across seeded prefix and typo buckets, including JSON serialization. No peer search or ontology-browser engine is ranked in this suite, and timings exclude HTTP transport overhead.
 

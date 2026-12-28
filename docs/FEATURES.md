@@ -56,7 +56,7 @@ modes, see [Limits and tradeoffs](reference/limits.md).
 | MCP server and grounded Ask | Stdio and Streamable HTTP MCP profiles with OAuth 2.1, plain-language Ask with verified SPARQL citations, and approval queues. | [MCP server and grounded Ask](features/mcp-and-ask.md) |
 | Agent memory, GraphRAG, and ingestion | Cited PROV-O RDF 1.2 memory without an LLM, valid-time claims, Markdown/Office/PDF ingestion, durable jobs, and community reports. | [Agent memory, GraphRAG, and ingestion](features/agent-memory-and-graphrag.md) |
 | CLI, formatting, and linting | Single-binary local and remote tools, Jena-compatible file utilities, `.sparklesfmt.toml` formatter, and semantic linter with auto-fixes. | [CLI, formatting, and linting](features/cli-and-formatting.md) |
-| Editor integration and LSP | Stdio language server (`sparkles lsp`) providing diagnostics, formatting, quick fixes, and live schema completions. | [Editor integration and LSP](features/editor-integration.md) |
+| Editor integration and LSP | Stdio language server (`sparkles tools lsp`) providing diagnostics, formatting, quick fixes, and live schema completions. | [Editor integration and LSP](features/editor-integration.md) |
 
 ### Libraries and operations
 

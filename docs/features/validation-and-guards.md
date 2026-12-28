@@ -24,7 +24,7 @@ Sparkles validates asserted graphs and materialized inferences against SHACL Cor
 
 ```http
 POST /{ds}/shacl?graph=default
-POST /{ds}/shex?graph=default
+POST /api/v1/datasets/{ds}/validation/shex?graph=default
 ```
 
 Validate a running dataset with a SHACLC shape file or a ShEx schema over HTTP:
@@ -34,7 +34,7 @@ curl -X POST 'http://localhost:3030/catalog/shacl?graph=default' \
   -H 'Content-Type: text/shaclc' \
   --data-binary @shapes.shaclc
 
-curl -X POST 'http://localhost:3030/catalog/shex?graph=default' \
+curl -X POST 'http://localhost:3030/api/v1/datasets/catalog/validation/shex?graph=default' \
   -H 'Content-Type: application/json' \
   -d '{"schema":"PREFIX ex: <http://ex.org/> ex:PersonShape { ex:name . }","schemaFormat":"shexc","map":"{FOCUS a ex:Person}@ex:PersonShape"}'
 ```
@@ -42,8 +42,8 @@ curl -X POST 'http://localhost:3030/catalog/shex?graph=default' \
 For local files or CI pipelines without a server, run the standalone CLI validators (both exit with status 1 on nonconformance):
 
 ```sh
-sparkles shacl validate --data graph.ttl --shapes shapes.shaclc --format text
-sparkles shex validate --data graph.ttl --schema people.shex \
+sparkles graph validate shacl --input graph.ttl --shapes shapes.shaclc --format text
+sparkles graph validate shex --input graph.ttl --schema people.shex \
   --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
 ```
 
@@ -56,16 +56,16 @@ SHACL Advanced Features (`shacl-af`) and `spin:rule` queries also run as a mater
 Write-time guards check candidate commits before publication and can run SHACL and ShEx together with independent modes and baselines.
 
 ```http
-PUT  /$/validation/{ds}
-GET  /$/validation/{ds}
-GET  /$/validation/{ds}/timeline
-POST /$/validation/{ds}/backfill
+PUT  /api/v1/datasets/{ds}/settings/validation
+GET  /api/v1/datasets/{ds}/settings/validation
+GET  /api/v1/datasets/{ds}/validation/timeline
+POST /api/v1/datasets/{ds}/validation/backfill
 ```
 
 Install a rejecting SHACL guard on a running dataset with grandfathering enabled, so pre-existing violations are baselined while new violations fail with HTTP 422:
 
 ```sh
-curl -X PUT http://localhost:3030/$/validation/catalog \
+curl -X PUT http://localhost:3030/api/v1/datasets/catalog/settings/validation \
   -H 'Content-Type: application/json' \
   -d '{"mode":"reject","baseline":"grandfather","shapes":{"graphs":["urn:x-shapes:main"]}}'
 ```
@@ -74,16 +74,16 @@ Add `dryRun=true` on SPARQL Updates, Graph Store writes, uploads, or patches to 
 
 ### Quality timelines and Explore overlays
 
-Every validated commit records which violations were introduced and resolved. The dataset Quality card plots violation counts over commit history and links each active finding to its introducing commit, while `/$/validation/{ds}/backfill` validates older commits retroactively. In Explore, the validation overlay badges violating nodes and lets curators preview fixes before committing.
+Every validated commit records which violations were introduced and resolved. The dataset Quality card plots violation counts over commit history and links each active finding to its introducing commit, while `/api/v1/datasets/{ds}/validation/backfill` validates older commits retroactively. In Explore, the validation overlay badges violating nodes and lets curators preview fixes before committing.
 
 ![Explore showing SHACL violation badges, severity legend, and guarded fix preview](../images/validation-overlay.png)
 
 ### OWL-compiled guards
 
-OWL classification evaluates domains, ranges, cardinalities, and disjointness under the open-world assumption. To enforce those axioms as closed-world commit checks, compile them into SHACL shapes via `POST /$/ontology/{ds}/guards` or the local CLI:
+OWL classification evaluates domains, ranges, cardinalities, and disjointness under the open-world assumption. To enforce those axioms as closed-world commit checks, compile them into SHACL shapes via `POST /api/v1/datasets/{ds}/ontology/guards` or the local CLI:
 
 ```sh
-sparkles ontology guards --loc ./db > guards.ttl
+sparkles graph ontology guards --store ./db > guards.ttl
 ```
 
 The compiler reports any axioms that have no closed-world SHACL counterpart. Recompile the shapes whenever the ontology changes.
@@ -93,8 +93,8 @@ The compiler reports any axioms that have no closed-world SHACL counterpart. Rec
 Protected branches can require a gate suite before any merge or vocabulary change request commits.
 
 ```http
-PUT /$/gate/{ds}/{name}
-GET /$/gate/{ds}/{name}/runs
+PUT /api/v1/datasets/{ds}/branches/{name}/gate
+GET /api/v1/datasets/{ds}/branches/{name}/gate/runs
 ```
 
 A gate suite combines pinned or inline SHACL shapes, ShEx schemas, SPARQL checks, query lint checks (`chk:LintCheck`), and two OWL checks: `chk:UnsatisfiableClassesCheck` catches newly unsatisfiable classes, and `chk:ConservativityCheck` reports any subsumption, unsatisfiable class, or individual type over the target vocabulary that a merge adds or removes. Merge previews evaluate the suite before publication and record a receipt marked stale if inputs move.
@@ -104,17 +104,17 @@ A gate suite combines pinned or inline SHACL shapes, ShEx schemas, SPARQL checks
 Sparkles tracks exact per-graph class and predicate statistics incrementally and drafts starter SHACL or ShEx shapes from observed data.
 
 ```http
-GET /$/schema/{ds}
-GET /$/schema/{ds}/profiles
-GET /$/schema/{ds}/shapes?format=shaclc
-GET /$/schema/{ds}/diff
+GET /api/v1/datasets/{ds}/schema
+GET /api/v1/datasets/{ds}/schema/profiles
+GET /api/v1/datasets/{ds}/schema/shapes?format=shaclc
+GET /api/v1/datasets/{ds}/schema/diff
 ```
 
 Draft starter shapes from a live dataset or local store:
 
 ```sh
-curl 'http://localhost:3030/$/schema/catalog/shapes?format=shaclc&support=0.95'
-sparkles schema --loc ./db --draft-shapes --support 0.95 --closed > shapes.ttl
+curl 'http://localhost:3030/api/v1/datasets/catalog/schema/shapes?format=shaclc&support=0.95'
+sparkles graph schema --store ./db --draft-shapes --support 0.95 --closed > shapes.ttl
 ```
 
 Drafted shapes include cardinalities, node kinds, datatypes, allowed values, language tags, string patterns, inline numeric or date ranges, and one-hop blank-node shapes. Review drafted shapes before installing them as rejecting write guards.

@@ -277,7 +277,7 @@ These primitives complete the base operations dataset (`ops-catalog.trig`): glob
 Sparkles stores RDF 1.2 quads in compressed sorted permutation indexes and parses Turtle, TriG, N-Triples, N-Quads, RDF/XML, and JSON-LD directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 6:
 
 ```sh
-sparkles load --create --loc ./ops-book ops-catalog.trig
+sparkles load --create --store ./ops-book ops-catalog.trig
 ```
 
 For bulk loading, tabular mappings from CSV, JSON, and Parquet, and serialization formats, see [Storage, loading, and mappings](../features/storage-and-loading.md).

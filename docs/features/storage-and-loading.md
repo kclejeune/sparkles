@@ -15,7 +15,7 @@ One process holds `sparkles.lock` across a dataset directory and all of its bran
 Load Turtle, TriG, N-Triples, N-Quads, RDF/XML, or JSON-LD files directly into a new or existing local dataset, including gzip, zstd, xz, and Brotli archives:
 
 ```sh
-sparkles load --create --loc ./catalog dataset.nq.zst
+sparkles load --create --store ./catalog dataset.nq.zst
 ```
 
 Sparkles inspects input size and active write guards to route small writes through the transactional delta and large imports through a parallel bulk generation build. Bulk builds verify temporary runs and quad counts before atomically swapping `CURRENT`, leaving the previous head untouched if loading fails.
@@ -47,12 +47,12 @@ for a language tag and a direction, respectively.
 Preview an offline mapping before writing quads, or execute a stored mapping on a running server:
 
 ```sh
-sparkles map apply org-import --loc ./catalog --dry-run
+sparkles graph mapping apply org-import --store ./catalog --dry-run
 ```
 
 ```http
-PUT  /$/mappings/{dataset}/{name}
-POST /{dataset}/mappings/{name}/run
+PUT  /api/v1/datasets/{dataset}/mappings/{name}
+POST /api/v1/datasets/{dataset}/mappings/{name}/run
 ```
 
 Stored mappings are versioned, shared across branches, and editable in `/ui/workbench/mappings` with dry-run previews and cancellable task tracking for large runs. JSON mappings preserve exact numeric lexical forms.
@@ -64,21 +64,21 @@ Background compaction merges WAL deltas into a new generation while reads and wr
 Run compaction, inspect or adjust storage quotas, export compressed N-Quads, clone a snapshot, or verify an offline dataset directory from the terminal:
 
 ```sh
-sparkles compact --loc ./catalog
-sparkles quota --loc ./catalog --max-mb 4096
-sparkles dump --loc ./catalog -o catalog.nq.zst
-sparkles check --loc ./catalog
+sparkles dataset compact --store ./catalog
+sparkles config set quota --store ./catalog --max-mb 4096
+sparkles dump --store ./catalog --output catalog.nq.zst
+sparkles dataset verify --store ./catalog
 ```
 
-On a running server, trigger compaction, manage quotas, or clone datasets through the admin routes:
+On a running server, trigger compaction, manage quotas, or clone datasets through the native API routes:
 
 ```http
-POST /$/compact/{dataset}
-PUT  /$/quota/{dataset}
-POST /$/datasets/{dataset}/clone
+POST /api/v1/datasets/{dataset}/compact
+PUT  /api/v1/datasets/{dataset}/settings/quota
+POST /api/v1/datasets/{dataset}/clone
 ```
 
-Storage quotas are enforced before commit and count live WAL, delta vocabulary, annotation, change-log, and sealed-index bytes across a dataset and all of its branches. `sparkles check` runs read-only against one directory (`--loc`) or an entire server data root (`--data`), verifying index checksums, vocabulary consistency, WAL framing, and derived indexes.
+Storage quotas are enforced before commit and count live WAL, delta vocabulary, annotation, change-log, and sealed-index bytes across a dataset and all of its branches. `sparkles dataset verify` runs read-only against one directory (`--store`) or an entire server data root (`--data-dir`), verifying index checksums, vocabulary consistency, WAL framing, and derived indexes.
 
 ## Tradeoffs and limits
 

@@ -46,10 +46,10 @@ Sparkles builds cached Compressed Sparse Row (CSR) projections filtered by calle
 - **Traversal, similarity, and embeddings:** BFS, single-source shortest paths (SSSP), node similarity, FastRP, and node2vec.
 
 ```http
-POST           /$/algo/{dataset}/run
-POST           /$/algo/{dataset}/export
-GET            /$/algo/{dataset}/projections
-GET|PUT|DELETE /$/algo/{dataset}/projections/{name}
+POST           /api/v1/datasets/{dataset}/algorithms/runs
+POST           /api/v1/datasets/{dataset}/algorithms/export
+GET            /api/v1/datasets/{dataset}/algorithms/projections
+GET|PUT|DELETE /api/v1/datasets/{dataset}/algorithms/projections/{name}
 ```
 
 Join live PageRank scores with structured attributes inside one SPARQL query:
@@ -72,7 +72,7 @@ LIMIT 10
 Run an algorithm directly over HTTP (optionally writing scores back to a named graph in cancellable batches) or reuse a named projection across runs:
 
 ```sh
-curl -X POST http://localhost:3030/$/algo/org/run \
+curl -X POST http://localhost:3030/api/v1/datasets/org/algorithms/runs \
   -H 'content-type: application/json' \
   -d '{"algorithm":"leiden","projection":{"predicates":["http://xmlns.com/foaf/0.1/knows"]}}'
 ```

@@ -229,7 +229,7 @@ Across the full operations pipeline, RDF 1.2 stores the service catalog, telemet
 Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Validate the local `./ops-book` store created in Chapter 1:
 
 ```sh
-sparkles shacl validate --loc ./ops-book --shapes ops-shapes.ttl --format text
+sparkles graph validate shacl --store ./ops-book --shapes ops-shapes.ttl --format text
 ```
 
 ```text
@@ -244,7 +244,7 @@ conforms: false (1 result)
 Run the corresponding ShEx check over `ops:Service` instances with an inline shape map (pair `{FOCUS a ops:RequiresHumanApproval}@ops:ApprovalGatedShape` on an entailed graph to check approval groups):
 
 ```sh
-sparkles shex validate --loc ./ops-book \
+sparkles graph validate shex --store ./ops-book \
   --schema ops-schema.shex \
   --shape-map '{FOCUS a ops:Service}@ops:ServiceShape'
 ```

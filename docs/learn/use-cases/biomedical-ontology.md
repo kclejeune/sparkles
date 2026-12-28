@@ -42,16 +42,16 @@ SubClassOf(:Myocarditis
 On a running server, classify the ontology strictly, run Manchester DL queries, and inspect diffs across commits over HTTP:
 
 ```http
-POST /$/ontology/{ds}/classify
-POST /$/ontology/{ds}/dl-query
-GET  /$/ontology/{ds}/diff
-PUT  /$/gate/{ds}/{name}
+POST /api/v1/datasets/{ds}/ontology/classify
+POST /api/v1/datasets/{ds}/ontology/dl-query
+GET  /api/v1/datasets/{ds}/ontology/diff
+PUT  /api/v1/datasets/{ds}/branches/{name}/gate
 ```
 
 From the axioms above, classification infers `Myocarditis` as a subclass of `CardiacDisorder` without manual parent edges. For release artifacts, chain ROBOT-compatible operations in memory without temporary files:
 
 ```sh
-sparkles ontology reason --server http://localhost:3030 --dataset bio-demo \
+sparkles graph ontology reason --server http://localhost:3030 --dataset bio-demo \
   relax reduce -o release.ofn
 ```
 

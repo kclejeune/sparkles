@@ -15,42 +15,42 @@ To inspect cited facts, supersession timelines, and span-verified passages in th
 Agent memory needs no LLM or API key. Each asserted fact records its source, quote, timestamp, and review status in a per-source graph so callers can audit, supersede, or retract claims independently.
 
 ```http
-POST /{ds}/facts
-POST /{ds}/recall
-POST /{ds}/memory/link
-POST /{ds}/memory/timeline
-POST /{ds}/memory/episode
-GET  /$/memory/{ds}/inbox
-POST /$/memory/{ds}/promote
+POST /api/v1/datasets/{ds}/memory/facts
+POST /api/v1/datasets/{ds}/memory/recall
+POST /api/v1/datasets/{ds}/memory/link
+POST /api/v1/datasets/{ds}/memory/timeline
+POST /api/v1/datasets/{ds}/memory/episode
+GET  /api/v1/datasets/{ds}/memory/inbox
+POST /api/v1/datasets/{ds}/memory/promote
 ```
 
 Assert a cited fact against existing IRIs and recall related facts from a running server over HTTP. When introducing new entity IRIs, declare them in `entities` or pass `"allowUnknownIris": true`:
 
 ```sh
-curl -X POST http://localhost:3030/ops/facts \
+curl -X POST http://localhost:3030/api/v1/datasets/ops/memory/facts \
   -H 'Content-Type: application/json' \
   -d '{"source":{"iri":"urn:ticket:412"},"facts":[{"s":"urn:svc:billing","p":"urn:owner","o":"urn:team:payments","quote":"Payments owns billing as of Q4."}]}'
 
-curl -X POST http://localhost:3030/ops/recall \
+curl -X POST http://localhost:3030/api/v1/datasets/ops/memory/recall \
   -H 'Content-Type: application/json' \
   -d '{"seeds":["urn:svc:billing"],"maxTriples":10}'
 ```
 
 The same operations run natively over MCP (`memory` profile) and embedded libraries without running a server:
 
-| Operation | HTTP (`/{ds}`) | Python (`ds.agent_memory`) | TypeScript (`ds.agentMemory`) |
+| Operation | HTTP (`/api/v1/datasets/{ds}/memory`) | Python (`ds.agent_memory`) | TypeScript (`ds.agentMemory`) |
 |---|---|---|---|
 | Assert cited facts | `POST /facts` | `assert_facts` | `assertFacts` |
 | Recency-weighted recall | `POST /recall` | `recall` | `recall` |
-| Entity linking and coverage | `POST /memory/link` | `link_entities` | `linkEntities` |
-| Valid-time timeline | `POST /memory/timeline` | `entity_timeline` | `entityTimeline` |
-| Shape template | `POST /memory/template` | `shape_template` | `shapeTemplate` |
+| Entity linking and coverage | `POST /link` | `link_entities` | `linkEntities` |
+| Valid-time timeline | `POST /timeline` | `entity_timeline` | `entityTimeline` |
+| Shape template | `POST /template` | `shape_template` | `shapeTemplate` |
 
 ### Review inboxes and sync
 
-Dataset memory configuration isolates unreviewed assertions from `reviewedOnly` Ask queries and surfaces pending items in `/ui/memory` and `/$/memory/{ds}/inbox` for promotion, rejection, relinking, or edits. Consolidation promotes corroborated facts and flags conflicts, retention prunes reviewed graphs, and recall decays older facts by recency.
+Dataset memory configuration isolates unreviewed assertions from `reviewedOnly` Ask queries and surfaces pending items in `/ui/memory` and `/api/v1/datasets/{ds}/memory/inbox` for promotion, rejection, relinking, or edits. Consolidation promotes corroborated facts and flags conflicts, retention prunes reviewed graphs, and recall decays older facts by recency.
 
-For local developer workflows, `sparkles memory import` and `sparkles memory sync` synchronize Claude Code, Codex, Gemini CLI, Cursor, and Copilot files with redacted episodes into a store.
+For local developer workflows, `ai memory import` and `ai memory sync` synchronize Claude Code, Codex, Gemini CLI, Cursor, and Copilot files with redacted episodes into a store.
 
 ![Explore Memory tab showing cited facts, review status, quotes, and supersession timeline](../images/memory-facts.png)
 
@@ -59,15 +59,15 @@ For local developer workflows, `sparkles memory import` and `sparkles memory syn
 Sparkles ingests Markdown, HTML, plain text, PDF, Word, PowerPoint, and OpenDocument files into chunks and span-verified proposals.
 
 ```http
-POST /$/ingest/{ds}
-GET  /$/ingest/{ds}/{task}
-POST /$/ingest/{ds}/{task}/approve
+POST /api/v1/datasets/{ds}/ai/ingestions
+GET  /api/v1/datasets/{ds}/ai/ingestions/{task}
+POST /api/v1/datasets/{ds}/ai/ingestions/{task}/approve
 ```
 
 Submit a document to a running dataset for conversion, redaction, and review-branch extraction:
 
 ```sh
-curl -X POST http://localhost:3030/$/ingest/docs \
+curl -X POST http://localhost:3030/api/v1/datasets/docs/ai/ingestions \
   -F 'file=@runbook.pdf' \
   -F 'title=Billing Failover Runbook'
 ```
@@ -79,16 +79,16 @@ Document conversion runs in an address-space-limited Linux child process, follow
 GraphRAG clusters a dataset projection with the Leiden algorithm and uses the `community` model role to generate hierarchical summaries tied back to facts, passages, and commits.
 
 ```http
-POST /$/graphrag/{ds}/build
-POST /$/graphrag/{ds}/refresh
-GET  /$/graphrag/{ds}/communities
-GET  /$/graphrag/{ds}/community
+POST /api/v1/datasets/{ds}/ai/graphrag/build
+POST /api/v1/datasets/{ds}/ai/graphrag/refresh
+GET  /api/v1/datasets/{ds}/ai/graphrag/communities
+GET  /api/v1/datasets/{ds}/ai/graphrag/community
 ```
 
 Trigger a GraphRAG community build on a running dataset:
 
 ```sh
-curl -X POST http://localhost:3030/$/graphrag/docs/build \
+curl -X POST http://localhost:3030/api/v1/datasets/docs/ai/graphrag/build \
   -H 'Content-Type: application/json' \
   -d '{}'
 ```
@@ -104,10 +104,10 @@ A dataset can define multiple named report configurations (`?config=NAME`) for a
 For strict governance over claims and temporal validity, Sparkles ships versioned Evidence (`sparkles::evidence::profile(1)`) and Valid-Time (`sparkles::valid_time::profile(1)`) profiles with bundled vocabularies, SHACL shapes, and protected graph roles.
 
 ```http
-POST /{ds}/claims
-POST /{ds}/claims/review
-POST /{ds}/claims/withdraw
-POST /{ds}/temporal/select
+POST /api/v1/datasets/{ds}/claims
+POST /api/v1/datasets/{ds}/claims/review
+POST /api/v1/datasets/{ds}/claims/withdraw
+POST /api/v1/datasets/{ds}/temporal/select
 ```
 
 Evidence mode locks six managed graph roles (sources, proposals, decisions, supports, identities, and projections) so direct writes return HTTP 409 and changes go only through authenticated proposals, policy reviews, and withdrawals. Valid-time mode records half-open validity intervals alongside server-stamped availability timestamps, serving bounded temporal projections through `/temporal/select`, browser History controls, and embedded `project_validity` handles.

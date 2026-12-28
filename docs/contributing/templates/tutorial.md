@@ -28,7 +28,7 @@ and how long the tutorial takes.
 
 Say in plain English what this step does and why it comes first. Give one command.
 
-    sparkles load --create --loc ./db data.ttl
+    sparkles load --create --store ./db data.ttl
 
 Show the output, and point at the line that matters.
 

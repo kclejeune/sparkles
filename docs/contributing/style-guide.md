@@ -132,7 +132,7 @@ example. A paragraph never opens with a command or a flag. This opening makes th
 decode the syntax before learning the purpose.
 
 ```markdown
-`sparkles reason run --loc db` selects a materialization profile automatically. With
+`sparkles graph reason run --store db` selects a materialization profile automatically. With
 `--profile el` or `--profile dl`, `run` classifies an ontology from a file.
 ```
 
@@ -143,14 +143,14 @@ Materialization stores inferred facts, so later queries read them like any other
 Sparkles picks a reasoning profile that suits the ontology.
 
 ```sh
-sparkles reason run --loc db
+sparkles graph reason run --store db
 ```
 
 The reasoning reference lists the other profiles.
 ````
 
 - Put a command in a fenced block of its own. Inline code suits a short name, such as
-  `sparkles fmt` or `--strict`, and never a whole command with its arguments.
+  `sparkles tools fmt` or `--strict`, and never a whole command with its arguments.
 - Keep lists of flags and subcommands in the reference. A paragraph or list item outside it
   holds at most four code spans and two flags.
 - Show only commands that a reader would run for the task at hand, with plausible file names

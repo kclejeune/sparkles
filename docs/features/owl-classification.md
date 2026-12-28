@@ -23,8 +23,8 @@ On quiet `forge` (Intel Core i5-13500), Sparkles classifies ChEBI lite (238,150 
 Classify a local ontology file directly from the command line:
 
 ```sh
-sparkles reason classify ontology.ofn --profile el --format json
-sparkles ontology classify dl.ofn --timeout 10 --partial --format json
+sparkles graph reason classify ontology.ofn --profile el --format json
+sparkles graph reason classify dl.ofn --timeout 10 --partial --format json
 ```
 
 Responses report whole-input completeness (`complete`) separately from accepted-axiom completeness (`completeForTaken`) and list any excluded axioms or unmapped triples. Strict mode refuses incomplete runs before returning or publishing; partial mode returns proven subsumptions alongside a bounded incomplete set (CLI exit 2).
@@ -34,20 +34,20 @@ Responses report whole-input completeness (`complete`) separately from accepted-
 On a running server, Sparkles caches unrestricted classifications per dataset and persists checksummed `SPKCLSF` v2 taxonomies on disk so restarts reload without reclassifying. Large ontologies can run as durable background jobs with automatic post-commit refresh.
 
 ```http
-POST /$/ontology/{ds}/classify
-GET  /$/ontology/{ds}/classification
-POST /$/ontology/{ds}/check
-GET  /$/ontology/{ds}/diff
+POST /api/v1/datasets/{ds}/ontology/classify
+GET  /api/v1/datasets/{ds}/ontology/classification
+POST /api/v1/datasets/{ds}/ontology/check
+GET  /api/v1/datasets/{ds}/ontology/diff
 ```
 
 Classify a dataset strictly and query the kept inferred parents of a class:
 
 ```sh
-curl -X POST http://localhost:3030/$/ontology/bio/classify \
+curl -X POST http://localhost:3030/api/v1/datasets/bio/ontology/classify \
   -H 'Content-Type: application/json' \
   -d '{"strict":true}'
 
-curl -G http://localhost:3030/$/ontology/bio/classification \
+curl -G http://localhost:3030/api/v1/datasets/bio/ontology/classification \
   --data-urlencode 'assertions=true' \
   --data-urlencode 'part=parents' \
   --data-urlencode 'about=http://ex.org/Professor'
@@ -62,28 +62,28 @@ Kept reads return hierarchies, equivalents, unsatisfiable classes, warnings, and
 Sparkles evaluates Manchester, functional-style, and JSON class expressions for equivalent classes, superclasses, subclasses, and instances.
 
 ```http
-POST /$/ontology/{ds}/dl-query
-POST /$/ontology/{ds}/module
-POST /$/ontology/{ds}/imports/catalog
-POST /$/ontology/{ds}/patterns/preview
-POST /$/ontology/{ds}/patterns/apply
+POST /api/v1/datasets/{ds}/ontology/dl-query
+POST /api/v1/datasets/{ds}/ontology/module
+POST /api/v1/datasets/{ds}/ontology/imports/catalog
+POST /api/v1/datasets/{ds}/ontology/patterns/preview
+POST /api/v1/datasets/{ds}/ontology/patterns/apply
 ```
 
 Run a DL query against a running server or a local store:
 
 ```sh
-curl -X POST http://localhost:3030/$/ontology/bio/dl-query \
+curl -X POST http://localhost:3030/api/v1/datasets/bio/ontology/dl-query \
   -H 'Content-Type: application/json' \
   -d '{"expression":"partOf some Cell"}'
 
-sparkles ontology dl-query "partOf some Cell" --loc ./db
+sparkles graph reason dl-query "partOf some Cell" --store ./db
 ```
 
 ![DL Query tab answering a Manchester class expression beside the Professor frame](../images/ontology-dl-query.png)
 
 ### Locality modules and imports
 
-Extract bottom, top, or star locality modules to isolate the minimal subset of axioms preserving every OWL 2 DL entailment over a seed signature. Both `sparkles ontology module` and the HTTP route support an evaluation mode that compares entailment recall against neighborhood slices. Live ontology reads resolve `owl:imports` under the server's outbound URL policy and accept uploaded XML catalog files.
+Extract bottom, top, or star locality modules to isolate the minimal subset of axioms preserving every OWL 2 DL entailment over a seed signature. Both `graph ontology module` and the HTTP route support an evaluation mode that compares entailment recall against neighborhood slices. Live ontology reads resolve `owl:imports` under the server's outbound URL policy and accept uploaded XML catalog files.
 
 ### Axiom templates
 
@@ -96,8 +96,8 @@ Sparkles mirrors ROBOT 1.9.11 commands (`reason`, `reduce`, `relax`, and `materi
 Chain a full release pipeline on a local file or against a live server with conditional `If-Match` write-back:
 
 ```sh
-sparkles ontology reason ontology.owl relax reduce -o release.ofn
-sparkles ontology reason --server http://localhost:3030 --dataset vocab \
+sparkles graph ontology reason ontology.owl relax reduce -o release.ofn
+sparkles graph ontology reason --server http://localhost:3030 --dataset vocab \
   --write-back relax reduce -o release.ofn
 ```
 

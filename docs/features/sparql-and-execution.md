@@ -10,14 +10,14 @@ Sparkles compiles SPARQL 1.0 through 1.2 and Apache Jena ARQ queries through one
 
 ## SPARQL and ARQ extensions
 
-A running server exposes standard Fuseki-compatible query, update, Graph Store, explain, and stored-query endpoints on every dataset:
+A running server exposes standard Fuseki-compatible query, update, and Graph Store endpoints alongside native plan, stored-query, and running-query endpoints on every dataset:
 
 ```http
 GET|POST /{dataset}/sparql
 POST     /{dataset}/update
-GET|POST /{dataset}/explain
-GET|POST /{dataset}/queries/{name}
-GET      /$/running/{id}
+GET|POST /api/v1/datasets/{dataset}/sparql/plan
+GET|POST /api/v1/datasets/{dataset}/stored-queries/{name}/run
+GET      /api/v1/server/queries/{id}
 ```
 
 Run a SPARQL 1.2 query against a live dataset using standard HTTP content negotiation:
@@ -57,10 +57,10 @@ WHERE {
 Alongside SPARQL, Sparkles serves schema-mapped GraphQL, read-only openCypher, stored parameterized queries, and linked-data resolution over the same dataset snapshot and access grants:
 
 ```http
-GET|POST /{dataset}/graphql
-GET      /{dataset}/graphql/schema
-GET|POST /{dataset}/cypher
-GET      /$/ld?iri={iri}
+GET|POST /api/v1/datasets/{dataset}/graphql
+GET      /api/v1/datasets/{dataset}/graphql/schema
+GET|POST /api/v1/datasets/{dataset}/cypher
+GET      /ld?iri={iri}
 GET      /ols4/api/ontologies
 ```
 

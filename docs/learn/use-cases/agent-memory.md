@@ -45,14 +45,14 @@ GRAPH <urn:ticket:ops-418> {
 Agents and services write cited claims and run recency-weighted recall over HTTP (or the MCP `memory` profile):
 
 ```http
-POST /{ds}/facts
-POST /{ds}/recall
-POST /{ds}/memory/timeline
-GET  /$/memory/{ds}/inbox
+POST /api/v1/datasets/{ds}/memory/facts
+POST /api/v1/datasets/{ds}/memory/recall
+POST /api/v1/datasets/{ds}/memory/timeline
+GET  /api/v1/datasets/{ds}/memory/inbox
 ```
 
 ```sh
-curl -X POST http://localhost:3030/ops-demo/recall \
+curl -X POST http://localhost:3030/api/v1/datasets/ops-demo/memory/recall \
   -H 'Content-Type: application/json' \
   -d '{"seeds":["https://ops.example/billing"],"maxTriples":10}'
 ```

@@ -35,7 +35,7 @@ details and [Limits and tradeoffs](reference/limits.md) for subsystem caps.
 
 Sparkles is built from source as an experimental release. On-disk format versions and
 public APIs may change across commits; inspect any installed binary with
-`sparkles version --verbose`.
+`tools version --verbose`.
 
 | Subsystem | Status | Scope and guide |
 |---|---|---|

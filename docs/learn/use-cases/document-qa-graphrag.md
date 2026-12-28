@@ -45,9 +45,9 @@ GRAPH <urn:docs:public> {
 Ingestion, community builds, and grounded Ask run over HTTP on a live server:
 
 ```http
-POST /$/ingest/{ds}
-POST /$/graphrag/{ds}/build
-POST /{ds}/ask
+POST /api/v1/datasets/{ds}/ai/ingestions
+POST /api/v1/datasets/{ds}/ai/graphrag/build
+POST /api/v1/datasets/{ds}/ai/asks
 ```
 
 Exact entity and quote lookups join BM25 full-text hits on `spk:quote` directly to typed RDF triples inside one SPARQL query:

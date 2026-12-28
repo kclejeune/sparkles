@@ -1,15 +1,15 @@
 ---
-description: Live diagnostics, formatting, quick fixes, and prefix completion in Neovim, Helix, Emacs, and VS Code via sparkles lsp or sparkles fmt.
+description: Live diagnostics, formatting, quick fixes, and prefix completion in Neovim, Helix, Emacs, and VS Code via sparkles tools lsp or sparkles tools fmt.
 ---
 
 # Editor integration and LSP
 
-Sparkles integrates with editors through its built-in stdio language server (`sparkles lsp`) or standalone formatter (`sparkles fmt`). Both tools support SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax, require the `sparkles` binary on `PATH` (compiled with the default fmt feature), and read the nearest `.sparklesfmt.toml`.
+Sparkles integrates with editors through its built-in stdio language server (`sparkles tools lsp`) or standalone formatter (`sparkles tools fmt`). Both tools support SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax, require the `sparkles` binary on `PATH` (compiled with the default fmt feature), and read the nearest `.sparklesfmt.toml`.
 
 | Mode | Capabilities | Target editors |
 |---|---|---|
-| Language server (`sparkles lsp`) | Minimal-edit formatting, live syntax and lint diagnostics, quick fixes, prefix completion. | Neovim, Helix, VS Code, and LSP editors. |
-| Formatter command (`sparkles fmt`) | Format on save through stdin/stdout or in-place rewrites honoring `.sparklesfmtignore`. | Format-only plugins such as conform or apheleia. |
+| Language server (`sparkles tools lsp`) | Minimal-edit formatting, live syntax and lint diagnostics, quick fixes, prefix completion. | Neovim, Helix, VS Code, and LSP editors. |
+| Formatter command (`sparkles tools fmt`) | Format on save through stdin/stdout or in-place rewrites honoring `.sparklesfmtignore`. | Format-only plugins such as conform or apheleia. |
 
 ## Language server
 
@@ -22,7 +22,7 @@ The language server speaks LSP over standard input and output (`--stdio` is acce
 
 ## Prefix completion
 
-In SPARQL, Turtle, and TriG buffers, `sparkles lsp` completes known prefixes outside strings, comments, IRIs, and variable names. After `PREFIX` or `@prefix`, completion inserts a full declaration; inside a body, it inserts the prefix name and adds the missing declaration after the last prefix or base line.
+In SPARQL, Turtle, and TriG buffers, `sparkles tools lsp` completes known prefixes outside strings, comments, IRIs, and variable names. After `PREFIX` or `@prefix`, completion inserts a full declaration; inside a body, it inserts the prefix name and adds the missing declaration after the last prefix or base line.
 
 Prefix sources merge from lowest to highest priority: built-in vocabularies, remote dataset prefixes fetched from an optional `[lsp]` block, and explicit `[prefixes]` entries in `.sparklesfmt.toml`:
 
@@ -46,7 +46,7 @@ Neovim 0.11 and later register the language server with `vim.lsp.config`. Add fi
 
 ```lua
 vim.lsp.config("sparkles", {
-  cmd = { "sparkles", "lsp" },
+  cmd = { "sparkles", "tools", "lsp" },
   filetypes = { "sparql", "turtle", "trig", "ntriples", "nquads", "jsonld", "shaclc" },
   root_markers = { ".sparklesfmt.toml", "sparklesfmt.toml", ".git" },
 })
@@ -73,7 +73,7 @@ Register the language server in `languages.toml` and attach it to each RDF or SP
 ```toml
 [language-server.sparkles]
 command = "sparkles"
-args = ["lsp"]
+args = ["tools", "lsp"]
 
 [[language]]
 name = "sparql"
@@ -92,7 +92,7 @@ auto-format = true
 
 ## Format-only plugins
 
-Format-only plugins pipe buffer text to `sparkles fmt --stdin-filepath` so Sparkles selects the right syntax, project configuration, and `.sparklesfmtignore` rules without opening the file on disk. Syntax errors leave stdout empty and exit with code 2.
+Format-only plugins pipe buffer text to `tools fmt --stdin-filepath` so Sparkles selects the right syntax, project configuration, and `.sparklesfmtignore` rules without opening the file on disk. Syntax errors leave stdout empty and exit with code 2.
 
 ### conform.nvim
 
@@ -101,7 +101,7 @@ require("conform").setup({
   formatters = {
     sparkles = {
       command = "sparkles",
-      args = { "fmt", "--stdin-filepath", "$FILENAME" },
+      args = { "tools", "fmt", "--stdin-filepath", "$FILENAME" },
       stdin = true,
     },
   },
@@ -123,14 +123,14 @@ require("conform").setup({
 ```elisp
 (with-eval-after-load 'apheleia
   (setf (alist-get 'sparkles apheleia-formatters)
-        '("sparkles" "fmt" "--stdin-filepath" filepath))
+        '("sparkles" "tools" "fmt" "--stdin-filepath" filepath))
   (dolist (mode '(sparql-mode ttl-mode))
     (setf (alist-get mode apheleia-mode-alist) 'sparkles)))
 ```
 
 ### VS Code
 
-Generic LSP extensions can launch `sparkles lsp` directly. For format-on-save without an LSP client, configure Run on Save to run in-place formatting (files are rewritten only when output changes):
+Generic LSP extensions can launch `sparkles tools lsp` directly. For format-on-save without an LSP client, configure Run on Save to run in-place formatting (files are rewritten only when output changes):
 
 ```json
 {
@@ -138,7 +138,7 @@ Generic LSP extensions can launch `sparkles lsp` directly. For format-on-save wi
     "commands": [
       {
         "match": "\\.(rq|ru|sparql|ttl|trig|nt|nq|jsonld|shaclc)$",
-        "cmd": "sparkles fmt --write \"${file}\""
+        "cmd": "sparkles tools fmt --write \"${file}\""
       }
     ]
   }

@@ -345,31 +345,31 @@ Sparkles supports ontology imports, locality module extraction, unsatisfiability
 - **Formats, import maps, and OASIS catalogs:** load OWL 2 ontologies in Turtle, Functional-Style Syntax, Manchester Syntax, OWL/XML, OBO 1.4, and OBO Graphs JSON. Datasets maintain a shared import map, accept OASIS XML catalog uploads, and refresh remote imports under the server's outbound URL policy.
 - **SLME locality modules:** extract `star`, `bot`, or `top` locality modules over a seed signature from the CLI or HTTP API, or pass `--evaluate` to compare entailment recall against other slicing strategies.
 
-Against a standalone ontology file containing the alignment axioms (or against a local store's default graph with `--loc`, using `--graph` when axioms live in named graphs), extract a bottom-locality module to keep the seed class and its upward superclass definitions:
+Against a standalone ontology file containing the alignment axioms (or against a local store's default graph with `--store`, using `--graph` when axioms live in named graphs), extract a bottom-locality module to keep the seed class and its upward superclass definitions:
 
 ```sh
-sparkles ontology module --file ./ops-alignment.ttl \
+sparkles graph ontology module --input ./ops-alignment.ttl \
   --seed https://ops.example/Incident --kind bot \
   --annotations > incident-module.ofn
 ```
 
-- **Strict classification and unsatisfiability debugging:** pass `--strict` to `sparkles ontology classify` so any run that would omit or partially apply an axiom fails with an error instead of returning an incomplete taxonomy, write the bottom-locality module of unsatisfiable classes with `--dump-unsatisfiable` on `sparkles ontology reason`, and inspect checked minimal supports via the classification justification query or **Why?** in the browser Ontology Workbench.
+- **Strict classification and unsatisfiability debugging:** pass `--strict` to `graph reason classify` so any run that would omit or partially apply an axiom fails with an error instead of returning an incomplete taxonomy, write the bottom-locality module of unsatisfiable classes with `--dump-unsatisfiable` on `graph ontology reason`, and inspect checked minimal supports via the classification justification query or **Why?** in the browser Ontology Workbench.
 - **Deprecation and hierarchy diffs:** preview and commit graph-scoped deprecation refactors that add `owl:deprecated` and `obo:IAO_0100001` while retaining existing logical triples, leaving logical axiom removal to a separate edit. Use the Workbench **Diff** tab to compare asserted and inferred hierarchies within a single revision, and use the separate semantic diff operation to compare classified hierarchies across commits or branches.
 - **Governed change requests:** gate protected release branches on `chk:UnsatisfiableClassesCheck`, `chk:ConservativityCheck`, and role-separated vocabulary change requests at `/ui/workbench/change-requests`.
 
 Server HTTP endpoints cover the full alignment and governance lifecycle:
 
 ```http
-GET   /$/ontology/{ds}/imports
-POST  /$/ontology/{ds}/imports/catalog
-POST  /$/ontology/{ds}/imports/fetch
-POST  /$/ontology/{ds}/module
-GET   /$/ontology/{ds}/classification
+GET   /api/v1/datasets/{ds}/ontology/imports
+POST  /api/v1/datasets/{ds}/ontology/imports/catalog
+POST  /api/v1/datasets/{ds}/ontology/imports/fetch
+POST  /api/v1/datasets/{ds}/ontology/module
+GET   /api/v1/datasets/{ds}/ontology/classification
         ?at=commit:N&resultId={id}&about={iri}&justify=<owl:Nothing-encoded>
-GET   /$/ontology/{ds}/diff?from={rev}&semantic=true
-POST  /$/ontology/{ds}/axioms
-PUT   /$/vocabularies/{ds}/{id}
-POST  /$/change-requests/{ds}
+GET   /api/v1/datasets/{ds}/ontology/diff?from={rev}&semantic=true
+POST  /api/v1/datasets/{ds}/ontology/axioms
+PUT   /api/v1/datasets/{ds}/vocabularies/{id}
+POST  /api/v1/datasets/{ds}/change-requests
 ```
 
 Unsatisfiability justifications on the classification route use the default status part with `at=commit:N`, `resultId`, and `about`, passing the URL-encoded form of `http://www.w3.org/2002/07/owl#Nothing` as the justify target.

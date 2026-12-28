@@ -28,25 +28,25 @@ Materialization evaluates RDFS, OWL 2 RL, SHACL-AF, Jena, or Datalog programs an
 Run a local materialization and consistency check from the command line:
 
 ```sh
-sparkles reason run --loc ./db --profile owl-rl --check
-sparkles reason status --loc ./db
+sparkles graph reason run --store ./db --profile owl-rl --check
+sparkles graph reason status --store ./db
 ```
 
 On a running server, trigger materialization, configure post-commit auto-reasoning, or manage the dataset's default query policy over HTTP:
 
 ```http
-POST /$/reason/{ds}
-GET  /$/reason/{ds}
-PUT  /$/reason/{ds}/auto
-PUT  /$/reason/{ds}/query
+POST /api/v1/datasets/{ds}/reasoning
+GET  /api/v1/datasets/{ds}/reasoning
+PUT  /api/v1/datasets/{ds}/settings/reason-auto
+PUT  /api/v1/datasets/{ds}/settings/reason-query
 ```
 
 ```sh
-curl -X POST http://localhost:3030/$/reason/catalog \
+curl -X POST http://localhost:3030/api/v1/datasets/catalog/reasoning \
   -H 'Content-Type: application/json' \
   -d '{"profile":"owl-rl"}'
 
-curl -X PUT http://localhost:3030/$/reason/catalog/auto \
+curl -X PUT http://localhost:3030/api/v1/datasets/catalog/settings/reason-auto \
   -H 'Content-Type: application/json' \
   -d '{"enabled":true}'
 ```
@@ -86,10 +86,10 @@ curl -G http://localhost:3030/catalog/sparql \
   --data-urlencode 'reasoningProfile=owl-rl'
 ```
 
-For local file or directory queries, `sparkles reason query` runs the same modes directly:
+For local file or directory queries, `sparkles query` runs the same modes directly:
 
 ```sh
-sparkles reason query --loc ./db --reasoning demand --profile owl-ql \
+sparkles query --store ./db --reasoning demand --reasoning-profile owl-ql \
   'PREFIX ex: <https://example.org/> ASK { ex:ann ex:teaches ?c }'
 ```
 
@@ -102,16 +102,16 @@ Setting `reasoning=auto` reads a fresh materialization when one exists and falls
 When a query returns an unexpected triple, or misses an expected one, Sparkles traces the derivation without manual rule debugging.
 
 ```http
-POST /$/reason/{ds}/explain
-GET  /$/reason/{ds}/diagnostics
-GET  /$/reason/{ds}/diff
-POST /$/reason/{ds}/justify
+POST /api/v1/datasets/{ds}/reasoning/explain
+GET  /api/v1/datasets/{ds}/reasoning/diagnostics
+GET  /api/v1/datasets/{ds}/reasoning/diff
+POST /api/v1/datasets/{ds}/reasoning/justify
 ```
 
 Request a derivation tree (`why`) or blocked-rule diagnosis (`whyNot`) over HTTP:
 
 ```sh
-curl -X POST http://localhost:3030/$/reason/catalog/explain \
+curl -X POST http://localhost:3030/api/v1/datasets/catalog/reasoning/explain \
   -H 'Content-Type: application/json' \
   -d '{"triple":{"s":{"type":"uri","value":"https://example.org/alice"},"p":{"type":"uri","value":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type"},"o":{"type":"uri","value":"https://example.org/Employee"}},"mode":"why","maxTrees":3}'
 ```

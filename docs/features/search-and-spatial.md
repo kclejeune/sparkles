@@ -13,22 +13,22 @@ To try full-text quotes or GeoSPARQL maps in the browser, start `sparkles serve`
 Configure text, vector, entity, and spatial indexes on a running server through the admin routes and query them inside SPARQL or dedicated search endpoints:
 
 ```http
-PUT      /$/text/{dataset}
-PUT      /$/vector/{dataset}/{name}
-GET|POST /{dataset}/text
-GET      /$/ontology/{dataset}/search
-PUT      /$/geo/{dataset}
-GET      /{dataset}/geo
+PUT      /api/v1/datasets/{dataset}/indexes/text
+PUT      /api/v1/datasets/{dataset}/indexes/vector/{name}
+GET|POST /api/v1/datasets/{dataset}/search/text
+GET      /api/v1/datasets/{dataset}/ontology/search
+PUT      /api/v1/datasets/{dataset}/indexes/geo
+GET      /api/v1/datasets/{dataset}/search/geo
 ```
 
 Create a full-text index on titles and a 3-dimensional vector index on a live dataset, then fuse both rankings with reciprocal rank fusion (`spk:hybridSearch`) in one SPARQL query:
 
 ```sh
-curl -X PUT http://localhost:3030/$/text/freight \
+curl -X PUT http://localhost:3030/api/v1/datasets/freight/indexes/text \
   -H 'content-type: application/json' \
   -d '{"predicates":["http://example.org/title"]}'
 
-curl -X PUT http://localhost:3030/$/vector/freight/emb \
+curl -X PUT http://localhost:3030/api/v1/datasets/freight/indexes/vector/emb \
   -H 'content-type: application/json' \
   -d '{"predicate":"http://example.org/emb","dimension":3}'
 ```
