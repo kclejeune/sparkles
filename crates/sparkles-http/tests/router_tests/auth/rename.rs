@@ -37,7 +37,7 @@ async fn rename_requires_server_admin_and_identifies_grants() {
 async fn rename_refuses_an_active_minted_scope() {
     let s = auth_server();
     drop(s.state.create("ungranted", DbType::Persistent).unwrap());
-    let token = tokens::mint_as(
+    let token = mint_as(
         &s.app,
         &[("authorization", &b("alice"))],
         r#"{"name":"reader","datasets":{"ungranted":"read"},"expiresIn":"1d"}"#,
@@ -52,7 +52,7 @@ async fn rename_refuses_an_active_minted_scope() {
 async fn grants_covering_both_names_do_not_block_a_rename() {
     let s = auth_server();
     drop(s.state.create("ungranted", DbType::Persistent).unwrap());
-    let token = tokens::mint_as(
+    let token = mint_as(
         &s.app,
         &[("authorization", &b("alice"))],
         r#"{"name":"everything","datasets":{"*":"read"},"expiresIn":"1d"}"#,

@@ -1,7 +1,6 @@
 //! UI sessions: password and token logins, the CSRF synchronizer, logout, tampered
 //! cookies, persistence and key rotation.
 
-use super::tokens::mint_as;
 use super::*;
 
 async fn login(s: &AuthServer, body: &str, origin: &str) -> R {

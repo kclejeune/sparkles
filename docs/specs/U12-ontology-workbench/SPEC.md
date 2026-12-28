@@ -471,7 +471,7 @@ most once a minute while the page is visible, and links to the page.
 
 ![The Watches page with a subtree watch on Professor opened](../../images/watches.png)
 
-Tests in `crates/sparkles-http/src/runtime_tests/watches.rs` cover entity matches in the
+Tests in `crates/sparkles-http/tests/runtime_tests/watches.rs` cover entity matches in the
 three positions, own commits, unread counts and marking read, a class moved into and out
 of a subtree between two runs of the follower, root changes, deletions, a depth limit, a
 summary entry for a large commit, a renamed and a deleted branch, graph grants, an owner

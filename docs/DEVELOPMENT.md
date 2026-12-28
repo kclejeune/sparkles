@@ -600,7 +600,7 @@ archive, so `mise run test` still runs them.
 
 ### Access-control matrix
 
-`crates/sparkles-http/src/router_tests/auth/acl_canary.rs` checks what callers without
+`crates/sparkles-http/tests/router_tests/auth/acl_canary.rs` checks what callers without
 access learn from every route. Each route of `auth::ROUTES` has a row in
 `acl_canary/matrix.rs` that states who may call each method and gives requests that would
 show hidden data, and a route without a row fails `every_route_is_classified`. The requests

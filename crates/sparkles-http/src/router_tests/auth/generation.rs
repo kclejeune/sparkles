@@ -504,7 +504,7 @@ fn revoke_after_lookup(
 
 /// Mint a token for bob that reads wiki; its secret and id.
 async fn bob_token(s: &AuthServer) -> (String, String) {
-    let r = super::tokens::mint_as(
+    let r = mint_as(
         &s.app,
         &[("authorization", &b("bob"))],
         r#"{"name":"race","datasets":{"wiki":"read"}}"#,
@@ -801,7 +801,7 @@ async fn streams_end_when_their_credential_expires() {
     // a minted token
     let s = build(Fixture::default());
     s.auth().freeze_clock();
-    let r = super::tokens::mint_as(
+    let r = mint_as(
         &s.app,
         &[("authorization", &b("bob"))],
         r#"{"name":"short","datasets":{"wiki":"read"},"expiresIn":"1d"}"#,

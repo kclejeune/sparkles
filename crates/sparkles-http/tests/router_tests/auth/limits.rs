@@ -1,7 +1,6 @@
 //! The limits around authentication: failures per address before any password is
 //! hashed, bounded password work, and quotas per token owner.
 
-use super::tokens::mint_as;
 use super::*;
 use sparkles_runtime::ratelimit::{RateLimiter, Sources};
 

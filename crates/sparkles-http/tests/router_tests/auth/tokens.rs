@@ -3,14 +3,6 @@
 
 use super::*;
 
-/// `POST /api/v1/auth/tokens` with a JSON body as `auth` (an `Authorization` value) or a
-/// session (`cookie`, `csrf`).
-pub(super) async fn mint_as(app: &Router, creds: &[(&str, &str)], body: &str) -> R {
-    let mut h = vec![("content-type", "application/json")];
-    h.extend_from_slice(creds);
-    call(app, "POST", "/api/v1/auth/tokens", &h, body).await
-}
-
 fn session_creds<'a>(cookie: &'a str, csrf: &'a str) -> [(&'static str, &'a str); 2] {
     [("cookie", cookie), ("x-sparkles-csrf", csrf)]
 }

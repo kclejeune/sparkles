@@ -848,7 +848,7 @@ new query with `?entity` rather than editing a query, because the map has no que
 
 **Tests.** `crates/sparkles-core/src/vector/projection.rs` checks the PCA axes against the
 exact eigenvectors of a fixed sample and the Jacobi step. The router tests in
-`crates/sparkles-http/src/runtime_tests/projection.rs` build three clusters in 16 dimensions and
+`crates/sparkles-http/tests/runtime_tests/projection.rs` build three clusters in 16 dimensions and
 check that PCA separates the classes (A6), the density grid, regions, limits and colours, the
 binary answer against the JSON one, staleness after a commit, the neighbour task's
 determinism, the cap of four projections with `/metrics`, the request checks, a branch's

@@ -1,5 +1,7 @@
 use super::*;
-use crate::{RdfFormat, SolutionsFormat, jena_formats};
+use oxrdfio::RdfFormat;
+use sparkles::sparql::results::SolutionsFormat;
+use sparkles_http::jena_formats;
 
 #[tokio::test]
 async fn negotiation_respects_exclusions_and_form_across_execution_modes() {

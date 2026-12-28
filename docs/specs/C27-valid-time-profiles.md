@@ -556,7 +556,7 @@ recorded commit (`at`), rejects malformed selectors (`400 temporal-selector-inva
 unconfigured candidates (`404`), pruned states (`410`) and cache-eviction or remote
 service calls, and streams NDJSON rows with `temporalVerdict`, `sourceRevision`,
 `interval` and `reason` under query memory budgets (satisfying A7 through A10, verified
-by `crates/sparkles-http/src/router_tests/temporal.rs` and OpenAPI parity tests).
+by `crates/sparkles-http/tests/router_tests/temporal.rs` and OpenAPI parity tests).
 Shared bitemporal contract primitives (`ValidTimeSelection`, `VerdictPolicy`,
 `TemporalVerdict`, `BitemporalSelection`, and `evaluate_validity`) remain available in
 `sparkles::access::contract` and `sparkles::evidence::contract`.

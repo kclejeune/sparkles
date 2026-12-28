@@ -1109,7 +1109,7 @@ async fn two_credentials_of_one_administrator_are_one_reviewer() {
     let uri = "/api/v1/datasets/wiki/stored-queries/subjects";
     let mut tokens = Vec::new();
     for name in ["ci", "laptop"] {
-        let r = super::tokens::mint_as(
+        let r = mint_as(
             &s.app,
             &[("authorization", &b("carol"))],
             &format!(r#"{{"name":"{name}","datasets":{{"wiki":"admin"}},"expiresIn":"7d"}}"#),
