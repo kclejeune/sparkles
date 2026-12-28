@@ -85,12 +85,6 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   RUST_BACKTRACE: "1"
   NEXTEST_VERSION: "0.9.146"
-  # The `timing` group of .config/nextest.toml, which runs alone in a job of its own from a
-  # small archive of TIMING_BINARIES. Each regular expression must match a binary, or
-  # nextest refuses the filter. A new test in the timing group needs its binary in
-  # TIMING_BINARIES, which must be in the `rest` part.
-  TIMING: test(planning_at_the_limit_stops_at_the_timeout)
-  TIMING_BINARIES: binary_id(=sparkles::nesting)
 
 jobs:
   # The API inventory uses a trusted base on main even though all Rust jobs run.
@@ -389,7 +383,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
-      # The test binaries share most of their code, which zstd finds with a long window.
+      # The core and owl test binaries share most of their code, which zstd finds with a long window.
       # nextest 0.9.146 cannot write one, so it writes its fastest level and a second pass
       # recompresses at level 1 with a 128 MB window (--long=27, the largest nextest reads).
       # The server's build script writes a placeholder ui/build, which debug builds read from
@@ -417,11 +411,11 @@ jobs:
             ps -eo pid,ppid,stat,etime,rss,args --sort=-rss | head -n 40 | cut -c1-200
             exit "$status"
           }
-          echo "recompression from $(date -u +%H:%M:%S)"
-          zstd -q -d -c "$out/raw.tar.zst" | zstd -q -1 -T0 --long=27 -o "$out/tests/tests.tar.zst"
-          echo "recompression done at $(date -u +%H:%M:%S)"
-          rm "$out/raw.tar.zst"
-          for dir in "$out/tests" "$out/timing"; do
+          if [ "$PART" != rest ]; then
+            zstd -q -d -c "$out/raw.tar.zst" | zstd -q -1 -T0 --long=27 -o "$out/tests/tests.tar.zst"
+            rm "$out/raw.tar.zst"
+          fi
+          for dir in "$out/tests" "$out"/rest-* "$out/timing"; do
             [ -d "$dir" ] || continue
             tar -cf "$dir/ui-build.tar" ui/build
             echo "$GITHUB_WORKSPACE" > "$dir/build-workspace"
@@ -446,9 +440,31 @@ jobs:
         run: &remove-swap scripts/ci-swap.sh remove
       # The archives are zstd already.
       - uses: actions/upload-artifact@v4
+        if: env.PART != 'rest'
         with:
           name: nextest-archive-${{ env.PART }}
           path: ${{ runner.temp }}/${{ env.PART }}/tests
+          retention-days: 1
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: env.PART == 'rest'
+        with:
+          name: nextest-archive-rest-1
+          path: ${{ runner.temp }}/rest/rest-1
+          retention-days: 1
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: env.PART == 'rest'
+        with:
+          name: nextest-archive-rest-2
+          path: ${{ runner.temp }}/rest/rest-2
+          retention-days: 1
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: env.PART == 'rest'
+        with:
+          name: nextest-archive-rest-3
+          path: ${{ runner.temp }}/rest/rest-3
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
@@ -548,7 +564,7 @@ jobs:
   # openapi::tests::checked_in_copy_is_current, which fails when docs/openapi.json is out
   # of date.
   #
-  # Each part's shards split its tests by count. The tests of the `timing` group need the
+  # Only core and owl split a shared archive by count. The tests of the `timing` group need the
   # machine to themselves, and one of them runs for about two minutes on a runner, which
   # would stall the shard it fell into, so they run in the timing job.
   test-rest:
@@ -559,7 +575,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/3", "2/3", "3/3"]
+        shard: [1, 2, 3]
     runs-on: *runner
     steps: &test-steps
       - uses: actions/checkout@v5
@@ -571,7 +587,7 @@ jobs:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - uses: actions/download-artifact@v4
         with:
-          name: nextest-archive-${{ env.PART }}
+          name: nextest-archive-${{ env.PART == 'rest' && format('rest-{0}', matrix.shard) || env.PART }}
           path: ${{ runner.temp }}
       # shallow sparse checkouts of Apache Jena's and Oxigraph's test directories, about
       # 35 MB, which take a few seconds
@@ -602,9 +618,9 @@ jobs:
           fi
           tar -xf "$RUNNER_TEMP/ui-build.tar"
           if [ "$PART" = timing ]; then
-            select=(-E "$TIMING")
+            select=(-E 'group(=timing)')
           elif [ "$PART" = rest ]; then
-            select=(-E "not (($TIMING_BINARIES) & ($TIMING))" --partition "slice:$SHARD")
+            select=(-E 'not group(=timing)')
           else
             select=(--partition "slice:$SHARD")
           fi

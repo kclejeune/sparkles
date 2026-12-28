@@ -14,13 +14,12 @@
 # of the other two.
 #
 # Usage: scripts/ci-test-archive.sh core|owl|rest OUT_DIR
-#   rest reads TIMING_BINARIES, a nextest filter for the timing tests' binaries.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 part=${1:?expected core, owl or rest}
 out=${2:?expected an output directory}
-mkdir -p "$out/tests"
+mkdir -p "$out"
 
 case $part in
   core)
@@ -43,11 +42,19 @@ case $part in
 esac
 
 echo "$part: tests from $(date -u +%H:%M:%S)"
-mbx nextest archive --locked "${packages[@]}" --zstd-level -7 --archive-file "$out/raw.tar.zst"
 if [ "$part" = rest ]; then
-  echo "$part: timing archive and server from $(date -u +%H:%M:%S)"
-  mkdir -p "$out/timing" "$out/server"
-  mbx nextest archive --locked "${packages[@]}" -E "${TIMING_BINARIES:?}" --zstd-level 3 \
-    --archive-file "$out/timing/tests.tar.zst"
+  # List once under the same lease as all four filtered archive writes. The
+  # group filter marks matching cases without dropping the other test names.
+  mbx nextest list --locked "${packages[@]}" --profile ci --message-format json -E 'group(=timing)' |
+    python3 scripts/ci-rest-shards.py "$out"
+  for shard in rest-{1..3} timing; do
+    mkdir -p "$out/$shard"
+    mbx nextest archive --locked "${packages[@]}" -E "$(< "$out/$shard.filter")" \
+      --zstd-level 1 --archive-file "$out/$shard/tests.tar.zst"
+  done
+  mkdir -p "$out/server"
   tar --zstd -cf "$out/server/sparkles.tar.zst" target/debug/sparkles
+else
+  mkdir -p "$out/tests"
+  mbx nextest archive --locked "${packages[@]}" --zstd-level -7 --archive-file "$out/raw.tar.zst"
 fi
