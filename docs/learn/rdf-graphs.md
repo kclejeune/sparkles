@@ -42,23 +42,23 @@ Because graphs are sets of globally named edges, merging two RDF graphs whose pu
 
 ## Graph databases, ontologies, and knowledge graphs
 
-Engineering teams frequently use the terms *graph database*, *ontology*, and *knowledge graph* interchangeably, although each names a separate architectural layer.
+Engineering teams frequently use the terms *graph database*, *ontology*, and *knowledge graph* interchangeably, although each names a separate architectural concept.
 
-| Layer | Primary role | Scope and contents |
+| Concept | Primary role | Scope and contents |
 |---|---|---|
 | Graph database | Storage and query engine handling indexes, transactions, and path traversal. | Stores and traverses edges efficiently without knowing what domain concepts mean. |
-| Ontology | Formal, reusable, machine-readable model of a domain. | Defines classes, properties, disjointness, and logical axioms independently of any single dataset. |
-| Knowledge graph | Populated graph of real-world facts structured by one or more ontologies. | Holds instances, relationships, provenance, and often inferred facts inside a graph database. |
+| Ontology | Formal, reusable, machine-readable model of a domain. | Defines classes, properties, and optional logical axioms (such as OWL disjointness) independently of any single dataset. |
+| Knowledge graph | Graph of real-world facts linking entities and relationships across sources. | Holds instances, relationships, and optional provenance or schema terms; often paired with ontologies and hosted in a graph database. |
 
-In a deployed stack, the three compose directly: a **graph database** stores the triples and executes queries, one or more **ontologies** define shared meaning and inference rules across datasets, and a **knowledge graph** combines real-world instance facts with those rules inside the store so queries read asserted and inferred edges together. In the operations catalog, the triples linking the checkout service, billing API, and customer ledger database become a knowledge graph once paired with an ontology defining services, PII stores, and transitive dependencies inside a graph database.
+A knowledge graph does not strictly require a formal ontology or a dedicated graph database, though production Semantic Web stacks often combine all three. In that pattern, a **graph database** stores the triples and executes queries, one or more **ontologies** define shared meaning, and a **knowledge graph** populates the domain facts; when a reasoner or entailment regime is enabled, queries can read asserted and inferred edges together. In the operations catalog, the triples linking the checkout service, billing API, and customer ledger database form a knowledge graph that, once paired with an ontology and an enabled reasoner inside a graph database, derives policy classifications automatically.
 
 ### Labeled property graphs vs. RDF graphs
 
-Many graph databases implement a **labeled property graph (LPG)** model, attaching key-value maps directly to nodes and edges. That layout makes local traversal and per-edge attributes ergonomic inside a single store, while keeping node identifiers, edge labels, and property keys local to that database. RDF graphs instead identify entities and relationships with global IRIs, providing standard set-union merge semantics across independent sources alongside formal logical inference.
+Many graph databases implement a **labeled property graph (LPG)** model, attaching key-value maps directly to nodes and edges. That layout makes local traversal and per-edge attributes ergonomic, and LPG deployments scope node identifiers, edge labels, and property keys to one store unless teams establish external naming conventions. RDF graphs instead identify named entities and relationships with global IRIs (while allowing unnamed resources through blank nodes), providing standard merge semantics across independent sources (preserving graph names and standardizing blank nodes apart) alongside formal logical semantics.
 
 ### Application object models vs. formal ontologies
 
-Some enterprise data platforms use the term *ontology* for a closed-world application object layer that maps relational tables into typed business objects, links between records, and operational actions. That layer binds internal applications and workflows to an organization's tables inside one platform, whereas a formal Semantic Web ontology (RDFS or OWL 2) is a portable, open-world logical theory designed for cross-system integration, deterministic entailment, consistency checking, and checkable proofs.
+Some enterprise data platforms use the term *ontology* for an application object layer that maps relational tables into typed business objects, links between records, and operational actions. Implementations of that pattern commonly enforce closed-world schemas and bind workflows to one platform's tables, whereas a formal Semantic Web ontology (RDFS or OWL 2) is a portable, open-world logical theory that specifies formal entailments and consistency conditions that compliant reasoners and justification tools can evaluate across systems.
 
 ## RDF 1.2 term kinds
 
