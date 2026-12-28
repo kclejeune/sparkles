@@ -160,8 +160,10 @@ GET|POST /$/backups/{ds}
 GET|DELETE /$/backups/{ds}/{repo}/{backup}
 POST     /$/backups/{ds}/{repo}/{backup}/verify
 POST     /$/backups/{ds}/{repo}/{backup}/restore
-GET|PUT|POST|DELETE /$/repositories/{repo}
-GET|PUT|POST|DELETE /$/backup-policies/{policy}
+GET|POST /$/repositories
+GET|PUT|DELETE /$/repositories/{repo}
+GET|POST /$/backup-policies
+GET|PUT|DELETE /$/backup-policies/{policy}
 GET      /$/replication/{ds}
 POST     /$/replication/{ds}/{action}
 ```
@@ -228,7 +230,9 @@ POST     /$/ontology/{ds}/{check,classify,dl-query,guards,module,parse}
 GET      /$/ontology/{ds}/classification
 GET|PATCH /$/ontology/{ds}/imports
 GET|PUT|DELETE /$/validation/{ds}
-GET|POST /$/validation/{ds}/{timeline,results,backfill,introduced}
+GET      /$/validation/{ds}/timeline
+GET|POST /$/validation/{ds}/results
+POST     /$/validation/{ds}/{backfill,introduced}
 POST     /{ds}/shacl
 POST     /{ds}/shex
 GET      /$/forms/{ds}

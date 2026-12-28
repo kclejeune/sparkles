@@ -38,8 +38,8 @@ import org.apache.jena.query.DatasetFactory;
 import org.apache.jena.query.QueryExecution;
 import org.apache.jena.query.ReadWrite;
 import org.apache.jena.update.UpdateAction;
-import sparkles.jena.DatasetGraphSparkles;
-import sparkles.jena.SparklesDatasets;
+import io.github.kclejeune.sparkles.jena.DatasetGraphSparkles;
+import io.github.kclejeune.sparkles.jena.SparklesDatasets;
 
 try (DatasetGraphSparkles dsg = SparklesDatasets.open(Path.of("catalog"))) {
     Dataset ds = DatasetFactory.wrap(dsg);

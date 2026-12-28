@@ -74,7 +74,7 @@ Run an algorithm directly over HTTP (optionally writing scores back to a named g
 ```sh
 curl -X POST http://localhost:3030/$/algo/org/run \
   -H 'content-type: application/json' \
-  -d '{"algorithm":"leiden","predicates":["http://xmlns.com/foaf/0.1/knows"]}'
+  -d '{"algorithm":"leiden","projection":{"predicates":["http://xmlns.com/foaf/0.1/knows"]}}'
 ```
 
 In `/ui/explore`, press `Shift+L` to apply cancellable **Algorithm lenses** that size nodes by PageRank or betweenness and colour them by Leiden or Louvain communities.

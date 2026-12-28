@@ -87,10 +87,10 @@ with the same bounds.
 | File or setting | Format | Reload | Scope and key sections |
 |---|---|---|---|
 | `settings.json` (`--settings`) | JSON | `live` | `defaults`, per-dataset `datasets.<name>`, and `server.locked` arrays locking assistant, memory, ingest, or model fields against runtime HTTP writes (`409 locked-by-config`). |
-| `auth.toml` (`--auth-config`) | TOML | `live` | `[users]`, `[[tokens]]`, `[oidc]`, `[cloudflare_access]`, `[proxy]`, and `[[grants]]` (union semantics across dataset, graph, and triple rules). |
+| `auth.toml` (`--auth-config`) | TOML | `live` | `[[users]]`, `[[users.grants]]`, `[roles]`, `[[tokens]]`, `[oidc]`, `[cloudflare_access]`, `[proxy]`, and `[[protections]]` (union semantics across dataset, graph, and triple rules). |
 | `models.json` (`--model-config`) | JSON | `live` | Named LLM and embedding providers (`ollama`, `openai`, `anthropic`, local Candle snapshots), model IDs, endpoints, and secret references. |
-| `assistant.json` (per-dataset setting) | JSON | `live` (API) | Ask grounding options (`groundAbout`), `sparqlUpdates` policy (`deny`, `review`, `allow`), token budgets, and history retention days. |
-| `memory.json` / `memory.toml` | JSON / TOML | `live` | Agent memory review inbox rules, valid-time profile, project filters (`skip-projects`, `transcripts`, `redact`), and default dataset. |
+| `assistant.json` (per-dataset setting) | JSON | `live` (API) | Per-dataset Ask role overrides, data-sharing policy (`send`), repair limits, token budgets, deadlines, and history retention days. |
+| `memory.json` / `memory.toml` | JSON / TOML | `live` | Agent memory graphs, `agents.<name>.sparqlUpdates` (`immediate` default or `review`), consolidation, retention, CLI filters, and default dataset. |
 | `geo.json` (`--geo NAME=FILE`) | JSON | `restart` | Spatial index predicates, default CRS, haversine versus geodesic distance mode, and GeoSPARQL topological rewrite toggle. |
 | `.sparklesfmt.toml` | TOML | per-run | Formatter line width, indentation, prefix sorting, canonicalization, and `[lint]` rule severities for `sparkles fmt`, `sparkles lint`, and `sparkles lsp`. |
 

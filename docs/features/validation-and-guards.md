@@ -67,7 +67,7 @@ Install a rejecting SHACL guard on a running dataset with grandfathering enabled
 ```sh
 curl -X PUT http://localhost:3030/$/validation/catalog \
   -H 'Content-Type: application/json' \
-  -d '{"mode":"reject","grandfather":true,"shapesGraph":"urn:x-shapes:main"}'
+  -d '{"mode":"reject","baseline":"grandfather","shapes":{"graphs":["urn:x-shapes:main"]}}'
 ```
 
 Add `dryRun=true` on SPARQL Updates, Graph Store writes, uploads, or patches to preview guard findings before committing. Guards fail closed: an unreadable schema or invalid digest refuses writes until repaired.

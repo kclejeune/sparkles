@@ -50,7 +50,7 @@ curl -X POST http://localhost:3030/$/reason/catalog \
 
 curl -X PUT http://localhost:3030/$/reason/catalog/auto \
   -H 'Content-Type: application/json' \
-  -d '{"enabled":true,"profile":"auto"}'
+  -d '{"enabled":true}'
 ```
 
 ### Graph storage and layered storage

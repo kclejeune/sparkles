@@ -73,7 +73,7 @@ Sparkles reports a single violation naming the exact focus node and missing pred
 
 ```text
 conforms: false (1 result)
-  [Violation] MinCountConstraintComponent focus=<https://ops.example/refund-worker> path=<https://ops.example/runbook> : Every service needs exactly one runbook IRI.
+  [Violation] MinCountConstraintComponent focus=<https://ops.example/refund-worker> path=<https://ops.example/runbook> shape=_:b2 : Every service needs exactly one runbook IRI.
 ```
 
 ### SHACL Compact Syntax

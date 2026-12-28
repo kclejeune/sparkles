@@ -34,7 +34,7 @@ the embedding application. `sparkles-client` enables the `blocking` feature by d
 | `graphql`, `cypher` | GraphQL mapping execution and read-only openCypher engine. |
 | `backup`, `backup-s3`, `backup-encryption`, `backup-gcs`, `backup-azure` | Deduplicated backup repositories and cloud object-store backends. |
 | `mapping-sqlite`, `mapping-parquet`, `fmt`, `zstd`, `brotli` | Tabular mapping sources, formatter or linter API, and archive codecs. |
-| `full` | Server feature set (all features above except `geo-epsg`, `backup-gcs`, and `backup-azure`). |
+| `full` | Server feature set (all features above except `text-cjk-dict`, `geo-epsg`, `backup-encryption`, `backup-gcs`, and `backup-azure`). |
 
 `Dataset::open` loads RDFS-on-read settings, stored queries, and reasoning records
 automatically. If a persisted store configures a write-time validation guard
@@ -44,7 +44,8 @@ fail closed with `Error::GuardMissing` (`guard-missing`).
 ## Embedded `sparkles` quick start
 
 Open a local persistent directory or create an in-memory dataset, run a write transaction,
-and stream SPARQL solutions:
+and evaluate a SPARQL query. `Dataset::select` materializes its solutions in memory; use
+`Dataset::select_cursor` to stream large result sets:
 
 ```rust
 use sparkles::{Dataset, Error};
@@ -79,7 +80,11 @@ use sparkles_client::Client;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::from_env()?; // reads SPARKLES_SERVER and SPARKLES_TOKEN
     let ds = client.dataset("books");
-    let rows = ds.select("SELECT ?s WHERE { ?s ?p ?o } LIMIT 10").await?;
+    let rows = ds
+        .select("SELECT ?s WHERE { ?s ?p ?o } LIMIT 10")
+        .await?
+        .collect()
+        .await?;
     println!("rows: {}", rows.len());
     Ok(())
 }

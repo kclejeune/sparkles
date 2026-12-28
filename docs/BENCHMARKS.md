@@ -14,9 +14,9 @@ Reference suites run each engine alone on Forge (Intel Core i5-13500, 16 GiB RAM
 
 ![Warm HTTP query medians across 28 synthetic SPARQL queries at 10.5M triples on Forge on a logarithmic scale where lower is faster: Sparkles holds the lowest plotted median on all 28 plotted queries.](benchmarks/synthetic/figures/10.5m-warm.svg)
 
-On Forge (12 GiB cap, warm HTTP including ~3.5 ms client startup), Sparkles holds the lowest plotted median on all 28 synthetic queries (27 of 28 warm means in the recovered table), ahead of QLever on all 28 (median 3.8x), Fuseki on all 28 completed queries, and Oxigraph with 26 wins and 2 ties (median 100x). Sparkles ties Fluree within 10% on recovered `count-all` and `distinct-obj` and ties Oxigraph on `path-plus` and `values-star`.
+On Forge (12 GiB cap, warm HTTP including ~3.5 ms client startup), Sparkles holds the lowest plotted median on all 28 synthetic queries (27 of 28 warm means in the recovered table), ahead of QLever on all 28 (median 3.8x), Fuseki on all 27 default-stack completions and all 28 in the recovered table with a 256 MiB JVM stack, and Oxigraph with 26 wins and 2 ties (median 100x). Sparkles ties Fluree within 10% on recovered `count-all` and `distinct-obj` and ties Oxigraph on `path-plus` and `values-star`.
 
-Omitted points cover Fluree's `count-all` (recovered separately), Fluree's `optional-chain` (OOM-killed at 12 GiB) plus its 14 later unchecked queries, and Fuseki's `knows-reach` (default JVM stack overflow). See [synthetic methodology](benchmarks/synthetic/README.md), [synthetic results](benchmarks/synthetic/RESULTS.md), and the [1.05M warm chart](benchmarks/synthetic/figures/1.05m-warm.svg).
+Omitted points cover Fluree's `count-all` (recovered separately), Fluree's `optional-chain` (OOM-killed at 12 GiB) plus its 14 later unchecked queries, and Fuseki's `knows-reach`, which errored on the default JVM stack in the generated table. See [synthetic methodology](benchmarks/synthetic/README.md), [synthetic results](benchmarks/synthetic/RESULTS.md), and the [1.05M warm chart](benchmarks/synthetic/figures/1.05m-warm.svg).
 
 ### Reasoning speedups on OWL workloads
 
@@ -44,7 +44,7 @@ Each bar compares two Sparkles builds on a different EL, Horn, or RL stage, so p
 
 - **Bulk loading (Forge):** 10.5M triples load in 3.67 s versus 9.35 s for QLever, and 1.24B DBpedia loads in 480 s at 6,059 MiB peak RSS versus 1,674 s for QLever; Oxigraph read stdin to preserve blank nodes ([Loading](benchmarks/loading/README.md), [results](benchmarks/loading/RESULTS.md#bulk-loading)).
 - **Memory and disk (Forge):** the 10.5M index takes 287 MiB on disk (QLever 276 MiB) with 780 MiB post-run RSS; a 256 MiB block cache matches the 1 GiB default within 1% ([Memory](benchmarks/memory/README.md), [results](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys)).
-- **Durable writes (Forge and Atlas):** synced 10.5M churn reaches 684 commits/s (unsynced Oxigraph 715, synced Fuseki 26) and 16-writer group commit reaches 18,304 tx/s; beside one writer, 16 readers hold 2,198 reads/s at 1.05M versus 15.7 for Oxigraph ([Writes](benchmarks/writes/README.md), [results](benchmarks/writes/RESULTS.md)).
+- **Durable writes (`forge`):** synced 10.5M churn reaches 684 commits/s (unsynced Oxigraph 715, synced Fuseki 26) and 16-writer group commit reaches 18,304 tx/s; beside one writer, 16 readers hold 2,198 reads/s at 1.05M versus 15.7 for Oxigraph ([Writes](benchmarks/writes/README.md), [results](benchmarks/writes/RESULTS.md)).
 
 ### Search, spatial, and graph
 

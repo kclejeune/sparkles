@@ -30,7 +30,7 @@ curl -X PUT http://localhost:3030/$/text/freight \
 
 curl -X PUT http://localhost:3030/$/vector/freight/emb \
   -H 'content-type: application/json' \
-  -d '{"predicate":"http://example.org/emb","dimensions":3}'
+  -d '{"predicate":"http://example.org/emb","dimension":3}'
 ```
 
 ```sparql

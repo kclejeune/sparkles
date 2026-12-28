@@ -80,7 +80,7 @@ version = 1
 
 [[users]]
 name = "catalog-reader"
-password_hash = "argon2id$..."
+password = "$argon2id$v=19$m=19456,t=2,p=1$..."  # sparkles auth hash
 
 [[users.grants]]
 dataset = "books"

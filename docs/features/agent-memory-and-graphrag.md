@@ -24,16 +24,16 @@ GET  /$/memory/{ds}/inbox
 POST /$/memory/{ds}/promote
 ```
 
-Assert a cited fact and recall related facts from a running server over HTTP:
+Assert a cited fact against existing IRIs and recall related facts from a running server over HTTP. When introducing new entity IRIs, declare them in `entities` or pass `"allowUnknownIris": true`:
 
 ```sh
 curl -X POST http://localhost:3030/ops/facts \
   -H 'Content-Type: application/json' \
-  -d '{"source":"urn:ticket:412","facts":[{"s":"urn:svc:billing","p":"urn:owner","o":"urn:team:payments","quote":"Payments owns billing as of Q4."}]}'
+  -d '{"source":{"iri":"urn:ticket:412"},"facts":[{"s":"urn:svc:billing","p":"urn:owner","o":"urn:team:payments","quote":"Payments owns billing as of Q4."}]}'
 
 curl -X POST http://localhost:3030/ops/recall \
   -H 'Content-Type: application/json' \
-  -d '{"seed":"urn:svc:billing","limit":10}'
+  -d '{"seeds":["urn:svc:billing"],"maxTriples":10}'
 ```
 
 The same operations run natively over MCP (`memory` profile) and embedded libraries without running a server:

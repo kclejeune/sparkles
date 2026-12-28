@@ -19,20 +19,23 @@ POST /$/mcp
 GET  /$/mcp
 ```
 
-Launch a read-only stdio MCP server against a local dataset, or expose MCP on a running HTTP server with OAuth 2.1 sign-in:
+Launch a read-only stdio MCP server against a local dataset, or expose MCP on a running HTTP server with OAuth 2.1 sign-in using an auth file that defines an `[oidc]` provider:
 
 ```sh
 sparkles mcp --loc ./catalog --profile explore
-sparkles serve --loc ./catalog --mcp --mcp-profile explore --mcp-require-auth
+sparkles serve --loc catalog=./catalog --auth-config ./auth.toml \
+  --mcp --mcp-profile explore --mcp-require-auth
 ```
 
-MCP profiles scope which tools an agent sees: `all` (default), `explore` (read-only schema, SPARQL, paths, impact, and recommendations), `memory` (cited facts, recall, timelines, and shape templates), or admin subsets. HTTP MCP executes under the authenticated caller's dataset and graph grants, and publishes RFC 9728 OAuth metadata when `--mcp-require-auth` is enabled.
+MCP profiles scope which tools an agent sees: `all` (default), `explore` (read-only schema, SPARQL, paths, impact, and recommendations), `memory` (cited facts, recall, timelines, and shape templates), or admin subsets.
+
+HTTP MCP executes under the authenticated caller's dataset and graph grants. Passing `--mcp-require-auth` requires `--auth-config` and rejects anonymous callers, and RFC 9728 OAuth protected-resource metadata is published only when that auth config defines an `[oidc]` provider.
 
 ### Guarded writes and scratch branches
 
 Writes over MCP are disabled by default and require explicit opt-in flags plus write grants. Enabled write tools refuse `LOAD`, enforce active SHACL and ShEx write guards, and accept dry-run previews and `ifHead` preconditions.
 
-Setting `sparqlUpdates` to `"review"` redirects `main` updates onto a per-agent proposal branch instead of committing directly. Stored updates publish as typed MCP tools with optional ASK or SHACL preconditions, and approved metrics publish as versioned tools that Ask can invoke directly without a model call. Scratch-branch tools create, preview-merge, hand off to reviewers, and expire idle branches automatically via TTL.
+Setting `agents.<name>.sparqlUpdates` to `"review"` in `memory.json` redirects `main` updates onto a per-agent proposal branch instead of committing directly. Stored updates publish as typed MCP tools with optional ASK or SHACL preconditions, and approved metrics publish as versioned tools that Ask can invoke directly without a model call. Scratch-branch tools create, preview-merge, hand off to reviewers, and expire idle branches automatically via TTL.
 
 ## Grounded Ask
 
@@ -57,7 +60,7 @@ curl -X POST http://localhost:3030/catalog/ask \
 For quick terminal lookups against a local store, run `sparkles ask` directly:
 
 ```sh
-sparkles ask --loc ./catalog "Which services depend on the primary billing database?"
+sparkles ask --loc ./catalog catalog "Which services depend on the primary billing database?"
 ```
 
 ![Ask answer view showing cited rows, generated SPARQL, and follow-up controls](../images/ask-answer.png)
@@ -72,11 +75,11 @@ In `/ui/ask`, active pages attach their current resource or query as context chi
 
 ## Model providers and policies
 
-Ask, document extraction, and GraphRAG community summaries read ordered provider roles configured through `/$/models` or `--model-config`.
+Ask, document extraction, and GraphRAG community summaries read ordered provider roles configured through `/$/server/settings/models` or `--model-config`. `GET /$/models` is read-only and lists the effective providers and roles.
 
 ```http
 GET /$/models
-PUT /$/models
+PUT /$/server/settings/models
 ```
 
 Sparkles supports local Ollama instances alongside OpenAI-compatible and Anthropic endpoints using sealed named secrets. Per-dataset assistant settings at `/$/settings/{ds}/assistant` control whether query rows may leave the server, set per-request budgets and deadlines, and govern history retention.

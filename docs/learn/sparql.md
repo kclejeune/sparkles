@@ -155,7 +155,7 @@ SELECT ?dep ?doc ?verified WHERE {
 
 ## Query forms and atomic updates
 
-SPARQL defines four query forms beyond `SELECT`:
+SPARQL defines four query forms, including `SELECT`:
 
 - **`SELECT`:** returns a table of variable bindings.
 - **`ASK`:** returns a boolean indicating whether at least one solution exists.

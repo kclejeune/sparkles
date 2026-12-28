@@ -54,7 +54,7 @@ GET  /$/memory/{ds}/inbox
 ```sh
 curl -X POST http://localhost:3030/ops-demo/recall \
   -H 'Content-Type: application/json' \
-  -d '{"seed":"https://ops.example/billing","limit":10}'
+  -d '{"seeds":["https://ops.example/billing"],"maxTriples":10}'
 ```
 
 The browser Memory tab displays live values beside retired supersession chains, quotes, and review actions, while historical `--at` queries replay what an agent knew at any earlier commit.
