@@ -18,7 +18,7 @@ test('changing graph drops a delayed Individuals response and its labels', async
   const started = new Promise<void>((resolve) => {
     received = resolve;
   });
-  await page.route('**/$/ontology/uni/individuals?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/individuals?*', async (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('graph') === 'default') {
       received();
@@ -69,14 +69,14 @@ test('the first Individuals page waits for and pins the displayed summary commit
     received = r;
   });
   const reads: URL[] = [];
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     const response = await route.fetch();
     const json = await response.json();
     received();
     await held;
     await route.fulfill({ response, json: { ...json, commit: 101 } });
   });
-  await page.route('**/$/ontology/uni/individuals?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/individuals?*', async (route) => {
     const url = new URL(route.request().url());
     reads.push(url);
     await held;
@@ -120,7 +120,7 @@ test('a delayed reveal of the previous selection cannot open or scroll its type'
   const settled = new Promise<void>((resolve) => {
     finish = resolve;
   });
-  await page.route('**/$/ontology/uni/individuals?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/individuals?*', async (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('iri')?.endsWith('#ada')) {
       received();
@@ -169,7 +169,7 @@ const individualAnswer = (commit: number, label: string) => ({
 });
 
 async function pinnedSummary(page: import('@playwright/test').Page) {
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...(await response.json()), commit: 101 } });
   });
@@ -180,11 +180,11 @@ test('filter membership stays at the displayed commit after a failed root read',
 }) => {
   await pinnedSummary(page);
   const lookups: URL[] = [];
-  await page.route('**/$/ontology/uni/search?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/search?*', (route) => {
     expect(new URL(route.request().url()).searchParams.get('at')).toBe('commit:101');
     return route.fulfill({ json: { commit: 101, results: [{ iri: 'http://example.org/ada' }] } });
   });
-  await page.route('**/$/ontology/uni/individuals?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/individuals?*', async (route) => {
     const url = new URL(route.request().url());
     if (!url.searchParams.has('iri'))
       return route.fulfill({ status: 500, body: 'root read failed' });
@@ -209,7 +209,7 @@ for (const status of [404, 500]) {
     page,
   }) => {
     await pinnedSummary(page);
-    await page.route('**/$/ontology/uni/search?*', (route) =>
+    await page.route('**/api/v1/datasets/uni/ontology/search?*', (route) =>
       route.fulfill({
         json: {
           commit: 101,
@@ -217,7 +217,7 @@ for (const status of [404, 500]) {
         },
       }),
     );
-    await page.route('**/$/ontology/uni/individuals?*', async (route) => {
+    await page.route('**/api/v1/datasets/uni/ontology/individuals?*', async (route) => {
       const url = new URL(route.request().url());
       if (!url.searchParams.has('iri'))
         return route.fulfill({
@@ -260,13 +260,13 @@ test('historical inferred hits and their memberships share a scope and open the 
   await pinnedSummary(page);
   const iri = 'http://example.org/ada';
   const requests: URL[] = [];
-  await page.route('**/$/ontology/uni/search?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/search?*', (route) => {
     requests.push(new URL(route.request().url()));
     return route.fulfill({
       json: { commit: 99, inferences: { included: true, stale: true }, results: [{ iri }] },
     });
   });
-  await page.route('**/$/ontology/uni/individuals?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/individuals?*', (route) => {
     const u = new URL(route.request().url());
     if (!u.searchParams.has('iri'))
       return route.fulfill({

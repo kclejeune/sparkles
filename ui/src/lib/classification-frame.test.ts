@@ -195,7 +195,7 @@ describe('one pinned class frame', () => {
         expect(url.searchParams.get('classification')).toBe('kept');
         expect(url.searchParams.get('resultId')).toBe('result-a');
       } else {
-        expect(url.pathname).toContain('ds/classification');
+        expect(url.pathname).toContain('ds/ontology/classification');
         expect(url.searchParams.get('part')).toBe('status');
       }
       expect(url.searchParams.get('branch')).toBe('dev');
@@ -235,7 +235,7 @@ describe('one pinned class frame', () => {
     expect(model.parts.axioms.items.at(-1)).toEqual(axiomItem(100));
     expect(model.parts.axioms.next).toBeNull();
     for (const [i, { url, init }] of calls.slice(2).entries()) {
-      expect(url.pathname).toContain('ds/axioms');
+      expect(url.pathname).toContain('ds/ontology/axioms');
       expect(Object.fromEntries(url.searchParams)).toMatchObject({
         classification: 'kept',
         about: 'urn:A',

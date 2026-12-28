@@ -296,7 +296,7 @@ async function batch(
   if (lang === 'shex') {
     q.set('schema', 'guard');
     q.set('results', 'nonconformant');
-    const res = await request(`/${enc(ds)}/shex?${q}`, {
+    const res = await request(`/api/v1/datasets/${enc(ds)}/validation/shex?${q}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: new URLSearchParams({
@@ -350,7 +350,7 @@ async function recorded(
   for (const n of nodes) form.append('focus', nodeArg(n));
   let res: Response;
   try {
-    res = await request(`/$/validation/${enc(ds)}/results`, {
+    res = await request(`/api/v1/datasets/${enc(ds)}/validation/results`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: form.toString(),

@@ -36,7 +36,8 @@ export type Plan = {
   commit: number;
   body: ReturnType<typeof refactorBody>;
 };
-export const endpoint = (target: string) => `/$/ontology/${encodeURIComponent(target)}`;
+export const endpoint = (target: string) =>
+  `/api/v1/datasets/${encodeURIComponent(target)}/ontology`;
 export const post = (data: unknown, signal?: AbortSignal) => ({
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },

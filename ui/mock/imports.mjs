@@ -128,11 +128,19 @@ const key = (path) =>
     .join('/');
 
 export async function handleImports(req, res, url, seg, ctx) {
-  if (seg[0] !== '$' || seg[1] !== 'ontology' || seg[3] !== 'imports') return false;
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    !seg[3] ||
+    seg[4] !== 'ontology' ||
+    seg[5] !== 'imports'
+  )
+    return false;
   const { datasets, send, fail, readBody, quadSet, commitWrite } = ctx;
-  const ds = datasets.get(seg[2]);
-  if (!ds) return (fail(res, 404, `no such dataset: /${seg[2]}`), true);
-  const action = seg[4] ?? '';
+  const ds = datasets.get(seg[3]);
+  if (!ds) return (fail(res, 404, `no such dataset: /${seg[3]}`), true);
+  const action = seg[6] ?? '';
   const m = mapOf(ds);
   if (req.method === 'GET' && action === '') {
     send(res, 200, body(ds), 'application/json', { ETag: revision(m) });

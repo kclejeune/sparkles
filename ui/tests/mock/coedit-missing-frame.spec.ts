@@ -8,7 +8,9 @@ test('a directly opened missing entity frame is read-only and blocks new edits',
   request,
 }) => {
   const branch = 'coedit-missing-fresh';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'DoesNotExist')}`,
   );
@@ -24,7 +26,9 @@ test('discarding a draft after remote entity deletion leaves the missing frame r
   request,
 }) => {
   const branch = 'coedit-missing-discard';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
   );
@@ -43,7 +47,7 @@ test('discarding a draft after remote entity deletion leaves the missing frame r
   });
 
   const del = await request.delete(
-    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
+    `/api/v1/datasets/uni/ontology/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
   );
   expect(del.ok(), await del.text()).toBe(true);
 
@@ -62,8 +66,12 @@ test('keeping a draft across remote entity deletion reaches OntoPreview conflict
   request,
 }) => {
   const branch = 'coedit-missing-keep';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
-  const beforeSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
+  const beforeSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const preDeleteCommit: number = beforeSummary.commit;
 
   await page.goto(
@@ -81,10 +89,12 @@ test('keeping a draft across remote entity deletion reaches OntoPreview conflict
     .fill('Recover across remote deletion');
 
   const del = await request.delete(
-    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
+    `/api/v1/datasets/uni/ontology/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
   );
   expect(del.ok(), await del.text()).toBe(true);
-  const afterSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const afterSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const postDeleteCommit: number = afterSummary.commit;
   expect(postDeleteCommit).toBeGreaterThan(preDeleteCommit);
 
@@ -97,7 +107,7 @@ test('keeping a draft across remote entity deletion reaches OntoPreview conflict
     url: string;
     body: { merge?: boolean; ifHead?: number; entity?: string };
   }[] = [];
-  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     const url = route.request().url();
     const body = route.request().postDataJSON() as {
@@ -167,8 +177,12 @@ test('a label draft kept across an earlier conflict keeps Preview after subseque
 }) => {
   const RDFS_LABEL = 'http://www.w3.org/2000/01/rdf-schema#label';
   const branch = 'coedit-missing-double-keep';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
-  const beforeSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
+  const beforeSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const origCommit: number = beforeSummary.commit;
 
   await page.goto(
@@ -183,7 +197,7 @@ test('a label draft kept across an earlier conflict keeps Preview after subseque
   await form.getByRole('textbox', { name: 'Value', exact: true }).fill('Distinguished Professor');
 
   // First remote commit replaces the label while leaving the entity present.
-  const editRes = await request.post(`/$/ontology/uni/axioms?branch=${branch}`, {
+  const editRes = await request.post(`/api/v1/datasets/uni/ontology/axioms?branch=${branch}`, {
     data: {
       remove: [
         {
@@ -204,7 +218,9 @@ test('a label draft kept across an earlier conflict keeps Preview after subseque
     },
   });
   expect(editRes.ok(), await editRes.text()).toBe(true);
-  const afterEditSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const afterEditSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const afterEditCommit: number = afterEditSummary.commit;
   expect(afterEditCommit).toBeGreaterThan(origCommit);
 
@@ -222,10 +238,12 @@ test('a label draft kept across an earlier conflict keeps Preview after subseque
 
   // Second remote commit deletes the entity while the earlier kept draft is still open.
   const del = await request.delete(
-    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
+    `/api/v1/datasets/uni/ontology/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
   );
   expect(del.ok(), await del.text()).toBe(true);
-  const afterDeleteSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const afterDeleteSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const afterDeleteCommit: number = afterDeleteSummary.commit;
   expect(afterDeleteCommit).toBeGreaterThan(afterEditCommit);
 
@@ -237,7 +255,7 @@ test('a label draft kept across an earlier conflict keeps Preview after subseque
     url: string;
     body: { merge?: boolean; ifHead?: number; entity?: string };
   }[] = [];
-  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     const url = route.request().url();
     const body = route.request().postDataJSON() as {
@@ -303,7 +321,9 @@ test('a property carried over from a completed assertion cannot start a fresh as
   request,
 }) => {
   const branch = 'coedit-missing-carried-assert';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
 
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
@@ -329,7 +349,9 @@ test('a property carried over from a completed assertion cannot start a fresh as
   await expect(assertForm.getByLabel('Property', { exact: true })).toHaveValue('works for');
   await expect(assertForm.getByLabel('Value', { exact: true })).toHaveValue('');
 
-  const beforeSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const beforeSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const preDeleteCommit: number = beforeSummary.commit;
 
   // Start an annotation draft without typing a new assertion value.
@@ -341,10 +363,12 @@ test('a property carried over from a completed assertion cannot start a fresh as
     .fill('Recover annotation without unlocking assertions');
 
   const del = await request.delete(
-    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
+    `/api/v1/datasets/uni/ontology/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
   );
   expect(del.ok(), await del.text()).toBe(true);
-  const afterSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const afterSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const postDeleteCommit: number = afterSummary.commit;
   expect(postDeleteCommit).toBeGreaterThan(preDeleteCommit);
 
@@ -357,7 +381,7 @@ test('a property carried over from a completed assertion cannot start a fresh as
     url: string;
     body: { merge?: boolean; ifHead?: number; entity?: string };
   }[] = [];
-  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     const url = route.request().url();
     const body = route.request().postDataJSON() as {
@@ -428,7 +452,9 @@ test('editing only the language tag on a carried data-property assertion is pres
   request,
 }) => {
   const branch = 'coedit-missing-carried-lang-edit';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
 
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
@@ -454,17 +480,21 @@ test('editing only the language tag on a carried data-property assertion is pres
   await expect(assertForm.getByLabel('Value', { exact: true })).toHaveValue('');
   await expect(assertForm.getByLabel('Language', { exact: true })).toHaveValue('en');
 
-  const beforeSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const beforeSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const preDeleteCommit: number = beforeSummary.commit;
 
   // Edit ONLY the language tag (leave Value empty, no other draft open).
   await assertForm.getByLabel('Language', { exact: true }).fill('fr');
 
   const del = await request.delete(
-    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
+    `/api/v1/datasets/uni/ontology/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
   );
   expect(del.ok(), await del.text()).toBe(true);
-  const afterSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const afterSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const postDeleteCommit: number = afterSummary.commit;
   expect(postDeleteCommit).toBeGreaterThan(preDeleteCommit);
 
@@ -488,7 +518,7 @@ test('editing only the language tag on a carried data-property assertion is pres
       }>;
     };
   }[] = [];
-  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     const url = route.request().url();
     const body = route.request().postDataJSON() as (typeof seenRequests)[number]['body'];
@@ -565,7 +595,9 @@ test('clearing a carried data-property language tag preserves the assertion slot
   request,
 }) => {
   const branch = 'coedit-missing-carried-lang-clear';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
 
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
@@ -586,7 +618,9 @@ test('clearing a carried data-property language tag preserves the assertion slot
   await commitDialog.getByRole('button', { name: 'Commit', exact: true }).click();
   await expect(commitDialog).toBeHidden();
 
-  const beforeSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const beforeSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const preDeleteCommit: number = beforeSummary.commit;
 
   // Intentionally clear the carried language tag and also open an annotation draft.
@@ -599,10 +633,12 @@ test('clearing a carried data-property language tag preserves the assertion slot
     .fill('Annotation alongside cleared language tag');
 
   const del = await request.delete(
-    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
+    `/api/v1/datasets/uni/ontology/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
   );
   expect(del.ok(), await del.text()).toBe(true);
-  const afterSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const afterSummary = await (
+    await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`)
+  ).json();
   const postDeleteCommit: number = afterSummary.commit;
   expect(postDeleteCommit).toBeGreaterThan(preDeleteCommit);
 
@@ -625,7 +661,7 @@ test('clearing a carried data-property language tag preserves the assertion slot
       }>;
     };
   }[] = [];
-  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     const url = route.request().url();
     const body = route.request().postDataJSON() as (typeof seenRequests)[number]['body'];

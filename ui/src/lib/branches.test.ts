@@ -75,38 +75,50 @@ describe('dataset targets', () => {
   });
 
   it('moves the branch of an algorithm run into branch=, but not of its projections', () => {
-    expect(branchPath('/$/algo/prod%40dev/run?at=commit%3A3')).toBe(
-      '/$/algo/prod/run?at=commit%3A3&branch=dev',
+    expect(branchPath('/api/v1/datasets/prod%40dev/algorithms/runs?at=commit%3A3')).toBe(
+      '/api/v1/datasets/prod/algorithms/runs?at=commit%3A3&branch=dev',
     );
-    expect(branchPath('/$/algo/prod%40dev/projections')).toBe('/$/algo/prod%40dev/projections');
+    expect(branchPath('/api/v1/datasets/prod%40dev/algorithms/projections')).toBe(
+      '/api/v1/datasets/prod%40dev/algorithms/projections',
+    );
   });
 
   it('moves the branch of an admin route into branch=', () => {
-    expect(branchPath('/$/stats/prod%40dev')).toBe('/$/stats/prod?branch=dev');
-    expect(branchPath('/$/stats/prod%40dev?at=commit%3A3')).toBe(
-      '/$/stats/prod?at=commit%3A3&branch=dev',
+    expect(branchPath('/api/v1/datasets/prod%40dev/stats')).toBe(
+      '/api/v1/datasets/prod/stats?branch=dev',
     );
-    expect(branchPath('/$/commits/prod%40dev?limit=20')).toBe(
-      '/$/commits/prod?limit=20&branch=dev',
+    expect(branchPath('/api/v1/datasets/prod%40dev/stats?at=commit%3A3')).toBe(
+      '/api/v1/datasets/prod/stats?at=commit%3A3&branch=dev',
     );
-    expect(branchPath('/$/snapshots/prod%40dev/v1')).toBe('/$/snapshots/prod/v1?branch=dev');
-    expect(branchPath('/$/cache/clear/prod%40dev')).toBe('/$/cache/clear/prod?branch=dev');
-    expect(branchPath('/$/datasets/prod%40dev/clone')).toBe('/$/datasets/prod/clone?branch=dev');
-    expect(branchPath('/$/vector/prod%40dev/emb/recall')).toBe(
-      '/$/vector/prod/emb/recall?branch=dev',
+    expect(branchPath('/api/v1/datasets/prod%40dev/commits?limit=20')).toBe(
+      '/api/v1/datasets/prod/commits?limit=20&branch=dev',
     );
-    expect(branchPath('/$/vector-projections/prod%40dev')).toBe(
-      '/$/vector-projections/prod?branch=dev',
+    expect(branchPath('/api/v1/datasets/prod%40dev/snapshots/v1')).toBe(
+      '/api/v1/datasets/prod/snapshots/v1?branch=dev',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev/cache/clear')).toBe(
+      '/api/v1/datasets/prod/cache/clear?branch=dev',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev/clone')).toBe(
+      '/api/v1/datasets/prod/clone?branch=dev',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev/indexes/vector/emb/recall')).toBe(
+      '/api/v1/datasets/prod/indexes/vector/emb/recall?branch=dev',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev/indexes/vector-projections')).toBe(
+      '/api/v1/datasets/prod/indexes/vector-projections?branch=dev',
     );
   });
 
   it('leaves main, and the routes without branches, alone', () => {
-    expect(branchPath('/$/stats/prod')).toBe('/$/stats/prod');
-    expect(branchPath('/$/stats/prod%40main')).toBe('/$/stats/prod');
+    expect(branchPath('/api/v1/datasets/prod/stats')).toBe('/api/v1/datasets/prod/stats');
+    expect(branchPath('/api/v1/datasets/prod%40main/stats')).toBe('/api/v1/datasets/prod/stats');
     // the server refuses a branch here, so the target is passed through as a name
-    expect(branchPath('/$/quota/prod%40dev')).toBe('/$/quota/prod%40dev');
-    expect(branchPath('/$/datasets/prod%40dev')).toBe('/$/datasets/prod%40dev');
-    expect(branchPath('/$/tasks')).toBe('/$/tasks');
+    expect(branchPath('/api/v1/datasets/prod%40dev/settings/quota')).toBe(
+      '/api/v1/datasets/prod%40dev/settings/quota',
+    );
+    expect(branchPath('/api/v1/datasets/prod%40dev')).toBe('/api/v1/datasets/prod%40dev');
+    expect(branchPath('/api/v1/server/tasks')).toBe('/api/v1/server/tasks');
   });
 });
 
@@ -226,10 +238,10 @@ describe('requests on a branch', () => {
     await api.update(ds, 'INSERT DATA { <urn:a> <urn:b> 1 }');
     await api.branches('prod');
     expect(urls).toEqual([
-      '/$/stats/prod?branch=dev',
-      '/$/commits/prod?limit=5&branch=dev',
+      '/api/v1/datasets/prod/stats?branch=dev',
+      '/api/v1/datasets/prod/commits?limit=5&branch=dev',
       '/prod@dev/update?receipt=true',
-      '/$/branches/prod',
+      '/api/v1/datasets/prod/branches',
     ]);
   });
 

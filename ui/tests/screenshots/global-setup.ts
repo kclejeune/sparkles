@@ -78,9 +78,13 @@ export default async function globalSetup(_config: FullConfig) {
   process.once('exit', kill);
 
   try {
-    await poll(`${url}/$/geo/${DATASET}`, 'the spatial index', (s) => s.state === 'ready');
     await poll(
-      `${url}/$/text/${DATASET}`,
+      `${url}/api/v1/datasets/${DATASET}/indexes/geo`,
+      'the spatial index',
+      (s) => s.state === 'ready',
+    );
+    await poll(
+      `${url}/api/v1/datasets/${DATASET}/indexes/text`,
       'the full-text index',
       (s) => s.state === 'ready' && s.seq === s.storeSeq,
     );

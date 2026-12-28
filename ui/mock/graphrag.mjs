@@ -296,16 +296,17 @@ async function handleGroups(req, res, ds, ctx) {
 
 export async function handleGraphrag(req, res, url, seg, ctx) {
   const { datasets, send, fail, readBody } = ctx;
-  if (seg[0] === '$' && seg[1] === 'graph' && seg[3] === 'groups' && req.method === 'POST') {
-    const ds = datasets.get(seg[2]);
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || !seg[3]) return false;
+  if (seg[4] === 'graph' && seg[5] === 'groups' && req.method === 'POST') {
+    const ds = datasets.get(seg[3]);
     if (!ds) return false;
     return handleGroups(req, res, ds, ctx);
   }
-  if (seg[0] !== '$' || seg[1] !== 'graphrag' || !seg[2]) return false;
-  const ds = datasets.get(seg[2]);
-  if (!ds) return (fail(res, 404, `No such dataset: ${seg[2]}`), true);
+  if (seg[4] !== 'ai' || seg[5] !== 'graphrag') return false;
+  const ds = datasets.get(seg[3]);
+  if (!ds) return (fail(res, 404, `No such dataset: ${seg[3]}`), true);
   const enabled = use(ds.name);
-  const action = seg[3] ?? '';
+  const action = seg[6] ?? '';
   if (req.method === 'GET' && action === '') {
     const s = {
       dataset: ds.name,

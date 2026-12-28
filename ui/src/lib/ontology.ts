@@ -159,7 +159,7 @@ export async function ontologyMetrics(
   signal?: AbortSignal,
 ): Promise<OntologyMetrics> {
   const params = selParams(sel, { metrics: true, at: at ?? undefined });
-  const res = await request('/$/ontology/' + enc(target) + '?' + params, {
+  const res = await request('/api/v1/datasets/' + enc(target) + '/ontology?' + params, {
     headers: { Accept: 'application/json' },
     cache: 'no-store',
     signal,
@@ -399,7 +399,7 @@ export async function ontologySummary(
   sel: Selection,
   signal?: AbortSignal,
 ): Promise<{ summary: OntologySummary; etag: string | null }> {
-  const res = await request(`/$/ontology/${enc(target)}?${selParams(sel)}`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology?${selParams(sel)}`, {
     headers: { Accept: 'application/json' },
     cache: 'no-store',
     signal,
@@ -417,11 +417,14 @@ export async function ontologyHead(
   sel: Selection,
   signal?: AbortSignal,
 ): Promise<{ summary: OntologyHead; etag: string | null }> {
-  const res = await request(`/$/ontology/${enc(target)}?${selParams(sel, { view: 'head' })}`, {
-    headers: { Accept: 'application/json' },
-    cache: 'no-store',
-    signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${enc(target)}/ontology?${selParams(sel, { view: 'head' })}`,
+    {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal,
+    },
+  );
   return { summary: await readJson<OntologyHead>(res), etag: res.headers.get('ETag') };
 }
 
@@ -439,7 +442,7 @@ export async function ontologyEntities(
   let offset = 0;
   for (;;) {
     const p = selParams(sel, { kind: kinds.join(','), limit: 10_000, offset });
-    const res = await request(`/$/ontology/${enc(target)}/entities?${p}`, {
+    const res = await request(`/api/v1/datasets/${enc(target)}/ontology/entities?${p}`, {
       headers: { Accept: 'application/json' },
       cache: 'no-store',
       signal,
@@ -483,7 +486,7 @@ export async function entityCommitDiff(
     { graph: sel.graph, imports: false },
     { from: Math.max(seq - 1, 0), to: seq, entity: iri, assertions: true, limit },
   );
-  const res = await request(`/$/ontology/${enc(target)}/diff?${p}`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/diff?${p}`, {
     headers: { Accept: 'application/json' },
     signal,
   });
@@ -502,7 +505,7 @@ export async function ontologyDiff(
   signal?: AbortSignal,
 ): Promise<OntologyDiff> {
   const p = selParams(sel, { from, to });
-  const res = await request(`/$/ontology/${enc(target)}/diff?${p}`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/diff?${p}`, {
     headers: { Accept: 'application/json' },
     cache: 'no-store',
     signal,
@@ -529,7 +532,7 @@ export async function ontologyAxioms(
       offset,
       at: q.at,
     });
-    const res = await request(`/$/ontology/${enc(target)}/axioms?${p}`, {
+    const res = await request(`/api/v1/datasets/${enc(target)}/ontology/axioms?${p}`, {
       headers: { Accept: 'application/json' },
       cache: 'no-store',
       signal,
@@ -726,11 +729,14 @@ export async function ontologyEntity(
   at?: string,
 ): Promise<EntityReport | null> {
   try {
-    const res = await request(`/$/ontology/${enc(target)}/entity?${selParams(sel, { iri, at })}`, {
-      headers: { Accept: 'application/json' },
-      cache: 'no-store',
-      signal,
-    });
+    const res = await request(
+      `/api/v1/datasets/${enc(target)}/ontology/entity?${selParams(sel, { iri, at })}`,
+      {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        signal,
+      },
+    );
     const report = await readJson<EntityReport & { commit: number }>(res);
     if (at?.startsWith('commit:') && report.commit !== Number(at.slice(7)))
       throw new Error('The entity report changed the displayed commit.');
@@ -775,7 +781,7 @@ export async function classifyOntology(
     };
     if (partialRequested) payload.partial = true;
     if (options?.expansion) payload.expansion = options.expansion;
-    const res = await request(`/$/ontology/${enc(target)}/classify${query}`, {
+    const res = await request(`/api/v1/datasets/${enc(target)}/ontology/classify${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(payload),
@@ -877,7 +883,7 @@ export async function parseManchester(
   signal?: AbortSignal,
 ): Promise<{ ok: true; parsed: Parsed } | { ok: false; problem: ManchesterProblem }> {
   try {
-    const res = await request(`/$/ontology/${enc(target)}/parse`, {
+    const res = await request(`/api/v1/datasets/${enc(target)}/ontology/parse`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ ...selBody(sel), text, as }),
@@ -944,7 +950,7 @@ export async function dlQuery(
   signal?: AbortSignal,
 ): Promise<{ ok: true; result: DlQueryResult } | { ok: false; problem: ManchesterProblem }> {
   try {
-    const res = await request(`/$/ontology/${enc(target)}/dl-query`, {
+    const res = await request(`/api/v1/datasets/${enc(target)}/ontology/dl-query`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ ...selBody(sel), ...q }),
@@ -1039,7 +1045,7 @@ export async function editAxioms(
   };
   const r = await previewOr<EditAnswer>(
     () =>
-      request(`/$/ontology/${enc(target)}/axioms?${writeQuery(o)}`, {
+      request(`/api/v1/datasets/${enc(target)}/ontology/axioms?${writeQuery(o)}`, {
         method: 'POST',
         headers: writeHeaders(o, true),
         body: JSON.stringify(body),
@@ -1060,7 +1066,7 @@ export async function removeEntity(
   const p = selParams(sel, { iri });
   const r = await previewOr<EditAnswer>(
     () =>
-      request(`/$/ontology/${enc(target)}/entity?${p}&${writeQuery(o)}`, {
+      request(`/api/v1/datasets/${enc(target)}/ontology/entity?${p}&${writeQuery(o)}`, {
         method: 'DELETE',
         headers: writeHeaders(o, false),
         signal: o.signal,
@@ -1102,7 +1108,7 @@ export async function revertCommit(
   };
   const r = await previewOr<Record<string, unknown>>(
     () =>
-      request(`/$/revert/${enc(name)}?${p}`, {
+      request(`/api/v1/datasets/${enc(name)}/revert?${p}`, {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify(body),

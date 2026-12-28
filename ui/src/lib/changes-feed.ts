@@ -7,7 +7,7 @@ import { SseParser } from './ask-api';
 export type FeedCommit = { seq: number; timestamp?: string; kind?: string; message?: string };
 
 /**
- * Open `GET /{ds}/changes` as an event stream after commit `after` and call `on` for each
+ * Open `GET /api/v1/datasets/{ds}/change-feed` as an event stream after commit `after` and call `on` for each
  * commit made since, including the ones made before the stream opened. Resolves with the
  * number of the last commit delivered (`after` when there was none) when the stream ends,
  * which the server does after five minutes, so that the next call resumes from it. Rejects
@@ -21,10 +21,13 @@ export async function followCommits(
   signal: AbortSignal,
 ): Promise<number> {
   let last = after;
-  const res = await request(`/${encodeURIComponent(ds)}/changes?limit=1&after=commit:${after}`, {
-    headers: { Accept: 'text/event-stream' },
-    signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${encodeURIComponent(ds)}/change-feed?limit=1&after=commit:${after}`,
+    {
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    },
+  );
   const parser = new SseParser();
   const deliver = (text: string) => {
     for (const { event, data } of parser.push(text)) {

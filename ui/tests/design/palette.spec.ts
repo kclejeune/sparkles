@@ -86,7 +86,9 @@ test('each source answers on real data', async ({ browser }) => {
 
   // GO's classes through the server's typo-tolerant ranking; the first search builds the
   // index, which takes a while on a debug build
-  await page.request.get(`${BASE}/$/ontology/go/search?q=mito&limit=1`, { timeout: 120_000 });
+  await page.request.get(`${BASE}/api/v1/datasets/go/ontology/search?q=mito&limit=1`, {
+    timeout: 120_000,
+  });
   await page.goto(`${BASE}/ui/workbench/ontology?ds=go`);
   await expect(page.locator('main h1')).toBeAttached({ timeout: 60_000 });
   await open(page, false, '@mitochondrion inher');

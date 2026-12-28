@@ -18,15 +18,17 @@ test('review pages pin both commits, link removals to the base and reject a move
     approvals: { required: 1, approvedBy: [], changesBy: [] },
     updated: new Date().toISOString(),
   };
-  await page.route('**/$/vocabularies/uni', (r) => r.fulfill({ json: { vocabularies: [] } }));
-  await page.route('**/$/change-requests/uni**', (r) =>
+  await page.route('**/api/v1/datasets/uni/vocabularies', (r) =>
+    r.fulfill({ json: { vocabularies: [] } }),
+  );
+  await page.route('**/api/v1/datasets/uni/change-requests**', (r) =>
     r.fulfill({
       json: r.request().url().endsWith('/proposal') ? request : { changeRequests: [request] },
     }),
   );
   const pages: string[][] = [];
   let target = 4;
-  await page.route('**/uni/diff?**', (r) => {
+  await page.route('**/api/v1/datasets/uni/diff?**', (r) => {
     const q = new URL(r.request().url()).searchParams;
     if (q.has('limit')) pages.push([q.get('from')!, q.get('to')!]);
     const quads = Array.from({ length: Math.min(205, Number(q.get('limit'))) }, (_, i) => ({
@@ -79,7 +81,7 @@ test('review pages pin both commits, link removals to the base and reject a move
   target = 5;
   await approve.click();
   await expect(page.getByRole('alert')).toContainText('A branch moved');
-  await page.route('**/uni/diff?**', (r) =>
+  await page.route('**/api/v1/datasets/uni/diff?**', (r) =>
     r.fulfill({ status: 410, json: { error: 'Revision expired' } }),
   );
   await page.getByRole('button', { name: 'Refresh diff' }).click();
@@ -105,8 +107,10 @@ test('a governed merge pins the target and reloads review on head-moved', async 
   };
   let target = 4;
   const merges: unknown[] = [];
-  await page.route('**/$/vocabularies/uni', (r) => r.fulfill({ json: { vocabularies: [] } }));
-  await page.route('**/$/change-requests/uni**', (r) => {
+  await page.route('**/api/v1/datasets/uni/vocabularies', (r) =>
+    r.fulfill({ json: { vocabularies: [] } }),
+  );
+  await page.route('**/api/v1/datasets/uni/change-requests**', (r) => {
     if (r.request().url().endsWith('/merge')) {
       merges.push(r.request().postDataJSON());
       target = 5;
@@ -119,7 +123,7 @@ test('a governed merge pins the target and reloads review on head-moved', async 
       json: r.request().url().endsWith('/approved') ? request : { changeRequests: [request] },
     });
   });
-  await page.route('**/uni/diff?**', (r) =>
+  await page.route('**/api/v1/datasets/uni/diff?**', (r) =>
     r.fulfill({
       json: {
         datasetId: 'd',

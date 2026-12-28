@@ -44,7 +44,7 @@ let second = 0;
 let third = 0;
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', {
+  const r = await request.post('/api/v1/datasets', {
     data: { dbName: 'chronology', dbType: 'persistent' },
   });
   expect(r.ok(), await r.text()).toBe(true);
@@ -224,12 +224,12 @@ async function updateAt(request: APIRequestContext, path: string, sparql: string
 }
 
 open('compare reads the head of another branch', async ({ page, request }) => {
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: 'forked', dbType: 'persistent' },
   });
   expect(made.ok(), await made.text()).toBe(true);
   await updateAt(request, 'forked', `INSERT DATA { <${EX}root> <${EX}link> <${EX}base> }`);
-  const b = await request.post('/$/branches/forked', { data: { name: 'dev' } });
+  const b = await request.post('/api/v1/datasets/forked/branches', { data: { name: 'dev' } });
   expect(b.status()).toBe(201);
   await updateAt(request, 'forked', `INSERT DATA { <${EX}root> <${EX}link> <${EX}m> }`);
   await updateAt(request, 'forked@dev', `INSERT DATA { <${EX}root> <${EX}link> <${EX}d> }`);
@@ -266,7 +266,7 @@ open('compare reads the head of another branch', async ({ page, request }) => {
 });
 
 open('Compare on the server lists the rows the read cut', async ({ page, request }) => {
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: 'bulky', dbType: 'persistent' },
   });
   expect(made.ok(), await made.text()).toBe(true);

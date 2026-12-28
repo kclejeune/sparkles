@@ -52,7 +52,7 @@ async function blankHierarchy(page: Page, text: string, localFirst: boolean) {
     batches++;
     releaseLocal();
   });
-  await page.route('**/$/ontology/uni/hierarchy?**', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/hierarchy?**', async (route) => {
     const response = await route.fetch();
     const json = await response.json();
     let found = false;
@@ -166,7 +166,7 @@ test('a failed language refresh also leaves the Browse draft mounted', async ({ 
   await page.goto(`/ui/browse?ds=uni&iri=${encodeURIComponent(UNI + 'Student')}&edit=1`);
   const synonym = page.getByRole('textbox', { name: 'New synonym', exact: true });
   await synonym.fill('keep this draft');
-  await page.route('**/$/ontology/uni/term?**', (route) =>
+  await page.route('**/api/v1/datasets/uni/ontology/term?**', (route) =>
     route.fulfill({
       status: 503,
       json: { error: 'test refresh failure' },
@@ -311,7 +311,7 @@ test('an expansion completing after navigation cannot change the new entity grap
   const reading = new Promise<void>((resolve) => {
     started = resolve;
   });
-  await page.route('**/$/ontology/uni/term?**', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/term?**', async (route) => {
     if (new URL(route.request().url()).searchParams.get('iri') !== UNI + 'Student')
       return route.continue();
     const response = await route.fetch();

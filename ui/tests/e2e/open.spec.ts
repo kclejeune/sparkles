@@ -37,7 +37,7 @@ open('the new dataset dialog enables full-text search', async ({ page, request }
   await page.getByRole('checkbox', { name: /Enable full-text search/ }).check();
   await page.getByRole('button', { name: 'Create dataset' }).click();
   await expect(page.getByText('Created dataset searchable')).toBeVisible();
-  const status = await (await request.get('/$/text/searchable')).json();
+  const status = await (await request.get('/api/v1/datasets/searchable/indexes/text')).json();
   expect(status.state).toBe('ready');
   // every predicate (`PredicateSet::All`): the Full-text panel narrows them later
   expect(status.config.predicates).toBe('all');
@@ -46,7 +46,7 @@ open('the new dataset dialog enables full-text search', async ({ page, request }
 open(
   'an open server refuses writes from other sites and sends them no CORS',
   async ({ request }) => {
-    await request.post('/$/datasets', { data: { dbName: 'guarded', dbType: 'mem' } });
+    await request.post('/api/v1/datasets', { data: { dbName: 'guarded', dbType: 'mem' } });
     const update = 'INSERT DATA { <urn:x> <urn:p> 1 }';
     const sites: Record<string, string>[] = [
       { Origin: 'https://evil.example' },
@@ -60,7 +60,9 @@ open(
       expect(r.status()).toBe(403);
       expect((await r.json()).error).toBe('cross-origin request refused');
     }
-    const read = await request.get('/$/datasets', { headers: { Origin: 'https://evil.example' } });
+    const read = await request.get('/api/v1/datasets', {
+      headers: { Origin: 'https://evil.example' },
+    });
     expect(read.ok()).toBe(true);
     expect(read.headers()['access-control-allow-origin']).toBeUndefined();
     // a client that is not a browser still writes

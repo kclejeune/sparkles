@@ -25,7 +25,7 @@ export type RunningQuery = {
 };
 
 export function listRunning(dataset: string, signal?: AbortSignal) {
-  return json<RunningQuery[]>('/$/running?dataset=' + enc(dataset), {
+  return json<RunningQuery[]>('/api/v1/server/queries?dataset=' + enc(dataset), {
     ...workspaceRead(signal),
     cache: 'no-store',
   });

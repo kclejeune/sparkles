@@ -71,7 +71,7 @@ test('A4: the k shortest paths from Alice to Lyon are listed in order of length'
 anonymous(
   'A6: a reader who cannot see where Alice works finds no path through Acme',
   async ({ page }) => {
-    const login = await page.request.post('/$/auth/login', {
+    const login = await page.request.post('/api/v1/auth/login', {
       data: { user: READER, password: PASSWORD },
     });
     expect(login.ok()).toBe(true);

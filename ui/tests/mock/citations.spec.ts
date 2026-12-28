@@ -22,7 +22,7 @@ async function headAt(page: Page, seq: number, own = 0) {
     generation: 'g',
     bulk: false,
   }));
-  await page.route('**/$/commits/org?*', (r) =>
+  await page.route('**/api/v1/datasets/org/commits?*', (r) =>
     r.fulfill({
       json: {
         dataset: 'org',
@@ -56,7 +56,7 @@ async function seededReport(page: Page, over: Record<string, unknown> = {}) {
     ...over,
   };
   const row = { iri, level: 0, parent: null, memberCount: 1 };
-  await page.route('**/$/graphrag/org/communities', (r) =>
+  await page.route('**/api/v1/datasets/org/ai/graphrag/communities', (r) =>
     r.fulfill({
       json: {
         available: true,
@@ -67,7 +67,7 @@ async function seededReport(page: Page, over: Record<string, unknown> = {}) {
       },
     }),
   );
-  await page.route('**/$/graphrag/org/community?*', (r) => {
+  await page.route('**/api/v1/datasets/org/ai/graphrag/community?*', (r) => {
     const second = new URL(r.request().url()).searchParams.get('iri') === `${iri}2`;
     return r.fulfill({
       json: {
@@ -179,7 +179,7 @@ test('GraphRAG’s own commits make neither an answer nor a report stale', async
   await seededReport(page);
   await page.goto('/ui/datasets/org?tab=communities');
   const panel = page.getByTestId('communities');
-  const read = page.waitForResponse('**/$/commits/org?*');
+  const read = page.waitForResponse('**/api/v1/datasets/org/commits?*');
   await panel.getByRole('button', { name: /The payments team/ }).click();
   await read;
   await panel.getByRole('button', { name: 'Trace the sources of finding 1' }).click();
@@ -201,7 +201,7 @@ test('a report shows Stale, and a finding leads to its fact, commit and entity',
     .click();
   await expect(detail.getByTestId('stale-badge')).toHaveText('Stale');
   await expect(detail).toContainText('read commit 1, and the graph has changed since');
-  const recall = page.waitForRequest('**/org/recall');
+  const recall = page.waitForRequest('**/api/v1/datasets/org/memory/recall');
   const opener = detail.getByRole('button', { name: 'Trace the sources of finding 1' });
   await opener.click();
   expect((await recall).postDataJSON()).toMatchObject({ seeds: [`${RES}kai`], at: 'commit:1' });
@@ -234,7 +234,7 @@ test('a global answer leads through its point and report, and names a replaced o
   await expect(dialog).toContainText('90 of 100');
   await page.keyboard.press('Escape');
 
-  await page.route('**/$/graphrag/org/communities', (r) =>
+  await page.route('**/api/v1/datasets/org/ai/graphrag/communities', (r) =>
     r.fulfill({ json: { available: true, communities: [] } }),
   );
   await turn.getByRole('button', { name: /^Most of the work/ }).click();
@@ -250,7 +250,7 @@ for (const [status, phase, text] of [
   test(`evidence answered with ${status} is ${phase}, not empty`, async ({ page }) => {
     const turn = await ask(page, TEAM);
     const refuse = (r: Route) => r.fulfill({ status, json: { error: 'refused by the test' } });
-    await page.route('**/org/recall', refuse);
+    await page.route('**/api/v1/datasets/org/memory/recall', refuse);
     await turn.getByRole('button', { name: 'Ana Lima is in the answer' }).click();
     await expect(trace(page)).toHaveAttribute('data-phase', phase);
     const dialog = chain(page);
@@ -260,7 +260,7 @@ for (const [status, phase, text] of [
     // the sentence and its row stay, and a failed read can be tried again
     await expect(dialog).toContainText('Row 1');
     if (phase === 'unsupported') return;
-    await page.unroute('**/org/recall', refuse);
+    await page.unroute('**/api/v1/datasets/org/memory/recall', refuse);
     await dialog.getByRole('button', { name: 'Retry' }).click();
     await expect(trace(page)).toHaveAttribute('data-phase', 'ready');
   });
@@ -268,7 +268,7 @@ for (const [status, phase, text] of [
 test('the evidence of a closed sentence never lands in the next one', async ({ page }) => {
   const turn = await ask(page, TEAM);
   let asked = 0;
-  const held = await hold(page, '**/org/recall', async (r) => {
+  const held = await hold(page, '**/api/v1/datasets/org/memory/recall', async (r) => {
     if (asked++) return r.fallback();
     await r.fulfill({ status: 500, json: { error: 'late failure' } });
   });
@@ -329,7 +329,7 @@ test('an answer on the Query page belongs to its own result, not to a later run'
   await options.click();
   await reasoning.selectOption('');
   await options.click();
-  const recall = page.waitForRequest('**/org/recall');
+  const recall = page.waitForRequest('**/api/v1/datasets/org/memory/recall');
   await answer.getByRole('button', SENTENCE).click();
   expect((await recall).postDataJSON()).toMatchObject({ at: 'commit:1', reasoning: false });
   await expect(trace(page)).toHaveAttribute('data-phase', 'stale');
@@ -347,7 +347,7 @@ test('an answer on the Query page belongs to its own result, not to a later run'
 test('a point that names no finding gives its report’s facts as context only', async ({ page }) => {
   await headAt(page, 1);
   await seededReport(page);
-  await page.route('**/org/ask', async (r) => {
+  await page.route('**/api/v1/datasets/org/ai/asks', async (r) => {
     const response = await r.fetch();
     const body = (await response.text()).replaceAll(
       '"findings":["urn:uuid:r1#f1"]',
@@ -369,7 +369,7 @@ test('the failed read of a context report leaves the cited fact its own state', 
   await headAt(page, 1);
   await seededReport(page);
   // the point lists a report it names no finding of before the one it cites
-  await page.route('**/org/ask', async (r) => {
+  await page.route('**/api/v1/datasets/org/ai/asks', async (r) => {
     const response = await r.fetch();
     const body = (await response.text()).replaceAll(
       '"reports":["urn:uuid:r1"]',
@@ -377,7 +377,7 @@ test('the failed read of a context report leaves the cited fact its own state', 
     );
     await r.fulfill({ response, body });
   });
-  await page.route('**/org/recall', (r) =>
+  await page.route('**/api/v1/datasets/org/memory/recall', (r) =>
     r.request().postData()?.includes('resource/lee')
       ? r.fulfill({ status: 403, json: { error: 'no' } })
       : r.fulfill({
@@ -412,7 +412,7 @@ test('a kept report makes an answer stale although a later build ran', async ({ 
   // the last build read commit 3, but the cited report was kept from commit 1
   await headAt(page, 2, 2);
   await seededReport(page);
-  await page.route('**/$/graphrag/org', (r) =>
+  await page.route('**/api/v1/datasets/org/ai/graphrag', (r) =>
     r.fulfill({ json: { available: true, enabled: true, lastBuild: { sourceCommit: 3 } } }),
   );
   const turn = await ask(page, 'What are the main areas of work?');
@@ -423,10 +423,10 @@ test('a commit on a named branch makes its answer stale while main stays put', a
   await page.clock.install();
   let head = 4;
   const commit = () => ({ seq: head, kind: 'update', ref: `commit:${head}`, parent: head - 1 });
-  await page.route(/\/\$\/commits\/org\?.*branch=dev/, (r) =>
+  await page.route(/\/api\/v1\/datasets\/org\/commits\?.*branch=dev/, (r) =>
     r.fulfill({ json: { head, complete: true, commits: [commit()], next: null } }),
   );
-  await page.route('**/$/branches/org', (r) =>
+  await page.route('**/api/v1/datasets/org/branches', (r) =>
     r.fulfill({ json: { branches: [{ name: 'dev', id: 'b1', head }] } }),
   );
   const record = {
@@ -441,9 +441,11 @@ test('a commit on a named branch makes its answer stale while main stays put', a
     query: 'ASK {}',
     answer: { summary: { text: 'Ana is there [1].', citations: [1] } },
   };
-  await page.route('**/$/asks/org?*', (r) => r.fulfill({ json: { asks: [record] } }));
+  await page.route('**/api/v1/datasets/org/ai/asks?*', (r) =>
+    r.fulfill({ json: { asks: [record] } }),
+  );
   await page.goto('/ui/ask?ds=org');
-  const read = page.waitForResponse(/\/\$\/commits\/org\?.*branch=dev/);
+  const read = page.waitForResponse(/\/api\/v1\/datasets\/org\/commits\?.*branch=dev/);
   await page.getByRole('button', { name: /Question a/ }).click();
   const turn = page.getByRole('article', { name: 'Question a' });
   await expect(turn).toContainText('dev · commit:4');
@@ -457,7 +459,7 @@ test('a commit on a named branch makes its answer stale while main stays put', a
 test('a fact the bounded read left out is not said to lack a source', async ({ page }) => {
   await headAt(page, 1);
   await seededReport(page);
-  await page.route('**/org/recall', (r) =>
+  await page.route('**/api/v1/datasets/org/memory/recall', (r) =>
     r.fulfill({
       json: {
         dataset: 'org',

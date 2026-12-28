@@ -62,7 +62,7 @@ const RESULTS = {
 
 type Answer = { status?: number; json: unknown };
 async function record(page: Page, answers: Record<string, Answer | (() => Answer)>) {
-  await page.route(`**/$/validation/${NAME}/*`, (route) => {
+  await page.route(`**/api/v1/datasets/${NAME}/validation/*`, (route) => {
     const what = new URL(route.request().url()).pathname.split('/').pop()!;
     const a = answers[what];
     const { status = 200, json } = typeof a === 'function' ? a() : a;
@@ -71,8 +71,8 @@ async function record(page: Page, answers: Record<string, Answer | (() => Answer
 }
 
 test.beforeEach(async ({ request }) => {
-  await request.post('/$/datasets', { data: { dbName: NAME, dbType: 'mem' } });
-  await request.put(`/$/validation/${NAME}`, {
+  await request.post('/api/v1/datasets', { data: { dbName: NAME, dbType: 'mem' } });
+  await request.put(`/api/v1/datasets/${NAME}/settings/validation`, {
     data: { mode: 'warn', shapes: { inline: SHAPES } },
   });
 });
@@ -167,7 +167,7 @@ test('a long search and a backfill run as tasks', async ({ page }) => {
     },
   });
   let polls = 0;
-  await page.route('**/$/tasks/find-1', (route) =>
+  await page.route('**/api/v1/server/tasks/find-1', (route) =>
     route.fulfill({
       json: polls++
         ? task('find-1', 'done', { finishedAt: '2026-12-07T10:00:01Z', detail: found })
@@ -226,7 +226,7 @@ test('an answer for an earlier choice of commits is dropped', async ({ page }) =
   let release = () => {};
   const held = new Promise<void>((done) => (release = done));
   let asked = '';
-  await page.route(`**/$/validation/${NAME}/results?*shape=*`, async (route) => {
+  await page.route(`**/api/v1/datasets/${NAME}/validation/results?*shape=*`, async (route) => {
     asked = new URL(route.request().url()).searchParams.get('at') ?? '';
     await held;
     // the page stopped the request
@@ -249,7 +249,7 @@ test('a link removed during its lookup opens nothing', async ({ page }) => {
   let release = () => {};
   const held = new Promise<void>((done) => (release = done));
   let asked = false;
-  await page.route(`**/$/commits/${NAME}?*before=7*`, async (route) => {
+  await page.route(`**/api/v1/datasets/${NAME}/commits?*before=7*`, async (route) => {
     asked = true;
     await held;
     await route.continue().catch(() => {});

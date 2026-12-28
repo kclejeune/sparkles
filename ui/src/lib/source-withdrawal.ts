@@ -762,7 +762,7 @@ const post = <T>(path: string, body: unknown, signal?: AbortSignal) =>
 /** Preview a claim withdrawal. Its route has no precondition on the branch identity. */
 const claimPreview = (ds: string, iri: string, digest: string, head: number, signal: AbortSignal) =>
   post<ClaimWithdrawal>(
-    `/${enc(ds)}/claims/withdraw`,
+    `/api/v1/datasets/${enc(ds)}/claims/withdraw`,
     {
       withdrawals: [{ key: 'claim', target: iri, targetDigest: digest }],
       ifHead: head,
@@ -773,7 +773,7 @@ const claimPreview = (ds: string, iri: string, digest: string, head: number, sig
 
 async function resolveClaim(ds: string, iri: string, signal: AbortSignal): Promise<string> {
   const { resolved } = await post<{ resolved: { record?: { recordDigest: string | null } }[] }>(
-    `/${enc(ds)}/claims/resolve`,
+    `/api/v1/datasets/${enc(ds)}/claims/resolve`,
     { references: [{ key: 'claim', record: { iri, kinds: ['Claim'] } }] },
     signal,
   );
@@ -790,7 +790,7 @@ async function claimDependents(
 ): Promise<{ items: WithdrawalItem[]; gaps: Gap[] }> {
   try {
     const found = await post<Dependents>(
-      `/${enc(ds)}/claims/dependents`,
+      `/api/v1/datasets/${enc(ds)}/claims/dependents`,
       { changed: changedRecords, transitive: true },
       signal,
     );

@@ -33,14 +33,19 @@ export class WorkspaceServer extends SimServer {
 
   handle = (path: string, init: RequestInit = {}) => {
     const url = new URL(path, location.href);
-    if (url.pathname === '/$/whoami' || url.pathname === '/$/auth/config')
+    if (url.pathname === '/api/v1/auth/me' || url.pathname === '/api/v1/auth/config')
       return this.fetch(path, init);
     this.requests++;
     const text = String(init.body ?? '');
     const method = init.method ?? 'GET';
     if (
       method !== 'GET' &&
-      !(method === 'POST' && /\/(sparql|shacl|check|queries\/[^/]+)$/.test(url.pathname))
+      !(
+        method === 'POST' &&
+        /\/(sparql|sparql\/check|shacl|validation\/shacl|validation\/shex|stored-queries\/[^/]+\/run)$/.test(
+          url.pathname,
+        )
+      )
     )
       this.faults.push(`${method} ${path}`);
     if (init.signal?.aborted) return Promise.reject(init.signal.reason);

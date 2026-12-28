@@ -1,6 +1,6 @@
 // The algorithm lenses (docs/specs/U10-canvas-lenses.md §2.3 and §3.2): F14 algorithms run
 // as view-only runs, either over the drawn graph through `SERVICE algo:` on `/{ds}/sparql`,
-// or over a projection of the dataset through `POST /$/algo/{ds}/run` with `nodes` and
+// or over a projection of the dataset through `POST /api/v1/datasets/{ds}/algorithms/runs` with `nodes` and
 // `keep`, in the background with progress when the run takes a while. Nothing is written.
 import * as api from './api';
 import type { Term } from './api';
@@ -310,7 +310,7 @@ type RunAnswer = {
   };
 };
 
-/** The answer of `POST /$/algo/{ds}/run`: `202` with a task, or the rows. */
+/** The answer of `POST /api/v1/datasets/{ds}/algorithms/runs`: `202` with a task, or the rows. */
 type Posted = { task: api.Task & { joined?: boolean } } | { answer: RunAnswer };
 
 export type ProjectionContext = {
@@ -384,7 +384,7 @@ export async function runProjection(
   const pathAt = (at: string | undefined) => {
     const q = new URLSearchParams();
     if (at) q.set('at', at);
-    return `/$/algo/${encodeURIComponent(ctx.ds)}/run${q.size ? `?${q}` : ''}`;
+    return `/api/v1/datasets/${encodeURIComponent(ctx.ds)}/algorithms/runs${q.size ? `?${q}` : ''}`;
   };
   const base = {
     algorithm: spec.id,
@@ -486,10 +486,10 @@ export async function runProjection(
   return { ...out, commit: first.answer.run?.commit, cached: first.answer.run?.cached };
 }
 
-/** Stop a background run with `DELETE /$/tasks/{id}`. False when the server refused. */
+/** Stop a background run with `POST /api/v1/server/tasks/{id}/cancel`. False when the server refused. */
 export async function cancelRun(id: string): Promise<boolean> {
   try {
-    await api.request(`/$/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await api.request(`/api/v1/server/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
     return true;
   } catch {
     return false;
@@ -503,7 +503,7 @@ export async function cancelRun(id: string): Promise<boolean> {
 export async function projections(ds: string, signal?: AbortSignal): Promise<string[] | null> {
   try {
     const j = await api.json<{ projections?: { name: string }[] }>(
-      `/$/algo/${encodeURIComponent(ds)}/projections`,
+      `/api/v1/datasets/${encodeURIComponent(ds)}/algorithms/projections`,
       { signal },
     );
     return (j?.projections ?? []).map((p) => p.name).sort();
@@ -539,12 +539,15 @@ export async function readMemberships(
   const out: Memberships = { available: true, memberships: [], communities: [] };
   const seen = new Set<string>();
   for (const c of chunk(iris, MAX_RUN_NODES)) {
-    const j = await api.json<Memberships>(`/$/graphrag/${encodeURIComponent(ds)}/memberships`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nodes: c, ...(level != null ? { level } : {}) }),
-      signal,
-    });
+    const j = await api.json<Memberships>(
+      `/api/v1/datasets/${encodeURIComponent(ds)}/ai/graphrag/memberships`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nodes: c, ...(level != null ? { level } : {}) }),
+        signal,
+      },
+    );
     if (!j.available) return { ...j, memberships: [], communities: [] };
     out.memberships.push(...j.memberships);
     for (const k of j.communities)

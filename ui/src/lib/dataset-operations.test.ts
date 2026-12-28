@@ -4,7 +4,7 @@ import { createView, listViews, retryKey } from './dataset-operations';
 afterEach(() => vi.unstubAllGlobals());
 
 const signal = new AbortController().signal;
-const root = '/$/views/people';
+const root = '/api/v1/datasets/people/views';
 const query = 'SELECT * WHERE { ?s ?p ?o }';
 
 it('refuses to replace a view even when the initial list failed or was stale', async () => {

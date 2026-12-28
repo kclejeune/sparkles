@@ -32,7 +32,7 @@ let third = 0;
 let fourth = 0;
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', {
+  const r = await request.post('/api/v1/datasets', {
     data: { dbName: 'chronodiff', dbType: 'persistent' },
   });
   expect(r.ok(), await r.text()).toBe(true);

@@ -43,7 +43,11 @@ function watch(page: Page) {
   const seen: Seen[] = [];
   const onRequest = (r: Request) => {
     const u = new URL(r.url());
-    if (!u.pathname.startsWith(`/$/ontology/${DS}`) && !u.pathname.startsWith(`/${DS}/`)) return;
+    if (
+      !u.pathname.startsWith(`/api/v1/datasets/${DS}/ontology`) &&
+      !u.pathname.startsWith(`/${DS}/`)
+    )
+      return;
     seen.push({ path: u.pathname, query: u.search, body: r.postData() ?? '' });
   };
   page.on('request', onRequest);
@@ -54,7 +58,7 @@ function watch(page: Page) {
   };
 }
 
-const route = (s: Seen, name: string) => s.path === `/$/ontology/${DS}/${name}`;
+const route = (s: Seen, name: string) => s.path === `/api/v1/datasets/${DS}/ontology/${name}`;
 /** A SPARQL request that reads the labels of every subject of the graph. */
 const wholeLabelQuery = (s: Seen) =>
   s.path.endsWith('/sparql') && /\?s \?p \?l/.test(s.body) && !/VALUES \?s|\?s a \?t/.test(s.body);
@@ -62,7 +66,7 @@ const wholeLabelQuery = (s: Seen) =>
 const tree = (page: Page) => page.getByRole('tree', { name: 'Classes (asserted)' });
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const loaded = await request.post(`/${DS}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
@@ -89,7 +93,9 @@ open('opening the editor reads the summary and one level of the tree', async ({ 
   ).toHaveLength(0);
   expect(w.seen.filter(wholeLabelQuery), 'labels of the whole graph').toHaveLength(0);
   expect(w.seen.filter((s) => route(s, 'hierarchy')).length).toBeLessThanOrEqual(2);
-  expect(w.seen.filter((s) => s.path === `/$/ontology/${DS}`).length).toBeLessThanOrEqual(2);
+  expect(
+    w.seen.filter((s) => s.path === `/api/v1/datasets/${DS}/ontology`).length,
+  ).toBeLessThanOrEqual(2);
 });
 
 open('a long level draws a screenful of rows and pages on request', async ({ page }) => {

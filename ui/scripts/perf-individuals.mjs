@@ -102,7 +102,7 @@ async function api(path, init) {
   });
   return text ? JSON.parse(text) : null;
 }
-const made = await fetch(backend + '/$/datasets', {
+const made = await fetch(backend + '/api/v1/datasets', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({ dbName: ds, dbType: 'persistent' }),
@@ -114,7 +114,7 @@ const loaded = await fetch(backend + '/' + ds + '/data', {
   body: turtle,
 });
 if (!loaded.ok) throw new Error(await loaded.text());
-const route = '/$/ontology/' + ds + '/individuals';
+const route = '/api/v1/datasets/' + ds + '/ontology/individuals';
 const root = await api(route + '?limit=100');
 expect(root.individuals).toHaveLength(0);
 expect(root.groups.map((g) => [g.type?.iri ?? null, g.total])).toEqual([
@@ -138,8 +138,9 @@ const located = await api(
 );
 expect(located.individuals[0].types).toHaveLength(2);
 const object = await api(
-  '/$/ontology/' +
+  '/api/v1/datasets/' +
     ds +
+    '/ontology' +
     '/entity?' +
     new URLSearchParams({ iri: ns + 'objectOnly', at: 'commit:' + root.commit }),
 );

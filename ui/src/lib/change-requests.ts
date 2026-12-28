@@ -97,7 +97,7 @@ const post = (body: unknown, beforeSend?: Guard, method = 'POST') => ({
 });
 
 export const listVocabularies = (ds: string, signal?: AbortSignal) =>
-  json<{ vocabularies: Vocabulary[] }>(`/$/vocabularies/${enc(ds)}`, { signal });
+  json<{ vocabularies: Vocabulary[] }>(`/api/v1/datasets/${enc(ds)}/vocabularies`, { signal });
 
 /** A page of requests, newest first: `after` is the previous page's `next`. */
 export function listRequests(
@@ -108,24 +108,30 @@ export function listRequests(
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(f)) if (v != null && v !== '') q.set(k, String(v));
   const t = q.toString();
-  return json<ChangeRequestList>(`/$/change-requests/${enc(ds)}${t ? `?${t}` : ''}`, { signal });
+  return json<ChangeRequestList>(`/api/v1/datasets/${enc(ds)}/change-requests${t ? `?${t}` : ''}`, {
+    signal,
+  });
 }
 
 export const getRequest = (ds: string, id: string, signal?: AbortSignal) =>
-  json<ChangeRequest>(`/$/change-requests/${enc(ds)}/${enc(id)}`, { signal });
+  json<ChangeRequest>(`/api/v1/datasets/${enc(ds)}/change-requests/${enc(id)}`, { signal });
 
 export const createRequest = (
   ds: string,
   r: { vocabulary: string; source: string; title: string; description?: string; review?: boolean },
   beforeSend?: Guard,
-) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}`, post(r, beforeSend));
+) => json<ChangeRequest>(`/api/v1/datasets/${enc(ds)}/change-requests`, post(r, beforeSend));
 
 export const updateRequest = (
   ds: string,
   id: string,
   p: { title?: string; description?: string; status?: RequestStatus },
   beforeSend?: Guard,
-) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}/${enc(id)}`, post(p, beforeSend, 'PATCH'));
+) =>
+  json<ChangeRequest>(
+    `/api/v1/datasets/${enc(ds)}/change-requests/${enc(id)}`,
+    post(p, beforeSend, 'PATCH'),
+  );
 
 /** A review; an approval names the source head the reviewer read. */
 export const reviewRequest = (
@@ -133,14 +139,22 @@ export const reviewRequest = (
   id: string,
   r: { verdict: Verdict; body?: string; head?: number },
   beforeSend?: Guard,
-) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}/${enc(id)}/reviews`, post(r, beforeSend));
+) =>
+  json<ChangeRequest>(
+    `/api/v1/datasets/${enc(ds)}/change-requests/${enc(id)}/reviews`,
+    post(r, beforeSend),
+  );
 
 export const mergeRequest = (
   ds: string,
   id: string,
   m: { message?: string; expect: { target: number } },
   beforeSend?: Guard,
-) => json<unknown>(`/$/change-requests/${enc(ds)}/${enc(id)}/merge`, post(m, beforeSend));
+) =>
+  json<unknown>(
+    `/api/v1/datasets/${enc(ds)}/change-requests/${enc(id)}/merge`,
+    post(m, beforeSend),
+  );
 
 /** How a state reads. */
 export function stateLabel(s: RequestState): string {

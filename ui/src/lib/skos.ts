@@ -818,9 +818,9 @@ export const SESSION_PREFIX = 'skos';
 
 let shapesText: Promise<string> | null = null;
 
-/** `GET /$/skos/shapes`: the built-in SKOS shapes as Turtle, read once. */
+/** `GET /api/v1/tools/skos/shapes`: the built-in SKOS shapes as Turtle, read once. */
 export function skosShapes(): Promise<string> {
-  shapesText ??= request('/$/skos/shapes', { headers: { Accept: 'text/turtle' } })
+  shapesText ??= request('/api/v1/tools/skos/shapes', { headers: { Accept: 'text/turtle' } })
     .then((r) => r.text())
     .catch((e) => {
       shapesText = null;

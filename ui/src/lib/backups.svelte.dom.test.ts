@@ -126,10 +126,12 @@ class BackupServer extends SimServer {
 
   /** What the request needs, as docs/API.md has it, or null when anyone may ask. */
   #needs({ method, path }: Request): Grant | null {
-    if (path === '/$/repositories' && method === 'GET') return null;
-    if (/^\/\$\/(server|tasks|datasets|prefixes\/\w+)$/.test(path)) return null;
-    if (path.startsWith('/$/tasks/')) return 'read';
-    if (path.startsWith('/$/backups/')) return method === 'GET' ? 'read' : 'admin';
+    if (path === '/api/v1/server/backups/repositories' && method === 'GET') return null;
+    if (/^\/api\/v1\/(?:server(?:\/tasks)?|datasets|datasets\/\w+\/settings\/prefixes)$/.test(path))
+      return null;
+    if (path.startsWith('/api/v1/server/tasks/')) return 'read';
+    if (/^\/api\/v1\/datasets\/[^/]+\/backups(?:\/|$)/.test(path))
+      return method === 'GET' ? 'read' : 'admin';
     return 'server-admin';
   }
 
@@ -147,19 +149,19 @@ class BackupServer extends SimServer {
     const body = r.body as { replace?: boolean } | null;
     if (method !== 'GET' && !path.endsWith('/preview') && !r.url.searchParams.has('dryRun')) {
       this.writes.push(line);
-      if ((method === 'DELETE' && !path.startsWith('/$/tasks/')) || body?.replace)
+      if ((method === 'DELETE' && !path.startsWith('/api/v1/server/tasks/')) || body?.replace)
         if (this.consent !== by) this.faults.push(`${line} without consent of ${by}`);
     }
 
     const repo = `vault-${by}`;
-    if (path === '/$/server') return reply({ readOnly: false });
-    if (path === '/$/tasks')
+    if (path === '/api/v1/server') return reply({ readOnly: false });
+    if (path === '/api/v1/server/tasks')
       return reply({
         tasks: may(confirmed, 'read') ? [this.#task(`listed-${by}`, this.listState)] : [],
       });
-    if (path === '/$/datasets') return reply({ datasets: app.datasets });
-    if (path.startsWith('/$/prefixes/')) return reply({ prefixes: {} });
-    if (path === '/$/repositories') {
+    if (path === '/api/v1/datasets') return reply({ datasets: app.datasets });
+    if (path.endsWith('/settings/prefixes')) return reply({ prefixes: {} });
+    if (path === '/api/v1/server/backups/repositories') {
       if (may(confirmed, 'server-admin')) {
         const full: Repository = {
           name: repo,
@@ -175,24 +177,24 @@ class BackupServer extends SimServer {
       const brief = { name: repo, type: 'fs', readonly: false, reachable: true };
       return reply({ repositories: may(confirmed, 'admin') ? [brief] : [] });
     }
-    if (path.startsWith('/$/repositories/') && path.endsWith('/backups')) {
+    if (path.startsWith('/api/v1/server/backups/repositories/') && path.endsWith('/backups')) {
       const older = r.url.searchParams.has('before');
       return reply({
         backups: [backup(older ? `old-${by}` : `new-${by}`, repo)],
         next: older ? null : `cursor-${by}`,
       });
     }
-    if (path.startsWith('/$/tasks/') && !may(confirmed, 'read'))
+    if (path.startsWith('/api/v1/server/tasks/') && !may(confirmed, 'read'))
       return reply({ error: 'refused' }, 403);
-    if (path.startsWith('/$/tasks/'))
-      return method === 'DELETE'
+    if (path.startsWith('/api/v1/server/tasks/'))
+      return method === 'POST' && path.endsWith('/cancel')
         ? reply(null, 202)
-        : reply(this.#task(path.split('/')[3], this.taskState));
-    if (path === `/$/backups/${DS}` && method === 'GET')
+        : reply(this.#task(path.split('/')[5], this.taskState));
+    if (path === `/api/v1/datasets/${DS}/backups` && method === 'GET')
       return reply({ dataset: DS, datasetId: 'id-wiki', backups: [backup(`new-${by}`, repo)] });
-    if (path.startsWith('/$/backups/') && method === 'GET')
+    if (/^\/api\/v1\/datasets\/[^/]+\/backups\/[^/]+\/[^/]+$/.test(path) && method === 'GET')
       return reply({
-        ...backup(path.split('/')[5], repo),
+        ...backup(path.split('/')[7], repo),
         generation: `generation-${by}`,
         indexFormat: 1,
         parent: null,
@@ -200,7 +202,7 @@ class BackupServer extends SimServer {
         files: [],
         derived: { text: null },
       });
-    if (path === '/$/backup-policies' && method === 'GET')
+    if (path === '/api/v1/server/backups/policies' && method === 'GET')
       return reply({ policies: [policy(`nightly-${by}`, repo)] });
     if (path.endsWith('/preview')) return reply({ next: [AT], description: 'daily' });
     if (path.endsWith('/runs')) return reply({ runs: [policyRun(`nightly-${by}`)] });
@@ -604,7 +606,7 @@ test('the same caller types the confirmation again after a new read', async () =
   await settle(server);
   submit();
   await settle(server);
-  expect(server.writes).toEqual(['DELETE /$/backups/wiki/vault-alice/new-alice']);
+  expect(server.writes).toEqual(['DELETE /api/v1/datasets/wiki/backups/vault-alice/new-alice']);
   expect(server.faults).toEqual([]);
   await view.end();
 });
@@ -628,7 +630,7 @@ test('a restore is followed again after the same caller is confirmed, and report
   server.taskState = 'running';
   submit();
   await settle(server);
-  const polls = () => server.log.filter((l) => l.startsWith('GET /$/tasks/')).length;
+  const polls = () => server.log.filter((l) => l.startsWith('GET /api/v1/server/tasks/')).length;
   expect(polls()).toBe(1);
   void auth.recheck();
   await settle(server);
@@ -654,7 +656,7 @@ test('the activity list shows no task of an earlier caller', async () => {
   server.holding = true;
   vi.advanceTimersByTime(20_000);
   await settle(server);
-  expect(server.waiting.map((w) => w.path)).toContain('/$/tasks');
+  expect(server.waiting.map((w) => w.path)).toContain('/api/v1/server/tasks');
   server.holding = false;
   await takeOver('none');
   await settle(server);
@@ -743,10 +745,10 @@ test('a late state of a task does not replace the one read after it', async () =
     server.holding = true;
     server.release(0);
     await settle(server);
-    if (server.waiting.some((w) => w.path.startsWith('/$/tasks/'))) break;
+    if (server.waiting.some((w) => w.path.startsWith('/api/v1/server/tasks/'))) break;
   }
   server.holding = false;
-  expect(server.waiting.some((w) => w.path.startsWith('/$/tasks/'))).toBe(true);
+  expect(server.waiting.some((w) => w.path.startsWith('/api/v1/server/tasks/'))).toBe(true);
   server.taskState = 'done';
   await takeOver('server-admin', 'alice');
   await settle(server);
@@ -782,10 +784,10 @@ test('following a task leaves no listener on its signal after each wait', async 
 });
 
 test.each([
-  ['the task list', 'activity', '/$/tasks', ''],
-  ['a linked task', 'activity', '/$/tasks/linked-alice', '&task=linked-alice'],
-  ['the backups', 'backups', '/$/repositories/vault-alice/backups', ''],
-  ['the policies', 'policies', '/$/backup-policies', ''],
+  ['the task list', 'activity', '/api/v1/server/tasks', ''],
+  ['a linked task', 'activity', '/api/v1/server/tasks/linked-alice', '&task=linked-alice'],
+  ['the backups', 'backups', '/api/v1/server/backups/repositories/vault-alice/backups', ''],
+  ['the policies', 'policies', '/api/v1/server/backups/policies', ''],
 ])('%s that stays refused is not read again at once', async (_, from, path, link) => {
   const view = await open('page', from);
   const reads = () => server.log.filter((l) => l === `GET ${path}`).length;
@@ -823,7 +825,7 @@ test.each([
 
 test('a linked task is read for a confirmed caller only', async () => {
   const view = await open('page', 'activity');
-  const reads = () => server.log.filter((l) => l === 'GET /$/tasks/linked').length;
+  const reads = () => server.log.filter((l) => l === 'GET /api/v1/server/tasks/linked').length;
   await view.close();
   const { who } = auth;
   location.url = new URL('http://localhost/ui/admin/backups?tab=activity&task=linked');
@@ -900,7 +902,7 @@ test('a cancel in the task list is sent while its task stays listed', async () =
     () => named('Cancel task')?.click(),
     () => taskFeed.refresh(),
   );
-  expect(server.writes).toEqual(['DELETE /$/tasks/listed-alice']);
+  expect(server.writes).toEqual(['POST /api/v1/server/tasks/listed-alice/cancel']);
   await unmount(list);
   await view.end();
 });
@@ -957,7 +959,7 @@ test.each(['closing', 'another task', 'a lost grant'])(
 
 test('a task is followed by the same caller only while they may read its dataset', async () => {
   const view = await follow(running('1-alice'));
-  const polls = () => server.log.filter((l) => l === 'GET /$/tasks/1-alice').length;
+  const polls = () => server.log.filter((l) => l === 'GET /api/v1/server/tasks/1-alice').length;
   await takeOver('read', 'alice');
   await settle(server);
   expect(document.body.textContent).toContain('1-alice');
@@ -1000,7 +1002,7 @@ test('a source task is cancelled once, and only for a confirmed caller', async (
     },
     () => {},
   );
-  expect(server.writes).toEqual(['DELETE /$/tasks/1-alice']);
+  expect(server.writes).toEqual(['POST /api/v1/server/tasks/1-alice/cancel']);
   // the task can end while the token is awaited
   server.writes = [];
   await whileWaiting(
@@ -1014,7 +1016,7 @@ test('a source task is cancelled once, and only for a confirmed caller', async (
 
 test('a task is not followed by a caller who sees only some graphs of its dataset', async () => {
   const view = await follow(running('1-alice'));
-  const polls = () => server.log.filter((l) => l === 'GET /$/tasks/1-alice').length;
+  const polls = () => server.log.filter((l) => l === 'GET /api/v1/server/tasks/1-alice').length;
   await takeOver('read', 'alice');
   await settle(server);
   expect(document.body.textContent).toContain('1-alice');

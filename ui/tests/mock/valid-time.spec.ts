@@ -7,7 +7,9 @@ const first = '2026-01-01T00:00:00Z';
 const second = '2026-02-01T00:00:00Z';
 
 test.beforeAll(async ({ request }) => {
-  const create = await request.post('/$/datasets', { data: { dbName: 'd', dbType: 'persistent' } });
+  const create = await request.post('/api/v1/datasets', {
+    data: { dbName: 'd', dbType: 'persistent' },
+  });
   if (create.status() !== 409) {
     expect(create.ok()).toBe(true);
     const update = await request.post('/d/update', {
@@ -15,9 +17,11 @@ test.beforeAll(async ({ request }) => {
       data: 'INSERT DATA { <urn:c> a <urn:Claim> }',
     });
     expect(update.ok()).toBe(true);
-    expect((await request.post('/$/branches/d', { data: { name: 'work' } })).ok()).toBe(true);
+    expect(
+      (await request.post('/api/v1/datasets/d/branches', { data: { name: 'work' } })).ok(),
+    ).toBe(true);
   }
-  const list = await (await request.get('/$/branches/d')).json();
+  const list = await (await request.get('/api/v1/datasets/d/branches')).json();
   datasetId = list.datasetId;
   mainId = list.branches.find((b: { name: string }) => b.name === 'main').id;
   branchId = list.branches.find((b: { name: string }) => b.name === 'work').id;
@@ -44,7 +48,7 @@ function link(path: 'query' | 'explore', validAt = first) {
 }
 
 test.beforeEach(async ({ page }) => {
-  await page.route('**/$/queries/d', (route) =>
+  await page.route('**/api/v1/datasets/d/stored-queries', (route) =>
     route.fulfill({
       json: {
         queries: ['claims', 'other'].map((name) => ({
@@ -77,9 +81,11 @@ test.beforeEach(async ({ page }) => {
 const table = (page: Page) => page.getByRole('table', { name: 'Claim validity' });
 
 test('Schema history and valid time use the same non-main branch', async ({ page }) => {
-  const posted = page.waitForRequest('**/temporal/select');
+  const posted = page.waitForRequest('**/temporal/select**');
   await page.goto(link('explore'));
-  expect(new URL((await posted).url()).pathname).toBe('/d@work/temporal/select');
+  const postedUrl = new URL((await posted).url());
+  expect(postedUrl.pathname).toBe('/api/v1/datasets/d/temporal/select');
+  expect(postedUrl.searchParams.get('branch')).toBe('work');
   await expect(page.getByRole('region', { name: 'Schema history time slider' })).toContainText(
     'd@work',
   );
@@ -150,7 +156,7 @@ test('reopening Valid time preserves the selected candidate after fetching the c
   await select.selectOption({ label: 'other · v1' });
   const toggle = page.locator('summary').filter({ hasText: /^Valid time$/ });
   await toggle.click();
-  const refreshed = page.waitForResponse('**/$/queries/d');
+  const refreshed = page.waitForResponse('**/api/v1/datasets/d/stored-queries');
   await toggle.click();
   await (await refreshed).finished();
   await expect(select.locator('option:checked')).toHaveText('other · v1');

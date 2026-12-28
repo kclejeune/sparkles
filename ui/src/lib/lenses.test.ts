@@ -357,7 +357,7 @@ describe('algorithm lenses (Phase 2)', () => {
           projReads++;
           return json({ projections: [] });
         }
-        if (/\/\$\/graphrag\/ds$/.test(new URL(u, 'http://x').pathname)) {
+        if (/\/api\/v1\/datasets\/ds\/ai\/graphrag$/.test(new URL(u, 'http://x').pathname)) {
           statusReads++;
           return json({ enabled: true, available: true, levels: [{ level: 0 }] });
         }
@@ -398,7 +398,8 @@ describe('algorithm lenses (Phase 2)', () => {
           communities: [{ iri: `${EX}c1`, memberCount: 3, title: 'Team' }],
         });
       if (u.includes('/projections')) return json({ projections: [] });
-      if (/\/\$\/graphrag\/ds$/.test(new URL(u, 'http://x').pathname)) return status();
+      if (/\/api\/v1\/datasets\/ds\/ai\/graphrag$/.test(new URL(u, 'http://x').pathname))
+        return status();
       return new Response('{}', { status: 404 });
     });
   const okStatus = () =>

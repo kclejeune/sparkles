@@ -19,12 +19,12 @@ async function fixture(
     });
     expect(res.ok(), await res.text()).toBe(true);
   };
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: ds, dbType: history ? 'persistent' : 'mem' },
   });
   expect(made.ok()).toBe(true);
   await update(ds, `INSERT DATA { ex:p1 a ex:Person ; ex:name "Main" . ${extra} }`);
-  const fork = await request.post(`/$/branches/${ds}`, { data: { name: 'draft' } });
+  const fork = await request.post(`/api/v1/datasets/${ds}/branches`, { data: { name: 'draft' } });
   expect(fork.ok()).toBe(true);
   await update(`${ds}@draft`, 'DELETE DATA { ex:p1 ex:name "Main" }');
   // The same node has a different violation on each branch.
@@ -32,7 +32,7 @@ async function fixture(
     ['', 'email'],
     ['?branch=draft', 'name'],
   ]) {
-    const guard = await request.put(`/$/validation/${ds}${suffix}`, {
+    const guard = await request.put(`/api/v1/datasets/${ds}/settings/validation${suffix}`, {
       data: {
         mode: 'warn',
         shapes: {
@@ -48,7 +48,9 @@ async function fixture(
 }
 
 async function draftHeaders(request: APIRequestContext, ds: string) {
-  const { datasetId, branches } = await (await request.get(`/$/branches/${ds}`)).json();
+  const { datasetId, branches } = await (
+    await request.get(`/api/v1/datasets/${ds}/branches`)
+  ).json();
   const draft = branches.find((b: { name: string }) => b.name === 'draft');
   return {
     'Sparkles-Branch': 'draft',
@@ -73,7 +75,7 @@ test('guard, preview, receipt and recheck belong to draft and leave main unchang
   const ds = 'overlay-write';
   await fixture(request, page, ds);
   const head = async (branch: string) =>
-    (await (await request.get(`/$/branches/${ds}/${branch}`)).json()).head;
+    (await (await request.get(`/api/v1/datasets/${ds}/branches/${branch}`)).json()).head;
   const names = async (target: string) => {
     const res = await request.get(`/${target}/sparql`, {
       params: { query: `SELECT ?v WHERE { <${person}> <${EX}name> ?v }` },
@@ -90,7 +92,10 @@ test('guard, preview, receipt and recheck belong to draft and leave main unchang
   page.on('request', (r) => {
     const u = new URL(r.url());
     if (r.postData()?.startsWith('SELECT ?s ?d ?k WHERE')) diffLabels.push(u.pathname);
-    if (/\/(shacl|shex|update)$/.test(u.pathname) || u.pathname === `/$/validation/${ds}`)
+    if (
+      /\/(shacl|shex|update)$/.test(u.pathname) ||
+      u.pathname === `/api/v1/datasets/${ds}/settings/validation`
+    )
       calls.push(u.pathname + u.search);
   });
   await page.goto(exploreUrl(ds, person, '&branch=draft'));
@@ -111,9 +116,13 @@ test('guard, preview, receipt and recheck belong to draft and leave main unchang
   expect(await names(ds)).toEqual(['Main']);
   // A late branch-head refresh may cause an extra validation before preview.
   const validate = `/${ds}@draft/shacl?shapes=guard`;
-  expect(calls.slice(0, 3)).toEqual([validate, `/$/validation/${ds}?branch=draft`, validate]);
+  expect(calls.slice(0, 3)).toEqual([
+    validate,
+    `/api/v1/datasets/${ds}/settings/validation?branch=draft`,
+    validate,
+  ]);
   expect(calls.filter((path) => path !== validate)).toEqual([
-    `/$/validation/${ds}?branch=draft`,
+    `/api/v1/datasets/${ds}/settings/validation?branch=draft`,
     `/${ds}@draft/update?changes=20`,
     `/${ds}@draft/update?receipt=true`,
   ]);
@@ -231,11 +240,11 @@ test('family editor shapes and the values in a suggestion use draft data', async
 
 // The mock resolves fromBranch and toBranch on the family route only.
 async function routeComparison(page: Page, ds: string) {
-  await page.route(`**/${ds}@draft/diff?*`, (route) => {
+  await page.route(`**/api/v1/datasets/${ds}/diff?*branch=draft*`, (route) => {
     const url = new URL(route.request().url());
     expect(url.searchParams.get('toBranch')).toBe('draft');
     expect(url.searchParams.get('fromBranch')).toBe('main');
-    url.pathname = `/${ds}/diff`;
+    url.pathname = `/api/v1/datasets/${ds}/diff`;
     return route.continue({ url: url.href });
   });
 }
@@ -368,7 +377,7 @@ for (const selector of ['at=commit:1', 'against=main']) {
 test('X01 refuses a replacement draft with the same name and head', async ({ page, request }) => {
   const ds = 'overlay-replaced';
   const { panel, apply } = await readyToApply(page, request, ds);
-  const path = `/$/branches/${ds}`;
+  const path = `/api/v1/datasets/${ds}/branches`;
   const before = await (await request.get(path + '/draft')).json();
   expect((await request.delete(path + '/draft?force=true')).ok()).toBe(true);
   expect((await request.post(path, { data: { name: 'draft' } })).ok()).toBe(true);
@@ -430,14 +439,14 @@ test('X01 blocks Apply and Query when the branch cannot be verified', async ({ p
   page.on('request', (r) => {
     if (r.url().includes('/update?receipt')) writes.push(r.url());
   });
-  await page.route(`**/$/branches/${ds}`, (route) =>
+  await page.route(`**/api/v1/datasets/${ds}/branches`, (route) =>
     route.fulfill({ status: 403, json: { error: 'unavailable' } }),
   );
   await apply.click();
   await expect(panel.getByRole('alert')).toContainText('Refresh');
   await expect(apply).toBeDisabled();
   expect(writes).toEqual([]);
-  const check = page.waitForResponse(`**/$/branches/${ds}`);
+  const check = page.waitForResponse(`**/api/v1/datasets/${ds}/branches`);
   await panel.getByRole('button', { name: 'Open in Query' }).click();
   await check;
   await expect(panel.getByRole('alert')).toContainText('Refresh');
@@ -542,7 +551,7 @@ for (const change of ['lens', 'source', 'history', 'editor']) {
       }),
     );
     let graph = 'urn:g1';
-    await page.route(`**/$/validation/${ds}?branch=draft`, async (route) =>
+    await page.route(`**/api/v1/datasets/${ds}/settings/validation?branch=draft`, async (route) =>
       route.fulfill({
         headers: await draftHeaders(request, ds),
         json: editor
@@ -588,7 +597,7 @@ for (const change of ['lens', 'source', 'history', 'editor']) {
       await picker.selectOption(source ? 'graph' : 'none');
       await expect(validationResultsDialog(page).getByRole('textbox')).toHaveCount(0);
     }
-    const path = `/$/branches/${ds}`;
+    const path = `/api/v1/datasets/${ds}/branches`;
     expect((await request.delete(path + '/draft?force=true')).ok()).toBe(true);
     expect((await request.post(path, { data: { name: 'draft' } })).ok()).toBe(true);
     graph = 'urn:g2';
@@ -765,7 +774,7 @@ test('a syntax change while checking the reviewed editor shapes prevents dispatc
   page.on('request', (r) => {
     if (r.url().includes('/update')) writes.push(r.url());
   });
-  await page.route(`**/$/branches/${ds}`, async (route) => {
+  await page.route(`**/api/v1/datasets/${ds}/branches`, async (route) => {
     const response = await route.fetch();
     await page.evaluate(
       (name) => localStorage.setItem(`sparkles.shacl.syntax.${name}`, JSON.stringify('shaclc')),
@@ -790,7 +799,7 @@ for (const lost of [false, true]) {
     // The SHACL probe supplies its own identity. Delay only the page's initial
     // branch head, leaving the final pre-dispatch lookup free to complete.
     await page.route(
-      `**/$/branches/${ds}`,
+      `**/api/v1/datasets/${ds}/branches`,
       async (route) => {
         const response = await route.fetch();
         await releaseHead.promise;

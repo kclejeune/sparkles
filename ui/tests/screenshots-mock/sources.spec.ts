@@ -516,16 +516,16 @@ const GO_SCHEDULE: SourceSchedule = {
 async function serveCatalog(page: Page, wantsTasks: () => boolean) {
   await page.route(
     (url) =>
-      /^\/\$\/(resources|sources|tasks|branches|reason|queries|datasets)(\/|$)/.test(
+      /^\/api\/v1\/(server\/catalog\/(resources|sources)|server\/tasks|datasets)(\/|$)/.test(
         url.pathname,
-      ) || /^\/org(@[^/]+)?\/(sparql|update|claims\/)/.test(url.pathname),
+      ) || /^\/org(@[^/]+)?\/(sparql|update)$/.test(url.pathname),
     async (route) => {
       const request = route.request();
       const url = new URL(request.url());
       const path = decodeURIComponent(url.pathname);
       const body = request.postData() ?? '';
 
-      if (path === '/$/datasets' && request.method() === 'GET') {
+      if (path === '/api/v1/datasets' && request.method() === 'GET') {
         const real = await route.fetch();
         const data = (await real.json()) as {
           datasets: { name: string; head?: number; [k: string]: unknown }[];
@@ -538,13 +538,16 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
           },
         });
       }
-      if (path === '/$/resources') {
+      if (path === '/api/v1/server/catalog/resources') {
         return route.fulfill({ json: list(RESOURCES, ['*']) });
       }
-      if (path === '/$/tasks') {
+      if (path === '/api/v1/server/tasks') {
         return route.fulfill({ json: wantsTasks() ? TASKS : [] });
       }
-      const at = /^\/\$\/resources\/([^/]+)(?:\/versions\/([^/]+))?(?:\/([a-z]+))?$/.exec(path);
+      const at =
+        /^\/api\/v1\/server\/catalog\/resources\/([^/]+)(?:\/versions\/([^/]+))?(?:\/([a-z]+))?$/.exec(
+          path,
+        );
       if (at) {
         const [, id, version, action] = at;
         const rec = RESOURCES.find((r) => r.id === id);
@@ -599,7 +602,7 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
         }
         return route.fulfill({ json: rec, headers: { ETag: '"3"' } });
       }
-      if (/^\/\$\/sources\/org\/manifests\/\d+$/.test(path)) {
+      if (/^\/api\/v1\/datasets\/org\/catalog\/manifests\/\d+$/.test(path)) {
         return route.fulfill({
           json: {
             by: 'user:ana',
@@ -623,7 +626,7 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
           },
         });
       }
-      if (path === '/$/branches/org') {
+      if (path === '/api/v1/datasets/org/branches') {
         return route.fulfill({
           json: {
             dataset: 'org',
@@ -632,7 +635,7 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
           },
         });
       }
-      if (path === '/$/reason/org') {
+      if (path === '/api/v1/datasets/org/reasoning') {
         return route.fulfill({
           json: {
             profile: 'rdfs',
@@ -646,7 +649,7 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
           },
         });
       }
-      if (path === '/$/queries/org') {
+      if (path === '/api/v1/datasets/org/stored-queries') {
         return route.fulfill({
           json: {
             queries: [

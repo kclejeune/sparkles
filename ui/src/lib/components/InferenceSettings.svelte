@@ -24,7 +24,7 @@
     schema?: Record<string, number>;
     warnings?: string[];
   };
-  const path = $derived('/$/rdfs/' + encodeURIComponent(target));
+  const path = $derived('/api/v1/datasets/' + encodeURIComponent(target) + '/settings/rdfs');
   let schema = $state<Schema>(),
     error = $state(''),
     busy = $state(false);

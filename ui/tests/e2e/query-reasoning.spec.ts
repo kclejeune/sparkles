@@ -15,7 +15,7 @@ const EX = 'http://example.org/';
 const QUERY = `SELECT ?x WHERE { ?x a <${EX}Person> }`;
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', {
+  const r = await request.post('/api/v1/datasets', {
     data: { dbName: 'query-reasoning', dbType: 'persistent' },
   });
   expect(r.ok() || r.status() === 409, await r.text()).toBe(true);
@@ -61,7 +61,9 @@ async function run(page: Page) {
 }
 
 async function explain(page: Page) {
-  const sent = page.waitForRequest((r) => new URL(r.url()).pathname === '/query-reasoning/explain');
+  const sent = page.waitForRequest(
+    (r) => new URL(r.url()).pathname === '/api/v1/datasets/query-reasoning/sparql/plan',
+  );
   await page.getByRole('button', { name: 'Explain', exact: true }).click();
   await expect(page.locator('.explain-plan')).toBeVisible();
   return new URL((await sent).url());
@@ -215,7 +217,7 @@ open('materialized and off send their values and leave the profile out', async (
 open(
   'off leaves out a query-time default that the dataset default applies',
   async ({ page, request }) => {
-    const set = await request.put('/$/reason/query-reasoning/query', {
+    const set = await request.put('/api/v1/datasets/query-reasoning/settings/reason-query', {
       data: { default: 'demand', profile: 'rdfs' },
     });
     expect(set.ok(), await set.text()).toBe(true);
@@ -238,7 +240,7 @@ open(
       expect(url.searchParams.get('reasoning')).toBe('false');
       await expect(page.getByText(/^No results/).first()).toBeVisible();
     } finally {
-      const r = await request.delete('/$/reason/query-reasoning/query');
+      const r = await request.delete('/api/v1/datasets/query-reasoning/settings/reason-query');
       expect(r.ok(), await r.text()).toBe(true);
     }
   },

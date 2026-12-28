@@ -332,11 +332,18 @@ const snapshotJson = (ds, name, s) => {
 };
 
 export async function handleSnapshots(req, res, url, seg, ctx) {
-  if (seg[0] !== '$' || seg[1] !== 'snapshots' || !seg[2]) return false;
-  const ds = ctx.datasets.get(seg[2]);
-  if (!ds) return (ctx.fail(res, 404, `No such dataset: ${seg[2]}`), true);
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    !seg[3] ||
+    seg[4] !== 'snapshots'
+  )
+    return false;
+  const ds = ctx.datasets.get(seg[3]);
+  if (!ds) return (ctx.fail(res, 404, `No such dataset: ${seg[3]}`), true);
   const map = snaps(ds);
-  const name = seg[3];
+  const name = seg[5];
   const head = allCommits(ds).at(-1);
   if (req.method === 'GET' && !name) {
     const snapshots = [...map]
@@ -368,7 +375,7 @@ export async function handleSnapshots(req, res, url, seg, ctx) {
     const s = had ?? { seq: at.seq, created: new Date().toISOString(), note: body.note };
     map.set(body.name, s);
     ctx.send(res, had ? 200 : 201, snapshotJson(ds, body.name, s), 'application/json', {
-      Location: `/$/snapshots/${ds.name}/${body.name}`,
+      Location: `/api/v1/datasets/${ds.name}/snapshots/${body.name}`,
     });
     return true;
   }
@@ -388,9 +395,16 @@ export async function handleSnapshots(req, res, url, seg, ctx) {
 const asTerm = (v) => (v == null || v === '' ? null : /^[<_"]/.test(v) ? v : `<${v}>`);
 
 export function handleHistoryChanges(req, res, url, seg, ctx) {
-  if (seg[0] === '$' || seg[1] !== 'history' || seg.length !== 2 || req.method !== 'GET')
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'changes' ||
+    seg.length !== 5 ||
+    req.method !== 'GET'
+  )
     return false;
-  const ds = ctx.datasets.get(seg[0]);
+  const ds = ctx.datasets.get(seg[3]);
   if (!ds) return false;
   const p = url.searchParams;
   const list = allCommits(ds);
@@ -474,9 +488,17 @@ export function handleHistoryChanges(req, res, url, seg, ctx) {
  * them has, comparing the two results as bags like the server does.
  */
 export async function handleSparqlDiff(req, res, url, seg, ctx) {
-  if (seg[0] === '$' || seg[1] !== 'sparql' || seg[2] !== 'diff' || seg.length !== 3) return false;
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'sparql' ||
+    seg[5] !== 'diff' ||
+    seg.length !== 6
+  )
+    return false;
   if (req.method !== 'POST') return false;
-  const ds = ctx.datasets.get(seg[0]);
+  const ds = ctx.datasets.get(seg[3]);
   if (!ds) return false;
   const query = (await ctx.readBody(req)).toString();
   const p = url.searchParams;

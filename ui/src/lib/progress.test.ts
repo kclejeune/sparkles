@@ -237,7 +237,7 @@ describe('followProgress', () => {
       () => sse(ended('ok')),
     );
     expect(await follow()).toEqual({ seen: ['plan', 'progress', 'end'], end: 'ended' });
-    expect(calls.map((c) => c.url)).toEqual(Array(4).fill('/$/running/a%2Fb'));
+    expect(calls.map((c) => c.url)).toEqual(Array(4).fill('/api/v1/server/queries/a%2Fb'));
     expect(new Headers(calls[0].init.headers).get('Accept')).toBe('text/event-stream');
   });
 
@@ -293,7 +293,7 @@ describe('followProgress', () => {
     const calls = serve(refusal(404));
     await cancelRunning('a', 'r');
     expect(calls[0]).toMatchObject({
-      url: '/$/running/a?registration=r',
+      url: '/api/v1/server/queries/a?registration=r',
       init: { method: 'DELETE' },
     });
     serve(refusal(403));
@@ -370,7 +370,10 @@ describe('LiveRun', () => {
     await vi.advanceTimersByTimeAsync(2000);
     await stopped;
     live.close();
-    expect(calls).toEqual(['GET /$/running/q', 'DELETE /$/running/q?registration=r']);
+    expect(calls).toEqual([
+      'GET /api/v1/server/queries/q',
+      'DELETE /api/v1/server/queries/q?registration=r',
+    ]);
     expect(live.stopping).toBe('explain');
     expect(live.progress?.outcome).toBe('cancelled');
     expect(live.plan?.children[0].actualRows).toBe(20);

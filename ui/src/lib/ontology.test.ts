@@ -542,7 +542,7 @@ describe('reverts', () => {
     expect(r).toMatchObject({ dryRun: true, outcome: 'commit' });
     expect(calls).toEqual([
       {
-        url: '/$/revert/uni?branch=onto.ada.20261102&commit=4',
+        url: '/api/v1/datasets/uni/revert?branch=onto.ada.20261102&commit=4',
         body: { dryRun: true, changes: 50, expect: { target: 9 } },
       },
     ]);
@@ -739,7 +739,7 @@ describe('ontology metrics reads', () => {
     expect(result.commit).toBe(42);
     const [url, options] = fetch.mock.calls[0] as unknown as [string, RequestInit];
     const parsed = new URL(url, 'http://example.test');
-    expect(parsed.pathname).toBe('/$/ontology/uni');
+    expect(parsed.pathname).toBe('/api/v1/datasets/uni/ontology');
     expect(parsed.searchParams.get('branch')).toBe('dev');
     expect(parsed.searchParams.get('graph')).toBe(EX + 'g');
     expect(parsed.searchParams.get('imports')).toBe('false');

@@ -35,8 +35,15 @@ export function parseDescribe(body) {
 }
 
 export async function handleDescribe(req, res, url, seg, ctx) {
-  if (seg[0] !== '$' || seg[1] !== 'describe') return false;
-  const name = seg[2];
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'settings' ||
+    seg[5] !== 'describe'
+  )
+    return false;
+  const name = seg[3];
   const ds = name ? ctx.datasets.get(name) : undefined;
   if (!ds) return (ctx.send(res, 404, { error: `No such dataset: ${name ?? ''}` }), true);
   switch (req.method) {

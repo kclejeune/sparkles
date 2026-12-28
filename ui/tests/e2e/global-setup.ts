@@ -317,7 +317,7 @@ graphs = ["urn:x-arq:DefaultGraph"]
     // the dataset: created, loaded in two commits, full-text indexed (as the setup token)
     const auth = { Authorization: `Bearer ${token}` };
     await check(
-      await fetch(`${url}/$/datasets`, {
+      await fetch(`${url}/api/v1/datasets`, {
         method: 'POST',
         headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ dbName: DATASET, dbType: 'persistent' }),
@@ -334,12 +334,15 @@ graphs = ["urn:x-arq:DefaultGraph"]
         `loading part ${i + 1}`,
       );
     await check(
-      await fetch(`${url}/$/text/${DATASET}`, { method: 'PUT', headers: auth }),
+      await fetch(`${url}/api/v1/datasets/${DATASET}/indexes/text`, {
+        method: 'PUT',
+        headers: auth,
+      }),
       'enabling full-text search',
     );
     // the Pattern pane's dataset, whose ex:worksFor the reader does not see
     await check(
-      await fetch(`${url}/$/datasets`, {
+      await fetch(`${url}/api/v1/datasets`, {
         method: 'POST',
         headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ dbName: PATTERN_DATASET, dbType: 'mem' }),
@@ -356,7 +359,7 @@ graphs = ["urn:x-arq:DefaultGraph"]
     );
     // the ontology of the browser's edit mode under auth (item 630)
     await check(
-      await fetch(`${url}/$/datasets`, {
+      await fetch(`${url}/api/v1/datasets`, {
         method: 'POST',
         headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ dbName: BROWSE_EDIT_AUTH, dbType: 'mem' }),
@@ -373,7 +376,7 @@ graphs = ["urn:x-arq:DefaultGraph"]
     );
     // the path finder's dataset, in two commits
     await check(
-      await fetch(`${url}/$/datasets`, {
+      await fetch(`${url}/api/v1/datasets`, {
         method: 'POST',
         headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ dbName: PATHS_DATASET, dbType: 'persistent' }),
@@ -390,7 +393,9 @@ graphs = ["urn:x-arq:DefaultGraph"]
         `loading part ${i + 1} of the path finder dataset`,
       );
     for (let i = 0; ; i++) {
-      const s = await (await fetch(`${url}/$/text/${DATASET}`, { headers: auth })).json();
+      const s = await (
+        await fetch(`${url}/api/v1/datasets/${DATASET}/indexes/text`, { headers: auth })
+      ).json();
       if (s.state === 'ready' && s.seq === s.storeSeq && s.docs > 0) break;
       if (i > 300) throw new Error(`the full-text index did not get ready: ${JSON.stringify(s)}`);
       await sleep(100);
@@ -399,7 +404,9 @@ graphs = ["urn:x-arq:DefaultGraph"]
     // the user's session cookie, for every test that does not sign in itself
     const state = join(dir, 'storage-state.json');
     const ctx = await request.newContext({ baseURL: url });
-    const login = await ctx.post('/$/auth/login', { data: { user: USER, password: PASSWORD } });
+    const login = await ctx.post('/api/v1/auth/login', {
+      data: { user: USER, password: PASSWORD },
+    });
     if (!login.ok()) throw new Error(`signing in: ${login.status()} ${await login.text()}`);
     await ctx.storageState({ path: state });
     await ctx.dispose();

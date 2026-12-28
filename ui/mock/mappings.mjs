@@ -40,11 +40,21 @@ const view = (name, m, d, text) => ({
 /** Answers a mapping route, or returns false for another path. */
 export async function handleMappings(req, res, url, seg, h) {
   const { send, fail, readBody, datasets, isAdmin } = h;
-  if (seg[0] === '$' && seg[1] === 'mappings') {
-    const ds = datasets.get(seg[2] ?? '');
-    if (!ds) return (fail(res, 404, `No such dataset: ${seg[2]}`), true);
-    const store = (stores[seg[2]] ??= new Map());
-    const name = seg[3];
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    !seg[3] ||
+    seg[4] !== 'mappings'
+  )
+    return false;
+  const dsName = seg[3];
+  const name = seg[5];
+  const sub = seg[6];
+  if (sub !== 'run') {
+    const ds = datasets.get(dsName);
+    if (!ds) return (fail(res, 404, `No such dataset: ${dsName}`), true);
+    const store = (stores[dsName] ??= new Map());
     if (!name) {
       const mappings = [...store].map(([n, m]) => view(n, m, m.versions.at(-1), false));
       return (send(res, 200, { dataset: ds.name, mappings }), true);
@@ -87,7 +97,7 @@ export async function handleMappings(req, res, url, seg, h) {
       store.delete(name);
       return (send(res, 204, ''), true);
     }
-    if (seg[4] === 'versions') {
+    if (sub === 'versions') {
       const versions = m.versions.map((d) => d.version);
       return (send(res, 200, { dataset: ds.name, name, versions }), true);
     }
@@ -97,11 +107,11 @@ export async function handleMappings(req, res, url, seg, h) {
     return (send(res, 200, view(name, m, d, true)), true);
   }
 
-  if (seg[1] !== 'mappings' || seg[3] !== 'run' || req.method !== 'POST') return false;
-  const ds = datasets.get(seg[0]);
-  // a branch shares the mappings of its dataset, which `seg[0]` names
-  const m = ds && stores[seg[0]]?.get(seg[2]);
-  if (!m) return (fail(res, 404, `no stored mapping '${seg[2]}'`), true);
+  if (sub !== 'run' || req.method !== 'POST') return false;
+  const ds = datasets.get(dsName);
+  // a branch shares the mappings of its dataset, which `dsName` names
+  const m = ds && stores[dsName]?.get(name);
+  if (!m) return (fail(res, 404, `no stored mapping '${name}'`), true);
   if (ds.protected)
     return (
       fail(res, 403, `branch ${ds.branchName} is protected`, { code: 'branch-protected' }), true
@@ -111,7 +121,7 @@ export async function handleMappings(req, res, url, seg, h) {
   const p = url.searchParams;
   const asked = p.get('version');
   const d = asked ? m.versions.find((x) => String(x.version.version) === asked) : m.versions.at(-1);
-  if (!d) return (fail(res, 404, `no version ${asked} of '${seg[2]}'`), true);
+  if (!d) return (fail(res, 404, `no version ${asked} of '${name}'`), true);
   const type = String(req.headers['content-type'] ?? '');
   const parts = type.startsWith('multipart/')
     ? h.parseMultipart(await readBody(req), type).filter((x) => x.filename)
@@ -167,7 +177,7 @@ export async function handleMappings(req, res, url, seg, h) {
   }
   const version = d.version.version;
   const receipt = h.commitWrite(ds, 'load', before, {
-    message: req.headers['sparkles-commit-message'] ?? `mapping ${seg[2]} (version ${version})`,
+    message: req.headers['sparkles-commit-message'] ?? `mapping ${name} (version ${version})`,
   });
   const mode = p.get('mode') ?? 'add';
   const counts = { rows: rows.length, quads: rows.length };
@@ -179,7 +189,7 @@ export async function handleMappings(req, res, url, seg, h) {
     ...counts,
   };
   const count = receipt.committed ? receipt.commit.inserted : 0;
-  const body = { mapping: seg[2], version, mode, ...counts, count, warnings: [] };
+  const body = { mapping: name, version, mode, ...counts, count, warnings: [] };
   return (send(res, 200, body, 'application/json', h.commitHeaders(ds, receipt.commit.seq)), true);
 }
 

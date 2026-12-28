@@ -85,7 +85,7 @@ export const listWatches = (
   retry?: PollRetry,
 ) =>
   json<WatchList>(
-    `/$/watches${query({
+    `/api/v1/server/watches${query({
       dataset: f.dataset,
       entity: f.entity,
       graph: f.graph === null ? 'default' : f.graph,
@@ -95,25 +95,25 @@ export const listWatches = (
 
 /** Watch an entity; the same watch again answers the existing one, with `mailOwn` changed. */
 export const createWatch = (w: NewWatch) =>
-  json<Watch>('/$/watches', {
+  json<Watch>('/api/v1/server/watches', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...w, graph: w.graph ?? undefined }),
   });
 
 export const deleteWatch = (id: string) =>
-  json<void>(`/$/watches/${enc(id)}`, { method: 'DELETE' });
+  json<void>(`/api/v1/server/watches/${enc(id)}`, { method: 'DELETE' });
 
 /** A page of a watch's matched commits, newest first. */
 export const watchMatches = (
   id: string,
   p: { after?: number; before?: number; limit?: number } = {},
   signal?: AbortSignal,
-) => json<WatchMatches>(`/$/watches/${enc(id)}/matches${query(p)}`, { signal });
+) => json<WatchMatches>(`/api/v1/server/watches/${enc(id)}/matches${query(p)}`, { signal });
 
 /** Mark a watch's commits up to `commit` as read. */
 export const markSeen = (id: string, commit: number) =>
-  json<Watch>(`/$/watches/${enc(id)}/seen`, {
+  json<Watch>(`/api/v1/server/watches/${enc(id)}/seen`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ commit }),

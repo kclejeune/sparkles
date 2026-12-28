@@ -18,7 +18,7 @@ const QUERY = `SELECT ?s (SUM(STRLEN(?o)) AS ?n) WHERE { ?s <urn:streamed:v> ?o 
 
 open.beforeAll(async ({ request }) => {
   open.setTimeout(120_000);
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok() || r.status() === 409, await r.text()).toBe(true);
   if (r.status() === 409) return;
   const lines = Array.from(
@@ -30,12 +30,12 @@ open.beforeAll(async ({ request }) => {
     data: lines.join('\n'),
   });
   expect(l.ok(), await l.text()).toBe(true);
-  const c = await request.post(`/$/compact/${DS}`);
+  const c = await request.post(`/api/v1/datasets/${DS}/compact`);
   expect(c.ok() || c.status() === 409, await c.text()).toBe(true);
   await expect
     .poll(
       async () => {
-        const s = await (await request.get(`/$/ready/${DS}`)).json();
+        const s = await (await request.get(`/api/v1/datasets/${DS}/ready`)).json();
         return s.datasets?.[0]?.deltaQuads ?? -1;
       },
       { timeout: 60_000 },

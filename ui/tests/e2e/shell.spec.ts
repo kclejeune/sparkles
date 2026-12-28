@@ -1,5 +1,5 @@
 // The app shell against a real server (ROADMAP item 632): the top bar's search answers
-// from `GET /$/ontology/{ds}/search`, the keys focus it, and on a phone it expands over
+// from `GET /api/v1/datasets/{ds}/ontology/search`, the keys focus it, and on a phone it expands over
 // the bar and the drawer holds the pages.
 
 import { expect, test } from './fixtures';

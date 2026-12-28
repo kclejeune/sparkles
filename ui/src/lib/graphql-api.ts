@@ -105,7 +105,7 @@ export async function runGraphql(
   if (explain) p.set('explain', 'true');
   const started = performance.now();
   try {
-    const res = await request(`/${enc(target)}/graphql${p.size ? `?${p}` : ''}`, {
+    const res = await request(`/api/v1/datasets/${enc(target)}/graphql${p.size ? `?${p}` : ''}`, {
       method: 'POST',
       // a mutation is never repeated at another address
       redirect: 'error',
@@ -167,7 +167,7 @@ export async function previewMutation(
   if (entailments) p.set('entailments', 'true');
   if (entailments && profile) p.set('profile', profile);
   const answer = await previewAnswer(() =>
-    request(`/${enc(target)}/graphql?${p}`, {
+    request(`/api/v1/datasets/${enc(target)}/graphql?${p}`, {
       method: 'POST',
       redirect: 'error',
       headers: {
@@ -209,7 +209,7 @@ const absent = (e: unknown) => {
 
 /** The API schema as SDL, or null when none is installed. */
 export const graphqlSchema = (target: string, signal?: AbortSignal): Promise<string | null> =>
-  request(`/${enc(target)}/graphql/schema`, {
+  request(`/api/v1/datasets/${enc(target)}/graphql/schema`, {
     headers: { Accept: 'text/plain' },
     cache: 'no-store',
     signal,
@@ -223,13 +223,16 @@ export const graphqlConfig = (
   version?: number,
   signal?: AbortSignal,
 ): Promise<StoredConfig | null> =>
-  json<StoredConfig>(`/$/graphql/${enc(target)}${version ? `?version=${version}` : ''}`, {
-    signal,
-    cache: 'no-store',
-  }).catch(absent);
+  json<StoredConfig>(
+    `/api/v1/datasets/${enc(target)}/graphql/config${version ? `?version=${version}` : ''}`,
+    {
+      signal,
+      cache: 'no-store',
+    },
+  ).catch(absent);
 
 export const graphqlVersions = (target: string, signal?: AbortSignal) =>
-  json<{ versions: ConfigVersion[] }>(`/$/graphql/${enc(target)}/versions`, {
+  json<{ versions: ConfigVersion[] }>(`/api/v1/datasets/${enc(target)}/graphql/config/versions`, {
     signal,
     cache: 'no-store',
   }).then((r) => r.versions);
@@ -241,7 +244,7 @@ export const putGraphqlConfig = (
   base: number | null,
   message?: string,
 ) =>
-  json<SavedConfig>(`/$/graphql/${enc(target)}`, {
+  json<SavedConfig>(`/api/v1/datasets/${enc(target)}/graphql/config`, {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
@@ -252,7 +255,7 @@ export const putGraphqlConfig = (
 
 /** Remove the configuration and its versions, while `version` is the installed one. */
 export const deleteGraphqlConfig = (target: string, version: number) =>
-  request(`/$/graphql/${enc(target)}`, {
+  request(`/api/v1/datasets/${enc(target)}/graphql/config`, {
     method: 'DELETE',
     headers: { 'If-Match': `"v${version}"` },
   }).then(() => undefined);
@@ -295,5 +298,5 @@ export const draftGraphqlSchema = (
     if (o.minInstances !== undefined) p.set('minInstances', String(o.minInstances));
     if (o.support !== undefined) p.set('support', String(o.support));
   }
-  return json<SchemaDraft>(`/$/graphql/${enc(target)}/draft?${p}`, { signal });
+  return json<SchemaDraft>(`/api/v1/datasets/${enc(target)}/graphql/config/draft?${p}`, { signal });
 };

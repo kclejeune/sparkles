@@ -109,7 +109,7 @@ describe('requests', () => {
   it('reads one version', async () => {
     const calls = serve(mapping());
     await getMapping('org', 'people', { version: 2 });
-    expect(calls[0].url).toBe('/$/mappings/org/people?version=2');
+    expect(calls[0].url).toBe('/api/v1/datasets/org/mappings/people?version=2');
   });
 
   it('creates only a new name and replaces only the version it started from', async () => {
@@ -141,7 +141,7 @@ describe('runs', () => {
     const parts = [{ name: 'people.csv', file: new File(['id'], 'x.csv') }];
     const o = { ...RUN_DEFAULTS, mode: 'replace' as const, graph: ' http://g ', lookup: true };
     const r = await previewMapping('org@dev', mapping(), o, parts);
-    expect(calls[0].url.split('?')[0]).toBe('/org@dev/mappings/people/run');
+    expect(calls[0].url.split('?')[0]).toBe('/api/v1/datasets/org/mappings/people/run');
     expect(Object.fromEntries(query(calls[0].url))).toEqual({
       mode: 'replace',
       version: '3',
@@ -149,6 +149,7 @@ describe('runs', () => {
       changes: '50',
       graph: 'http://g',
       lookup: 'true',
+      branch: 'dev',
     });
     expect(((calls[0].init.body as FormData).get('file') as File).name).toBe('people.csv');
     expect(r.revision).toEqual({ datasetId: ID, branchId: BRANCH, commit: 7 });

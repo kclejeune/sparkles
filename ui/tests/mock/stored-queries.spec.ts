@@ -11,7 +11,7 @@ test('save a query with a parameter and open it again', async ({ page }) => {
   await page.goto('/ui/query');
   // Warm the saved-query provider before the Library changes the list.
   await expect(page.locator('.cm-content')).toBeVisible();
-  const listed = page.waitForResponse('**/$/queries/foaf');
+  const listed = page.waitForResponse('**/api/v1/datasets/foaf/stored-queries');
   await openPalette(page, '?');
   await listed;
   await page.keyboard.press('Escape');

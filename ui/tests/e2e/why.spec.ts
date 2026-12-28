@@ -30,7 +30,7 @@ const WHY = {
 };
 
 async function setUp(request: APIRequestContext, name: string, headers: Record<string, string>) {
-  const r = await request.post('/$/datasets', {
+  const r = await request.post('/api/v1/datasets', {
     headers,
     data: { dbName: name, dbType: 'persistent' },
   });
@@ -41,7 +41,7 @@ async function setUp(request: APIRequestContext, name: string, headers: Record<s
     data: TRIG,
   });
   expect(l.ok(), await l.text()).toBe(true);
-  const t = await request.post(`/$/reason/${name}`, {
+  const t = await request.post(`/api/v1/datasets/${name}/reasoning`, {
     headers,
     data: { profile: 'rdfs', dataGraphs: [`${EX}hr`], ontologyGraphs: [`${EX}ontology`] },
   });
@@ -49,7 +49,8 @@ async function setUp(request: APIRequestContext, name: string, headers: Record<s
   const task = await t.json();
   await expect
     .poll(
-      async () => (await (await request.get(`/$/tasks/${task.id}`, { headers })).json()).state,
+      async () =>
+        (await (await request.get(`/api/v1/server/tasks/${task.id}`, { headers })).json()).state,
       { timeout: 30_000 },
     )
     .toBe('done');
@@ -60,7 +61,10 @@ anonymous(
   async ({ request }) => {
     const admin = { Authorization: `Bearer ${server.token}` };
     await setUp(request, 'why-limited', admin);
-    const r = await request.post('/$/reason/why-limited/explain', { headers: admin, data: WHY });
+    const r = await request.post('/api/v1/datasets/why-limited/reasoning/explain', {
+      headers: admin,
+      data: WHY,
+    });
     expect(r.status(), await r.text()).toBe(200);
     const j = await r.json();
     expect(j.source).toBe('materialized');
@@ -79,13 +83,13 @@ anonymous(
     );
     // A9: the limited caller reads ex:hr and the inferences, not ex:ontology
     const limited = { Authorization: `Bearer ${server.limitedToken}` };
-    const hidden = await request.post('/$/reason/why-limited/explain', {
+    const hidden = await request.post('/api/v1/datasets/why-limited/reasoning/explain', {
       headers: limited,
       data: WHY,
     });
     expect(hidden.status(), await hidden.text()).toBe(404);
     expect((await hidden.json()).code).toBe('no-visible-derivation');
-    const absent = await request.post('/$/reason/why-limited/explain', {
+    const absent = await request.post('/api/v1/datasets/why-limited/reasoning/explain', {
       headers: admin,
       data: { ...WHY, triple: { ...WHY.triple, s: { type: 'uri', value: `${EX}bob` } } },
     });

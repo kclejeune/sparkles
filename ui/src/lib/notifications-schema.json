@@ -257,7 +257,7 @@
   },
   "NotificationsSettings": {
     "additionalProperties": false,
-    "description": "The `notifications` kind of `/$/server/settings/notifications` and of the settings file's `server.notifications`: whether events are delivered, the channels, the routes from event types to channels, the repeat interval and the retries. The web UI builds its form from this schema.",
+    "description": "The `notifications` kind of `/api/v1/server/settings/notifications` and of the settings file's `server.notifications`: whether events are delivered, the channels, the routes from event types to channels, the repeat interval and the retries. The web UI builds its form from this schema.",
     "properties": {
       "baseUrl": {
         "description": "The URL the web UI is reached at, which makes the links in notifications absolute.",

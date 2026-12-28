@@ -1,5 +1,5 @@
 // The server's model configuration as a layered settings kind (spec C19 §11): the client
-// of `GET /$/models` and `/$/server/secrets`, the form of the `models` kind for the
+// of `GET /api/v1/server/models` and `/api/v1/server/secrets`, the form of the `models` kind for the
 // server page's Models section, and the words for a key's state. Keys are write-only, so
 // nothing here ever holds one after it is sent.
 
@@ -25,7 +25,7 @@ import {
 const enc = encodeURIComponent;
 
 /** The route of the `models` kind. */
-export const MODELS_URL = '/$/server/settings/models';
+export const MODELS_URL = '/api/v1/server/settings/models';
 
 /** The protocols a provider speaks. */
 export const PROVIDER_KINDS = ['ollama', 'openai', 'anthropic'] as const;
@@ -114,7 +114,7 @@ export type ModelsStatus = {
 };
 
 export const modelsStatus = (signal?: AbortSignal) =>
-  json<ModelsStatus>('/$/models', { signal, cache: 'no-store' });
+  json<ModelsStatus>('/api/v1/server/models', { signal, cache: 'no-store' });
 
 /** One secret of `GET /$/server/secrets`. */
 export type SecretInfo = {
@@ -146,14 +146,14 @@ export type SecretList = {
 };
 
 export const listSecrets = (signal?: AbortSignal) =>
-  json<SecretList>('/$/server/secrets', {
+  json<SecretList>('/api/v1/server/secrets', {
     signal,
     cache: 'no-store',
   });
 
 /** Store a runtime value for a secret. The value is sent once and kept nowhere. */
 export const putSecret = (name: string, value: string) =>
-  json<void>(`/$/server/secrets/${enc(name)}`, {
+  json<void>(`/api/v1/server/secrets/${enc(name)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ value }),
@@ -161,7 +161,11 @@ export const putSecret = (name: string, value: string) =>
 
 /** Remove a secret's runtime value, so the declared source applies again. */
 export const deleteSecret = (name: string) =>
-  json<void>(`/$/server/secrets/${enc(name)}`, { method: 'DELETE' });
+  json<void>(`/api/v1/server/secrets/${enc(name)}`, { method: 'DELETE' });
+
+/** Re-seal runtime secrets with the current sealing key. */
+export const rotateSecrets = () =>
+  json<unknown>('/api/v1/server/secrets/rotate', { method: 'POST' });
 
 /** The rule of the server for secret names. */
 export const SECRET_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;

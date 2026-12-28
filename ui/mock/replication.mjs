@@ -133,11 +133,15 @@ const STATUS = {
 
 /** Answers the routes above; false for any other. */
 export async function handleReplication(req, res, url, seg, { datasets, send, fail, readBody }) {
-  if (seg[0] !== '$' || !Object.hasOwn(STATUS, seg[1] ?? '')) return false;
-  const ds = datasets.get(seg[2] ?? '');
-  if (!ds) return (fail(res, 404, `no such dataset: /${seg[2] ?? ''}`), true);
-  if (seg.length === 3 && req.method === 'GET') return (send(res, 200, STATUS[seg[1]](ds)), true);
-  if (seg[1] !== 'replication' || seg.length !== 4 || req.method !== 'POST') return false;
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || !seg[3]) return false;
+  const isCompaction = seg[4] === 'settings' && seg[5] === 'compaction' && seg.length === 6;
+  const kind = isCompaction ? 'compaction' : seg[4];
+  if (!isCompaction && seg[4] !== 'replication' && seg[4] !== 'tiering') return false;
+  const ds = datasets.get(seg[3] ?? '');
+  if (!ds) return (fail(res, 404, `no such dataset: /${seg[3] ?? ''}`), true);
+  if ((isCompaction || seg.length === 5) && req.method === 'GET')
+    return (send(res, 200, STATUS[kind](ds)), true);
+  if (seg[4] !== 'replication' || seg.length !== 6 || req.method !== 'POST') return false;
 
   const s = stateOf(ds);
   const head = allCommits(ds).at(-1).seq;
@@ -147,7 +151,8 @@ export async function handleReplication(req, res, url, seg, { datasets, send, fa
     return false;
   };
   await readBody(req);
-  switch (seg[3]) {
+  const action = seg[5];
+  switch (action) {
     case 'promote': {
       if (s.role !== 'replica')
         return (
@@ -176,10 +181,10 @@ export async function handleReplication(req, res, url, seg, { datasets, send, fa
     case 'pause':
     case 'resume':
       if (!follower()) return true;
-      s.state = seg[3] === 'pause' ? 'paused' : 'following';
+      s.state = action === 'pause' ? 'paused' : 'following';
       send(res, 200, {
         dataset: ds.name,
-        state: seg[3] === 'pause' ? 'paused' : 'catching-up',
+        state: action === 'pause' ? 'paused' : 'catching-up',
       });
       return true;
     case 'reseed':

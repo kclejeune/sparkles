@@ -145,8 +145,15 @@ async function serve(page: Page) {
     compaction: 0,
     tiering: 0,
   };
+  const routes: Record<Source, string> = {
+    stats: '**/api/v1/datasets/uni/stats',
+    history: '**/api/v1/datasets/uni/settings/retention',
+    branches: '**/api/v1/datasets/uni/branches',
+    compaction: '**/api/v1/datasets/uni/settings/compaction',
+    tiering: '**/api/v1/datasets/uni/tiering',
+  };
   for (const source of Object.keys(replies) as Source[])
-    await page.route(`**/$/${source}/uni`, (route) => {
+    await page.route(routes[source], (route) => {
       asked[source]++;
       return replies[source](route);
     });
@@ -273,7 +280,7 @@ test('a failed refresh marks the panel stale and keeps its rows', async ({ page 
 test('a late answer does not replace a newer one or the next dataset', async ({ page }) => {
   await serve(page);
   const old = { ...BRANCHES, branches: [branch('main', 1), branch('ghost', 1)] };
-  const held = await hold(page, '**/$/branches/uni', ok(old));
+  const held = await hold(page, '**/api/v1/datasets/uni/branches', ok(old));
   await open(page);
   await held.asked;
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
@@ -282,7 +289,7 @@ test('a late answer does not replace a newer one or the next dataset', async ({ 
   await held.release();
   await expect(branches).not.toContainText('ghost');
 
-  const next = await hold(page, '**/$/branches/uni', ok(old));
+  const next = await hold(page, '**/api/v1/datasets/uni/branches', ok(old));
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await next.asked;
   await follow(page, '/ui/admin/storage?ds=thes');
@@ -302,7 +309,7 @@ test('opening the page reads each source once', async ({ page }) => {
 test('Compact asks first, then follows the task', async ({ page }) => {
   const s = await serve(page);
   let posts = 0;
-  await page.route('**/$/compact/uni', (route) => {
+  await page.route('**/api/v1/datasets/uni/compact', (route) => {
     posts++;
     return posts === 1
       ? route.fulfill({ status: 409, json: { error: 'a task is running' } })
@@ -336,7 +343,7 @@ test('Compact asks first, then follows the task', async ({ page }) => {
 
 test('an in-memory dataset has no file sizes', async ({ page }) => {
   const s = await serve(page);
-  await page.route('**/$/datasets', async (route) => {
+  await page.route('**/api/v1/datasets', async (route) => {
     const res = await route.fetch();
     const body = await res.json();
     for (const d of body.datasets) if (d.name === 'uni') d.type = 'mem';
@@ -363,16 +370,16 @@ for (const outcome of ['success', 'failure'] as const)
     page,
   }) => {
     await serve(page);
-    await page.route('**/$/compact/uni', (route) =>
+    await page.route('**/api/v1/datasets/uni/compact', (route) =>
       route.fulfill({ status: 202, json: compactTask('new', 'uni', 'the new task') }),
     );
-    const held = await hold(page, '**/$/compact/uni', (route) =>
+    const held = await hold(page, '**/api/v1/datasets/uni/compact', (route) =>
       outcome === 'success'
         ? route.fulfill({ status: 202, json: compactTask('old', 'uni', 'the old task') })
         : offline(route),
     );
     // its answer comes after the old one, so the old cleanup could end its busy state
-    const second = await hold(page, '**/$/compact/thes', (route) =>
+    const second = await hold(page, '**/api/v1/datasets/thes/compact', (route) =>
       route.fulfill({ status: 202, json: compactTask('t', 'thes', 'the thes task') }),
     );
     await open(page);
@@ -414,11 +421,11 @@ for (const outcome of ['success', 'failure'] as const)
 
 test('an old compaction does not end the busy state of a newer one', async ({ page }) => {
   await serve(page);
-  const newer = await hold(page, '**/$/compact/uni', (route) =>
+  const newer = await hold(page, '**/api/v1/datasets/uni/compact', (route) =>
     route.fulfill({ status: 202, json: compactTask('new', 'uni', 'the new task') }),
   );
   // the route added last answers first
-  const older = await hold(page, '**/$/compact/uni', offline);
+  const older = await hold(page, '**/api/v1/datasets/uni/compact', offline);
   await open(page);
   const button = page.getByRole('button', { name: 'Compact…' });
   const dialog = page.getByRole('dialog', { name: 'Compact this dataset?' });
@@ -442,7 +449,7 @@ test('an old compaction does not end the busy state of a newer one', async ({ pa
 
 test('a dataset admin sees the sizes and cannot compact', async ({ page }) => {
   await serve(page);
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -465,7 +472,7 @@ test('a dataset admin sees the sizes and cannot compact', async ({ page }) => {
 test('a failed permission check offers no compaction until it succeeds', async ({ page }) => {
   await serve(page);
   let broken = true;
-  await page.route('**/$/whoami', (route) => (broken ? offline(route) : route.fallback()));
+  await page.route('**/api/v1/auth/me', (route) => (broken ? offline(route) : route.fallback()));
   await open(page);
   await expect(panel(page, 'Branches').locator('tbody tr')).toHaveCount(4);
   await expect(page.getByText('Could not check your permissions.')).toBeVisible();

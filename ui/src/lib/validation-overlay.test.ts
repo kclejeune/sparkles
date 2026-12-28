@@ -298,7 +298,7 @@ describe('requests', () => {
       uri(EX + 'a'),
       { type: 'bnode', value: 'b1' },
     ]);
-    expect(url).toContain('/ds/shex?schema=guard&results=nonconformant');
+    expect(url).toContain('/api/v1/datasets/ds/validation/shex?schema=guard&results=nonconformant');
     expect(new URLSearchParams(body).get('map')).toBe(`<${EX}a>@START,_:b1@START`);
   });
 
@@ -326,7 +326,10 @@ describe('requests', () => {
     );
     const nodes = Array.from({ length: 501 }, (_, i) => uri(`${EX}n${i}`));
     const { results } = await validateNodes('ds', { kind: 'guard' }, 'shacl', nodes);
-    expect(calls).toEqual(['/$/validation/ds/results', '/$/validation/ds/results']);
+    expect(calls).toEqual([
+      '/api/v1/datasets/ds/validation/results',
+      '/api/v1/datasets/ds/validation/results',
+    ]);
     expect(form.getAll('focus')).toEqual([`<${EX}n500>`]);
     expect(results).toHaveLength(2);
     expect(results[0]).toMatchObject({ kind: 'minCount', path: EX + 'name', severity: 'warning' });
@@ -359,17 +362,17 @@ describe('requests', () => {
       }),
     );
     const { results } = await validateNodes('ds', { kind: 'guard' }, 'shacl', [uri(EX + 'n')]);
-    expect(calls).toEqual(['/$/validation/ds/results', '/ds/shacl']);
+    expect(calls).toEqual(['/api/v1/datasets/ds/validation/results', '/ds/shacl']);
     expect(results.map((r) => r.severity)).toEqual(['warning', 'violation']);
     // one is left, and the record does not know which
     calls = [];
     kept = { count: 1, stale: true };
     await validateNodes('ds', { kind: 'guard' }, 'shacl', [uri(EX + 'n')]);
-    expect(calls).toEqual(['/$/validation/ds/results', '/ds/shacl']);
+    expect(calls).toEqual(['/api/v1/datasets/ds/validation/results', '/ds/shacl']);
     calls = [];
     kept = { count: 1 };
     await validateNodes('ds', { kind: 'guard' }, 'shacl', [uri(EX + 'n')]);
-    expect(calls).toEqual(['/$/validation/ds/results']);
+    expect(calls).toEqual(['/api/v1/datasets/ds/validation/results']);
   });
 
   it('validates when the record lacks the head, has more results, or is not the guard', async () => {
@@ -384,7 +387,7 @@ describe('requests', () => {
           : Response.json({ conforms: true, results: [] }, { headers: mainHeaders });
       }),
     );
-    const record = '/$/validation/ds/results';
+    const record = '/api/v1/datasets/ds/validation/results';
     const nodes = Array.from({ length: 501 }, (_, i) => uri(`${EX}n${i}`));
     await validateNodes('ds', { kind: 'guard' }, 'shacl', nodes);
     expect(calls).toEqual([record, '/ds/shacl', '/ds/shacl']);

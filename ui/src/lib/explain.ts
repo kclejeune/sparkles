@@ -86,7 +86,7 @@ export type ExplainEvent =
   | { event: 'error'; data: { error: string; code: string } };
 
 /**
- * `POST /{ds}/sparql/explain` over server-sent events. `on` gets each event as it
+ * `POST /api/v1/datasets/{ds}/ai/query-explanations` over server-sent events. `on` gets each event as it
  * arrives, so the notes show before a model answers. A refusal before the stream starts
  * rejects with the `ApiError`.
  */
@@ -96,7 +96,7 @@ export async function explainStream(
   on: (e: ExplainEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await request(`/${enc(ds)}/sparql/explain`, {
+  const res = await request(`/api/v1/datasets/${enc(ds)}/ai/query-explanations`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify(body),

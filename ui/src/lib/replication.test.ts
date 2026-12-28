@@ -189,10 +189,10 @@ describe('requests', () => {
   it('sends the catch-up wait with a promotion only', async () => {
     const f = stub({ dataset: 'a b', role: 'primary' });
     await runReplicationAction('a b', 'promote', 10);
-    expect(f.mock.calls[0][0]).toBe('/$/replication/a%20b/promote');
+    expect(f.mock.calls[0][0]).toBe('/api/v1/datasets/a%20b/replication/promote');
     expect(f.mock.calls[0][1]).toMatchObject({ method: 'POST', body: '{"catchUpSeconds":10}' });
     await runReplicationAction('a b', 'pause', 10);
-    expect(f.mock.calls[1][0]).toBe('/$/replication/a%20b/pause');
+    expect(f.mock.calls[1][0]).toBe('/api/v1/datasets/a%20b/replication/pause');
     expect(f.mock.calls[1][1]?.body).toBeUndefined();
   });
 });

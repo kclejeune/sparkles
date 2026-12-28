@@ -142,7 +142,10 @@ const byName = (a: StoredMapping, b: StoredMapping) => a.name.localeCompare(b.na
 
 /** The dataset's mappings by name. Every branch of a dataset shares them. */
 export async function listMappings(ds: string, signal?: AbortSignal): Promise<MappingList> {
-  const body = await json<MappingList>(`/$/mappings/${enc(ds)}`, { signal, cache: 'no-store' });
+  const body = await json<MappingList>(`/api/v1/datasets/${enc(ds)}/mappings`, {
+    signal,
+    cache: 'no-store',
+  });
   return { mappings: (body?.mappings ?? []).sort(byName), warning: body?.warning };
 }
 
@@ -152,7 +155,7 @@ export const getMapping = (
   opts: { version?: number; signal?: AbortSignal } = {},
 ) =>
   json<StoredMapping>(
-    `/$/mappings/${enc(ds)}/${enc(name)}${opts.version == null ? '' : `?version=${opts.version}`}`,
+    `/api/v1/datasets/${enc(ds)}/mappings/${enc(name)}${opts.version == null ? '' : `?version=${opts.version}`}`,
     { signal: opts.signal, cache: 'no-store' },
   );
 
@@ -163,7 +166,7 @@ export async function mappingVersions(
   signal?: AbortSignal,
 ): Promise<MappingVersion[]> {
   const body = await json<{ versions: MappingVersion[] }>(
-    `/$/mappings/${enc(ds)}/${enc(name)}/versions`,
+    `/api/v1/datasets/${enc(ds)}/mappings/${enc(name)}/versions`,
     { signal, cache: 'no-store' },
   );
   return [...(body?.versions ?? [])].sort((a, b) => b.version - a.version);
@@ -192,7 +195,7 @@ export function putMapping(
   if (base == null) headers['If-None-Match'] = '*';
   else headers['If-Match'] = `"v${base}"`;
   if (d.message.trim()) headers['Sparkles-Commit-Message'] = commitMessageHeader(d.message.trim());
-  return json(`/$/mappings/${enc(ds)}/${enc(d.name)}?${q}`, {
+  return json(`/api/v1/datasets/${enc(ds)}/mappings/${enc(d.name)}?${q}`, {
     method: 'PUT',
     headers,
     body: d.text,
@@ -200,7 +203,7 @@ export function putMapping(
 }
 
 export async function deleteMapping(ds: string, name: string, version: number): Promise<void> {
-  await request(`/$/mappings/${enc(ds)}/${enc(name)}`, {
+  await request(`/api/v1/datasets/${enc(ds)}/mappings/${enc(name)}`, {
     method: 'DELETE',
     headers: { 'If-Match': `"v${version}"` },
   });
@@ -307,7 +310,7 @@ function runRequest(
     body = new FormData();
     for (const p of parts) body.append('file', p.file, p.name);
   }
-  return { path: `/${enc(target)}/mappings/${enc(m.name)}/run?${q}`, body };
+  return { path: `/api/v1/datasets/${enc(target)}/mappings/${enc(m.name)}/run?${q}`, body };
 }
 
 /** The most changes a preview lists. */

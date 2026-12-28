@@ -109,7 +109,7 @@ describe('valid time', () => {
     const ctl = new AbortController();
     const result = await projectValidity('ds@work', 'commit:7', selection, ctl.signal);
     expect(fetch).toHaveBeenCalledWith(
-      '/ds@work/temporal/select',
+      '/api/v1/datasets/ds/temporal/select?branch=work',
       expect.objectContaining({ signal: ctl.signal }),
     );
     expect(result.rows.map((r) => r.temporalVerdict)).toEqual(['possible', 'unknown']);

@@ -94,7 +94,7 @@ test.describe('at 1440 pixels', () => {
     // the prefixes answer late, with one the mock does not otherwise know
     let release = () => {};
     const ready = new Promise<void>((r) => (release = r));
-    await page.route('**/$/prefixes/uni', async (route) => {
+    await page.route('**/api/v1/datasets/uni/settings/prefixes', async (route) => {
       await ready;
       await route.fulfill({ json: { prefixes: { late: UNI } } });
     });
@@ -120,7 +120,7 @@ test.describe('at 1440 pixels', () => {
   test('the Options button says when a query leaves out the inferences', async ({ page }) => {
     await onDataset(page, 'uni');
     // uni reasons, as far as the page knows
-    await page.route('**/$/datasets', async (route) => {
+    await page.route('**/api/v1/datasets', async (route) => {
       const res = await route.fetch();
       const body = await res.json();
       for (const d of body.datasets ?? [])
@@ -144,7 +144,7 @@ test.describe('at 1440 pixels', () => {
     await page.keyboard.type('pers');
     await expect(page.getByRole('option', { name: /Person/ }).first()).toBeVisible();
     // the next answer is slow, so the rows of `pers` are still shown when Enter is pressed
-    await page.route('**/$/ontology/uni/search?*', async (r) => {
+    await page.route('**/api/v1/datasets/uni/ontology/search?*', async (r) => {
       await new Promise((f) => setTimeout(f, 1200));
       await r.continue();
     });
@@ -160,7 +160,7 @@ test.describe('at 1440 pixels', () => {
   }) => {
     await onDataset(page, 'uni');
     await visit(page, '/ui/datasets');
-    await page.route('**/$/ontology/uni/search?*', async (r) => {
+    await page.route('**/api/v1/datasets/uni/ontology/search?*', async (r) => {
       await new Promise((f) => setTimeout(f, 1200));
       await r.continue();
     });

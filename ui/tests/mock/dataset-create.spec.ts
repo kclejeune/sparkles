@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const catalog = '**/$/datasets';
+const catalog = '**/api/v1/datasets';
 
 async function openCreate(page: Page) {
   await page.getByRole('button', { name: 'New dataset', exact: true }).click();
@@ -67,7 +67,7 @@ test('a create refusal keeps the draft and keyboard focus for retry', async ({ p
 test('the palette entry waits for the caller and focuses the name field', async ({ page }) => {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  await page.route('**/$/whoami', async (route) => {
+  await page.route('**/api/v1/auth/me', async (route) => {
     started.resolve();
     await release.promise;
     return route.continue();
@@ -141,7 +141,7 @@ test('a pending create blocks dismissal and duplicate submission', async ({ page
 });
 
 test('a delete refusal stays out of the creation form', async ({ page }) => {
-  await page.route('**/$/datasets/foaf', (route) =>
+  await page.route('**/api/v1/datasets/foaf', (route) =>
     route.fulfill({ status: 403, json: { error: 'Deleting foaf was refused' } }),
   );
   await page.goto('/ui/datasets');
@@ -162,7 +162,7 @@ for (const status of [201, 400, 401]) {
     await page.addInitScript(() => {
       const fetch = window.fetch.bind(window);
       window.fetch = (input, init) =>
-        input === '/$/datasets' && init?.method === 'POST'
+        input === '/api/v1/datasets' && init?.method === 'POST'
           ? fetch(input, { ...init, signal: undefined })
           : fetch(input, init);
     });
@@ -172,10 +172,10 @@ for (const status of [201, 400, 401]) {
     const release = Promise.withResolvers<void>();
     let reads = 0;
     let authReads = 0;
-    await page.route('**/$/auth/config', (route) =>
+    await page.route('**/api/v1/auth/config', (route) =>
       route.fulfill({ json: { enabled: true, methods: ['password'] } }),
     );
-    await page.route('**/$/whoami', (route) => {
+    await page.route('**/api/v1/auth/me', (route) => {
       authReads++;
       return route.fulfill({
         json: {
@@ -191,7 +191,7 @@ for (const status of [201, 400, 401]) {
       });
     });
     await page.route(
-      '**/$/tasks',
+      '**/api/v1/server/tasks',
       async (route) => {
         listed.resolve();
         await recheck.promise;
@@ -219,12 +219,12 @@ for (const status of [201, 400, 401]) {
       await dialog.getByRole('checkbox', { name: /Enable full-text search/ }).check();
       await dialog.getByRole('textbox', { name: 'Name' }).fill('former-draft');
       const sent = page.waitForRequest(
-        (request) => request.url().endsWith('/$/datasets') && request.method() === 'POST',
+        (request) => request.url().endsWith('/api/v1/datasets') && request.method() === 'POST',
       );
       await dialog.getByRole('textbox', { name: 'Name' }).press('Enter');
       expect((await sent).headers()['x-sparkles-csrf']).toBe('original-session');
 
-      const replacement = page.waitForResponse('**/$/whoami');
+      const replacement = page.waitForResponse('**/api/v1/auth/me');
       csrfToken = 'replacement-session';
       recheck.resolve();
       expect((await (await replacement).json()).csrfToken).toBe('replacement-session');
@@ -242,7 +242,7 @@ for (const status of [201, 400, 401]) {
       const authReadsBeforeResponse = authReads;
       const response = page.waitForResponse(
         (candidate) =>
-          candidate.url().endsWith('/$/datasets') && candidate.request().method() === 'POST',
+          candidate.url().endsWith('/api/v1/datasets') && candidate.request().method() === 'POST',
       );
       release.resolve();
       await (await response).finished();

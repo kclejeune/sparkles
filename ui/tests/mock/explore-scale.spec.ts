@@ -25,7 +25,9 @@ function data() {
 }
 
 async function create(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   const u = await request.post(`/${name}/update`, {
@@ -238,7 +240,7 @@ test('members drawn from a group stay when the graph is read at an earlier commi
   request,
 }) => {
   // commit 1 loads a hub with 30 members, and commit 2 adds a triple that touches none of them
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: 'scalet', dbType: 'persistent' },
   });
   if (made.status() !== 409) {

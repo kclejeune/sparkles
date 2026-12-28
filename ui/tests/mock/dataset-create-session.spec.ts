@@ -39,10 +39,10 @@ function hold(response: { status?: number; json: object }) {
 async function verifying(page: Page, checks: ReturnType<typeof hold>[], tasks?: Promise<void>) {
   let reads = 0;
   let posts = 0;
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', async (route) => {
+  await page.route('**/api/v1/auth/me', async (route) => {
     const id = ++reads;
     const check = checks[id - 2];
     if (check) await check.promise;
@@ -53,19 +53,19 @@ async function verifying(page: Page, checks: ReturnType<typeof hold>[], tasks?: 
   });
   if (tasks)
     await page.route(
-      '**/$/tasks',
+      '**/api/v1/server/tasks',
       async (route) => {
         await tasks;
         return route.fulfill(refused);
       },
       { times: 1 },
     );
-  await page.route('**/$/datasets', (route) => {
+  await page.route('**/api/v1/datasets', (route) => {
     if (route.request().method() === 'GET') return route.continue();
     posts++;
     return route.abort();
   });
-  await page.route('**/$/datasets/recovery', (route) =>
+  await page.route('**/api/v1/datasets/recovery', (route) =>
     route.fulfill({ status: 404, json: { error: 'Missing' } }),
   );
   await page.goto('/ui/datasets');
@@ -147,7 +147,9 @@ for (const result of ['success', 'failure']) {
     const old = hold(result === 'success' ? { json: admin } : unavailable);
     const signedOut = hold({ json: anonymous });
     signedOut.resolve();
-    await page.route('**/$/auth/logout', (route) => route.fulfill({ json: { redirect: null } }));
+    await page.route('**/api/v1/auth/logout', (route) =>
+      route.fulfill({ json: { redirect: null } }),
+    );
     try {
       const form = await verifying(page, [old, signedOut]);
       await form.cancel.click();
@@ -290,7 +292,7 @@ test('a new sign-in supersedes pending sign-out navigation and older caller read
   const old = hold(unavailable);
   const signedOut = hold({ json: anonymous });
   const signedIn = hold({ json: replacement });
-  await page.route('**/$/auth/logout', (route) => route.fulfill({ json: { redirect: null } }));
+  await page.route('**/api/v1/auth/logout', (route) => route.fulfill({ json: { redirect: null } }));
   try {
     const form = await verifying(page, [old, signedOut, signedIn]);
     await form.cancel.click();
@@ -329,7 +331,7 @@ test('an explicit refusal after a background 401 needs its own caller evidence',
     tasks.resolve();
     await expect.poll(form.reads).toBe(3);
     await form.finish(2);
-    await page.route('**/$/auth/tokens', (route) => route.fulfill(refused));
+    await page.route('**/api/v1/auth/tokens', (route) => route.fulfill(refused));
     await page.evaluate(async (path) => {
       const { listTokens } = await import(/* @vite-ignore */ path);
       await listTokens().catch(() => {});
@@ -354,7 +356,7 @@ test('logout retires a pending refusal check and its follow-up', async ({ page }
   const first = hold({ json: replacement });
   const signedOut = hold({ json: anonymous });
   signedOut.resolve();
-  await page.route('**/$/auth/logout', (route) => route.fulfill({ json: { redirect: null } }));
+  await page.route('**/api/v1/auth/logout', (route) => route.fulfill({ json: { redirect: null } }));
   try {
     const form = await verifying(page, [old, first, signedOut], tasks.promise);
     tasks.resolve();

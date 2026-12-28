@@ -52,17 +52,17 @@ const openHistory = (page: Page, iri: string) =>
   openEntityHistory(page, { ds: DS, branch: BRANCH, iri });
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const loaded = await request.post(`/${DS}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
     data: TURTLE,
   });
   expect(loaded.ok(), await loaded.text()).toBe(true);
-  const b = await request.post(`/$/branches/${DS}`, { data: { name: BRANCH } });
+  const b = await request.post(`/api/v1/datasets/${DS}/branches`, { data: { name: BRANCH } });
   expect(b.ok(), await b.text()).toBe(true);
   // the restriction goes through the axiom model, the comment through SPARQL
-  const edit = await request.post(`/$/ontology/${DS}/axioms?branch=${BRANCH}`, {
+  const edit = await request.post(`/api/v1/datasets/${DS}/ontology/axioms?branch=${BRANCH}`, {
     headers: { 'Sparkles-Commit-Message': 'Drop the teaching restriction' },
     data: {
       remove: [
@@ -117,7 +117,7 @@ open('an entity no commit on the branch changed has an empty history', async ({ 
 });
 
 open('a reader sees the history without a revert', async ({ page }) => {
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,

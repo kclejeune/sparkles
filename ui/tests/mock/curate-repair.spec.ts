@@ -2,7 +2,8 @@ import { expect, test, type Page, type APIRequestContext } from '@playwright/tes
 const iri = 'http://example.org/uni#Teacher';
 
 async function openRepair(page: Page, request: APIRequestContext) {
-  const branches = async () => (await (await request.get('/$/branches/uni')).json()).branches;
+  const branches = async () =>
+    (await (await request.get('/api/v1/datasets/uni/branches')).json()).branches;
   const before = await branches();
   const main = before.find((b: { name: string }) => b.name === 'main');
   await page.route('**/ontology/uni/dl-query', async (route) => {
@@ -104,7 +105,7 @@ test('an unexpected draft origin stays visible without allowing a patch', async 
   request,
 }) => {
   const { writes } = await openRepair(page, request);
-  await page.route('**/$/branches/uni', (route) => {
+  await page.route('**/api/v1/datasets/uni/branches', (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     return route.fulfill({
       json: {
@@ -128,7 +129,7 @@ test('an unexpected draft origin stays visible without allowing a patch', async 
 test('unsatisfiable classes past the first hundred stay reachable without claiming a cause', async ({
   page,
 }) => {
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,

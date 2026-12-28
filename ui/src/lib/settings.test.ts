@@ -319,7 +319,7 @@ describe('the settings routes', () => {
   it('reads a kind and writes with If-Match', async () => {
     const calls = stub(kind());
     const url = datasetKindUrl('my ds', 'assistant');
-    expect(url).toBe('/$/settings/my%20ds/assistant');
+    expect(url).toBe('/api/v1/datasets/my%20ds/settings/assistant');
     expect((await readKind(url)).etag).toBe('"4f1c"');
     await patchKind(url, { historyDays: 14 }, '"4f1c"');
     const patch = calls[1];
@@ -327,7 +327,9 @@ describe('the settings routes', () => {
     expect(new Headers(patch.init.headers).get('If-Match')).toBe('"4f1c"');
     expect(JSON.parse(String(patch.init.body))).toEqual({ historyDays: 14 });
     await resetKind(url, 'agents.claude\\.ai', '"4f1c"');
-    expect(calls[2].url).toBe('/$/settings/my%20ds/assistant?field=agents.claude%5C.ai');
+    expect(calls[2].url).toBe(
+      '/api/v1/datasets/my%20ds/settings/assistant?field=agents.claude%5C.ai',
+    );
     expect(calls[2].init.method).toBe('DELETE');
     await resetKind(url);
     expect(calls[3].url).toBe(url);
@@ -345,7 +347,7 @@ describe('the settings routes', () => {
         headers: { 'Content-Type': 'application/json' },
       });
     });
-    const url = '/$/server/settings/models';
+    const url = '/api/v1/server/settings/models';
     const k = await resetFields(url, ['roles.draft', 'providers.local'], '"e0"');
     expect(k.etag).toBe('"e2"');
     expect(calls.map((c) => c.url)).toEqual([
@@ -357,7 +359,9 @@ describe('the settings routes', () => {
 
   it('raises the 409 of a lock with its fields', async () => {
     stub({ error: 'locked', code: 'locked-by-config', fields: ['send'] }, 409);
-    const e = await patchKind('/$/settings/d/assistant', { send: 'rows' }).catch((x) => x);
+    const e = await patchKind('/api/v1/datasets/d/settings/assistant', { send: 'rows' }).catch(
+      (x) => x,
+    );
     expect(writeFailure(e)).toEqual({ kind: 'locked', fields: ['send'], message: 'locked' });
   });
 });
@@ -771,15 +775,14 @@ describe('assistant server ingestion (C19 §8.1 / item 77)', () => {
             body,
           });
           if (method === 'GET') {
-            const payload = url.includes('/$/assistant/')
-              ? patchCount === 1 && change === 'pairs'
+            const assistantPayload =
+              patchCount === 1 && change === 'pairs'
                 ? { status: { ...assistant.status, extract: [{ provider: 'other', model: 'n' }] } }
                 : patchCount === 1 && change === 'revision'
                   ? { status: { ...assistant.status, modelRevision: 'v2' } }
-                  : assistant
-              : patchCount >= 2
-                ? enabledKind
-                : baseKind;
+                  : assistant;
+            const kindPayload = patchCount >= 2 ? enabledKind : baseKind;
+            const payload = { ...kindPayload, ...assistantPayload };
             return new Response(JSON.stringify(payload), {
               status: 200,
               headers: { 'Content-Type': 'application/json' },

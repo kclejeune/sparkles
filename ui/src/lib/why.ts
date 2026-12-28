@@ -81,19 +81,22 @@ export async function explainTriple(
   } = {},
 ): Promise<WhyResult> {
   try {
-    const explanation = await api.json<Explanation>(`/$/reason/${encodeURIComponent(ds)}/explain`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        triple,
-        mode: 'why',
-        maxTrees: opts.maxTrees ?? MAX_TREES,
-        ...(opts.maxDepth ? { maxDepth: opts.maxDepth } : {}),
-        source: opts.source,
-        profile: opts.source === 'demand' ? opts.profile : undefined,
-      }),
-      signal: opts.signal,
-    });
+    const explanation = await api.json<Explanation>(
+      `/api/v1/datasets/${encodeURIComponent(ds)}/reasoning/explain`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          triple,
+          mode: 'why',
+          maxTrees: opts.maxTrees ?? MAX_TREES,
+          ...(opts.maxDepth ? { maxDepth: opts.maxDepth } : {}),
+          source: opts.source,
+          profile: opts.source === 'demand' ? opts.profile : undefined,
+        }),
+        signal: opts.signal,
+      },
+    );
     return { ok: true, explanation };
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e;
@@ -387,16 +390,19 @@ export function explainMissing(
   signal?: AbortSignal,
   opts: { maxMissing?: number; maxHypotheses?: number; profile?: string } = {},
 ): Promise<WhyNotExplanation> {
-  return api.json<WhyNotExplanation>(`/$/reason/${encodeURIComponent(ds)}/explain`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      triple,
-      mode: 'whyNot',
-      maxMissing: opts.maxMissing ?? 2,
-      maxHypotheses: opts.maxHypotheses ?? 10,
-      ...(opts.profile ? { source: 'demand', profile: opts.profile } : {}),
-    }),
-    signal,
-  });
+  return api.json<WhyNotExplanation>(
+    `/api/v1/datasets/${encodeURIComponent(ds)}/reasoning/explain`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        triple,
+        mode: 'whyNot',
+        maxMissing: opts.maxMissing ?? 2,
+        maxHypotheses: opts.maxHypotheses ?? 10,
+        ...(opts.profile ? { source: 'demand', profile: opts.profile } : {}),
+      }),
+      signal,
+    },
+  );
 }

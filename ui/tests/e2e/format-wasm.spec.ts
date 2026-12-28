@@ -1,6 +1,6 @@
 // Where formatting runs: in the browser when the UI was built with the formatter's
 // WebAssembly module (`mise run ui:wasm`; loaded the first time something is formatted),
-// and through POST /$/format when the build has no module or it does not load. The
+// and through POST /api/v1/tools/format when the build has no module or it does not load. The
 // fixtures fail a test on a Content Security Policy violation, so the browser path also
 // shows that the pages' policy lets the module compile.
 
@@ -17,7 +17,7 @@ function watch(page: Page) {
   page.on('request', (r) => {
     const url = new URL(r.url());
     if (MODULE.test(url.pathname)) seen.module.push(url.pathname);
-    if (url.pathname === '/$/format') seen.endpoint++;
+    if (url.pathname === '/api/v1/tools/format') seen.endpoint++;
   });
   return seen;
 }

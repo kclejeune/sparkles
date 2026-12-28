@@ -34,7 +34,7 @@ export async function guardConstraints(
 ): Promise<ConstraintsLayer> {
   const q = new URLSearchParams(opts.at ? { at: opts.at } : {});
   const r = await json<{ constraints?: ConstraintsLayer }>(
-    `/$/schema/${encodeURIComponent(ds)}/constraints${q.size ? `?${q}` : ''}`,
+    `/api/v1/datasets/${encodeURIComponent(ds)}/schema/constraints${q.size ? `?${q}` : ''}`,
     { signal: opts.signal, cache: 'no-store' },
   );
   return r?.constraints ?? { sources: [] };

@@ -23,7 +23,7 @@
     poller = poll(
       async (retry) => {
         try {
-          const rows = await json<Running[]>('/$/running', {
+          const rows = await json<Running[]>('/api/v1/server/queries', {
             cache: 'no-store',
             signal: reading.signal,
             retry,

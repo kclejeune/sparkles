@@ -124,8 +124,8 @@ describe('the maintenance routes', () => {
     await startConsolidation('org');
     await startRetention('org', { dryRun: true });
     expect(calls.map((c) => [c.url, c.init.method, c.init.body])).toEqual([
-      ['/$/memory/org/consolidate', 'POST', '{}'],
-      ['/$/memory/org/retention', 'POST', '{"dryRun":true}'],
+      ['/api/v1/datasets/org/memory/consolidate', 'POST', '{}'],
+      ['/api/v1/datasets/org/memory/retention', 'POST', '{"dryRun":true}'],
     ]);
   });
 });

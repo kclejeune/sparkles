@@ -164,7 +164,7 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
     runs: [],
     ...over,
   };
-  await page.route(/\/\$\/branches\/rel2?$/, (route) =>
+  await page.route(/\/api\/v1\/datasets\/rel2?\/branches$/, (route) =>
     route.fulfill({
       json: {
         dataset: 'rel',
@@ -177,16 +177,17 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
       },
     }),
   );
-  await page.route(/\/\$\/merge\/rel2?\?/, (route) =>
-    route.fulfill({
-      json: w.merge(new URL(route.request().url()).searchParams.get('source')!),
-    }),
-  );
-  await page.route(/\/\$\/gate\/rel2?\/main$/, (route) => w.gate(route));
-  await page.route(/\/\$\/queries\/rel2?$/, (route) =>
+  await page.route(/\/api\/v1\/datasets\/rel2?\/merge$/, (route) => {
+    const body = JSON.parse(route.request().postData() ?? '{}') as { source?: string };
+    return route.fulfill({
+      json: { dryRun: true, merge: w.merge(body.source!) },
+    });
+  });
+  await page.route(/\/api\/v1\/datasets\/rel2?\/branches\/main\/gate$/, (route) => w.gate(route));
+  await page.route(/\/api\/v1\/datasets\/rel2?\/stored-queries$/, (route) =>
     route.fulfill({ json: { dataset: 'rel', ...w.catalog } }),
   );
-  await page.route(/\/\$\/queries\/rel2?\/[\w-]+\?version=1$/, (route) => {
+  await page.route(/\/api\/v1\/datasets\/rel2?\/stored-queries\/[\w-]+\?version=1$/, (route) => {
     const name = new URL(route.request().url()).pathname.split('/').pop()!;
     return route.fulfill({ json: { ...query(name), query: textOf(name) } });
   });
@@ -242,7 +243,7 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
       ),
     });
   });
-  await page.route(/\/rel2?\/diff\?/, (route) => {
+  await page.route(/\/api\/v1\/datasets\/rel2?\/diff\?/, (route) => {
     if (new URL(route.request().url()).searchParams.get('graph') === 'urn:x-sparkles:checks:runs')
       return route.fulfill({ json: { added: w.runRecords, removed: 0 } });
     return route.fulfill({
@@ -316,7 +317,7 @@ test('a changed answer opens its rows and the statements behind one', async ({ p
   await expect(rows.getByRole('row').nth(2)).toContainText('removed');
   await expect(evidence(page)).toContainText('dev@7');
 
-  const asked = page.waitForRequest(/\/rel\/diff\?/);
+  const asked = page.waitForRequest(/\/api\/v1\/datasets\/rel\/diff\?/);
   await rows.getByRole('button', { name: 'Changed statements for row 1' }).click();
   const params = new URL((await asked).url()).searchParams;
   expect(params.get('fromBranch')).toBe('main');
@@ -485,7 +486,7 @@ test('a failed refresh keeps the board and marks it stale', async ({ page }) => 
   await expect(state(page, 'team-list')).toHaveText('Changed', {
     timeout: 30_000,
   });
-  await page.route(/\/\$\/merge\/rel\?/, offline, { times: 1 });
+  await page.route(/\/api\/v1\/datasets\/rel\/merge$/, offline, { times: 1 });
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(page.locator('[data-phase=stale]')).toContainText('offline');
   await expect(state(page, 'team-list')).toHaveText('Changed');
@@ -498,7 +499,7 @@ for (const [phase, status, text] of [
 ] as const) {
   test(`a merge preview answered ${status} shows ${phase}`, async ({ page }) => {
     await world(page);
-    const held = await hold(page, /\/\$\/merge\/rel\?/, (r) =>
+    const held = await hold(page, /\/api\/v1\/datasets\/rel\/merge$/, (r) =>
       r.fulfill({ status, json: { error: 'refused' } }),
     );
     await page.goto(URL_DEV);
@@ -549,7 +550,11 @@ test('checks that could not be read are not said to pin nothing', async ({ page 
 
 test('an answer that cannot be read is unavailable and can be read again', async ({ page }) => {
   await world(page);
-  await page.route(/\/rel@dev\/queries\/team-list/, offline, { times: 1 });
+  await page.route(
+    /\/api\/v1\/datasets\/rel\/stored-queries\/team-list\/run\?.*branch=dev/,
+    offline,
+    { times: 1 },
+  );
   await page.goto(URL_DEV);
   await expect(state(page, 'team-list')).toHaveText('Unavailable', {
     timeout: 30_000,
@@ -561,7 +566,30 @@ test('an answer that cannot be read is unavailable and can be read again', async
 
 test('late replies of another branch or dataset stay out of the board', async ({ page }) => {
   await world(page);
-  const dev = await hold(page, /\/\$\/merge\/rel\?source=dev/, (r) =>
+  const holdMerge = async (source: string, reply: (route: Route) => Promise<void>) => {
+    const asked = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const answered = Promise.withResolvers<void>();
+    let first = true;
+    await page.route(/\/api\/v1\/datasets\/rel\/merge$/, async (route) => {
+      const body = JSON.parse(route.request().postData() ?? '{}') as { source?: string };
+      if (!first || body.source !== source) return route.fallback();
+      first = false;
+      asked.resolve();
+      await gate.promise;
+      await reply(route).catch(() => {});
+      answered.resolve();
+    });
+    return {
+      asked: asked.promise,
+      release: async () => {
+        gate.resolve();
+        await answered.promise;
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+      },
+    };
+  };
+  const dev = await holdMerge('dev', (r) =>
     r.fulfill({ status: 403, json: { error: 'late refusal' } }),
   );
   await page.goto(URL_DEV);
@@ -574,7 +602,7 @@ test('late replies of another branch or dataset stay out of the board', async ({
   await expect(page.getByText('late refusal')).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'next@9 into main@4' })).toBeVisible();
 
-  const next = await hold(page, /\/\$\/merge\/rel\?source=next/, (r) => r.fallback());
+  const next = await holdMerge('next', (r) => r.fallback());
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await next.asked;
   await follow(page, '/ui/datasets/rel2/releases?source=dev&target=main');

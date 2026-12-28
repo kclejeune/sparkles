@@ -9,7 +9,7 @@ import { expect, open } from './fixtures';
 const ds = PREFIXES_DATASET;
 
 open('the Prefixes section shows, changes and resets prefixes', async ({ page, request }) => {
-  const created = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
+  const created = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } });
   expect(created.ok()).toBe(true);
   await page.goto(`/ui/datasets/${ds}?tab=settings`);
   const section = page.getByTestId('settings-prefixes');
@@ -46,9 +46,9 @@ open('the Prefixes section shows, changes and resets prefixes', async ({ page, r
   // delete a declared prefix: it stays listed as removed with Use server config
   await row('notes').getByRole('button', { name: 'Delete notes:' }).click();
   await expect(row('notes')).toHaveAttribute('data-source', 'removed');
-  let k = await (await request.get(`/$/settings/${ds}/prefixes`)).json();
+  let k = await (await request.get(`/api/v1/datasets/${ds}/settings/prefixes`)).json();
   expect(k.runtime).toEqual({ ex: 'http://ex.org/', kclj: 'https://kclj.io/x/', notes: null });
-  const effective = await (await request.get(`/$/prefixes/${ds}`)).json();
+  const effective = await (await request.get(`/api/v1/datasets/${ds}/settings/prefixes`)).json();
   expect(effective.prefixes.notes).toBeUndefined();
 
   // a write to the locked prefix through the API is refused
@@ -59,7 +59,7 @@ open('the Prefixes section shows, changes and resets prefixes', async ({ page, r
   await section.getByRole('button', { name: 'Use server config for all' }).click();
   await expect(row('notes')).toHaveAttribute('data-source', 'server config');
   await expect(row('kclj')).toHaveAttribute('data-source', 'server config');
-  k = await (await request.get(`/$/settings/${ds}/prefixes`)).json();
+  k = await (await request.get(`/api/v1/datasets/${ds}/settings/prefixes`)).json();
   expect(k.runtime).toEqual({ ex: 'http://ex.org/' });
 
   // delete the added prefix
@@ -71,7 +71,7 @@ open(
   'the query editor completes a declared prefix and adds its PREFIX line',
   async ({ page, request }) => {
     const q = PREFIXES_QUERY_DATASET;
-    const created = await request.post('/$/datasets', { data: { dbName: q, dbType: 'mem' } });
+    const created = await request.post('/api/v1/datasets', { data: { dbName: q, dbType: 'mem' } });
     expect(created.ok()).toBe(true);
     await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), q);
     await page.goto('/ui/query');

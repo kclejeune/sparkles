@@ -98,7 +98,7 @@ describe('localFormatter', () => {
     await expect(f.formatLocal({ text: 'x' })).rejects.toBeInstanceOf(LocalUnavailable);
     expect(await f.formatAny({ text: 'x' })).toEqual(result('from the server\n'));
     expect(remote).toHaveBeenCalledTimes(1);
-    expect(String(remote.mock.calls[0][0])).toBe('/$/format');
+    expect(String(remote.mock.calls[0][0])).toBe('/api/v1/tools/format');
   });
 
   it('lints with the module when it has a linter, else through the endpoint', async () => {
@@ -117,7 +117,7 @@ describe('localFormatter', () => {
     const old = localFormatter(load);
     await expect(old.lintLocal({ text: 'ASK {}' })).rejects.toBeInstanceOf(LocalUnavailable);
     await old.lintAny({ text: 'ASK {}' });
-    expect(String(remote.mock.calls[0][0])).toBe('/$/lint');
+    expect(String(remote.mock.calls[0][0])).toBe('/api/v1/tools/lint');
   });
 
   it('uses the endpoint when the module does not load, and does not try again', async () => {

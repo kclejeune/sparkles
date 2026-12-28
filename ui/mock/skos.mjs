@@ -191,7 +191,14 @@ export function skosReport(ds) {
 
 /** `GET /$/skos/shapes`; true when it answered. */
 export function handleSkos(req, res, seg, { send }) {
-  if (seg[0] === '$' && seg[1] === 'skos' && seg[2] === 'shapes' && req.method === 'GET') {
+  if (
+    seg[0] === 'api' &&
+    seg[1] === 'v1' &&
+    seg[2] === 'tools' &&
+    seg[3] === 'skos' &&
+    seg[4] === 'shapes' &&
+    req.method === 'GET'
+  ) {
     send(res, 200, SHAPES, 'text/turtle; charset=utf-8');
     return true;
   }

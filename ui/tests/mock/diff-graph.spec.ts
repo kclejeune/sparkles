@@ -23,7 +23,9 @@ const update = (request: APIRequestContext, ds: string, sparql: string, message:
     .then((r) => expect(r.ok(), `update: ${message}`).toBe(true));
 
 async function dataset(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   if (r.status() === 409) return false;
   expect(r.ok()).toBe(true);
   return true;
@@ -194,14 +196,17 @@ test('a grouped seed past the budget leaves the groups to start at the large ste
     .toBeGreaterThan(0);
   // the steps drawn before the large one are too many to group together
   let refused = 0;
-  await page.route(/\/chrono4\/diff\?from=commit%3A0&to=commit%3A3&group=class/, (route) => {
-    refused++;
-    return route.fulfill({
-      status: 507,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'memory budget', status: 507 }),
-    });
-  });
+  await page.route(
+    /\/api\/v1\/datasets\/chrono4\/diff\?from=commit%3A0&to=commit%3A3&group=class/,
+    (route) => {
+      refused++;
+      return route.fulfill({
+        status: 507,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'memory budget', status: 507 }),
+      });
+    },
+  );
   await view(page).getByRole('combobox', { name: 'Steps a second' }).selectOption('2');
   await view(page).getByRole('button', { name: 'Play the time-lapse' }).click();
   await expect(view(page).getByText(/^step \d\/4$/)).toHaveText('step 4/4');
@@ -221,7 +226,7 @@ test('leaving the diff while the time-lapse reads the catalog starts no step', a
     .toBeGreaterThan(0);
   // the commit catalog answers late
   let caught = 0;
-  await page.route(/\/\$\/commits\/chrono4/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/chrono4\/commits/, async (route) => {
     caught++;
     await new Promise((r) => setTimeout(r, 1500));
     await route.continue().catch(() => {});

@@ -1604,12 +1604,12 @@ function createMock({
   seed();
 
   return async function route(req, res, url, seg) {
-    const [, what, a, b, c, d] = seg;
+    if (seg[0] !== 'api' || seg[1] !== 'v1') return false;
     const m = req.method;
     const reply = (status, body, headers) =>
       send(res, status, body ?? '', 'application/json', headers);
     try {
-      if (what === 'whoami' && ROLE === 'dataset-admin') {
+      if (seg[2] === 'auth' && seg[3] === 'me' && ROLE === 'dataset-admin') {
         reply(200, {
           authEnabled: true,
           principal: { kind: 'user', name: 'dana', displayName: 'Dana (foaf admin)' },
@@ -1624,9 +1624,30 @@ function createMock({
       }
 
       // generic cancellation
-      if (what === 'tasks' && a && m === 'DELETE') {
-        reply(202, cancel(a));
+      if (
+        seg[2] === 'server' &&
+        seg[3] === 'tasks' &&
+        seg[4] &&
+        seg[5] === 'cancel' &&
+        m === 'POST'
+      ) {
+        reply(202, cancel(seg[4]));
         return true;
+      }
+
+      let what, a, b, c, d;
+      if (seg[2] === 'server' && seg[3] === 'backups' && seg[4] === 'repositories') {
+        what = 'repositories';
+        [a, b, c, d] = seg.slice(5);
+      } else if (seg[2] === 'server' && seg[3] === 'backups' && seg[4] === 'policies') {
+        what = 'backup-policies';
+        [a, b, c, d] = seg.slice(5);
+      } else if (seg[2] === 'datasets' && seg[3] && seg[4] === 'backups') {
+        what = 'backups';
+        a = seg[3];
+        [b, c, d] = seg.slice(5);
+      } else {
+        return false;
       }
 
       if (what === 'repositories') {
@@ -1672,7 +1693,7 @@ function createMock({
               201,
               { ...repoJson(repo), ...(test ? { test } : {}) },
               {
-                Location: `/$/repositories/${encodeURIComponent(cfg.name)}`,
+                Location: `/api/v1/server/backups/repositories/${encodeURIComponent(cfg.name)}`,
               },
             );
             return true;
@@ -1848,7 +1869,7 @@ function createMock({
               throw err(400, 'invalid-name', `invalid backup name “${name}”`);
             const task = createBackupJob(live, repo, name, { note: body.note || undefined });
             reply(202, task, {
-              Location: `/$/backups/${encodeURIComponent(ds)}/${encodeURIComponent(repo.config.name)}/${encodeURIComponent(name)}`,
+              Location: `/api/v1/datasets/${encodeURIComponent(ds)}/backups/${encodeURIComponent(repo.config.name)}/${encodeURIComponent(name)}`,
             });
             return true;
           }
@@ -1879,7 +1900,7 @@ function createMock({
         if (d === 'restore' && m === 'POST') {
           const body = await jsonBody(req);
           const task = restoreJob(ds, repo, backup, body);
-          reply(202, task, { Location: `/$/datasets/${encodeURIComponent(task.target)}` });
+          reply(202, task, { Location: `/api/v1/datasets/${encodeURIComponent(task.target)}` });
           return true;
         }
         if (d === 'verify' && m === 'POST') {
@@ -1923,7 +1944,7 @@ function createMock({
               throw err(409, 'policy-exists', `a policy named “${p.name}” exists`);
             const policy = addPolicy(p, 'api');
             reply(201, policyJson(policy), {
-              Location: `/$/backup-policies/${encodeURIComponent(p.name)}`,
+              Location: `/api/v1/server/backups/policies/${encodeURIComponent(p.name)}`,
             });
             return true;
           }

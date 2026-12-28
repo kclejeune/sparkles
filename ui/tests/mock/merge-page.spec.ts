@@ -34,19 +34,21 @@ const SHAPES = `@prefix sh: <http://www.w3.org/ns/shacl#> .
 
 /** A persistent dataset `name` with `<urn:a>` and `<urn:b>`, and a branch `dev` of it. */
 async function dataset(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(r.ok()).toBe(true);
   await update(
     request,
     name,
     'INSERT DATA { <urn:a> <urn:height> 1 ; <urn:age> 1 . <urn:b> <urn:height> 1 }',
   );
-  const b = await request.post(`/$/branches/${name}`, { data: { name: 'dev' } });
+  const b = await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'dev' } });
   expect(b.status()).toBe(201);
 }
 
 const mainHead = async (request: APIRequestContext, ds: string) =>
-  (await (await request.get(`/$/branches/${ds}/main`)).json()).head as number;
+  (await (await request.get(`/api/v1/datasets/${ds}/branches/main`)).json()).head as number;
 
 test('the merge page resolves conflicts per row and per subject, then merges', async ({
   page,
@@ -151,7 +153,7 @@ test("the target's guard refuses a merge, and the page shows its report", async 
 }) => {
   await dataset(request, 'copse');
   await update(request, 'copse@dev', 'INSERT DATA { <urn:oak> a <urn:Tree> }');
-  const g = await request.put('/$/validation/copse', {
+  const g = await request.put('/api/v1/datasets/copse/settings/validation', {
     data: { mode: 'reject', shapes: { inline: SHAPES } },
   });
   expect(g.ok()).toBe(true);
@@ -180,10 +182,10 @@ test('the History graph draws every branch with its forks and merges', async ({
   await dataset(request, 'forest');
   for (let i = 0; i < 6; i++)
     await update(request, 'forest@dev', `INSERT DATA { <urn:d${i}> <urn:p> ${i} }`);
-  await request.post('/$/branches/forest', { data: { name: 'fix', from: 'dev' } });
+  await request.post('/api/v1/datasets/forest/branches', { data: { name: 'fix', from: 'dev' } });
   await update(request, 'forest@fix', 'INSERT DATA { <urn:f> <urn:p> 1 }');
   await update(request, 'forest', 'INSERT DATA { <urn:m> <urn:p> 1 }');
-  const m = await request.post('/$/merge/forest', { data: { source: 'dev' } });
+  const m = await request.post('/api/v1/datasets/forest/merge', { data: { source: 'dev' } });
   expect(m.ok()).toBe(true);
 
   await page.goto('/ui/datasets/forest');
@@ -243,7 +245,11 @@ test('hidden changes require acknowledgement and a larger preview reads the same
   );
   const heads: unknown[] = [];
   page.on('request', (r) => {
-    if (r.method() === 'POST' && r.url().endsWith('/$/merge/canopy') && r.postDataJSON().dryRun)
+    if (
+      r.method() === 'POST' &&
+      r.url().endsWith('/api/v1/datasets/canopy/merge') &&
+      r.postDataJSON().dryRun
+    )
       heads.push(r.postDataJSON().expect);
   });
   await page.goto('/ui/datasets/canopy/merge?source=dev&target=main');
@@ -264,7 +270,7 @@ test('a gate override previews the refused checks against both branch identities
 }) => {
   await dataset(request, 'gatetest');
   await update(request, 'gatetest@dev', swap('a', 'height', 1, 3));
-  await page.route('**/$/merge/gatetest', async (route) => {
+  await page.route('**/api/v1/datasets/gatetest/merge', async (route) => {
     const body = route.request().postDataJSON();
     if (!body.gateOverride)
       return route.fulfill({

@@ -41,14 +41,16 @@ const DATA = `${PREFIXES} INSERT DATA {
 }`;
 
 async function thesaurus(request: APIRequestContext, name: string) {
-  const made = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const made = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(made.ok(), await made.text()).toBe(true);
   const r = await request.post(`/${name}/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
     data: DATA,
   });
   expect(r.ok(), await r.text()).toBe(true);
-  const g = await request.put(`/$/validation/${name}`, {
+  const g = await request.put(`/api/v1/datasets/${name}/settings/validation`, {
     data: { mode: 'reject', shapes: { inline: SHAPES } },
   });
   expect(g.ok(), await g.text()).toBe(true);

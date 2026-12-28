@@ -28,7 +28,7 @@ export type FormOptions = {
 };
 
 /**
- * `GET /$/forms/{ds}?focus=`: the form model of a resource, or with `class` and an empty
+ * `GET /api/v1/datasets/{ds}/forms?focus=`: the form model of a resource, or with `class` and an empty
  * `focus` the form of a new instance.
  */
 export async function getForm(
@@ -42,7 +42,7 @@ export async function getForm(
   if (opts.lang) p.set('lang', opts.lang);
   if (opts.shapes) p.set('shapes', opts.shapes);
   if (opts.nested) p.set('nested', 'true');
-  const response = await request(`/$/forms/${enc(onBranch(ds, opts.branch))}?${p}`, {
+  const response = await request(`/api/v1/datasets/${enc(onBranch(ds, opts.branch))}/forms?${p}`, {
     ...workspaceRead(opts.signal),
     cache: 'no-store',
   });
@@ -121,17 +121,17 @@ const post = ({ ifMatch, ...body }: FormChangeBody, signal?: AbortSignal): Reque
   signal,
 });
 
-/** `POST /$/forms/{ds}/check`: a dry run of the change and its validation. */
+/** `POST /api/v1/datasets/{ds}/forms/check`: a dry run of the change and its validation. */
 export function checkForm(
   ds: string,
   body: FormChangeBody,
   signal?: AbortSignal,
 ): Promise<FormCheckAnswer> {
-  return json<FormCheckAnswer>(`/$/forms/${enc(ds)}/check`, post(body, signal));
+  return json<FormCheckAnswer>(`/api/v1/datasets/${enc(ds)}/forms/check`, post(body, signal));
 }
 
 /**
- * `POST /$/forms/{ds}/save`: the commit of the change, or the fields another commit
+ * `POST /api/v1/datasets/{ds}/forms/save`: the commit of the change, or the fields another commit
  * changed meanwhile (`409 form-conflict`).
  */
 export async function saveForm(
@@ -140,7 +140,12 @@ export async function saveForm(
   signal?: AbortSignal,
 ): Promise<{ saved: FormSaveAnswer } | { conflict: FieldConflict[]; branch: string }> {
   try {
-    return { saved: await json<FormSaveAnswer>(`/$/forms/${enc(ds)}/save`, post(body, signal)) };
+    return {
+      saved: await json<FormSaveAnswer>(
+        `/api/v1/datasets/${enc(ds)}/forms/save`,
+        post(body, signal),
+      ),
+    };
   } catch (e) {
     if (e instanceof ApiError && e.status === 409 && e.code === 'form-conflict') {
       const b = (e.body ?? {}) as { fields?: FieldConflict[]; branch?: string };

@@ -33,10 +33,13 @@ export function branchAccess(
     // at the pace of `auth.reader`, and not for each answer about the caller
     if (auth.reader === null) return;
     const ctl = new AbortController();
-    void json<Whoami & { branch?: string }>(`/$/whoami?${new URLSearchParams({ branch: b })}`, {
-      cache: 'no-store',
-      ...workspaceRead(ctl.signal),
-    }).then(
+    void json<Whoami & { branch?: string }>(
+      `/api/v1/auth/me?${new URLSearchParams({ branch: b })}`,
+      {
+        cache: 'no-store',
+        ...workspaceRead(ctl.signal),
+      },
+    ).then(
       (who) => {
         if (ctl.signal.aborted) return;
         result = {

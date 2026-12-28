@@ -18,7 +18,7 @@ describe('readFailure', () => {
   ])('%s is %s', (e, kind) => expect(readFailure(e, 'org')).toBe(kind));
 
   it('reads a missing `$` dataset as a missing route', () => {
-    // an older server routes `/$/replication/org` to the graph store of a dataset `$`
+    // an older server routes `/api/v1/datasets/org/replication` to the graph store of a dataset `$`
     const e = new ApiError(404, 'no such dataset: /$');
     expect(datasetMissing(e, 'org')).toBe(false);
     expect(readFailure(e, 'org')).toBe('unsupported');

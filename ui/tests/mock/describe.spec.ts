@@ -22,7 +22,9 @@ test('the dataset page changes and resets the DESCRIBE setting', async ({ page }
   await save.click();
   await expect(panel.getByText('dataset setting', { exact: true })).toBeVisible();
 
-  const stored = await page.request.get('/$/describe/foaf').then((r) => r.json());
+  const stored = await page.request
+    .get('/api/v1/datasets/foaf/settings/describe')
+    .then((r) => r.json());
   expect(stored).toMatchObject({
     mode: 'scbd',
     labels: true,

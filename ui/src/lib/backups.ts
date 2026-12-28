@@ -1,5 +1,5 @@
-// Typed client for backup repositories: `/$/repositories`, `/$/backups/{ds}`,
-// `/$/backup-policies` and task cancellation (docs/API.md, "Backup repositories").
+// Typed client for backup repositories: `/api/v1/server/backups/repositories`,
+// `/api/v1/datasets/{ds}/backups`, `/api/v1/server/backups/policies` and task cancellation.
 
 import { getTask, json, request, type Task } from './api';
 import { whenVisible } from './poll';
@@ -140,7 +140,7 @@ export type BackupSummary = {
   policy: string | null;
   run: string | null;
   note: string | null;
-  /** Only under `/$/backups/{ds}`: the backup has the live dataset's id. */
+  /** Only under `/api/v1/datasets/{ds}/backups`: the backup has the live dataset's id. */
   sameLineage?: boolean;
   /** The last verify of it on this server. */
   verified?: null | { level: VerifyLevel; status: 'ok' | 'warning' | 'error'; at: string };
@@ -251,7 +251,7 @@ export type PolicyState = {
   runningTask: string | null;
 };
 
-/** What `POST` and `PUT /$/backup-policies…` take. */
+/** What `POST` and `PUT /api/v1/server/backups/policies…` take. */
 export type PolicyInput = {
   name: string;
   repository: string;
@@ -322,32 +322,47 @@ export const fromMemory = (s: Pick<BackupSummary, 'dataset'>) => s.dataset.type 
 // --- repositories ------------------------------------------------------------------
 
 export async function listRepositories(): Promise<(Repository | RepositoryBrief)[]> {
-  const body = await json<{ repositories: (Repository | RepositoryBrief)[] }>('/$/repositories');
+  const body = await json<{ repositories: (Repository | RepositoryBrief)[] }>(
+    '/api/v1/server/backups/repositories',
+  );
   return body?.repositories ?? [];
 }
 
-export const getRepository = (repo: string) => json<Repository>(`/$/repositories/${enc(repo)}`);
+export const getRepository = (repo: string) =>
+  json<Repository>(`/api/v1/server/backups/repositories/${enc(repo)}`);
 
 /** Registers (initializing or attaching the location) and tests the connection. */
 export const addRepository = (config: RepositoryConfig, verify = true, beforeSend?: Guard) =>
   json<Repository>(
-    `/$/repositories${verify ? '' : '?verify=false'}`,
+    `/api/v1/server/backups/repositories${verify ? '' : '?verify=false'}`,
     send('POST', config, beforeSend),
   );
 
 /** Replaces the settings; the location cannot change. */
 export const updateRepository = (repo: string, config: RepositoryConfig, beforeSend?: Guard) =>
-  json<Repository>(`/$/repositories/${enc(repo)}`, send('PUT', config, beforeSend));
+  json<Repository>(
+    `/api/v1/server/backups/repositories/${enc(repo)}`,
+    send('PUT', config, beforeSend),
+  );
 
 /** Unregisters; the repository's contents stay. */
 export const removeRepository = (repo: string, beforeSend?: Guard) =>
-  json<unknown>(`/$/repositories/${enc(repo)}`, send('DELETE', undefined, beforeSend));
+  json<unknown>(
+    `/api/v1/server/backups/repositories/${enc(repo)}`,
+    send('DELETE', undefined, beforeSend),
+  );
 
 export const testRepository = (repo: string, beforeSend?: Guard) =>
-  json<TestReport>(`/$/repositories/${enc(repo)}/test`, send('POST', undefined, beforeSend));
+  json<TestReport>(
+    `/api/v1/server/backups/repositories/${enc(repo)}/test`,
+    send('POST', undefined, beforeSend),
+  );
 
 export const verifyRepository = (repo: string, level: 'exists' | 'data', beforeSend?: Guard) =>
-  json<Task>(`/$/repositories/${enc(repo)}/verify`, send('POST', { level }, beforeSend));
+  json<Task>(
+    `/api/v1/server/backups/repositories/${enc(repo)}/verify`,
+    send('POST', { level }, beforeSend),
+  );
 
 export type BackupFilter = {
   dataset?: string;
@@ -363,7 +378,7 @@ export function repositoryBackups(repo: string, f: BackupFilter = {}, signal?: A
   for (const [k, v] of Object.entries(f)) if (v != null && v !== '') q.set(k, String(v));
   const qs = q.size ? `?${q}` : '';
   return json<{ backups: BackupSummary[]; next: string | null }>(
-    `/$/repositories/${enc(repo)}/backups${qs}`,
+    `/api/v1/server/backups/repositories/${enc(repo)}/backups${qs}`,
     { signal },
   );
 }
@@ -399,33 +414,36 @@ export const runGc = (
   repo: string,
   opts: { dryRun?: boolean; graceHours?: number } = {},
   beforeSend?: Guard,
-) => json<Task>(`/$/repositories/${enc(repo)}/gc`, send('POST', opts, beforeSend));
+) =>
+  json<Task>(`/api/v1/server/backups/repositories/${enc(repo)}/gc`, send('POST', opts, beforeSend));
 
 export async function listLocks(repo: string): Promise<LockInfo[]> {
-  const body = await json<{ locks: LockInfo[] }>(`/$/repositories/${enc(repo)}/locks`);
+  const body = await json<{ locks: LockInfo[] }>(
+    `/api/v1/server/backups/repositories/${enc(repo)}/locks`,
+  );
   return body?.locks ?? [];
 }
 
 export const breakLock = (repo: string, id: string, beforeSend?: Guard) =>
   json<unknown>(
-    `/$/repositories/${enc(repo)}/locks/${enc(id)}`,
+    `/api/v1/server/backups/repositories/${enc(repo)}/locks/${enc(id)}`,
     send('DELETE', undefined, beforeSend),
   );
 
 // --- backups of a dataset -------------------------------------------------------------
 
 export const datasetBackups = (ds: string, signal?: AbortSignal) =>
-  json<DatasetBackups>(`/$/backups/${enc(ds)}`, { signal });
+  json<DatasetBackups>(`/api/v1/datasets/${enc(ds)}/backups`, { signal });
 
-/** Sent as JSON: `POST /$/backups/{ds}` without a JSON body is Fuseki's N-Quads dump. */
+/** Sent as JSON to `POST /api/v1/datasets/{ds}/backups`. */
 export const createBackup = (
   ds: string,
   body: { repository: string; name?: string; note?: string },
   beforeSend?: Guard,
-) => json<Task>(`/$/backups/${enc(ds)}`, send('POST', body, beforeSend));
+) => json<Task>(`/api/v1/datasets/${enc(ds)}/backups`, send('POST', body, beforeSend));
 
 const backupPath = (ds: string, repo: string, backup: string) =>
-  `/$/backups/${enc(ds)}/${enc(repo)}/${enc(backup)}`;
+  `/api/v1/datasets/${enc(ds)}/backups/${enc(repo)}/${enc(backup)}`;
 
 /** `{ds}` is the backup's dataset name (the server checks that the backup belongs to it). */
 export const getBackup = (ds: string, repo: string, backup: string, signal?: AbortSignal) =>
@@ -456,28 +474,35 @@ export const pathOf = (b: BackupSummary) => [b.dataset.name, b.repository, b.nam
 // --- policies --------------------------------------------------------------------------
 
 export async function listPolicies(signal?: AbortSignal): Promise<Policy[]> {
-  const body = await json<{ policies: Policy[] }>('/$/backup-policies', { signal });
+  const body = await json<{ policies: Policy[] }>('/api/v1/server/backups/policies', { signal });
   return body?.policies ?? [];
 }
 
-export const getPolicy = (name: string) => json<Policy>(`/$/backup-policies/${enc(name)}`);
+export const getPolicy = (name: string) =>
+  json<Policy>(`/api/v1/server/backups/policies/${enc(name)}`);
 
 export const createPolicy = (p: PolicyInput, beforeSend?: Guard) =>
-  json<Policy>('/$/backup-policies', send('POST', p, beforeSend));
+  json<Policy>('/api/v1/server/backups/policies', send('POST', p, beforeSend));
 
 export const updatePolicy = (name: string, p: PolicyInput, beforeSend?: Guard) =>
-  json<Policy>(`/$/backup-policies/${enc(name)}`, send('PUT', p, beforeSend));
+  json<Policy>(`/api/v1/server/backups/policies/${enc(name)}`, send('PUT', p, beforeSend));
 
 export const deletePolicy = (name: string, beforeSend?: Guard) =>
-  json<unknown>(`/$/backup-policies/${enc(name)}`, send('DELETE', undefined, beforeSend));
+  json<unknown>(
+    `/api/v1/server/backups/policies/${enc(name)}`,
+    send('DELETE', undefined, beforeSend),
+  );
 
 /** Runs now; the schedule does not move. */
 export const runPolicy = (name: string, beforeSend?: Guard) =>
-  json<Task>(`/$/backup-policies/${enc(name)}/run`, send('POST', undefined, beforeSend));
+  json<Task>(
+    `/api/v1/server/backups/policies/${enc(name)}/run`,
+    send('POST', undefined, beforeSend),
+  );
 
 export const applyRetention = (name: string, dryRun: boolean, beforeSend?: Guard) =>
   json<RetentionResult>(
-    `/$/backup-policies/${enc(name)}/retention${dryRun ? '?dryRun=true' : ''}`,
+    `/api/v1/server/backups/policies/${enc(name)}/retention${dryRun ? '?dryRun=true' : ''}`,
     send('POST', undefined, beforeSend),
   );
 
@@ -487,7 +512,7 @@ export async function policyRuns(
   signal?: AbortSignal,
 ): Promise<PolicyRun[]> {
   const body = await json<{ runs: PolicyRun[] }>(
-    `/$/backup-policies/${enc(name)}/runs?limit=${limit}`,
+    `/api/v1/server/backups/policies/${enc(name)}/runs?limit=${limit}`,
     { signal },
   );
   return body?.runs ?? [];
@@ -516,7 +541,10 @@ export type PreviewRequest = {
 
 /** The next runs of a schedule and a description, so the UI needs no cron library. */
 export const previewSchedule = (req: PreviewRequest, signal?: AbortSignal) =>
-  json<SchedulePreview>('/$/backup-policies/preview', { ...send('POST', req), signal });
+  json<SchedulePreview>('/api/v1/server/backups/policies/preview', {
+    ...send('POST', req),
+    signal,
+  });
 
 // --- tasks -------------------------------------------------------------------------
 
@@ -526,7 +554,11 @@ export async function cancelTask(
   beforeSend?: Guard,
   onUnauthorized?: () => void,
 ): Promise<void> {
-  await request(`/$/tasks/${enc(id)}`, { method: 'DELETE', beforeSend, onUnauthorized });
+  await request(`/api/v1/server/tasks/${enc(id)}/cancel`, {
+    method: 'POST',
+    beforeSend,
+    onUnauthorized,
+  });
 }
 
 /**

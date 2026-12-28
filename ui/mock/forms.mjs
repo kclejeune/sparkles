@@ -864,14 +864,15 @@ function inGraph(q, graph) {
 }
 
 export async function handleForms(req, res, url, seg, ctx) {
-  if (seg[0] !== '$' || seg[1] !== 'forms' || !seg[2]) return false;
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || !seg[3] || seg[4] !== 'forms')
+    return false;
   const { datasets, send, fail, readBody } = ctx;
-  const name = decodeURIComponent(seg[2]);
+  const name = decodeURIComponent(seg[3]);
   const ds = datasets.get(name);
   if (!ds) return (fail(res, 404, `no such dataset: /${name}`), true);
   const head = (b) => ctx.headCommit(b).seq;
   const tag = (b) => `W/"${b.branchId ?? b.id}:${head(b)}:ttl"`;
-  if (req.method === 'GET' && seg.length === 3) {
+  if (req.method === 'GET' && seg.length === 5) {
     const cls = url.searchParams.get('class')?.trim() || null;
     const focus = cls ? mint() : url.searchParams.get('focus')?.trim().replace(/^<|>$/g, '');
     if (!focus) return (fail(res, 400, "missing 'focus': the IRI of a resource"), true);
@@ -902,7 +903,7 @@ export async function handleForms(req, res, url, seg, ctx) {
     );
     return true;
   }
-  if (req.method !== 'POST' || (seg[3] !== 'check' && seg[3] !== 'save') || seg.length !== 4)
+  if (req.method !== 'POST' || (seg[5] !== 'check' && seg[5] !== 'save') || seg.length !== 6)
     return false;
   let body;
   try {
@@ -916,7 +917,7 @@ export async function handleForms(req, res, url, seg, ctx) {
   const main = ctx.mainOf(name);
   const save = saveTarget(main, body.branch ?? ds.branchName ?? MAIN);
   let target = branchOf(main, save.branch);
-  if (!target && seg[3] === 'check') target = main;
+  if (!target && seg[5] === 'check') target = main;
   if (!target) {
     const made = ctx.createBranch(main, { name: save.branch, note: 'Edits made through forms' });
     if (made.error) return (send(res, ...made.error), true);
@@ -928,7 +929,7 @@ export async function handleForms(req, res, url, seg, ctx) {
   const p = plan(scoped, body);
   if (p.error) return (send(res, ...p.error), true);
   if (body.graph && body.graph !== 'default') p.ins = p.ins.map((q) => inGraph(q, body.graph));
-  if (seg[3] === 'check') {
+  if (seg[5] === 'check') {
     const after = applied(scoped, p);
     const results = validate(after, p.focus, p.layouts);
     const changes = [...p.del.map(quadJson('-')), ...p.ins.map(quadJson('+'))];

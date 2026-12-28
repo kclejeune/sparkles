@@ -35,7 +35,7 @@ const ask = async (request: APIRequestContext, pattern: string) => {
 };
 
 test.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   await update(
@@ -149,7 +149,9 @@ test('form checks and conditional saves use the selected vocabulary graph', asyn
   );
   const graph = 'urn:vocabulary';
   const focus = EX + 'animals';
-  const get = await request.get('/$/forms/' + DS, { params: { focus, graph, shapes: 'skos' } });
+  const get = await request.get(`/api/v1/datasets/${DS}/forms`, {
+    params: { focus, graph, shapes: 'skos' },
+  });
   const model = await get.json();
   expect(model.dataGraph).toBe(graph);
   const field = model.fields.find((f: { path: string }) => f.path === SKOS + 'definition');
@@ -166,11 +168,11 @@ test('form checks and conditional saves use the selected vocabulary graph', asyn
       expect: { [field.id]: [old] },
     },
   };
-  const checked = await request.post('/$/forms/' + DS + '/check', options);
+  const checked = await request.post(`/api/v1/datasets/${DS}/forms/check`, options);
   expect(
     (await checked.json()).preview.changes.quads.map((q: { graph: string }) => q.graph),
   ).toEqual(['<urn:vocabulary>', '<urn:vocabulary>']);
-  const save = () => request.post('/$/forms/' + DS + '/save', options);
+  const save = () => request.post(`/api/v1/datasets/${DS}/forms/save`, options);
   expect((await save()).ok()).toBe(true);
   expect((await save()).status()).toBe(412);
   expect(

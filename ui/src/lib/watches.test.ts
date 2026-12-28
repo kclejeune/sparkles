@@ -84,15 +84,17 @@ describe('watch requests', () => {
   it('lists by dataset, entity and graph, with default for the default graph', async () => {
     const calls = capture({ watches: [], unread: 0 });
     await w.listWatches({ dataset: 'uni', entity: 'urn:a#b', graph: null });
-    expect(calls[0].url).toBe('/$/watches?dataset=uni&entity=urn%3Aa%23b&graph=default');
+    expect(calls[0].url).toBe(
+      '/api/v1/server/watches?dataset=uni&entity=urn%3Aa%23b&graph=default',
+    );
     await w.listWatches();
-    expect(calls[1].url).toBe('/$/watches');
+    expect(calls[1].url).toBe('/api/v1/server/watches');
   });
 
   it('changes the mail of own commits by naming the same watch again', async () => {
     const calls = capture(watch());
     await w.setMailOwn(watch({ scope: 'inferred', depth: 2, unread: 4 }), true);
-    expect(calls[0].url).toBe('/$/watches');
+    expect(calls[0].url).toBe('/api/v1/server/watches');
     expect(calls[0].init.method).toBe('POST');
     expect(JSON.parse(String(calls[0].init.body))).toEqual({
       dataset: 'uni',
@@ -121,10 +123,10 @@ describe('watch requests', () => {
       depth: 2,
     });
     await w.markSeen('a/b', 9);
-    expect(calls[1].url).toBe('/$/watches/a%2Fb/seen');
+    expect(calls[1].url).toBe('/api/v1/server/watches/a%2Fb/seen');
     expect(JSON.parse(String(calls[1].init.body))).toEqual({ commit: 9 });
     await w.watchMatches('w1', { before: 7, limit: 50 });
-    expect(calls[2].url).toBe('/$/watches/w1/matches?before=7&limit=50');
+    expect(calls[2].url).toBe('/api/v1/server/watches/w1/matches?before=7&limit=50');
     await w.deleteWatch('w1');
     expect(calls[3].init.method).toBe('DELETE');
   });

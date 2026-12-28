@@ -77,7 +77,7 @@ test('a token minted on the tokens page calls the API but does not sign in to th
     // signing in with an API token is off unless `[session] token_login` turns it on
     await expect(other.getByRole('button', { name: 'Sign in' })).toBeVisible();
     await expect(other.getByLabel('API token')).toHaveCount(0);
-    const refused = await ctx.request.post('/$/auth/login', {
+    const refused = await ctx.request.post('/api/v1/auth/login', {
       data: { token },
       headers: { Origin: server.url },
     });

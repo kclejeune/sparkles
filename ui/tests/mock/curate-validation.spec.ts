@@ -72,12 +72,12 @@ test('SKOS counts hidden information without declaring a filtered queue conforma
 
 test('failed vocabulary discovery can retry to a genuinely empty list', async ({ page }) => {
   let fail = true;
-  await page.route('**/$/vocabularies/org', (route) =>
+  await page.route('**/api/v1/datasets/org/vocabularies', (route) =>
     fail
       ? route.fulfill({ status: 503, json: { error: 'offline' } })
       : route.fulfill({ json: { vocabularies: [] } }),
   );
-  await page.route('**/$/change-requests/org*', (route) =>
+  await page.route('**/api/v1/datasets/org/change-requests*', (route) =>
     route.fulfill({ json: { changeRequests: [], next: null } }),
   );
   await page.goto('/ui/workbench/change-requests?ds=org');
@@ -91,18 +91,18 @@ test('failed vocabulary discovery can retry to a genuinely empty list', async ({
 test('ShEx distinguishes failed discovery and keeps a late shape map tied to submitted inputs', async ({
   page,
 }) => {
-  await page.route('**/$/datasets', async (route) => {
+  await page.route('**/api/v1/datasets', async (route) => {
     const r = await route.fetch();
     const json = await r.json();
     for (const d of json.datasets) d.endpoints.shex = '/' + d.name + '/shex';
     await route.fulfill({ json });
   });
-  await page.route('**/$/schema/foaf*', (route) =>
+  await page.route('**/api/v1/datasets/foaf/schema*', (route) =>
     route.fulfill({ status: 503, json: { error: 'schema unavailable' } }),
   );
   let release!: () => void;
   const wait = new Promise<void>((resolve) => (release = resolve));
-  await page.route('**/foaf/shex*', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/validation/shex*', async (route) => {
     await wait;
     await route.fulfill({
       json: {
@@ -123,7 +123,7 @@ test('ShEx distinguishes failed discovery and keeps a late shape map tied to sub
   await page.keyboard.press('ControlOrMeta+A');
   await page.keyboard.insertText('<urn:S> {}');
   await map.fill('<urn:a>@<urn:S>');
-  const sent = page.waitForRequest('**/foaf/shex*');
+  const sent = page.waitForRequest('**/api/v1/datasets/foaf/validation/shex*');
   await page.getByRole('button', { name: 'Validate', exact: true }).click();
   await sent;
   await map.fill('<urn:b>@<urn:S>');

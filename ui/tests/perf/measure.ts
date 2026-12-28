@@ -38,18 +38,26 @@ export function groupOf(url: string): string {
   const u = new URL(url);
   const p = u.pathname;
   if (p.startsWith('/ui/') || p === '/ui') return 'static';
-  let m = p.match(/^\/\$\/ontology\/[^/]+\/([^/]+)/);
+  let m = p.match(/^\/api\/v1\/datasets\/[^/]+\/ontology\/([^/]+)/);
   if (m) return `ontology/${m[1]}`;
-  m = p.match(/^\/\$\/([^/]+)/);
-  if (m && !/^\/\$\/ontology\/[^/]+$/.test(p)) return `$/${m[1]}`;
-  if (/^\/\$\/ontology\/[^/]+$/.test(p)) return 'ontology/summary';
-  m = p.match(/^\/[^/]+\/(sparql|query|update|changes)$/);
+  if (/^\/api\/v1\/datasets\/[^/]+\/ontology$/.test(p)) return 'ontology/summary';
+  m = p.match(/^\/api\/v1\/datasets\/[^/]+\/([^/]+)/);
+  if (m) return `dataset/${m[1]}`;
+  m = p.match(/^\/api\/v1\/(server|auth|datasets)(?:\/([^/]+))?/);
+  if (m) return m[2] ? `${m[1]}/${m[2]}` : m[1];
+  m = p.match(/^\/[^/]+\/(sparql|query|update)$/);
   if (m) return m[1];
   return p.split('/').slice(0, 3).join('/');
 }
 
 /** Background polling of the page, which neither counts as load nor keeps the network busy. */
-const POLLING = new Set(['$/ping', '$/datasets', 'changes', '$/auth', '$/whoami']);
+const POLLING = new Set([
+  'server/live',
+  'datasets',
+  'dataset/change-feed',
+  'auth/config',
+  'auth/me',
+]);
 
 export type NetGroup = { count: number; encodedBytes: number; decodedBytes: number; ms: number };
 

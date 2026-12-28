@@ -6,7 +6,7 @@ open(
   'materialized property pages and individual frames share exact read-only sources',
   async ({ page, request }) => {
     const ds = 'ontology-inferred-reads';
-    const created = await request.post('/$/datasets', {
+    const created = await request.post('/api/v1/datasets', {
       data: { dbName: ds, dbType: 'persistent' },
     });
     expect(created.ok(), await created.text()).toBe(true);
@@ -29,11 +29,15 @@ open(
         <urn:i> a owl:NamedIndividual, <urn:A> . ${wide}`,
       });
       expect(loaded.ok(), await loaded.text()).toBe(true);
-      const reasoned = await request.post(`/$/reason/${ds}`, { data: { profile: 'rdfs' } });
+      const reasoned = await request.post(`/api/v1/datasets/${ds}/reasoning`, {
+        data: { profile: 'rdfs' },
+      });
       expect(reasoned.ok(), await reasoned.text()).toBe(true);
       const task = await reasoned.json();
       await expect
-        .poll(async () => (await (await request.get(`/$/tasks/${task.id}`)).json()).state)
+        .poll(
+          async () => (await (await request.get(`/api/v1/server/tasks/${task.id}`)).json()).state,
+        )
         .toBe('done');
       const posts: string[] = [];
       const reads: {
@@ -111,14 +115,14 @@ open(
         expect(read.noStore).toBe('no-store');
         expect(new URL(read.url).searchParams.get('at')).toBe(`commit:${read.commit}`);
       }
-      const cleared = await request.delete(`/$/reason/${ds}`);
+      const cleared = await request.delete(`/api/v1/datasets/${ds}/reasoning`);
       expect(cleared.ok(), await cleared.text()).toBe(true);
       await frame.getByRole('button', { name: 'Read again', exact: true }).click();
       await expect(frame.getByRole('alert')).toContainText('Could not read materialized facts');
       await expect(frame.locator('li')).toHaveCount(0);
       expect(posts).toEqual([]);
     } finally {
-      const removed = await request.delete(`/$/datasets/${ds}`);
+      const removed = await request.delete(`/api/v1/datasets/${ds}`);
       expect(removed.ok(), await removed.text()).toBe(true);
     }
   },

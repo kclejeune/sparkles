@@ -209,7 +209,9 @@ export async function followProgress(
   signal: AbortSignal,
   { registration, retryMs = 250 }: { registration?: string; retryMs?: number } = {},
 ): Promise<FollowEnd> {
-  const path = `/$/running/${enc(id)}` + (registration ? `?registration=${enc(registration)}` : '');
+  const path =
+    `/api/v1/server/queries/${enc(id)}` +
+    (registration ? `?registration=${enc(registration)}` : '');
   let delay = retryMs;
   while (!signal.aborted) {
     let end: FollowEnd | undefined;
@@ -252,7 +254,8 @@ export async function followProgress(
 export async function cancelRunning(id: string, registration?: string): Promise<void> {
   try {
     await request(
-      `/$/running/${enc(id)}` + (registration ? `?registration=${enc(registration)}` : ''),
+      `/api/v1/server/queries/${enc(id)}` +
+        (registration ? `?registration=${enc(registration)}` : ''),
       { method: 'DELETE' },
     );
   } catch (e) {

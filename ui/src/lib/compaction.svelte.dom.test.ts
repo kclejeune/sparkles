@@ -63,21 +63,24 @@ class StorageServer extends SimServer {
   }
 
   protected answer({ method, path }: Request): Response {
-    const [, , kind, ds] = path.split('/');
+    const segs = path.split('/');
     const { confirmed } = this;
     const by = confirmed?.name ?? 'nobody';
-    if (path === '/$/server') return reply({ readOnly: false, datasets: [] });
-    if (kind === 'ready')
+    if (path === '/api/v1/server') return reply({ readOnly: false, datasets: [] });
+    if (path === '/api/v1/server/ready')
       return reply({
         status: 'ready',
         datasets: DATASETS.map((name) => ({ name, deltaQuads: 1e9, walBytes: 0 })),
       });
-    if (kind === 'compaction') return reply(status(ds));
-    if (kind === 'tasks' && ds) {
+    if (segs[3] === 'datasets' && segs[5] === 'settings' && segs[6] === 'compaction')
+      return reply(status(segs[4]));
+    if (segs[3] === 'server' && segs[4] === 'tasks' && segs[5]) {
+      const id = segs[5];
       this.polls++;
-      if (!ds.startsWith(`${by}-`)) this.faults.push(`${by} follows ${ds}`);
-      return reply(this.#task(ds, 'running'));
+      if (!id.startsWith(`${by}-`)) this.faults.push(`${by} follows ${id}`);
+      return reply(this.#task(id, 'running'));
     }
+    const ds = segs[3] === 'datasets' ? segs[4] : '';
     if (method === 'GET') return reply({ error: 'not here' }, 404);
     this.writes.push(`${method} ${path}`);
     if (!may(confirmed, 'server-admin') || this.consent !== `${by} ${ds}`)
@@ -256,7 +259,7 @@ test('another administrator neither confirms nor follows the compaction', async 
   submit();
   submit();
   await settle(server);
-  expect(server.writes).toEqual(['POST /$/compact/wiki']);
+  expect(server.writes).toEqual(['POST /api/v1/datasets/wiki/compact']);
   expect(server.polls).toBe(1);
   ask();
   await settle(server);

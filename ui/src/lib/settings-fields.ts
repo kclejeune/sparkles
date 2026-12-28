@@ -21,7 +21,7 @@ export const ASSISTANT_FIELDS: readonly FieldDef[] = [
     label: 'Questions',
     type: 'bool',
     fallback: true,
-    help: 'Let people ask questions in plain language (POST /{ds}/ask).',
+    help: 'Let people ask questions in plain language (POST /api/v1/datasets/{ds}/ai/asks).',
   },
   {
     path: 'ingest',

@@ -62,22 +62,22 @@ test('Back and refresh restore the dataset, branch, revision and draft together'
 for (const change of ['revision', 'newer query']) {
   test(`a delayed saved query cannot replace a ${change} selection`, async ({ page }) => {
     const held = Promise.withResolvers<void>();
-    await page.route('**/$/queries/foaf', (route) =>
+    await page.route('**/api/v1/datasets/foaf/stored-queries', (route) =>
       route.fulfill({
         json: { queries: [definition('slower'), definition('newer')] },
       }),
     );
-    await page.route('**/$/queries/foaf/slower', async (route) => {
+    await page.route('**/api/v1/datasets/foaf/stored-queries/slower', async (route) => {
       await held.promise;
       await route.fulfill({ json: definition('slower') });
     });
-    await page.route('**/$/queries/foaf/newer', (route) =>
+    await page.route('**/api/v1/datasets/foaf/stored-queries/newer', (route) =>
       route.fulfill({ json: definition('newer') }),
     );
-    const pending = page.waitForRequest('**/$/queries/foaf/slower');
+    const pending = page.waitForRequest('**/api/v1/datasets/foaf/stored-queries/slower');
     await page.goto('/ui/query?ds=foaf&branch=dev&saved=slower');
     await pending;
-    const delivered = page.waitForResponse('**/$/queries/foaf/slower');
+    const delivered = page.waitForResponse('**/api/v1/datasets/foaf/stored-queries/slower');
     try {
       if (change === 'revision') {
         await page.getByRole('button', { name: /^Options/ }).click();
@@ -102,20 +102,20 @@ for (const change of ['revision', 'newer query']) {
 }
 
 async function promoteSuggestion(page: Page, waitForCheck?: Promise<void>) {
-  await page.route('**/$/queries/foaf/suggestions', (route) =>
+  await page.route('**/api/v1/datasets/foaf/query-suggestions', (route) =>
     route.fulfill({
       json: {
         suggestions: [{ id: 'one', by: 'ana', question: 'Who knows whom?', query: 'SELECT * {}' }],
       },
     }),
   );
-  await page.route('**/foaf/check', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/sparql/check', async (route) => {
     await waitForCheck;
     await route.fulfill({ json: { terms: [] } });
   });
   await page.goto('/ui/query?ds=foaf');
   await page.getByRole('button', { name: 'Library', exact: true }).click();
-  const pending = page.waitForRequest('**/foaf/check');
+  const pending = page.waitForRequest('**/api/v1/datasets/foaf/sparql/check');
   await page
     .getByRole('group', { name: 'Suggestions' })
     .getByRole('button', { name: 'Promote' })
@@ -126,7 +126,7 @@ async function promoteSuggestion(page: Page, waitForCheck?: Promise<void>) {
 test('a delayed promotion cannot open an example on another dataset', async ({ page }) => {
   const held = Promise.withResolvers<void>();
   await promoteSuggestion(page, held.promise);
-  const delivered = page.waitForResponse('**/foaf/check');
+  const delivered = page.waitForResponse('**/api/v1/datasets/foaf/sparql/check');
   try {
     await chooseDataset(page, 'org');
   } finally {
@@ -141,19 +141,21 @@ test('a promotion saved during navigation removes only the original suggestion',
   page,
 }) => {
   const held = Promise.withResolvers<void>();
-  const url = '**/$/queries/foaf/who-knows-whom';
+  const url = '**/api/v1/datasets/foaf/stored-queries/who-knows-whom';
   await page.route(url, async (route) => {
     await held.promise;
     await route.fulfill({ json: { ...definition('who-knows-whom'), changed: true } });
   });
-  await page.route('**/$/queries/*/suggestions?id=one', (route) => route.fulfill({ status: 204 }));
+  await page.route('**/api/v1/datasets/*/query-suggestions?id=one', (route) =>
+    route.fulfill({ status: 204 }),
+  );
   await promoteSuggestion(page);
   const dialog = page.getByRole('dialog', { name: 'Save as example' });
   await expect(dialog).toContainText('/foaf');
   const put = page.waitForRequest(url);
   await dialog.getByRole('button', { name: 'Save' }).click();
   expect((await put).method()).toBe('PUT');
-  const removed = page.waitForRequest('**/$/queries/*/suggestions?id=one');
+  const removed = page.waitForRequest('**/api/v1/datasets/*/query-suggestions?id=one');
   try {
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await chooseDataset(page, 'org');
@@ -162,19 +164,19 @@ test('a promotion saved during navigation removes only the original suggestion',
   }
   const request = await removed;
   expect(request.method()).toBe('DELETE');
-  expect(new URL(request.url()).pathname).toBe('/$/queries/foaf/suggestions');
+  expect(new URL(request.url()).pathname).toBe('/api/v1/datasets/foaf/query-suggestions');
 });
 
 test('a Memory search cannot publish after switching away and back', async ({ page }) => {
   const held = Promise.withResolvers<void>();
-  await page.route('**/org/recall', async (route) => {
+  await page.route('**/api/v1/datasets/org/memory/recall', async (route) => {
     await held.promise;
     await route.fulfill({ json: { entities: [] } });
   });
   await page.goto('/ui/memory?ds=org');
   const box = page.getByRole('searchbox', { name: 'Search memory' });
   await box.fill('payments');
-  const sent = page.waitForRequest('**/org/recall');
+  const sent = page.waitForRequest('**/api/v1/datasets/org/memory/recall');
   await box.press('Enter');
   await sent;
   try {
@@ -193,7 +195,7 @@ test('a Memory search cannot publish after switching away and back', async ({ pa
 });
 
 test('resource memory uses the branch and commit from the Explore link', async ({ page }) => {
-  const recall = page.waitForRequest('**/foaf@dev/recall');
+  const recall = page.waitForRequest('**/api/v1/datasets/foaf/memory/recall?*branch=dev*');
   await page.goto('/ui/explore?ds=foaf&branch=dev&at=commit:60&iri=urn%3Aperson&view=memory');
   expect((await recall).postDataJSON()).toMatchObject({ at: 'commit:60', seeds: ['urn:person'] });
 });

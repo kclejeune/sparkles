@@ -824,7 +824,7 @@
   },
   "ModelsSettings": {
     "additionalProperties": false,
-    "description": "The model configuration of `--model-config` and of the `models` kind of `/$/server/settings/models`: providers, role lists and routing. The web UI builds its form from this schema.",
+    "description": "The model configuration of `--model-config` and of the `models` kind of `/api/v1/server/settings/models`: providers, role lists and routing. The web UI builds its form from this schema.",
     "properties": {
       "providers": {
         "additionalProperties": {

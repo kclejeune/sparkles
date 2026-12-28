@@ -97,7 +97,7 @@ describe('the Ask thread', () => {
     // a request given up before it went out is never sent
     if (signal?.aborted) return Promise.reject(signal.reason);
     const from = owner();
-    if (url.pathname.endsWith('/ask')) {
+    if (url.pathname.endsWith('/ai/asks') && init.method === 'POST') {
       const body = JSON.parse(String(init.body)) as askApi.AskRequest;
       for (const text of [
         body.question,
@@ -116,7 +116,7 @@ describe('the Ask thread', () => {
       if (text && !text.endsWith(from)) faults.push(`${init.method} ${text} for ${from}`);
     const answer = () => {
       if (init.method === 'DELETE') return reply(null, 204);
-      if (url.pathname.startsWith('/$/assistant/'))
+      if (url.pathname.endsWith('/settings/assistant'))
         return reply({ status: { ask: true, summary: true, historyDays: 7 } });
       const record = { at: AT, result: 'answered', outcome: 'none' };
       const threads = thread ? [thread] : [`old1-${from}`, `old2-${from}`];

@@ -1,4 +1,4 @@
-// Typed client for the `/$/whoami` and `/$/auth/*` routes (see docs/API.md).
+// Typed client for the `/api/v1/auth/*` routes (see docs/API.md).
 
 import { json, request } from './api';
 import type { AuthConfig, Level, Whoami } from './auth';
@@ -14,19 +14,19 @@ const jsonInit = (method: string, body: unknown): RequestInit => ({
 // These reads implement the 401 hook. A refusal here is the reload's own error.
 const callerRead = { cache: 'no-store', onUnauthorized: () => {} } as const;
 
-export const authConfig = () => json<AuthConfig>('/$/auth/config', callerRead);
+export const authConfig = () => json<AuthConfig>('/api/v1/auth/config', callerRead);
 
-export const whoami = () => json<Whoami>('/$/whoami', callerRead);
+export const whoami = () => json<Whoami>('/api/v1/auth/me', callerRead);
 
 /** Password or token sign-in: the server answers with a session cookie. */
 export async function login(body: { user: string; password: string } | { token: string }) {
-  await request('/$/auth/login', jsonInit('POST', body));
+  await request('/api/v1/auth/login', jsonInit('POST', body));
 }
 
 /** Sign out; `redirect` is the identity provider's or proxy's logout page, if any. */
 export async function logout(): Promise<{ redirect: string | null }> {
   return (
-    (await json<{ redirect: string | null }>('/$/auth/logout', { method: 'POST' })) ?? {
+    (await json<{ redirect: string | null }>('/api/v1/auth/logout', { method: 'POST' })) ?? {
       redirect: null,
     }
   );
@@ -58,7 +58,7 @@ export async function listTokens(
   all = false,
   options: TokenRequestOptions = {},
 ): Promise<TokenInfo[]> {
-  const r = await json<{ tokens: TokenInfo[] }>(`/$/auth/tokens${all ? '?all=true' : ''}`, {
+  const r = await json<{ tokens: TokenInfo[] }>(`/api/v1/auth/tokens${all ? '?all=true' : ''}`, {
     cache: 'no-store',
     ...options,
   });
@@ -74,13 +74,13 @@ export type MintRequest = {
 
 /** Mint a token; the response is the only time the token is shown. */
 export const mintToken = (m: MintRequest, options: TokenRequestOptions = {}) =>
-  json<TokenInfo & { token: string }>('/$/auth/tokens', {
+  json<TokenInfo & { token: string }>('/api/v1/auth/tokens', {
     ...jsonInit('POST', { ...m, via: 'ui' }),
     ...options,
   });
 
 export async function revokeToken(id: string, options: TokenRequestOptions = {}) {
-  await request(`/$/auth/tokens/${enc(id)}`, { method: 'DELETE', ...options });
+  await request(`/api/v1/auth/tokens/${enc(id)}`, { method: 'DELETE', ...options });
 }
 
 export type DeviceGrant = {
@@ -92,20 +92,23 @@ export type DeviceGrant = {
 };
 
 export const deviceGrant = (code: string, options: TokenRequestOptions = {}) =>
-  json<DeviceGrant>(`/$/auth/device/${enc(code)}`, { cache: 'no-store', ...options });
+  json<DeviceGrant>(`/api/v1/auth/device/${enc(code)}`, { cache: 'no-store', ...options });
 
 export const approveDevice = (
   code: string,
   m: Partial<MintRequest>,
   options: TokenRequestOptions = {},
 ) =>
-  json<{ approved: boolean }>(`/$/auth/device/${enc(code)}/approve`, {
+  json<{ approved: boolean }>(`/api/v1/auth/device/${enc(code)}/approve`, {
     ...jsonInit('POST', m),
     ...options,
   });
 
 export const denyDevice = (code: string, options: TokenRequestOptions = {}) =>
-  json<{ denied: boolean }>(`/$/auth/device/${enc(code)}/deny`, { method: 'POST', ...options });
+  json<{ denied: boolean }>(`/api/v1/auth/device/${enc(code)}/deny`, {
+    method: 'POST',
+    ...options,
+  });
 
 /** Approve a CLI waiting on 127.0.0.1: the answer is where to send the browser. */
 export const authorizeCli = (
@@ -121,4 +124,8 @@ export const authorizeCli = (
     expiresIn: string;
   },
   options: TokenRequestOptions = {},
-) => json<{ redirect: string }>('/$/auth/cli/authorize', { ...jsonInit('POST', body), ...options });
+) =>
+  json<{ redirect: string }>('/api/v1/auth/cli/authorize', {
+    ...jsonInit('POST', body),
+    ...options,
+  });

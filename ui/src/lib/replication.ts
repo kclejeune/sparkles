@@ -63,7 +63,7 @@ export async function replicationStatus(
   signal?: AbortSignal,
   retry?: PollRetry,
 ): Promise<ReplicationStatus> {
-  const s = await json<ReplicationStatus | undefined>(`/$/replication/${enc(ds)}`, {
+  const s = await json<ReplicationStatus | undefined>(`/api/v1/datasets/${enc(ds)}/replication`, {
     signal,
     retry,
     cache: 'no-store',
@@ -80,14 +80,14 @@ export type ReplicationAction = 'promote' | 'demote' | 'pause' | 'resume' | 'res
 /** The longest catch-up wait the server takes before a promotion, in seconds. */
 export const MAX_CATCH_UP_SECONDS = 60;
 
-/** `POST /$/replication/{ds}/{action}`. */
+/** `POST /api/v1/datasets/{ds}/replication/{action}`. */
 export const runReplicationAction = (
   ds: string,
   action: ReplicationAction,
   catchUpSeconds?: number,
 ) =>
   json<{ dataset: string; role?: ReplicationRole; state?: FollowerState; head?: number }>(
-    `/$/replication/${enc(ds)}/${action}`,
+    `/api/v1/datasets/${enc(ds)}/replication/${action}`,
     action === 'promote' && catchUpSeconds
       ? {
           method: 'POST',

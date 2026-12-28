@@ -24,7 +24,9 @@ async function update(request: APIRequestContext, ds: string, sparql: string, me
 }
 
 async function create(request: APIRequestContext, name: string): Promise<boolean> {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   if (r.status() === 409) return false;
   expect(r.ok()).toBe(true);
   return true;
@@ -52,7 +54,7 @@ test.beforeAll(async ({ request }) => {
   }
   if (await create(request, 'forked')) {
     await update(request, 'forked', 'INSERT DATA { ex:root ex:link ex:base }', 'Root');
-    const b = await request.post('/$/branches/forked', { data: { name: 'dev' } });
+    const b = await request.post('/api/v1/datasets/forked/branches', { data: { name: 'dev' } });
     expect(b.status()).toBe(201);
     await update(request, 'forked', 'INSERT DATA { ex:root ex:link ex:m }', 'Main adds m');
     await update(request, 'forked@dev', 'INSERT DATA { ex:root ex:link ex:d }', 'Dev adds d');
@@ -280,7 +282,9 @@ test('Compare vs Off keeps main after Explain interrupts a dev read', async ({ p
   const read = await dev.pending;
   await expect(compareOff).toBeDisabled();
   await expect(page.locator('.badge.commit')).toHaveText('commit 2');
-  const explain = page.waitForRequest(/\/forked@dev\/explain\?reasoning=false/);
+  const explain = page.waitForRequest(
+    /\/api\/v1\/datasets\/forked\/sparql\/plan\?reasoning=false.*branch=dev/,
+  );
   await page.getByRole('button', { name: 'Explain', exact: true }).click();
   await explain;
   await expect(page.locator('.explain-plan')).toBeVisible();
@@ -354,7 +358,7 @@ test('a pending branch read owns its tab selector and Cancel keeps the completed
 
 test('Compare on the server lists the rows the browser did not read', async ({ page }) => {
   const button = await truncatedPair(page);
-  const asked = page.waitForRequest((r) => r.url().includes('/bulk/sparql/diff'));
+  const asked = page.waitForRequest((r) => r.url().includes('/api/v1/datasets/bulk/sparql/diff'));
   await button.click();
   const req = await asked;
   expect(req.method()).toBe('POST');

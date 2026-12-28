@@ -208,8 +208,8 @@ class World {
     const signal = init.signal;
     const now = (body: unknown) => Promise.resolve(Response.json(body));
 
-    if (path === '/$/auth/config') return now({ enabled: true, methods: ['password'] });
-    if (path === '/$/whoami') {
+    if (path === '/api/v1/auth/config') return now({ enabled: true, methods: ['password'] });
+    if (path === '/api/v1/auth/me') {
       const read = { outdated: false };
       this.reads.push(read);
       const who = this.identity();
@@ -226,13 +226,13 @@ class World {
         },
       );
     }
-    if (path === '/$/auth/logout') {
+    if (path === '/api/v1/auth/logout') {
       this.caller = null;
       return now({ redirect: null });
     }
-    if (path === '/$/ping') return this.#wait('ping', () => new Response('ok'), signal);
-    if (path === '/$/tasks') return now([]);
-    if (path === '/$/resources') {
+    if (path === '/api/v1/server/live') return this.#wait('ping', () => new Response('ok'), signal);
+    if (path === '/api/v1/server/tasks') return now([]);
+    if (path === '/api/v1/server/catalog/resources') {
       const stamp = ++this.stamp;
       const mine = ['v1', 'v2'].map((id) => ({
         ...(this.caller && this.sources[this.caller] ? resource(id) : readOnly(resource(id))),
@@ -243,7 +243,7 @@ class World {
         ? this.#replaceable('resources', list(mine, []), 200, stamp, signal)
         : this.#replaceable('resources', { error: 'none' }, 404, stamp, signal);
     }
-    const used = /^\/\$\/resources\/([^/]+)\/usage$/.exec(path);
+    const used = /^\/api\/v1\/server\/catalog\/resources\/([^/]+)\/usage$/.exec(path);
     if (used) {
       const stamp = ++this.stamp;
       const answer = { ...usage(resource(used[1]!)), logicalBytes: stamp };
@@ -253,7 +253,9 @@ class World {
       const pin = { pin: { resource: 'v1' } };
       return this.#wait('lock', () => Response.json({ root: pin, imports: [] }), signal);
     }
-    const bundle = /^\/\$\/resources\/v1\/versions\/1\/bundle\/(\w+)$/.exec(path);
+    const bundle = /^\/api\/v1\/datasets\/(\w+)\/catalog\/resources\/v1\/versions\/1\/bundle$/.exec(
+      path,
+    );
     if (bundle && method === 'POST') {
       const ds = bundle[1]!;
       this.bundles++;
@@ -586,10 +588,10 @@ async function dialogFor(user: User) {
   vi.spyOn(auth, 'ensure').mockImplementation(() => wait('token'));
   vi.stubGlobal('fetch', async (input: string) => {
     const path = new URL(input, 'http://test').pathname;
-    if (path === '/$/auth/config') return Response.json({ enabled: true, methods: [] });
-    if (path === '/$/whoami') return Response.json(auth.who);
-    if (path === '/$/tasks') return Response.json([]);
-    if (path === '/$/resources')
+    if (path === '/api/v1/auth/config') return Response.json({ enabled: true, methods: [] });
+    if (path === '/api/v1/auth/me') return Response.json(auth.who);
+    if (path === '/api/v1/server/tasks') return Response.json([]);
+    if (path === '/api/v1/server/catalog/resources')
       return Response.json(
         list(
           ['v1', 'v2']

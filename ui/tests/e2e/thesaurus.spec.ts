@@ -52,7 +52,7 @@ async function count(request: APIRequestContext, target: string, pattern: string
 }
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const loaded = await request.post(`/${DS}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
@@ -62,7 +62,7 @@ open.beforeAll(async ({ request }) => {
 });
 
 open('the tree, the search and the checks read the thesaurus', async ({ page, request }) => {
-  const shapes = await request.get('/$/skos/shapes');
+  const shapes = await request.get('/api/v1/tools/skos/shapes');
   expect(shapes.ok()).toBe(true);
   expect(await shapes.text()).toContain('urn:x-sparkles:skos:');
 
@@ -175,7 +175,7 @@ open(
   'a conditional notes form edits only its named graph and refuses a stale page',
   async ({ page, request }) => {
     const ds = 'thes-graphs-e2e';
-    const r = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
+    const r = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } });
     expect(r.ok(), await r.text()).toBe(true);
     const up = (u: string) =>
       request.post(`/${ds}/update`, {
@@ -197,7 +197,7 @@ open(
     const definition = details.getByRole('textbox', { name: 'Definition', exact: true });
     await definition.fill('Flying birds');
     const save = details.getByRole('button', { name: 'Save', exact: true });
-    const saved = page.waitForResponse('**/$/forms/*/save');
+    const saved = page.waitForResponse('**/api/v1/datasets/*/forms/save');
     await save.click();
     const reply = await saved;
     expect(reply.ok(), await reply.text()).toBe(true);
@@ -210,11 +210,11 @@ open(
     await page.reload();
     await expect(definition).toHaveValue('Flying birds');
     await definition.fill('Stale draft');
-    await page.route('**/$/forms/*/save', async (held) => {
+    await page.route('**/api/v1/datasets/*/forms/save', async (held) => {
       expect((await up('INSERT DATA { <urn:unrelated> <urn:p> 1 }')).ok()).toBe(true);
       await held.continue();
     });
-    const refused = page.waitForResponse('**/$/forms/*/save');
+    const refused = page.waitForResponse('**/api/v1/datasets/*/forms/save');
     await save.click();
     expect((await refused).status()).toBe(412);
     expect(

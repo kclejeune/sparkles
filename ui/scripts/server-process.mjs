@@ -146,7 +146,7 @@ export function serverLogTail(log) {
  * @param {{ timeout?: number, readyPath?: string, echo?: boolean, signal?: AbortSignal }} options
  */
 export async function startServer(bin, args, log, options = {}) {
-  const { timeout = 30_000, readyPath = '/$/ready', echo = false, signal } = options;
+  const { timeout = 30_000, readyPath = '/api/v1/server/ready', echo = false, signal } = options;
   const out = openSync(log, 'w');
   const child = spawn(bin, args, {
     stdio: ['ignore', echo ? 'inherit' : out, echo ? 'pipe' : out],
@@ -211,7 +211,7 @@ export async function runSeedServer(bin, args, log, timeout, setup) {
   try {
     const server = await startServer(bin, args, log, {
       timeout,
-      readyPath: '/$/ping',
+      readyPath: '/api/v1/server/live',
       echo: true,
       signal: controller.signal,
     });

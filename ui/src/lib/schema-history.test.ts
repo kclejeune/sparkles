@@ -40,9 +40,9 @@ describe('class profiles', () => {
 
   it('builds the request', () => {
     expect(schemaProfilesPath('ds', { graph: 'union', reasoning: false, classes: ['ex:A'] })).toBe(
-      '/$/schema/ds/profiles?graph=union&reasoning=false&class=ex%3AA',
+      '/api/v1/datasets/ds/schema/profiles?graph=union&reasoning=false&class=ex%3AA',
     );
-    expect(schemaProfilesPath('ds')).toBe('/$/schema/ds/profiles');
+    expect(schemaProfilesPath('ds')).toBe('/api/v1/datasets/ds/schema/profiles');
   });
 });
 
@@ -66,7 +66,7 @@ describe('schema diffs', () => {
     for (const bad of ['', 'head~1', 'commit:x', 'time:yesterday', 'snapshot:'])
       expect(parseAt(bad)).toBeNull();
     expect(schemaDiffPath('ds', { from: '3', to: 'commit:5', reasoning: true })).toBe(
-      '/$/schema/ds/diff?from=3&to=commit%3A5&reasoning=true',
+      '/api/v1/datasets/ds/schema/diff?from=3&to=commit%3A5&reasoning=true',
     );
   });
 

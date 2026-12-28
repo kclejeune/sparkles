@@ -8,10 +8,10 @@ test('running queries use the execution registration, including duplicate IDs', 
   page,
 }) => {
   const ids = ['a', 'b'];
-  await page.route('**/$/running**', (route) => {
+  await page.route('**/api/v1/server/queries**', (route) => {
     const url = new URL(route.request().url());
     if (route.request().method() === 'DELETE') {
-      expect(url.pathname).toBe('/$/running/same');
+      expect(url.pathname).toBe('/api/v1/server/queries/same');
       expect(url.searchParams.get('registration')).toBe('b');
       ids.pop();
       return route.fulfill({ status: 202, json: {} });
@@ -44,7 +44,7 @@ test('views inspect definitions and consume WebSocket snapshot and diff frames',
     state: 'current',
     definition: { query: 'SELECT ?x WHERE { ?x a <urn:Person> }' },
   };
-  await page.route('**/$/views/uni**', (r) =>
+  await page.route('**/api/v1/datasets/uni/views**', (r) =>
     r.fulfill({ json: r.request().url().endsWith('/people') ? view : { views: [view] } }),
   );
   await page.routeWebSocket('**/uni/live/ws', (ws) =>
@@ -100,7 +100,7 @@ test('job retry sends an idempotency key and delivery retries never discard', as
   };
   const keys: string[] = [];
   let delivered = false;
-  await page.route('**/$/jobs/uni**', (r) => {
+  await page.route('**/api/v1/datasets/uni/jobs**', (r) => {
     const req = r.request(),
       path = new URL(req.url()).pathname;
     if (path.endsWith('/retry')) {
@@ -166,7 +166,7 @@ test('Similar hands slash to its active search field', async ({ page }) => {
 
 test('inference settings submit a schema graph and bounded import choices', async ({ page }) => {
   let enabled = false;
-  await page.route('**/$/reason/uni', (route) => {
+  await page.route('**/api/v1/datasets/uni/reasoning', (route) => {
     if (route.request().method() !== 'GET') return route.continue();
     return route.fulfill({
       json: {
@@ -189,7 +189,7 @@ test('inference settings submit a schema graph and bounded import choices', asyn
       },
     });
   });
-  await page.route('**/$/rdfs/uni', (route) => {
+  await page.route('**/api/v1/datasets/uni/settings/rdfs', (route) => {
     if (route.request().method() === 'PUT') {
       expect(route.request().postDataJSON()).toEqual({ graph: 'default' });
       enabled = true;
@@ -228,7 +228,7 @@ test('inference settings submit a schema graph and bounded import choices', asyn
   await expect(run).toBeDisabled();
   await mapping.fill('[]');
   const sent = page.waitForRequest(
-    (r) => r.method() === 'POST' && r.url().endsWith('/$/reason/uni'),
+    (r) => r.method() === 'POST' && r.url().endsWith('/api/v1/datasets/uni/reasoning'),
   );
   await run.click();
   expect((await sent).postDataJSON()).toMatchObject({
@@ -293,7 +293,9 @@ test('the embedding palette shows the active selection keys and slash opens poin
 test('Explore changes the map and facets to the selected branch', async ({ page, request }) => {
   const errors: Error[] = [];
   page.on('pageerror', (e) => errors.push(e));
-  const created = await request.post('/$/branches/world', { data: { name: 'explore-test' } });
+  const created = await request.post('/api/v1/datasets/world/branches', {
+    data: { name: 'explore-test' },
+  });
   expect(created.status()).toBe(201);
   await openExplore(page, 'world', 'http://example.org/world/amira-haddad', { minNodes: 1 });
   const selector = page
@@ -317,7 +319,9 @@ test('switching Explore branches leaves the previous diff and its grouping', asy
   request,
 }) => {
   const branch = 'diff-switch';
-  expect((await request.post('/$/branches/world', { data: { name: branch } })).status()).toBe(201);
+  expect(
+    (await request.post('/api/v1/datasets/world/branches', { data: { name: branch } })).status(),
+  ).toBe(201);
   await visitPage(
     page,
     '/ui/explore?ds=world&diff=commit%3A1&diffFrom=commit%3A0&diffBranch=main&group=class',
@@ -336,7 +340,7 @@ test('switching Explore branches leaves the previous diff and its grouping', asy
 
 test('a failed view list cannot turn Create into a replacement', async ({ page }) => {
   const methods: string[] = [];
-  await page.route('**/$/views/uni**', (route) => {
+  await page.route('**/api/v1/datasets/uni/views**', (route) => {
     const request = route.request();
     methods.push(request.method());
     return request.url().endsWith('/people')
@@ -374,7 +378,7 @@ test('row explanations use the completed query profile after a selector change',
       },
     }),
   );
-  await page.route('**/$/reason/uni/explain', (route) =>
+  await page.route('**/api/v1/datasets/uni/reasoning/explain', (route) =>
     route.fulfill({ status: 404, json: { error: 'No proof' } }),
   );
   await visitPage(page, '/ui/query');
@@ -390,7 +394,7 @@ test('row explanations use the completed query profile after a selector change',
   await options.click();
   await profile.selectOption('rdfs');
   await options.click();
-  const request = page.waitForRequest('**/$/reason/uni/explain');
+  const request = page.waitForRequest('**/api/v1/datasets/uni/reasoning/explain');
   await why.click();
   expect((await request).postDataJSON()).toMatchObject({
     triple: { s, p, o },

@@ -30,14 +30,16 @@ const DATA = `PREFIX ex: <${EX}> INSERT DATA {
 
 /** A dataset with the data and the guard, one per test so that tests run in parallel. */
 async function people(request: APIRequestContext, name: string, shapes = SHAPES) {
-  const made = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const made = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(made.ok(), await made.text()).toBe(true);
   const r = await request.post(`/${name}/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
     data: DATA,
   });
   expect(r.ok(), await r.text()).toBe(true);
-  const g = await request.put(`/$/validation/${name}`, {
+  const g = await request.put(`/api/v1/datasets/${name}/settings/validation`, {
     data: { mode: 'reject', shapes: { inline: shapes } },
   });
   expect(g.ok(), await g.text()).toBe(true);
@@ -90,7 +92,7 @@ open('A2: the pattern problem shows at once, without a request', async ({ page, 
   const form = await openForm(page, ds);
   let posts = 0;
   page.on('request', (r) => {
-    if (r.url().includes('/$/forms/') && r.method() === 'POST') posts++;
+    if (r.url().includes('/forms') && r.method() === 'POST') posts++;
   });
   await form.getByLabel('Email', { exact: true }).fill('alice@example');
   await expect(form.getByText(/must match/)).toBeVisible();
@@ -119,7 +121,9 @@ open('A3: Preview shows the sh:class result under Works for', async ({ page, req
 open('A4: with main protected, a save creates the session branch', async ({ page, request }) => {
   const ds = 'forms-a4';
   await people(request, ds);
-  const p = await request.patch(`/$/branches/${ds}/main`, { data: { protected: true } });
+  const p = await request.patch(`/api/v1/datasets/${ds}/branches/main`, {
+    data: { protected: true },
+  });
   expect(p.ok(), await p.text()).toBe(true);
   const form = await openForm(page, ds);
   await expect(form.getByRole('note').filter({ hasText: /main is protected/ })).toBeVisible();
@@ -140,7 +144,9 @@ open('A4: with main protected, a save creates the session branch', async ({ page
   expect(await ask(request, ds, `ASK { <${EX}alice> <${EX}email> "alice@acme.example" }`)).toBe(
     true,
   );
-  const commits = await (await request.get(`/$/commits/${ds}?branch=${branch}&limit=1`)).json();
+  const commits = await (
+    await request.get(`/api/v1/datasets/${ds}/commits?branch=${branch}&limit=1`)
+  ).json();
   expect(commits.commits[0].message).toBe('fix email');
   await review.click();
   await expect(page).toHaveURL(/\/merge\?source=edits\./);
@@ -226,7 +232,7 @@ open(
 
 open('A8: a dash:editor makes Name a text area', async ({ page, request }) => {
   const ds = 'forms-a8';
-  const made = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
+  const made = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } });
   expect(made.ok(), await made.text()).toBe(true);
   const r = await request.post(`/${ds}/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
@@ -237,7 +243,7 @@ open('A8: a dash:editor makes Name a text area', async ({ page, request }) => {
     'sh:name "Name" ;',
     'sh:name "Name" ; <http://datashapes.org/dash#editor> <http://datashapes.org/dash#TextAreaEditor> ;',
   );
-  const g = await request.put(`/$/validation/${ds}`, {
+  const g = await request.put(`/api/v1/datasets/${ds}/settings/validation`, {
     data: { mode: 'warn', shapes: { inline: shapes } },
   });
   expect(g.ok(), await g.text()).toBe(true);

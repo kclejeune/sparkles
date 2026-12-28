@@ -54,7 +54,7 @@ async function serve(page: Page, over: Partial<State> = {}) {
       const path = decodeURIComponent(url.pathname);
       const body = request.postData() ?? '';
 
-      if (path === '/$/branches/org') {
+      if (path === '/api/v1/datasets/org/branches') {
         if (request.method() === 'POST') {
           draft = JSON.parse(body).name;
           const from = { branch: 'main', branchId: ID, seq: s.head };
@@ -64,7 +64,7 @@ async function serve(page: Page, over: Partial<State> = {}) {
         const branches = draft ? [main, { ...main, name: draft, id: DRAFT }] : [main];
         return route.fulfill({ json: { dataset: 'org', datasetId: ID, branches } });
       }
-      if (path === '/$/reason/org')
+      if (path === '/api/v1/datasets/org/reasoning')
         return route.fulfill({
           json: s.inferred
             ? {
@@ -79,7 +79,7 @@ async function serve(page: Page, over: Partial<State> = {}) {
               }
             : { reasoning: null, head: s.head },
         });
-      if (path === '/$/reason/org/explain') {
+      if (path === '/api/v1/datasets/org/reasoning/explain') {
         const [subject, predicate, object] = isA('kept');
         const leaf = { triple: { s: subject, p: predicate, o: object }, depth: 1 };
         return route.fulfill({
@@ -111,9 +111,9 @@ async function serve(page: Page, over: Partial<State> = {}) {
           },
         });
       }
-      if (path === '/$/queries/org')
+      if (path === '/api/v1/datasets/org/stored-queries')
         return route.fulfill({ json: { queries: s.queries.map((q) => ({ ...q, version })) } });
-      if (path.startsWith('/$/queries/org/'))
+      if (path.startsWith('/api/v1/datasets/org/stored-queries/'))
         return route.fulfill({ json: { query: 'SELECT ?member { ?member a ?type }', version } });
       if (path.endsWith('/claims/resolve'))
         return s.claims
@@ -349,7 +349,7 @@ test('a change to the dataset takes the consent back before any write', async ({
   await again.press('Enter');
   await settled(page, 'ready');
   await expect(consent).not.toBeChecked();
-  const read = page.waitForResponse((r) => r.url().endsWith('/$/branches/org'));
+  const read = page.waitForResponse((r) => r.url().endsWith('/api/v1/datasets/org/branches'));
   await consent.check();
   await read;
   state.head = 9;
@@ -444,7 +444,7 @@ test('a reader is refused the preview, because a dry run needs write permission'
     onpreview: (route) =>
       route.fulfill({ status: 403, json: { error: 'reader may not write org' } }),
   });
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -477,10 +477,10 @@ test('the graphs of a dataset and of a source load offer the preview', async ({ 
   await page.keyboard.press('Escape');
   await expect(graph).toBeFocused();
 
-  await page.route('**/$/resources', (route) =>
+  await page.route('**/api/v1/server/catalog/resources', (route) =>
     route.fulfill({ json: { access: { admin: false, create: [] }, resources: [] } }),
   );
-  await page.route('**/$/sources/org/manifests/1', (route) =>
+  await page.route('**/api/v1/datasets/org/catalog/manifests/1', (route) =>
     route.fulfill({
       json: {
         by: 'ana',
@@ -519,8 +519,10 @@ async function catalog(page: Page) {
     fails: false,
   };
   const seen = () => records.map((r) => (c.readers.includes(r.id) ? readOnly(r) : r));
-  await page.route('**/$/resources', (route) => route.fulfill({ json: list(seen(), []) }));
-  await page.route('**/$/resources/*/usage', async (route) => {
+  await page.route('**/api/v1/server/catalog/resources', (route) =>
+    route.fulfill({ json: list(seen(), []) }),
+  );
+  await page.route('**/api/v1/server/catalog/resources/*/usage', async (route) => {
     const r = records.find((x) => route.request().url().includes(`/${x.id}/`))!;
     if (r.id === 'obo-chebi') {
       await c.chebi;
@@ -575,7 +577,7 @@ test('a grant lost during the last read of the head stops the withdrawal, also w
   await settled(page, 'ready');
   const consent = page.getByRole('checkbox', { name: /I want to withdraw/ });
   const withdraw = page.getByRole('button', { name: 'Withdraw', exact: true });
-  const read = page.waitForResponse((r) => r.url().endsWith('/$/branches/org'));
+  const read = page.waitForResponse((r) => r.url().endsWith('/api/v1/datasets/org/branches'));
   await consent.check();
   await read;
 
@@ -589,13 +591,13 @@ test('a grant lost during the last read of the head stops the withdrawal, also w
   await expect(consent).not.toBeChecked();
   await expect(withdraw).toBeDisabled();
 
-  const again = page.waitForResponse((r) => r.url().endsWith('/$/branches/org'));
+  const again = page.waitForResponse((r) => r.url().endsWith('/api/v1/datasets/org/branches'));
   await consent.check();
   await again;
   let answer = () => {};
   const held = new Promise<void>((resolve) => (answer = resolve));
   let asked = false;
-  await page.route('**/$/branches/org', async (route) => {
+  await page.route('**/api/v1/datasets/org/branches', async (route) => {
     asked = true;
     await held;
     return route.fallback();

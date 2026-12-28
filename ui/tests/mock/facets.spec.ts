@@ -449,7 +449,7 @@ test('the facets count with the shared reasoning mode', async ({ page }) => {
   const sent: URLSearchParams[] = [];
   page.on('request', (r) => {
     const u = new URL(r.url());
-    if (u.pathname.endsWith('/$/graph/world/facets')) sent.push(u.searchParams);
+    if (u.pathname.endsWith('/api/v1/datasets/world/graph/facets')) sent.push(u.searchParams);
   });
   const panel = await openFacets(page);
   expect(sent.every((p) => !p.has('reasoning'))).toBe(true);

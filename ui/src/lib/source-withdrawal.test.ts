@@ -538,7 +538,7 @@ function serve(o: Server = {}) {
     const headers = new Headers(init.headers);
     calls.push({ path, body, headers });
     init.signal?.throwIfAborted();
-    if (path === '/$/branches/ds') {
+    if (path === '/api/v1/datasets/ds/branches') {
       if (init.method === 'POST') {
         draft = JSON.parse(body).name;
         return json({
@@ -552,15 +552,16 @@ function serve(o: Server = {}) {
       const branches = draft ? [main, { name: draft, id: s.draftId, head: s.head + 1 }] : [main];
       return json({ dataset: 'ds', datasetId, branches });
     }
-    if (path === '/$/reason/ds')
+    if (path === '/api/v1/datasets/ds/reasoning')
       return json(
         s.inferred || s.stale !== false || s.removed.length
           ? { profile: 'rdfs', inferred: s.inferred, head: s.head, commit: s.head, stale: s.stale }
           : { reasoning: null, head: s.head },
       );
-    if (path === '/$/reason/ds/explain') return json(why([tree(leaf(s.leafGraph))]).explanation);
-    if (path === '/$/queries/ds') return json({ queries: s.queries });
-    if (path.startsWith('/$/queries/ds/')) {
+    if (path === '/api/v1/datasets/ds/reasoning/explain')
+      return json(why([tree(leaf(s.leafGraph))]).explanation);
+    if (path === '/api/v1/datasets/ds/stored-queries') return json({ queries: s.queries });
+    if (path.startsWith('/api/v1/datasets/ds/stored-queries/')) {
       const name = path.split('/').at(-1)!;
       return json({ name, query: 'SELECT ?x { ?x ?p ?o }', version, ...s.definition?.(name) });
     }
@@ -786,7 +787,7 @@ describe('a preview', () => {
     const server = serve();
     const stub = globalThis.fetch;
     vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
-      if (path === '/$/queries/ds') server.set({ head: 4 });
+      if (path === '/api/v1/datasets/ds/stored-queries') server.set({ head: 4 });
       return stub(path, init);
     });
     const e = await previewWithdrawal('ds', graph, live()).catch((x: unknown) => x);
@@ -910,7 +911,7 @@ describe('registered answers', () => {
     let ends = 'GET';
     vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
       const res = await stub(path, init);
-      if (path.startsWith('/$/branches/') && (init.method ?? 'GET') === ends) may = false;
+      if (path.endsWith('/branches') && (init.method ?? 'GET') === ends) may = false;
       return res;
     });
     const draft = vi.fn();
@@ -967,7 +968,7 @@ describe('confirming', () => {
     const stub = globalThis.fetch;
     vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
       const res = await stub(path, init);
-      if (path.startsWith('/$/branches/')) may = false;
+      if (path.endsWith('/branches')) may = false;
       return res;
     });
     expect(await confirmWithdrawal('ds', p, live(), () => may)).toMatchObject({

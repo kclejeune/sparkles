@@ -31,9 +31,13 @@ const update = (request: APIRequestContext, sparql: string, message: string) =>
 test.beforeAll(async ({ request }) => {
   mkdirSync(SHOTS, { recursive: true });
   // a second dataset to switch to
-  const other = await request.post('/$/datasets', { data: { dbName: 'paths9b', dbType: 'mem' } });
+  const other = await request.post('/api/v1/datasets', {
+    data: { dbName: 'paths9b', dbType: 'mem' },
+  });
   expect(other.ok() || other.status() === 409).toBe(true);
-  const r = await request.post('/$/datasets', { data: { dbName: 'paths9', dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: 'paths9', dbType: 'persistent' },
+  });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   await update(

@@ -20,7 +20,7 @@ test.describe.configure({ timeout: 90_000 });
 const UNI = 'http://example.org/uni#';
 
 async function newBranch(request: APIRequestContext, name: string) {
-  const made = await request.post('/$/branches/uni', { data: { name } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name } });
   expect(made.status()).toBe(201);
 }
 
@@ -29,13 +29,15 @@ const openBulk = (page: Page, branch: string) =>
 
 /** The functional-style text of the branch's axioms of `type`. */
 async function axioms(request: APIRequestContext, branch: string, type: string) {
-  const r = await request.get(`/$/ontology/uni/axioms?branch=${branch}&type=${type}&limit=10000`);
+  const r = await request.get(
+    `/api/v1/datasets/uni/ontology/axioms?branch=${branch}&type=${type}&limit=10000`,
+  );
   expect(r.ok(), await r.text()).toBe(true);
   return ((await r.json()).axioms as { ofn: string }[]).map((a) => a.ofn);
 }
 
 async function messages(request: APIRequestContext, branch: string): Promise<string[]> {
-  const r = await request.get(`/$/commits/uni?branch=${branch}&limit=20`);
+  const r = await request.get(`/api/v1/datasets/uni/commits?branch=${branch}&limit=20`);
   expect(r.ok(), await r.text()).toBe(true);
   return (await r.json()).commits.map((c: { message?: string }) => c.message ?? '');
 }
@@ -98,7 +100,7 @@ test('find and replace in labels is one commit that undo takes back', async ({ p
     expect(back).toContain(`AnnotationAssertion(rdfs:label uni:Student "Student"@en)`);
     expect(back.some((a) => a.includes('learner'))).toBe(false);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -131,7 +133,7 @@ INSERT DATA { [] a owl:Axiom ; owl:annotatedSource <${UNI}GraduateStudent> ;
     await expect(preview(page).locator('.axioms.ins')).toContainText('[1 annotation]');
     await commitPreview(page);
     const r = await request.get(
-      `/$/ontology/uni/axioms?branch=${branch}&type=AnnotationAssertion&about=${encodeURIComponent(`${UNI}GraduateStudent`)}&limit=100`,
+      `/api/v1/datasets/uni/ontology/axioms?branch=${branch}&type=AnnotationAssertion&about=${encodeURIComponent(`${UNI}GraduateStudent`)}&limit=100`,
     );
     const label = ((await r.json()).axioms as { axiom: Record<string, unknown> }[]).find(
       (a) => (a.axiom.value as { '@value'?: string })?.['@value'] === 'Graduate learner',
@@ -151,7 +153,7 @@ INSERT DATA { [] a owl:Axiom ; owl:annotatedSource <${UNI}GraduateStudent> ;
     await form.getByRole('button', { name: 'Find' }).click();
     await expect(changes(page).getByRole('alert')).toContainText('not valid');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -205,7 +207,7 @@ test('sets and removes an annotation on the entities of the list', async ({ page
     const removed = await axioms(request, branch, 'AnnotationAssertion');
     expect(removed.some((a) => a.includes('"Reviewed"'))).toBe(false);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -276,7 +278,7 @@ test('moves classes under a new parent and refuses a cycle', async ({ page, requ
       true,
     );
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -311,7 +313,7 @@ test('switching operation while the graph is read drops the pending changes', as
         .getByRole('button', { name: 'List the changes' }),
     ).toBeEnabled();
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -343,7 +345,7 @@ test('clearing the list while the graph is read drops the pending changes', asyn
     await page.waitForTimeout(1000);
     await expect(changes(page)).toHaveCount(0);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -389,7 +391,7 @@ test('changing a field or the list while the graph is read drops the stale answe
     await page.waitForTimeout(1000);
     await expect(list(page)).toHaveCount(0);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -424,7 +426,7 @@ test('an edit above the bound is refused with the reason', async ({ page, reques
     ).toBeVisible();
     await expect(list(page)).toHaveCount(0);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -435,7 +437,9 @@ test('a reader lists changes without a preview, and the tab fits a phone', async
   const branch = 'bulk-reader';
   await newBranch(request, branch);
   try {
-    await page.route('**/$/whoami', (route) => route.fulfill({ json: whoami('reader', 'read') }));
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ json: whoami('reader', 'read') }),
+    );
     await page.setViewportSize({ width: 360, height: 760 });
     await openBulk(page, branch);
     await expect(page.getByText('Bulk edits are read-only here.')).toBeVisible();
@@ -447,7 +451,7 @@ test('a reader lists changes without a preview, and the tab fits a phone', async
     await expect(changes(page).getByRole('button', { name: 'Preview the edit' })).toHaveCount(0);
     await expectNoSidewaysScroll(page, 'the bulk edits tab at phone width');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -455,7 +459,9 @@ test('a protected branch offers no preview and refuses the edit', async ({ page,
   const branch = 'bulk-protected';
   await newBranch(request, branch);
   try {
-    const p = await request.patch(`/$/branches/uni/${branch}`, { data: { protected: true } });
+    const p = await request.patch(`/api/v1/datasets/uni/branches/${branch}`, {
+      data: { protected: true },
+    });
     expect(p.ok(), await p.text()).toBe(true);
     await openBulk(page, branch);
     await expect(page.getByText('Bulk edits are read-only here.')).toBeVisible();
@@ -470,7 +476,7 @@ test('a protected branch offers no preview and refuses the edit', async ({ page,
     await expect(changes(page)).toContainText('Set rdfs:comment on 1 entity');
     await expect(changes(page).getByRole('button', { name: 'Preview the edit' })).toHaveCount(0);
     // the edit the list describes is a write the protected branch refuses
-    const r = await request.post(`/$/ontology/uni/axioms?branch=${branch}`, {
+    const r = await request.post(`/api/v1/datasets/uni/ontology/axioms?branch=${branch}`, {
       data: {
         add: [
           {
@@ -485,7 +491,7 @@ test('a protected branch offers no preview and refuses the edit', async ({ page,
     });
     expect(r.status()).toBe(403);
   } finally {
-    await request.patch(`/$/branches/uni/${branch}`, { data: { protected: false } });
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.patch(`/api/v1/datasets/uni/branches/${branch}`, { data: { protected: false } });
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });

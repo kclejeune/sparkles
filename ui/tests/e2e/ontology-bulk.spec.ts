@@ -77,7 +77,7 @@ async function findReplace(page: Page, find: string, replace: string) {
 }
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   for (const [g, data] of [
     [GRAPH, TURTLE],
@@ -91,12 +91,12 @@ open.beforeAll(async ({ request }) => {
     });
     expect(loaded.ok(), await loaded.text()).toBe(true);
   }
-  const b = await request.post(`/$/branches/${DS}`, { data: { name: BRANCH } });
+  const b = await request.post(`/api/v1/datasets/${DS}/branches`, { data: { name: BRANCH } });
   expect(b.ok(), await b.text()).toBe(true);
 });
 
 open.afterAll(async ({ request }) => {
-  await request.delete(`/$/datasets/${DS}`);
+  await request.delete(`/api/v1/datasets/${DS}`);
 });
 
 open('find and replace in labels is one commit on the branch', async ({ page, request }) => {
@@ -129,7 +129,7 @@ open('find and replace in labels is one commit on the branch', async ({ page, re
     1,
   );
   expect(await count(request, DS, inGraph(`?s <${RDFS}label> "Student"@en`))).toBe(1);
-  const log = await request.get(`/$/commits/${DS}?branch=${BRANCH}&limit=1`);
+  const log = await request.get(`/api/v1/datasets/${DS}/commits?branch=${BRANCH}&limit=1`);
   expect((await log.json()).commits[0].message).toBe(
     'Replace "student" with "learner" in 2 annotations',
   );
@@ -212,7 +212,9 @@ open('an edit above the bound is refused', async ({ page, request }) => {
 });
 
 open('a protected branch offers no preview and refuses the write', async ({ page, request }) => {
-  const p = await request.patch(`/$/branches/${DS}/${BRANCH}`, { data: { protected: true } });
+  const p = await request.patch(`/api/v1/datasets/${DS}/branches/${BRANCH}`, {
+    data: { protected: true },
+  });
   expect(p.ok(), await p.text()).toBe(true);
   try {
     await openBulk(page, DS, BRANCH);
@@ -220,12 +222,14 @@ open('a protected branch offers no preview and refuses the write', async ({ page
     await findReplace(page, 'Professor', 'Lecturer');
     await expect(changes(page).locator('tbody tr')).toHaveCount(1, { timeout: 30_000 });
     await expect(changes(page).getByRole('button', { name: 'Preview the edit' })).toHaveCount(0);
-    const w = await request.post(`/$/ontology/${DS}/axioms?branch=${BRANCH}`, {
+    const w = await request.post(`/api/v1/datasets/${DS}/ontology/axioms?branch=${BRANCH}`, {
       data: { add: [`AnnotationAssertion(<${RDFS}comment> <${UNI}Professor> "x")`] },
     });
     expect(w.status()).toBe(403);
   } finally {
-    await request.patch(`/$/branches/${DS}/${BRANCH}`, { data: { protected: false } });
+    await request.patch(`/api/v1/datasets/${DS}/branches/${BRANCH}`, {
+      data: { protected: false },
+    });
   }
 });
 
@@ -235,7 +239,7 @@ anonymous.describe('under auth', () => {
   anonymous.describe.configure({ mode: 'serial', timeout: 120_000 });
 
   anonymous.beforeAll(async ({ request }) => {
-    const r = await request.post('/$/datasets', {
+    const r = await request.post('/api/v1/datasets', {
       headers: admin(),
       data: { dbName: BULK_AUTH, dbType: 'mem' },
     });
@@ -250,7 +254,7 @@ anonymous.describe('under auth', () => {
   anonymous(
     'a reader lists changes without a preview and is refused the write',
     async ({ page, request }) => {
-      const login = await page.request.post('/$/auth/login', {
+      const login = await page.request.post('/api/v1/auth/login', {
         data: { user: READER, password: PASSWORD },
       });
       expect(login.ok()).toBe(true);
@@ -259,7 +263,7 @@ anonymous.describe('under auth', () => {
       await findReplace(page, 'student', 'learner');
       await expect(changes(page).locator('tbody tr')).toHaveCount(2, { timeout: 30_000 });
       await expect(changes(page).getByRole('button', { name: 'Preview the edit' })).toHaveCount(0);
-      const w = await page.request.post(`/$/ontology/${BULK_AUTH}/axioms`, {
+      const w = await page.request.post(`/api/v1/datasets/${BULK_AUTH}/ontology/axioms`, {
         data: {
           graph: GRAPH,
           add: [`AnnotationAssertion(<${RDFS}comment> <${UNI}Professor> "x")`],

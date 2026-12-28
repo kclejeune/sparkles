@@ -158,10 +158,17 @@ function render(proofs, profile, maxDepth) {
 
 export async function handleReason(req, res, seg, ctx) {
   const { datasets, send, fail, readBody, headSeq } = ctx;
-  if (seg[0] !== '$' || seg[1] !== 'reason' || seg[3] !== 'explain') return false;
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'reasoning' ||
+    seg[5] !== 'explain'
+  )
+    return false;
   if (req.method !== 'POST') return (fail(res, 405, 'POST only'), true);
-  const ds = datasets.get(seg[2]);
-  if (!ds) return (fail(res, 404, `No such dataset: ${seg[2]}`), true);
+  const ds = datasets.get(seg[3]);
+  if (!ds) return (fail(res, 404, `No such dataset: ${seg[3]}`), true);
   let body;
   try {
     body = JSON.parse((await readBody(req)).toString('utf8') || '{}');

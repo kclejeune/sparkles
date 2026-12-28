@@ -141,13 +141,17 @@ async function main() {
       args.push('--model-config', cfg, '--outbound-allow-private');
     }
     await runSeedServer(BIN, args, join(dir, 'server.log'), 60_000, async (child, url) => {
-      for (const ds of datasets) await waitForReady(child, `${url}/$/ready/${ds}`, 300_000);
+      for (const ds of datasets)
+        await waitForReady(child, `${url}/api/v1/datasets/${ds}/ready`, 300_000);
       for (const [name, def] of Object.entries(STORED))
-        await call(url, 'PUT', `/$/queries/demo/${name}`, def);
+        await call(url, 'PUT', `/api/v1/datasets/demo/stored-queries/${name}`, def);
       for (const name of ['draft-places', 'review-2026'])
-        await call(url, 'POST', '/$/branches/demo', { name, note: `Seeded branch ${name}` });
+        await call(url, 'POST', '/api/v1/datasets/demo/branches', {
+          name,
+          note: `Seeded branch ${name}`,
+        });
       if (stub)
-        await call(url, 'PATCH', '/$/settings/demo/assistant', {
+        await call(url, 'PATCH', '/api/v1/datasets/demo/settings/assistant', {
           enabled: true,
           send: 'rows',
           historyDays: 30,

@@ -151,8 +151,9 @@ export function seedWatch(w) {
 
 export async function handleWatches(req, res, url, seg, ctx) {
   const { send, fail, readBody, datasets, headSeq } = ctx;
-  if (seg[0] !== '$' || seg[1] !== 'watches') return false;
-  const id = seg[2] ? decodeURIComponent(seg[2]) : null;
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'server' || seg[3] !== 'watches')
+    return false;
+  const id = seg[4] ? decodeURIComponent(seg[4]) : null;
   if (!id) {
     if (req.method === 'GET') {
       const p = url.searchParams;
@@ -232,13 +233,13 @@ export async function handleWatches(req, res, url, seg, ctx) {
   }
   const w = watches.get(id);
   if (!w) return (fail(res, 404, 'no such watch', { code: 'no-such-watch' }), true);
-  if (seg.length === 3) {
+  if (seg.length === 5) {
     if (req.method !== 'DELETE') return (fail(res, 405, 'method not allowed'), true);
     watches.delete(id);
     send(res, 204, '');
     return true;
   }
-  if (seg[3] === 'matches' && req.method === 'GET') {
+  if (seg[5] === 'matches' && req.method === 'GET') {
     const p = url.searchParams;
     const after = p.get('after') ? Number(p.get('after')) : null;
     const before = p.get('before') ? Number(p.get('before')) : null;
@@ -254,7 +255,7 @@ export async function handleWatches(req, res, url, seg, ctx) {
     });
     return true;
   }
-  if (seg[3] === 'seen' && req.method === 'POST') {
+  if (seg[5] === 'seen' && req.method === 'POST') {
     const b = JSON.parse(String(await readBody(req)) || '{}');
     if (!Number.isInteger(b.commit))
       return (fail(res, 400, 'commit: a number', { code: 'bad-request' }), true);

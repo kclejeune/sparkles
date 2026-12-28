@@ -12,7 +12,7 @@ import { choose } from './auth-sim';
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/ui/admin/tokens') } }));
 
-const path = '/$/auth/tokens';
+const path = '/api/v1/auth/tokens';
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const caller = (name: string) =>
   reply({
@@ -43,8 +43,8 @@ async function open() {
     return who.resolve;
   }
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-    if (url === '/$/auth/config') return reply({ enabled: true });
-    if (url === '/$/whoami') {
+    if (url === '/api/v1/auth/config') return reply({ enabled: true });
+    if (url === '/api/v1/auth/me') {
       checks++;
       return who?.promise ?? caller('alice');
     }

@@ -15,7 +15,7 @@ open(
   'the API registers fs repositories only where the backup config allows',
   async ({ request }) => {
     // the dataset the next tests back up and restore
-    let r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+    let r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
     expect(r.ok()).toBeTruthy();
     r = await request.post(`/${DS}/data`, {
       headers: { 'Content-Type': 'text/turtle' },
@@ -23,7 +23,7 @@ open(
     });
     expect(r.ok()).toBeTruthy();
 
-    r = await request.post('/$/repositories', {
+    r = await request.post('/api/v1/server/backups/repositories', {
       data: { name: 'outside', type: 'fs', path: `${server.repos}-elsewhere/r` },
     });
     expect(r.status()).toBe(400);
@@ -31,7 +31,7 @@ open(
     expect(body.code).toBe('invalid-config');
     expect(body.field).toBe('path');
     // credentials must name a source of the backup config
-    r = await request.post('/$/repositories', {
+    r = await request.post('/api/v1/server/backups/repositories', {
       data: {
         name: 'cloud',
         type: 's3',
@@ -66,7 +66,7 @@ open('a backup made on the dataset page restores into a new dataset', async ({ p
 
   const row = panel.getByRole('row', { name: /e2e-b1/ });
   await expect(row).toBeVisible({ timeout: 15_000 });
-  const backup = await (await request.get(`/$/backups/${DS}/${REPO}/e2e-b1`)).json();
+  const backup = await (await request.get(`/api/v1/datasets/${DS}/backups/${REPO}/e2e-b1`)).json();
   expect(backup.note).toBe('made by the e2e test');
   expect(backup.commit.quads).toBe(2);
   expect(backup.files.map((f: { path: string }) => f.path)).toContain('CURRENT');
@@ -82,7 +82,7 @@ open('a backup made on the dataset page restores into a new dataset', async ({ p
   await restore.getByRole('link', { name: 'Open' }).click();
   await expect(page).toHaveURL(new RegExp(`/ui/datasets/${DS}-copy$`));
 
-  const info = await (await request.get(`/$/datasets/${DS}-copy`)).json();
+  const info = await (await request.get(`/api/v1/datasets/${DS}-copy`)).json();
   expect(info.restoredFrom).toMatchObject({ repository: REPO, backup: 'e2e-b1' });
   expect(info.forkedFrom.id).toBe(backup.dataset.id);
   expect(info.quads).toBe(2);

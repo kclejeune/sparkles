@@ -527,12 +527,23 @@ export async function handleAssistant(req, res, url, seg, ctx) {
       return null;
     }
   };
-  if (seg[0] === '$' && seg[1] === 'settings' && seg[2] && seg[3] === 'assistant') {
-    const ds = datasets.get(seg[2]);
-    if (!ds) return (fail(res, 404, `No such dataset: ${seg[2]}`), true);
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || !seg[3]) return false;
+  const dsName = seg[3];
+  const mergedAssistant = (name) => {
+    const k = layeredAssistant(name);
+    const extra = settingsOf(name);
+    return {
+      ...extra,
+      ...k,
+      status: { ...k.status, ...extra.status },
+    };
+  };
+  if (seg[4] === 'settings' && seg[5] === 'assistant' && seg.length === 6) {
+    const ds = datasets.get(dsName);
+    if (!ds) return (fail(res, 404, `No such dataset: ${dsName}`), true);
     if (req.method === 'GET') {
-      const k = layeredAssistant(ds.name);
-      return (send(res, 200, k, 'application/json', { ETag: k.etag }), true);
+      const out = mergedAssistant(ds.name);
+      return (send(res, 200, out, 'application/json', { ETag: out.etag }), true);
     }
     if (req.method === 'PATCH') {
       if (!isAdmin(req)) return (fail(res, 403, 'admin access needed'), true);
@@ -553,89 +564,81 @@ export async function handleAssistant(req, res, url, seg, ctx) {
       }
       settings[ds.name] = next;
       settingsRev++;
-      const out = layeredAssistant(ds.name);
+      const out = mergedAssistant(ds.name);
       return (send(res, 200, out, 'application/json', { ETag: out.etag }), true);
     }
-    return (fail(res, 405, 'method not allowed'), true);
-  }
-  if (seg[0] === '$' && seg[1] === 'assistant' && seg[2]) {
-    const ds = datasets.get(seg[2]);
-    if (!ds) return (fail(res, 404, `No such dataset: ${seg[2]}`), true);
-    if (req.method === 'GET') return (send(res, 200, settingsOf(ds.name)), true);
     if (req.method === 'PUT') {
       if (!isAdmin(req)) return (fail(res, 403, 'admin access needed'), true);
       const b = await jsonBody();
       if (!b) return (fail(res, 400, 'invalid JSON', { code: 'bad-settings' }), true);
       delete b.status;
       settings[ds.name] = b;
-      return (send(res, 200, settingsOf(ds.name)), true);
+      settingsRev++;
+      const out = mergedAssistant(ds.name);
+      return (send(res, 200, out, 'application/json', { ETag: out.etag }), true);
     }
     return (fail(res, 405, 'method not allowed'), true);
   }
-  if (seg[0] === '$' && seg[1] === 'asks' && seg[2]) {
-    const ds = datasets.get(seg[2]);
-    if (!ds) return (fail(res, 404, `No such dataset: ${seg[2]}`), true);
-    const me = who(req);
-    const list = (history[ds.name] ??= []);
-    if (seg[3] && seg[4] === 'feedback' && req.method === 'POST') {
-      const b = await jsonBody();
-      if (!b || !['accepted', 'edited', 'rejected'].includes(b.outcome))
-        return (
-          fail(res, 400, 'outcome must be accepted, edited or rejected', {
-            code: 'bad-argument',
-          }),
-          true
-        );
-      const r = list.find((x) => x.id === seg[3] && x.principal === me);
-      if (!r)
-        return (
-          fail(res, 404, `no ask "${seg[3]}" of yours`, {
-            code: 'unknown-ask',
-          }),
-          true
-        );
-      r.outcome = b.outcome;
-      return (send(res, 204, ''), true);
-    }
-    if (seg[3]) return false;
-    if (req.method === 'GET') {
-      const t = url.searchParams.get('thread');
-      const mine = t
-        ? list
-            .filter((r) => r.principal === me && (r.thread ?? r.id) === t)
-            .map((r) => ({ ...r, thread: r.thread ?? r.id }))
-        : list
-            .filter((r) => r.principal === me)
-            .map((r) => ({ ...r, thread: r.thread ?? r.id }))
-            .reverse();
-      const days = settingsOf(ds.name).status.historyDays;
+  if (seg[4] !== 'ai' || seg[5] !== 'asks') return false;
+  const ds = datasets.get(dsName);
+  if (!ds) return (fail(res, 404, `No such dataset: ${dsName}`), true);
+  const me = who(req);
+  const list = (history[ds.name] ??= []);
+  if (seg[6] && seg[7] === 'feedback' && req.method === 'POST') {
+    const b = await jsonBody();
+    if (!b || !['accepted', 'edited', 'rejected'].includes(b.outcome))
       return (
-        send(res, 200, {
-          dataset: ds.name,
-          historyDays: days,
-          asks: days ? mine : [],
+        fail(res, 400, 'outcome must be accepted, edited or rejected', {
+          code: 'bad-argument',
         }),
         true
       );
-    }
-    if (req.method === 'DELETE') {
-      const id = url.searchParams.get('id');
-      const before = list.length;
-      history[ds.name] = list.filter((r) => r.principal !== me || (id != null && r.id !== id));
-      if (id && history[ds.name].length === before)
-        return (
-          fail(res, 404, `no ask "${id}" in your history`, {
-            code: 'unknown-ask',
-          }),
-          true
-        );
-      return (send(res, 204, ''), true);
-    }
-    return (fail(res, 405, 'method not allowed'), true);
+    const r = list.find((x) => x.id === seg[6] && x.principal === me);
+    if (!r)
+      return (
+        fail(res, 404, `no ask "${seg[6]}" of yours`, {
+          code: 'unknown-ask',
+        }),
+        true
+      );
+    r.outcome = b.outcome;
+    return (send(res, 204, ''), true);
   }
-  if (seg.length === 2 && seg[1] === 'ask' && seg[0] !== '$') {
-    const ds = datasets.get(seg[0]);
-    if (!ds) return (fail(res, 404, `No such dataset: ${seg[0]}`), true);
+  if (seg[6]) return false;
+  if (req.method === 'GET') {
+    const t = url.searchParams.get('thread');
+    const mine = t
+      ? list
+          .filter((r) => r.principal === me && (r.thread ?? r.id) === t)
+          .map((r) => ({ ...r, thread: r.thread ?? r.id }))
+      : list
+          .filter((r) => r.principal === me)
+          .map((r) => ({ ...r, thread: r.thread ?? r.id }))
+          .reverse();
+    const days = settingsOf(ds.name).status.historyDays;
+    return (
+      send(res, 200, {
+        dataset: ds.name,
+        historyDays: days,
+        asks: days ? mine : [],
+      }),
+      true
+    );
+  }
+  if (req.method === 'DELETE') {
+    const id = url.searchParams.get('id');
+    const before = list.length;
+    history[ds.name] = list.filter((r) => r.principal !== me || (id != null && r.id !== id));
+    if (id && history[ds.name].length === before)
+      return (
+        fail(res, 404, `no ask "${id}" in your history`, {
+          code: 'unknown-ask',
+        }),
+        true
+      );
+    return (send(res, 204, ''), true);
+  }
+  {
     if (req.method !== 'POST') return (fail(res, 405, 'method not allowed'), true);
     const b = await jsonBody();
     if (!b || typeof b.question !== 'string' || !b.question.trim())

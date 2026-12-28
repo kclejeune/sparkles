@@ -18,7 +18,7 @@ async function update(request: APIRequestContext, target: string, text: string) 
 }
 async function setup(request: APIRequestContext) {
   const ds = `shapes-real-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  const r = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   await update(
     request,
@@ -37,7 +37,7 @@ async function setup(request: APIRequestContext) {
     GRAPH <${DATA}> { <urn:shape-real:alice> a <urn:shape-real:Person>; <${NAME}> "Alice"; <urn:shape-real:knows> _:value . }
   }`,
   );
-  const branch = await request.post(`/$/branches/${ds}`, {
+  const branch = await request.post(`/api/v1/datasets/${ds}/branches`, {
     data: { name: 'shape-edits', from: 'main' },
   });
   expect(branch.ok(), await branch.text()).toBe(true);
@@ -138,7 +138,7 @@ open(
   async ({ page, request }) => {
     const ds = await setup(request),
       target = `${ds}@shape-edits`;
-    await page.route('**/changes?**', (route) => route.abort());
+    await page.route('**/change-feed?**', (route) => route.abort());
     await show(page, ds);
     await chooseName(page);
     await page.getByRole('textbox', { name: 'minCount value 1', exact: true }).fill('9');

@@ -26,7 +26,7 @@ const resultOf = (page: Page) =>
 
 /** An own dataset with two quads, for a test that writes to an existing one. */
 async function seed(request: APIRequestContext, name: string) {
-  const made = await request.post('/$/datasets', { data: { dbName: name, dbType: 'mem' } });
+  const made = await request.post('/api/v1/datasets', { data: { dbName: name, dbType: 'mem' } });
   expect([201, 409]).toContain(made.status());
   const put = await request.put(`/${name}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
@@ -37,13 +37,13 @@ async function seed(request: APIRequestContext, name: string) {
 
 // the mock keeps its state for the tests that run after these
 test.afterEach(async ({ request }) => {
-  const { datasets } = await (await request.get('/$/datasets')).json();
+  const { datasets } = await (await request.get('/api/v1/datasets')).json();
   for (const { name } of datasets as { name: string }[])
-    if (/^demo-|-demo(-\d+)?$/.test(name)) await request.delete(`/$/datasets/${name}`);
+    if (/^demo-|-demo(-\d+)?$/.test(name)) await request.delete(`/api/v1/datasets/${name}`);
 });
 
 const quads = async (request: APIRequestContext, name: string) =>
-  (await (await request.get(`/$/datasets/${name}`)).json()).quads as number;
+  (await (await request.get(`/api/v1/datasets/${name}`)).json()).quads as number;
 
 async function chooseExisting(page: Page, name: string) {
   const dialog = dialogOf(page);
@@ -187,7 +187,7 @@ test('a refused or lost create is reported and sends no data', async ({ page }) 
   let status = 409;
   let uploads = 0;
   await page.route('**/demo-lost*/upload**', (route) => (uploads++, route.abort()));
-  await page.route('**/$/datasets', (route) =>
+  await page.route('**/api/v1/datasets', (route) =>
     route.request().method() === 'POST'
       ? route.fulfill({ status, json: { error: `create ${status}` } })
       : route.continue(),
@@ -255,13 +255,13 @@ test('a new dataset that was replaced before the upload gets no data', async ({
   let uploads = 0;
   await page.route('**/demo-swap/upload**', (route) => (uploads++, route.continue()));
   let swapped = false;
-  await page.route('**/$/branches/demo-swap', async (route) => {
+  await page.route('**/api/v1/datasets/demo-swap/branches', async (route) => {
     if (!swapped) {
       swapped = true;
       // the same name, also empty and at commit 0, but another dataset
-      expect((await request.delete('/$/datasets/demo-swap')).ok()).toBe(true);
+      expect((await request.delete('/api/v1/datasets/demo-swap')).ok()).toBe(true);
       const data = { dbName: 'demo-swap', dbType: 'mem' };
-      expect((await request.post('/$/datasets', { data })).status()).toBe(201);
+      expect((await request.post('/api/v1/datasets', { data })).status()).toBe(201);
     }
     await route.continue();
   });
@@ -279,8 +279,8 @@ test('a new dataset that is gone again leaves the dialog on a new dataset', asyn
   page,
   request,
 }) => {
-  await page.route('**/$/branches/demo-gone', async (route) => {
-    await request.delete('/$/datasets/demo-gone');
+  await page.route('**/api/v1/datasets/demo-gone/branches', async (route) => {
+    await request.delete('/api/v1/datasets/demo-gone');
     await route.continue();
   });
   const dialog = await openDemos(page);
@@ -296,7 +296,7 @@ test('a new dataset that is gone again leaves the dialog on a new dataset', asyn
 test('contents read from two different datasets are not offered', async ({ page, request }) => {
   await seed(request, 'demo-mixed');
   let mix: object = { id: 'b8c1f1c2-3f0e-4b8e-9d55-0f4e6f3f7a10' };
-  await page.route('**/$/datasets/demo-mixed', async (route) => {
+  await page.route('**/api/v1/datasets/demo-mixed', async (route) => {
     const response = await route.fetch();
     return route.fulfill({ response, json: { ...(await response.json()), ...mix } });
   });
@@ -317,7 +317,9 @@ test('contents read from two different datasets are not offered', async ({ page,
 test('a choice to replace does not carry over to another dataset', async ({ page, request }) => {
   await seed(request, 'demo-full');
   await seed(request, 'demo-other');
-  const made = await request.post('/$/datasets', { data: { dbName: 'demo-empty', dbType: 'mem' } });
+  const made = await request.post('/api/v1/datasets', {
+    data: { dbName: 'demo-empty', dbType: 'mem' },
+  });
   expect(made.status()).toBe(201);
   const writes: string[] = [];
   page.on('request', (r) => {
@@ -364,7 +366,7 @@ test('the outcome does not wait for the dataset list', async ({ page, request })
   const release = Promise.withResolvers<void>();
   let hang = false;
   let refuse = true;
-  await page.route('**/$/datasets', async (route) => {
+  await page.route('**/api/v1/datasets', async (route) => {
     if (hang && route.request().method() === 'GET') await release.promise;
     await route.continue().catch(() => {});
   });
@@ -392,7 +394,7 @@ test('the outcome does not wait for the dataset list', async ({ page, request })
     await nameField(page).fill('demo-slow');
     await expect(dialog).toContainText('A dataset with this name already exists');
     await nameField(page).fill('demo-mine');
-    const listed = page.waitForResponse((r) => r.url().endsWith('/$/datasets'));
+    const listed = page.waitForResponse((r) => r.url().endsWith('/api/v1/datasets'));
     hang = false;
     release.resolve();
     await listed;
@@ -413,7 +415,7 @@ for (const listed of [false, true])
     const release = Promise.withResolvers<void>();
     let hang = false;
     let lose = false;
-    await page.route('**/$/datasets', async (route) => {
+    await page.route('**/api/v1/datasets', async (route) => {
       if (route.request().method() === 'POST')
         return lose
           ? route.fulfill({ status: 503, json: { error: 'create lost' } })
@@ -442,7 +444,7 @@ for (const listed of [false, true])
 
       await fetched.promise;
       // the dataset goes away, and an authorized retry of its name has no known outcome
-      expect((await request.delete('/$/datasets/demo-late')).ok()).toBe(true);
+      expect((await request.delete('/api/v1/datasets/demo-late')).ok()).toBe(true);
       await page.getByRole('button', { name: 'New dataset', exact: true }).click();
       const dialog = page.getByRole('dialog', { name: 'New dataset' });
       await dialog.getByRole('textbox', { name: 'Name' }).fill('demo-late');
@@ -487,7 +489,7 @@ test('a reader sees the demos and why none can be loaded', async ({ page, contex
 
 test('a writer who cannot create loads into a writable dataset only', async ({ page, request }) => {
   await seed(request, 'demo-writer');
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -509,7 +511,7 @@ test('a writer who cannot create loads into a writable dataset only', async ({ p
 });
 
 test('a read-only server says so', async ({ page }) => {
-  await page.route('**/$/server', async (route) => {
+  await page.route('**/api/v1/server', async (route) => {
     const response = await route.fetch();
     return route.fulfill({ response, json: { ...(await response.json()), readOnly: true } });
   });
@@ -521,7 +523,7 @@ test('a read-only server says so', async ({ page }) => {
 test('nothing can be loaded until the server has said that it accepts writes', async ({ page }) => {
   let replies = 0;
   const release = Promise.withResolvers<void>();
-  await page.route('**/$/server', async (route) => {
+  await page.route('**/api/v1/server', async (route) => {
     if (++replies === 1) {
       await release.promise;
       return route.fulfill({ status: 503, json: { error: 'starting' } });
@@ -582,7 +584,7 @@ test('the mock replaces a dataset through /data only, and never as a dry run', a
 });
 
 test('an empty server offers a demo from Datasets and Query', async ({ page }) => {
-  await page.route('**/$/datasets', (route) => route.fulfill({ json: { datasets: [] } }));
+  await page.route('**/api/v1/datasets', (route) => route.fulfill({ json: { datasets: [] } }));
   await page.goto('/ui/query');
   await page.getByRole('link', { name: 'Load a demo dataset' }).click();
   await expect(dialogOf(page)).toBeVisible();

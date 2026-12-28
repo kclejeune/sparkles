@@ -45,7 +45,7 @@ test('a previous query keeps its own rewrite profile after switching branches', 
   page,
 }) => {
   await seedQueryTab(page, 'org', 'SELECT ?s WHERE { ?s ?p ?o }');
-  await page.route('**/$/reason/*/query*', (route) =>
+  await page.route('**/api/v1/datasets/*/settings/reason-query*', (route) =>
     route.fulfill({
       json: route.request().url().endsWith('/org/query')
         ? { profile: 'owl-ql', owlQl: { axioms: 12, outsideCount: 3 } }
@@ -66,14 +66,14 @@ test('a previous query keeps its own rewrite profile after switching branches', 
       },
     }),
   );
-  const ready = page.waitForResponse('**/$/reason/org/query');
+  const ready = page.waitForResponse('**/api/v1/datasets/org/settings/reason-query');
   await page.goto('/ui/query');
   await ready;
   await runQuery(page);
   const inspector = page.getByTestId('ql-rewrite-inspector');
   await expect(inspector).toContainText('3 outside QL');
   await page.getByRole('button', { name: /^Options/ }).click();
-  const changed = page.waitForResponse(/reason\/org\/query.*scratch-s2/);
+  const changed = page.waitForResponse(/datasets\/org\/settings\/reason-query.*scratch-s2/);
   await page.getByRole('combobox', { name: 'Branch', exact: true }).selectOption('scratch-s2');
   await (await changed).finished();
   await expect(page.getByRole('button', { name: /^Options scratch-s2/ })).toBeVisible();

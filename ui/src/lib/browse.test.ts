@@ -755,7 +755,7 @@ describe('links', () => {
     );
     expect(browseHref('/ui', 'go', null)).toBe('/ui/browse?ds=go');
     expect(downloadHref('go@dev', { graph: null }, EX + 'a', 'ttl')).toBe(
-      '/$/ontology/go%40dev/term?graph=default&iri=http%3A%2F%2Fexample.org%2Fa&format=ttl',
+      '/api/v1/datasets/go/ontology/term?graph=default&iri=http%3A%2F%2Fexample.org%2Fa&format=ttl&branch=dev',
     );
     expect(editHref('/ui', 'go', EX + 'p', ['objectProperty'], { graph: null })).toBe(
       '/ui/workbench/ontology?ds=go&iri=http%3A%2F%2Fexample.org%2Fp&kind=ObjectProperty',

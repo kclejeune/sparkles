@@ -61,7 +61,7 @@ test('a preview waits for its approval', async ({ page }) => {
 test('a table gets a mapping draft', async ({ page }) => {
   await page.goto('/ui/datasets/org');
   let body: string | null = null;
-  await page.route('**/$/ingest/org', async (route) => {
+  await page.route('**/api/v1/datasets/org/ai/ingestions', async (route) => {
     if (route.request().method() === 'POST') body = route.request().postData();
     await route.continue();
   });
@@ -78,7 +78,7 @@ test('a table can get a mapping draft without sending a model sample when ingest
 }) => {
   await page.goto('/ui/datasets/foaf');
   let body: string | null = null;
-  await page.route('**/$/ingest/foaf', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/ai/ingestions', async (route) => {
     if (route.request().method() === 'POST') body = route.request().postData();
     await route.continue();
   });
@@ -98,7 +98,7 @@ test('when server ingestion is off, panel states so and asks before storing with
   );
   // Uploading a document asks for confirmation and sends extract=false
   let extractField: string | null = null;
-  await page.route('**/$/ingest/foaf', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/ai/ingestions', async (route) => {
     if (route.request().method() === 'POST') {
       const body = route.request().postData() ?? '';
       const m = body.match(/name="extract"\r?\n\r?\n([^\r\n]+)/);
@@ -166,11 +166,13 @@ test('documents wait for ingestion status and require a store-only choice if it 
   const wait = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await page.route('**/$/assistant/org', async (route) => {
+  await page.route('**/api/v1/datasets/org/settings/assistant', async (route) => {
     await wait;
     await route.fulfill({ status: 503, json: { error: 'unavailable' } });
   });
-  await page.route('**/$/settings/org/assistant', (route) => route.fulfill({ status: 503 }));
+  await page.route('**/api/v1/datasets/org/settings/assistant', (route) =>
+    route.fulfill({ status: 503 }),
+  );
   await page.goto('/ui/datasets/org');
   const panel = page.getByRole('region', { name: 'Ingest' });
   await panel.getByLabel('Document to ingest').setInputFiles({
@@ -181,7 +183,7 @@ test('documents wait for ingestion status and require a store-only choice if it 
   const start = panel.getByRole('button', { name: 'Ingest', exact: true });
   await expect(start).toBeDisabled();
   const extracts: (string | undefined)[] = [];
-  await page.route('**/$/ingest/org', async (route) => {
+  await page.route('**/api/v1/datasets/org/ai/ingestions', async (route) => {
     if (route.request().method() === 'POST') {
       extracts.push(
         route
@@ -210,8 +212,10 @@ test('documents wait for ingestion status and require a store-only choice if it 
 test('an enabled status uses the assistant response when layered settings are unavailable', async ({
   page,
 }) => {
-  await page.route('**/$/settings/org/assistant', (route) => route.fulfill({ status: 503 }));
-  await page.route('**/$/assistant/org', async (route) => {
+  await page.route('**/api/v1/datasets/org/settings/assistant', (route) =>
+    route.fulfill({ status: 503 }),
+  );
+  await page.route('**/api/v1/datasets/org/settings/assistant', async (route) => {
     const response = await route.fetch();
     const data = await response.json();
     data.status.extract = [data.status.extract[0], data.status.extract[0]];
@@ -227,7 +231,7 @@ test('an OCR retry keeps requesting facts and offers explicit storage if ingesti
 }) => {
   let disabled = false;
   const requests: { extract?: string; partial?: string }[] = [];
-  await page.route('**/$/assistant/org', async (route) => {
+  await page.route('**/api/v1/datasets/org/settings/assistant', async (route) => {
     const response = await route.fetch();
     const data = await response.json();
     if (disabled) {
@@ -236,7 +240,7 @@ test('an OCR retry keeps requesting facts and offers explicit storage if ingesti
     }
     await route.fulfill({ response, json: data });
   });
-  await page.route('**/$/ingest/org', async (route) => {
+  await page.route('**/api/v1/datasets/org/ai/ingestions', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     const body = route.request().postData() ?? '';
     const extract = body.match(/name="extract"\r?\n\r?\n([^\r\n]+)/)?.[1];
@@ -294,7 +298,7 @@ for (const error of ['needs-ocr', 'no-model']) {
       progress: number;
       error?: { code: string; message: string };
     }> = [];
-    await page.route('**/$/ingest/org', async (route) => {
+    await page.route('**/api/v1/datasets/org/ai/ingestions', async (route) => {
       if (route.request().method() === 'GET') {
         return route.fulfill({ json: { tasks, capabilities: { pdf: true } } });
       }

@@ -7,7 +7,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
 
-const URL = '/$/server/settings/models';
+const URL = '/api/v1/server/settings/models';
 
 test.beforeEach(async ({ request }) => {
   expect((await request.delete(URL)).ok()).toBe(true);

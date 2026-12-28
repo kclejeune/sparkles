@@ -15,7 +15,7 @@ test('late dataset prefixes update fallback captions and keep RDF labels across 
 }) => {
   const release: (() => void)[] = [];
   for (const [i, ds] of datasets.entries()) {
-    const made = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
+    const made = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } });
     expect(made.ok()).toBe(true);
     const update = await request.post(`/${ds}/update`, {
       headers: { 'Content-Type': 'application/sparql-update' },
@@ -26,7 +26,7 @@ test('late dataset prefixes update fallback captions and keep RDF labels across 
     });
     expect(update.ok()).toBe(true);
     const ready = new Promise<void>((resolve) => release.push(resolve));
-    await page.route(`**/$/prefixes/${ds}`, async (route) => {
+    await page.route(`**/api/v1/datasets/${ds}/settings/prefixes`, async (route) => {
       await ready;
       await route.fulfill({ json: { prefixes: { [i ? 'second' : 'first']: NS } } });
     });

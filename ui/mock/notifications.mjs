@@ -251,16 +251,16 @@ export function channelSecretUsers() {
 export function handleNotifications(req, res, seg, ctx) {
   ctx0 = ctx;
   const { send, fail } = ctx;
-  if (seg[0] !== '$') return false;
-  const path = seg.slice(1).join('/');
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'server') return false;
+  const path = seg.slice(3).join('/');
   if (path === 'notifications') {
     if (req.method !== 'GET') return (fail(res, 405, 'method not allowed'), true);
     send(res, 200, status());
     return true;
   }
-  if (seg[1] === 'notifications' && seg[2] === 'test' && seg.length === 4) {
+  if (seg[3] === 'notifications' && seg[4] === 'test' && seg.length === 6) {
     if (req.method !== 'POST') return (fail(res, 405, 'method not allowed'), true);
-    const name = decodeURIComponent(seg[3]);
+    const name = decodeURIComponent(seg[5]);
     const c = effectiveOf(runtime).channels[name];
     if (!c) {
       send(res, 404, { error: `no channel named ${name}`, code: 'unknown-channel' });
@@ -295,7 +295,7 @@ export function handleNotifications(req, res, seg, ctx) {
       });
     return true;
   }
-  if (path !== 'server/settings/notifications') return false;
+  if (path !== 'settings/notifications') return false;
   const url = new URL(req.url, 'http://mock');
   if (req.method === 'GET') {
     send(res, 200, kind());

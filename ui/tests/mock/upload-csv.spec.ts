@@ -68,10 +68,10 @@ test('a CSV upload sends its base IRI, key column and mapping', async ({ page })
 test('the CSV base IRI survives reload for its principal and dataset', async ({ page }) => {
   let user = 'sam';
   let csrfToken = 'first-session';
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,

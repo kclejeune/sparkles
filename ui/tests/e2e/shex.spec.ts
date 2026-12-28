@@ -22,7 +22,7 @@ ex:Org CLOSED { a [ex:Org] ; foaf:name . ; ex:city ["Paris" "Kyoto"] }
 const MAP = '{FOCUS a ex:Person}@ex:Person,ex:acme@ex:Org';
 
 async function dataset(request: APIRequestContext, name: string) {
-  const made = await request.post('/$/datasets', { data: { dbName: name, dbType: 'mem' } });
+  const made = await request.post('/api/v1/datasets', { data: { dbName: name, dbType: 'mem' } });
   expect(made.ok()).toBe(true);
   const loaded = await request.post(`/${name}/data`, {
     headers: { 'Content-Type': 'text/turtle' },

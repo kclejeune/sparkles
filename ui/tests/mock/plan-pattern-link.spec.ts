@@ -290,7 +290,7 @@ test('a saved query shows its own profile, not the Explain before it', async ({ 
   const timing = { parseMs: 0, planMs: 0, execMs: 3, serializeMs: 0, totalMs: 3 };
   const s = { type: 'uri', value: 'http://example.org/a' };
   await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'org'));
-  await page.route('**/$/queries/org/named', (route) =>
+  await page.route('**/api/v1/datasets/org/stored-queries/named', (route) =>
     route.fulfill({
       json: {
         name: 'named',
@@ -301,7 +301,7 @@ test('a saved query shows its own profile, not the Explain before it', async ({ 
       },
     }),
   );
-  await page.route(/\/org\/queries\/named(\?|$)/, (route) =>
+  await page.route(/\/api\/v1\/datasets\/org\/stored-queries\/named\/run(\?|$)/, (route) =>
     route.fulfill({
       json: {
         queryType: 'SELECT',

@@ -32,15 +32,18 @@ async function onSession(
   ds: string,
   body: () => Promise<string | null>,
 ) {
-  expect((await request.patch(`/$/branches/${ds}/main`, { data: { protected: true } })).ok()).toBe(
-    true,
-  );
+  expect(
+    (
+      await request.patch(`/api/v1/datasets/${ds}/branches/main`, { data: { protected: true } })
+    ).ok(),
+  ).toBe(true);
   let branch: string | null = null;
   try {
     branch = await body();
   } finally {
-    await request.patch(`/$/branches/${ds}/main`, { data: { protected: false } });
-    if (branch) await request.delete(`/$/branches/${ds}/${encodeURIComponent(branch)}`);
+    await request.patch(`/api/v1/datasets/${ds}/branches/main`, { data: { protected: false } });
+    if (branch)
+      await request.delete(`/api/v1/datasets/${ds}/branches/${encodeURIComponent(branch)}`);
   }
 }
 
@@ -55,7 +58,7 @@ async function startSession(page: Page, prefix: string) {
 }
 
 test('a read-only caller sees no edit affordance', async ({ page }) => {
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -448,7 +451,7 @@ test('SKOS label edits wait for the labels of the commit the page shows', async 
 test('a refused write and a stale read are explained in the preview', async ({ page }) => {
   await open(page, term('uni', UNI + 'Student', '&edit=1'));
   await expect(bar(page)).toBeVisible();
-  await page.route('**/$/ontology/uni/axioms?**', (route) =>
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?**', (route) =>
     route.fulfill({ status: 403, json: { error: 'write access to <urn:g> is needed' } }),
   );
   await page.getByRole('textbox', { name: 'New synonym', exact: true }).fill('pupil');
@@ -461,8 +464,8 @@ test('a refused write and a stale read are explained in the preview', async ({ p
   );
   await expect(preview(page).getByRole('button', { name: 'Commit' })).toBeDisabled();
   await preview(page).getByRole('button', { name: 'Cancel' }).click();
-  await page.unroute('**/$/ontology/uni/axioms?**');
-  await page.route('**/$/ontology/uni/axioms?**', (route) =>
+  await page.unroute('**/api/v1/datasets/uni/ontology/axioms?**');
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?**', (route) =>
     route.fulfill({
       status: 412,
       json: { error: 'If-Match: the representation is at commit 9 now' },

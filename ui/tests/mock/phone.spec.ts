@@ -135,7 +135,9 @@ test('the dataset list and a dataset with its panels and dialogs', async ({ page
 
 test('a branch: the selector, the Branches panel and its dialogs', async ({ page, request }) => {
   // the one write of these tests: a branch to show (it may exist from an earlier run)
-  await request.post('/$/branches/foaf', { data: { name: 'phone-check', note: 'a long note' } });
+  await request.post('/api/v1/datasets/foaf/branches', {
+    data: { name: 'phone-check', note: 'a long note' },
+  });
   await visit(page, '/ui/datasets/foaf?branch=phone-check');
   await expect(page.getByRole('combobox', { name: 'Branch' })).toHaveValue('phone-check');
   await open(page, 'New branch');

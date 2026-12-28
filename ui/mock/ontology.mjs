@@ -1731,16 +1731,16 @@ function quadJson(op) {
 
 /** `/$/ontology/{ds}…` and `/{ds}/changes`; true when it answered. */
 export async function handleOntology(req, res, url, seg, ctx) {
-  if (seg.length >= 2 && seg[0] !== '$' && seg[1] === 'changes')
-    return changes(req, res, url, seg, ctx);
-  if (seg[0] === '$' && seg[1] === 'revert' && seg[2] && req.method === 'POST')
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || !seg[3]) return false;
+  if (seg[4] === 'change-feed' && seg.length === 5) return changes(req, res, url, seg, ctx);
+  if (seg[4] === 'revert' && seg.length === 5 && req.method === 'POST')
     return revert(req, res, url, seg, ctx);
-  if (seg[0] !== '$' || seg[1] !== 'ontology' || !seg[2]) return false;
+  if (seg[4] !== 'ontology') return false;
   const { datasets, send, fail, readBody, headCommit, quadSet, commitWrite } = ctx;
-  const ds = datasets.get(seg[2]);
-  if (!ds) return (fail(res, 404, `no such dataset: /${seg[2]}`), true);
+  const ds = datasets.get(seg[3]);
+  if (!ds) return (fail(res, 404, `no such dataset: /${seg[3]}`), true);
   const p = url.searchParams;
-  const sub = seg[3] ?? '';
+  const sub = seg[5] ?? '';
   const graph = p.get('graph') ?? 'default';
   const r = renderer(ds.prefixes ?? {});
   const head = () => headCommit(ds).seq;
@@ -2690,8 +2690,8 @@ export async function handleOntology(req, res, url, seg, ctx) {
 /** `GET /{ds}/changes`: the commits after `after`, as JSON or as an event stream. */
 function changes(req, res, url, seg, ctx) {
   const { datasets, send, fail, allCommits } = ctx;
-  const ds = datasets.get(seg[0]);
-  if (!ds) return (fail(res, 404, `no such dataset: /${seg[0]}`), true);
+  const ds = datasets.get(seg[3]);
+  if (!ds) return (fail(res, 404, `no such dataset: /${seg[3]}`), true);
   const after = Number(String(url.searchParams.get('after') ?? '').replace(/^commit:/, '')) || 0;
   const since = (n) => allCommits(ds).filter((c) => c.seq > n);
   if (!String(req.headers.accept ?? '').includes('text/event-stream')) {
@@ -2803,8 +2803,8 @@ const cellKey = (q) =>
  */
 async function revert(req, res, url, seg, ctx) {
   const { datasets, send, fail, readBody, headCommit, quadSet, commitWrite, allCommits } = ctx;
-  const ds = datasets.get(seg[2]);
-  if (!ds) return (fail(res, 404, `no such dataset: /${seg[2]}`), true);
+  const ds = datasets.get(seg[3]);
+  if (!ds) return (fail(res, 404, `no such dataset: /${seg[3]}`), true);
   if (ds.protected)
     return (
       fail(res, 403, `branch ${ds.branchName} is protected`, { code: 'branch-protected' }), true

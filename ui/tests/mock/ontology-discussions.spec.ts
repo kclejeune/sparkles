@@ -36,7 +36,7 @@ INSERT DATA { GRAPH <${DISCUSSIONS}> {
 }
 
 async function newBranch(request: APIRequestContext, name: string) {
-  const made = await request.post('/$/branches/uni', { data: { name } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name } });
   expect(made.status()).toBe(201);
 }
 
@@ -45,7 +45,7 @@ const openDiscussion = (page: Page, branch: string, iri = `${UNI}Professor`) =>
 
 /** The commit messages of the branch, newest first. */
 async function messages(request: APIRequestContext, branch: string): Promise<string[]> {
-  const r = await request.get(`/$/commits/uni?branch=${branch}&limit=20`);
+  const r = await request.get(`/api/v1/datasets/uni/commits?branch=${branch}&limit=20`);
   expect(r.ok(), await r.text()).toBe(true);
   const j = await r.json();
   return j.commits.map((c: { message?: string }) => c.message ?? '');
@@ -115,7 +115,7 @@ test('starts a thread with a mention, replies, resolves and reopens it, each a c
     await expect(page.locator('.panel-body').last()).not.toContainText('urn:uuid');
     await expect(page.locator('.panel-body').last()).not.toContainText('Too broad');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -137,7 +137,7 @@ test("another entity starts with an empty composer, not the last entity's draft"
     const about = compose.getByRole('combobox', { name: 'About' });
     if (await about.count()) await expect(about).toHaveValue('');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -172,7 +172,7 @@ test('a write in flight locks the composer and keeps a later draft for another e
     await expect(text).toHaveValue('A draft for Employee.');
     await expect(text).toBeEnabled();
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -196,7 +196,7 @@ test("the Discussions tab lists the ontology's threads and opens their entity", 
     // the discussion graph is not offered as an ontology graph
     await expect(page.locator('option', { hasText: DISCUSSIONS })).toHaveCount(0);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -208,7 +208,9 @@ test('a reader sees the threads without a composer, and they fit a phone', async
   await newBranch(request, branch);
   try {
     await seedThread(request, branch, 'A question for @ana about this class.');
-    await page.route('**/$/whoami', (route) => route.fulfill({ json: whoami('reader', 'read') }));
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ json: whoami('reader', 'read') }),
+    );
     await page.setViewportSize({ width: 360, height: 760 });
     await openDiscussion(page, branch);
     await expect(threadsOf(page)).toContainText('A question for @ana');
@@ -217,7 +219,7 @@ test('a reader sees the threads without a composer, and they fit a phone', async
     await expect(threadsOf(page).getByRole('textbox')).toHaveCount(0);
     await expectNoSidewaysScroll(page, 'the discussion view at phone width');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -229,7 +231,9 @@ test('a protected branch shows its threads, offers no composer and refuses a com
   await newBranch(request, branch);
   try {
     await seedThread(request, branch, 'Written before the branch was protected.');
-    const p = await request.patch(`/$/branches/uni/${branch}`, { data: { protected: true } });
+    const p = await request.patch(`/api/v1/datasets/uni/branches/${branch}`, {
+      data: { protected: true },
+    });
     expect(p.ok(), await p.text()).toBe(true);
     await openDiscussion(page, branch);
     await expect(threadsOf(page)).toContainText('Written before the branch was protected.');
@@ -242,7 +246,7 @@ test('a protected branch shows its threads, offers no composer and refuses a com
     });
     expect(r.status()).toBe(403);
   } finally {
-    await request.patch(`/$/branches/uni/${branch}`, { data: { protected: false } });
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.patch(`/api/v1/datasets/uni/branches/${branch}`, { data: { protected: false } });
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });

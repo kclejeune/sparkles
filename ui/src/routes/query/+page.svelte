@@ -4415,7 +4415,7 @@
             onclick={() => runCommand('saved')}
             onkeydown={(e) => runKey(e, 'saved')}
             disabled={!canRun('saved')}
-            title="Run the stored version with these values (/{ds}/queries/{activeStored.name})"
+            title="Run the stored version with these values (/api/v1/datasets/{ds}/stored-queries/{activeStored.name}/run)"
           >
             <Icon name="play" size={12} /> Run saved query
           </button>

@@ -11,7 +11,9 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
   sh:property [ sh:path ex:name ; sh:minCount 1 ] .`;
 
 async function create(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(r.ok(), await r.text()).toBe(true);
 }
 async function write(request: APIRequestContext, name: string, update: string) {
@@ -23,7 +25,7 @@ async function write(request: APIRequestContext, name: string, update: string) {
   return (await r.json()).commit.seq as number;
 }
 async function guard(request: APIRequestContext, name: string) {
-  const r = await request.put(`/$/validation/${name}`, {
+  const r = await request.put(`/api/v1/datasets/${name}/settings/validation`, {
     data: { mode: 'warn', shapes: { inline: SHAPES } },
   });
   expect(r.ok(), await r.text()).toBe(true);

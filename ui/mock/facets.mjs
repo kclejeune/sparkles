@@ -345,10 +345,17 @@ function compute(store, req, opts) {
 }
 
 export async function handleFacets(req, res, seg, ctx) {
-  if (seg[0] !== '$' || seg[1] !== 'graph' || seg[3] !== 'facets') return false;
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'graph' ||
+    seg[5] !== 'facets'
+  )
+    return false;
   const { datasets, send, fail, readBody } = ctx;
   if (req.method !== 'POST') return (fail(res, 405, 'POST only'), true);
-  const name = decodeURIComponent(seg[2] ?? '').split('@')[0];
+  const name = decodeURIComponent(seg[3] ?? '').split('@')[0];
   const ds = datasets.get(name);
   if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
   let body;

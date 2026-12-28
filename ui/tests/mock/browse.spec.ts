@@ -453,7 +453,7 @@ const OIO_XREF = 'http://www.geneontology.org/formats/oboInOwl#hasDbXref';
 
 /** A term whose cross-references are `n` databases of one id each, and PMID with two. */
 async function withXrefs(page: Page, n: number) {
-  await page.route(/\/\$\/ontology\/cells\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/cells\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     t.statements = t.statements.filter((s: { property: string }) => s.property !== OIO_XREF);
@@ -591,7 +591,7 @@ test('the main column has one size of heading and skips no level', async ({ page
 test('In other datasets says what it found, and is absent with no other dataset', async ({
   page,
 }) => {
-  await page.route(/\/\$\/datasets(\?|$)/, async (route) => {
+  await page.route(/\/api\/v1\/datasets(\?|$)/, async (route) => {
     const res = await route.fetch();
     const j = await res.json();
     const key = Array.isArray(j) ? null : Object.keys(j).find((k) => Array.isArray(j[k]));
@@ -688,7 +688,7 @@ test('a chip stays with the last word of its text at any width', async ({ page }
 });
 
 test('a lone text has no disclosure, and a term with no text has no block', async ({ page }) => {
-  await page.route(/\/\$\/ontology\/uni\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/uni\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     t.statements = t.statements.filter(
@@ -710,7 +710,7 @@ test('a lone text has no disclosure, and a term with no text has no block', asyn
 });
 
 test('a schema.org description leads when nothing else does', async ({ page }) => {
-  await page.route(/\/\$\/ontology\/uni\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/uni\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     t.statements = [
@@ -769,7 +769,7 @@ test('the header writes the IRI as the switch says and copies it in full', async
   await expect(chip).toHaveCount(0);
   // with no prefix the IRI is whole, and copying gives the same
   const none = 'http://example.org/no-prefix-here/Thing';
-  await page.route(/\/\$\/ontology\/cells\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/cells\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     await route.fulfill({ response: res, json: { ...t, iri: none } });
@@ -838,7 +838,7 @@ test('a cross-reference that closes an IRI is plain text and reaches no query', 
 }) => {
   const attack =
     'http://example.org/x> } SERVICE <https://attacker.example/sparql> { ?s ?p ?d } } #';
-  await page.route(/\/\$\/ontology\/cells\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/cells\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     t.statements = [
@@ -872,7 +872,7 @@ test('a typed literal keeps its spaces, tabs and newlines as they are', async ({
   const XSD = 'http://www.w3.org/2001/XMLSchema#';
   const value = '  a  b\tc\n\n  d';
   const lexical = { '@value': value, '@type': XSD + 'token' };
-  await page.route(/\/\$\/ontology\/cells\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/cells\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     const graph = t.statements[0]?.graph ?? '';
@@ -949,7 +949,7 @@ test('labels whose language and text run together both show', async ({ page }) =
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const pref = 'http://www.w3.org/2004/02/skos/core#prefLabel';
-  await page.route(/\/\$\/ontology\/thes\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/thes\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     const stated = (value: object) => ({
@@ -1149,7 +1149,7 @@ test('a phone opens the graph at its width, and Expand takes the whole screen wi
 test('a list whose count is a lower bound pages on until a short page', async ({ page }) => {
   const shown = Array.from({ length: 3 }, (_, n) => `${UNI}x0${n}`);
   // the server stopped counting at the subjects it shows, and SPARQL has 50 and then 7 more
-  await page.route(/\/\$\/ontology\/uni\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/uni\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     t.incoming = [{ property: RDF_TYPE, count: 3, more: true, subjects: shown }];
@@ -1199,7 +1199,7 @@ test('`/` focuses the landing page search and opens the palette on an entity pag
 test('a landing page searches the retained state and reports stale inferences', async ({
   page,
 }) => {
-  await page.route('**/$/ontology/uni/search?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/search?*', async (route) => {
     const url = new URL(route.request().url());
     expect(url.searchParams.get('at')).toBe('1');
     expect(url.searchParams.get('inferences')).toBe('true');

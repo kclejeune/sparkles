@@ -16,32 +16,87 @@ import { groupDiff, PRIVATE_GRAPH } from './history.mjs';
 
 export const MAIN = 'main';
 
-/** Admin routes that take `branch=`; the others refuse a branch other than main. */
+/** Native `/api/v1/datasets/{ds}/...` routes that take `branch=`; the others refuse a branch other than main. */
 const BRANCH_ROUTES = new Set([
-  'commits',
-  'snapshots',
-  'history',
-  'compaction',
-  'compact',
-  'tiering',
-  'stats',
-  'schema',
-  'reason',
-  'validation',
-  'prefixes',
-  'describe',
-  'text',
-  'geo',
-  'vector',
-  'vector-projections',
-  'rdfs',
+  'archive',
+  'backups',
   'cache',
+  'change-feed',
+  'changes',
+  'claims',
+  'clone',
+  'commits',
+  'compact',
+  'cypher',
+  'data',
+  'diff',
+  'dumps',
   'forms',
-  'ontology',
+  'graph',
   'graphql',
-  // a revert names its branch with `branch` as the server's route does (mock/ontology.mjs)
+  'indexes',
+  'live',
+  'ontology',
+  'patch',
+  'prefixes',
+  'reasoning',
   'revert',
+  'schema',
+  'search',
+  'snapshots',
+  'sparql',
+  'stats',
+  'temporal',
+  'tiering',
+  'update',
+  'upload',
+  'validation',
 ]);
+
+const BRANCH_SETTINGS_KINDS = new Set([
+  'compaction',
+  'describe',
+  'index',
+  'ontology-auto',
+  'prefixes',
+  'rdfs',
+  'reason-auto',
+  'reason-query',
+  'retention',
+  'validation',
+]);
+
+const BRANCH_MEMORY_ROUTES = new Set([
+  'brief',
+  'episode',
+  'facts',
+  'link',
+  'recall',
+  'sources',
+  'template',
+  'timeline',
+]);
+
+function v1TakesBranch(seg) {
+  const route = seg[4];
+  const sub = seg[5];
+  const sub2 = seg[6];
+  if (!route) return false;
+  if (BRANCH_ROUTES.has(route)) return true;
+  if (route === 'algorithms') return sub === 'runs' || sub === 'export';
+  if (route === 'ai')
+    return (
+      (sub === 'asks' && !sub2) ||
+      sub === 'query-explanations' ||
+      (sub === 'graphrag' && sub2 === 'memberships')
+    );
+  if (route === 'evidence') return sub === 'identities' || sub === 'projections';
+  if (route === 'mappings') return sub2 === 'run';
+  if (route === 'memory') return !!sub && BRANCH_MEMORY_ROUTES.has(sub);
+  if (route === 'stored-queries') return sub2 === 'run';
+  if (route === 'settings') return !!sub && BRANCH_SETTINGS_KINDS.has(sub);
+  return false;
+}
 
 const validName = (n) =>
   /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(n) && /[A-Za-z]/.test(n) && n !== 'head';
@@ -104,7 +159,8 @@ function branchJson(ds, b, upstream = b.upstream ? branchOf(ds, b.upstream) : nu
  */
 export function chooseBranch(path, seg, url) {
   const chosen = [];
-  if (seg[0] !== '$' && seg[0]?.includes('@')) {
+  const isV1 = seg[0] === 'api' && seg[1] === 'v1';
+  if (!isV1 && seg[0] !== '$' && seg[0]?.includes('@')) {
     const [ds, b] = seg[0].split('@', 2);
     if (!ds || !b)
       return { error: [400, { error: 'invalid dataset and branch', code: 'invalid-branch' }] };
@@ -127,11 +183,8 @@ export function chooseBranch(path, seg, url) {
   const name = distinct[0] ?? null;
   if (name && name !== MAIN && !validName(name))
     return { error: [400, { error: `invalid branch name '${name}'`, code: 'invalid-branch' }] };
-  if (seg[0] === '$' && name && name !== MAIN) {
-    const route = seg[1];
-    const clone = route === 'datasets' && seg[3] === 'clone';
-    const algoRun = route === 'algo' && seg[3] === 'run';
-    if (!clone && !algoRun && !BRANCH_ROUTES.has(route))
+  if (isV1 && name && name !== MAIN) {
+    if (seg[2] !== 'datasets' || !v1TakesBranch(seg))
       return { error: [400, { error: `${path} does not take a branch`, code: 'invalid-branch' }] };
   }
   return { name: name === MAIN ? null : name, path, seg };
@@ -576,15 +629,21 @@ export function createBranch(
 }
 
 export async function handleBranches(req, res, url, seg, ctx) {
-  if (seg[0] !== '$') return false;
-  if (seg[1] === 'validation') {
-    const b = seg[2] ? ctx.datasets.get(seg[2]) : undefined;
-    if (!b) return (ctx.fail(res, 404, `No such dataset: ${seg[2] ?? ''}`), true);
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || !seg[3]) return false;
+  const dsName = seg[3];
+  const sub = seg[4];
+  const extra = seg[5];
+  if (sub === 'validation' && extra) {
+    const b = ctx.datasets.get(dsName);
+    if (!b) return (ctx.fail(res, 404, `No such dataset: ${dsName}`), true);
     // the mock keeps no quality record; tests route the record's paths themselves
-    if (seg[3])
-      return (
-        ctx.send(res, 404, { error: 'no validation record', code: 'no-validation-record' }), true
-      );
+    return (
+      ctx.send(res, 404, { error: 'no validation record', code: 'no-validation-record' }), true
+    );
+  }
+  if (sub === 'settings' && extra === 'validation' && seg.length === 6) {
+    const b = ctx.datasets.get(dsName);
+    if (!b) return (ctx.fail(res, 404, `No such dataset: ${dsName}`), true);
     if (req.method === 'GET') return (ctx.send(res, 200, guardJson(b)), true);
     if (req.method === 'DELETE') {
       b.guard = null;
@@ -596,10 +655,10 @@ export async function handleBranches(req, res, url, seg, ctx) {
     const raw = (await ctx.readBody(req)).toString('utf8');
     return (ctx.send(res, ...(await putGuard(b, raw))), true);
   }
-  if (seg[1] !== 'branches' && seg[1] !== 'merge' && seg[1] !== 'commit-graph') return false;
+  if (sub !== 'branches' && sub !== 'merge' && sub !== 'commit-graph') return false;
   const { send, fail } = ctx;
-  const ds = seg[2] ? ctx.datasets.get(seg[2]) : undefined;
-  if (!ds) return (fail(res, 404, `No such dataset: ${seg[2] ?? ''}`), true);
+  const ds = ctx.datasets.get(dsName);
+  if (!ds) return (fail(res, 404, `No such dataset: ${dsName}`), true);
   const err = ([status, body]) => (send(res, status, body), true);
   const body = async () => {
     const raw = (await ctx.readBody(req)).toString('utf8').trim();
@@ -610,13 +669,13 @@ export async function handleBranches(req, res, url, seg, ctx) {
     }
   };
 
-  if (seg[1] === 'commit-graph') {
+  if (sub === 'commit-graph') {
     if (req.method !== 'GET') return (fail(res, 405, 'method not allowed'), true);
     return (send(res, ...commitGraph(ds, url)), true);
   }
 
-  if (seg[1] === 'branches') {
-    const name = seg[3];
+  if (sub === 'branches') {
+    const name = extra;
     if (!name) {
       if (req.method === 'GET') {
         const list = [
@@ -644,7 +703,7 @@ export async function handleBranches(req, res, url, seg, ctx) {
         if (r.error) return err(r.error);
         return (
           send(res, 201, branchJson(ds, r.branch), 'application/json', {
-            Location: `/$/branches/${ds.name}/${o.name}`,
+            Location: `/api/v1/datasets/${ds.name}/branches/${o.name}`,
           }),
           true
         );
@@ -711,7 +770,8 @@ export async function handleBranches(req, res, url, seg, ctx) {
   }
 
   // merges
-  const o = req.method === 'POST' ? await body() : Object.fromEntries(url.searchParams);
+  if (req.method !== 'POST') return (fail(res, 405, 'method not allowed'), true);
+  const o = await body();
   if (!o || typeof o.source !== 'string' || !o.source)
     return err([400, { error: 'a merge needs a source branch', code: 'invalid-merge' }]);
   const source = branchOf(ds, o.source);
@@ -720,15 +780,8 @@ export async function handleBranches(req, res, url, seg, ctx) {
   if (!target) return err([404, { error: `no such branch: ${o.target}`, code: 'no-such-branch' }]);
   if (source === target)
     return err([400, { error: 'a branch cannot be merged into itself', code: 'invalid-merge' }]);
-  const plan = planMerge(ds, source, target, req.method === 'POST' ? o : {});
+  const plan = planMerge(ds, source, target, o);
   if (plan.error) return err(plan.error);
-  if (req.method === 'GET') {
-    const preview = { merged: false, ...plan.report };
-    if (plan.cells.length)
-      Object.assign(preview, { conflictCount: plan.cells.length }, conflictReport(plan));
-    return (send(res, 200, preview), true);
-  }
-  if (req.method !== 'POST') return (fail(res, 405, 'method not allowed'), true);
   const { report } = plan;
   const ex = o.expect ?? {};
   if (
@@ -740,6 +793,15 @@ export async function handleBranches(req, res, url, seg, ctx) {
       { error: 'a branch moved since the heads in expect were read', code: 'head-moved' },
     ]);
   if (plan.cells.length) {
+    if (o.dryRun) {
+      const preview = {
+        merged: false,
+        ...report,
+        conflictCount: plan.cells.length,
+        ...conflictReport(plan),
+      };
+      return (send(res, 200, preview), true);
+    }
     const r = conflictReport(plan);
     return err([
       409,
@@ -900,7 +962,7 @@ function commitGraph(ds, url) {
       commits,
       next:
         keyed.length > limit && last
-          ? `/$/commit-graph/${ds.name}?${params(cursorOf(last[0]))}`
+          ? `/api/v1/datasets/${ds.name}/commit-graph?${params(cursorOf(last[0]))}`
           : null,
     },
   ];
@@ -939,8 +1001,16 @@ export function recordChanges(commit, added, removed) {
  * from the changes the mock recorded (none for the seeded history).
  */
 export function handleDiff(req, res, url, seg, ctx) {
-  if (seg[0] === '$' || seg[1] !== 'diff' || seg.length !== 2 || req.method !== 'GET') return false;
-  const ds = ctx.datasets.get(seg[0]);
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'diff' ||
+    seg.length !== 5 ||
+    req.method !== 'GET'
+  )
+    return false;
+  const ds = ctx.datasets.get(seg[3]);
   if (!ds) return false;
   const list = allCommits(ds);
   const h = head(ds).seq;

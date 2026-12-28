@@ -248,8 +248,8 @@ describe('loadDemo', () => {
     });
     expect(steps).toEqual(['create', 'check', 'write']);
     expect(calls()).toEqual([
-      'POST /$/datasets',
-      'GET /$/branches/demo',
+      'POST /api/v1/datasets',
+      'GET /api/v1/datasets/demo/branches',
       'POST /demo/upload?receipt=true',
     ]);
     expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({
@@ -342,7 +342,7 @@ describe('loadDemo', () => {
     const out = await loadDemo(ops, fresh, controller().signal);
     expect(out).toMatchObject({ kind: 'failed', step: 'check', created: true, unknown: false });
     expect((out as { message: string }).message).toMatch(message);
-    expect(calls()).toEqual(['POST /$/datasets', 'GET /$/branches/demo']);
+    expect(calls()).toEqual(['POST /api/v1/datasets', 'GET /api/v1/datasets/demo/branches']);
   });
 
   it.each([
@@ -363,7 +363,7 @@ describe('loadDemo', () => {
   describe('demoContents', () => {
     const read = (info: object, list = branches(4)) => {
       fetch.mockImplementation(async (url) =>
-        url.startsWith('/$/branches/')
+        url.endsWith('/branches')
           ? list
           : Response.json({ name: 'demo', id: ID, head: 4, quads: 2, ...info }),
       );
@@ -469,8 +469,8 @@ it('uses operations that the server documents', () => {
     return o;
   };
   const headers = (o: { parameters: { $ref?: string }[] }) => o.parameters.map((p) => p.$ref);
-  expect(op('/$/datasets', 'post')['x-sparkles-permission']).toBe('server-admin');
-  expect(op('/$/branches/{ds}', 'get')).toBeDefined();
+  expect(op('/api/v1/datasets', 'post')['x-sparkles-permission']).toBe('server-admin');
+  expect(op('/api/v1/datasets/{ds}/branches', 'get')).toBeDefined();
   for (const o of [op('/{ds}/upload', 'post'), op('/{ds}/data', 'put')]) {
     expect(headers(o)).toContain('#/components/parameters/ifMatch');
     expect(headers(o)).toContain('#/components/parameters/receipt');

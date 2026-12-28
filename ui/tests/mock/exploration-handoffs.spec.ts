@@ -5,7 +5,9 @@ test('a saved named-graph address restores its scope through text, schema and De
   page,
   request,
 }) => {
-  const created = await request.post('/$/branches/foaf', { data: { name: 'retraced' } });
+  const created = await request.post('/api/v1/datasets/foaf/branches', {
+    data: { name: 'retraced' },
+  });
   expect(created.ok()).toBe(true);
   for (const value of [1, 2])
     expect(
@@ -16,7 +18,7 @@ test('a saved named-graph address restores its scope through text, schema and De
         })
       ).ok(),
     ).toBe(true);
-  const branch = await (await request.get('/$/branches/foaf/retraced')).json();
+  const branch = await (await request.get('/api/v1/datasets/foaf/branches/retraced')).json();
   const scope = {
     ds: 'foaf',
     branch: 'retraced',
@@ -71,7 +73,7 @@ test('server dump and graph download use separate actions', async ({ page }) => 
 
 test('a schema failure waits for an explicit reload in the same scope', async ({ page }) => {
   let calls = 0;
-  await page.route('**/$/schema/foaf?**', (route) =>
+  await page.route('**/api/v1/datasets/foaf/schema?**', (route) =>
     route.fulfill({ status: 503, json: { error: 'offline ' + ++calls } }),
   );
   await page.goto('/ui/explore?ds=foaf&tab=schema');
@@ -91,7 +93,7 @@ test('a text hit supersedes the earlier schema and graph changes reload focused 
   let release!: () => void;
   const pending = new Promise<void>((resolve) => (release = resolve));
   const graphs: string[] = [];
-  await page.route('**/$/schema/foaf?**', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/schema?**', async (route) => {
     const graph = new URL(route.request().url()).searchParams.get('graph')!;
     graphs.push(graph);
     if (graphs.length === 1) {
@@ -171,7 +173,7 @@ test('switching branches starts a new schema read before the old branch replies'
   let release!: () => void;
   const pending = new Promise<void>((resolve) => (release = resolve));
   const reads: string[] = [];
-  await page.route('**/$/schema/*', async (route) => {
+  await page.route('**/api/v1/datasets/*/schema', async (route) => {
     const target = new URL(route.request().url()).searchParams.get('branch') ?? 'main';
     reads.push(target);
     if (target === 'main') await pending;

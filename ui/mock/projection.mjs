@@ -384,9 +384,16 @@ function answer(req, res, url, ds, p, send) {
  * lookup, the tasks, `nextTaskId`, `send` and `readBody`.
  */
 export async function handleProjection(req, res, url, seg, ctx) {
+  if (seg[0] !== 'api' || seg[1] !== 'v1') return false;
   // cancelling a projection task (other tasks are mock/backups.mjs's)
-  if (seg[0] === '$' && seg[1] === 'tasks' && seg[2] && req.method === 'DELETE') {
-    const t = ctx.tasks.find((x) => x.id === seg[2] && x.kind === 'vector-projection');
+  if (
+    seg[2] === 'server' &&
+    seg[3] === 'tasks' &&
+    seg[4] &&
+    seg[5] === 'cancel' &&
+    req.method === 'POST'
+  ) {
+    const t = ctx.tasks.find((x) => x.id === seg[4] && x.kind === 'vector-projection');
     if (!t) return false;
     if (t.state !== 'running')
       return (ctx.send(res, 409, { error: `task ${t.id} has finished` }), true);
@@ -396,10 +403,17 @@ export async function handleProjection(req, res, url, seg, ctx) {
     ctx.send(res, 202, t);
     return true;
   }
-  if (seg[0] !== '$' || seg[1] !== 'vector' || seg[4] !== 'projection' || seg.length !== 5)
+  if (
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'indexes' ||
+    seg[5] !== 'vector' ||
+    seg[7] !== 'projection' ||
+    seg.length !== 8
+  )
     return false;
   const { send } = ctx;
-  const [, , dsName, name] = seg;
+  const dsName = seg[3];
+  const name = seg[6];
   const ds = ctx.datasets.get(dsName);
   if (!ds) return (send(res, 404, { error: `No such dataset: ${dsName}` }), true);
   const e = ds.vectorIndexes?.get(name);
@@ -416,7 +430,7 @@ export async function handleProjection(req, res, url, seg, ctx) {
     if (!p)
       return (
         send(res, 404, {
-          error: `vector index ${name} has no ${method ? method + ' ' : ''}projection yet: POST to /$/vector/${dsName}/${name}/projection computes one`,
+          error: `vector index ${name} has no ${method ? method + ' ' : ''}projection yet: POST to /api/v1/datasets/${dsName}/indexes/vector/${name}/projection computes one`,
         }),
         true
       );
@@ -463,6 +477,6 @@ export async function handleProjection(req, res, url, seg, ctx) {
     task.message = `vector index ${name}: ${how} projection of ${p.points.length} entities`;
     delete task.progress;
   }, 350);
-  send(res, 202, task, 'application/json', { Location: `/$/tasks/${task.id}` });
+  send(res, 202, task, 'application/json', { Location: `/api/v1/server/tasks/${task.id}` });
   return true;
 }

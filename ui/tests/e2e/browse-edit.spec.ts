@@ -28,7 +28,7 @@ const openEdit = (page: Page, ds: string, n: number) =>
   openBrowseTerm(page, ds, CELLO(n), '&edit=1');
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const loaded = await request.post(`/${DS}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
@@ -65,7 +65,9 @@ open('a definition and a synonym keep their sources through an edit', async ({ p
 
   // the server's answer holds both annotations as axiom annotations
   const t = await (
-    await request.get(`/$/ontology/${DS}/term?iri=${encodeURIComponent(CELLO(5))}&graph=default`)
+    await request.get(
+      `/api/v1/datasets/${DS}/ontology/term?iri=${encodeURIComponent(CELLO(5))}&graph=default`,
+    )
   ).json();
   const st = (p: string) =>
     t.statements.find((s: { property: string }) => s.property === p) as {
@@ -113,7 +115,9 @@ open(
       .click();
     await commit(page);
     const t = await (
-      await request.get(`/$/ontology/${DS}/term?iri=${encodeURIComponent(c)}&graph=default`)
+      await request.get(
+        `/api/v1/datasets/${DS}/ontology/term?iri=${encodeURIComponent(c)}&graph=default`,
+      )
     ).json();
     const defs = (
       t.statements as {
@@ -288,7 +292,9 @@ open(
 
     // another writer replaces the definition and removes the synonym
     const cur = await (
-      await request.get(`/$/ontology/${DS}/term?iri=${encodeURIComponent(CELLO(5))}&graph=default`)
+      await request.get(
+        `/api/v1/datasets/${DS}/ontology/term?iri=${encodeURIComponent(CELLO(5))}&graph=default`,
+      )
     ).json();
     const text = cur.statements.find((s: { property: string }) => s.property === DEF).value[
       '@value'
@@ -327,7 +333,9 @@ open(
   'a protected main asks for a session branch, where the edits go',
   async ({ page, request }) => {
     expect(
-      (await request.patch(`/$/branches/${DS}/main`, { data: { protected: true } })).ok(),
+      (
+        await request.patch(`/api/v1/datasets/${DS}/branches/main`, { data: { protected: true } })
+      ).ok(),
     ).toBe(true);
     try {
       await openEdit(page, DS, 6);
@@ -350,25 +358,25 @@ open(
       // main kept none of it
       const onMain = await (
         await request.get(
-          `/$/ontology/${DS}/term?iri=${encodeURIComponent(CELLO(6))}&graph=default`,
+          `/api/v1/datasets/${DS}/ontology/term?iri=${encodeURIComponent(CELLO(6))}&graph=default`,
         )
       ).json();
       expect(JSON.stringify(onMain.statements)).not.toContain('cytosol and organelles');
       const onBranch = await (
         await request.get(
-          `/$/ontology/${DS}/term?iri=${encodeURIComponent(CELLO(6))}&graph=default&branch=${encodeURIComponent(branch)}`,
+          `/api/v1/datasets/${DS}/ontology/term?iri=${encodeURIComponent(CELLO(6))}&graph=default&branch=${encodeURIComponent(branch)}`,
         )
       ).json();
       expect(onBranch.statements, JSON.stringify(onBranch)).toBeDefined();
       expect(JSON.stringify(onBranch.statements)).toContain('cytosol and organelles');
     } finally {
-      await request.patch(`/$/branches/${DS}/main`, { data: { protected: false } });
+      await request.patch(`/api/v1/datasets/${DS}/branches/main`, { data: { protected: false } });
     }
   },
 );
 
 anonymous('a reader sees no edit affordance', async ({ page }) => {
-  const login = await page.request.post('/$/auth/login', {
+  const login = await page.request.post('/api/v1/auth/login', {
     data: { user: READER, password: PASSWORD },
   });
   expect(login.ok()).toBe(true);

@@ -40,7 +40,7 @@ async function makeIndexed(
   n: number,
   headers: Record<string, string> = {},
 ) {
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: name, dbType: 'mem' },
     headers,
   });
@@ -50,7 +50,7 @@ async function makeIndexed(
     data: turtle(n),
   });
   expect(up.ok(), await up.text()).toBe(true);
-  const put = await request.put(`/$/vector/${name}/vec`, {
+  const put = await request.put(`/api/v1/datasets/$vec/indexes/vector/vec`, {
     headers,
     data: { predicate: `${EX}vec`, dimension: DIM, metric: 'cosine' },
   });
@@ -58,7 +58,7 @@ async function makeIndexed(
   await expect
     .poll(
       async () => {
-        const r = await request.get(`/$/vector/${name}/vec`, { headers });
+        const r = await request.get(`/api/v1/datasets/$vec/indexes/vector/vec`, { headers });
         return r.ok() ? (await r.json()).state : String(r.status());
       },
       { timeout: 60_000 },
@@ -74,9 +74,12 @@ open(
     open.setTimeout(120_000);
     const NAME = 'embedding-clusters';
     await makeIndexed(request, NAME, 10_000);
-    const made = await request.post(`/$/vector/${NAME}/vec/projection?method=pca`, { data: {} });
+    const made = await request.post(
+      `/api/v1/datasets/${NAME}/indexes/vector/vec/projection?method=pca`,
+      { data: {} },
+    );
     expect(made.status(), await made.text()).toBe(200);
-    const r = await request.get(`/$/vector/${NAME}/vec/projection`);
+    const r = await request.get(`/api/v1/datasets/${NAME}/indexes/vector/vec/projection`);
     expect(r.ok(), await r.text()).toBe(true);
     const p = await r.json();
     expect(p.entities).toBe(10_000);
@@ -132,7 +135,7 @@ anonymous(
       data: `@prefix ex: <${EX}> .\n${hidden.join('\n')}`,
     });
     expect(up.ok(), await up.text()).toBe(true);
-    const put = await request.put(`/$/vector/${NAME}/secret`, {
+    const put = await request.put(`/api/v1/datasets/${NAME}/indexes/vector/secret`, {
       headers: admin,
       data: { predicate: `${EX}secret`, dimension: DIM, metric: 'cosine' },
     });
@@ -140,7 +143,7 @@ anonymous(
     // the index follows the commit in the background
     await expect
       .poll(async () => {
-        const path = `/$/vector/${NAME}/vec/projection`;
+        const path = `/api/v1/datasets/${NAME}/indexes/vector/vec/projection`;
         const made = await request.post(path, { headers: admin, data: {} });
         return made.ok() ? (await made.json()).entities : await made.text();
       })
@@ -153,8 +156,10 @@ anonymous(
     try {
       const page = await ctx.newPage();
       // the administrator's projection is not served to this caller
-      expect((await page.request.get(`/$/vector/${NAME}`)).status()).toBe(403);
-      const path = `/$/vector/${NAME}/vec/projection`;
+      expect((await page.request.get(`/api/v1/datasets/${NAME}/indexes/vector`)).status()).toBe(
+        403,
+      );
+      const path = `/api/v1/datasets/${NAME}/indexes/vector/vec/projection`;
       expect((await page.request.get(path)).status()).toBe(404);
       const made = await page.request.post(path, { data: {} });
       expect(made.status(), await made.text()).toBe(200);
@@ -166,12 +171,15 @@ anonymous(
       // the neighbour layout needs every vector, and an index without a visible one is not named
       const layout = await page.request.post(`${path}?method=neighbours`, { data: {} });
       expect(layout.status()).toBe(403);
-      const secret = await page.request.post(`/$/vector/${NAME}/secret/projection`, { data: {} });
+      const secret = await page.request.post(
+        `/api/v1/datasets/${NAME}/indexes/vector/secret/projection`,
+        { data: {} },
+      );
       expect(secret.status()).toBe(404);
-      const list = await page.request.get(`/$/vector-projections/${NAME}`);
+      const list = await page.request.get(`/api/v1/datasets/${NAME}/indexes/vector-projections`);
       expect((await list.json()).indexes.map((i: { name: string }) => i.name)).toEqual(['vec']);
       // the facets read under the caller's view as well
-      const f = await page.request.post(`/$/graph/${NAME}/facets`, {
+      const f = await page.request.post(`/api/v1/datasets/${NAME}/graph/facets`, {
         data: { within: { class: `${EX}Alpha` }, facets: [{ property: `${EX}rank` }] },
       });
       expect(f.ok(), await f.text()).toBe(true);

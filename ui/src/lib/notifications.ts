@@ -22,7 +22,7 @@ import {
 const enc = encodeURIComponent;
 
 /** The route of the `notifications` kind. */
-export const NOTIFICATIONS_URL = '/$/server/settings/notifications';
+export const NOTIFICATIONS_URL = '/api/v1/server/settings/notifications';
 
 /** The channel types, in the order the Add form offers them. */
 export const CHANNEL_TYPES = ['webhook', 'ntfy', 'email'] as const;
@@ -99,11 +99,11 @@ export type TestResult = {
 };
 
 export const notificationStatus = (signal?: AbortSignal, retry?: PollRetry) =>
-  json<NotificationStatus>('/$/notifications', { signal, retry, cache: 'no-store' });
+  json<NotificationStatus>('/api/v1/server/notifications', { signal, retry, cache: 'no-store' });
 
 /** Send a test notification to a channel. A failed delivery is an error with the reason. */
 export const testChannel = (name: string) =>
-  json<TestResult>(`/$/notifications/test/${enc(name)}`, { method: 'POST' });
+  json<TestResult>(`/api/v1/server/notifications/test/${enc(name)}`, { method: 'POST' });
 
 /** The newest deliveries first. */
 export const newestFirst = (recent: readonly RecentDelivery[]) =>

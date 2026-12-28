@@ -114,7 +114,7 @@ describe('projection runs (§3.2)', () => {
       poll: 1,
       onTask: (t) => seen.push(t),
       post: async (path, body) => {
-        expect(path).toBe('/$/algo/ds%40dev/run?at=commit%3A7');
+        expect(path).toBe('/api/v1/datasets/ds%40dev/algorithms/runs?at=commit%3A7');
         const b = body as Record<string, unknown>;
         posted.push(b);
         if (b.async)
@@ -229,8 +229,8 @@ describe('projection runs (§3.2)', () => {
     };
     const r = await runProjection(ctx, ALGOS.pageRank, { name: 'p' }, iris, {});
     expect(paths.slice(1)).toEqual([
-      '/$/algo/ds/run?at=commit%3A7',
-      '/$/algo/ds/run?at=commit%3A7',
+      '/api/v1/datasets/ds/algorithms/runs?at=commit%3A7',
+      '/api/v1/datasets/ds/algorithms/runs?at=commit%3A7',
     ]);
     expect(r.commit).toBe(7);
     // a server that answers from another commit anyway is refused
@@ -264,7 +264,10 @@ describe('projection runs (§3.2)', () => {
         ({ id: '1', state: 'done', detail: { kept: true, commit: 7 } }) as unknown as Task,
     };
     await runProjection(ctx, ALGOS.pageRank, { name: 'p' }, [`${EX}a`], {});
-    expect(paths).toEqual(['/$/algo/ds/run?at=head', '/$/algo/ds/run?at=commit%3A7']);
+    expect(paths).toEqual([
+      '/api/v1/datasets/ds/algorithms/runs?at=head',
+      '/api/v1/datasets/ds/algorithms/runs?at=commit%3A7',
+    ]);
   });
 
   it('refuses chunks of another projection definition (merge review)', async () => {

@@ -30,7 +30,7 @@ async function transform(page: Page) {
 }
 
 async function projectionPoints(page: Page, ds: string, index: string): Promise<Pt[]> {
-  const r = await page.request.get(`/$/vector/${ds}/${index}/projection`);
+  const r = await page.request.get(`/api/v1/datasets/${ds}/indexes/vector/${index}/projection`);
   expect(r.ok()).toBe(true);
   return (await r.json()).points;
 }
@@ -100,7 +100,7 @@ test('In a sampled view a lasso selects the whole region, and a late answer cann
   page,
 }) => {
   // the map draws 20 of foaf's 57 entities, and region answers come late
-  await page.route('**/$/vector/foaf/embedding/projection*', async (r) => {
+  await page.route('**/api/v1/datasets/foaf/indexes/vector/embedding/projection*', async (r) => {
     const u = new URL(r.request().url());
     if (r.request().method() !== 'GET') return r.continue();
     if (u.searchParams.has('bbox')) {
@@ -224,7 +224,7 @@ test('A dataset without a vector index links to the dataset page', async ({ page
 
 /** The listing that a caller whose access covers part of `foaf` gets. */
 async function limitedListing(page: Page, names: string[]) {
-  await page.route('**/$/vector-projections/foaf', (r) =>
+  await page.route('**/api/v1/datasets/foaf/indexes/vector-projections', (r) =>
     r.fulfill({
       json: {
         limited: true,
@@ -239,8 +239,11 @@ async function limitedListing(page: Page, names: string[]) {
     }),
   );
   // the status counts every vector, so the server refuses it to this caller
-  await page.route('**/$/vector/foaf', (r) =>
-    r.fulfill({ status: 403, json: { error: '/$/vector/foaf covers every graph of /foaf' } }),
+  await page.route('**/api/v1/datasets/foaf/indexes/vector', (r) =>
+    r.fulfill({
+      status: 403,
+      json: { error: '/api/v1/datasets/foaf/indexes/vector covers every graph of /foaf' },
+    }),
   );
 }
 
@@ -280,7 +283,7 @@ test('The layouts on offer are those of the index', async ({ page }) => {
     metric: 'cosine',
     methods,
   });
-  await page.route('**/$/vector-projections/foaf', (r) =>
+  await page.route('**/api/v1/datasets/foaf/indexes/vector-projections', (r) =>
     r.fulfill({
       json: {
         limited: false,
@@ -290,7 +293,7 @@ test('The layouts on offer are those of the index', async ({ page }) => {
   );
   // `flat` has no graph, so only a PCA of it can be asked for
   const asked: (string | null)[] = [];
-  await page.route('**/$/vector/foaf/flat/projection*', async (r) => {
+  await page.route('**/api/v1/datasets/foaf/indexes/vector/flat/projection*', async (r) => {
     asked.push(new URL(r.request().url()).searchParams.get('method'));
     await r.fulfill({ status: 500, json: { error: 'not drawn in this test' } });
   });
@@ -315,7 +318,7 @@ test('A link to a layout that the index lacks asks for the PCA alone', async ({ 
   // the page knows the layouts of `flat` only once the late listing is there
   let answer = () => {};
   const held = new Promise<void>((ok) => (answer = ok));
-  await page.route('**/$/vector-projections/foaf', async (r) => {
+  await page.route('**/api/v1/datasets/foaf/indexes/vector-projections', async (r) => {
     await held;
     await r.fulfill({
       json: {
@@ -333,14 +336,14 @@ test('A link to a layout that the index lacks asks for the PCA alone', async ({ 
     });
   });
   const asked: string[] = [];
-  await page.route('**/$/vector/foaf/flat/projection*', async (r) => {
+  await page.route('**/api/v1/datasets/foaf/indexes/vector/flat/projection*', async (r) => {
     const q = r.request();
     asked.push(`${q.method()} ${new URL(q.url()).searchParams.get('method')}`);
     await (q.method() === 'GET'
       ? r.fulfill({ status: 404, json: { error: 'no projection yet' } })
       : r.fulfill({ status: 500, json: { error: 'not computed in this test' } }));
   });
-  const listing = page.waitForRequest('**/$/vector-projections/foaf');
+  const listing = page.waitForRequest('**/api/v1/datasets/foaf/indexes/vector-projections');
   await page.goto('/ui/similar/map?ds=foaf&index=flat&method=neighbours');
   await listing;
   // long enough for a request that did not wait
@@ -354,26 +357,30 @@ test('A link to a layout that the index lacks asks for the PCA alone', async ({ 
 });
 
 test('An index without a graph is listed with the PCA alone', async ({ page }) => {
-  const at = '/$/vector/foaf/embedding';
-  const before = await (await page.request.get('/$/vector-projections/foaf')).json();
+  const at = '/api/v1/datasets/foaf/indexes/vector/embedding';
+  const before = await (
+    await page.request.get('/api/v1/datasets/foaf/indexes/vector-projections')
+  ).json();
   expect(before.indexes[0].methods).toEqual(['pca', 'neighbours']);
   const { predicate, dimension, metric } = before.indexes[0];
   const put = (hnsw: unknown) =>
     page.request.put(at, { data: { predicate, dimension, metric, hnsw } });
   expect((await put(false)).ok()).toBe(true);
-  const after = await (await page.request.get('/$/vector-projections/foaf')).json();
+  const after = await (
+    await page.request.get('/api/v1/datasets/foaf/indexes/vector-projections')
+  ).json();
   expect(after.indexes[0].methods).toEqual(['pca']);
   expect((await put({ m: 16 })).ok()).toBe(true);
 });
 
 test("Explore links to the map of the open branch, with that branch's index", async ({ page }) => {
   // the server takes the branch as a parameter, and not in the dataset's name
-  const listing = '/$/vector-projections/foaf';
+  const listing = '/api/v1/datasets/foaf/indexes/vector-projections';
   expect((await page.request.get(`${listing}?branch=dev`)).ok()).toBe(true);
   expect((await page.request.get(`${listing}%40dev`)).status()).toBe(404);
   // the branch's readable indexes are not those of main
   const asked: string[] = [];
-  await page.route(/\/\$\/vector-projections\//, (r) => {
+  await page.route(/\/api\/v1\/datasets\/[^/]+\/indexes\/vector-projections/, (r) => {
     const u = new URL(r.request().url());
     asked.push(u.pathname + u.search);
     const branch = u.searchParams.get('branch') === 'dev';

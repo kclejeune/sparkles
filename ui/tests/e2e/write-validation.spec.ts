@@ -8,9 +8,9 @@ for (const dbType of ['mem', 'persistent'] as const) {
       `${dbType} ${language} guard configuration retains sources and rejects invalid writes`,
       async ({ page, request }) => {
         const name = `guard-form-${dbType}-${language}`;
-        expect((await request.post('/$/datasets', { data: { dbName: name, dbType } })).ok()).toBe(
-          true,
-        );
+        expect(
+          (await request.post('/api/v1/datasets', { data: { dbName: name, dbType } })).ok(),
+        ).toBe(true);
         const initial = await request.post(`/${name}/update`, {
           headers: { 'Content-Type': 'application/sparql-update' },
           data: 'INSERT DATA { <urn:focus> a <urn:Person>; <urn:name> "Alice" }',
@@ -52,9 +52,10 @@ for (const dbType of ['mem', 'persistent'] as const) {
         ).toBe(true);
         await panel.getByRole('button', { name: 'Save validation' }).click();
         await expect(panel.getByRole('alert')).toBeVisible();
-        expect((await (await request.get(`/$/validation/${name}`)).json()).config.mode).toBe(
-          'warn',
-        );
+        expect(
+          (await (await request.get(`/api/v1/datasets/${name}/settings/validation`)).json()).config
+            .mode,
+        ).toBe('warn');
         expect(
           (
             await request.post(`/${name}/update`, {
@@ -67,7 +68,9 @@ for (const dbType of ['mem', 'persistent'] as const) {
         await expect(
           panel.getByRole('form', { name: 'Write validation configuration' }),
         ).toHaveCount(0);
-        const config = await (await request.get(`/$/validation/${name}`)).json();
+        const config = await (
+          await request.get(`/api/v1/datasets/${name}/settings/validation`)
+        ).json();
         expect(config.config.reportLimit).toBe(7);
         expect(config.config.mode).toBe('reject');
         await selectDataset(page, name);

@@ -203,7 +203,7 @@ export async function readKeptClassification(
   if (query.resultId) params.set('resultId', query.resultId);
   if (query.offset != null) params.set('offset', String(query.offset));
   const res = await request(
-    `/$/ontology/${encodeURIComponent(view.target)}/classification?${params}`,
+    `/api/v1/datasets/${encodeURIComponent(view.target)}/ontology/classification?${params}`,
     {
       headers: { Accept: 'application/json' },
       cache: 'no-store',
@@ -225,11 +225,14 @@ export async function readKeptEntity(
   params.set('limit', String(CLASSIFICATION_PAGE_SIZE));
   if (resultId) params.set('resultId', resultId);
   try {
-    const res = await request(`/$/ontology/${encodeURIComponent(view.target)}/entity?${params}`, {
-      headers: { Accept: 'application/json' },
-      cache: 'no-store',
-      signal,
-    });
+    const res = await request(
+      `/api/v1/datasets/${encodeURIComponent(view.target)}/ontology/entity?${params}`,
+      {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        signal,
+      },
+    );
     const { commit, iri, classification } = (await res.json()) as {
       commit: number;
       iri: string;
@@ -262,11 +265,14 @@ export async function readKeptAxioms(
   params.set('limit', String(CLASSIFICATION_PAGE_SIZE));
   params.set('offset', String(offset));
   params.set('resultId', resultId);
-  const res = await request(`/$/ontology/${encodeURIComponent(view.target)}/axioms?${params}`, {
-    headers: { Accept: 'application/json' },
-    cache: 'no-store',
-    signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${encodeURIComponent(view.target)}/ontology/axioms?${params}`,
+    {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal,
+    },
+  );
   const reply: KeptAxioms = await res.json();
   if (reply.source !== 'keptClassification')
     throw new Error('The axiom listing did not return a kept classification source.');
@@ -384,12 +390,15 @@ export async function projectClassification(
   };
   if (options?.partial) body.partial = true;
   if (options?.expansion) body.expansion = options.expansion;
-  const res = await request(`/$/ontology/${encodeURIComponent(view.target)}/classify?${params}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${encodeURIComponent(view.target)}/ontology/classify?${params}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    },
+  );
   return await res.json();
 }
 

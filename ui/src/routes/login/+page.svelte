@@ -20,7 +20,7 @@
   let formError = $state<string | null>(null);
 
   const ssoHref = $derived(
-    `${auth.config?.oidc?.loginUrl ?? '/$/auth/oidc/login'}?return_to=${encodeURIComponent(returnTo)}`,
+    `${auth.config?.oidc?.loginUrl ?? '/api/v1/auth/oidc/login'}?return_to=${encodeURIComponent(returnTo)}`,
   );
 
   async function done() {

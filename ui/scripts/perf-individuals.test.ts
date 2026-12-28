@@ -24,7 +24,7 @@ async function run(
   const request = (path: string, failed: boolean) => ({
     resourceType: () => 'fetch',
     headers: () => ({ accept: 'application/json' }),
-    url: () => `http://localhost/$/ontology/example/${path}`,
+    url: () => `http://localhost/api/v1/datasets/example/ontology/${path}`,
     method: () => 'GET',
     postData: () => null,
     failure: () => (failed ? { errorText: 'net::ERR_ABORTED' } : null),

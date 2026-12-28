@@ -83,52 +83,63 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
   };
 
   await page.route(
-    (url) => /^\/\$\/(resources|sources|tasks|datasets|branches|stats)(\/|$)/.test(url.pathname),
+    (url) =>
+      /^\/api\/v1\/(server\/catalog\/(resources|sources)|server\/tasks|datasets)(\/|$)/.test(
+        url.pathname,
+      ),
     async (route) => {
       const request = route.request();
       const url = new URL(request.url());
       const path = decodeURIComponent(url.pathname);
       const method = request.method();
       const body = request.postData() ? parsed(request.postData()!) : undefined;
-      const at = /^\/\$\/resources\/([^/]+)(?:\/versions\/([^/]+))?(?:\/([a-z]+))?$/.exec(path);
+      const at =
+        /^\/api\/v1\/server\/catalog\/resources\/([^/]+)(?:\/versions\/([^/]+))?(?:\/([a-z]+))?$/.exec(
+          path,
+        );
 
-      if (path === '/$/datasets' && method === 'GET')
+      if (path === '/api/v1/datasets' && method === 'GET')
         return route.fulfill({
           json: { datasets: DS.map((name) => ({ name, type: 'persistent', quads: 3, head: 7 })) },
         });
-      if (path === '/$/datasets') {
+      if (path === '/api/v1/datasets') {
         s.created.push(request.postData() ?? url.search);
         await s.creation;
         return route.fulfill({ json: {} });
       }
-      if (path.startsWith('/$/branches/'))
+      if (/^\/api\/v1\/datasets\/[^/]+\/branches$/.test(path))
         return route.fulfill({
           json: { datasetId: ID, branches: [{ name: 'main', id: ID, head: 7, from: null }] },
         });
-      if (path.startsWith('/$/stats/')) {
-        const real = await route.fetch({ url: new URL('/$/stats/org', url).href });
-        const graphs = path.endsWith('org') ? [{ name: GRAPH, quads: 3 }] : [];
+      if (/^\/api\/v1\/datasets\/([^/]+)\/stats$/.test(path)) {
+        const real = await route.fetch({ url: new URL('/api/v1/datasets/org/stats', url).href });
+        const graphs = path === '/api/v1/datasets/org/stats' ? [{ name: GRAPH, quads: 3 }] : [];
         return route.fulfill({ json: { ...(await real.json()), commit: 7, graphs } });
       }
-      if (path === '/$/tasks') return route.fulfill({ json: s.tasks });
-      if (path.startsWith('/$/tasks/')) {
-        const task = s.tasks.find((t) => t.id === path.split('/').at(-1));
-        if (method === 'DELETE' && task) Object.assign(task, { state: 'cancelled' });
+      if (path === '/api/v1/server/tasks') return route.fulfill({ json: s.tasks });
+      if (path.startsWith('/api/v1/server/tasks/')) {
+        const cancel = path.endsWith('/cancel');
+        const id = cancel ? path.split('/').at(-2) : path.split('/').at(-1);
+        const task = s.tasks.find((t) => t.id === id);
+        if (method === 'POST' && cancel && task) Object.assign(task, { state: 'cancelled' });
         return route.fulfill({ status: 202, json: task });
       }
-      if (!path.startsWith('/$/resources') && !path.startsWith('/$/sources'))
-        return route.fallback();
+      const isCatalog =
+        path.startsWith('/api/v1/server/catalog/resources') ||
+        path.startsWith('/api/v1/server/catalog/sources') ||
+        /^\/api\/v1\/datasets\/[^/]+\/catalog(\/|$)/.test(path);
+      if (!isCatalog) return route.fallback();
 
       s.asked.push(`${method} ${path}`);
       if (method !== 'GET') s.bodies.push({ path, body, ifMatch: request.headers()['if-match'] });
       if (s.tier === 'hidden') return route.fulfill(gone);
-      if (path === '/$/resources' && method === 'GET')
+      if (path === '/api/v1/server/catalog/resources' && method === 'GET')
         return route.fulfill({
           json: list(seen(), s.tier === 'read-only' ? [] : [s.admin ? '*' : 'obo-*']),
         });
       if (method !== 'GET' && s.tier === 'read-only')
         return route.fulfill({ status: 403, json: { error: 'forbidden', code: 'forbidden' } });
-      if (path === '/$/resources') {
+      if (path === '/api/v1/server/catalog/resources') {
         const made = resource(body.id, {
           title: body.title,
           versions: (body.versions ?? []).map((v: object) => ({
@@ -156,7 +167,7 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
             },
           },
         });
-      if (path === '/$/sources/plan') {
+      if (path === '/api/v1/server/catalog/sources/plan') {
         await s.plan;
         const files = body.inputs.map(
           (i: { source: { resource: string; version: string }; graph: string }) => ({
@@ -171,16 +182,20 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
           json: { kind: 'load-plan', format: 1, files, prefixes: {}, recommendedIndexes: {} },
         });
       }
-      const load = /^\/\$\/sources\/([^/]+)\/load$/.exec(path);
+      const load = /^\/api\/v1\/datasets\/([^/]+)\/catalog\/load$/.exec(path);
       if (load) {
         const { resource: id, version } = body.inputs[0].source;
         return route.fulfill(start({ dataset: load[1], progress: { resource: id, version } }));
       }
-      if (path.includes('/bundle/'))
+      const bundle =
+        /^\/api\/v1\/datasets\/([^/]+)\/catalog\/resources\/([^/]+)\/versions\/([^/]+)\/bundle$/.exec(
+          path,
+        );
+      if (bundle)
         return route.fulfill(
           start({
-            dataset: path.split('/').at(-1),
-            progress: { resource: 'obo-go', version: '1' },
+            dataset: bundle[1],
+            progress: { resource: bundle[2], version: bundle[3] },
           }),
         );
       const record = at && seen().find((r) => r.id === at[1]);
@@ -287,7 +302,7 @@ test('a hidden caller finds no trace of the catalog', async ({ page }) => {
   await page.goto('/ui/datasets/org?tab=sources');
   await expect(page.getByRole('tab', { name: 'Overview' })).toBeVisible();
   await expect(page.getByRole('tab', { name: 'Sources' })).toHaveCount(0);
-  expect(new Set(s.asked)).toEqual(new Set(['GET /$/resources']));
+  expect(new Set(s.asked)).toEqual(new Set(['GET /api/v1/server/catalog/resources']));
 });
 
 test('a reader opens every page and finds no control that changes it', async ({ page }) => {
@@ -329,7 +344,7 @@ test('a revocation removes the open record and stops its polls', async ({ page }
   await page.clock.runFor(10 * 60_000);
   await reprobe(page);
   expect(s.asked.length).toBeGreaterThan(0);
-  expect(new Set(s.asked)).toEqual(new Set(['GET /$/resources']));
+  expect(new Set(s.asked)).toEqual(new Set(['GET /api/v1/server/catalog/resources']));
 });
 
 test('losing one source keeps the others', async ({ page }) => {
@@ -380,7 +395,7 @@ test('a load confirms the replacement, shows progress, cancels and resumes', asy
   await review.getByRole('button', { name: 'Start load' }).click();
   await expect(review).toHaveCount(0);
   expect(s.bodies.at(-1)).toMatchObject({
-    path: '/$/sources/org/load',
+    path: '/api/v1/datasets/org/catalog/load',
     ifMatch: `W/"${ID}:7:ttl"`,
   });
 
@@ -388,7 +403,7 @@ test('a load confirms the replacement, shows progress, cancels and resumes', asy
   await expect(task.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '25');
   await task.getByRole('button', { name: 'Cancel' }).click();
   await expect(task).toContainText('Cancelled without a commit');
-  const loads = () => s.bodies.filter((b) => b.path === '/$/sources/org/load').length;
+  const loads = () => s.bodies.filter((b) => b.path === '/api/v1/datasets/org/catalog/load').length;
   await task.getByRole('button', { name: 'Retry' }).click();
   await expect.poll(loads).toBe(2);
   Object.assign(s.tasks[0].detail!.progress, { resumedFrom: 1024, receivedBytes: 2048 });
@@ -404,7 +419,7 @@ test('a load into an empty graph needs no confirmation', async ({ page }) => {
   await page.getByRole('button', { name: 'Review load' }).click();
   await expect(page.getByRole('dialog')).toContainText('new graph');
   await page.getByRole('button', { name: 'Start load' }).click();
-  await expect.poll(() => s.bodies.at(-1)?.path).toBe('/$/sources/lab/load');
+  await expect.poll(() => s.bodies.at(-1)?.path).toBe('/api/v1/datasets/lab/catalog/load');
   expect(s.bodies.at(-1)?.ifMatch).toBeUndefined();
 });
 
@@ -420,7 +435,7 @@ test('a writer accepts a proposal, promotes it and retires a version', async ({ 
   await expect
     .poll(() => s.bodies.at(-1))
     .toMatchObject({
-      path: '/$/resources/obo-go/versions/3/mirror',
+      path: '/api/v1/server/catalog/resources/obo-go/versions/3/mirror',
       body: { dataset: 'lab', graph: 'urn:mirror' },
     });
 
@@ -445,7 +460,7 @@ test('a load sends what was reviewed, though the form changed during the review'
   await page.getByLabel('Target graph').fill('urn:reviewed');
   await page.getByRole('combobox', { name: /^Dataset/ }).selectOption('lab');
   await page.getByRole('button', { name: 'Review load' }).click();
-  await expect.poll(() => s.asked).toContain('POST /$/sources/plan');
+  await expect.poll(() => s.asked).toContain('POST /api/v1/server/catalog/sources/plan');
   // the form refuses a person's input, and a change that arrives anyway is not sent
   await expect(page.locator('#load-source')).toHaveAttribute('inert', '');
   await page.locator('#load-source').evaluate((form, graph) => {
@@ -463,7 +478,7 @@ test('a load sends what was reviewed, though the form changed during the review'
   await review.getByRole('button', { name: 'Start load' }).click();
   await expect(review).toHaveCount(0);
   const sent = s.bodies.at(-1)!;
-  expect(sent.path).toBe('/$/sources/lab/load');
+  expect(sent.path).toBe('/api/v1/datasets/lab/catalog/load');
   expect(JSON.stringify(sent.body)).toContain('urn:reviewed');
   expect(JSON.stringify(sent.body)).not.toContain(GRAPH);
 });
@@ -551,7 +566,9 @@ test('a bundle with an import that becomes hidden cannot be installed', async ({
     .getByRole('button', { name: 'Install bundle…' })
     .or(page.getByRole('menuitem', { name: 'Install bundle…' }));
   const more = page.getByRole('button', { name: 'More actions', exact: true });
-  await expect.poll(() => s.asked).toContain('GET /$/resources/obo-go/versions/1/lock');
+  await expect
+    .poll(() => s.asked)
+    .toContain('GET /api/v1/server/catalog/resources/obo-go/versions/1/lock');
   await install.or(more).first().waitFor();
   if (!(await install.isVisible())) await more.click();
   await install.click();
@@ -594,7 +611,9 @@ test('a retried bundle checks the imports that its version has now', async ({ pa
     .getByRole('button', { name: 'Install bundle…' })
     .or(page.getByRole('menuitem', { name: 'Install bundle…' }));
   const more = page.getByRole('button', { name: 'More actions', exact: true });
-  await expect.poll(() => s.asked).toContain('GET /$/resources/obo-go/versions/1/lock');
+  await expect
+    .poll(() => s.asked)
+    .toContain('GET /api/v1/server/catalog/resources/obo-go/versions/1/lock');
   await install.or(more).first().waitFor();
   if (!(await install.isVisible())) await more.click();
   await install.click();
@@ -773,15 +792,15 @@ test('the source store shows only with administration of a visible catalog', asy
     s.asked = [];
     await page.goto('/ui/admin/storage?ds=org');
     await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-    await expect.poll(() => s.asked).toContain('GET /$/resources');
+    await expect.poll(() => s.asked).toContain('GET /api/v1/server/catalog/resources');
     await page.waitForLoadState('networkidle');
     await expect(store).toHaveCount(0);
-    expect(s.asked).not.toContain('GET /$/sources/storage');
+    expect(s.asked).not.toContain('GET /api/v1/server/catalog/sources/storage');
   }
   s.admin = true;
   await page.reload();
   await expect(store).toBeVisible();
-  await expect.poll(() => s.asked).toContain('GET /$/sources/storage');
+  await expect.poll(() => s.asked).toContain('GET /api/v1/server/catalog/sources/storage');
 });
 
 test('files with the same content list a consumer once', async ({ page }) => {

@@ -96,7 +96,8 @@ async function main() {
   const run = mkdtempSync(join(tmpdir(), 'sparkles-perf-seed-'));
   try {
     await runSeedServer(cmd, full, join(run, 'server.log'), 120_000, async (child, url) => {
-      for (const ds of WANT) await waitForReady(child, `${url}/$/ready/${ds}`, 600_000);
+      for (const ds of WANT)
+        await waitForReady(child, `${url}/api/v1/datasets/${ds}/ready`, 600_000);
     });
   } finally {
     rmSync(run, { recursive: true, force: true });

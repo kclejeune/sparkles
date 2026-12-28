@@ -260,7 +260,7 @@ describe('deliveries', () => {
     vi.stubGlobal('fetch', fetch);
     await testChannel('a b');
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
-    expect(String(url)).toContain('/$/notifications/test/a%20b');
+    expect(String(url)).toContain('/api/v1/server/notifications/test/a%20b');
     expect(init.method).toBe('POST');
   });
 });

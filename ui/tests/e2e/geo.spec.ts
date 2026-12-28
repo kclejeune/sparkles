@@ -29,20 +29,23 @@ ex:atlantisGeom geo:asWKT "POINT(1)"^^geo:wktLiteral .
 `;
 
 async function dataset(request: APIRequestContext, name: string, index = false) {
-  expect((await request.post('/$/datasets', { data: { dbName: name, dbType: 'mem' } })).ok()).toBe(
-    true,
-  );
+  expect(
+    (await request.post('/api/v1/datasets', { data: { dbName: name, dbType: 'mem' } })).ok(),
+  ).toBe(true);
   const loaded = await request.post(`/${name}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
     data: PLACES,
   });
   expect(loaded.ok()).toBe(true);
   if (!index) return;
-  expect((await request.put(`/$/geo/${name}`, { data: {} })).ok()).toBe(true);
+  expect((await request.put(`/api/v1/datasets/${name}/indexes/geo`, { data: {} })).ok()).toBe(true);
   await expect
-    .poll(async () => (await (await request.get(`/$/geo/${name}`)).json()).state, {
-      timeout: 15_000,
-    })
+    .poll(
+      async () => (await (await request.get(`/api/v1/datasets/${name}/indexes/geo`)).json()).state,
+      {
+        timeout: 15_000,
+      },
+    )
     .toBe('ready');
 }
 

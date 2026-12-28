@@ -7,7 +7,7 @@ const shapes =
 test('configure, edit and disable a write guard', async ({ page, request }) => {
   expect(
     (
-      await request.post('/$/datasets', { data: { dbName: 'validation-form', dbType: 'mem' } })
+      await request.post('/api/v1/datasets', { data: { dbName: 'validation-form', dbType: 'mem' } })
     ).ok(),
   ).toBe(true);
   await page.goto('/ui/datasets/validation-form');
@@ -27,7 +27,7 @@ test('configure, edit and disable a write guard', async ({ page, request }) => {
   await expect(panel).toContainText('reject');
   await panel.getByRole('button', { name: 'Disable', exact: true }).click();
   await expect(panel).toContainText('Writes are not validated.');
-  const response = await request.get('/$/validation/validation-form');
+  const response = await request.get('/api/v1/datasets/validation-form/settings/validation');
   expect((await response.json()).config).toBeNull();
 });
 
@@ -83,18 +83,22 @@ test('branch changes hide the prior validation configuration until the selected 
   request,
 }) => {
   const name = 'validation-race';
-  expect((await request.post('/$/datasets', { data: { dbName: name, dbType: 'mem' } })).ok()).toBe(
-    true,
-  );
+  expect(
+    (await request.post('/api/v1/datasets', { data: { dbName: name, dbType: 'mem' } })).ok(),
+  ).toBe(true);
   expect(
     (
-      await request.put(`/$/validation/${name}`, {
+      await request.put(`/api/v1/datasets/${name}/settings/validation`, {
         data: { mode: 'warn', shapes: { inline: shapes, syntax: 'text/turtle' } },
       })
     ).ok(),
   ).toBe(true);
-  expect((await request.post(`/$/branches/${name}`, { data: { name: 'other' } })).ok()).toBe(true);
-  expect((await request.delete(`/$/validation/${name}?branch=other`)).ok()).toBe(true);
+  expect(
+    (await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'other' } })).ok(),
+  ).toBe(true);
+  expect(
+    (await request.delete(`/api/v1/datasets/${name}/settings/validation?branch=other`)).ok(),
+  ).toBe(true);
   await page.goto(`/ui/datasets/${name}`);
   const panel = writeValidationPanel(page);
   await panel.getByRole('button', { name: 'Configure', exact: true }).click();
@@ -107,7 +111,7 @@ test('branch changes hide the prior validation configuration until the selected 
   const started = new Promise<void>((resolve) => {
     requested = resolve;
   });
-  await page.route(`**/$/validation/${name}?branch=other`, async (route) => {
+  await page.route(`**/api/v1/datasets/${name}/settings/validation?branch=other`, async (route) => {
     requested();
     await pending;
     await route.continue();
@@ -131,7 +135,9 @@ test('branch changes hide the prior validation configuration until the selected 
 
 test('a combined guard saves both sources in one request', async ({ page, request }) => {
   const dbName = 'validation-both';
-  expect((await request.post('/$/datasets', { data: { dbName, dbType: 'mem' } })).ok()).toBe(true);
+  expect((await request.post('/api/v1/datasets', { data: { dbName, dbType: 'mem' } })).ok()).toBe(
+    true,
+  );
   await page.goto('/ui/datasets/' + dbName);
   const panel = writeValidationPanel(page);
   await panel.getByRole('button', { name: 'Configure validation', exact: true }).click();
@@ -141,7 +147,8 @@ test('a combined guard saves both sources in one request', async ({ page, reques
   await panel.getByRole('textbox', { name: 'Schema', exact: true }).fill(schema);
   await panel.getByRole('textbox', { name: /Shape map/ }).fill('<urn:a>@<urn:S>');
   const put = page.waitForRequest(
-    (r) => r.method() === 'PUT' && r.url().endsWith('/$/validation/' + dbName),
+    (r) =>
+      r.method() === 'PUT' && r.url().endsWith(`/api/v1/datasets/${dbName}/settings/validation`),
   );
   await panel.getByRole('button', { name: 'Save validation' }).click();
   expect((await put).postDataJSON()).toMatchObject({

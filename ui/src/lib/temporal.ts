@@ -167,12 +167,15 @@ export async function projectValidity(
   s: Selection,
   signal: AbortSignal,
 ) {
-  const response = await api.request('/' + encodeURIComponent(target) + '/temporal/select', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
-    body: JSON.stringify(temporalBody(s, at)),
-    signal,
-  });
+  const response = await api.request(
+    `/api/v1/datasets/${encodeURIComponent(target)}/temporal/select`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+      body: JSON.stringify(temporalBody(s, at)),
+      signal,
+    },
+  );
   if (!response.body) throw new Error('Missing validity projection.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });

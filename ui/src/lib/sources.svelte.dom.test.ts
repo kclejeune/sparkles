@@ -68,30 +68,33 @@ class Server extends SimServer {
   }
   protected answer(r: Request) {
     const { path, body, method } = r;
-    const [, , kind, id] = path.split('/');
+    const segs = path.split('/');
+    const isResource = segs[3] === 'server' && segs[4] === 'catalog' && segs[5] === 'resources';
+    const isDsCatalog = segs[3] === 'datasets' && segs[5] === 'catalog';
+    const id = isResource ? segs[6] : segs[3] === 'datasets' ? segs[4] : segs[5];
     const by = this.confirmed?.name;
     const record = (key: string) => {
       const item = resource(key, { title: `${by}-private-${key}` });
       return this.writable ? item : readOnly(item);
     };
     if (method === 'GET') {
-      if (path === '/$/resources') {
+      if (path === '/api/v1/server/catalog/resources') {
         this.probes++;
         if (this.refused) return reply({ error: 'refused' }, this.refused);
         return reply(list(ids.map(record), this.writable ? ['*'] : []));
       }
-      if (kind === 'tasks') return reply({ tasks: this.tasks });
-      if (kind === 'datasets')
+      if (segs[3] === 'server' && segs[4] === 'tasks') return reply({ tasks: this.tasks });
+      if (path === '/api/v1/datasets')
         return reply({
           datasets: this.created ? [...app.datasets, { name: 'fresh', id: 'fresh' }] : app.datasets,
         });
-      if (kind === 'branches')
+      if (segs[3] === 'datasets' && segs[5] === 'branches')
         return reply({
           datasetId: this.branchDatasetId ?? app.datasets.find((d) => d.name === id)?.id,
           branches: [{ name: 'main', id, head: 7 }],
         });
-      if (kind === 'stats') return reply({ graphs: [] });
-      if (kind === 'sources') {
+      if (segs[3] === 'datasets' && segs[5] === 'stats') return reply({ graphs: [] });
+      if (isDsCatalog) {
         this.manifestReads++;
         return reply({
           by: `${by}-private-${id}`,
@@ -107,7 +110,7 @@ class Server extends SimServer {
           usage(record(id), this.mirror ? [{ dataset: 'wiki', graph, mirror: true }] : []),
         );
       if (path.endsWith('/schedule')) return reply(schedule(id));
-      if (kind === 'resources') return reply(record(id), 200, { ETag: '"rev"' });
+      if (isResource) return reply(record(id), 200, { ETag: '"rev"' });
       return reply({});
     }
     this.writes.push(r);
@@ -116,22 +119,23 @@ class Server extends SimServer {
       !by ||
       !this.writable ||
       (mirror && !may(this.confirmed, 'admin')) ||
-      (kind === 'sources' && id !== 'plan' && !may(this.confirmed, 'write')) ||
-      (kind === 'datasets' && !may(this.confirmed, 'server-admin'))
+      (isDsCatalog && !may(this.confirmed, 'write')) ||
+      (path === '/api/v1/datasets' && !may(this.confirmed, 'server-admin'))
     )
       this.faults.push(`${method} ${path} by ${by}`);
-    if (kind === 'resources' && id && id !== view.id) this.faults.push(`wrong source ${id}`);
-    if (path === '/$/sources/plan')
+    if (isResource && id && id !== view.id) this.faults.push(`wrong source ${id}`);
+    if (path === '/api/v1/server/catalog/sources/plan')
       return reply({
         files: (body as SourceRecipe).inputs.map((i) => ({ ...i, url: `${by}-private-url` })),
       });
-    if (path === '/$/resources') return reply(record((body as { id: string }).id));
-    if (path === '/$/datasets') {
+    if (path === '/api/v1/server/catalog/resources')
+      return reply(record((body as { id: string }).id));
+    if (path === '/api/v1/datasets') {
       this.created = true;
       return reply({ name: 'fresh', id: 'fresh' });
     }
     if (method === 'PUT') return reply(record(id));
-    if (kind === 'resources' && method === 'DELETE') return reply(null, 204);
+    if (isResource && method === 'DELETE') return reply(null, 204);
     return reply(
       sourceTask({
         id: String(this.writes.length),
@@ -393,7 +397,7 @@ test('a newer grant decision wins over a delayed catalog and edit read', async (
     button('Edit').click();
     void sourceCatalog.refresh();
     await settle(server);
-    expect(server.waiting.map((r) => r.path)).toContain('/$/resources/obo-go');
+    expect(server.waiting.map((r) => r.path)).toContain('/api/v1/server/catalog/resources/obo-go');
     await grant(false);
     expect(dialog()).toBeNull();
     server.releaseAll();
@@ -493,7 +497,10 @@ test.each(['same', 'other', 'revoked'])(
       button('Create and load').click();
       button('Create and load').click();
       await settle(server);
-      expect(server.writes.map((r) => r.path)).toEqual(['/$/sources/plan', '/$/datasets']);
+      expect(server.writes.map((r) => r.path)).toEqual([
+        '/api/v1/server/catalog/sources/plan',
+        '/api/v1/datasets',
+      ]);
       server.holding = false;
       if (who === 'other') {
         server.caller = { name: 'bob', grant: 'server-admin' };
@@ -501,7 +508,8 @@ test.each(['same', 'other', 'revoked'])(
       } else if (who === 'revoked') await grant(false);
       server.releaseAll();
       await settle(server);
-      if (who === 'same') expect(server.writes[2]?.path).toBe('/$/sources/fresh/load');
+      if (who === 'same')
+        expect(server.writes[2]?.path).toBe('/api/v1/datasets/fresh/catalog/load');
       else expect(server.writes).toHaveLength(2);
       expect(dialog()).toBeNull();
     } finally {
@@ -521,7 +529,7 @@ test.each([200, 401])(
       await settle(server);
       server.release(); // Alice created fresh. Hold the list that confirms its identity.
       await settle(server);
-      expect(server.waiting).toMatchObject([{ method: 'GET', path: '/$/datasets' }]);
+      expect(server.waiting).toMatchObject([{ method: 'GET', path: '/api/v1/datasets' }]);
 
       server.holding = false;
       server.caller = { name: 'bob', grant: 'server-admin' };
@@ -540,7 +548,10 @@ test.each([200, 401])(
       expect(app.datasets).toBe(listed);
       expect(app.datasetsRequest).toBe(request);
       expect(app.datasetsError).toBeNull();
-      expect(server.writes.map((r) => r.path)).toEqual(['/$/sources/plan', '/$/datasets']);
+      expect(server.writes.map((r) => r.path)).toEqual([
+        '/api/v1/server/catalog/sources/plan',
+        '/api/v1/datasets',
+      ]);
     } finally {
       await close();
     }
@@ -554,7 +565,7 @@ test('a current dataset list refusal still defers polling until the caller check
     server.holding = true;
     const refresh = app.refreshDatasets(retry);
     await settle(server);
-    expect(server.waiting).toMatchObject([{ method: 'GET', path: '/$/datasets' }]);
+    expect(server.waiting).toMatchObject([{ method: 'GET', path: '/api/v1/datasets' }]);
     server.holding = false;
     server.release(0, 401);
     await refresh;
@@ -653,20 +664,20 @@ const sequences = gen.array(
 );
 
 const actionPath = (op: Op, ds: string) => {
-  const record = '/$/resources/' + view.id;
+  const record = '/api/v1/server/catalog/resources/' + view.id;
   return {
-    register: '/$/resources',
+    register: '/api/v1/server/catalog/resources',
     edit: record,
     delete: record,
     fetch: record + '/versions/2/fetch',
     version: record + '/versions/2/fetch',
     check: record + '/check',
     mirror: record + '/versions/2/mirror',
-    plan: '/$/sources/plan',
-    load: '/$/sources/' + ds + '/load',
-    retry: '/$/resources/obo-go/check',
-    cancel: '/$/tasks/running',
-    reload: '/$/sources/wiki/manifests/7/reload',
+    plan: '/api/v1/server/catalog/sources/plan',
+    load: '/api/v1/datasets/' + ds + '/catalog/load',
+    retry: '/api/v1/server/catalog/resources/obo-go/check',
+    cancel: '/api/v1/server/tasks/running/cancel',
+    reload: '/api/v1/datasets/wiki/catalog/manifests/7/reload',
   }[op];
 };
 
@@ -794,7 +805,7 @@ test.each(['probe', 'save', 'branch', 'stats', 'create', 'cancel'])(
           await settle(server);
         }
         expect(server.waiting[0].path).toBe(
-          kind === 'stats' ? '/$/stats/wiki' : '/$/branches/wiki',
+          kind === 'stats' ? '/api/v1/datasets/wiki/stats' : '/api/v1/datasets/wiki/branches',
         );
       }
       expect(server.waiting).toHaveLength(1);
@@ -849,12 +860,16 @@ test('a mirror read that spans a replacement needs fresh usage before promotion'
     server.holding = true;
     sourceCatalog.readUsage([view.id], true);
     await settle(server);
-    expect(server.waiting.map((r) => r.path)).toEqual(['/$/resources/obo-go/usage']);
+    expect(server.waiting.map((r) => r.path)).toEqual([
+      '/api/v1/server/catalog/resources/obo-go/usage',
+    ]);
     replace();
     server.release();
     await settle(server);
     expect(button('Promote…')).toBeUndefined();
-    expect(server.waiting.map((r) => r.path)).toEqual(['/$/resources/obo-go/usage']);
+    expect(server.waiting.map((r) => r.path)).toEqual([
+      '/api/v1/server/catalog/resources/obo-go/usage',
+    ]);
     server.releaseAll();
     await settle(server);
     button('Promote…').click();
@@ -876,7 +891,7 @@ test('a load rejects branch metadata for another dataset with the selected name'
     await settle(server);
     expect(button('Start load')).toBeUndefined();
     expect(dialog()?.querySelector('[role=alert]')?.textContent).toMatch(/dataset/i);
-    expect(server.writes.map((r) => r.path)).toEqual(['/$/sources/plan']);
+    expect(server.writes.map((r) => r.path)).toEqual(['/api/v1/server/catalog/sources/plan']);
     app.datasets = app.datasets.map((d) => (d.name === 'wiki' ? { ...d, id: 'other-wiki' } : d));
     await settle(server);
     expect(button('Start load')).toBeUndefined();
@@ -911,7 +926,9 @@ test('a manifest read before discovery waits for a new read before offering relo
     flushSync();
     button('Reload graphs').click();
     await settle(server);
-    expect(server.writes.map((r) => r.path)).toEqual(['/$/sources/wiki/manifests/7/reload']);
+    expect(server.writes.map((r) => r.path)).toEqual([
+      '/api/v1/datasets/wiki/catalog/manifests/7/reload',
+    ]);
   } finally {
     await close();
   }

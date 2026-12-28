@@ -84,14 +84,14 @@ class QueryServer extends WorkspaceServer {
   definitionSignal?: AbortSignal | null;
   read(url: URL, text: string, signal: AbortSignal | null) {
     if (url.pathname.endsWith('/check')) {
-      this.checks.push(url.pathname);
+      this.checks.push(url.pathname + url.search);
       return Promise.resolve(reply({ issues: [] }));
     }
-    if (url.pathname.startsWith('/$/running/') && signal) {
+    if (url.pathname.startsWith('/api/v1/server/queries/') && signal) {
       this.progressSignal = signal;
       return this.progress.promise;
     }
-    if (url.pathname.startsWith('/$/branches/'))
+    if (url.pathname.endsWith('/branches'))
       return Promise.resolve(
         reply({
           branches: [
@@ -100,12 +100,15 @@ class QueryServer extends WorkspaceServer {
           ],
         }),
       );
-    if (/^\/[^$/]+\/(sparql|queries\/[^$/]+)$/.test(url.pathname)) {
+    if (
+      /^\/[^$/]+\/sparql$/.test(url.pathname) ||
+      /^\/api\/v1\/datasets\/[^/]+\/stored-queries\/[^/]+\/run$/.test(url.pathname)
+    ) {
       const run = new Run('row-' + (this.runs.length + 1) + '-end', signal!, text, url.pathname);
       this.runs.push(run);
       return run.opened.promise;
     }
-    if (url.pathname.startsWith('/$/queries/')) {
+    if (/^\/api\/v1\/datasets\/[^/]+\/stored-queries(?:\/[^/]+)?$/.test(url.pathname)) {
       const saved = {
         name: 'private-' + this.caller.name,
         query: `SELECT * { <urn:${this.caller.name}> ?p ?o }`,
@@ -113,7 +116,7 @@ class QueryServer extends WorkspaceServer {
         parameters: {},
         version: { version: 1, digest: 'digest' },
       };
-      if (url.pathname.split('/').length === 4) {
+      if (url.pathname.endsWith('/stored-queries')) {
         this.catalogReads++;
         return Promise.resolve(
           this.catalogStatus
@@ -180,7 +183,7 @@ test('a recheck clears saved results, including inactive tabs and closed private
     await server.settle();
     button('Run saved query')!.click();
     await server.settle();
-    expect(server.runs[0].path).toBe('/wiki/queries/private-alice');
+    expect(server.runs[0].path).toBe('/api/v1/datasets/wiki/stored-queries/private-alice/run');
     server.runs[0].finish();
     await server.settle();
     expect(results()).toContain(server.runs[0].marker);
@@ -311,7 +314,7 @@ test.each(['close', 'revision', 'edit', 'switch'])(
   'a saved definition loses its draft on %s before a replacement run',
   async (change) => {
     const server = new QueryServer();
-    const old = server.holdNext('/$/queries/wiki/private-alice');
+    const old = server.holdNext('/api/v1/datasets/wiki/stored-queries/private-alice');
     const { close } = await open('?saved=private-alice', server);
     try {
       expect(old.signal?.aborted).toBe(false);
@@ -387,7 +390,7 @@ test.each(['stream', 'poll'])(
       localStorage.setItem('sparkles.lint', 'false'),
     );
     try {
-      const poll = server.holdNext('/$/running?dataset=wiki');
+      const poll = server.holdNext('/api/v1/server/queries?dataset=wiki');
       runButton()!.click();
       await server.settle();
       vi.advanceTimersByTime(LIVE_AFTER_MS);
@@ -415,13 +418,15 @@ test.each(['stream', 'poll'])(
 );
 
 test.each([
-  ['assistant', '/$/assistant/wiki'],
-  ['definition', '/$/queries/wiki/private-alice'],
-  ['Ask history', '/$/asks/wiki?limit=50'],
+  ['assistant', '/api/v1/datasets/wiki/settings/assistant'],
+  ['definition', '/api/v1/datasets/wiki/stored-queries/private-alice'],
+  ['Ask history', '/api/v1/datasets/wiki/ai/asks?limit=50'],
 ])('a retired %s 401 cannot interrupt a run on the next dataset', async (kind, path) => {
   const server = new QueryServer();
   if (kind === 'Ask history')
-    server.holdNext('/$/assistant/wiki').response.resolve(reply({ status: { historyDays: 7 } }));
+    server
+      .holdNext('/api/v1/datasets/wiki/settings/assistant')
+      .response.resolve(reply({ status: { historyDays: 7 } }));
   const old = server.holdNext(path);
   const { close } = await open(kind === 'definition' ? '?saved=private-alice' : '', server);
   try {
@@ -513,7 +518,7 @@ test('a fragment handoff checks its branch before sending its query for validati
     expect(runButton()).toBeNull();
     server.releaseAll();
     await server.settle();
-    expect(server.checks).toEqual(['/wiki@dev/check']);
+    expect(server.checks).toEqual(['/api/v1/datasets/wiki/sparql/check?branch=dev']);
     expect(document.querySelector('.cm-content')?.textContent).toContain('fromLink');
     expect(location.hash).toBe('');
     expect(server.runs).toHaveLength(0);
@@ -526,7 +531,7 @@ test('checking the same caller never runs a fragment handoff with a historical s
   const link = encodeHandoff({ dataset: 'wiki', query: 'SELECT ?fromLink {}', atCommit: 2 });
   const { server, close } = await open('?ds=wiki&at=commit:2#ask=' + link);
   try {
-    expect(server.checks).toEqual(['/wiki/check']);
+    expect(server.checks).toEqual(['/api/v1/datasets/wiki/sparql/check']);
     expect(location.hash).toBe('');
     expect(server.runs).toHaveLength(0);
     await server.recheck();

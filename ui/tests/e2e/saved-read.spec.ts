@@ -7,9 +7,9 @@ for (const recreate of [false, true]) {
     async ({ page, request }) => {
       const ds = recreate ? 'read-recreated' : 'read-replaced';
       expect(
-        (await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } })).ok(),
+        (await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } })).ok(),
       ).toBe(true);
-      const def = `/$/queries/${ds}/named`;
+      const def = `/api/v1/datasets/${ds}/stored-queries/named`;
       const put = await request.put(def, {
         data: {
           query: 'SELECT ?s WHERE { ?s ?p ?wanted }',

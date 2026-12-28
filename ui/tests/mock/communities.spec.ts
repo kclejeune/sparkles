@@ -41,7 +41,7 @@ test('the tab shows the tree and a report, and reviews it', async ({ page }) => 
 test('off main the tab offers no action on main', async ({ page }) => {
   const graphrag: string[] = [];
   page.on('request', (r) => {
-    if (r.url().includes('/$/graphrag/')) graphrag.push(`${r.method()} ${r.url()}`);
+    if (r.url().includes('/ai/graphrag')) graphrag.push(`${r.method()} ${r.url()}`);
   });
   await page.goto('/ui/datasets/org?branch=scratch-s2&tab=communities');
   const panel = page.getByTestId('communities');
@@ -75,14 +75,16 @@ test('leaving main ends a waiting run and never confirms it', async ({ page }) =
     },
   };
   const confirms: string[] = [];
-  await page.route(/\/\$\/graphrag\/org\/build$/, (route) =>
+  await page.route(/\/api\/v1\/datasets\/org\/ai\/graphrag\/build$/, (route) =>
     route.fulfill({ status: 202, json: waiting }),
   );
-  await page.route(/\/\$\/graphrag\/org\/confirm$/, (route) => {
+  await page.route(/\/api\/v1\/datasets\/org\/ai\/graphrag\/confirm$/, (route) => {
     confirms.push(route.request().postData() ?? '');
     return route.fulfill({ status: 200, json: {} });
   });
-  await page.route(/\/\$\/tasks\/gr-wait$/, (route) => route.fulfill({ json: waiting }));
+  await page.route(/\/api\/v1\/server\/tasks\/gr-wait$/, (route) =>
+    route.fulfill({ json: waiting }),
+  );
   await page.goto('/ui/datasets/org?tab=communities');
   const panel = page.getByTestId('communities');
   await panel.getByRole('button', { name: 'Build' }).click();
@@ -103,7 +105,7 @@ test('a slow answer for an earlier community does not replace a later one', asyn
   // hold Engineering's answer until the platform team's has arrived
   let release: () => void = () => {};
   const held = new Promise<void>((r) => (release = r));
-  await page.route(/\/\$\/graphrag\/org\/community\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/org\/ai\/graphrag\/community\?/, async (route) => {
     if (decodeURIComponent(route.request().url()).includes('0:org')) await held;
     await route.continue();
   });

@@ -44,7 +44,7 @@ class OntologyServer extends SimServer {
 
   protected answer({ method, path, url }: Request): Response {
     const by = this.confirmed?.name;
-    const [, , kind, name, what] = path.split('/');
+    const [, , , , name, kind, what] = path.split('/');
     const branch = url.searchParams.get('branch');
     const target = branch ? `${name}@${branch}` : name;
     if (kind !== 'ontology' || what !== 'axioms') {

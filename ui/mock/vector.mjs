@@ -346,10 +346,12 @@ async function readJson(req, ctx) {
  * state and helpers (datasets, tasks, nextTaskId, send, readBody).
  */
 export async function handleVector(req, res, url, seg, ctx) {
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || seg[4] !== 'indexes')
+    return false;
   // the indexes a caller can project; the mock's caller reads every dataset whole
-  if (seg[0] === '$' && seg[1] === 'vector-projections' && seg.length === 3) {
-    const ds = ctx.datasets.get(seg[2]);
-    if (!ds) return (ctx.send(res, 404, { error: `No such dataset: ${seg[2]}` }), true);
+  if (seg[5] === 'vector-projections' && seg.length === 6) {
+    const ds = ctx.datasets.get(seg[3]);
+    if (!ds) return (ctx.send(res, 404, { error: `No such dataset: ${seg[3]}` }), true);
     ctx.send(res, 200, {
       limited: false,
       indexes: [...indexes(ds)]
@@ -365,9 +367,11 @@ export async function handleVector(req, res, url, seg, ctx) {
     });
     return true;
   }
-  if (seg[0] !== '$' || seg[1] !== 'vector') return false;
+  if (seg[5] !== 'vector') return false;
   const fail = (status, error) => (ctx.send(res, status, { error }), true);
-  const [, , dsName, name, extra] = seg;
+  const dsName = seg[3];
+  const name = seg[6];
+  const extra = seg[7];
   const ds = dsName ? ctx.datasets.get(dsName) : undefined;
   if (!ds || !level(dsName)) return fail(404, `No such dataset: ${dsName ?? ''}`);
   const admin = () => level(dsName) === 'admin';

@@ -20,7 +20,9 @@ INSERT DATA {
 }`;
 
 async function create(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(r.ok(), await r.text()).toBe(true);
   const u = await request.post(`/${name}/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
@@ -31,16 +33,20 @@ async function create(request: APIRequestContext, name: string) {
 
 open.beforeAll(async ({ request }) => {
   await create(request, 'lenses-materialized');
-  const t = await request.post('/$/reason/lenses-materialized', { data: { profile: 'rdfs' } });
+  const t = await request.post('/api/v1/datasets/lenses-materialized/reasoning', {
+    data: { profile: 'rdfs' },
+  });
   expect(t.ok(), await t.text()).toBe(true);
   const task = await t.json();
   await expect
-    .poll(async () => (await (await request.get(`/$/tasks/${task.id}`)).json()).state, {
+    .poll(async () => (await (await request.get(`/api/v1/server/tasks/${task.id}`)).json()).state, {
       timeout: 30_000,
     })
     .toBe('done');
   await create(request, 'lenses-on-read');
-  const r = await request.put('/$/rdfs/lenses-on-read', { data: { graph: 'default' } });
+  const r = await request.put('/api/v1/datasets/lenses-on-read/settings/rdfs', {
+    data: { graph: 'default' },
+  });
   expect(r.ok(), await r.text()).toBe(true);
 });
 

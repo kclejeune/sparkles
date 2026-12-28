@@ -64,14 +64,14 @@ const history = (page: Page) =>
 test.beforeAll(async ({ request }) => {
   // a branch that was merged back, and one whose changes clash with main's (seeded once
   // across the dark and light projects)
-  const existing = await request.get(`/$/branches/${DATASET}`);
+  const existing = await request.get(`/api/v1/datasets/${DATASET}/branches`);
   if (existing.ok()) {
     const body = (await existing.json()) as { branches?: { name: string }[] };
     if (body.branches?.some((b) => b.name === 'reorg-2027')) return;
   }
   const branch = (name: string, note: string) =>
     request
-      .post(`/$/branches/${DATASET}`, { data: { name, note } })
+      .post(`/api/v1/datasets/${DATASET}/branches`, { data: { name, note } })
       .then((r) => expect(r.status()).toBe(201));
   await branch('onboarding', 'new starters for November');
   await update(
@@ -86,7 +86,9 @@ test.beforeAll(async ({ request }) => {
     'INSERT DATA { GRAPH <https://example.org/hr> { res:noor ex:startDate "2026-11-02"^^xsd:date } }',
     "Record Noor's start date",
   );
-  const merged = await request.post(`/$/merge/${DATASET}`, { data: { source: 'onboarding' } });
+  const merged = await request.post(`/api/v1/datasets/${DATASET}/merge`, {
+    data: { source: 'onboarding' },
+  });
   expect(merged.ok()).toBe(true);
 
   await branch('reorg-2027', 'team changes for next year');
@@ -163,7 +165,7 @@ async function ask(scope: ReturnType<Page['getByRole']>, question: string) {
 
 test('ask-steps', async ({ page }) => {
   // the mock holds this ask before its summary, so the turn shows its step and Stop
-  await page.route(`**/${DATASET}/ask`, (route) =>
+  await page.route(`**/api/v1/datasets/${DATASET}/ai/asks`, (route) =>
     route.continue({
       postData: JSON.stringify({ ...route.request().postDataJSON(), hold: 'summary' }),
     }),
@@ -194,7 +196,11 @@ test('ask-answer', async ({ page }) => {
 
 test('ask-drawer', async ({ page, request }) => {
   expect(
-    (await request.put('/$/assistant/uni', { data: { enabled: true, send: 'rows' } })).ok(),
+    (
+      await request.put('/api/v1/datasets/uni/settings/assistant', {
+        data: { enabled: true, send: 'rows' },
+      })
+    ).ok(),
   ).toBe(true);
   try {
     await runMode(page);
@@ -213,7 +219,7 @@ test('ask-drawer', async ({ page, request }) => {
     ).toBeVisible();
     await shoot(page, 'ask-drawer');
   } finally {
-    await request.put('/$/assistant/uni', { data: {} });
+    await request.put('/api/v1/datasets/uni/settings/assistant', { data: {} });
   }
 });
 
@@ -427,7 +433,7 @@ test('embedding-map', async ({ page, request }) => {
   await expect(map).toHaveAttribute('data-points', '6000', { timeout: 30_000 });
   await expect(page.getByTestId('progress')).toHaveCount(0);
   await page.waitForTimeout(500);
-  const r = await request.get('/$/vector/world/shipments/projection');
+  const r = await request.get('/api/v1/datasets/world/indexes/vector/shipments/projection');
   const points: { x: number; y: number; class?: number }[] = (await r.json()).points;
   const [ax, bx, ay, by] = (await map.getAttribute('data-transform'))!.split(',').map(Number);
   const box = (await map.boundingBox())!;
@@ -693,7 +699,7 @@ SELECT ?name ?teamName WHERE {
 test('diff-graph', async ({ page, request }) => {
   // a commit of `world` that adds and removes triples, drawn as a graph of its own
   const commitMessage = 'Northgate Rail reorganises its terminals';
-  const commitsRes = await request.get('/$/commits/world?limit=5');
+  const commitsRes = await request.get('/api/v1/datasets/world/commits?limit=5');
   const alreadyUpdated =
     commitsRes.ok() &&
     ((await commitsRes.json()) as { commits?: { message?: string }[] }).commits?.some(
@@ -745,12 +751,15 @@ test('diff-lapse', async ({ page }) => {
 test('explore-lenses', async ({ page, request }) => {
   // the `foaf` dataset with OWL 2 RL materialized by the mock's reasoner: the symmetric
   // foaf:knows and the domains and ranges add edges, which the inferred-edge lens dashes
-  const t = await request.post('/$/reason/foaf', { form: { profile: 'owl-rl' } });
+  const t = await request.post('/api/v1/datasets/foaf/reasoning', { form: { profile: 'owl-rl' } });
   expect(t.ok()).toBe(true);
   await expect
-    .poll(async () => (await (await request.get('/$/reason/foaf')).json()).profile, {
-      timeout: 20_000,
-    })
+    .poll(
+      async () => (await (await request.get('/api/v1/datasets/foaf/reasoning')).json()).profile,
+      {
+        timeout: 20_000,
+      },
+    )
     .toBe('owl-rl');
   const rows = await request.post('/foaf/sparql', {
     headers: {
@@ -841,7 +850,7 @@ test('explore-why', async ({ page, request }) => {
   // why is this inferred? the dashed edge's derivation tree beside the graph, with its
   // premises drawn and highlighted by Show on graph
   const ds = 'staff';
-  const r = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'persistent' } });
   expect(r.ok() || r.status() === 409).toBe(true);
   if (r.ok()) {
     const u = await request.post(`/${ds}/update`, {
@@ -858,12 +867,15 @@ INSERT DATA {
 }`,
     });
     expect(u.ok()).toBe(true);
-    const t = await request.post(`/$/reason/${ds}`, { form: { profile: 'rdfs' } });
+    const t = await request.post(`/api/v1/datasets/${ds}/reasoning`, { form: { profile: 'rdfs' } });
     expect(t.ok()).toBe(true);
     await expect
-      .poll(async () => (await (await request.get(`/$/reason/${ds}`)).json()).profile, {
-        timeout: 20_000,
-      })
+      .poll(
+        async () => (await (await request.get(`/api/v1/datasets/${ds}/reasoning`)).json()).profile,
+        {
+          timeout: 20_000,
+        },
+      )
       .toBe('rdfs');
   }
   await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
@@ -919,7 +931,7 @@ test('explore-why-stale', async ({ page, request }) => {
   // a derivation from stale inferences: the note above the tree, and Next on the second
   // of two derivations whose top rules differ
   const ds = 'staff-history';
-  const r = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'persistent' } });
   expect(r.ok() || r.status() === 409).toBe(true);
   if (r.ok()) {
     const u = await request.post(`/${ds}/update`, {
@@ -935,12 +947,15 @@ INSERT DATA {
 }`,
     });
     expect(u.ok()).toBe(true);
-    const t = await request.post(`/$/reason/${ds}`, { form: { profile: 'rdfs' } });
+    const t = await request.post(`/api/v1/datasets/${ds}/reasoning`, { form: { profile: 'rdfs' } });
     expect(t.ok()).toBe(true);
     await expect
-      .poll(async () => (await (await request.get(`/$/reason/${ds}`)).json()).profile, {
-        timeout: 20_000,
-      })
+      .poll(
+        async () => (await (await request.get(`/api/v1/datasets/${ds}/reasoning`)).json()).profile,
+        {
+          timeout: 20_000,
+        },
+      )
       .toBe('rdfs');
     // two commits after the run leave the inferences stale
     for (const who of ['dan', 'erin']) {
@@ -1040,7 +1055,7 @@ SELECT ?person ?name WHERE {
 const Q = 'http://example.org/quality/';
 
 test('validation-overlay', async ({ page, request }) => {
-  const made = await request.post('/$/datasets', { data: { dbName: 'team', dbType: 'mem' } });
+  const made = await request.post('/api/v1/datasets', { data: { dbName: 'team', dbType: 'mem' } });
   expect(made.ok() || made.status() === 409).toBe(true);
   const u = await request.post('/team/update', {
     headers: { 'Content-Type': 'application/sparql-update' },
@@ -1057,7 +1072,7 @@ test('validation-overlay', async ({ page, request }) => {
 q:PersonShape a sh:NodeShape ; sh:targetClass q:Person ;
   sh:property [ sh:path q:name ; sh:minCount 1 ] ;
   sh:property [ sh:path q:email ; sh:pattern "^[^@]+@[^@]+[.][^@]+$" ; sh:message "not an email address" ] .`;
-  const g = await request.put('/$/validation/team', {
+  const g = await request.put('/api/v1/datasets/team/settings/validation', {
     data: { mode: 'warn', shapes: { inline: shapes } },
   });
   expect(g.ok()).toBe(true);
@@ -1104,7 +1119,9 @@ test('forms', async ({ page }) => {
 test('forms-branch', async ({ page, request }) => {
   // the form on its own page after a save while main is protected: the save went to the
   // editor's session branch, which the banner links to the merge page
-  const p = await request.patch('/$/branches/world/main', { data: { protected: true } });
+  const p = await request.patch('/api/v1/datasets/world/branches/main', {
+    data: { protected: true },
+  });
   expect(p.ok()).toBe(true);
   await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'world'));
   try {
@@ -1125,7 +1142,7 @@ test('forms-branch', async ({ page, request }) => {
     await expect(page.getByText(/^Saved commit/)).toHaveCount(0, { timeout: 15_000 });
     await shoot(page, 'forms-branch');
   } finally {
-    await request.patch('/$/branches/world/main', { data: { protected: false } });
+    await request.patch('/api/v1/datasets/world/branches/main', { data: { protected: false } });
   }
 });
 
@@ -1134,7 +1151,7 @@ const TH = 'http://example.org/thesaurus/';
 
 /** A thesaurus of the mock's SKOS shapes (mock/forms.mjs), made once. */
 async function thesaurus(request: APIRequestContext) {
-  const r = await request.post('/$/datasets', {
+  const r = await request.post('/api/v1/datasets', {
     data: { dbName: THESAURUS, dbType: 'persistent' },
   });
   if (r.status() === 409) return;
@@ -1195,7 +1212,7 @@ test('forms-list', async ({ page, request }) => {
 
 /** The server page's model configuration form, scrolled to the row of `field`. */
 async function modelsForm(page: Page, request: APIRequestContext, field: string) {
-  await request.delete('/$/server/settings/models');
+  await request.delete('/api/v1/server/settings/models');
   await page.goto('/ui/admin/server');
   const panel = page.getByTestId('settings-model-configuration');
   const row = (f: string) => panel.locator(`[data-field="${f}"]`);
@@ -1225,7 +1242,7 @@ test('models-settings', async ({ page, request }) => {
 test('notifications-settings', async ({ page, request }) => {
   // the declared channels with their secrets and routes, a test just sent to ops, and the
   // recent deliveries below
-  await request.delete('/$/server/settings/notifications');
+  await request.delete('/api/v1/server/settings/notifications');
   await page.goto('/ui/admin/server');
   const section = page.getByTestId('notifications-section');
   const ops = section.locator('[data-channel=ops]');
@@ -1260,7 +1277,9 @@ test('models-settings-errors', async ({ page, request }) => {
 
 test('explore-why-not', async ({ page, request }) => {
   const ds = 'staff-why-not';
-  const created = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'persistent' } });
+  const created = await request.post('/api/v1/datasets', {
+    data: { dbName: ds, dbType: 'persistent' },
+  });
   expect(created.ok() || created.status() === 409).toBe(true);
   if (created.ok()) {
     const updated = await request.post(`/${ds}/update`, {
@@ -1273,7 +1292,7 @@ test('explore-why-not', async ({ page, request }) => {
       }`,
     });
     expect(updated.ok()).toBe(true);
-    await request.post(`/$/reason/${ds}`, { form: { profile: 'rdfs' } });
+    await request.post(`/api/v1/datasets/${ds}/reasoning`, { form: { profile: 'rdfs' } });
   }
   await page.goto(
     `/ui/explore?ds=${ds}&iri=${encodeURIComponent('http://example.org/resource/alice')}`,
@@ -1318,7 +1337,7 @@ test('reasoning-support-preview', async ({ page }) => {
     },
     justificationComplete: true,
   };
-  await page.route(`**/$/reason/${DATASET}/diagnostics**`, (route) =>
+  await page.route(`**/api/v1/datasets/${DATASET}/reasoning/diagnostics**`, (route) =>
     route.fulfill({
       json: {
         diagnosticsFormat: 1,
@@ -1343,7 +1362,7 @@ test('reasoning-support-preview', async ({ page }) => {
     }),
   );
   const id = '9d0c41e2-0000-4000-8000-000000000000';
-  await page.route(`**/$/branches/${DATASET}`, (route) => {
+  await page.route(`**/api/v1/datasets/${DATASET}/branches`, (route) => {
     if (route.request().method() !== 'POST') return route.fallback();
     return route.fulfill({
       status: 201,
@@ -1401,7 +1420,7 @@ const UNI = 'http://example.org/uni#';
 
 async function openTree(page: Page, kind: string, entity: string) {
   // The university has no IRI policies. Its mock server predates policy discovery.
-  await page.route('**/$/ontology/uni/iri-policy?*', (route) =>
+  await page.route('**/api/v1/datasets/uni/ontology/iri-policy?*', (route) =>
     route.fulfill({ json: { policies: [] } }),
   );
   await page.goto(ontologyUrl({ ds: 'uni', kind, iri: UNI + entity }));
@@ -1447,7 +1466,7 @@ test('ontology-individuals', async ({ page }) => {
 test('ontology-inferred', async ({ page, request }) => {
   // Fixture preparation is explicit. The newly loaded page reads kept levels through GET,
   // and the dataset keeps a classification of the terminology alone.
-  const classified = await request.post('/$/ontology/uni/classify', {
+  const classified = await request.post('/api/v1/datasets/uni/ontology/classify', {
     data: { imports: 'dataset', mode: 'lenient', assertions: false },
   });
   expect(classified.ok(), await classified.text()).toBe(true);
@@ -1465,7 +1484,7 @@ test('ontology-inferred', async ({ page, request }) => {
 });
 
 test('ontology-diff', async ({ page, request }) => {
-  const classified = await request.post('/$/ontology/uni/classify', {
+  const classified = await request.post('/api/v1/datasets/uni/ontology/classify', {
     data: { imports: 'dataset', mode: 'lenient', assertions: false },
   });
   expect(classified.ok(), await classified.text()).toBe(true);
@@ -1510,7 +1529,7 @@ test('ontology-dl-query', async ({ page }) => {
 });
 
 test('ontology-preview', async ({ page }) => {
-  await page.route('**/$/ontology/uni/iri-policy*', (route) =>
+  await page.route('**/api/v1/datasets/uni/ontology/iri-policy*', (route) =>
     route.fulfill({ json: { policies: [] } }),
   );
   await page.goto(`/ui/workbench/ontology?ds=uni&iri=${encodeURIComponent(`${UNI}Employee`)}`);
@@ -1577,7 +1596,9 @@ const SG = 'http://example.org/shapes/';
 const SHG = `${SG}graph`;
 
 test('shape-editor', async ({ page, request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: SHAPES, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: SHAPES, dbType: 'persistent' },
+  });
   expect([200, 201, 409]).toContain(r.status());
   if (r.status() !== 409) {
     const u = await request.post(`/${SHAPES}/update`, {
@@ -1644,7 +1665,7 @@ test('entity-history', async ({ page, request }) => {
   // the history of Professor on a branch with three small commits, one of them opened
   const branch = 'entity-history-shot';
   const uni = 'http://example.org/uni#';
-  await request.post('/$/branches/uni', { data: { name: branch } });
+  await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   for (const [message, body] of [
     ['Comment on Professor', `uni:Professor rdfs:comment "Teaches at least one course."@en`],
     ['Lecturer under Professor', 'uni:Lecturer rdfs:subClassOf uni:Professor'],
@@ -1664,7 +1685,7 @@ test('entity-history', async ({ page, request }) => {
   await commits.getByRole('button', { name: /Comment on Professor/ }).click({ timeout: 30_000 });
   await expect(page.getByRole('list', { name: /Axioms commit \d+ changed/ })).toBeVisible();
   await shoot(page, 'entity-history');
-  await request.delete(`/$/branches/uni/${branch}?force=true`);
+  await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
 });
 
 test('watches', async ({ page, request }) => {
@@ -1672,13 +1693,13 @@ test('watches', async ({ page, request }) => {
   // branch, after three commits, with Professor's matched commits opened
   const branch = 'watches-shot';
   const uni = 'http://example.org/uni#';
-  await request.delete('/$/watches');
-  await request.post('/$/branches/uni', { data: { name: branch } });
+  await request.delete('/api/v1/server/watches');
+  await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   for (const data of [
     { dataset: 'uni', branch, entity: `${uni}Professor`, scope: 'subtree' },
     { dataset: 'uni', branch, entity: `${uni}Student` },
   ]) {
-    const w = await request.post('/$/watches', { data });
+    const w = await request.post('/api/v1/server/watches', { data });
     expect(w.ok(), await w.text()).toBe(true);
   }
   for (const [message, body] of [
@@ -1699,8 +1720,8 @@ test('watches', async ({ page, request }) => {
     page.getByRole('list', { name: 'Matched commits' }).getByRole('listitem'),
   ).toHaveCount(2);
   await shoot(page, 'watches');
-  await request.delete('/$/watches');
-  await request.delete(`/$/branches/uni/${branch}?force=true`);
+  await request.delete('/api/v1/server/watches');
+  await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
 });
 
 test('ontology-discussions', async ({ page, request }) => {
@@ -1709,7 +1730,7 @@ test('ontology-discussions', async ({ page, request }) => {
   const branch = 'discussions-shot';
   const uni = 'http://example.org/uni#';
   const oa = 'http://www.w3.org/ns/oa#';
-  await request.post('/$/branches/uni', { data: { name: branch } });
+  await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
   const note = (id: string, who: string, h: number, text: string, more: string) =>
     `<urn:uuid:${id}> a oa:Annotation ; oa:hasBody <urn:uuid:${id}#body> ;
@@ -1773,13 +1794,13 @@ test('ontology-discussions', async ({ page, request }) => {
     .getByRole('textbox', { name: 'Comment' })
     .fill('@ana, I drafted the subclass on the session branch.');
   await shoot(page, 'ontology-discussions');
-  await request.delete(`/$/branches/uni/${branch}?force=true`);
+  await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
 });
 
 test('ontology-bulk', async ({ page, request }) => {
   // the Bulk edits tab with a find and replace in the English labels and its listed changes
   const branch = 'bulk-shot';
-  await request.post('/$/branches/uni', { data: { name: branch } });
+  await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   await page.goto(
     `/ui/workbench/ontology?${new URLSearchParams({ ds: 'uni', branch, tab: 'bulk' })}`,
   );
@@ -1792,7 +1813,7 @@ test('ontology-bulk', async ({ page, request }) => {
   await form.getByRole('button', { name: 'Find' }).click();
   await expect(page.getByRole('region', { name: 'Changes' }).locator('tbody tr')).toHaveCount(2);
   await shoot(page, 'ontology-bulk');
-  await request.delete(`/$/branches/uni/${branch}?force=true`);
+  await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
 });
 
 test('ontology-imports', async ({ page, request }) => {
@@ -1800,7 +1821,7 @@ test('ontology-imports', async ({ page, request }) => {
   // resolved through the import map and one fetched into a graph
   const branch = 'imports-shot';
   const owl = 'http://www.w3.org/2002/07/owl#';
-  await request.post('/$/branches/uni', { data: { name: branch } });
+  await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   const u = await request.post(`/uni@${branch}/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
     data: `INSERT DATA {
@@ -1812,13 +1833,14 @@ test('ontology-imports', async ({ page, request }) => {
     }`,
   });
   expect(u.ok(), await u.text()).toBe(true);
-  const etag = async () => (await request.get('/$/ontology/uni/imports')).headers()['etag'] ?? '';
-  const m = await request.patch('/$/ontology/uni/imports', {
+  const etag = async () =>
+    (await request.get('/api/v1/datasets/uni/ontology/imports')).headers()['etag'] ?? '';
+  const m = await request.patch('/api/v1/datasets/uni/ontology/imports', {
     headers: { 'If-Match': await etag() },
     data: { set: { 'http://example.org/people': 'http://example.org/people-v2' } },
   });
   expect(m.ok(), await m.text()).toBe(true);
-  const f = await request.post(`/$/ontology/uni/imports/fetch?branch=${branch}`, {
+  const f = await request.post(`/api/v1/datasets/uni/ontology/imports/fetch?branch=${branch}`, {
     data: { iri: 'http://imports.mock/units.ttl' },
   });
   expect(f.ok(), await f.text()).toBe(true);
@@ -1828,9 +1850,9 @@ test('ontology-imports', async ({ page, request }) => {
   await expect(page.getByRole('table', { name: 'Import map' })).toBeVisible({ timeout: 30_000 });
   await expect(page.getByLabel('Imports closure').getByText('cycle')).toHaveCount(2);
   await shoot(page, 'ontology-imports');
-  await request.patch('/$/ontology/uni/imports', {
+  await request.patch('/api/v1/datasets/uni/ontology/imports', {
     headers: { 'If-Match': await etag() },
     data: { remove: ['http://example.org/people', 'http://imports.mock/units.ttl'] },
   });
-  await request.delete(`/$/branches/uni/${branch}?force=true`);
+  await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
 });

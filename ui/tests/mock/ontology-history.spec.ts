@@ -20,7 +20,7 @@ const PREFIXES = `PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX uni: <${UNI}>`;
 
 async function branchWithEdits(request: APIRequestContext, name: string) {
-  const made = await request.post('/$/branches/uni', { data: { name } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name } });
   expect(made.status()).toBe(201);
   const update = async (message: string, body: string) => {
     const r = await request.post(`/uni@${name}/update`, {
@@ -73,7 +73,7 @@ test('lists the commits that changed the entity, opens their axioms and reverts 
     await commits.getByRole('listitem').first().getByRole('button').first().click();
     await expect(page.locator('li.removed').first()).toContainText('rdfs:comment uni:Professor');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -90,7 +90,7 @@ test('an entity that no recorded commit changed has an empty history', async ({
     ).toBeVisible();
     await expect(historyOf(page).getByRole('listitem')).toHaveCount(0);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -101,7 +101,7 @@ test('a reader sees the history without a revert, and it fits a phone', async ({
   const branch = 'eh-reader';
   await branchWithEdits(request, branch);
   try {
-    await page.route('**/$/whoami', (route) =>
+    await page.route('**/api/v1/auth/me', (route) =>
       route.fulfill({
         json: {
           authEnabled: true,
@@ -126,7 +126,7 @@ test('a reader sees the history without a revert, and it fits a phone', async ({
     await expect(page.getByRole('button', { name: /^Revert commit \d+$/ })).toHaveCount(0);
     await expectNoSidewaysScroll(page, 'the entity history at phone width');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -135,7 +135,7 @@ test('a late answer for the entity the view left is not shown for the next one',
   request,
 }) => {
   const branch = 'eh-late';
-  const made = await request.post('/$/branches/uni', { data: { name: branch } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   expect(made.status()).toBe(201);
   try {
     // one commit that changes both entities, with an axiom only Professor's diff lists
@@ -176,7 +176,7 @@ INSERT DATA { uni:Employee rdfs:comment "staff"@en . uni:Professor rdfs:comment 
     await expect(changed).toContainText('"staff"@en');
     await expect(changed).not.toContainText('late');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -184,7 +184,7 @@ test('a writer whose grants cover only some graphs gets no revert', async ({ pag
   const branch = 'eh-limited';
   await branchWithEdits(request, branch);
   try {
-    await page.route('**/$/whoami', (route) =>
+    await page.route('**/api/v1/auth/me', (route) =>
       route.fulfill({
         json: {
           authEnabled: true,
@@ -205,6 +205,6 @@ test('a writer whose grants cover only some graphs gets no revert', async ({ pag
     await expect(page.getByRole('link', { name: /Full diff of commit/ })).toBeVisible();
     await expect(page.getByRole('button', { name: /^Revert commit \d+$/ })).toHaveCount(0);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });

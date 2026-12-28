@@ -31,7 +31,7 @@ async function languages(page: Page, order: string) {
 }
 
 test('the Hierarchy card says that its read failed and reads again', async ({ page }) => {
-  const read = await failing(page, '**/$/ontology/uni/hierarchy?*');
+  const read = await failing(page, '**/api/v1/datasets/uni/ontology/hierarchy?*');
   await page.goto(term('Professor'));
   const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
   await expect(card.getByRole('alert')).toContainText('offline', { timeout: 30_000 });
@@ -44,7 +44,7 @@ test('the Hierarchy card says that its read failed and reads again', async ({ pa
 
 test('Show more of the incoming links says why it failed', async ({ page }) => {
   const type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
-  await page.route(/\/\$\/ontology\/uni\/term\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/uni\/ontology\/term\?/, async (route) => {
     const res = await route.fetch();
     const t = await res.json();
     t.incoming = [{ property: type, count: 3, more: true, subjects: [`${UNI}x0`] }];
@@ -68,7 +68,7 @@ test('Show more of the incoming links says why it failed', async ({ page }) => {
 });
 
 test('the watch button does not claim that an unread entity is not watched', async ({ page }) => {
-  const read = await failing(page, '**/$/watches?*');
+  const read = await failing(page, '**/api/v1/server/watches?*');
   await page.goto(ontologyUrl({ ds: 'uni', iri: `${UNI}Professor` }));
   const button = page.getByRole('button', { name: 'Watches not read' });
   await expect(button).toBeVisible({ timeout: 30_000 });
@@ -88,7 +88,7 @@ test('the watch button does not claim that an unread entity is not watched', asy
 
 for (const editor of ['ontology?ds=uni', 'thesaurus?ds=thes']) {
   test(`${editor} says that branch protection is unknown`, async ({ page }) => {
-    const read = await failing(page, /\/\$\/branches\//);
+    const read = await failing(page, /\/api\/v1\/datasets\/[^/]+\/branches/);
     await page.goto(`/ui/workbench/${editor}`);
     const alert = page.getByRole('alert').filter({ hasText: 'Could not read the branches' });
     await expect(alert).toContainText('cannot tell whether main is protected', { timeout: 30_000 });
@@ -101,7 +101,7 @@ for (const editor of ['ontology?ds=uni', 'thesaurus?ds=thes']) {
 
 test('the class tree shows a failed level and a failed next page on its rows', async ({ page }) => {
   let down = true;
-  await page.route('**/$/ontology/deep/hierarchy?*', (route) => {
+  await page.route('**/api/v1/datasets/deep/ontology/hierarchy?*', (route) => {
     const q = new URL(route.request().url()).searchParams;
     return down && q.has('iri') ? offline(route) : route.fallback();
   });
@@ -130,7 +130,7 @@ test('a commit whose changes failed to read reads them again when it reopens', a
   request,
 }) => {
   const branch = 'failed-reads';
-  const made = await request.post('/$/branches/uni', { data: { name: branch } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   expect(made.status()).toBe(201);
   try {
     const written = await request.post(`/uni@${branch}/update`, {
@@ -155,7 +155,7 @@ test('a commit whose changes failed to read reads them again when it reopens', a
     await page.goto(ontologyUrl({ ds: 'uni', branch, tab: 'history' }));
     await reopen();
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -188,7 +188,7 @@ test('the memory settings report a failed maintenance read and hide a missing on
 }) => {
   let status = 500;
   // the mock has no memory settings kind
-  await page.route('**/$/settings/org/memory', (route) =>
+  await page.route('**/api/v1/datasets/org/settings/memory', (route) =>
     route.fulfill({
       json: {
         dataset: 'org',
@@ -204,7 +204,7 @@ test('the memory settings report a failed maintenance read and hide a missing on
       },
     }),
   );
-  await page.route('**/$/memory/org/maintenance', (route) =>
+  await page.route('**/api/v1/datasets/org/memory/maintenance', (route) =>
     route.fulfill({ status, json: { error: 'maintenance offline' } }),
   );
   await page.goto('/ui/datasets/org?tab=settings');
@@ -236,7 +236,7 @@ const planned = {
 /** Open the Reasoning panel of `org` with a planned run, polled until `state.down`. */
 async function reasoningPanel(page: Page) {
   const state = { down: false };
-  await page.route('**/$/reason/org', (route) =>
+  await page.route('**/api/v1/datasets/org/reasoning', (route) =>
     route.request().method() !== 'GET'
       ? route.fallback()
       : state.down
@@ -244,7 +244,7 @@ async function reasoningPanel(page: Page) {
         : route.fulfill({ json: planned }),
   );
   // the panel follows a status only once inferences were materialized
-  await page.route('**/$/datasets', async (route) => {
+  await page.route('**/api/v1/datasets', async (route) => {
     const res = await route.fetch();
     const body = await res.json();
     const org = body.datasets.find((d: { name: string }) => d.name === 'org');
@@ -280,7 +280,7 @@ test('a late poll does not replace the reasoning status of a retry', async ({ pa
   state.down = true;
   const retry = panel.getByRole('button', { name: 'Retry' });
   await expect(retry).toBeVisible({ timeout: 15_000 });
-  const late = await hold(page, '**/$/reason/org', (r) =>
+  const late = await hold(page, '**/api/v1/datasets/org/reasoning', (r) =>
     r.fulfill({
       json: { ...planned, auto: { ...planned.auto, enabled: false, scheduledAt: null } },
     }),
@@ -295,7 +295,7 @@ test('a late poll does not replace the reasoning status of a retry', async ({ pa
 
 test('a late save of the automatic re-runs does not replace a newer status', async ({ page }) => {
   const { panel } = await reasoningPanel(page);
-  const late = await hold(page, '**/$/reason/org/auto', (r) =>
+  const late = await hold(page, '**/api/v1/datasets/org/settings/reason-auto', (r) =>
     r.fulfill({
       json: { ...planned, auto: { ...planned.auto, enabled: false, scheduledAt: null } },
     }),
@@ -303,7 +303,7 @@ test('a late save of the automatic re-runs does not replace a newer status', asy
   await panel.getByRole('button', { name: 'Turn auto re-run off' }).click();
   await late.asked;
   // the poll reads the status that another writer set meanwhile
-  await page.waitForResponse('**/$/reason/org');
+  await page.waitForResponse('**/api/v1/datasets/org/reasoning');
   await late.release();
   await expect(panel.getByRole('button', { name: 'Turn auto re-run off' })).toBeEnabled();
   await expect(panel).toContainText('next run in');
@@ -313,7 +313,7 @@ test('a failed refresh of the names leaves the Hierarchy card as it was', async 
   await page.goto(term('Professor'));
   const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
   await expect(card.getByRole('list', { name: 'Lineage' })).toBeVisible({ timeout: 30_000 });
-  await failing(page, /\/\$\/ontology\/uni\/term\?/);
+  await failing(page, /\/api\/v1\/datasets\/uni\/ontology\/term\?/);
   await languages(page, 'fr, en');
   await expect(
     page.locator('.toast').filter({ hasText: 'Could not refresh the entity names' }),
@@ -323,10 +323,10 @@ test('a failed refresh of the names leaves the Hierarchy card as it was', async 
 });
 
 test('a failed refresh of the names reads the hierarchy it interrupted', async ({ page }) => {
-  const late = await hold(page, '**/$/ontology/uni/hierarchy?*', (r) => r.fallback());
+  const late = await hold(page, '**/api/v1/datasets/uni/ontology/hierarchy?*', (r) => r.fallback());
   await page.goto(term('Professor'));
   await late.asked;
-  await failing(page, /\/\$\/ontology\/uni\/term\?/);
+  await failing(page, /\/api\/v1\/datasets\/uni\/ontology\/term\?/);
   await languages(page, 'fr, en');
   const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
   await expect(card.getByRole('list', { name: 'Lineage' })).toBeVisible();
@@ -338,7 +338,7 @@ test('a retry of the hierarchy does not replace the one read after a commit', as
   request,
 }) => {
   const branch = 'retry-hierarchy';
-  const made = await request.post('/$/branches/uni', { data: { name: branch } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   expect(made.status()).toBe(201);
   try {
     const read = await failing(page, /\/ontology\/uni[^/]*\/hierarchy\?/);
@@ -366,7 +366,7 @@ test('a retry of the hierarchy does not replace the one read after a commit', as
     await expect(card.locator('a[href*="Emeritus"]')).toBeVisible();
     await expect(card.locator('a[href*="BeforeCommit"]')).toHaveCount(0);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -376,7 +376,7 @@ for (const what of ['term', 'hierarchy']) {
     request,
   }) => {
     const branch = `interrupted-${what}`;
-    const made = await request.post('/$/branches/uni', { data: { name: branch } });
+    const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
     expect(made.status()).toBe(201);
     try {
       await page.goto(`${term('Professor')}&branch=${branch}&edit=1`);
@@ -394,7 +394,7 @@ for (const what of ['term', 'hierarchy']) {
       await late.asked;
       // only the refresh of the names fails
       let failed = false;
-      await page.route(/\/ontology\/uni[^/]*\/term\?/, (route) => {
+      await page.route(/\/api\/v1\/datasets\/uni\/ontology\/term\?/, (route) => {
         if (failed) return route.fallback();
         failed = true;
         return offline(route);
@@ -406,7 +406,7 @@ for (const what of ['term', 'hierarchy']) {
       await expect(card.locator('a[href*="Emeritus"]')).toBeVisible();
       await late.release();
     } finally {
-      await request.delete(`/$/branches/uni/${branch}?force=true`);
+      await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
     }
   });
 }
@@ -416,7 +416,7 @@ test('the hierarchy is read again when the entity’s read after a commit fails 
   request,
 }) => {
   const branch = 'interrupted-both';
-  const made = await request.post('/$/branches/uni', { data: { name: branch } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } });
   expect(made.status()).toBe(201);
   try {
     const tree = await hold(page, /\/ontology\/uni[^/]*\/hierarchy\?/, (r) => r.fallback());
@@ -444,7 +444,7 @@ test('the hierarchy is read again when the entity’s read after a commit fails 
     await entity.release();
     await tree.release();
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 

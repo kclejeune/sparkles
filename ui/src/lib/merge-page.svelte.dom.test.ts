@@ -29,8 +29,13 @@ class MergeServer extends SimServer {
     super(['wiki']);
   }
 
-  protected answer({ method, path, url, body }: Request): Response {
-    const sent = body as { source: string; target: string; dryRun?: boolean } | null;
+  protected answer({ path, url, body }: Request): Response {
+    const sent = body as {
+      source: string;
+      target: string;
+      dryRun?: boolean;
+      limit?: number;
+    } | null;
     const source = sent?.source ?? url.searchParams.get('source');
     const outcome = {
       source: { branch: source, seq: 3 },
@@ -39,17 +44,21 @@ class MergeServer extends SimServer {
       changes: { inserted: 1, deleted: 0 },
       conflictCount: 0,
     };
-    if (path === '/$/server') return reply({ readOnly: false });
-    if (path.startsWith('/$/branches/')) return reply({ branches: [] });
-    if (path !== '/$/merge/wiki') return reply({ error: 'not here' }, 404);
+    if (path === '/api/v1/server') return reply({ readOnly: false });
+    if (path.endsWith('/branches')) return reply({ branches: [] });
+    if (path !== '/api/v1/datasets/wiki/merge') return reply({ error: 'not here' }, 404);
     if (!may(this.confirmed, 'read')) return reply({ error: 'refused' }, 403);
-    if (method === 'GET') {
-      this.previews++;
-      return reply(outcome);
-    }
     if (sent?.dryRun) {
+      if (sent.limit != null) this.previews++;
       const changes = { total: 0, limit: 500, truncated: false, quads: [] };
-      return reply({ dryRun: true, wouldCommit: true, outcome: 'commit', head: 2, changes });
+      return reply({
+        dryRun: true,
+        wouldCommit: true,
+        outcome: 'commit',
+        head: 2,
+        changes,
+        merge: outcome,
+      });
     }
     this.merges.push(`${source} for ${this.confirmed?.name}`);
     if (
@@ -262,7 +271,7 @@ test.each([
   expect(mergeButton()?.disabled).toBe(true);
   mergeButton()?.click();
   await settle(server);
-  while (server.waiting.some((w) => w.path === '/$/whoami')) {
+  while (server.waiting.some((w) => w.path === '/api/v1/auth/me')) {
     server.release(server.waiting.length - 1);
     await settle(server);
   }

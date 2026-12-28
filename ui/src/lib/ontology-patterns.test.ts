@@ -173,7 +173,7 @@ describe('ontology-patterns HTTP client', () => {
     expect(res.etag).toBe('W/"bio:5:owl"');
     expect(res.newAxioms).toBe(2);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('/$/ontology/bio/patterns/preview?at=commit%3A5&branch=dev');
+    expect(url).toBe('/api/v1/datasets/bio/ontology/patterns/preview?at=commit%3A5&branch=dev');
     expect(init.method).toBe('POST');
     const sent = JSON.parse(String(init.body));
     expect(sent.graph).toBe('http://ex.org/g');
@@ -249,7 +249,7 @@ describe('ontology-patterns HTTP client', () => {
     });
     expect(dry.commit?.inserted).toBe(3);
     expect(fetchMock.mock.calls[0][0]).toBe(
-      '/$/ontology/bio/patterns/apply?dryRun=true&changes=50',
+      '/api/v1/datasets/bio/ontology/patterns/apply?dryRun=true&changes=50',
     );
 
     const applied = await applyPatterns('bio', { graph: null, imports: true }, req, {
@@ -257,7 +257,7 @@ describe('ontology-patterns HTTP client', () => {
     });
     expect(applied.committed).toBe(true);
     const [applyUrl, applyInit] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(applyUrl).toBe('/$/ontology/bio/patterns/apply?receipt=true');
+    expect(applyUrl).toBe('/api/v1/datasets/bio/ontology/patterns/apply?receipt=true');
     expect((applyInit.headers as Record<string, string>)['If-Match']).toBe('W/"bio:5:owl"');
   });
 

@@ -1,4 +1,4 @@
-// The query page's Format action against the real formatter (POST /$/format).
+// The query page's Format action against the real formatter (POST /api/v1/tools/format).
 
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures';

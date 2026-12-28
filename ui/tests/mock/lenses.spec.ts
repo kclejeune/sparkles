@@ -25,7 +25,9 @@ INSERT DATA {
 }`;
 
 async function create(request: APIRequestContext, name: string, reason: boolean) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   const u = await request.post(`/${name}/update`, {
@@ -34,12 +36,15 @@ async function create(request: APIRequestContext, name: string, reason: boolean)
   });
   expect(u.ok()).toBe(true);
   if (!reason) return;
-  const t = await request.post(`/$/reason/${name}`, { form: { profile: 'rdfs' } });
+  const t = await request.post(`/api/v1/datasets/${name}/reasoning`, { form: { profile: 'rdfs' } });
   expect(t.ok()).toBe(true);
   await expect
-    .poll(async () => (await (await request.get(`/$/reason/${name}`)).json()).profile, {
-      timeout: 20_000,
-    })
+    .poll(
+      async () => (await (await request.get(`/api/v1/datasets/${name}/reasoning`)).json()).profile,
+      {
+        timeout: 20_000,
+      },
+    )
     .toBe('rdfs');
 }
 

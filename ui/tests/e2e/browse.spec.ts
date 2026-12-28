@@ -13,7 +13,7 @@ open.describe.configure({ mode: 'serial', timeout: 120_000 });
 const term = (n: number, extra = '') => browseTermUrl(DS, CELLO(n), extra);
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const loaded = await request.post(`/${DS}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
@@ -149,9 +149,9 @@ open('the graph view draws the neighbourhood', async ({ page }) => {
 open('a cycle in the hierarchy stops at the class it returns to', async ({ page, request }) => {
   const ds = 'browse-e2e-cycle';
   const ex = 'http://example.org/cycle#';
-  expect((await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } })).ok()).toBe(
-    true,
-  );
+  expect(
+    (await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } })).ok(),
+  ).toBe(true);
   const loaded = await request.post(`/${ds}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
     data: `@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -175,9 +175,9 @@ open('a cycle in the hierarchy stops at the class it returns to', async ({ page,
 open('Show more pages instances and users past the first ones', async ({ page, request }) => {
   const ds = 'browse-e2e-more';
   const ex = 'http://example.org/more#';
-  expect((await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } })).ok()).toBe(
-    true,
-  );
+  expect(
+    (await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } })).ok(),
+  ).toBe(true);
   const many = Array.from(
     { length: 75 },
     (_, n) => `:i${String(n).padStart(3, '0')} a :K ; :p :o .`,

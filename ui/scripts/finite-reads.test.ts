@@ -12,7 +12,7 @@ function request(
     headers: () => ({
       accept: options.feed === 'fetch' ? 'text/event-stream' : 'application/json',
     }),
-    url: () => 'http://localhost/$/ontology/example/' + path + '?at=pinned',
+    url: () => 'http://localhost/api/v1/datasets/example/ontology/' + path + '?at=pinned',
     method: () => 'GET',
     postData: () => null,
     failure: () => (options.failed ? { errorText: 'net::ERR_ABORTED' } : null),

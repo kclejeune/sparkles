@@ -80,9 +80,9 @@ async function serve(page: Page, lag: number) {
       .fulfill({ status: 499, json: { error: 'the query was cancelled', code: 'cancelled' } })
       .catch(() => {});
   });
-  await page.route('**/$/running/**', async (route) => {
+  await page.route('**/api/v1/server/queries/**', async (route) => {
     const url = new URL(route.request().url());
-    expect(url.pathname).toBe(`/$/running/${seen.id}`);
+    expect(url.pathname).toBe(`/api/v1/server/queries/${seen.id}`);
     if (route.request().method() === 'DELETE') {
       seen.cancelled = url.searchParams.get('registration') ?? '';
       end();
@@ -144,7 +144,9 @@ test('Stop waits for last counts that come after the response has failed', async
 
 test('Stop and explain sends the plan with its counts to the explanation', async ({ page }) => {
   const { live } = await start(page);
-  const sent = page.waitForRequest((r) => new URL(r.url()).pathname === '/uni/sparql/explain');
+  const sent = page.waitForRequest(
+    (r) => new URL(r.url()).pathname === '/api/v1/datasets/uni/ai/query-explanations',
+  );
   await live.getByRole('button', { name: 'Stop and explain' }).click();
   const body = (await sent).postDataJSON();
   expect(body).toMatchObject({ profile: 'given', query: QUERY });
@@ -167,14 +169,14 @@ test('A18: the pattern shows the live counts of the running query', async ({ pag
 
 test('the server page lists running queries and opens the live plan of one', async ({ page }) => {
   let running = true;
-  await page.route('**/$/running**', (route) => {
+  await page.route('**/api/v1/server/queries**', (route) => {
     const url = new URL(route.request().url());
     if (route.request().method() === 'DELETE') {
       expect(url.searchParams.get('registration')).toBe('r2');
       running = false;
       return route.fulfill({ status: 202, json: {} });
     }
-    if (url.pathname === '/$/running')
+    if (url.pathname === '/api/v1/server/queries')
       return route.fulfill({
         json: running
           ? [
@@ -190,7 +192,7 @@ test('the server page lists running queries and opens the live plan of one', asy
             ]
           : [],
       });
-    expect(url.pathname).toBe('/$/running/slow');
+    expect(url.pathname).toBe('/api/v1/server/queries/slow');
     expect(url.searchParams.get('registration')).toBe('r2');
     return sse(
       route,

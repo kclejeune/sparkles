@@ -43,37 +43,96 @@ export function exploreQuery(target: string, iri: string): URLSearchParams {
   return new URLSearchParams({ ds: name, iri, ...(branch === MAIN ? {} : { branch }) });
 }
 
-/** Admin routes that take `branch=`; the server refuses a branch on the others. */
-const BRANCH_ROUTES = new Set([
-  'commits',
-  'snapshots',
-  'history',
-  'compaction',
-  'compact',
-  'stats',
-  'schema',
-  'graph',
-  'reason',
-  'validation',
-  'prefixes',
-  'describe',
-  'text',
-  'geo',
-  'vector',
-  'vector-projections',
-  'rdfs',
-  'cache',
+/** Native `/api/v1/datasets/{ds}/...` first segments that accept `?branch=`. */
+const V1_BRANCH_ROUTES = new Set([
+  'archive',
   'backups',
+  'cache',
+  'change-feed',
+  'changes',
+  'claims',
+  'clone',
+  'commits',
+  'compact',
+  'cypher',
+  'data',
+  'diff',
+  'dumps',
   'forms',
-  'ontology',
+  'graph',
   'graphql',
+  'indexes',
+  'live',
+  'ontology',
+  'patch',
+  'prefixes',
+  'reasoning',
+  'schema',
+  'search',
+  'snapshots',
+  'sparql',
+  'stats',
+  'temporal',
+  'tiering',
+  'update',
+  'upload',
+  'validation',
 ]);
+
+/** Dataset settings kinds under `/api/v1/datasets/{ds}/settings/{kind}` that accept `?branch=`. */
+const V1_BRANCH_SETTINGS_KINDS = new Set([
+  'compaction',
+  'describe',
+  'index',
+  'ontology-auto',
+  'prefixes',
+  'rdfs',
+  'reason-auto',
+  'reason-query',
+  'retention',
+  'validation',
+]);
+
+/** Memory sub-routes under `/api/v1/datasets/{ds}/memory/{op}` that accept `?branch=`. */
+const V1_BRANCH_MEMORY_ROUTES = new Set([
+  'brief',
+  'episode',
+  'facts',
+  'link',
+  'recall',
+  'sources',
+  'template',
+  'timeline',
+]);
+
+function v1TakesBranch(segs: string[]): boolean {
+  const route = segs[5];
+  const sub = segs[6];
+  const sub2 = segs[7];
+  if (!route) return false;
+  if (V1_BRANCH_ROUTES.has(route)) return true;
+  if (route === 'algorithms') return sub === 'runs' || sub === 'export';
+  if (route === 'ai')
+    return (
+      (sub === 'asks' && !sub2) ||
+      sub === 'query-explanations' ||
+      (sub === 'graphrag' && sub2 === 'memberships')
+    );
+  if (route === 'evidence') return sub === 'identities' || sub === 'projections';
+  if (route === 'mappings') return sub2 === 'run';
+  if (route === 'memory') return !!sub && V1_BRANCH_MEMORY_ROUTES.has(sub);
+  if (route === 'stored-queries') return sub2 === 'run';
+  if (route === 'settings') return !!sub && V1_BRANCH_SETTINGS_KINDS.has(sub);
+  if (route === 'catalog')
+    return segs[segs.length - 1] === 'propose' && segs[segs.length - 2] === 'lock';
+  return false;
+}
 
 /**
  * The request path for a path whose dataset is a target `name@branch` (as built with
- * `encodeURIComponent`, so `name%40branch`). A dataset route keeps the path form
- * `/{ds}@{branch}/…`. An admin route that takes a branch, `/$/{route}/{ds}@{branch}…`,
- * becomes `/$/{route}/{ds}…?branch=…`. Every other path is returned unchanged, so a route
+ * `encodeURIComponent`, so `name%40branch`). A protocol route keeps the path form
+ * `/{ds}@{branch}/…`. A native route that takes a branch, `/api/v1/datasets/{ds}@{branch}/…`,
+ * becomes `/api/v1/datasets/{ds}/…?branch=…`. Every other path is returned unchanged, so a route
  * that has no branches answers for the dataset `name@branch`, which does not exist.
  */
 export function branchPath(path: string): string {
@@ -81,25 +140,17 @@ export function branchPath(path: string): string {
   const pathname = q < 0 ? path : path.slice(0, q);
   const query = q < 0 ? '' : path.slice(q + 1);
   const segs = pathname.split('/');
-  if (segs[1] !== '$') {
+  if (segs[1] !== 'api' || segs[2] !== 'v1' || segs[3] !== 'datasets') {
     if (!segs[1] || !/%40/i.test(segs[1])) return path;
     segs[1] = segs[1].replace(/%40/gi, '@');
     return segs.join('/') + (q < 0 ? '' : `?${query}`);
   }
-  const route = segs[2];
-  // `/$/cache/clear/{ds}`; `/$/datasets/{ds}/clone` copies a branch
-  const at = route === 'cache' ? 4 : 3;
-  // an algorithm run reads a branch, but the projections are main's
-  const takes =
-    BRANCH_ROUTES.has(route) ||
-    (route === 'datasets' && segs[4] === 'clone') ||
-    (route === 'algo' && segs[4] === 'run');
-  const seg = segs[at];
-  if (!takes || !seg) return path;
-  const i = seg.replace(/%40/gi, '@').indexOf('@');
-  if (i < 0) return path;
+  const seg = segs[4];
+  if (!v1TakesBranch(segs) || !seg) return path;
   const plain = seg.replace(/%40/gi, '@');
-  segs[at] = plain.slice(0, i);
+  const i = plain.indexOf('@');
+  if (i < 0) return path;
+  segs[4] = plain.slice(0, i);
   const branch = decodeURIComponent(plain.slice(i + 1));
   const rest = segs.join('/');
   if (!branch || branch === MAIN) return rest + (q < 0 ? '' : `?${query}`);

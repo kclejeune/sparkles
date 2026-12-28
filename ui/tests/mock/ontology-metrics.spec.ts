@@ -4,7 +4,7 @@ test('metrics read on demand and display scoped counts, the bound and bounded pr
   page,
 }) => {
   let reads = 0;
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('metrics') !== 'true') return route.fallback();
     reads++;
@@ -67,7 +67,7 @@ test('leaving the Header clears a pending report before it can repaint', async (
   const held = new Promise<void>((resolve) => (release = resolve));
   let received!: () => void;
   const started = new Promise<void>((resolve) => (received = resolve));
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('metrics') !== 'true') return route.fallback();
     received();

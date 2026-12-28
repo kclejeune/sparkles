@@ -106,7 +106,7 @@ export type InboxCommunities = {
 };
 
 export const inbox = (ds: string, signal?: AbortSignal) =>
-  json<Inbox>(`/$/memory/${enc(ds)}/inbox`, { signal, cache: 'no-store' });
+  json<Inbox>(`/api/v1/datasets/${enc(ds)}/memory/inbox`, { signal, cache: 'no-store' });
 
 export type ReviewEntity = {
   iri: string;
@@ -150,7 +150,7 @@ export type BranchReview = {
 };
 
 export const branchReview = (ds: string, branch: string, signal?: AbortSignal) =>
-  json<BranchReview>(`/$/memory/${enc(ds)}/review/${enc(branch)}`, {
+  json<BranchReview>(`/api/v1/datasets/${enc(ds)}/memory/review/${enc(branch)}`, {
     signal,
     cache: 'no-store',
   });
@@ -170,7 +170,7 @@ export const promote = (
   opts: { target?: string; branch?: string; message?: string } = {},
 ) =>
   json<PromoteResult>(
-    `/$/memory/${enc(ds)}/promote`,
+    `/api/v1/datasets/${enc(ds)}/memory/promote`,
     send('POST', { facts: facts.map(factRef), ...opts }),
   );
 
@@ -187,7 +187,7 @@ export const reject = (
   opts: { branch?: string; reason?: string } = {},
 ) =>
   json<RejectResult>(
-    `/$/memory/${enc(ds)}/reject`,
+    `/api/v1/datasets/${enc(ds)}/memory/reject`,
     send('POST', { facts: facts.map(factRef), ...opts }),
   );
 
@@ -202,12 +202,15 @@ export type WriteResult = {
 
 /** **Use existing**: `from` becomes `to` on the branch. IRIs without angle brackets. */
 export const relink = (ds: string, branch: string, from: string, to: string) =>
-  json<WriteResult>(`/$/memory/${enc(ds)}/relink`, send('POST', { branch, from, to }));
+  json<WriteResult>(
+    `/api/v1/datasets/${enc(ds)}/memory/relink`,
+    send('POST', { branch, from, to }),
+  );
 
 /** **Edit value**: the fact with a new object. */
 export const editFact = (ds: string, fact: FactRef, o: string, branch?: string) =>
   json<WriteResult>(
-    `/$/memory/${enc(ds)}/edit`,
+    `/api/v1/datasets/${enc(ds)}/memory/edit`,
     send('POST', { fact: factRef(fact), o, ...(branch ? { branch } : {}) }),
   );
 
@@ -230,16 +233,24 @@ export type IngestProfiles = {
 };
 
 export const ingestProfiles = (ds: string, signal?: AbortSignal) =>
-  json<IngestProfiles>(`/$/ingest/${enc(ds)}/profiles`, { signal, cache: 'no-store' });
+  json<IngestProfiles>(`/api/v1/datasets/${enc(ds)}/ai/ingestions/profiles`, {
+    signal,
+    cache: 'no-store',
+  });
 
 export const putKeepText = (ds: string, keepText: boolean) =>
-  json<unknown>(`/$/settings/${enc(ds)}/ingest`, send('PATCH', { keepText }));
+  json<unknown>(`/api/v1/datasets/${enc(ds)}/settings/ingest`, send('PATCH', { keepText }));
 
 export const putProfile = (ds: string, name: string, p: IngestProfile) =>
-  json<IngestProfile>(`/$/ingest/${enc(ds)}/profiles/${enc(name)}`, send('PUT', p));
+  json<IngestProfile>(
+    `/api/v1/datasets/${enc(ds)}/ai/ingestions/profiles/${enc(name)}`,
+    send('PUT', p),
+  );
 
 export async function deleteProfile(ds: string, name: string): Promise<void> {
-  await request(`/$/ingest/${enc(ds)}/profiles/${enc(name)}`, { method: 'DELETE' });
+  await request(`/api/v1/datasets/${enc(ds)}/ai/ingestions/profiles/${enc(name)}`, {
+    method: 'DELETE',
+  });
 }
 
 export type IngestSettings = {
@@ -250,7 +261,7 @@ export type IngestSettings = {
 };
 
 export const putIngestSettings = (ds: string, s: IngestSettings) =>
-  json<unknown>(`/$/settings/${enc(ds)}/ingest`, send('PATCH', s));
+  json<unknown>(`/api/v1/datasets/${enc(ds)}/settings/ingest`, send('PATCH', s));
 
 // --- ingestion tasks (C18 Phase 4) ------------------------------------------------------
 
@@ -417,25 +428,35 @@ export function startIngest(ds: string, file: File, opts: IngestOptions = {}) {
     if (v !== undefined && v !== '') form.append(k, String(v));
   }
   form.append('file', file, file.name);
-  return json<IngestTask>(`/$/ingest/${enc(ds)}`, { method: 'POST', body: form });
+  return json<IngestTask>(`/api/v1/datasets/${enc(ds)}/ai/ingestions`, {
+    method: 'POST',
+    body: form,
+  });
 }
 
 export const ingestTasks = (ds: string, signal?: AbortSignal) =>
-  json<IngestTaskList>(`/$/ingest/${enc(ds)}`, { signal, cache: 'no-store' });
+  json<IngestTaskList>(`/api/v1/datasets/${enc(ds)}/ai/ingestions`, { signal, cache: 'no-store' });
 
-/** `GET /$/ingest/{ds}/{task}`, held up to `wait` seconds while the task runs. */
+/** `GET /api/v1/datasets/{ds}/ai/ingestions/{task}`, held up to `wait` seconds while the task runs. */
 export const ingestTask = (ds: string, id: string, wait = 0, signal?: AbortSignal) =>
-  json<IngestTask>(`/$/ingest/${enc(ds)}/${enc(id)}${wait ? `?wait=${wait}` : ''}`, {
-    signal,
-    cache: 'no-store',
-  });
+  json<IngestTask>(
+    `/api/v1/datasets/${enc(ds)}/ai/ingestions/${enc(id)}${wait ? `?wait=${wait}` : ''}`,
+    {
+      signal,
+      cache: 'no-store',
+    },
+  );
 
 export const confirmIngest = (ds: string, id: string) =>
-  json<IngestTask>(`/$/ingest/${enc(ds)}/${enc(id)}/confirm`, { method: 'POST' });
+  json<IngestTask>(`/api/v1/datasets/${enc(ds)}/ai/ingestions/${enc(id)}/confirm`, {
+    method: 'POST',
+  });
 
 export const approveIngest = (ds: string, id: string) =>
-  json<IngestTask>(`/$/ingest/${enc(ds)}/${enc(id)}/approve`, { method: 'POST' });
+  json<IngestTask>(`/api/v1/datasets/${enc(ds)}/ai/ingestions/${enc(id)}/approve`, {
+    method: 'POST',
+  });
 
 export async function cancelIngest(ds: string, id: string): Promise<void> {
-  await request(`/$/ingest/${enc(ds)}/${enc(id)}`, { method: 'DELETE' });
+  await request(`/api/v1/datasets/${enc(ds)}/ai/ingestions/${enc(id)}`, { method: 'DELETE' });
 }

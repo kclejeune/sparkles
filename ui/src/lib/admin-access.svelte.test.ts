@@ -55,7 +55,7 @@ function checkPages(allowed: boolean) {
 function pendingCaller() {
   const reply = Promise.withResolvers<Response>();
   const fetch = vi.fn(async (path: string) => {
-    if (path === '/$/whoami') return reply.promise;
+    if (path === '/api/v1/auth/me') return reply.promise;
     return Response.json({});
   });
   vi.stubGlobal('fetch', fetch);
@@ -75,7 +75,10 @@ it('keeps admin reads off the page until the current caller is confirmed', async
   reply.resolve(Response.json({ ...admin, server: [] }));
   await checking;
   checkPages(false);
-  expect(fetch.mock.calls.map(([path]) => path).sort()).toEqual(['/$/auth/config', '/$/whoami']);
+  expect(fetch.mock.calls.map(([path]) => path).sort()).toEqual([
+    '/api/v1/auth/config',
+    '/api/v1/auth/me',
+  ]);
 });
 
 it('does not fetch policies after a cached ensure while whoami is pending', async () => {
@@ -88,7 +91,7 @@ it('does not fetch policies after a cached ensure while whoami is pending', asyn
   expect(render(Backups).body).not.toContain('id="panel-policies"');
   const stop = vi.mocked(onMount).mock.calls[0][0]();
   await vi.waitFor(() => expect(repositories).toHaveBeenCalled());
-  expect(fetch.mock.calls.map(([path]) => path)).not.toContain('/$/backup-policies');
+  expect(fetch.mock.calls.map(([path]) => path)).not.toContain('/api/v1/server/backups/policies');
   if (typeof stop === 'function') stop();
   reply.resolve(Response.json(admin));
   await checking;
@@ -99,13 +102,13 @@ it('does not fetch policies after a cached ensure while whoami is pending', asyn
 for (const { name, path, firstPage, start } of [
   {
     name: 'policy runs',
-    path: '/$/backup-policies',
+    path: '/api/v1/server/backups/policies',
     firstPage: { policies: [{ name: 'nightly' }] },
     start: (read: backups.AdminRead) => backups.allPolicyRuns(read),
   },
   {
     name: 'the next repository page',
-    path: '/$/repositories/local/backups',
+    path: '/api/v1/server/backups/repositories/local/backups',
     firstPage: { backups: [], next: 'older' },
     start: (read: backups.AdminRead) => backups.allRepositoryBackups('local', read),
   },
@@ -143,7 +146,7 @@ for (const { name, path, firstPage, start } of [
       }
       const reads = fetch.mock.calls
         .map(([url]) => url)
-        .filter((url) => !['/$/whoami', '/$/auth/config'].includes(url));
+        .filter((url) => !['/api/v1/auth/me', '/api/v1/auth/config'].includes(url));
       expect(reads).toEqual([path]);
     },
   );

@@ -5,7 +5,7 @@
   import LiveQuery from './LiveQuery.svelte';
   import { fmtBytes } from '$lib/format';
   let { name, canEdit, head }: { name: string; canEdit: boolean; head?: number } = $props();
-  const root = $derived('/$/views/' + encodeURIComponent(name));
+  const root = $derived('/api/v1/datasets/' + encodeURIComponent(name) + '/views');
   let views = $state<View[]>([]),
     detail = $state<View>(),
     message = $state(''),

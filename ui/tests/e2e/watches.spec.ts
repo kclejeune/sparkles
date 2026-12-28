@@ -25,19 +25,19 @@ uni:Course a owl:Class ; rdfs:label "Course"@en .
 `;
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const loaded = await request.post(`/${DS}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
     data: TURTLE,
   });
   expect(loaded.ok(), await loaded.text()).toBe(true);
-  const b = await request.post(`/$/branches/${DS}`, { data: { name: BRANCH } });
+  const b = await request.post(`/api/v1/datasets/${DS}/branches`, { data: { name: BRANCH } });
   expect(b.ok(), await b.text()).toBe(true);
 });
 
 open.afterAll(async ({ request }) => {
-  await request.delete(`/$/datasets/${DS}`);
+  await request.delete(`/api/v1/datasets/${DS}`);
 });
 
 open(
@@ -81,7 +81,7 @@ open(
     await expect
       .poll(
         async () => {
-          const l = await (await request.get(`/$/watches?dataset=${DS}`)).json();
+          const l = await (await request.get(`/api/v1/server/watches?dataset=${DS}`)).json();
           return l.watches[0]?.unread;
         },
         { timeout: 30_000 },

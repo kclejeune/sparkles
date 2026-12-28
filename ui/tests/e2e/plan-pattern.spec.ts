@@ -64,7 +64,7 @@ open(
     // a hundred and twenty ex:follows triples and no loop: the planner expects a tenth of
     // them for ?a ex:follows ?a, and none match
     const ds = 'plan-pattern-e2e';
-    const made = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
+    const made = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } });
     expect(made.ok() || made.status() === 409, await made.text()).toBe(true);
     const triples = Array.from(
       { length: 120 },
@@ -91,7 +91,7 @@ open(
 anonymous(
   'A17: a reader whose view hides estimates sees actual rows only, without marks',
   async ({ page }) => {
-    const login = await page.request.post('/$/auth/login', {
+    const login = await page.request.post('/api/v1/auth/login', {
       data: { user: READER, password: PASSWORD },
     });
     expect(login.ok()).toBe(true);

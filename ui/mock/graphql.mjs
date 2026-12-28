@@ -509,16 +509,23 @@ function normal(c) {
 
 export async function handleGraphql(req, res, url, seg, ctx) {
   const { datasets, send, fail, readBody } = ctx;
-  const admin = seg[0] === '$' && seg[1] === 'graphql';
-  if (!admin && seg[1] !== 'graphql') return false;
-  const name = admin ? seg[2] : seg[0];
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    !seg[3] ||
+    seg[4] !== 'graphql'
+  )
+    return false;
+  const name = seg[3];
   const ds = datasets.get(name);
   if (!ds) return (fail(res, 404, `no such dataset: /${name}`), true);
   const state = stateOf(ds);
   const current = state.versions[0];
-  if (admin) return (await configuration(req, res, url, seg[3], ds, state, ctx), true);
+  if (seg[5] === 'config')
+    return (await configuration(req, res, url, seg[6], ds, state, ctx), true);
   const none = `no GraphQL schema is installed for /${name}`;
-  if (seg[2] === 'schema') {
+  if (seg[5] === 'schema') {
     if (!current) return (fail(res, 404, none), true);
     send(
       res,

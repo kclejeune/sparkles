@@ -7,14 +7,16 @@ const badges = '[data-coedit-presence]';
 const status = '[data-coedit-status]';
 
 async function branchReader(page: Page, branch: string, mainWrite = false) {
-  expect((await page.request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await page.request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
   let session = 'original';
   await page.clock.install();
   await holdStreams(page);
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -44,7 +46,7 @@ async function branchReader(page: Page, branch: string, mainWrite = false) {
     });
     if (graph) params.set('graph', graph);
     const head = page.waitForResponse(
-      (r) => r.url().includes('/$/ontology/uni?') && r.url().includes('view=head'),
+      (r) => r.url().includes('/api/v1/datasets/uni/ontology?') && r.url().includes('view=head'),
     );
     await page.goto('/ui/workbench/ontology?' + params);
     expect((await head).status()).toBe(200);
@@ -65,7 +67,7 @@ for (const code of [403, 404]) {
     page,
   }) => {
     const r = await branchReader(page, 'masked-' + code);
-    await page.route('**/$/ontology/uni?*view=head*', async (route) => {
+    await page.route('**/api/v1/datasets/uni/ontology?*view=head*', async (route) => {
       const response = await route.fetch();
       const head = await response.json();
       await route.fulfill({

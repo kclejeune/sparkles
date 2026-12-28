@@ -47,7 +47,7 @@ async function count(request: APIRequestContext, q: string): Promise<number> {
 }
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: NAME, dbType: 'mem' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: NAME, dbType: 'mem' } });
   expect(r.ok() || r.status() === 409, await r.text()).toBe(true);
   const u = await request.post(`/${NAME}/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
@@ -59,7 +59,7 @@ open.beforeAll(async ({ request }) => {
 open(
   'A3. the age bins sum to the people with an age, and missing counts the rest',
   async ({ request }) => {
-    const r = await request.post(`/$/graph/${NAME}/facets`, {
+    const r = await request.post(`/api/v1/datasets/${NAME}/graph/facets`, {
       data: {
         within: { class: `${EX}Person` },
         facets: [{ property: `${EX}age` }, { property: `${EX}country` }],

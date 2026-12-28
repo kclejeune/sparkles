@@ -80,8 +80,8 @@ class ExploreServer extends WorkspaceServer {
   read(url: URL, text: string, signal: AbortSignal | null) {
     const hold = (kind: Kind, make: (marker: string) => unknown) => {
       const marker = 'proof' + this.readsOfPage.length + 'end';
-      const target = url.pathname.startsWith('/$/schema/')
-        ? url.pathname.split('/')[3] +
+      const target = url.pathname.endsWith('/schema')
+        ? url.pathname.split('/')[4] +
           (url.searchParams.has('branch') ? '@' + url.searchParams.get('branch') : '')
         : url.pathname.split('/')[1];
       return new Promise<Response>((resolve) => {
@@ -100,8 +100,8 @@ class ExploreServer extends WorkspaceServer {
         else this.heldPage.push(item);
       });
     };
-    if (url.pathname.startsWith('/$/schema/')) return hold('schema', schema);
-    if (url.pathname.startsWith('/$/text/'))
+    if (url.pathname.endsWith('/schema')) return hold('schema', schema);
+    if (url.pathname.endsWith('/indexes/text'))
       return Promise.resolve(reply({ enabled: true, state: 'ready', config: { predicates: [] } }));
     if (!url.pathname.endsWith('/sparql')) return;
     if (text.startsWith('SELECT ?p ?o WHERE'))
@@ -178,30 +178,30 @@ test('a replaced focus cancels both reads and cannot restart details when its ed
   }
 });
 
-test.each(['/$/vector-projections/wiki', '/$/forms/wiki?focus=urn%3Aroot'])(
-  'a retired %s lookup cannot interrupt a new branch with a late 401',
-  async (path) => {
-    const server = new ExploreServer();
-    const old = server.holdNext(path);
-    const { close } = await open('', undefined, server);
-    try {
-      expect(old.signal?.aborted).toBe(false);
-      navigate('wiki', 'dev');
-      await server.settle();
-      const next = server.find('detail');
-      expect(next.target).toBe('wiki@dev');
-      old.response.resolve(reply({ error: 'refused' }, 401));
-      await server.settle();
-      expect(old.signal?.aborted).toBe(true);
-      expect(server.heldReads).toHaveLength(0);
-      expect(next.signal?.aborted).toBe(false);
-      await server.answerOne(next);
-      expect(body()).toContain(next.marker);
-    } finally {
-      await close();
-    }
-  },
-);
+test.each([
+  '/api/v1/datasets/wiki/indexes/vector-projections',
+  '/api/v1/datasets/wiki/forms?focus=urn%3Aroot',
+])('a retired %s lookup cannot interrupt a new branch with a late 401', async (path) => {
+  const server = new ExploreServer();
+  const old = server.holdNext(path);
+  const { close } = await open('', undefined, server);
+  try {
+    expect(old.signal?.aborted).toBe(false);
+    navigate('wiki', 'dev');
+    await server.settle();
+    const next = server.find('detail');
+    expect(next.target).toBe('wiki@dev');
+    old.response.resolve(reply({ error: 'refused' }, 401));
+    await server.settle();
+    expect(old.signal?.aborted).toBe(true);
+    expect(server.heldReads).toHaveLength(0);
+    expect(next.signal?.aborted).toBe(false);
+    await server.answerOne(next);
+    expect(body()).toContain(next.marker);
+  } finally {
+    await close();
+  }
+});
 
 test('a superseded schema 401 cannot interrupt the new dataset', async () => {
   const { server, close } = await open('schema');
@@ -250,7 +250,7 @@ test('a branch switch retires the selected class form before the new schema arri
   try {
     const first = server.find('schema');
     await server.answerOne(first);
-    const old = server.holdNext('/$/forms/wiki?class=urn%3A' + first.marker);
+    const old = server.holdNext('/api/v1/datasets/wiki/forms?class=urn%3A' + first.marker);
     document.querySelector<HTMLButtonElement>('.tree .label')!.click();
     await server.settle();
     expect(old.signal?.aborted).toBe(false);
@@ -265,7 +265,9 @@ test('a branch switch retires the selected class form before the new schema arri
     expect(next.signal?.aborted).toBe(false);
     await server.answerOne(next);
     expect(body()).toContain(next.marker);
-    const form = server.holdNext('/$/forms/wiki?class=urn%3A' + next.marker + '&branch=dev');
+    const form = server.holdNext(
+      '/api/v1/datasets/wiki/forms?class=urn%3A' + next.marker + '&branch=dev',
+    );
     document.querySelector<HTMLButtonElement>('.tree .label')!.click();
     await server.settle();
     expect(form.signal?.aborted).toBe(false);

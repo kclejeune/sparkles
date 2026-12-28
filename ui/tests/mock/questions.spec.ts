@@ -124,7 +124,7 @@ test('Save as example proposes the team parameter (A5)', async ({ page }) => {
   await expect(page.getByText(/Saved who-is-on-the-payments-team \(version 1\)/)).toBeVisible();
 
   const stored = await (
-    await page.request.get('/$/queries/org/who-is-on-the-payments-team')
+    await page.request.get('/api/v1/datasets/org/stored-queries/who-is-on-the-payments-team')
   ).json();
   expect(stored.questions).toEqual(['Who is on the payments team?']);
   expect(stored.description).toBe('Finds the members of the payments team.');
@@ -145,7 +145,9 @@ test('an unticked proposal keeps its constant', async ({ page }) => {
   await dialog.getByLabel('Proposed parameters').getByRole('checkbox', { name: '?team' }).uncheck();
   await dialog.getByRole('button', { name: 'Save' }).click();
   await expect(page.getByText(/Saved who-is-in-payments-fixed/)).toBeVisible();
-  const stored = await (await page.request.get('/$/queries/org/who-is-in-payments-fixed')).json();
+  const stored = await (
+    await page.request.get('/api/v1/datasets/org/stored-queries/who-is-in-payments-fixed')
+  ).json();
   expect(stored.parameters).toBeUndefined();
   expect(stored.query).toContain('ex:memberOf res:payments');
 });
@@ -160,16 +162,16 @@ test('Suggest as example, then an admin promotes or dismisses (A6)', async ({ pa
   // ana does not see the list, and the server refuses it to her
   await page.getByRole('button', { name: 'Library' }).click();
   await expect(page.getByRole('group', { name: 'Suggestions' })).toHaveCount(0);
-  expect((await page.request.get('/$/queries/org/suggestions')).status()).toBe(403);
+  expect((await page.request.get('/api/v1/datasets/org/query-suggestions')).status()).toBe(403);
   await page.keyboard.press('Escape');
 
   // a second suggestion, to dismiss
-  const second = await page.request.post('/$/queries/org/suggestions', {
+  const second = await page.request.post('/api/v1/datasets/org/query-suggestions', {
     data: { question: 'Which teams exist?', query: `${PREFIXES}SELECT ?t { ?t a ex:Team }` },
   });
   expect(second.status()).toBe(201);
   // an update is never a suggestion
-  const update = await page.request.post('/$/queries/org/suggestions', {
+  const update = await page.request.post('/api/v1/datasets/org/query-suggestions', {
     data: { question: 'x', query: 'INSERT DATA { <urn:a> <urn:b> <urn:c> }' },
   });
   expect((await update.json()).code).toBe('not-a-query');
@@ -192,9 +194,11 @@ test('Suggest as example, then an admin promotes or dismisses (A6)', async ({ pa
   ).toBeChecked();
   await dialog.getByRole('button', { name: 'Save' }).click();
   await expect(page.getByText(/Saved who-works-in-payments \(version 1\)/)).toBeVisible();
-  const stored = await (await page.request.get('/$/queries/org/who-works-in-payments')).json();
+  const stored = await (
+    await page.request.get('/api/v1/datasets/org/stored-queries/who-works-in-payments')
+  ).json();
   expect(stored.questions).toEqual(['Who works in payments?']);
-  const left = await (await page.request.get('/$/queries/org/suggestions')).json();
+  const left = await (await page.request.get('/api/v1/datasets/org/query-suggestions')).json();
   expect(left.suggestions).toEqual([]);
 });
 

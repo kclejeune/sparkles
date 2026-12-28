@@ -24,9 +24,9 @@ const peer = { sessionId: 'peer', displayName: 'Other Reader', mode: 'viewing' }
 
 async function room(page: Page, branch: string, refresh?: object, initial: object = reader) {
   if (branch)
-    expect((await page.request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(
-      true,
-    );
+    expect(
+      (await page.request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+    ).toBe(true);
   const joins: { sessionId: string; mode: string }[] = [];
   const streams: string[] = [];
   const leaves: string[] = [];
@@ -35,16 +35,16 @@ async function room(page: Page, branch: string, refresh?: object, initial: objec
   let signedOut = false;
   await page.clock.install();
   await holdStreams(page);
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', async (route) => {
+  await page.route('**/api/v1/auth/me', async (route) => {
     if (++reads === 1) return route.fulfill({ json: initial });
     if (signedOut) return route.fulfill({ json: anonymous });
     await release.promise;
     return route.fulfill({ json: refresh ?? reader });
   });
-  await page.route('**/$/auth/logout', (route) => {
+  await page.route('**/api/v1/auth/logout', (route) => {
     signedOut = true;
     return route.fulfill({ json: { redirect: null } });
   });
@@ -89,7 +89,7 @@ test('a reader limited to a named branch joins its room in viewing mode', async 
 for (const branch of ['', 'denied']) {
   test(`no room without read access on ${branch || 'main'}`, async ({ page }) => {
     if (branch) {
-      await page.route('**/$/ontology/uni?*view=head*', (route) =>
+      await page.route('**/api/v1/datasets/uni/ontology?*view=head*', (route) =>
         route.fulfill({ status: 404, json: { error: 'Branch is hidden' } }),
       );
     }
@@ -150,7 +150,7 @@ test('a replacement session cannot reuse a successful branch read', async ({ pag
   const r = await room(page, 'room-replacement', { ...reader, csrfToken: 'replacement' });
   try {
     await expect.poll(r.reads).toBe(2);
-    await page.route('**/$/ontology/uni?*view=head*', (route) =>
+    await page.route('**/api/v1/datasets/uni/ontology?*view=head*', (route) =>
       route.fulfill({ status: 403, json: { error: 'No longer readable' } }),
     );
     r.release();

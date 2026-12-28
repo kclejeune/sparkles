@@ -486,7 +486,7 @@ function buildBody(
   return body;
 }
 
-/** `POST /$/ontology/{ds}/patterns/preview`: preview generated axioms and row diagnostics. */
+/** `POST /api/v1/datasets/{ds}/ontology/patterns/preview`: preview generated axioms and row diagnostics. */
 export async function previewPatterns(
   target: string,
   sel: Selection,
@@ -496,17 +496,20 @@ export async function previewPatterns(
   const params = new URLSearchParams();
   if (opts.at) params.set('at', opts.at);
   const qs = params.toString();
-  const res = await request(`/$/ontology/${enc(target)}/patterns/preview${qs ? `?${qs}` : ''}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(buildBody(sel, req)),
-    signal: opts.signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${enc(target)}/ontology/patterns/preview${qs ? `?${qs}` : ''}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(buildBody(sel, req)),
+      signal: opts.signal,
+    },
+  );
   const data = (await res.json()) as Omit<PatternPreviewResponse, 'etag'>;
   return { ...data, etag: res.headers.get('etag') };
 }
 
-/** `POST /$/ontology/{ds}/patterns/apply?dryRun=true&changes=50`: server dry-run triple diff parity. */
+/** `POST /api/v1/datasets/{ds}/ontology/patterns/apply?dryRun=true&changes=50`: server dry-run triple diff parity. */
 export async function dryRunPatterns(
   target: string,
   sel: Selection,
@@ -520,7 +523,7 @@ export async function dryRunPatterns(
   if (opts.etag) headers['If-Match'] = opts.etag;
   const changes = opts.changes ?? 50;
   const res = await request(
-    `/$/ontology/${enc(target)}/patterns/apply?dryRun=true&changes=${changes}`,
+    `/api/v1/datasets/${enc(target)}/ontology/patterns/apply?dryRun=true&changes=${changes}`,
     {
       method: 'POST',
       headers,
@@ -531,7 +534,7 @@ export async function dryRunPatterns(
   return (await res.json()) as WritePreview;
 }
 
-/** `POST /$/ontology/{ds}/patterns/apply?receipt=true`: commit all generated axioms atomically. */
+/** `POST /api/v1/datasets/{ds}/ontology/patterns/apply?receipt=true`: commit all generated axioms atomically. */
 export async function applyPatterns(
   target: string,
   sel: Selection,
@@ -543,12 +546,15 @@ export async function applyPatterns(
     Accept: 'application/json',
   };
   if (opts.etag) headers['If-Match'] = opts.etag;
-  const res = await request(`/$/ontology/${enc(target)}/patterns/apply?receipt=true`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(buildBody(sel, req)),
-    signal: opts.signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${enc(target)}/ontology/patterns/apply?receipt=true`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(buildBody(sel, req)),
+      signal: opts.signal,
+    },
+  );
   const data = (await res.json()) as PatternApplyResponse & Record<string, unknown>;
   const receipt = receiptOf(data);
   return receipt ? { ...data, receipt } : data;

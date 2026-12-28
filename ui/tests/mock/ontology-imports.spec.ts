@@ -22,7 +22,7 @@ test.describe.configure({ timeout: 90_000 });
 const OWL = 'http://www.w3.org/2002/07/owl#';
 
 async function newBranch(request: APIRequestContext, name: string) {
-  const made = await request.post('/$/branches/uni', { data: { name } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name } });
   expect(made.status()).toBe(201);
 }
 
@@ -86,7 +86,7 @@ test('the closure shows cycles and unresolved imports, and the map resolves an i
       .click();
     await expect(unresolved(page)).toContainText('http://example.org/m/missing');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -132,12 +132,14 @@ test('a catalog loads its file and a fetch loads an import, each one commit', as
     await expect(unresolved(page)).toHaveCount(0);
     await expect(mapTable(page)).toContainText('"mock-1"');
     await expect(mapTable(page).getByRole('button', { name: 'Refresh' })).toBeVisible();
-    const commits = await (await request.get(`/$/commits/uni?branch=${branch}&limit=5`)).json();
+    const commits = await (
+      await request.get(`/api/v1/datasets/uni/commits?branch=${branch}&limit=5`)
+    ).json();
     const messages = commits.commits.map((c: { message?: string }) => c.message ?? '');
     expect(messages[0]).toBe('Fetch the import http://imports.mock/units.ttl');
     expect(messages[1]).toBe('Load the XML catalog catalog-v001.xml');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -150,7 +152,7 @@ test('excluding imported axioms reads the views without the imports', async ({ p
     await expect(closure(page)).toBeVisible();
     const reads: string[] = [];
     page.on('request', (r) => {
-      if (r.url().includes('/$/ontology/uni?')) reads.push(r.url());
+      if (r.url().includes('/api/v1/datasets/uni/ontology?')) reads.push(r.url());
     });
     await page.getByRole('checkbox', { name: 'Imported axioms' }).uncheck();
     await expect(page).toHaveURL(/imports=0/);
@@ -159,7 +161,7 @@ test('excluding imported axioms reads the views without the imports', async ({ p
     await page.getByRole('checkbox', { name: 'Imported axioms' }).check();
     await expect(closure(page)).toBeVisible();
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -198,7 +200,7 @@ test('a catalog folder keeps the paths of the files in its subfolders', async ({
     await expect(unresolved(page)).toHaveCount(0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -224,7 +226,8 @@ test('the switch and a map change read the tree and the frame again', async ({ p
     await expect(page).toHaveURL(/imports=0/);
     const filtered: string[] = [];
     page.on('request', (r) => {
-      if (/\/\$\/ontology\/uni\/(search|hierarchy)\?/.test(r.url())) filtered.push(r.url());
+      if (/\/api\/v1\/datasets\/uni\/ontology\/(search|hierarchy)\?/.test(r.url()))
+        filtered.push(r.url());
     });
     await page.getByRole('searchbox', { name: 'Filter' }).fill('Agent');
     await expect.poll(() => filtered.some((u) => u.includes('/hierarchy?'))).toBe(true);
@@ -240,7 +243,8 @@ test('the switch and a map change read the tree and the frame again', async ({ p
     await expect(page.getByRole('region', { name: 'Imports' })).toBeVisible();
     const reads: string[] = [];
     page.on('request', (r) => {
-      if (/\/\$\/ontology\/uni\/(hierarchy|entity)\?/.test(r.url())) reads.push(r.url());
+      if (/\/api\/v1\/datasets\/uni\/ontology\/(hierarchy|entity)\?/.test(r.url()))
+        reads.push(r.url());
     });
     await page
       .getByRole('textbox', { name: 'Import IRI' })
@@ -279,7 +283,7 @@ test('the switch and a map change read the tree and the frame again', async ({ p
     await expect(agent).toBeVisible();
     await expect.poll(() => reads.some((u) => u.includes('/entity?'))).toBe(true);
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -288,7 +292,9 @@ test('a reader sees the closure and the map without the actions', async ({ page,
   await newBranch(request, branch);
   try {
     await seed(request, branch, 'r');
-    await page.route('**/$/whoami', (route) => route.fulfill({ json: whoami('reader', 'read') }));
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ json: whoami('reader', 'read') }),
+    );
     await page.setViewportSize({ width: 360, height: 760 });
     await openImports(page, branch);
     await expect(unresolved(page)).toContainText('http://example.org/r/missing');
@@ -298,7 +304,7 @@ test('a reader sees the closure and the map without the actions', async ({ page,
     await expect(page.getByRole('button', { name: 'Load catalog' })).toHaveCount(0);
     await expectNoSidewaysScroll(page, 'the imports tab at phone width');
   } finally {
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -311,18 +317,20 @@ test('a protected branch shows no actions and refuses a fetch', async ({ page, r
       branch,
       `INSERT DATA { <http://example.org/uni> <${OWL}imports> <http://imports.mock/units.ttl> }`,
     );
-    const p = await request.patch(`/$/branches/uni/${branch}`, { data: { protected: true } });
+    const p = await request.patch(`/api/v1/datasets/uni/branches/${branch}`, {
+      data: { protected: true },
+    });
     expect(p.ok(), await p.text()).toBe(true);
     await openImports(page, branch);
     await expect(unresolved(page)).toContainText('http://imports.mock/units.ttl');
     await expect(page.getByRole('button', { name: 'Fetch into graph' })).toHaveCount(0);
-    const r = await request.post(`/$/ontology/uni/imports/fetch?branch=${branch}`, {
+    const r = await request.post(`/api/v1/datasets/uni/ontology/imports/fetch?branch=${branch}`, {
       data: { iri: 'http://imports.mock/units.ttl' },
     });
     expect(r.status()).toBe(403);
   } finally {
-    await request.patch(`/$/branches/uni/${branch}`, { data: { protected: false } });
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.patch(`/api/v1/datasets/uni/branches/${branch}`, { data: { protected: false } });
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -342,7 +350,7 @@ test('a full summary of a newer commit whose head fails to read again offers a r
     });
     let bumped = false;
     let fulls = 0;
-    await page.route('**/$/ontology/uni?*', async (route) => {
+    await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
       const head = new URL(route.request().url()).searchParams.get('view') === 'head';
       if (!head) {
         fulls++;
@@ -362,7 +370,7 @@ test('a full summary of a newer commit whose head fails to read again offers a r
     expect(fulls).toBe(1);
   } finally {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });
 
@@ -382,7 +390,7 @@ test('a retried full summary whose head moves on again waits for Count the axiom
     });
     let fulls = 0;
     let failHeads = false;
-    await page.route('**/$/ontology/uni?*', async (route) => {
+    await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
       const head = new URL(route.request().url()).searchParams.get('view') === 'head';
       if (head) {
         if (failHeads) return route.fulfill({ status: 500, body: 'unavailable' });
@@ -412,6 +420,6 @@ test('a retried full summary whose head moves on again waits for Count the axiom
     expect(fulls).toBe(2);
   } finally {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
-    await request.delete(`/$/branches/uni/${branch}?force=true`);
+    await request.delete(`/api/v1/datasets/uni/branches/${branch}?force=true`);
   }
 });

@@ -16,7 +16,9 @@ import { resultsRegion, runQuery, selectDataset, setEditorText } from '../helper
 open.describe.configure({ mode: 'serial' });
 
 async function dataset(request: APIRequestContext, name: string, data: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(r.ok(), await r.text()).toBe(true);
   await update(request, name, `INSERT DATA { ${data} }`);
 }
@@ -99,13 +101,16 @@ open(
   'a merge with conflicts opens the merge page, which resolves and merges',
   async ({ page, request }) => {
     await dataset(request, 'clashy', '<urn:acct:1> <urn:balance> 100');
-    const created = await request.post('/$/branches/clashy', { data: { name: 'clash' } });
+    const created = await request.post('/api/v1/datasets/clashy/branches', {
+      data: { name: 'clash' },
+    });
     expect(created.status(), await created.text()).toBe(201);
     const change = (to: number) =>
       `DELETE DATA { <urn:acct:1> <urn:balance> 100 } ; INSERT DATA { <urn:acct:1> <urn:balance> ${to} }`;
     await update(request, 'clashy@clash', change(150));
     await update(request, 'clashy', change(90));
-    const head = async () => (await (await request.get('/$/branches/clashy/main')).json()).head;
+    const head = async () =>
+      (await (await request.get('/api/v1/datasets/clashy/branches/main')).json()).head;
     const before = await head();
 
     await page.goto('/ui/datasets/clashy');
@@ -147,10 +152,14 @@ open(
   async ({ page, request }) => {
     expect(
       (
-        await request.post('/$/datasets', { data: { dbName: 'branchy-memory', dbType: 'mem' } })
+        await request.post('/api/v1/datasets', {
+          data: { dbName: 'branchy-memory', dbType: 'mem' },
+        })
       ).ok(),
     ).toBe(true);
-    const made = await request.post('/$/branches/branchy-memory', { data: { name: 'draft' } });
+    const made = await request.post('/api/v1/datasets/branchy-memory/branches', {
+      data: { name: 'draft' },
+    });
     expect(made.ok()).toBe(true);
     const id = (await made.json()).id;
     await update(request, 'branchy-memory@draft', 'INSERT DATA { <urn:memory-branch> <urn:p> 1 }');
@@ -164,7 +173,9 @@ open(
     await expect(page.getByRole('combobox', { name: 'Branch', exact: true })).toHaveValue(
       'renamed',
     );
-    expect((await (await request.get('/$/branches/branchy-memory/renamed')).json()).id).toBe(id);
+    expect(
+      (await (await request.get('/api/v1/datasets/branchy-memory/branches/renamed')).json()).id,
+    ).toBe(id);
     const ask = await request.get('/branchy-memory/sparql', {
       params: { query: 'ASK { <urn:memory-branch> <urn:p> 1 }' },
       headers: { Accept: 'application/sparql-results+json' },

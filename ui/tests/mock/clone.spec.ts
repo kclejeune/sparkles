@@ -98,7 +98,7 @@ test('a clone copies the job records on request and counts them', async ({ page 
   await expect(jobs).not.toBeChecked();
   await jobs.check();
 
-  const request = page.waitForRequest((r) => r.url().endsWith('/$/datasets/foaf/clone'));
+  const request = page.waitForRequest((r) => r.url().endsWith('/api/v1/datasets/foaf/clone'));
   await dialog.getByRole('button', { name: 'Clone', exact: true }).click();
   expect((await request).postDataJSON()).toEqual({
     name: 'foaf-jobs',
@@ -124,11 +124,11 @@ test('the job records choice ends with the inferences, the grant and the caller'
     logout: false,
   });
   let who: ReturnType<typeof caller> | null = caller('alice', 'admin');
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     who ? route.fulfill({ json: who }) : route.fulfill({ status: 500, body: 'no answer' }),
   );
   // no dataset of the mock has a reasoning run, so give the source one
-  await page.route('**/$/datasets', async (route) => {
+  await page.route('**/api/v1/datasets', async (route) => {
     const response = await route.fetch();
     const body = await response.json();
     const reasoning = { profile: 'rdfs', inferred: 1, at: '2026-01-01T00:00:00Z', stale: false };
@@ -137,14 +137,14 @@ test('the job records choice ends with the inferences, the grant and the caller'
   });
   // every submission is refused, which asks who the caller is again
   const bodies: Record<string, unknown>[] = [];
-  await page.route('**/$/datasets/foaf/clone', (route) => {
+  await page.route('**/api/v1/datasets/foaf/clone', (route) => {
     bodies.push(route.request().postDataJSON());
     return route.fulfill({ status: 401, json: { error: 'sign in' } });
   });
   const dialog = await openClone(page, 'foaf');
   const jobs = dialog.getByLabel('Copy job records');
   const submit = async () => {
-    const checked = page.waitForResponse('**/$/whoami');
+    const checked = page.waitForResponse('**/api/v1/auth/me');
     await dialog.getByRole('button', { name: 'Clone', exact: true }).click();
     await checked;
   };
@@ -179,7 +179,7 @@ test('the job records choice ends with the inferences, the grant and the caller'
 test('the job records choice ends as soon as the caller is read again', async ({ page }) => {
   // the caller stays the same administrator, and only the answer is held back
   let held: PromiseWithResolvers<void> | null = null;
-  await page.route('**/$/whoami', async (route) => {
+  await page.route('**/api/v1/auth/me', async (route) => {
     await held?.promise;
     await route.fulfill({
       json: {
@@ -194,7 +194,7 @@ test('the job records choice ends as soon as the caller is read again', async ({
     });
   });
   const bodies: Record<string, unknown>[] = [];
-  await page.route('**/$/datasets/foaf/clone', (route) => {
+  await page.route('**/api/v1/datasets/foaf/clone', (route) => {
     bodies.push(route.request().postDataJSON());
     return route.fulfill({ status: 401, json: { error: 'sign in' } });
   });
@@ -204,7 +204,7 @@ test('the job records choice ends as soon as the caller is read again', async ({
   await jobs.check();
 
   held = Promise.withResolvers<void>();
-  const asked = page.waitForRequest('**/$/whoami');
+  const asked = page.waitForRequest('**/api/v1/auth/me');
   await clone.click();
   await asked;
   await expect(jobs).toBeHidden();

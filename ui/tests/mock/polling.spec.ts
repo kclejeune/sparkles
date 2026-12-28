@@ -29,12 +29,12 @@ const setHidden = (page: Page, hidden: boolean) =>
     hidden,
   );
 
-/** Counts the API requests (`/$/…`) the page makes, by method and path. */
+/** Counts the API requests (`/api/v1/…`) the page makes, by method and path. */
 function countRequests(page: Page) {
   const counts = new Map<string, number>();
   page.on('request', (r) => {
     const path = new URL(r.url()).pathname;
-    if (!path.startsWith('/$/')) return;
+    if (!path.startsWith('/api/v1/')) return;
     const key = `${r.method()} ${path}`;
     counts.set(key, (counts.get(key) ?? 0) + 1);
   });
@@ -59,9 +59,9 @@ test('a hidden page makes no requests, and refreshes once it is shown again', as
   expect(requests.total()).toBe(0);
 
   await setHidden(page, false);
-  await expect.poll(() => requests.of('GET /$/ready')).toBe(1);
-  await expect.poll(() => requests.of('GET /$/tasks')).toBe(1);
-  await expect.poll(() => requests.of('GET /$/ping')).toBe(1);
+  await expect.poll(() => requests.of('GET /api/v1/server/ready')).toBe(1);
+  await expect.poll(() => requests.of('GET /api/v1/server/tasks')).toBe(1);
+  await expect.poll(() => requests.of('GET /api/v1/server/live')).toBe(1);
 });
 
 test('an idle Backups page does not poll repositories or policies', async ({ page }) => {
@@ -72,11 +72,11 @@ test('an idle Backups page does not poll repositories or policies', async ({ pag
   await page.clock.runFor(2000);
   requests.reset();
   await page.clock.runFor(10 * 60_000);
-  expect(requests.of('GET /$/repositories')).toBe(0);
-  expect(requests.of('GET /$/backup-policies')).toBe(0);
-  expect(requests.of('GET /$/server')).toBe(0);
+  expect(requests.of('GET /api/v1/server/backups/repositories')).toBe(0);
+  expect(requests.of('GET /api/v1/server/backups/policies')).toBe(0);
+  expect(requests.of('GET /api/v1/server')).toBe(0);
   // the shared task poller backs off to once a minute while no task runs
-  expect(requests.of('GET /$/tasks')).toBeLessThanOrEqual(11);
+  expect(requests.of('GET /api/v1/server/tasks')).toBeLessThanOrEqual(11);
 });
 
 test('an expired session goes to sign-in once, without bouncing back', async ({ page }) => {
@@ -102,11 +102,13 @@ test('an expired session goes to sign-in once, without bouncing back', async ({ 
     logout: false,
   };
   let whoamis = 0;
-  await page.route('**/$/whoami', (r) => r.fulfill({ json: whoamis++ === 0 ? admin : anonymous }));
-  await page.route('**/$/auth/config', (r) =>
+  await page.route('**/api/v1/auth/me', (r) =>
+    r.fulfill({ json: whoamis++ === 0 ? admin : anonymous }),
+  );
+  await page.route('**/api/v1/auth/config', (r) =>
     r.fulfill({ json: { enabled: true, methods: ['token'] } }),
   );
-  await page.route('**/$/backup-policies', (r) =>
+  await page.route('**/api/v1/server/backups/policies', (r) =>
     r.fulfill({ status: 401, json: { error: 'unauthenticated', message: 'Sign in' } }),
   );
   const requests = countRequests(page);
@@ -117,8 +119,8 @@ test('an expired session goes to sign-in once, without bouncing back', async ({ 
   await page.waitForTimeout(1500);
   await expect(page).toHaveURL(/\/ui\/login\?return_to=/);
   // one refused request, one reload of the caller, and no trip back to the Backups page
-  expect(requests.of('GET /$/backup-policies')).toBe(1);
-  expect(requests.of('GET /$/whoami')).toBe(2);
+  expect(requests.of('GET /api/v1/server/backups/policies')).toBe(1);
+  expect(requests.of('GET /api/v1/auth/me')).toBe(2);
 });
 
 const visitor = {
@@ -146,10 +148,10 @@ for (const expired of [true, false]) {
     let metrics = 0;
     let released = false;
     await page.clock.install();
-    await page.route('**/$/auth/config', (route) =>
+    await page.route('**/api/v1/auth/config', (route) =>
       route.fulfill({ json: { enabled: true, methods: ['password'] } }),
     );
-    await page.route('**/$/whoami', async (route) => {
+    await page.route('**/api/v1/auth/me', async (route) => {
       if (++reads === 1) return route.fulfill({ json: reader });
       await (reads === 2 ? release : extra).promise;
       return route.fulfill({
@@ -158,7 +160,7 @@ for (const expired of [true, false]) {
           : { ...reader, principal: { ...reader.principal, displayName: 'Sam Reader' } },
       });
     });
-    await page.route('**/$/metrics?format=json', (route) => {
+    await page.route('**/api/v1/server/metrics?format=json', (route) => {
       if (++metrics > 1 && !expired && released) return route.continue();
       return route.fulfill({ status: 401, json: { error: 'Metrics refused' } });
     });
@@ -195,15 +197,15 @@ test('an anonymous visitor still reaches sign-in when the caller refresh fails',
   page,
 }) => {
   let reads = 0;
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     ++reads === 1
       ? route.fulfill({ json: visitor })
       : route.fulfill({ status: 503, json: { error: 'Caller unavailable' } }),
   );
-  await page.route('**/$/auth/tokens', (route) =>
+  await page.route('**/api/v1/auth/tokens', (route) =>
     route.fulfill({ status: 401, json: { error: 'Sign in' } }),
   );
   await page.goto('/ui/admin/tokens');
@@ -226,10 +228,10 @@ async function holdCaller(page: Page, refreshed: object = visitor) {
   const extra = Promise.withResolvers<void>();
   let reads = 0;
   await page.clock.install();
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', async (route) => {
+  await page.route('**/api/v1/auth/me', async (route) => {
     if (++reads === 1) return route.fulfill({ json: editor });
     await (reads === 2 ? release : extra).promise;
     return route.fulfill({ json: refreshed });
@@ -313,16 +315,16 @@ for (const source of ['heartbeat', 'reconnect']) {
 test('a stalled caller check leaves unrelated polling live', async ({ page }) => {
   const caller = await holdCaller(page);
   const requests = countRequests(page);
-  await page.route('**/$/metrics?format=json', (route) =>
+  await page.route('**/api/v1/server/metrics?format=json', (route) =>
     route.fulfill({ status: 401, json: { error: 'Metrics refused' } }),
   );
   try {
     await page.goto('/ui/admin/server');
     await expect(page.getByText(/Metrics refused/)).toBeVisible();
     await expect.poll(caller.reads).toBe(2);
-    await expect.poll(() => requests.of('GET /$/ping')).toBe(1);
+    await expect.poll(() => requests.of('GET /api/v1/server/live')).toBe(1);
     await page.clock.runFor(32_000);
-    await expect.poll(() => requests.of('GET /$/ping')).toBe(2);
+    await expect.poll(() => requests.of('GET /api/v1/server/live')).toBe(2);
     expect(caller.reads()).toBe(2);
   } finally {
     caller.release();

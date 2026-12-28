@@ -19,9 +19,9 @@ test.beforeEach(async ({ page, colorScheme }) => {
 });
 
 test.afterEach(async ({ request }) => {
-  const { datasets } = await (await request.get('/$/datasets')).json();
+  const { datasets } = await (await request.get('/api/v1/datasets')).json();
   for (const { name } of datasets as { name: string }[])
-    if (/^demo-|-demo(-\d+)?$/.test(name)) await request.delete(`/$/datasets/${name}`);
+    if (/^demo-|-demo(-\d+)?$/.test(name)) await request.delete(`/api/v1/datasets/${name}`);
 });
 
 test('ui-demo-presets-dialog and loaded starter queries', async ({ page, colorScheme }) => {

@@ -152,7 +152,7 @@ test('a follow-up carries the earlier turn, and New thread drops it', async ({ p
     'placeholder',
     'Ask a follow-up',
   );
-  const sent = page.waitForRequest((r) => r.url().endsWith('/org/ask'));
+  const sent = page.waitForRequest((r) => r.url().endsWith('/api/v1/datasets/org/ai/asks'));
   await ask(page, 'and their start dates?');
   const body = (await sent).postDataJSON();
   expect(body.context).toEqual([
@@ -275,7 +275,9 @@ test("the check skips graph names, but not a variable or a prefixed name that en
   request,
 }) => {
   const check = async (query: string) => {
-    const r = await request.post('/org/check', { data: { query, terms: true } });
+    const r = await request.post('/api/v1/datasets/org/sparql/check', {
+      data: { query, terms: true },
+    });
     expect(r.ok()).toBe(true);
     return (await r.json()) as {
       issues: { code: string }[];
@@ -316,7 +318,7 @@ test("the check skips graph names, but not a variable or a prefixed name that en
 test('opening a stored turn from the dock restores its branch before mounting its tab', async ({
   page,
 }) => {
-  await page.route('**/$/asks/org?*', (r) =>
+  await page.route('**/api/v1/datasets/org/ai/asks?*', (r) =>
     r.fulfill({
       json: {
         asks: [

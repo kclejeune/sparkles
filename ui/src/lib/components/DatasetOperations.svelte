@@ -30,7 +30,7 @@
     possibleDuplicate: boolean;
   };
   const enc = encodeURIComponent;
-  const root = $derived('/$/jobs/' + enc(name));
+  const root = $derived('/api/v1/datasets/' + enc(name) + '/jobs');
   let tab = $state(''),
     error = $state(''),
     busy = $state(false);
@@ -164,7 +164,7 @@
             onclick={() =>
               act(
                 'Cancel query ' + q.id,
-                '/$/running/' + enc(q.id) + '?registration=' + enc(q.registration),
+                '/api/v1/server/queries/' + enc(q.id) + '?registration=' + enc(q.registration),
                 undefined,
                 'DELETE',
               )}>Cancel query</button

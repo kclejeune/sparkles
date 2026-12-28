@@ -189,7 +189,7 @@ export async function joinPresence(
   signal?: AbortSignal,
   retry?: PollRetry,
 ): Promise<CoeditPresenceResponse> {
-  const res = await request(`/$/ontology/${enc(target)}/coedit/presence`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/coedit/presence`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -214,7 +214,7 @@ export async function leavePresence(
 ): Promise<void> {
   const params = new URLSearchParams({ entity, sessionId });
   if (graph) params.set('graph', graph);
-  await request(`/$/ontology/${enc(target)}/coedit/presence?${params.toString()}`, {
+  await request(`/api/v1/datasets/${enc(target)}/ontology/coedit/presence?${params.toString()}`, {
     method: 'DELETE',
   });
 }
@@ -237,11 +237,14 @@ export async function streamCoedit(
   const params = new URLSearchParams({ entity: opts.entity });
   if (opts.graph) params.set('graph', opts.graph);
   if (opts.sessionId) params.set('sessionId', opts.sessionId);
-  const res = await request(`/$/ontology/${enc(target)}/coedit/stream?${params.toString()}`, {
-    headers: { Accept: 'text/event-stream' },
-    retry,
-    signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${enc(target)}/ontology/coedit/stream?${params.toString()}`,
+    {
+      headers: { Accept: 'text/event-stream' },
+      retry,
+      signal,
+    },
+  );
   const parser = new SseParser();
   const deliver = (text: string) => {
     for (const { event, data } of parser.push(text)) {

@@ -29,7 +29,9 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
 
 test.beforeAll(async ({ request }) => {
   // a dataset without a guard to switch to
-  const plain = await request.post('/$/datasets', { data: { dbName: 'quality2', dbType: 'mem' } });
+  const plain = await request.post('/api/v1/datasets', {
+    data: { dbName: 'quality2', dbType: 'mem' },
+  });
   expect(plain.ok() || plain.status() === 409).toBe(true);
   if (plain.ok()) {
     const d = await request.post('/quality2/update', {
@@ -40,7 +42,7 @@ test.beforeAll(async ({ request }) => {
     });
     expect(d.ok()).toBe(true);
   }
-  const r = await request.post('/$/datasets', {
+  const r = await request.post('/api/v1/datasets', {
     data: { dbName: 'quality', dbType: 'persistent' },
   });
   if (r.status() === 409) return;
@@ -55,7 +57,7 @@ test.beforeAll(async ({ request }) => {
       ex:p5 a ex:Person ; <http://www.w3.org/2000/01/rdf-schema#label> "Eve" . }`,
   });
   expect(u.ok()).toBe(true);
-  const g = await request.put('/$/validation/quality', {
+  const g = await request.put('/api/v1/datasets/quality/settings/validation', {
     data: { mode: 'warn', shapes: { inline: SHAPES } },
   });
   expect(g.ok(), await g.text()).toBe(true);

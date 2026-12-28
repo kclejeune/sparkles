@@ -113,7 +113,7 @@ test('the Communities tab and Explore link to each other', async ({ page }) => {
 });
 
 test('a caller who may not read the reports learns that only', async ({ page }) => {
-  await page.route(/\/\$\/graph\/org\/groups$/, (route) =>
+  await page.route(/\/api\/v1\/datasets\/org\/graph\/groups$/, (route) =>
     route.fulfill({
       json: {
         commit: 1,
@@ -148,7 +148,7 @@ test('a dataset without reports says so', async ({ page }) => {
 test('off main the communities are not read', async ({ page }) => {
   const groups: string[] = [];
   page.on('request', (r) => {
-    if (r.url().includes('/$/graph/') || r.url().includes('/$/graphrag/')) groups.push(r.url());
+    if (r.url().includes('/graph/groups') || r.url().includes('/ai/graphrag')) groups.push(r.url());
   });
   await page.goto('/ui/explore?ds=org&overview=communities&branch=scratch-s2');
   await expect(page.getByTestId('overview-communities-off-main')).toContainText('scratch-s2');
@@ -160,7 +160,7 @@ test('off main the communities are not read', async ({ page }) => {
 test('switching datasets drops the report, even one still being read', async ({ page }) => {
   let release: () => void = () => {};
   const held = new Promise<void>((r) => (release = r));
-  await page.route(/\/\$\/graphrag\/org\/community\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/org\/ai\/graphrag\/community\?/, async (route) => {
     if (route.request().url().includes(encodeURIComponent('urn:x-sparkles:graphrag:org:1:plat')))
       await held;
     await route.continue();
@@ -187,7 +187,7 @@ test('switching datasets drops the report, even one still being read', async ({ 
 
 // review round 1: a root answer that the server cut said nothing about it
 test('a cut list of communities says so', async ({ page }) => {
-  await page.route(/\/\$\/graph\/org\/groups$/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/org\/graph\/groups$/, async (route) => {
     const body = route.request().postDataJSON() as { within?: unknown };
     if (body.within) return route.continue();
     const res = await route.fetch();

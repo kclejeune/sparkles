@@ -95,7 +95,7 @@ describe('return paths and login links', () => {
     expect(safeReturnTo('/ui/datasets')).toBe('/ui/datasets');
     expect(safeReturnTo('https://evil.example')).toBe('/ui/');
     expect(safeReturnTo('//evil.example/ui/')).toBe('/ui/');
-    expect(safeReturnTo('/ui/../$/metrics')).toBe('/ui/');
+    expect(safeReturnTo('/ui/../api/v1/server/metrics')).toBe('/ui/');
     expect(safeReturnTo(null)).toBe('/ui/');
   });
   it('builds login links', () => {

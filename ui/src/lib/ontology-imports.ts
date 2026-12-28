@@ -52,9 +52,9 @@ export type FetchAnswer = {
   revision: string;
 };
 
-/** `GET /$/ontology/{ds}/imports`: the map as the caller may see it. */
+/** `GET /api/v1/datasets/{ds}/ontology/imports`: the map as the caller may see it. */
 export async function importMap(target: string, signal?: AbortSignal): Promise<ImportMap> {
-  const res = await request(`/$/ontology/${enc(target)}/imports`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/imports`, {
     headers: { Accept: 'application/json' },
     cache: 'no-store',
     signal,
@@ -62,7 +62,7 @@ export async function importMap(target: string, signal?: AbortSignal): Promise<I
   return (await res.json()) as ImportMap;
 }
 
-/** `PATCH /$/ontology/{ds}/imports`: set and remove entries at the map's revision. */
+/** `PATCH /api/v1/datasets/{ds}/ontology/imports`: set and remove entries at the map's revision. */
 export async function patchImportMap(
   target: string,
   change: { set?: Record<string, string>; remove?: string[] },
@@ -73,7 +73,7 @@ export async function patchImportMap(
     'Content-Type': 'application/json',
   };
   if (revision) headers['If-Match'] = revision;
-  const res = await request(`/$/ontology/${enc(target)}/imports`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/imports`, {
     method: 'PATCH',
     headers,
     body: JSON.stringify(change),
@@ -90,7 +90,7 @@ function actionHeaders(o: { etag?: string | null; message?: string }): Record<st
 }
 
 /**
- * `POST /$/ontology/{ds}/imports/catalog`: an XML catalog and the files it names, each part
+ * `POST /api/v1/datasets/{ds}/ontology/imports/catalog`: an XML catalog and the files it names, each part
  * keyed by the path the catalog gives (the file's relative path in a chosen folder, or its
  * name).
  */
@@ -103,11 +103,14 @@ export async function uploadCatalog(
   const body = new FormData();
   body.append('catalog', catalog, catalog.name);
   for (const f of files) body.append(partKey(f), f, f.name);
-  const res = await request(`/$/ontology/${enc(target)}/imports/catalog?receipt=true`, {
-    method: 'POST',
-    headers: actionHeaders(o),
-    body,
-  });
+  const res = await request(
+    `/api/v1/datasets/${enc(target)}/ontology/imports/catalog?receipt=true`,
+    {
+      method: 'POST',
+      headers: actionHeaders(o),
+      body,
+    },
+  );
   return (await res.json()) as CatalogAnswer;
 }
 
@@ -121,13 +124,13 @@ export function partKey(f: { name: string; webkitRelativePath?: string }): strin
   return i >= 0 ? rel.slice(i + 1) : f.name;
 }
 
-/** `POST /$/ontology/{ds}/imports/fetch`: fetch an import into its graph. */
+/** `POST /api/v1/datasets/{ds}/ontology/imports/fetch`: fetch an import into its graph. */
 export async function fetchImport(
   target: string,
   req: { iri: string; location?: string; graph?: string },
   o: { etag?: string | null; message?: string } = {},
 ): Promise<FetchAnswer> {
-  const res = await request(`/$/ontology/${enc(target)}/imports/fetch?receipt=true`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/imports/fetch?receipt=true`, {
     method: 'POST',
     headers: { ...actionHeaders(o), 'Content-Type': 'application/json' },
     body: JSON.stringify(req),

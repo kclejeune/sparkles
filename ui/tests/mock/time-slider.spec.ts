@@ -38,7 +38,9 @@ const update = (request: APIRequestContext, sparql: string, message: string, dat
     .then((r) => expect(r.ok(), `update: ${message}`).toBe(true));
 
 test.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: 'chrono', dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: 'chrono', dbType: 'persistent' },
+  });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   await update(
@@ -52,7 +54,9 @@ test.beforeAll(async ({ request }) => {
     'DELETE DATA { ex:alice ex:knows ex:bob } ; INSERT DATA { ex:alice ex:knows ex:carol }',
     'Alice knows Carol now',
   );
-  const s = await request.post('/$/snapshots/chrono', { data: { name: 's2', at: 'commit:2' } });
+  const s = await request.post('/api/v1/datasets/chrono/snapshots', {
+    data: { name: 's2', at: 'commit:2' },
+  });
   expect(s.ok()).toBe(true);
 });
 
@@ -70,7 +74,7 @@ const isSliderQuery = (req: Request, dataset = 'chrono') =>
 async function holdFormat(page: Page) {
   let capture!: (route: Route) => void;
   const pending = new Promise<Route>((resolve) => (capture = resolve));
-  await page.route(/\/\$\/format$/, capture, { times: 1 });
+  await page.route(/\/api\/v1\/tools\/format$/, capture, { times: 1 });
   return { pending };
 }
 
@@ -228,7 +232,7 @@ test('A6: a commit the server can no longer read keeps the view and hatches the 
   // the mock's demo history of a dataset made for this test: its commits before the head
   // are gone. The seeded `foaf` dataset cannot serve, because a backup restore in another
   // spec replaces its history with one that starts after commit 5.
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: 'pruned', dbType: 'persistent', seedHistory: true },
   });
   expect(made.ok() || made.status() === 409).toBe(true);
@@ -372,7 +376,7 @@ test('U2: reopening History after a refusal can step to a newer commit', async (
 }, testInfo) => {
   // This dataset can advance without changing the three-commit fixture for other tests.
   const dataset = `chrono-advance-${testInfo.repeatEachIndex}-${testInfo.retry}`;
-  const created = await request.post('/$/datasets', {
+  const created = await request.post('/api/v1/datasets', {
     data: { dbName: dataset, dbType: 'persistent' },
   });
   expect(created.ok()).toBe(true);
@@ -444,7 +448,7 @@ test('U2: switching tabs with History hidden restores the successful selector', 
 });
 
 test('U2: returning to a zoomed tab draws its handle on the selected tick', async ({ page }) => {
-  await page.route('**/$/commits/chrono?*', (route) =>
+  await page.route('**/api/v1/datasets/chrono/commits?*', (route) =>
     route.fulfill({
       json: {
         head: 11,
@@ -761,7 +765,7 @@ test.describe('Memory', () => {
       .then((r) => expect(r.ok()).toBe(true));
 
   test.beforeAll(async ({ request }) => {
-    const r = await request.post('/$/datasets', {
+    const r = await request.post('/api/v1/datasets', {
       data: { dbName: 'notes', dbType: 'persistent' },
     });
     if (r.status() === 409) return;
@@ -781,7 +785,7 @@ test.describe('Memory', () => {
     const bar = page.getByRole('region', { name: 'Memory time slider' });
     const handle = bar.getByRole('slider', { name: /^(Commit|Compared to)$/ });
     // hold the read of the earlier state, so that the move back to the head arrives while it runs
-    await page.route('**/notes/recall', (route) =>
+    await page.route('**/api/v1/datasets/notes/memory/recall', (route) =>
       route.continue({ url: `${route.request().url()}?mockDelay=3000` }).catch(() => {}),
     );
     await handle.focus();
@@ -791,7 +795,7 @@ test.describe('Memory', () => {
     await expect
       .poll(async () => {
         const aborted = (await (await request.get('/$/mock/aborted')).json()) as string[];
-        return aborted.filter((r) => r.includes('/notes/recall')).length;
+        return aborted.filter((r) => r.includes('/api/v1/datasets/notes/memory/recall')).length;
       })
       .toBeGreaterThan(0);
   });
@@ -823,7 +827,7 @@ test.describe('Memory', () => {
   });
 
   test('a missing entity and absent withdrawal history stay uncertain', async ({ page }) => {
-    await page.route('**/notes/recall', async (route) => {
+    await page.route('**/api/v1/datasets/notes/memory/recall', async (route) => {
       const earlier = route.request().postDataJSON().at === 'commit:1';
       const subject = '<' + ANA + '>';
       await route.fulfill({

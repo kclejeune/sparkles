@@ -21,7 +21,7 @@ export function captureFiniteReads(page, ds) {
   const tracks = (r) =>
     r.resourceType() !== 'eventsource' &&
     !(r.headers().accept ?? '').includes('text/event-stream') &&
-    (new URL(r.url()).pathname.startsWith('/$/ontology/' + ds) ||
+    (new URL(r.url()).pathname.startsWith('/api/v1/datasets/' + ds + '/ontology') ||
       new URL(r.url()).pathname.startsWith('/' + ds + '/'));
   /** @param {Request} r */
   function observe(r) {

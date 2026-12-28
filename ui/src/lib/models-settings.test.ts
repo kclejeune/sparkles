@@ -520,16 +520,16 @@ describe('keys', () => {
       return new Response(null, { status: 204 });
     });
     await putSecret('my key', 'sk-test');
-    expect(calls[0].url).toBe('/$/server/secrets/my%20key');
+    expect(calls[0].url).toBe('/api/v1/server/secrets/my%20key');
     expect(calls[0].init.method).toBe('PUT');
     expect(JSON.parse(String(calls[0].init.body))).toEqual({
       value: 'sk-test',
     });
     await deleteSecret('anthropic');
     expect(calls[1]).toMatchObject({
-      url: '/$/server/secrets/anthropic',
+      url: '/api/v1/server/secrets/anthropic',
       init: { method: 'DELETE' },
     });
-    expect(MODELS_URL).toBe('/$/server/settings/models');
+    expect(MODELS_URL).toBe('/api/v1/server/settings/models');
   });
 });

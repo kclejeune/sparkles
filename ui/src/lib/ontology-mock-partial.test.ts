@@ -60,7 +60,7 @@ async function call(
 describe('mock ontology partial classification', () => {
   it('returns a partial disjunctive answer with unknown consistency under a short deadline and does not retain it', async () => {
     const { ctx } = makeDataset();
-    const res = await call(ctx, 'POST', '/$/ontology/uni/classify?timeout=0.2', {
+    const res = await call(ctx, 'POST', '/api/v1/datasets/uni/ontology/classify?timeout=0.2', {
       graph: 'default',
       imports: true,
       nodes: true,
@@ -78,14 +78,18 @@ describe('mock ontology partial classification', () => {
     expect(body.incompleteCount).toBe(body.classes);
     expect((body.incomplete as string[]).length).toBe(body.classes);
 
-    const kept = await call(ctx, 'GET', '/$/ontology/uni/classification?graph=default&at=commit:1');
+    const kept = await call(
+      ctx,
+      'GET',
+      '/api/v1/datasets/uni/ontology/classification?graph=default&at=commit:1',
+    );
     expect(kept.status).toBe(200);
     expect(kept.body?.status).toBe('unavailable');
   });
 
   it('returns a partial consistent answer with a subset of open classes under a longer deadline and supports frame projection', async () => {
     const { ctx } = makeDataset();
-    const res = await call(ctx, 'POST', '/$/ontology/uni/classify?timeout=2', {
+    const res = await call(ctx, 'POST', '/api/v1/datasets/uni/ontology/classify?timeout=2', {
       graph: 'default',
       imports: true,
       nodes: true,
@@ -102,7 +106,7 @@ describe('mock ontology partial classification', () => {
     expect(incomplete.length).toBeLessThan(Number(body.classes));
 
     const openClass = incomplete[0];
-    const frameRes = await call(ctx, 'POST', '/$/ontology/uni/classify?timeout=2', {
+    const frameRes = await call(ctx, 'POST', '/api/v1/datasets/uni/ontology/classify?timeout=2', {
       graph: 'default',
       imports: true,
       projection: 'frame',
@@ -129,12 +133,12 @@ describe('mock ontology partial classification', () => {
 
   it('keeps inputFingerprint independent of partial/expansion and omits row-level incomplete on kept pages', async () => {
     const { ctx } = makeDataset();
-    const full = await call(ctx, 'POST', '/$/ontology/uni/classify', {
+    const full = await call(ctx, 'POST', '/api/v1/datasets/uni/ontology/classify', {
       graph: 'default',
       imports: true,
       nodes: true,
     });
-    const partial = await call(ctx, 'POST', '/$/ontology/uni/classify?timeout=2', {
+    const partial = await call(ctx, 'POST', '/api/v1/datasets/uni/ontology/classify?timeout=2', {
       graph: 'default',
       imports: true,
       nodes: true,
@@ -148,7 +152,7 @@ describe('mock ontology partial classification', () => {
     const roots = await call(
       ctx,
       'GET',
-      '/$/ontology/uni/classification?graph=default&at=commit:1&part=roots',
+      '/api/v1/datasets/uni/ontology/classification?graph=default&at=commit:1&part=roots',
     );
     expect(roots.status).toBe(200);
     expect(roots.body?.status).toBe('available');
@@ -159,7 +163,7 @@ describe('mock ontology partial classification', () => {
 
   it('rejects an invalid expansion value', async () => {
     const { ctx } = makeDataset();
-    const res = await call(ctx, 'POST', '/$/ontology/uni/classify', {
+    const res = await call(ctx, 'POST', '/api/v1/datasets/uni/ontology/classify', {
       graph: 'default',
       expansion: 'invalid',
     });

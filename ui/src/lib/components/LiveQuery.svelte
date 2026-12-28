@@ -19,7 +19,7 @@
   function stream() {
     stop();
     error = '';
-    const url = new URL('/' + encodeURIComponent(name) + '/live/ws', location.href);
+    const url = new URL('/api/v1/datasets/' + encodeURIComponent(name) + '/live/ws', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = (socket = new WebSocket(url));
     const live = new LiveResults();

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Times the ontology summary route, GET /$/ontology/{ds}, the first time after the server
+# Times the ontology summary route, GET /api/v1/datasets/{ds}/ontology, the first time after the server
 # starts (cold, when the server builds its model of the ontology) and the next two times
 # (warm), with the server's resident memory after the first (ROADMAP item 725).
 #
@@ -19,7 +19,7 @@ for ds in "$@"; do
     grep -q '^ready' "${TMPDIR:-/tmp}/perf-summary-route.log" && break
     sleep 1
   done
-  url="http://127.0.0.1:$PORT/\$/ontology/$ds?graph=default"
+  url="http://127.0.0.1:$PORT/api/v1/datasets/$ds/ontology?graph=default"
   for run in cold warm warm; do
     t=$(curl -s -o /dev/null -w '%{time_total} %{size_download}' "$url")
     echo "$ds $run ${t% *} s, ${t#* } bytes"

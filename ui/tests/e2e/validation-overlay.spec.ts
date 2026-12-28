@@ -20,7 +20,7 @@ const DATA = `PREFIX ex: <${EX}> INSERT DATA {
   ex:p4 a ex:Person ; ex:name "Dee" . ex:p1 ex:knows ex:p4 . }`;
 
 async function dataset(request: APIRequestContext, name: string, headers = {}) {
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: name, dbType: 'mem' },
     headers,
   });
@@ -30,7 +30,7 @@ async function dataset(request: APIRequestContext, name: string, headers = {}) {
     data: DATA,
   });
   expect(u.ok(), await u.text()).toBe(true);
-  const g = await request.put(`/$/validation/${name}`, {
+  const g = await request.put(`/api/v1/datasets/${name}/settings/validation`, {
     headers,
     data: { mode: 'warn', shapes: { inline: SHAPES } },
   });
@@ -70,16 +70,16 @@ open('A10 and A11: badges, and a fix previewed and run', async ({ page, request 
   // The candidate check covers p2 even while p1 and p3 still have violations.
   await expect(panel).toContainText('The guard would resolve this result.');
   // nothing committed by the preview
-  const before = await (await request.get('/$/commits/overlay?limit=1')).json();
+  const before = await (await request.get('/api/v1/datasets/overlay/commits?limit=1')).json();
   await panel.getByRole('button', { name: 'Apply to overlay / main' }).click();
   await expect.poll(async () => (await badgesOf(page))[`<${EX}p2>`]).toBeUndefined();
   expect((await badgesOf(page))[`<${EX}p3>`]).toBe('✕1');
-  const after = await (await request.get('/$/commits/overlay?limit=1')).json();
+  const after = await (await request.get('/api/v1/datasets/overlay/commits?limit=1')).json();
   expect(after.head).toBe(before.head + 1);
 });
 
 open('a ShEx guard badges the nodes that do not conform', async ({ page, request }) => {
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: 'overlay-shex', dbType: 'mem' },
   });
   expect(made.ok() || made.status() === 409).toBe(true);
@@ -91,7 +91,7 @@ open('a ShEx guard badges the nodes that do not conform', async ({ page, request
       })
     ).ok(),
   ).toBe(true);
-  const g = await request.put('/$/validation/overlay-shex', {
+  const g = await request.put('/api/v1/datasets/overlay-shex/settings/validation', {
     data: {
       language: 'shex',
       mode: 'warn',
@@ -129,7 +129,10 @@ anonymous('A13: a caller limited to some graphs gets no overlay', async ({ brows
   // the new request forms answer 403
   for (const [path, body] of [
     ['/overlay-limited/shacl?shapes=guard', `target=${encodeURIComponent(`<${EX}p1>`)}`],
-    ['/overlay-limited/shex?schema=guard', `node=${encodeURIComponent(`<${EX}p1>`)}`],
+    [
+      '/api/v1/datasets/overlay-limited/validation/shex?schema=guard',
+      `node=${encodeURIComponent(`<${EX}p1>`)}`,
+    ],
   ]) {
     const r = await page.request.post(path, {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -156,14 +159,14 @@ anonymous('A13: a caller limited to some graphs gets no overlay', async ({ brows
 open('Apply refuses a replacement branch after the last list check', async ({ page, request }) => {
   const ds = 'overlay-recreate';
   await dataset(request, ds);
-  const branches = `/$/branches/${ds}`;
+  const branches = `/api/v1/datasets/${ds}/branches`;
   const fork = async () => {
     const response = await request.post(branches, { data: { name: 'draft' } });
     expect(response.ok(), await response.text()).toBe(true);
     return response.json();
   };
   const original = await fork();
-  const guard = await request.put(`/$/validation/${ds}?branch=draft`, {
+  const guard = await request.put(`/api/v1/datasets/${ds}/settings/validation?branch=draft`, {
     data: { mode: 'warn', shapes: { inline: SHAPES } },
   });
   expect(guard.ok(), await guard.text()).toBe(true);

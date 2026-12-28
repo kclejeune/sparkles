@@ -63,7 +63,7 @@ for (const [size, [width, height]] of Object.entries(WIDTHS))
       await page.screenshot({ path: join(OUT, `page-${size}-${theme}.png`) });
 
       // a follow-up carries the thread
-      const sent = page.waitForRequest((r) => r.url().endsWith('/demo/ask'));
+      const sent = page.waitForRequest((r) => r.url().endsWith('/api/v1/datasets/demo/ai/asks'));
       await box.fill('and their names?');
       await box.press('Enter');
       const thread = (await sent).postDataJSON().thread;
@@ -75,7 +75,9 @@ for (const [size, [width, height]] of Object.entries(WIDTHS))
       ).toBeVisible({ timeout: 60_000 });
 
       // the server keeps both turns of the thread with their answers
-      const listed = await page.request.get(`${BASE}/$/asks/demo?thread=${thread}`);
+      const listed = await page.request.get(
+        `${BASE}/api/v1/datasets/demo/ai/asks?thread=${thread}`,
+      );
       expect(listed.ok()).toBe(true);
       const records = (await listed.json()).asks;
       expect(records.length).toBe(2);
@@ -93,7 +95,10 @@ for (const [size, [width, height]] of Object.entries(WIDTHS))
       const stored = t.getByRole('article', { name: q });
       await expect(stored).toContainText('The network lists its people');
       const asks: string[] = [];
-      page.on('request', (r) => r.url().endsWith('/demo/ask') && asks.push(r.url()));
+      page.on(
+        'request',
+        (r) => r.url().endsWith('/api/v1/datasets/demo/ai/asks') && asks.push(r.url()),
+      );
       await stored.getByRole('button', { name: /^Rows/ }).click();
       await stored.getByRole('button', { name: 'Show rows' }).click();
       await expect(stored.getByRole('grid')).toContainText('Ada Okafor', { timeout: 30_000 });
@@ -114,7 +119,7 @@ for (const [size, [width, height]] of Object.entries(WIDTHS))
         .or(page.getByRole('dialog', { name: 'Ask' }));
       await expect(d.getByRole('textbox', { name: 'Question' })).toBeFocused();
       await expect(d).toContainText('Ada Okafor');
-      const sent = page.waitForRequest((r) => r.url().endsWith('/demo/ask'));
+      const sent = page.waitForRequest((r) => r.url().endsWith('/api/v1/datasets/demo/ai/asks'));
       await d.getByRole('textbox', { name: 'Question' }).fill('Where does this person work?');
       await d.getByRole('textbox', { name: 'Question' }).press('Enter');
       expect((await sent).postDataJSON().about.iri).toBe(ADA);

@@ -9,7 +9,9 @@ for (const refresh of ['delayed', 'failed'] as const) {
     request,
   }) => {
     const branch = `draft-${refresh}`;
-    expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+    expect(
+      (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+    ).toBe(true);
     await page.goto(
       `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
     );
@@ -21,7 +23,7 @@ for (const refresh of ['delayed', 'failed'] as const) {
     await form.getByRole('combobox', { name: 'Property', exact: true }).fill('rdfs:comment');
     await form.getByRole('textbox', { name: 'Value', exact: true }).fill('Preserve this draft');
     const held: Route[] = [];
-    await page.route('**/$/ontology/uni/{entity,axioms}?*', async (route) => {
+    await page.route('**/api/v1/datasets/uni/ontology/{entity,axioms}?*', async (route) => {
       if (
         route.request().method() === 'GET' &&
         new URL(route.request().url()).searchParams.has('at')
@@ -35,9 +37,14 @@ for (const refresh of ['delayed', 'failed'] as const) {
     page.on('request', (r) => {
       if (r.method() === 'POST' && /\/axioms(?:\?|$)/.test(r.url())) posts.push(r.url());
     });
-    const changed = await request.post(`/$/ontology/uni/axioms?branch=${branch}&receipt=true`, {
-      data: { add: [{ type: 'SubClassOf', subClass: UNI + 'Fresh', superClass: UNI + 'Person' }] },
-    });
+    const changed = await request.post(
+      `/api/v1/datasets/uni/ontology/axioms?branch=${branch}&receipt=true`,
+      {
+        data: {
+          add: [{ type: 'SubClassOf', subClass: UNI + 'Fresh', superClass: UNI + 'Person' }],
+        },
+      },
+    );
     expect(changed.ok(), await changed.text()).toBe(true);
     await expect(page.getByText(/Displaying frame commit/)).toBeVisible();
     await expect.poll(() => held.length).toBeGreaterThan(0);
@@ -81,7 +88,9 @@ test('a removed axiom keeps its annotation draft blocked after the new frame arr
   request,
 }) => {
   const branch = 'draft-removed';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
   );
@@ -96,7 +105,7 @@ test('a removed axiom keeps its annotation draft blocked after the new frame arr
     .getByRole('textbox', { name: 'Value', exact: true })
     .fill('Do not resurrect the removed axiom');
   const held: Route[] = [];
-  await page.route('**/$/ontology/uni/{entity,axioms}?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/{entity,axioms}?*', async (route) => {
     if (route.request().method() === 'GET' && new URL(route.request().url()).searchParams.has('at'))
       held.push(route);
     else await route.continue();
@@ -105,7 +114,7 @@ test('a removed axiom keeps its annotation draft blocked after the new frame arr
   page.on('request', (r) => {
     if (r.method() === 'POST' && /\/axioms(?:\?|$)/.test(r.url())) posts.push(r.url());
   });
-  const removed = await request.post(`/$/ontology/uni/axioms?branch=${branch}`, {
+  const removed = await request.post(`/api/v1/datasets/uni/ontology/axioms?branch=${branch}`, {
     data: {
       remove: [{ type: 'SubClassOf', subClass: UNI + 'Professor', superClass: UNI + 'Employee' }],
     },
@@ -130,7 +139,7 @@ test('a removed axiom keeps its annotation draft blocked after the new frame arr
     frame.getByRole('button', { name: /Annotations of SubClassOf.*Employee/ }),
   ).toHaveCount(0);
   const current = await request.get(
-    `/$/ontology/uni/axioms?branch=${branch}&about=${encodeURIComponent(UNI + 'Professor')}`,
+    `/api/v1/datasets/uni/ontology/axioms?branch=${branch}&about=${encodeURIComponent(UNI + 'Professor')}`,
   );
   expect(
     (await current.json()).axioms.some(
@@ -144,7 +153,9 @@ test('an asynchronous parse cannot submit a draft after its source changes', asy
   request,
 }) => {
   const branch = 'draft-parse';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
   );
@@ -152,7 +163,7 @@ test('an asynchronous parse cannot submit a draft after its source changes', asy
   const field = frame.getByRole('textbox', { name: 'Add to SubClass Of', exact: true });
   await field.fill('Person and Course');
   let release: (() => Promise<void>) | undefined;
-  await page.route('**/$/ontology/uni/parse?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/parse?*', async (route) => {
     const response = await route.fetch();
     release = () => route.fulfill({ response });
   });
@@ -165,13 +176,13 @@ test('an asynchronous parse cannot submit a draft after its source changes', asy
     .getByRole('button', { name: 'Add', exact: true })
     .click();
   await expect.poll(() => !!release).toBe(true);
-  const changed = await request.post(`/$/ontology/uni/axioms?branch=${branch}`, {
+  const changed = await request.post(`/api/v1/datasets/uni/ontology/axioms?branch=${branch}`, {
     data: {
       add: [{ type: 'SubClassOf', subClass: UNI + 'NewDuringParse', superClass: UNI + 'Person' }],
     },
   });
   expect(changed.ok(), await changed.text()).toBe(true);
-  const currentSummary = await request.get(`/$/ontology/uni?branch=${branch}`);
+  const currentSummary = await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`);
   const newCommit = (await currentSummary.json()).commit;
   await expect(page.locator('header.page-head .meta')).toContainText(`commit ${newCommit}`);
   await release!();
@@ -186,7 +197,9 @@ test('a frame preview and commit keep the original If-Match through a summary re
   request,
 }) => {
   const branch = 'draft-preview-pin';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
   );
@@ -197,12 +210,12 @@ test('a frame preview and commit keep the original If-Match through a summary re
   await form
     .getByRole('textbox', { name: 'Value', exact: true })
     .fill('Must not be written at the newer commit');
-  const initial = await request.get(`/$/ontology/uni?branch=${branch}`);
+  const initial = await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`);
   const tag = initial.headers().etag;
   expect(tag).toBeTruthy();
   const tags: (string | undefined)[] = [];
   let release: (() => Promise<void>) | undefined;
-  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     tags.push(route.request().headers()['if-match']);
     if (new URL(route.request().url()).searchParams.has('dryRun')) {
@@ -212,13 +225,13 @@ test('a frame preview and commit keep the original If-Match through a summary re
   });
   await form.getByRole('button', { name: 'Preview', exact: true }).click();
   await expect.poll(() => !!release).toBe(true);
-  const changed = await request.post(`/$/ontology/uni/axioms?branch=${branch}`, {
+  const changed = await request.post(`/api/v1/datasets/uni/ontology/axioms?branch=${branch}`, {
     data: {
       add: [{ type: 'SubClassOf', subClass: UNI + 'DuringPreview', superClass: UNI + 'Person' }],
     },
   });
   expect(changed.ok(), await changed.text()).toBe(true);
-  const current = await request.get(`/$/ontology/uni?branch=${branch}`);
+  const current = await request.get(`/api/v1/datasets/uni/ontology?branch=${branch}`);
   await expect(page.locator('header.page-head .meta')).toContainText(
     `commit ${(await current.json()).commit}`,
   );
@@ -229,7 +242,7 @@ test('a frame preview and commit keep the original If-Match through a summary re
   await expect(dialog).toBeHidden();
   expect(tags).toEqual([tag, tag]);
   const after = await request.get(
-    `/$/ontology/uni/axioms?branch=${branch}&about=${encodeURIComponent(UNI + 'Professor')}`,
+    `/api/v1/datasets/uni/ontology/axioms?branch=${branch}&about=${encodeURIComponent(UNI + 'Professor')}`,
   );
   expect(JSON.stringify(await after.json())).not.toContain('Must not be written');
 });
@@ -239,7 +252,9 @@ test('a delayed frame preview closes on entity departure and cannot reopen', asy
   request,
 }) => {
   const branch = 'draft-preview-context';
-  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post('/api/v1/datasets/uni/branches', { data: { name: branch } })).ok(),
+  ).toBe(true);
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
   );
@@ -251,7 +266,7 @@ test('a delayed frame preview closes on entity departure and cannot reopen', asy
   await form.getByRole('combobox', { name: 'Property', exact: true }).fill('rdfs:comment');
   await form.getByRole('textbox', { name: 'Value', exact: true }).fill('Employee-only draft');
   let release: (() => Promise<void>) | undefined;
-  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     const response = await route.fetch();
     release = () => route.fulfill({ response });

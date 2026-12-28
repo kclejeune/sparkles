@@ -16,7 +16,7 @@ import {
 
 // The mock server predates C30 policy discovery. These fixtures have no catalog.
 test.beforeEach(async ({ page }) => {
-  await page.route('**/$/ontology/*/iri-policy?*', (route) =>
+  await page.route('**/api/v1/datasets/*/ontology/iri-policy?*', (route) =>
     route.fulfill({ json: { policies: [] } }),
   );
 });
@@ -94,7 +94,8 @@ test('the editor opens on the head and maps the ontology only for the axiom coun
   const summaries: string[] = [];
   page.on('request', (r) => {
     const u = new URL(r.url());
-    if (u.pathname === '/$/ontology/uni') summaries.push(u.searchParams.get('view') ?? 'full');
+    if (u.pathname === '/api/v1/datasets/uni/ontology')
+      summaries.push(u.searchParams.get('view') ?? 'full');
   });
   await page.goto('/ui/workbench/ontology?ds=uni');
   const classes = page.getByRole('tree', { name: 'Classes (asserted)' });
@@ -128,7 +129,7 @@ test('the axiom counts never pair with the head of another import scope', async 
   let release: () => void = () => {};
   const held = new Promise<void>((r) => (release = r));
   const fulls: string[] = [];
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     const u = new URL(route.request().url());
     if (u.searchParams.get('view') !== 'head') fulls.push(u.searchParams.get('imports') ?? 'true');
     if (u.searchParams.get('view') === 'head' && u.searchParams.get('imports') === 'false')
@@ -174,7 +175,7 @@ test('the inferred class tree sits beside the asserted one', async ({ page }) =>
 });
 
 test('a filtered tree is read again when the branch changes', async ({ page, request }) => {
-  const made = await request.post('/$/branches/uni', { data: { name: 'dr-filter' } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: 'dr-filter' } });
   expect(made.status()).toBe(201);
   try {
     const up = await request.post('/uni@dr-filter/update', {
@@ -195,13 +196,13 @@ INSERT DATA { <http://example.org/uni#Zebra> a owl:Class ; rdfs:label "Zebra"@en
     await page.getByRole('combobox', { name: 'Branch', exact: true }).selectOption('dr-filter');
     await expect(tree.getByRole('treeitem', { name: /Zebra/ })).toBeVisible({ timeout: 10_000 });
   } finally {
-    await request.delete('/$/branches/uni/dr-filter?force=true');
+    await request.delete('/api/v1/datasets/uni/branches/dr-filter?force=true');
   }
 });
 
 test('a long named graph in a history change set wraps on a phone', async ({ page, request }) => {
   const long = 'http://example.org/graphs/' + 'a-named-graph-without-a-break-'.repeat(8) + 'end';
-  const made = await request.post('/$/branches/uni', { data: { name: 'dr-wrap' } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: 'dr-wrap' } });
   expect(made.status()).toBe(201);
   try {
     const up = await request.post('/uni@dr-wrap/update', {
@@ -225,7 +226,7 @@ INSERT DATA { GRAPH <${long}> { <http://example.org/uni#Newt> rdfs:comment "in a
     await expect(page.locator('.changeset').first()).toContainText(long, { timeout: 10_000 });
     await expectNoSidewaysScroll(page, 'a history change set in a long named graph');
   } finally {
-    await request.delete('/$/branches/uni/dr-wrap?force=true');
+    await request.delete('/api/v1/datasets/uni/branches/dr-wrap?force=true');
   }
 });
 
@@ -233,7 +234,7 @@ test('the history of the default graph leaves out what a commit changed in a nam
   page,
   request,
 }) => {
-  const made = await request.post('/$/branches/uni', { data: { name: 'dr-hist' } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: 'dr-hist' } });
   expect(made.status()).toBe(201);
   try {
     const up = await request.post('/uni@dr-hist/update', {
@@ -279,7 +280,7 @@ INSERT DATA {
       { timeout: 10_000 },
     );
   } finally {
-    await request.delete('/$/branches/uni/dr-hist?force=true');
+    await request.delete('/api/v1/datasets/uni/branches/dr-hist?force=true');
   }
 });
 
@@ -313,7 +314,9 @@ test('edits on a session branch are previewed, committed, undone and redone', as
   await expect(node(page, 'teaching assistant')).toBeVisible();
   // main has none of it
   const main = await (
-    await request.get(`/$/ontology/uni/entity?iri=${encodeURIComponent(UNI + 'TeachingAssistant')}`)
+    await request.get(
+      `/api/v1/datasets/uni/ontology/entity?iri=${encodeURIComponent(UNI + 'TeachingAssistant')}`,
+    )
   ).status();
   expect(main).toBe(404);
 
@@ -416,7 +419,7 @@ test('a stale edit is refused and another writer’s commit refreshes the views'
   await create.getByRole('button', { name: 'Preview' }).click();
   await expect(preview(page).locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
   // another writer commits while the preview is open
-  const r = await request.post('/$/ontology/uni/axioms', {
+  const r = await request.post('/api/v1/datasets/uni/ontology/axioms', {
     data: { add: [{ type: 'SubClassOf', subClass: `${UNI}Seminar`, superClass: `${UNI}Course` }] },
   });
   expect(r.ok()).toBe(true);
@@ -452,7 +455,7 @@ test('a stale edit is refused and another writer’s commit refreshes the views'
   // Course stays open from before
   await expect(page.getByRole('button', { name: 'Collapse Course' })).toBeVisible();
   await expect(page.getByText('Following changes')).toBeVisible();
-  const again = await request.post('/$/ontology/uni/axioms', {
+  const again = await request.post('/api/v1/datasets/uni/ontology/axioms', {
     data: { add: [{ type: 'SubClassOf', subClass: `${UNI}Workshop`, superClass: `${UNI}Course` }] },
   });
   expect(again.ok()).toBe(true);
@@ -495,10 +498,11 @@ test('the mock revert keeps blank nodes and refuses a cell a later commit change
     return (await r.json()) as Answer;
   };
   const headOf = async () =>
-    ((await (await request.get('/$/ontology/uni')).json()) as { commit: number }).commit;
+    ((await (await request.get('/api/v1/datasets/uni/ontology')).json()) as { commit: number })
+      .commit;
   const about = async (iri: string) => {
     const r = await request.get(
-      `/$/ontology/uni/axioms?about=${encodeURIComponent(iri)}&limit=100`,
+      `/api/v1/datasets/uni/ontology/axioms?about=${encodeURIComponent(iri)}&limit=100`,
     );
     // an entity the ontology no longer uses answers 404
     if (r.status() === 404) return '';
@@ -512,22 +516,26 @@ test('the mock revert keeps blank nodes and refuses a cell a later commit change
 
   // a restriction, reverted and then restored by reverting the revert
   const added = await json(
-    await request.post('/$/ontology/uni/axioms?receipt=true', {
+    await request.post('/api/v1/datasets/uni/ontology/axioms?receipt=true', {
       data: { add: ['SubClassOf(uni:Tutorial ObjectSomeValuesFrom(uni:teaches uni:Course))'] },
     }),
   );
   const seq = added.commit!.seq;
   expect(await about(`${UNI}Tutorial`)).toContain('ObjectSomeValuesFrom');
-  const undone = await json(await request.post(`/$/revert/uni?commit=${seq}`, { data: {} }));
+  const undone = await json(
+    await request.post(`/api/v1/datasets/uni/revert?commit=${seq}`, { data: {} }),
+  );
   expect(undone.commit?.seq).toBe(seq + 1);
   expect(undone.changes.deleted).toBeGreaterThan(0);
   expect(await about(`${UNI}Tutorial`)).not.toContain('ObjectSomeValuesFrom');
-  const redone = await json(await request.post(`/$/revert/uni?commit=${seq + 1}`, { data: {} }));
+  const redone = await json(
+    await request.post(`/api/v1/datasets/uni/revert?commit=${seq + 1}`, { data: {} }),
+  );
   expect(redone.changes.inserted).toBe(undone.changes.deleted);
   expect(await about(`${UNI}Tutorial`)).toContain('ObjectSomeValuesFrom');
   // the head holds the changes no longer, so reverting the revert again changes nothing
   const spent = await json(
-    await request.post(`/$/revert/uni?commit=${seq + 1}`, { data: { dryRun: true } }),
+    await request.post(`/api/v1/datasets/uni/revert?commit=${seq + 1}`, { data: { dryRun: true } }),
   );
   expect(spent.upToDate).toBe(true);
   expect(spent.commit).toBeNull();
@@ -543,7 +551,9 @@ test('the mock revert keeps blank nodes and refuses a cell a later commit change
     (await update(`DELETE DATA { ${comment('B')} } ; INSERT DATA { ${comment('C')} }`)).ok(),
   ).toBe(true);
   const head = await headOf();
-  const refused = await request.post(`/$/revert/uni?commit=${ab.commit!.seq}`, { data: {} });
+  const refused = await request.post(`/api/v1/datasets/uni/revert?commit=${ab.commit!.seq}`, {
+    data: {},
+  });
   expect(refused.status()).toBe(409);
   expect((await refused.json()).code).toBe('merge-conflict');
   expect(await headOf()).toBe(head);
@@ -563,11 +573,17 @@ test('the mock revert keeps blank nodes and refuses a cell a later commit change
     }),
   );
   const up = upload.commit!.seq;
-  const off = await json(await request.post(`/$/revert/uni?commit=${up}`, { data: {} }));
+  const off = await json(
+    await request.post(`/api/v1/datasets/uni/revert?commit=${up}`, { data: {} }),
+  );
   expect(off.changes.deleted).toBe(2);
-  const on = await json(await request.post(`/$/revert/uni?commit=${up + 1}`, { data: {} }));
+  const on = await json(
+    await request.post(`/api/v1/datasets/uni/revert?commit=${up + 1}`, { data: {} }),
+  );
   expect(on.changes.inserted).toBe(2);
-  const offAgain = await json(await request.post(`/$/revert/uni?commit=${up + 2}`, { data: {} }));
+  const offAgain = await json(
+    await request.post(`/api/v1/datasets/uni/revert?commit=${up + 2}`, { data: {} }),
+  );
   expect(offAgain.changes.deleted).toBe(2);
 
   // keep and cd, then cd to ab, then ab to ba by another writer: reverting cd to ab
@@ -580,17 +596,21 @@ test('the mock revert keeps blank nodes and refuses a cell a later commit change
     (await update(`DELETE DATA { ${comment('ab')} } ; INSERT DATA { ${comment('ba')} }`)).ok(),
   ).toBe(true);
   const before = await headOf();
-  const clash = await request.post(`/$/revert/uni?commit=${cdab.commit!.seq}`, { data: {} });
+  const clash = await request.post(`/api/v1/datasets/uni/revert?commit=${cdab.commit!.seq}`, {
+    data: {},
+  });
   expect(clash.status()).toBe(409);
   expect(await headOf()).toBe(before);
 
   // a seeded commit has no recorded lines, and the mock diffs its kept states instead
-  const seeded = (await (await request.get('/$/commits/uni?limit=100')).json()) as {
+  const seeded = (await (await request.get('/api/v1/datasets/uni/commits?limit=100')).json()) as {
     commits: { seq: number; kind: string }[];
   };
   // the oldest upload, the seeded load of the ontology (the list is newest first)
   const load = seeded.commits.filter((c) => c.kind === 'upload').at(-1)!;
-  const dry = await request.post(`/$/revert/uni?commit=${load.seq}`, { data: { dryRun: true } });
+  const dry = await request.post(`/api/v1/datasets/uni/revert?commit=${load.seq}`, {
+    data: { dryRun: true },
+  });
   // earlier edits changed cells of that load, so the revert may conflict, but it is
   // computed rather than refused as outside the kept history
   expect([200, 409], await dry.text()).toContain(dry.status());
@@ -602,7 +622,7 @@ test('the mock revert keeps blank nodes and refuses a cell a later commit change
   });
   const first = await json(foaf);
   const back = await json(
-    await request.post(`/$/revert/foaf?commit=${first.commit!.seq}`, { data: {} }),
+    await request.post(`/api/v1/datasets/foaf/revert?commit=${first.commit!.seq}`, { data: {} }),
   );
   expect(back.changes.deleted).toBe(1);
 });

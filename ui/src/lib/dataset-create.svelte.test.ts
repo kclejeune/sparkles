@@ -8,7 +8,7 @@ let replies: ((names: string[]) => void)[];
 beforeEach(() => {
   replies = [];
   vi.stubGlobal('fetch', (url: string) =>
-    url === '/$/datasets'
+    url === '/api/v1/datasets'
       ? new Promise((resolve) =>
           replies.push((names) =>
             resolve(Response.json({ datasets: names.map((name) => ({ name })) })),

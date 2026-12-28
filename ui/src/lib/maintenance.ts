@@ -58,7 +58,11 @@ export function reviewLabel(open: number, oldest?: string, now = Date.now()): st
 export const badgeCount = (n: number) => (n > 99 ? '99+' : String(n));
 
 export const maintenanceStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
-  json<MaintenanceStatus>(`/$/memory/${enc(ds)}/maintenance`, { signal, retry, cache: 'no-store' });
+  json<MaintenanceStatus>(`/api/v1/datasets/${enc(ds)}/memory/maintenance`, {
+    signal,
+    retry,
+    cache: 'no-store',
+  });
 
 const post = (body: unknown): RequestInit => ({
   method: 'POST',
@@ -68,11 +72,11 @@ const post = (body: unknown): RequestInit => ({
 
 /** Start a consolidation pass with the dataset's settings. */
 export const startConsolidation = (ds: string, opts: { dryRun?: boolean } = {}) =>
-  json<IngestTask>(`/$/memory/${enc(ds)}/consolidate`, post(opts));
+  json<IngestTask>(`/api/v1/datasets/${enc(ds)}/memory/consolidate`, post(opts));
 
 /** Start a retention pass with the dataset's settings; a dry run deletes nothing. */
 export const startRetention = (ds: string, opts: { dryRun?: boolean } = {}) =>
-  json<IngestTask>(`/$/memory/${enc(ds)}/retention`, post(opts));
+  json<IngestTask>(`/api/v1/datasets/${enc(ds)}/memory/retention`, post(opts));
 
 /** The kind of a maintenance task, or null for any other ingestion task. */
 export function jobOf(t: Pick<IngestTask, 'input'>): MaintenanceJob | null {

@@ -1,7 +1,7 @@
 // Randomized action sequences over the caller state and the two dialogs that ask for
 // consent. `tear` draws a sequence, shrinks a failing one and prints a `tpbt2_` token that
 // replays it (`PBT_REPLAY=…`). The real `AuthStore`, API client and components run against
-// a server at the `fetch` boundary, which holds every answer to `/$/whoami` until the
+// a server at the `fetch` boundary, which holds every answer to `/api/v1/auth/me` until the
 // sequence gives it, in any order.
 //
 // The checks use what the server answered, and never what `auth` says about it.
@@ -28,7 +28,7 @@ const APPLY = 'application/vnd.sparkles.update-apply+json';
 type Name = 'alice' | 'bob' | 'anonymous';
 type Grant = Level | 'none';
 type Caller = { name: Name; grant: Grant };
-/** One read of `/$/whoami`. Its body is what the server knew when the read arrived. */
+/** One read of `/api/v1/auth/me`. Its body is what the server knew when the read arrived. */
 type Read = { seq: number; caller: Caller; answer: (ok: boolean) => void };
 
 const whoami = ({ name, grant }: Caller, seq: number): Whoami => ({
@@ -104,24 +104,24 @@ class Server {
     init.signal?.throwIfAborted();
     this.requests++;
     const url = new URL(path, 'http://localhost');
-    if (!/^\/\$\/(auth|whoami|refused)/.test(url.pathname))
+    if (!/^\/api\/v1\/(auth|refused)/.test(url.pathname))
       this.log.push(`${init.method ?? 'GET'} ${url.pathname}`);
     if (this.draft && url.pathname.startsWith(`/${DS}@${this.draft}/`))
       return this.#onDraft(url.pathname.endsWith('/update'));
     switch (url.pathname) {
-      case '/$/auth/config':
+      case '/api/v1/auth/config':
         return reply({ enabled: true });
-      case '/$/auth/logout':
+      case '/api/v1/auth/logout':
         this.caller = { name: 'anonymous', grant: 'none' };
         return reply({ redirect: null });
-      case '/$/whoami':
+      case '/api/v1/auth/me':
         return this.#whoami();
-      case '/$/refused':
+      case '/api/v1/refused':
         return this.#refuse();
-      case `/$/datasets/${DS}/clone`:
+      case `/api/v1/datasets/${DS}/clone`:
         this.clones.push(JSON.parse(String(init.body)));
         return this.cloneStatus === 401 ? this.#refuse() : reply({ error: 'taken' }, 409);
-      case `/$/branches/${DS}`:
+      case `/api/v1/datasets/${DS}/branches`:
         if (init.method === 'POST') {
           this.drafts.push(this.draftAllowed());
           this.draft = JSON.parse(String(init.body)).name;
@@ -136,11 +136,11 @@ class Server {
             branches: ['main', this.draft].filter(Boolean).map((name) => this.#row(name)),
           }),
         );
-      case `/$/reason/${DS}`:
+      case `/api/v1/datasets/${DS}/reasoning`:
         return reply({ reasoning: null, head: this.head });
-      case `/$/queries/${DS}`:
+      case `/api/v1/datasets/${DS}/stored-queries`:
         return reply({ queries: [{ name: 'members', kind: 'SELECT', version: VERSION }] });
-      case `/$/queries/${DS}/members`:
+      case `/api/v1/datasets/${DS}/stored-queries/members`:
         this.drafts.push(this.draftAllowed());
         return this.#answer('query', reply({ query: MEMBERS, version: VERSION }));
       case `/${DS}/sparql`:
@@ -348,7 +348,7 @@ async function actOnAuth(action: AuthAction): Promise<void> {
       void auth.recheck();
       return;
     case 'refuse':
-      for (let i = 0; i < action.times; i++) void request('/$/refused').catch(() => {});
+      for (let i = 0; i < action.times; i++) void request('/api/v1/refused').catch(() => {});
       return;
     case 'signIn':
       server.fence = server.reads.length;

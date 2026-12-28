@@ -196,7 +196,7 @@ describe('individual page transport', () => {
     );
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
     const query = new URL(url, 'http://localhost').searchParams;
-    expect(url).toContain('/$/ontology/test/individuals?');
+    expect(url).toContain('/api/v1/datasets/test/ontology/individuals?');
     expect(query.get('branch')).toBe('dev');
     expect(query.get('graph')).toBe('http://example.org/g');
     expect(query.get('imports')).toBe('false');

@@ -4,6 +4,7 @@
 // sections of an entity's page. The page's components take what these return as props,
 // so the editor, DL Query and the term pages of item 461 can reuse them.
 import { request, select } from './api';
+import { branchPath } from './branches';
 import {
   iriName,
   manchesterName,
@@ -159,7 +160,7 @@ export async function fetchHierarchy(
     sourceId: q.sourceId,
     lang: (q.lang ?? iriForm.languages).join(',') || undefined,
   });
-  const res = await request(`/$/ontology/${enc(target)}/hierarchy?${p}`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/hierarchy?${p}`, {
     headers: { Accept: 'application/json' },
     cache: sel.inferences ? 'no-store' : 'default',
     signal,
@@ -189,7 +190,7 @@ export async function fetchTerm(
     incoming: q.incoming,
     lang: (q.lang ?? iriForm.languages).join(',') || undefined,
   });
-  const res = await request(`/$/ontology/${enc(target)}/term?${p}`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/term?${p}`, {
     headers: { Accept: 'application/json' },
     cache: sel.inferences ? 'no-store' : 'default',
     signal,
@@ -206,7 +207,9 @@ export const DOWNLOADS: { format: string; label: string }[] = [
 
 /** The address of an entity's download in `format`. */
 export function downloadHref(target: string, sel: BrowseSelection, iri: string, format: string) {
-  return `/$/ontology/${enc(target)}/term?${params(sel, { iri, format })}`;
+  return branchPath(
+    `/api/v1/datasets/${enc(target)}/ontology/term?${params(sel, { iri, format })}`,
+  );
 }
 
 /** The page of `iri` in the browser (the landing page when it is null). */
@@ -1792,7 +1795,7 @@ export async function fetchIndividuals(
     limit: q.limit,
     lang: (q.lang ?? iriForm.languages).join(',') || undefined,
   });
-  const res = await request(`/$/ontology/${enc(target)}/individuals?${p}`, {
+  const res = await request(`/api/v1/datasets/${enc(target)}/ontology/individuals?${p}`, {
     headers: { Accept: 'application/json' },
     cache: sel.inferences ? 'no-store' : 'default',
     signal,

@@ -1,4 +1,4 @@
-// Layered settings (spec C19): the client of `/$/settings/{ds}/{kind}`, and the logic the
+// Layered settings (spec C19): the client of `/api/v1/datasets/{ds}/settings/{kind}`, and the logic the
 // settings forms share. A kind's answer says where each field comes from, which fields the
 // operator locked and which runtime values a lock ignores. The helpers here turn that into
 // what a form row shows (its source, a lock, a reset), and turn a form's edits into the
@@ -19,7 +19,7 @@ export type JsonObject = { [k: string]: unknown };
 /** A runtime value used in place of a different value of the server's configuration. */
 export type SettingsOverride = { path: string; declared: unknown; runtime: unknown };
 
-/** `GET /$/settings/{ds}/{kind}`, and `GET /$/server/settings/{kind}` with `scope`. */
+/** `GET /api/v1/datasets/{ds}/settings/{kind}`, and `GET /api/v1/server/settings/{kind}` with `scope`. */
 export type SettingsKind = {
   dataset?: string;
   scope?: 'server';
@@ -37,7 +37,7 @@ export type SettingsKind = {
   etag: string;
 };
 
-/** `GET /$/settings/{ds}`. */
+/** `GET /api/v1/datasets/{ds}/settings`. */
 export type DatasetSettings = { dataset: string; kinds: Record<string, SettingsKind> };
 
 /** The kinds of a dataset, in the order the Settings tab shows them. */
@@ -52,7 +52,8 @@ export const DATASET_KINDS = [
 export type DatasetKind = (typeof DATASET_KINDS)[number];
 
 /** The URL of a dataset's kind. */
-export const datasetKindUrl = (ds: string, kind: string) => `/$/settings/${enc(ds)}/${enc(kind)}`;
+export const datasetKindUrl = (ds: string, kind: string) =>
+  `/api/v1/datasets/${enc(ds)}/settings/${enc(kind)}`;
 
 /** The headers of a write: JSON, and `If-Match` when the caller read an ETag. */
 function writeInit(method: string, etag?: string | null, body?: unknown) {
@@ -84,7 +85,7 @@ export const resetKind = (url: string, field?: string | null, etag?: string | nu
 
 /** Every kind of a dataset. */
 export const datasetSettings = (ds: string, signal?: AbortSignal) =>
-  json<DatasetSettings>(`/$/settings/${enc(ds)}`, { signal, cache: 'no-store' });
+  json<DatasetSettings>(`/api/v1/datasets/${enc(ds)}/settings`, { signal, cache: 'no-store' });
 
 // --- paths -------------------------------------------------------------------------
 

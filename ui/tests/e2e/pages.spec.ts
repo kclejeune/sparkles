@@ -117,7 +117,7 @@ test('the dataset page shows the commit history', async ({ page }) => {
 open('a badge counts what waits in the memory review inbox', async ({ page, request }) => {
   const ds = 'review-e2e';
   const agents = 'https://example.org/e2e/memory/agents/';
-  let r = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
+  let r = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } });
   expect(r.ok(), await r.text()).toBe(true);
   // the facts below name known entities and a known predicate
   r = await request.post(`/${ds}/update`, {
@@ -125,11 +125,11 @@ open('a badge counts what waits in the memory review inbox', async ({ page, requ
     data: `INSERT DATA { GRAPH <${EX}people> { <${EX}ada> <${EX}knows> <${EX}charles> . <${EX}grace> a <${EX}Person> } }`,
   });
   expect(r.ok(), await r.text()).toBe(true);
-  r = await request.patch(`/$/settings/${ds}/memory`, {
+  r = await request.patch(`/api/v1/datasets/${ds}/settings/memory`, {
     data: { agentGraphs: [`${agents}*`], consolidatedGraph: 'https://example.org/e2e/memory/ok' },
   });
   expect(r.ok(), await r.text()).toBe(true);
-  r = await request.post(`/${ds}/facts`, {
+  r = await request.post(`/api/v1/datasets/${ds}/memory/facts`, {
     data: {
       graph: `<${agents}agent-7/sessions/s1>`,
       facts: [{ s: `<${EX}ada>`, p: `<${EX}knows>`, o: `<${EX}grace>` }],

@@ -24,14 +24,16 @@ async function update(request: APIRequestContext, target: string, sparql: string
 
 /** A persistent dataset with `<urn:a>` and `<urn:b>`, and a branch `dev` of it. */
 async function dataset(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(r.ok(), await r.text()).toBe(true);
   await update(
     request,
     name,
     'INSERT DATA { <urn:a> <urn:height> 1 ; <urn:age> 1 . <urn:b> <urn:height> 1 }',
   );
-  const b = await request.post(`/$/branches/${name}`, { data: { name: 'dev' } });
+  const b = await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'dev' } });
   expect(b.status(), await b.text()).toBe(201);
 }
 
@@ -39,7 +41,7 @@ const swap = (s: string, p: string, from: number, to: number) =>
   `DELETE DATA { <urn:${s}> <urn:${p}> ${from} } ; INSERT DATA { <urn:${s}> <urn:${p}> ${to} }`;
 
 const mainHead = async (request: APIRequestContext, ds: string) =>
-  (await (await request.get(`/$/branches/${ds}/main`)).json()).head as number;
+  (await (await request.get(`/api/v1/datasets/${ds}/branches/main`)).json()).head as number;
 
 const ask = async (request: APIRequestContext, ds: string, q: string) =>
   (
@@ -84,7 +86,7 @@ open(
     const shapes = `@prefix sh: <http://www.w3.org/ns/shacl#> .
 <urn:TreeShape> a sh:NodeShape ; sh:targetClass <urn:Tree> ;
   sh:property [ sh:path <urn:species> ; sh:minCount 1 ] .`;
-    const g = await request.put('/$/validation/thicket', {
+    const g = await request.put('/api/v1/datasets/thicket/settings/validation', {
       data: { mode: 'reject', shapes: { inline: shapes } },
     });
     expect(g.ok(), await g.text()).toBe(true);
@@ -108,11 +110,13 @@ open('the History graph draws the branches, their forks and merges', async ({ pa
   await dataset(request, 'woods');
   for (let i = 0; i < 6; i++)
     await update(request, 'woods@dev', `INSERT DATA { <urn:d${i}> <urn:p> ${i} }`);
-  const fix = await request.post('/$/branches/woods', { data: { name: 'fix', from: 'dev' } });
+  const fix = await request.post('/api/v1/datasets/woods/branches', {
+    data: { name: 'fix', from: 'dev' },
+  });
   expect(fix.status(), await fix.text()).toBe(201);
   await update(request, 'woods@fix', 'INSERT DATA { <urn:f> <urn:p> 1 }');
   await update(request, 'woods', 'INSERT DATA { <urn:m> <urn:p> 1 }');
-  const m = await request.post('/$/merge/woods', { data: { source: 'dev' } });
+  const m = await request.post('/api/v1/datasets/woods/merge', { data: { source: 'dev' } });
   expect(m.ok(), await m.text()).toBe(true);
 
   await page.goto('/ui/datasets/woods');

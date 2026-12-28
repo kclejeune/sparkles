@@ -101,7 +101,7 @@ describe('draftText', () => {
 
 describe('draftShapesPath', () => {
   it('sends only the options that differ from the defaults', () => {
-    expect(draftShapesPath('t')).toBe('/$/schema/t/shapes');
+    expect(draftShapesPath('t')).toBe('/api/v1/datasets/t/schema/shapes');
     expect(
       draftShapesPath('my ds', {
         support: 0.9,
@@ -110,9 +110,11 @@ describe('draftShapesPath', () => {
         classes: ['http://ex.org/A'],
       }),
     ).toBe(
-      '/$/schema/my%20ds/shapes?support=0.9&closed=true&graph=http%3A%2F%2Fex.org%2Fg&class=http%3A%2F%2Fex.org%2FA',
+      '/api/v1/datasets/my%20ds/schema/shapes?support=0.9&closed=true&graph=http%3A%2F%2Fex.org%2Fg&class=http%3A%2F%2Fex.org%2FA',
     );
-    expect(draftShapesPath('t', { support: 1, graph: 'default' })).toBe('/$/schema/t/shapes');
+    expect(draftShapesPath('t', { support: 1, graph: 'default' })).toBe(
+      '/api/v1/datasets/t/schema/shapes',
+    );
   });
 });
 

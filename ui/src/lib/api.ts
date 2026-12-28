@@ -88,6 +88,43 @@ export type Limits = {
   maxDatasetBytes?: number;
 };
 
+export type ConfigPolicyReason = {
+  code: string;
+  scope?: string;
+};
+
+export type ConfigMethodPolicy = {
+  action: string;
+  permission: string;
+  domain: string;
+  owner: 'runtime' | 'config';
+  writable: boolean;
+  reason: ConfigPolicyReason | null;
+};
+
+export type ConfigCapabilities = {
+  version: number;
+  generation: number;
+  lockConfig: boolean;
+  owners: Record<string, 'runtime' | 'config'>;
+  locked: string[];
+  operations: Record<string, ConfigMethodPolicy>;
+  serverSettings: Record<string, { methods: Record<string, ConfigMethodPolicy> }>;
+  datasetSettings: Record<
+    string,
+    { layered: boolean; methods: Record<string, ConfigMethodPolicy> }
+  >;
+};
+
+export type ServerCapabilities = {
+  claims?: {
+    profiles: number[];
+    propose: string;
+    resolve: string;
+  };
+  config?: ConfigCapabilities;
+};
+
 export type ServerInfo = {
   /** Absent for anonymous callers of a server with authentication. */
   version?: string;
@@ -98,6 +135,10 @@ export type ServerInfo = {
   limits?: Limits;
   /** Absent on servers that predate it. */
   readOnly?: boolean;
+  /** Configuration domains locked independently of read-only mode. */
+  locked?: string[];
+  /** Typed operations and configuration write policy discovered from the server. */
+  capabilities?: ServerCapabilities;
   /** The MapLibre style of maps (`serve --map-style-url`); null: the bundled basemap. */
   mapStyleUrl?: string | null;
 };
@@ -851,11 +892,11 @@ const jsonBody = (body: unknown): RequestInit => ({
 // --- server ------------------------------------------------------------------
 
 export async function ping(signal?: AbortSignal, retry?: PollRetry): Promise<string> {
-  const res = await request('/$/ping', { signal, retry, cache: 'no-store' });
+  const res = await request('/api/v1/server/live', { signal, retry, cache: 'no-store' });
   return res.text();
 }
 
-export const serverInfo = (retry?: PollRetry) => json<ServerInfo>('/$/server', { retry });
+export const serverInfo = (retry?: PollRetry) => json<ServerInfo>('/api/v1/server', { retry });
 
 let serverInfoCache: { at: number; info: Promise<ServerInfo> } | null = null;
 
@@ -878,7 +919,7 @@ export function cachedServerInfo(maxAgeMs = 60_000): Promise<ServerInfo> {
 export async function ready(signal?: AbortSignal): Promise<ReadyInfo> {
   let res: Response;
   try {
-    res = await fetch('/$/ready', { signal, cache: 'no-store' });
+    res = await fetch('/api/v1/server/ready', { signal, cache: 'no-store' });
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e;
     throw new ApiError(0, 'Cannot reach the Sparkles server', {
@@ -891,7 +932,7 @@ export async function ready(signal?: AbortSignal): Promise<ReadyInfo> {
 
 /** The metrics registry as JSON (`404` when the server runs with `--no-metrics`). */
 export const metricsSnapshot = (signal?: AbortSignal, retry?: PollRetry) =>
-  json<MetricsSnapshot>('/$/metrics?format=json', {
+  json<MetricsSnapshot>('/api/v1/server/metrics?format=json', {
     signal,
     retry,
     cache: 'no-store',
@@ -956,7 +997,7 @@ export type FormatResult = {
  * formatter refuses its own output (`unsafe-format`, `unstable-format`, `unsupported-syntax`).
  */
 export const format = (req: FormatRequest, signal?: AbortSignal) =>
-  json<FormatResult>('/$/format', { ...jsonBody(req), ...workspaceRead(signal) });
+  json<FormatResult>('/api/v1/tools/format', { ...jsonBody(req), ...workspaceRead(signal) });
 
 export type LintSeverity = 'error' | 'warning' | 'info' | 'hint';
 
@@ -1001,7 +1042,7 @@ export type LintResult = {
  * server turned formatting off.
  */
 export const lint = (req: LintRequest, signal?: AbortSignal) =>
-  json<LintResult>('/$/lint', { ...jsonBody(req), ...workspaceRead(signal) });
+  json<LintResult>('/api/v1/tools/lint', { ...jsonBody(req), ...workspaceRead(signal) });
 
 // --- datasets -----------------------------------------------------------------
 
@@ -1009,31 +1050,34 @@ export async function listDatasets(
   retry?: PollRetry,
   requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized'> = {},
 ): Promise<DatasetInfo[]> {
-  const body = await json<{ datasets: DatasetInfo[] }>('/$/datasets', { retry, ...requestOptions });
+  const body = await json<{ datasets: DatasetInfo[] }>('/api/v1/datasets', {
+    retry,
+    ...requestOptions,
+  });
   return body?.datasets ?? [];
 }
 
 export const getDataset = (
   ds: string,
   requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized'> = {},
-) => json<DatasetInfo>(`/$/datasets/${enc(ds)}`, { cache: 'no-store', ...requestOptions });
+) => json<DatasetInfo>(`/api/v1/datasets/${enc(ds)}`, { cache: 'no-store', ...requestOptions });
 
-/** `POST /$/datasets`; `text` enables full-text search on the new dataset. */
+/** `POST /api/v1/datasets`; `text` enables full-text search on the new dataset. */
 export const createDataset = (
   dbName: string,
   dbType: DatasetType,
   opts: { text?: boolean | TextConfig } = {},
   requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized' | 'beforeSend'> = {},
 ) =>
-  json<DatasetInfo>('/$/datasets', {
+  json<DatasetInfo>('/api/v1/datasets', {
     ...jsonBody({ dbName, dbType, ...opts }),
     ...requestOptions,
   });
 
 export const deleteDataset = (ds: string) =>
-  json<unknown>(`/$/datasets/${enc(ds)}`, { method: 'DELETE' });
+  json<unknown>(`/api/v1/datasets/${enc(ds)}`, { method: 'DELETE' });
 
-/** `GET /$/stats/{ds}`, of the state `at` selects when given. */
+/** `GET /api/v1/datasets/{ds}/stats`, of the state `at` selects when given. */
 export const datasetStats = (
   ds: string,
   at?: string,
@@ -1041,47 +1085,55 @@ export const datasetStats = (
   retry?: PollRetry,
   onUnauthorized?: () => void,
 ) =>
-  json<DatasetStats>(`/$/stats/${enc(ds)}${at ? `?at=${enc(at)}` : ''}`, {
+  json<DatasetStats>(`/api/v1/datasets/${enc(ds)}/stats${at ? `?at=${enc(at)}` : ''}`, {
     ...workspaceRead(signal),
     ...(onUnauthorized ? { onUnauthorized } : {}),
     retry,
   });
 
 export const compact = (ds: string, beforeSend?: () => void) =>
-  json<Task>(`/$/compact/${enc(ds)}`, { method: 'POST', beforeSend });
+  json<Task>(`/api/v1/datasets/${enc(ds)}/compact`, { method: 'POST', beforeSend });
 
-/** `GET /$/compaction/{ds}`. */
+/** `GET /api/v1/datasets/{ds}/settings/compaction`. */
 export const compactionStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
-  json<CompactionStatus>(`/$/compaction/${enc(ds)}`, { signal, retry, cache: 'no-store' });
+  json<CompactionStatus>(`/api/v1/datasets/${enc(ds)}/settings/compaction`, {
+    signal,
+    retry,
+    cache: 'no-store',
+  });
 
-/** `GET /$/tiering/{ds}`. */
+/** `GET /api/v1/datasets/{ds}/tiering`. */
 export const tieringStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
-  json<TieringStatus>(`/$/tiering/${enc(ds)}`, { signal, retry, cache: 'no-store' });
+  json<TieringStatus>(`/api/v1/datasets/${enc(ds)}/tiering`, { signal, retry, cache: 'no-store' });
 
-/** Replace the dataset's own compaction settings (`PUT /$/compaction/{ds}`). */
+/** Replace the dataset's own compaction settings (`PUT /api/v1/datasets/{ds}/settings/compaction`). */
 export const setCompaction = (ds: string, own: Partial<CompactionPolicy>) =>
-  json<CompactionStatus>(`/$/compaction/${enc(ds)}`, {
+  json<CompactionStatus>(`/api/v1/datasets/${enc(ds)}/settings/compaction`, {
     ...jsonBody(own),
     method: 'PUT',
   });
 
-/** Remove the dataset's own compaction settings (`DELETE /$/compaction/{ds}`). */
+/** Remove the dataset's own compaction settings (`DELETE /api/v1/datasets/{ds}/settings/compaction`). */
 export const clearCompaction = (ds: string) =>
-  json<CompactionStatus>(`/$/compaction/${enc(ds)}`, { method: 'DELETE' });
+  json<CompactionStatus>(`/api/v1/datasets/${enc(ds)}/settings/compaction`, { method: 'DELETE' });
 
-/** `GET /$/describe/{ds}`. */
+/** `GET /api/v1/datasets/{ds}/settings/describe`. */
 export const describeSetting = (ds: string) =>
-  json<DescribeSetting>(`/$/describe/${enc(ds)}`, { cache: 'no-store' });
+  json<DescribeSetting>(`/api/v1/datasets/${enc(ds)}/settings/describe`, { cache: 'no-store' });
 
-/** Replace the dataset's DESCRIBE setting (`PUT /$/describe/{ds}`). */
+/** Replace the dataset's DESCRIBE setting (`PUT /api/v1/datasets/{ds}/settings/describe`). */
 export const setDescribeSetting = (ds: string, o: DescribeOptions) =>
-  json<DescribeSetting>(`/$/describe/${enc(ds)}`, { ...jsonBody(o), method: 'PUT' });
+  json<DescribeSetting>(`/api/v1/datasets/${enc(ds)}/settings/describe`, {
+    ...jsonBody(o),
+    method: 'PUT',
+  });
 
-/** Back to the server's defaults (`DELETE /$/describe/{ds}`). */
+/** Back to the server's defaults (`DELETE /api/v1/datasets/{ds}/settings/describe`). */
 export const clearDescribeSetting = (ds: string) =>
-  json<DescribeSetting>(`/$/describe/${enc(ds)}`, { method: 'DELETE' });
+  json<DescribeSetting>(`/api/v1/datasets/${enc(ds)}/settings/describe`, { method: 'DELETE' });
 
-export const backup = (ds: string) => json<Task>(`/$/backup/${enc(ds)}`, { method: 'POST' });
+export const backup = (ds: string) =>
+  json<Task>(`/api/v1/datasets/${enc(ds)}/dumps`, { method: 'POST' });
 
 export type ReasonInputs = {
   dataGraphs: string[];
@@ -1094,7 +1146,7 @@ export type ReasonInputs = {
 };
 export const reason = (ds: string, profile: ReasonProfile, rules?: string, inputs?: ReasonInputs) =>
   json<Task>(
-    `/$/reason/${enc(ds)}`,
+    `/api/v1/datasets/${enc(ds)}/reasoning`,
     jsonBody({
       profile,
       rules: profile === 'rules' ? rules : undefined,
@@ -1103,29 +1155,31 @@ export const reason = (ds: string, profile: ReasonProfile, rules?: string, input
     }),
   );
 
-/** Drop the dataset's cached query results (`POST /$/cache/clear/{ds}`, a Sparkles extension). */
+/** Drop the dataset's cached query results (`POST /api/v1/datasets/{ds}/cache/evictions`). */
 export const clearResultCache = (ds: string) =>
-  json<{ cleared: number; bytes: number }>(`/$/cache/clear/${enc(ds)}`, {
+  json<{ cleared: number; bytes: number }>(`/api/v1/datasets/${enc(ds)}/cache/evictions`, {
     method: 'POST',
   });
 
 export const dropInferences = (ds: string) =>
-  json<unknown>(`/$/reason/${enc(ds)}`, { method: 'DELETE' });
+  json<unknown>(`/api/v1/datasets/${enc(ds)}/reasoning`, { method: 'DELETE' });
 
 export async function listTasks(retry?: PollRetry): Promise<Task[]> {
-  const body = await json<Task[] | { tasks: Task[] }>('/$/tasks', { retry });
+  const body = await json<Task[] | { tasks: Task[] }>('/api/v1/server/tasks', { retry });
   return Array.isArray(body) ? body : (body?.tasks ?? []);
 }
 
 export const getTask = (id: string, signal?: AbortSignal) =>
-  json<Task>(`/$/tasks/${enc(id)}`, { signal });
+  json<Task>(`/api/v1/server/tasks/${enc(id)}`, { signal });
 
-/** `DELETE /$/tasks/{id}`: stop a cancellable task. */
+/** `POST /api/v1/server/tasks/{id}/cancel`: stop a cancellable task. */
 export const cancelTask = (id: string) =>
-  json<unknown>(`/$/tasks/${enc(id)}`, { method: 'DELETE' });
+  json<unknown>(`/api/v1/server/tasks/${enc(id)}/cancel`, { method: 'POST' });
 
 export async function prefixes(ds: string): Promise<Record<string, string>> {
-  const body = await json<{ prefixes: Record<string, string> }>(`/$/prefixes/${enc(ds)}`);
+  const body = await json<{ prefixes: Record<string, string> }>(
+    `/api/v1/datasets/${enc(ds)}/settings/prefixes`,
+  );
   return body?.prefixes ?? {};
 }
 
@@ -1326,7 +1380,10 @@ function schemaParams(opts: SchemaOptions, cursor?: string): string {
 
 /** `GET /$/schema/{ds}`: the report with the first page of classes and predicates. */
 export const schemaSummary = (ds: string, opts: SchemaOptions = {}) =>
-  json<SchemaSummary>(`/$/schema/${enc(ds)}${schemaParams(opts)}`, workspaceRead(opts.signal));
+  json<SchemaSummary>(
+    `/api/v1/datasets/${enc(ds)}/schema${schemaParams(opts)}`,
+    workspaceRead(opts.signal),
+  );
 
 /** One page of `GET /$/schema/{ds}/classes|predicates` after `cursor`. */
 export function schemaPage<K extends 'classes' | 'predicates'>(
@@ -1336,7 +1393,7 @@ export function schemaPage<K extends 'classes' | 'predicates'>(
   opts: SchemaOptions = {},
 ): Promise<Page<K extends 'classes' ? SchemaClass : SchemaPredicate>> {
   return json(
-    `/$/schema/${enc(ds)}/${list}${schemaParams(opts, cursor)}`,
+    `/api/v1/datasets/${enc(ds)}/schema/${list}${schemaParams(opts, cursor)}`,
     workspaceRead(opts.signal),
   );
 }
@@ -1508,7 +1565,9 @@ export async function queryWithReplay(
   opts: QueryOptions = {},
 ): Promise<{ result: SparklesResult; replay?: QueryReplay; identityConflict?: boolean }> {
   const stored = typeof input !== 'string';
-  const path = `/${enc(ds)}/${stored ? `queries/${enc(input.name)}` : 'sparql'}`;
+  const path = stored
+    ? `/api/v1/datasets/${enc(ds)}/stored-queries/${enc(input.name)}/run`
+    : `/${enc(ds)}/sparql`;
   const contentType = stored ? 'application/x-www-form-urlencoded' : 'application/sparql-query';
   const payload = stored ? new URLSearchParams(input.values).toString() : input;
   // A saved read must stay read-only even on older servers. Writes reject
@@ -1786,7 +1845,7 @@ export function explain(
     reasoning: opts.reasoning,
     reasoningProfile: opts.reasoningProfile,
   });
-  return json<ExplainResult>(`/${enc(ds)}/explain${params}`, {
+  return json<ExplainResult>(`/api/v1/datasets/${enc(ds)}/sparql/plan${params}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ query: sparql }).toString(),
@@ -2091,7 +2150,7 @@ function shexRequest(
   if (opts.base) p.set('base', opts.base);
   if (format !== 'json') p.set('format', format);
   const qs = p.toString();
-  return request(`/${enc(ds)}/shex${qs ? `?${qs}` : ''}`, {
+  return request(`/api/v1/datasets/${enc(ds)}/validation/shex${qs ? `?${qs}` : ''}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2438,15 +2497,15 @@ export function parseInferencesHeader(v: string | null): InferencesNotice | unde
 
 export async function reasonStatus(ds: string, retry?: PollRetry): Promise<ReasoningStatus | null> {
   const body = await json<ReasoningStatus | { reasoning: null; head: number }>(
-    `/$/reason/${enc(ds)}`,
+    `/api/v1/datasets/${enc(ds)}/reasoning`,
     { retry },
   );
   return body && 'profile' in body ? body : null;
 }
 
-/** The dataset's own automatic re-run setting (`PUT /$/reason/{ds}/auto`). */
+/** The dataset's own automatic re-run setting (`PUT /api/v1/datasets/{ds}/settings/reason-auto`). */
 export const setAutoReasoning = (ds: string, enabled: boolean) =>
-  json<ReasoningStatus>(`/$/reason/${enc(ds)}/auto`, {
+  json<ReasoningStatus>(`/api/v1/datasets/${enc(ds)}/settings/reason-auto`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled }),
@@ -2454,19 +2513,22 @@ export const setAutoReasoning = (ds: string, enabled: boolean) =>
 
 /** Drop the dataset's own setting: the server's `--auto-reason` applies again. */
 export const clearAutoReasoning = (ds: string) =>
-  json<ReasoningStatus>(`/$/reason/${enc(ds)}/auto`, { method: 'DELETE' });
+  json<ReasoningStatus>(`/api/v1/datasets/${enc(ds)}/settings/reason-auto`, { method: 'DELETE' });
 
 /** Re-run the recorded profile (including custom rules). */
 export const rerunReasoning = (ds: string, refreshImports?: boolean) =>
-  json<Task>(`/$/reason/${enc(ds)}`, jsonBody({ rerun: true, refreshImports }));
+  json<Task>(`/api/v1/datasets/${enc(ds)}/reasoning`, jsonBody({ rerun: true, refreshImports }));
 
-/** `GET /$/reason/{ds}/query`: the dataset's query-time reasoning setting and OWL 2 QL check. */
+/** `GET /api/v1/datasets/{ds}/settings/reason-query`: the dataset's query-time reasoning setting and OWL 2 QL check. */
 export async function queryReasoningStatus(
   ds: string,
   signal?: AbortSignal,
 ): Promise<QueryReasoningConfig | null> {
   try {
-    return await json<QueryReasoningConfig>(`/$/reason/${enc(ds)}/query`, workspaceRead(signal));
+    return await json<QueryReasoningConfig>(
+      `/api/v1/datasets/${enc(ds)}/settings/reason-query`,
+      workspaceRead(signal),
+    );
   } catch (e) {
     if (e instanceof ApiError && (e.status === 404 || e.status === 501)) return null;
     throw e;
@@ -2578,7 +2640,7 @@ export function entailmentDiff(
 ): Promise<EntailmentDiff> {
   const query = new URLSearchParams({ from, to });
   if (opts.profile) query.set('profile', opts.profile);
-  return json<EntailmentDiff>(`/$/reason/${enc(ds)}/diff?${query}`, {
+  return json<EntailmentDiff>(`/api/v1/datasets/${enc(ds)}/reasoning/diff?${query}`, {
     signal: opts.signal,
     cache: 'no-store',
   });
@@ -2599,7 +2661,7 @@ export function justify(
     signal?: AbortSignal;
   } = {},
 ): Promise<JustificationReport> {
-  return json<JustificationReport>(`/$/reason/${enc(ds)}/justify`, {
+  return json<JustificationReport>(`/api/v1/datasets/${enc(ds)}/reasoning/justify`, {
     ...jsonBody({
       ...target,
       at: opts.at,
@@ -2629,9 +2691,12 @@ export function diagnostics(ds: string, opts: DiagnosticsOptions = {}): Promise<
   if (opts.closure) p.set('closure', opts.closure);
   if (opts.justify) p.set('justify', 'true');
   const qs = p.toString();
-  return json<DiagnosticsReport>(`/$/reason/${enc(ds)}/diagnostics${qs ? `?${qs}` : ''}`, {
-    signal: opts.signal,
-  });
+  return json<DiagnosticsReport>(
+    `/api/v1/datasets/${enc(ds)}/reasoning/diagnostics${qs ? `?${qs}` : ''}`,
+    {
+      signal: opts.signal,
+    },
+  );
 }
 
 // --- clone ------------------------------------------------------------------------
@@ -2656,7 +2721,7 @@ export type DatasetOrigin = {
 
 /** Copy one snapshot of `ds` into the new dataset `name` (a task); see `cloneBody`. */
 export const cloneDataset = (ds: string, name: string, opts: CloneOptions = {}) =>
-  json<Task>(`/$/datasets/${enc(ds)}/clone`, jsonBody(cloneBody(name, opts)));
+  json<Task>(`/api/v1/datasets/${enc(ds)}/clone`, jsonBody(cloneBody(name, opts)));
 
 // --- commits ----------------------------------------------------------------------
 
@@ -2769,7 +2834,7 @@ export function commits(
   if (opts.limit != null) p.set('limit', String(opts.limit));
   if (opts.before != null) p.set('before', String(opts.before));
   const qs = p.toString();
-  return json<CommitPage>(`/$/commits/${enc(ds)}${qs ? `?${qs}` : ''}`, {
+  return json<CommitPage>(`/api/v1/datasets/${enc(ds)}/commits${qs ? `?${qs}` : ''}`, {
     ...workspaceRead(opts.signal),
     cache: 'no-store',
   });
@@ -2778,7 +2843,7 @@ export function commits(
 /** `GET /$/commits/{ds}/{ref}`: one commit, by `42`, `commit:42` or `head`. */
 export const commit = (ds: string, ref: string, signal?: AbortSignal) =>
   json<{ dataset: string; datasetId: string; commit: Commit }>(
-    `/$/commits/${enc(ds)}/${encodeURIComponent(ref)}`,
+    `/api/v1/datasets/${enc(ds)}/commits/${encodeURIComponent(ref)}`,
     { signal, cache: 'no-store' },
   ).then((r) => r.commit);
 
@@ -2823,7 +2888,7 @@ export function commitTimeline(
   if (opts.from != null) p.set('from', String(opts.from));
   if (opts.to != null) p.set('to', String(opts.to));
   const qs = p.toString();
-  return json<CommitTimeline>(`/$/commits/${enc(ds)}/timeline${qs ? `?${qs}` : ''}`, {
+  return json<CommitTimeline>(`/api/v1/datasets/${enc(ds)}/commits/timeline${qs ? `?${qs}` : ''}`, {
     signal: opts.signal,
     cache: 'no-store',
   });
@@ -2873,7 +2938,7 @@ export const branches = (
   beforeSend?: () => void,
   onUnauthorized?: () => void,
 ) =>
-  json<BranchList>(`/$/branches/${enc(ds)}`, {
+  json<BranchList>(`/api/v1/datasets/${enc(ds)}/branches`, {
     ...workspaceRead(signal),
     ...(onUnauthorized ? { onUnauthorized } : {}),
     retry,
@@ -2890,23 +2955,23 @@ export const createBranch = (
   ds: string,
   body: { name: string; from?: string; at?: string; protected?: boolean; note?: string },
   beforeSend?: () => void,
-) => json<Branch>(`/$/branches/${enc(ds)}`, { ...jsonBody(body), beforeSend });
+) => json<Branch>(`/api/v1/datasets/${enc(ds)}/branches`, { ...jsonBody(body), beforeSend });
 
-/** `PATCH /$/branches/{ds}/{name}`: rename, change protection or edit its note. */
+/** `PATCH /api/v1/datasets/{ds}/branches/{name}`: rename, change protection or edit its note. */
 export const updateBranch = (
   ds: string,
   name: string,
   body: { name?: string; protected?: boolean; note?: string | null },
   beforeSend?: () => void,
 ) =>
-  json<Branch & { grantsChanged?: number }>(`/$/branches/${enc(ds)}/${enc(name)}`, {
+  json<Branch & { grantsChanged?: number }>(`/api/v1/datasets/${enc(ds)}/branches/${enc(name)}`, {
     ...jsonBody(body),
     method: 'PATCH',
     beforeSend,
   });
 
 /**
- * `DELETE /$/branches/{ds}/{name}`. Without `force`, a branch with unmerged commits answers
+ * `DELETE /api/v1/datasets/{ds}/branches/{name}`. Without `force`, a branch with unmerged commits answers
  * `409` `unmerged`, and a branch that others start from answers `409` `has-children`.
  */
 export async function deleteBranch(
@@ -2915,7 +2980,7 @@ export async function deleteBranch(
   force = false,
   beforeSend?: () => void,
 ): Promise<void> {
-  await request(`/$/branches/${enc(ds)}/${enc(name)}${force ? '?force=true' : ''}`, {
+  await request(`/api/v1/datasets/${enc(ds)}/branches/${enc(name)}${force ? '?force=true' : ''}`, {
     method: 'DELETE',
     beforeSend,
   });
@@ -2963,8 +3028,8 @@ export type MergeOutcome = {
   gate?: GateVerdict | null;
 };
 
-/** `GET /$/merge/{ds}?source=&target=`: what merging would do. It never writes. */
-export function mergePreview(
+/** `POST /api/v1/datasets/{ds}/merge` with `dryRun: true`: what merging would do. It never writes. */
+export async function mergePreview(
   ds: string,
   source: string,
   target: string,
@@ -2973,20 +3038,41 @@ export function mergePreview(
   limit?: number,
   analysis: { entailments?: boolean; profile?: string } = {},
 ): Promise<MergeOutcome> {
-  const p = new URLSearchParams({ source, target });
-  if (limit != null) p.set('limit', String(limit));
-  if (analysis.entailments) p.set('entailments', 'true');
-  if (analysis.profile) p.set('profile', analysis.profile);
-  return json<MergeOutcome>(`/$/merge/${enc(ds)}?${p}`, { signal, cache: 'no-store' });
+  const body: MergeRequest = {
+    source,
+    target,
+    dryRun: true,
+    ...(limit != null ? { limit } : {}),
+    ...(analysis.entailments ? { entailments: true } : {}),
+    ...(analysis.profile ? { profile: analysis.profile } : {}),
+  };
+  const res = await json<MergeOutcome | MergeDryRun>(`/api/v1/datasets/${enc(ds)}/merge`, {
+    ...jsonBody(body),
+    signal,
+    cache: 'no-store',
+  });
+  if ('dryRun' in res && res.dryRun && res.merge) {
+    return {
+      ...res.merge,
+      ...('entailments' in res ? { entailments: res.entailments } : {}),
+      ...(res.entailmentsUnavailable !== undefined
+        ? { entailmentsUnavailable: res.entailmentsUnavailable }
+        : {}),
+      ...(res.outcome !== undefined && res.merge.previewOutcome === undefined
+        ? { previewOutcome: res.outcome }
+        : {}),
+    };
+  }
+  return res as MergeOutcome;
 }
 
 /**
- * `POST /$/merge/{ds}`. `expect` holds the heads the caller saw, and a head that moved
+ * `POST /api/v1/datasets/{ds}/merge`. `expect` holds the heads the caller saw, and a head that moved
  * since answers `409` `head-moved`. Conflicts answer `409` `merge-conflict` with the
  * report as the error's `body`.
  */
 export const merge = (ds: string, body: MergeRequest, beforeSend?: () => void) =>
-  json<MergeOutcome>(`/$/merge/${enc(ds)}`, { ...jsonBody(body), beforeSend });
+  json<MergeOutcome>(`/api/v1/datasets/${enc(ds)}/merge`, { ...jsonBody(body), beforeSend });
 
 /** A choice for conflicts: per graph, per subject or per cell (terms in N-Triples). */
 export type Resolution = {
@@ -3050,11 +3136,14 @@ export type MergeDryRun = {
 };
 export type WritePreview = MergeDryRun;
 
-/** `POST /$/merge/{ds}` with `dryRun: true`. */
+/** `POST /api/v1/datasets/{ds}/merge` with `dryRun: true`. */
 export const mergeDryRun = (ds: string, body: MergeRequest, signal?: AbortSignal) =>
-  json<MergeDryRun>(`/$/merge/${enc(ds)}`, { ...jsonBody({ ...body, dryRun: true }), signal });
+  json<MergeDryRun>(`/api/v1/datasets/${enc(ds)}/merge`, {
+    ...jsonBody({ ...body, dryRun: true }),
+    signal,
+  });
 
-/** `GET /$/commit-graph/{ds}`: the commits of several branches, newest first. */
+/** `GET /api/v1/datasets/{ds}/commit-graph`: the commits of several branches, newest first. */
 export function commitGraph(
   ds: string,
   opts: { branches?: string[]; limit?: number; next?: string | null; signal?: AbortSignal } = {},
@@ -3065,7 +3154,10 @@ export function commitGraph(
   if (opts.branches?.length) p.set('branches', opts.branches.join(','));
   if (opts.limit != null) p.set('limit', String(opts.limit));
   const qs = p.toString();
-  return json<CommitGraphPage>(`/$/commit-graph/${enc(ds)}${qs ? `?${qs}` : ''}`, init);
+  return json<CommitGraphPage>(
+    `/api/v1/datasets/${enc(ds)}/commit-graph${qs ? `?${qs}` : ''}`,
+    init,
+  );
 }
 
 // --- spatial index (GeoSPARQL) -----------------------------------------------------
@@ -3136,28 +3228,32 @@ export async function geoStatus(
   signal?: AbortSignal,
   retry?: PollRetry,
 ): Promise<GeoStatus | null> {
-  const body = await json<GeoStatus | { enabled: false }>(`/$/geo/${enc(ds)}`, {
-    signal,
-    retry,
-    cache: 'no-store',
-  });
+  const body = await json<GeoStatus | { enabled: false }>(
+    `/api/v1/datasets/${enc(ds)}/indexes/geo`,
+    {
+      signal,
+      retry,
+      cache: 'no-store',
+    },
+  );
   return body && body.enabled ? body : null;
 }
 
 /** Enable or reconfigure the spatial index; the index is built by the returned task. */
 export const geoConfigure = (ds: string, config: GeoConfig = {}) =>
-  json<Task>(`/$/geo/${enc(ds)}`, {
+  json<Task>(`/api/v1/datasets/${enc(ds)}/indexes/geo`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
   });
 
 /** Disable the spatial index (removes geo.json). */
-export const geoDisable = (ds: string) => json<unknown>(`/$/geo/${enc(ds)}`, { method: 'DELETE' });
+export const geoDisable = (ds: string) =>
+  json<unknown>(`/api/v1/datasets/${enc(ds)}/indexes/geo`, { method: 'DELETE' });
 
 /** Rebuild the index from the current data (`409` while a build runs). */
 export const geoRebuild = (ds: string) =>
-  json<Task>(`/$/geo/${enc(ds)}/rebuild`, { method: 'POST' });
+  json<Task>(`/api/v1/datasets/${enc(ds)}/indexes/geo/rebuild`, { method: 'POST' });
 
 /** A GeoJSON geometry in CRS84 (longitude, latitude). */
 export type GeoJsonGeometry = {
@@ -3204,15 +3300,15 @@ export function geoBox(ds: string, q: GeoBoxQuery, signal?: AbortSignal) {
   if (q.predicate) p.set('predicate', q.predicate);
   if (q.limit != null) p.set('limit', String(q.limit));
   if (q.tolerance != null) p.set('tolerance', String(q.tolerance));
-  return json<GeoFeatureCollection>(`/${enc(ds)}/geo?${p}`, { signal });
+  return json<GeoFeatureCollection>(`/api/v1/datasets/${enc(ds)}/search/geo?${p}`, { signal });
 }
 
-/** One literal's outcome of `POST /$/geo/convert`. */
+/** One literal's outcome of `POST /api/v1/tools/geo/convert`. */
 export type GeoConverted = { geometry: GeoJsonGeometry } | { error: string };
 
-/** `POST /$/geo/convert`: geometry literals as CRS84 GeoJSON, in order. */
+/** `POST /api/v1/tools/geo/convert`: geometry literals as CRS84 GeoJSON, in order. */
 export const geoConvert = (literals: { value: string; datatype: string }[], signal?: AbortSignal) =>
-  json<{ results: GeoConverted[] }>(`/$/geo/convert`, {
+  json<{ results: GeoConverted[] }>(`/api/v1/tools/geo/convert`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ literals }),
@@ -3258,17 +3354,20 @@ export async function textStatus(
   signal?: AbortSignal,
   retry?: PollRetry,
 ): Promise<TextStatus | null> {
-  const body = await json<TextStatus | { enabled: false }>(`/$/text/${enc(ds)}`, {
-    ...workspaceRead(signal),
-    retry,
-    cache: 'no-store',
-  });
+  const body = await json<TextStatus | { enabled: false }>(
+    `/api/v1/datasets/${enc(ds)}/indexes/text`,
+    {
+      ...workspaceRead(signal),
+      retry,
+      cache: 'no-store',
+    },
+  );
   return body && body.enabled ? body : null;
 }
 
 /** Enable or reconfigure full-text search; the index is built by the returned task. */
 export const enableText = (ds: string, config: TextConfig = {}) =>
-  json<Task>(`/$/text/${enc(ds)}`, {
+  json<Task>(`/api/v1/datasets/${enc(ds)}/indexes/text`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -3276,11 +3375,11 @@ export const enableText = (ds: string, config: TextConfig = {}) =>
 
 /** Disable full-text search and delete the index. */
 export const disableText = (ds: string) =>
-  json<unknown>(`/$/text/${enc(ds)}`, { method: 'DELETE' });
+  json<unknown>(`/api/v1/datasets/${enc(ds)}/indexes/text`, { method: 'DELETE' });
 
 /** Rebuild the index from the current data (`409` while a rebuild runs). */
 export const rebuildText = (ds: string) =>
-  json<Task>(`/$/text/${enc(ds)}/rebuild`, { method: 'POST' });
+  json<Task>(`/api/v1/datasets/${enc(ds)}/indexes/text/rebuild`, { method: 'POST' });
 
 // --- vector indexes ----------------------------------------------------------------
 
@@ -3466,7 +3565,7 @@ export type VectorRecall = {
 };
 
 const vectorPath = (ds: string, name?: string) =>
-  `/$/vector/${enc(ds)}${name == null ? '' : `/${enc(name)}`}`;
+  `/api/v1/datasets/${enc(ds)}/indexes/vector${name == null ? '' : `/${enc(name)}`}`;
 
 /**
  * The vector indexes and packed predicates of a dataset. Servers that predate vector
@@ -3489,10 +3588,13 @@ export type ProjectableIndex = {
  * dataset, so its maps hold the vectors it may read and use PCA alone.
  */
 export const vectorProjections = (ds: string, signal?: AbortSignal) =>
-  json<{ limited: boolean; indexes: ProjectableIndex[] }>(`/$/vector-projections/${enc(ds)}`, {
-    ...workspaceRead(signal),
-    cache: 'no-store',
-  });
+  json<{ limited: boolean; indexes: ProjectableIndex[] }>(
+    `/api/v1/datasets/${enc(ds)}/indexes/vector-projections`,
+    {
+      ...workspaceRead(signal),
+      cache: 'no-store',
+    },
+  );
 
 /** Create or replace an index. Its build is the returned task, and `409` means another index has the predicate. */
 export const putVectorIndex = (ds: string, name: string, config: VectorIndexConfig) =>
@@ -3587,23 +3689,26 @@ export type SnapshotList = {
   snapshots: NamedSnapshot[];
 };
 
-/** `GET /$/snapshots/{ds}`, sorted by commit then name. */
+/** `GET /api/v1/datasets/{ds}/snapshots`, sorted by commit then name. */
 export const snapshots = (ds: string, signal?: AbortSignal) =>
-  json<SnapshotList>(`/$/snapshots/${enc(ds)}`, { ...workspaceRead(signal), cache: 'no-store' });
+  json<SnapshotList>(`/api/v1/datasets/${enc(ds)}/snapshots`, {
+    ...workspaceRead(signal),
+    cache: 'no-store',
+  });
 
 /**
- * `POST /$/snapshots/{ds}`: pin `at` (default the head) as `name`. `expires` is an RFC 3339
+ * `POST /api/v1/datasets/{ds}/snapshots`: pin `at` (default the head) as `name`. `expires` is an RFC 3339
  * time or a duration from now (`90s`, `30m`, `12h`, `7d`, `2w`). Creating a name that
  * already pins the same commit succeeds again; another commit is a 409.
  */
 export const createSnapshot = (
   ds: string,
   body: { name: string; at?: string; note?: string; expires?: string },
-) => json<NamedSnapshot>(`/$/snapshots/${enc(ds)}`, jsonBody(body));
+) => json<NamedSnapshot>(`/api/v1/datasets/${enc(ds)}/snapshots`, jsonBody(body));
 
-/** `DELETE /$/snapshots/{ds}/{name}`; the history only it kept is collected. */
+/** `DELETE /api/v1/datasets/{ds}/snapshots/{name}`; the history only it kept is collected. */
 export const deleteSnapshot = (ds: string, name: string) =>
-  json<unknown>(`/$/snapshots/${enc(ds)}/${enc(name)}`, { method: 'DELETE' });
+  json<unknown>(`/api/v1/datasets/${enc(ds)}/snapshots/${enc(name)}`, { method: 'DELETE' });
 
 export type Retention = {
   keepCommits: number | null;
@@ -3638,9 +3743,13 @@ export type HistoryStatus = {
 };
 
 export const history = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
-  json<HistoryStatus>(`/$/history/${enc(ds)}`, { signal, retry, cache: 'no-store' });
+  json<HistoryStatus>(`/api/v1/datasets/${enc(ds)}/settings/retention`, {
+    signal,
+    retry,
+    cache: 'no-store',
+  });
 
-/** `PUT /$/history/{ds}`: the retention window, and the pin schedules when given. */
+/** `PUT /api/v1/datasets/{ds}/settings/retention`: the retention window, and the pin schedules when given. */
 export const setHistory = (
   ds: string,
   body: {
@@ -3650,7 +3759,7 @@ export const setHistory = (
     schedules?: PinSchedule[] | null;
   },
 ) =>
-  json<HistoryStatus>(`/$/history/${enc(ds)}`, {
+  json<HistoryStatus>(`/api/v1/datasets/${enc(ds)}/settings/retention`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -3744,12 +3853,15 @@ export function diffGroups(
 ): Promise<GroupedDiff> {
   const p = diffParams({ ...opts, quads: false });
   p.set('group', 'class');
-  return json<GroupedDiff>(`/${enc(ds)}/diff?${p}`, workspaceRead(opts.signal));
+  return json<GroupedDiff>(`/api/v1/datasets/${enc(ds)}/diff?${p}`, workspaceRead(opts.signal));
 }
 
 export function diff(ds: string, opts: DiffOptions = {}): Promise<Diff> {
   const qs = diffParams(opts).toString();
-  return json<Diff>(`/${enc(ds)}/diff${qs ? `?${qs}` : ''}`, workspaceRead(opts.signal));
+  return json<Diff>(
+    `/api/v1/datasets/${enc(ds)}/diff${qs ? `?${qs}` : ''}`,
+    workspaceRead(opts.signal),
+  );
 }
 
 /** `POST /{ds}/sparql/diff`: the rows a SELECT query returns at one state and not the other. */
@@ -3792,7 +3904,7 @@ export async function sparqlDiff(ds: string, opts: SparqlDiffOptions): Promise<S
   if (opts.limit != null) p.set('limit', String(opts.limit));
   if (opts.reasoning != null) p.set('reasoning', String(opts.reasoning));
   const response = await request(
-    `/${enc(ds)}/sparql/diff?${p}`,
+    `/api/v1/datasets/${enc(ds)}/sparql/diff?${p}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/sparql-query', Accept: 'application/json' },
@@ -3870,7 +3982,7 @@ export function historyChanges(ds: string, opts: HistoryOptions = {}): Promise<H
   }
   if (opts.limit != null) p.set('limit', String(opts.limit));
   const qs = p.toString();
-  return json<HistoryChanges>(`/${enc(ds)}/history${qs ? `?${qs}` : ''}`, {
+  return json<HistoryChanges>(`/api/v1/datasets/${enc(ds)}/changes${qs ? `?${qs}` : ''}`, {
     ...workspaceRead(opts.signal),
     cache: 'no-store',
   });
@@ -3977,14 +4089,18 @@ export type WriteValidation = SingleWriteValidation | CombinedWriteValidation;
 export const setWriteValidation = (
   ds: string,
   config: ValidationConfig | CombinedWriteValidation['config'],
-) => json<WriteValidation>(`/$/validation/${enc(ds)}`, { ...jsonBody(config), method: 'PUT' });
+) =>
+  json<WriteValidation>(`/api/v1/datasets/${enc(ds)}/settings/validation`, {
+    ...jsonBody(config),
+    method: 'PUT',
+  });
 
 /** Disable write-time validation. */
 export const removeWriteValidation = (ds: string) =>
-  json<unknown>(`/$/validation/${enc(ds)}`, { method: 'DELETE' });
+  json<unknown>(`/api/v1/datasets/${enc(ds)}/settings/validation`, { method: 'DELETE' });
 
 /**
- * `GET /$/validation/{ds}`: the dataset's write-time validation and its status, or null
+ * `GET /api/v1/datasets/{ds}/settings/validation`: the dataset's write-time validation and its status, or null
  * when validation is off.
  */
 export async function writeValidation(
@@ -3992,11 +4108,14 @@ export async function writeValidation(
   signal?: AbortSignal,
   retry?: PollRetry,
 ): Promise<WriteValidation | null> {
-  const body = await json<WriteValidation | { config: null }>(`/$/validation/${enc(ds)}`, {
-    signal,
-    retry,
-    cache: 'no-store',
-  });
+  const body = await json<WriteValidation | { config: null }>(
+    `/api/v1/datasets/${enc(ds)}/settings/validation`,
+    {
+      signal,
+      retry,
+      cache: 'no-store',
+    },
+  );
   return body && body.config ? (body as WriteValidation) : null;
 }
 
@@ -4115,11 +4234,14 @@ export function validationTimeline(
   if (opts.limit != null) p.set('limit', String(opts.limit));
   if (opts.language) p.set('language', opts.language);
   const qs = p.toString();
-  return json<ValidationTimeline>(`/$/validation/${enc(ds)}/timeline${qs ? `?${qs}` : ''}`, {
-    signal: opts.signal,
-    retry: opts.retry,
-    cache: 'no-store',
-  });
+  return json<ValidationTimeline>(
+    `/api/v1/datasets/${enc(ds)}/validation/timeline${qs ? `?${qs}` : ''}`,
+    {
+      signal: opts.signal,
+      retry: opts.retry,
+      cache: 'no-store',
+    },
+  );
 }
 
 /** `GET /$/validation/{ds}/results`: the recorded results by group, or one group's results. */
@@ -4143,17 +4265,20 @@ export function validationResults(
   }
   if (opts.limit != null) p.set('limit', String(opts.limit));
   const qs = p.toString();
-  return json<ValidationResults>(`/$/validation/${enc(ds)}/results${qs ? `?${qs}` : ''}`, {
-    signal: opts.signal,
-    cache: 'no-store',
-  });
+  return json<ValidationResults>(
+    `/api/v1/datasets/${enc(ds)}/validation/results${qs ? `?${qs}` : ''}`,
+    {
+      signal: opts.signal,
+      cache: 'no-store',
+    },
+  );
 }
 
 /** Validate the readable commits before the record, as a task. */
 export const backfillValidation = (
   ds: string,
   body: { every?: number; language?: RecordLanguage } = {},
-) => json<Task>(`/$/validation/${enc(ds)}/backfill`, jsonBody(body));
+) => json<Task>(`/api/v1/datasets/${enc(ds)}/validation/backfill`, jsonBody(body));
 
 /** Search for the commits that introduced a group's older results. A long search is a task. */
 export const findIntroduced = (
@@ -4161,13 +4286,13 @@ export const findIntroduced = (
   body: { group: ValidationGroup; language?: RecordLanguage },
   signal?: AbortSignal,
 ) =>
-  json<IntroducedResults | Task>(`/$/validation/${enc(ds)}/introduced`, {
+  json<IntroducedResults | Task>(`/api/v1/datasets/${enc(ds)}/validation/introduced`, {
     ...jsonBody(body),
     signal,
   });
 
 /**
- * `GET /$/validation/{ds}` with the server's union-default flag, which the answer carries
+ * `GET /api/v1/datasets/{ds}/settings/validation` with the server's union-default flag, which the answer carries
  * with a configuration and without one.
  */
 export async function writeValidationState(
@@ -4175,7 +4300,7 @@ export async function writeValidationState(
   signal?: AbortSignal,
 ): Promise<{ validation: WriteValidation | null; unionDefaultGraph: boolean }> {
   const body = await json<(WriteValidation | { config: null }) & { unionDefaultGraph?: boolean }>(
-    `/$/validation/${enc(ds)}`,
+    `/api/v1/datasets/${enc(ds)}/settings/validation`,
     { signal, cache: 'no-store' },
   );
   return {
@@ -4185,7 +4310,7 @@ export async function writeValidationState(
 }
 
 /**
- * `PUT /$/validation/{ds}` in warn mode with inline shapes (SHACL Turtle) or an inline ShEx
+ * `PUT /api/v1/datasets/{ds}/settings/validation` in warn mode with inline shapes (SHACL Turtle) or an inline ShEx
  * schema and its shape map. It replaces any configuration the dataset has; needs admin.
  */
 export function installWarnGuard(
@@ -4201,7 +4326,7 @@ export function installWarnGuard(
           schema: { inline: g.schema, format: 'shexc' },
           shapeMap: g.shapeMap,
         };
-  return json(`/$/validation/${enc(ds)}`, {
+  return json(`/api/v1/datasets/${enc(ds)}/settings/validation`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -4291,7 +4416,7 @@ export function draftShapesPath(ds: string, opts: DraftOptions = {}): string {
   if (opts.reasoning) p.set('reasoning', 'true');
   for (const c of opts.classes ?? []) p.append('class', c);
   const s = p.toString();
-  return `/$/schema/${enc(ds)}/shapes${s ? `?${s}` : ''}`;
+  return `/api/v1/datasets/${enc(ds)}/schema/shapes${s ? `?${s}` : ''}`;
 }
 
 export const draftShapes = (ds: string, opts: DraftOptions = {}) =>
@@ -4354,7 +4479,7 @@ export function schemaProfilesPath(ds: string, opts: ProfileOptions = {}): strin
   if (opts.reasoning != null) p.set('reasoning', String(opts.reasoning));
   for (const c of opts.classes ?? []) p.append('class', c);
   const s = p.toString();
-  return `/$/schema/${enc(ds)}/profiles${s ? `?${s}` : ''}`;
+  return `/api/v1/datasets/${enc(ds)}/schema/profiles${s ? `?${s}` : ''}`;
 }
 
 export const schemaProfiles = (ds: string, opts: ProfileOptions = {}) =>
@@ -4441,7 +4566,10 @@ export type GroupsAnswer = {
 };
 
 export const graphGroups = (ds: string, req: GroupsRequest, signal?: AbortSignal) =>
-  json<GroupsAnswer>(`/$/graph/${enc(ds)}/groups`, { ...jsonBody(req), ...workspaceRead(signal) });
+  json<GroupsAnswer>(`/api/v1/datasets/${enc(ds)}/graph/groups`, {
+    ...jsonBody(req),
+    ...workspaceRead(signal),
+  });
 
 // ------------------------------------------------------------------- facets ------
 
@@ -4517,7 +4645,7 @@ export function graphFacets(
     p.set('reasoningProfile', opts.reasoningProfile);
   const q = p.size ? `?${p}` : '';
   const name = at < 0 ? target : target.slice(0, at);
-  return json<FacetsAnswer>(`/$/graph/${enc(name)}/facets${q}`, {
+  return json<FacetsAnswer>(`/api/v1/datasets/${enc(name)}/graph/facets${q}`, {
     ...jsonBody(req),
     ...workspaceRead(signal),
   });
@@ -4571,7 +4699,7 @@ export function schemaDiffPath(ds: string, opts: SchemaDiffOptions): string {
   if (opts.to) p.set('to', opts.to);
   if (opts.graph && opts.graph !== 'default') p.set('graph', opts.graph);
   if (opts.reasoning != null) p.set('reasoning', String(opts.reasoning));
-  return `/$/schema/${enc(ds)}/diff?${p.toString()}`;
+  return `/api/v1/datasets/${enc(ds)}/schema/diff?${p.toString()}`;
 }
 
 export const schemaDiff = (ds: string, opts: SchemaDiffOptions) =>
@@ -4649,7 +4777,7 @@ export async function storedQueryCatalog(
   signal?: AbortSignal,
   beforeSend?: () => void,
 ): Promise<StoredQueryCatalog> {
-  const body = await json<StoredQueryCatalog>(`/$/queries/${enc(ds)}`, {
+  const body = await json<StoredQueryCatalog>(`/api/v1/datasets/${enc(ds)}/stored-queries`, {
     ...workspaceRead(signal),
     beforeSend,
     cache: 'no-store',
@@ -4667,19 +4795,22 @@ export const storedQuery = (
   opts: { version?: number; signal?: AbortSignal; beforeSend?: () => void } = {},
 ) =>
   json<StoredQuery>(
-    `/$/queries/${enc(ds)}/${enc(name)}${opts.version == null ? '' : `?version=${opts.version}`}`,
+    `/api/v1/datasets/${enc(ds)}/stored-queries/${enc(name)}${opts.version == null ? '' : `?version=${opts.version}`}`,
     { ...workspaceRead(opts.signal), beforeSend: opts.beforeSend, cache: 'no-store' },
   );
 
 export const putStoredQuery = (ds: string, name: string, def: StoredDefinition) =>
-  json<StoredQuery & { changed: boolean }>(`/$/queries/${enc(ds)}/${enc(name)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(def),
-  });
+  json<StoredQuery & { changed: boolean }>(
+    `/api/v1/datasets/${enc(ds)}/stored-queries/${enc(name)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(def),
+    },
+  );
 
 export async function deleteStoredQuery(ds: string, name: string): Promise<void> {
-  await request(`/$/queries/${enc(ds)}/${enc(name)}`, { method: 'DELETE' });
+  await request(`/api/v1/datasets/${enc(ds)}/stored-queries/${enc(name)}`, { method: 'DELETE' });
 }
 
 /**
@@ -4707,10 +4838,13 @@ export async function computeProjection(
   const body: Record<string, number> = {};
   if (opts.seed != null) body.seed = opts.seed;
   if (opts.iterations != null) body.iterations = opts.iterations;
-  const res = await request(`/$/vector/${enc(ds)}/${enc(index)}/projection?method=${method}`, {
-    ...jsonBody(body),
-    signal: opts.signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${enc(ds)}/indexes/vector/${enc(index)}/projection?method=${method}`,
+    {
+      ...jsonBody(body),
+      signal: opts.signal,
+    },
+  );
   const j = await res.json();
   return res.status === 202 ? { task: j as Task } : { head: j };
 }
@@ -4736,9 +4870,12 @@ export async function vectorProjection(
   if (opts.limit != null) p.set('limit', String(opts.limit));
   if (opts.colour) p.set('colour', opts.colour);
   const q = p.size ? `?${p}` : '';
-  const res = await request(`/$/vector/${enc(ds)}/${enc(index)}/projection${q}`, {
-    headers: { Accept: 'application/x-sparkles-points' },
-    signal: opts.signal,
-  });
+  const res = await request(
+    `/api/v1/datasets/${enc(ds)}/indexes/vector/${enc(index)}/projection${q}`,
+    {
+      headers: { Accept: 'application/x-sparkles-points' },
+      signal: opts.signal,
+    },
+  );
   return parsePoints(await res.arrayBuffer());
 }

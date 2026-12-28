@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const catalog = '**/$/datasets';
-const detail = '**/$/datasets/recovery';
+const catalog = '**/api/v1/datasets';
+const detail = '**/api/v1/datasets/recovery';
 const dataset = { name: 'recovery', type: 'mem', quads: 0 };
 const missing = { status: 404, json: { error: 'Dataset not found' } };
 const admin = {
@@ -166,10 +166,10 @@ function submitAndReopen(dialog: HTMLDialogElement) {
 
 for (const outcome of ['unknown', 'acknowledged', 'immediately reopened']) {
   test(`a token session cannot infer absence from a hidden ${outcome} name`, async ({ page }) => {
-    await page.route('**/$/auth/config', (route) =>
+    await page.route('**/api/v1/auth/config', (route) =>
       route.fulfill({ json: { enabled: true, methods: ['token'] } }),
     );
-    await page.route('**/$/whoami', (route) =>
+    await page.route('**/api/v1/auth/me', (route) =>
       route.fulfill({
         json: { ...admin, principal: { kind: 'token', name: 'limited' }, tokenId: 'limited' },
       }),
@@ -271,10 +271,10 @@ for (const caller of ['same', 'replaced', 'failed', 'empty']) {
     const release = Promise.withResolvers<void>();
     let reads = 0;
     let posts = 0;
-    await page.route('**/$/auth/config', (route) =>
+    await page.route('**/api/v1/auth/config', (route) =>
       route.fulfill({ json: { enabled: true, methods: ['password'] } }),
     );
-    await page.route('**/$/whoami', async (route) => {
+    await page.route('**/api/v1/auth/me', async (route) => {
       if (++reads === 2) {
         started.resolve();
         await release.promise;
@@ -350,10 +350,10 @@ for (const caller of [
     let reads = 0;
     const release = Promise.withResolvers<void>();
     const releaseList = Promise.withResolvers<void>();
-    await page.route('**/$/auth/config', (route) =>
+    await page.route('**/api/v1/auth/config', (route) =>
       route.fulfill({ json: { enabled: true, methods: ['password'] } }),
     );
-    await page.route('**/$/whoami', async (route) => {
+    await page.route('**/api/v1/auth/me', async (route) => {
       if (++reads === 2) {
         await release.promise;
         if (caller.endsWith('revoked')) return route.fulfill({ json: { ...admin, server: [] } });
@@ -495,10 +495,10 @@ for (const order of ['catalog first', 'detail first', 'focus moved']) {
 
 test('a failed permissions reload replaces the focused detail check safely', async ({ page }) => {
   let reads = 0;
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     ++reads === 2
       ? route.fulfill({ status: 503, json: { error: 'Permissions unavailable' } })
       : route.fulfill({ json: admin }),
@@ -525,15 +525,15 @@ for (const allowed of [false, true]) {
     const release = Promise.withResolvers<void>();
     let posts = 0;
     let reads = 0;
-    await page.route('**/$/auth/config', (route) =>
+    await page.route('**/api/v1/auth/config', (route) =>
       route.fulfill({ json: { enabled: true, methods: ['password'] } }),
     );
-    await page.route('**/$/whoami', (route) => {
+    await page.route('**/api/v1/auth/me', (route) => {
       reads++;
       return route.fulfill({ json: admin });
     });
     await page.route(
-      '**/$/tasks',
+      '**/api/v1/server/tasks',
       async (route) => {
         await release.promise;
         return route.fulfill({ status: 401, json: { error: 'Refused' } });

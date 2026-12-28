@@ -119,7 +119,7 @@ describe('ontology review', () => {
         'private',
       ),
     ).toBe('urn:001');
-    expect(fetch.mock.calls[0][0]).toBe('/$/resources/terms/mint/d');
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/datasets/d/catalog/resources/terms/mint');
     expect(fetch.mock.calls[0][1].body).toBe('{}');
   });
   it('keeps a search on the selected branch, graph and commit', async () => {

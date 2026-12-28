@@ -2,7 +2,7 @@
 // examples A10 (a click on the dashed edge of A1 shows A7's tree, and Show on graph draws
 // the premises highlighted) and A12 (the keyboard alone, and taps alone at 390 px), with
 // Next and the stale note. The mock's reasoner materializes RDFS and its explainer answers
-// `POST /$/reason/{ds}/explain` with the same tree shape as the server.
+// `POST /api/v1/datasets/{ds}/reasoning/explain` with the same tree shape as the server.
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll, phone } from '../phone';
@@ -29,7 +29,9 @@ INSERT DATA {
 }`;
 
 async function create(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   const u = await request.post(`/${name}/update`, {
@@ -37,12 +39,15 @@ async function create(request: APIRequestContext, name: string) {
     data: DATA,
   });
   expect(u.ok()).toBe(true);
-  const t = await request.post(`/$/reason/${name}`, { form: { profile: 'rdfs' } });
+  const t = await request.post(`/api/v1/datasets/${name}/reasoning`, { form: { profile: 'rdfs' } });
   expect(t.ok()).toBe(true);
   await expect
-    .poll(async () => (await (await request.get(`/$/reason/${name}`)).json()).profile, {
-      timeout: 20_000,
-    })
+    .poll(
+      async () => (await (await request.get(`/api/v1/datasets/${name}/reasoning`)).json()).profile,
+      {
+        timeout: 20_000,
+      },
+    )
     .toBe('rdfs');
 }
 
@@ -129,7 +134,7 @@ test('stale inferences say so above the tree', async ({ page, request }) => {
 
 test('at a past state Why? says that it explains the latest commit', async ({ page, request }) => {
   // why2 has a commit after its run (the stale test above), so the run's commit is past
-  const asked0 = await request.post('/$/reason/why2/explain', {
+  const asked0 = await request.post('/api/v1/datasets/why2/reasoning/explain', {
     data: {
       triple: {
         s: { type: 'uri', value: `${EX}alice` },
@@ -147,7 +152,7 @@ test('at a past state Why? says that it explains the latest commit', async ({ pa
   const why = page.getByRole('button', { name: /Why is rdf:type inferred\?/ }).first();
   await expect(why).toBeVisible();
   let asked = 0;
-  await page.route('**/$/reason/why2/explain', (route) => {
+  await page.route('**/api/v1/datasets/why2/reasoning/explain', (route) => {
     asked++;
     return route.continue();
   });
@@ -180,7 +185,7 @@ test('Expand refuses a subtree from inferences computed since the tree was read'
     commitsSince: 0,
   });
   let calls = 0;
-  await page.route('**/$/reason/why1/explain', (route) => {
+  await page.route('**/api/v1/datasets/why1/reasoning/explain', (route) => {
     calls++;
     const body =
       calls === 1
@@ -224,7 +229,7 @@ test('Expand refuses a subtree from inferences computed since the tree was read'
 });
 
 test('a triple with no visible derivation says only that', async ({ page }) => {
-  await page.route('**/$/reason/why1/explain', (route) =>
+  await page.route('**/api/v1/datasets/why1/reasoning/explain', (route) =>
     route.fulfill({
       status: 404,
       contentType: 'application/json',
@@ -314,7 +319,7 @@ test('why not lists verified missing facts for the selected resource', async ({
 
 test('a mixed historical generalized ref expands using its original read', async ({ page }) => {
   const sources: unknown[] = [];
-  await page.route('**/$/reason/why1/explain', async (route) => {
+  await page.route('**/api/v1/datasets/why1/reasoning/explain', async (route) => {
     const q = route.request().postDataJSON();
     sources.push(q.source);
     const value = { type: 'literal', value: '7' };

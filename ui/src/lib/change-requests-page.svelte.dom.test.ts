@@ -109,7 +109,7 @@ class RequestServer extends SimServer {
     const line = `${method} ${path}`;
     this.log.push(line);
     if (path.endsWith('/diff')) {
-      const ds = path.split('/')[1];
+      const ds = path.split('/')[4];
       if (!confirmed) this.faults.push(`${line} for ${by}`);
       if (!may(confirmed, 'read')) return reply({ error: 'refused' }, 403);
       const to = Number(url.searchParams.get('to')?.match(/\d+/)?.[0] ?? this.head);
@@ -125,9 +125,10 @@ class RequestServer extends SimServer {
         quads: [{ ...quad, graph: null }],
       });
     }
-    const [, , kind, ds, id, verb] = path.split('/');
-    if (this.refuses && kind !== 'prefixes') return reply({ error: 'sign in' }, 401);
-    if (kind === 'prefixes') return reply({ prefixes: {} });
+    const [, , , , ds, kind, id, verb] = path.split('/');
+    const isPrefixes = kind === 'settings' && id === 'prefixes';
+    if (this.refuses && !isPrefixes) return reply({ error: 'sign in' }, 401);
+    if (isPrefixes) return reply({ prefixes: {} });
     if (!confirmed) this.faults.push(`${line} for ${by}`);
     // the page asks, and the server decides
     if (!may(confirmed, 'read')) {
@@ -428,13 +429,13 @@ test('no other decision is sent while an approval checks its revisions', async (
   server.holding = true;
   press('Approve');
   await settle(server);
-  expect(server.waiting.map((w) => w.path)).toEqual(['/wiki/diff']);
+  expect(server.waiting.map((w) => w.path)).toEqual(['/api/v1/datasets/wiki/diff']);
   for (const text of ['Ask for changes', 'Comment', 'Reject', 'Approve']) press(text);
   await settle(server);
   expect(server.writes).toEqual([]);
   server.releaseAll();
   await settle(server);
-  expect(server.writes).toEqual(['POST /$/change-requests/wiki/a-wiki/reviews']);
+  expect(server.writes).toEqual(['POST /api/v1/datasets/wiki/change-requests/a-wiki/reviews']);
   await page.end();
 });
 
@@ -454,7 +455,8 @@ test('an opened request leaves no draft behind, whatever the page shows by then'
 });
 
 test('an action is read back in the list and in its request, not in the one opened since', async () => {
-  const lists = () => server.log.filter((l) => l === 'GET /$/change-requests/wiki').length;
+  const lists = () =>
+    server.log.filter((l) => l === 'GET /api/v1/datasets/wiki/change-requests').length;
   const page = await review();
   server.holding = true;
   press('Comment');
@@ -564,7 +566,7 @@ test('a stalled check of revisions holds back no decision on another dataset', a
   server.holding = true;
   press('Approve');
   await settle(server);
-  expect(server.waiting.map((w) => w.path)).toEqual(['/wiki/diff']);
+  expect(server.waiting.map((w) => w.path)).toEqual(['/api/v1/datasets/wiki/diff']);
   server.holding = false;
   location.url = at('notes');
   await settle(server);
@@ -572,7 +574,7 @@ test('a stalled check of revisions holds back no decision on another dataset', a
   await settle(server);
   press('Reject');
   await settle(server);
-  expect(server.writes).toEqual(['PATCH /$/change-requests/notes/a-notes']);
+  expect(server.writes).toEqual(['PATCH /api/v1/datasets/notes/change-requests/a-notes']);
   server.releaseAll();
   await settle(server);
   expect(server.writes).toHaveLength(1);
@@ -600,7 +602,7 @@ test('an approval submits the review as it was when Approve was pressed', async 
   server.holding = true;
   press('Approve');
   await settle(server);
-  expect(server.waiting.map((w) => w.path)).toEqual(['/wiki/diff']);
+  expect(server.waiting.map((w) => w.path)).toEqual(['/api/v1/datasets/wiki/diff']);
   type(field('Review'), 'typed while the revisions are checked');
   await settle(server);
   server.releaseAll();

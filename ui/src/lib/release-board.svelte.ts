@@ -77,7 +77,7 @@ const defaultDeps: BoardDeps = {
   requiredSuites: async (ds, branch, signal) =>
     (
       await api.json<{ suites: RequiredSuite[] }>(
-        `/$/gate/${encodeURIComponent(ds)}/${encodeURIComponent(branch)}`,
+        `/api/v1/datasets/${encodeURIComponent(ds)}/branches/${encodeURIComponent(branch)}/gate`,
         { signal, cache: 'no-store' },
       )
     ).suites,

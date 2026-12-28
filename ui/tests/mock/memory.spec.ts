@@ -135,7 +135,7 @@ test.describe('on a phone', () => {
 test('disagreement, per-citation confidence and missing withdrawal history stay scoped', async ({
   page,
 }) => {
-  await page.route('**/org/recall', (r) => {
+  await page.route('**/api/v1/datasets/org/memory/recall', (r) => {
     const fact = { s: '<' + ANA + '>', p: '<urn:team>', o: '"red"', citation: 1 };
     const other = { ...fact, o: '"blue"', citation: 2 };
     return r.fulfill({
@@ -203,7 +203,7 @@ test('disagreement, per-citation confidence and missing withdrawal history stay 
 test('the live inbox shows effective memory settings and saved tool parameters', async ({
   page,
 }) => {
-  await page.route('**/$/queries/org', (r) =>
+  await page.route('**/api/v1/datasets/org/stored-queries', (r) =>
     r.fulfill({
       json: {
         queries: [
@@ -243,7 +243,7 @@ test('memory provenance listings and recall use the same named graph and revisio
   expect(requests).toEqual(Array(3).fill('urn:g commit:1'));
   const search = page.getByRole('searchbox', { name: 'Search memory' });
   await search.fill('team');
-  const sent = page.waitForRequest('**/org/recall');
+  const sent = page.waitForRequest('**/api/v1/datasets/org/memory/recall');
   await search.press('Enter');
   expect((await sent).postDataJSON()).toMatchObject({
     query: 'team',
@@ -256,7 +256,7 @@ test('production citations keep agent attribution separate from unavailable meta
   page,
 }) => {
   const subject = '<' + ANA + '>';
-  await page.route('**/org/recall', (r) =>
+  await page.route('**/api/v1/datasets/org/memory/recall', (r) =>
     r.fulfill({
       json: {
         dataset: 'org',
@@ -308,12 +308,14 @@ test('recall in Similar, Memory and Explore reads the selected branch and not ma
 }) => {
   const calls: string[] = [];
   page.on('request', (req) => {
-    const { pathname } = new URL(req.url());
-    if (pathname.endsWith('/recall')) calls.push(pathname);
+    const { pathname, search } = new URL(req.url());
+    if (pathname.endsWith('/recall')) calls.push(pathname + search);
   });
   const read = async () => {
     await expect.poll(() => calls.length).toBeGreaterThan(0);
-    expect(new Set(calls)).toEqual(new Set(['/org@scratch-s2/recall']));
+    expect(new Set(calls)).toEqual(
+      new Set(['/api/v1/datasets/org/memory/recall?branch=scratch-s2']),
+    );
     calls.length = 0;
   };
   await page.goto('/ui/similar?ds=org&branch=scratch-s2&mode=recall&q=team');

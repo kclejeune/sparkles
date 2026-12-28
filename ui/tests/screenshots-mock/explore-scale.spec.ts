@@ -9,7 +9,7 @@ const course = 'http://example.org/campus/logic';
 test.describe.configure({ mode: 'serial' });
 
 test.beforeAll(async ({ request }) => {
-  const created = await request.post('/$/datasets', {
+  const created = await request.post('/api/v1/datasets', {
     data: { dbName: 'campus', dbType: 'persistent' },
   });
   expect(created.status()).toBe(201);
@@ -35,7 +35,7 @@ test.beforeAll(async ({ request }) => {
 });
 
 test.afterAll(async ({ request }) => {
-  expect((await request.delete('/$/datasets/campus')).ok()).toBe(true);
+  expect((await request.delete('/api/v1/datasets/campus')).ok()).toBe(true);
 });
 
 test.use({ viewport: { width: 1600, height: 880 }, reducedMotion: 'reduce' });

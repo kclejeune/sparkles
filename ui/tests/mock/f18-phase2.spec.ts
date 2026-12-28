@@ -43,7 +43,7 @@ const diff: EntailmentDiff = {
   warnings: [],
 };
 async function create(request: APIRequestContext, name: string) {
-  const response = await request.post('/$/datasets', {
+  const response = await request.post('/api/v1/datasets', {
     data: { dbName: name, dbType: 'persistent' },
   });
   expect(response.ok()).toBe(true);
@@ -55,7 +55,7 @@ test('diagnostic supports preview an inherited blank removal before applying it 
 }, info) => {
   const name = 'f18-support';
   await create(request, name);
-  await page.route(`**/$/reason/${name}/diagnostics**`, (route) =>
+  await page.route(`**/api/v1/datasets/${name}/reasoning/diagnostics**`, (route) =>
     route.fulfill({
       json: {
         diagnosticsFormat: 1,
@@ -84,7 +84,7 @@ test('diagnostic supports preview an inherited blank removal before applying it 
   let previews = 0;
   let applies = 0;
   let creates = 0;
-  await page.route(`**/$/branches/${name}`, async (route) => {
+  await page.route(`**/api/v1/datasets/${name}/branches`, async (route) => {
     if (route.request().method() !== 'POST') return route.fallback();
     const body = route.request().postDataJSON();
     creates++;
@@ -172,7 +172,7 @@ test('merge reasoning uses the complete candidate and updates the requested prog
     headers: { 'Content-Type': 'application/sparql-update' },
     data: 'INSERT DATA {<urn:base> <urn:p> 1}',
   });
-  await request.post(`/$/branches/${name}`, { data: { name: 'dev' } });
+  await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'dev' } });
   await request.post(`/${name}@dev/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
     data: 'INSERT DATA {<urn:alice> <urn:p> 2}',
@@ -182,7 +182,7 @@ test('merge reasoning uses the complete candidate and updates the requested prog
     data: 'INSERT DATA {<urn:bob> <urn:p> 3}',
   });
   const profiles: string[] = [];
-  await page.route(`**/$/merge/${name}**`, async (route) => {
+  await page.route(`**/api/v1/datasets/${name}**/merge`, async (route) => {
     const response = await route.fetch();
     const value = await response.json();
     const url = new URL(route.request().url());
@@ -208,13 +208,13 @@ test('review entailment comparison pins the actual upstream and review heads', a
   request,
 }, info) => {
   const branch = 'ingest.standup-2026-10-08-1';
-  const metadata = await (await request.get('/$/branches/org')).json();
+  const metadata = await (await request.get('/api/v1/datasets/org/branches')).json();
   const selected = metadata.branches.find((entry: { name: string }) => entry.name === branch);
   const upstream = metadata.branches.find(
     (entry: { name: string }) => entry.name === selected.upstream,
   );
   let selectors: [string | null, string | null] | null = null;
-  await page.route('**/$/reason/org/diff**', async (route) => {
+  await page.route('**/api/v1/datasets/org/reasoning/diff**', async (route) => {
     const url = new URL(route.request().url());
     selectors = [url.searchParams.get('from'), url.searchParams.get('to')];
     await route.fulfill({ json: diff });
@@ -234,7 +234,7 @@ test('class probes distinguish an incomplete negative from a satisfiable result'
 }) => {
   const name = 'f18-class-incomplete';
   await create(request, name);
-  await page.route(`**/$/reason/${name}/justify`, (route) =>
+  await page.route(`**/api/v1/datasets/${name}/reasoning/justify`, (route) =>
     route.fulfill({
       json: {
         justificationFormat: 1,
@@ -268,7 +268,7 @@ test('a program change discards an in-flight review comparison', async ({ page }
   const pending = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await page.route('**/$/reason/org/diff**', async (route) => {
+  await page.route('**/api/v1/datasets/org/reasoning/diff**', async (route) => {
     started();
     await pending;
     await route.fulfill({ json: diff }).catch(() => {});
@@ -289,7 +289,7 @@ test('switching branches discards pending diagnostics before a support can be re
 }) => {
   const name = 'f18-diagnostics-race';
   await create(request, name);
-  await request.post(`/$/branches/${name}`, { data: { name: 'dev' } });
+  await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'dev' } });
   let started: () => void = () => {};
   const start = new Promise<void>((resolve) => {
     started = resolve;
@@ -302,7 +302,7 @@ test('switching branches discards pending diagnostics before a support can be re
   const done = new Promise<void>((resolve) => {
     handled = resolve;
   });
-  await page.route(`**/$/reason/${name}/diagnostics**`, async (route) => {
+  await page.route(`**/api/v1/datasets/${name}/reasoning/diagnostics**`, async (route) => {
     started();
     await pending;
     await route
@@ -347,8 +347,8 @@ test('authenticated branch writers can remove supports and open premises on thei
 }) => {
   const name = 'f18-auth-support';
   await create(request, name);
-  await request.post(`/$/branches/${name}`, { data: { name: 'dev' } });
-  await page.route('**/$/whoami', (route) =>
+  await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'dev' } });
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -361,7 +361,7 @@ test('authenticated branch writers can remove supports and open premises on thei
       },
     }),
   );
-  await page.route(`**/$/reason/${name}/diagnostics**`, (route) =>
+  await page.route(`**/api/v1/datasets/${name}/reasoning/diagnostics**`, (route) =>
     route.fulfill({
       json: {
         diagnosticsFormat: 1,
@@ -411,7 +411,7 @@ test('a branch canvas reads its history and family path defaults in the correct 
     headers: { 'Content-Type': 'application/sparql-update' },
     data: 'INSERT DATA {<urn:Cat> <urn:p> <urn:base>}',
   });
-  await request.post(`/$/branches/${name}`, { data: { name: 'dev' } });
+  await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'dev' } });
   await request.post(`/${name}@dev/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
     data: 'INSERT DATA {<urn:Cat> <urn:p> <urn:branch>}',
@@ -420,10 +420,10 @@ test('a branch canvas reads its history and family path defaults in the correct 
   const settings: string[] = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (url.pathname === `/$/commits/${name}`)
+    if (url.pathname === `/api/v1/datasets/${name}/commits`)
       commits.push(url.searchParams.get('branch') ?? 'main');
     if (
-      decodeURIComponent(url.pathname).startsWith(`/$/settings/${name}`) &&
+      decodeURIComponent(url.pathname).startsWith(`/api/v1/datasets/${name}/settings`) &&
       url.pathname.endsWith('/paths')
     )
       settings.push(decodeURIComponent(url.pathname));
@@ -440,7 +440,7 @@ test('a branch canvas reads its history and family path defaults in the correct 
   await expect(choices.locator('option[value="dev"]')).toHaveCount(0);
   await bar.getByRole('button', { name: 'Close the time slider' }).click();
   await page.getByRole('button', { name: 'Paths', exact: true }).click();
-  await expect.poll(() => settings).toEqual([`/$/settings/${name}/paths`]);
+  await expect.poll(() => settings).toEqual([`/api/v1/datasets/${name}/settings/paths`]);
 });
 
 test('same-component Explore navigation reconciles family before branch reads', async ({
@@ -451,7 +451,7 @@ test('same-component Explore navigation reconciles family before branch reads', 
   const b = 'f18-navigation-b';
   for (const name of [a, b]) {
     await create(request, name);
-    await request.post(`/$/branches/${name}`, { data: { name: 'dev' } });
+    await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'dev' } });
   }
   await page.goto(`/ui/explore?ds=${a}&iri=urn%3ACat`);
   await expect(page.getByRole('complementary', { name: 'Resource details' })).toBeVisible();
@@ -473,7 +473,7 @@ test('same-component Explore navigation reconciles family before branch reads', 
 });
 
 test('Similar keeps branch handoffs in query and embedding pages', async ({ page, request }) => {
-  await request.post('/$/branches/foaf', { data: { name: 'dev' } });
+  await request.post('/api/v1/datasets/foaf/branches', { data: { name: 'dev' } });
   await page.goto('/ui/similar?ds=foaf&branch=dev&index=embedding');
   const query = page.getByRole('region', { name: 'Query', exact: true });
   await query.getByRole('radio', { name: 'Vector', exact: true }).click();
@@ -499,7 +499,7 @@ test('Similar invalidates a pending branch response when the dataset picker sele
   page,
   request,
 }) => {
-  await request.post('/$/branches/foaf', { data: { name: 'dev' } });
+  await request.post('/api/v1/datasets/foaf/branches', { data: { name: 'dev' } });
   let started: () => void = () => {};
   const start = new Promise<void>((resolve) => {
     started = resolve;
@@ -554,7 +554,7 @@ test('Similar opens the query editor on the branch that produced its result', as
   page,
   request,
 }) => {
-  await request.post('/$/branches/foaf', { data: { name: 'dev' } });
+  await request.post('/api/v1/datasets/foaf/branches', { data: { name: 'dev' } });
   await page.goto('/ui/similar?ds=foaf&branch=dev&index=embedding');
   const query = page.getByRole('region', { name: 'Query', exact: true });
   await query.getByRole('radio', { name: 'Vector', exact: true }).click();

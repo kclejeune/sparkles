@@ -650,72 +650,73 @@ async function jsonBody(req, readBody) {
  * it sees `/$/queries/{ds}/suggestions` before the stored queries do.
  */
 export async function handleAsk(req, res, url, seg, { datasets, send, fail, readBody }) {
-  if (seg[0] === '$') {
-    const [, what, name, extra] = seg;
-    if (what === 'memory' && name) {
-      const ds = datasets.get(name);
-      if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
-      if (req.method === 'GET')
-        return (send(res, 200, ds.memory ?? { agentGraphs: [], agents: {} }), true);
-      if (req.method === 'PUT') {
-        if (!isAdmin(req)) return (fail(res, 403, 'admin access needed'), true);
-        const body = await jsonBody(req, readBody);
-        if (!body || !Array.isArray(body.agentGraphs))
-          return (fail(res, 400, 'expected `agentGraphs`', { code: 'bad-request' }), true);
-        ds.memory = { agentGraphs: body.agentGraphs, agents: body.agents ?? {}, ...body };
-        return (send(res, 200, ds.memory), true);
-      }
-      return (fail(res, 405, 'method not allowed'), true);
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || !seg[3]) return false;
+  const name = seg[3];
+  const sub = seg.slice(4).join('/');
+  if (sub === 'settings/memory') {
+    const ds = datasets.get(name);
+    if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
+    if (req.method === 'GET')
+      return (send(res, 200, ds.memory ?? { agentGraphs: [], agents: {} }), true);
+    if (req.method === 'PUT') {
+      if (!isAdmin(req)) return (fail(res, 403, 'admin access needed'), true);
+      const body = await jsonBody(req, readBody);
+      if (!body || !Array.isArray(body.agentGraphs))
+        return (fail(res, 400, 'expected `agentGraphs`', { code: 'bad-request' }), true);
+      ds.memory = { agentGraphs: body.agentGraphs, agents: body.agents ?? {}, ...body };
+      return (send(res, 200, ds.memory), true);
     }
-    if (what === 'queries' && name && extra === 'suggestions') {
-      const ds = datasets.get(name);
-      if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
-      const list = (suggestions[name] ??= []);
-      if (req.method === 'POST') {
-        const body = await jsonBody(req, readBody);
-        if (!body || typeof body.question !== 'string' || typeof body.query !== 'string')
-          return (fail(res, 400, 'expected `question` and `query`', { code: 'bad-request' }), true);
-        if (isUpdate(body.query))
-          return (fail(res, 400, 'an update cannot be an example', { code: 'not-a-query' }), true);
-        if (list.length >= 500)
-          return (
-            fail(res, 409, 'the dataset has 500 suggestions', { code: 'too-many-suggestions' }),
-            true
-          );
-        const s = {
-          id: randomUUID(),
-          question: body.question,
-          query: body.query,
-          ...(body.explanation ? { explanation: body.explanation } : {}),
-          by: mockPrincipal(req) ?? 'local',
-          at: new Date().toISOString(),
-        };
-        list.unshift(s);
-        return (send(res, 201, s), true);
-      }
-      if (!isAdmin(req)) return (fail(res, 403, `admin access to /${name} needed`), true);
-      if (req.method === 'GET') return (send(res, 200, { dataset: name, suggestions: list }), true);
-      if (req.method === 'DELETE') {
-        const i = list.findIndex((s) => s.id === url.searchParams.get('id'));
-        if (i < 0) return (fail(res, 404, 'no such suggestion'), true);
-        list.splice(i, 1);
-        return (send(res, 204, ''), true);
-      }
-      return (fail(res, 405, 'method not allowed'), true);
-    }
-    return false;
+    return (fail(res, 405, 'method not allowed'), true);
   }
-  const op = seg.slice(1).join('/');
-  if (!['check', 'sparql/diagnose', 'recall'].includes(op)) return false;
-  const ds = datasets.get(seg[0] ?? '');
-  if (!ds) return (fail(res, 404, `No such dataset: ${seg[0] ?? ''}`), true);
+  if (sub === 'query-suggestions') {
+    const ds = datasets.get(name);
+    if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
+    const list = (suggestions[name] ??= []);
+    if (req.method === 'POST') {
+      const body = await jsonBody(req, readBody);
+      if (!body || typeof body.question !== 'string' || typeof body.query !== 'string')
+        return (fail(res, 400, 'expected `question` and `query`', { code: 'bad-request' }), true);
+      if (isUpdate(body.query))
+        return (fail(res, 400, 'an update cannot be an example', { code: 'not-a-query' }), true);
+      if (list.length >= 500)
+        return (
+          fail(res, 409, 'the dataset has 500 suggestions', { code: 'too-many-suggestions' }), true
+        );
+      const s = {
+        id: randomUUID(),
+        question: body.question,
+        query: body.query,
+        ...(body.explanation ? { explanation: body.explanation } : {}),
+        by: mockPrincipal(req) ?? 'local',
+        at: new Date().toISOString(),
+      };
+      list.unshift(s);
+      return (send(res, 201, s), true);
+    }
+    if (!isAdmin(req)) return (fail(res, 403, `admin access to /${name} needed`), true);
+    if (req.method === 'GET') return (send(res, 200, { dataset: name, suggestions: list }), true);
+    if (req.method === 'DELETE') {
+      const i = list.findIndex((s) => s.id === url.searchParams.get('id'));
+      if (i < 0) return (fail(res, 404, 'no such suggestion'), true);
+      list.splice(i, 1);
+      return (send(res, 204, ''), true);
+    }
+    return (fail(res, 405, 'method not allowed'), true);
+  }
+  if (!['sparql/check', 'sparql/diagnose', 'memory/recall'].includes(sub)) return false;
+  const ds = datasets.get(name);
+  if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
   if (req.method !== 'POST') return (fail(res, 405, 'method not allowed'), true);
   const body = await jsonBody(req, readBody);
   if (!body) return (fail(res, 400, 'invalid JSON', { code: 'bad-request' }), true);
-  if (op !== 'recall' && typeof body.query !== 'string')
+  if (sub !== 'memory/recall' && typeof body.query !== 'string')
     return (fail(res, 400, 'expected `query`', { code: 'bad-request' }), true);
   const out =
-    op === 'check' ? check(ds, body) : op === 'recall' ? recall(ds, body) : diagnose(ds, body);
+    sub === 'sparql/check'
+      ? check(ds, body)
+      : sub === 'memory/recall'
+        ? recall(ds, body)
+        : diagnose(ds, body);
   if (out.error) return (send(res, ...out.error), true);
   return (send(res, 200, out), true);
 }

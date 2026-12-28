@@ -13,7 +13,7 @@ test('historical statistics stay pinned across reversed reads and keep live acti
   page,
 }) => {
   const gate = Promise.withResolvers<void>();
-  await page.route('**/$/stats/foaf?*', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/stats?*', async (route) => {
     const at = new URL(route.request().url()).searchParams.get('at');
     const res = await route.fetch({ url: route.request().url().split('?')[0] });
     const body = await res.json();
@@ -27,7 +27,7 @@ test('historical statistics stay pinned across reversed reads and keep live acti
       },
     });
   });
-  const first = page.waitForRequest('**/$/stats/foaf?at=commit%3A2');
+  const first = page.waitForRequest('**/api/v1/datasets/foaf/stats?at=commit%3A2');
   await page.goto('/ui/datasets/foaf?at=2');
   await first;
   await navigate(page, '/ui/datasets/foaf?at=3');
@@ -51,7 +51,9 @@ test('a failed readiness refresh marks the last sample stale and identifies late
     .filter({ has: page.getByRole('heading', { name: 'Readiness' }) });
   await expect(panel).toContainText('Checked');
   await expect(page.getByText('Latency window')).toBeVisible();
-  await page.route('**/$/ready', (r) => r.fulfill({ status: 500, json: { message: 'offline' } }));
+  await page.route('**/api/v1/server/ready', (r) =>
+    r.fulfill({ status: 500, json: { message: 'offline' } }),
+  );
   await page.getByRole('button', { name: 'Refresh', exact: true }).first().click();
   await expect(panel).toContainText('Stale · last success');
   await expect(panel).toContainText('Readiness is not available');
@@ -66,17 +68,17 @@ test('task links survive list eviction and a slow detail cannot replace a new se
     state: 'done',
     startedAt: '2026-01-01T00:00:00Z',
   };
-  await page.route('**/$/tasks', (r) => r.fulfill({ json: [task] }));
+  await page.route('**/api/v1/server/tasks', (r) => r.fulfill({ json: [task] }));
   await page.goto('/ui/datasets/foaf');
   const link = page.getByRole('link', { name: 'compact', exact: true });
   await expect(link).toHaveAttribute('href', /foaf\?task=old#tasks/);
   const gate = Promise.withResolvers<void>();
-  await page.route('**/$/tasks/*', async (r) => {
+  await page.route('**/api/v1/server/tasks/*', async (r) => {
     const id = r.request().url().split('/').pop();
     if (id === 'slow') await gate.promise;
     await r.fulfill({ json: { ...task, id, message: 'response ' + id } });
   });
-  const first = page.waitForRequest('**/$/tasks/slow');
+  const first = page.waitForRequest('**/api/v1/server/tasks/slow');
   await navigate(page, '/ui/datasets/foaf?task=slow#tasks');
   await first;
   await navigate(page, '/ui/datasets/foaf?task=fast#tasks');
@@ -89,7 +91,7 @@ test('backup inventory shows reachable repositories independently of failed and 
   page,
 }) => {
   const gate = Promise.withResolvers<void>();
-  await page.route('**/$/repositories/dr-source/backups*', async (r) => {
+  await page.route('**/api/v1/server/backups/repositories/dr-source/backups*', async (r) => {
     await gate.promise;
     await r.fulfill({ status: 500, json: { message: 'unavailable' } });
   });
@@ -102,7 +104,7 @@ test('backup inventory shows reachable repositories independently of failed and 
 
 test('a failed catalog still loads dataset backups without a retry loop', async ({ page }) => {
   let requests = 0;
-  await page.route('**/$/repositories', (r) => {
+  await page.route('**/api/v1/server/backups/repositories', (r) => {
     requests++;
     return r.fulfill({ status: 503, json: { message: 'unavailable' } });
   });
@@ -116,7 +118,7 @@ test('time statistics accept the same instant in canonical UTC and reject a diff
   page,
 }) => {
   const input = 'time:2026-09-30T16:03:11+02:00';
-  await page.route('**/$/stats/foaf?*', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/stats?*', async (route) => {
     const res = await route.fetch({ url: route.request().url().split('?')[0] });
     await route.fulfill({
       json: { ...(await res.json()), commit: 7, at: 'time:2026-09-30T14:03:11.000Z' },

@@ -31,9 +31,11 @@ describe('backup requests', () => {
   it('encodes names and filters', async () => {
     const calls = stubFetch(() => jsonResponse({ backups: [], next: null }));
     await b.repositoryBackups('s3-main', { dataset: 'my wiki', limit: 50, policy: '' });
-    expect(calls[0].url).toBe('/$/repositories/s3-main/backups?dataset=my+wiki&limit=50');
+    expect(calls[0].url).toBe(
+      '/api/v1/server/backups/repositories/s3-main/backups?dataset=my+wiki&limit=50',
+    );
     await b.getBackup('a/b', 'local', 'x.1');
-    expect(calls[1].url).toBe('/$/backups/a%2Fb/local/x.1');
+    expect(calls[1].url).toBe('/api/v1/datasets/a%2Fb/backups/local/x.1');
   });
 
   it('follows the `next` cursor for all backups', async () => {
@@ -51,7 +53,7 @@ describe('backup requests', () => {
 
   it('reads the recent runs of each policy with the same signal', async () => {
     const calls = stubFetch((url) =>
-      url === '/$/backup-policies'
+      url === '/api/v1/server/backups/policies'
         ? jsonResponse({ policies: [{ name: 'daily' }, { name: 'weekly' }] })
         : jsonResponse({
             runs: [{ started: url.includes('daily') ? '2026-01-01' : '2026-01-02' }],
@@ -60,26 +62,29 @@ describe('backup requests', () => {
     const signal = new AbortController().signal;
     const runs = await b.allPolicyRuns({ signal, active: () => true });
     expect(calls.map((c) => c.url)).toEqual([
-      '/$/backup-policies',
-      '/$/backup-policies/daily/runs?limit=50',
-      '/$/backup-policies/weekly/runs?limit=50',
+      '/api/v1/server/backups/policies',
+      '/api/v1/server/backups/policies/daily/runs?limit=50',
+      '/api/v1/server/backups/policies/weekly/runs?limit=50',
     ]);
     expect(calls.every((c) => c.init.signal === signal)).toBe(true);
     expect(runs.map((r) => r.started)).toEqual(['2026-01-02', '2026-01-01']);
   });
 
   it('sends restores and cancellations with the right method and body', async () => {
-    const calls = stubFetch((_, init) =>
-      init.method === 'DELETE'
+    const calls = stubFetch((url, init) =>
+      init.method === 'POST' && url.endsWith('/cancel')
         ? new Response(null, { status: 202 })
         : jsonResponse(task('queued'), 202),
     );
     await b.restoreBackup('wiki', 'local', 'wiki-1', { target: 'wiki', replace: true });
-    expect(calls[0].url).toBe('/$/backups/wiki/local/wiki-1/restore');
+    expect(calls[0].url).toBe('/api/v1/datasets/wiki/backups/local/wiki-1/restore');
     expect(calls[0].init.method).toBe('POST');
     expect(JSON.parse(String(calls[0].init.body))).toEqual({ target: 'wiki', replace: true });
     await b.cancelTask('7');
-    expect(calls[1]).toMatchObject({ url: '/$/tasks/7', init: { method: 'DELETE' } });
+    expect(calls[1]).toMatchObject({
+      url: '/api/v1/server/tasks/7/cancel',
+      init: { method: 'POST' },
+    });
   });
 
   it('follows a task until it finishes', async () => {

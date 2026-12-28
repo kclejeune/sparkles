@@ -18,7 +18,7 @@ const row = (page: import('@playwright/test').Page, field: string) =>
   page.locator(`[data-testid=settings-assistant] [data-field="${field}"]`);
 
 open('the Settings tab shows sources, locks and resets', async ({ page, request }) => {
-  const created = await request.post('/$/datasets', {
+  const created = await request.post('/api/v1/datasets', {
     data: { dbName: SETTINGS_DATASET, dbType: 'mem' },
   });
   expect(created.ok()).toBe(true);
@@ -43,7 +43,9 @@ open('the Settings tab shows sources, locks and resets', async ({ page, request 
     .click();
   await expect(page.getByText('Saved the assistant settings')).toBeVisible();
   await expect(history).toHaveAttribute('data-source', 'runtime');
-  const k = await (await request.get(`/$/settings/${SETTINGS_DATASET}/assistant`)).json();
+  const k = await (
+    await request.get(`/api/v1/datasets/${SETTINGS_DATASET}/settings/assistant`)
+  ).json();
   expect(k.runtime).toEqual({ historyDays: 7 });
   expect(k.overrides).toEqual([{ path: 'historyDays', declared: 30, runtime: 7 }]);
   // the change overrides the declared value, which the row and the section name
@@ -60,7 +62,7 @@ open('the Settings tab shows sources, locks and resets', async ({ page, request 
 
   // a change someone else made in the meantime: the save is refused and the section reloads
   await row(page, 'rowsForSummary').getByRole('textbox').fill('20');
-  const other = await request.patch(`/$/settings/${SETTINGS_DATASET}/assistant`, {
+  const other = await request.patch(`/api/v1/datasets/${SETTINGS_DATASET}/settings/assistant`, {
     data: { deadlineSecs: 60 },
   });
   expect(other.ok()).toBe(true);
@@ -85,7 +87,7 @@ open('the Settings tab shows sources, locks and resets', async ({ page, request 
   await expect(page.getByTestId('overrides-assistant')).toHaveCount(0);
 
   // Use server config for all clears the overrides and keeps the other changes
-  const both = await request.patch(`/$/settings/${SETTINGS_DATASET}/assistant`, {
+  const both = await request.patch(`/api/v1/datasets/${SETTINGS_DATASET}/settings/assistant`, {
     data: { historyDays: 5 },
   });
   expect(both.ok()).toBe(true);
@@ -98,7 +100,9 @@ open('the Settings tab shows sources, locks and resets', async ({ page, request 
   await expect(dialog).toContainText('historyDays');
   await dialog.getByRole('button', { name: 'Use server config' }).click();
   await expect(history).toHaveAttribute('data-source', 'declared');
-  const after = await (await request.get(`/$/settings/${SETTINGS_DATASET}/assistant`)).json();
+  const after = await (
+    await request.get(`/api/v1/datasets/${SETTINGS_DATASET}/settings/assistant`)
+  ).json();
   expect(after.runtime).toEqual({ deadlineSecs: 60 });
 
   // the runtime layer as JSON: a change of the locked field is refused and highlighted
@@ -148,7 +152,7 @@ open(
   'the Ingest panel confirms recipients, enables extraction and turns off ingest only',
   async ({ page, request }) => {
     const ds = INGEST_SETTINGS_DATASET;
-    const created = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
+    const created = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } });
     expect(created.ok()).toBe(true);
     await page.goto(`/ui/datasets/${ds}`);
     const panel = page.getByRole('region', { name: 'Ingest' });
@@ -157,7 +161,7 @@ open(
     const dialog = page.getByRole('dialog', { name: 'Turn on server ingestion' });
     await expect(dialog).toContainText('ingest-test/m');
     await expect(dialog.getByText(/per-provider limit/)).toHaveCount(0);
-    const url = `/$/settings/${ds}/assistant`;
+    const url = `/api/v1/datasets/${ds}/settings/assistant`;
     const enabling = page.waitForRequest((r) => r.url().endsWith(url) && r.method() === 'PATCH');
     await dialog.getByRole('button', { name: 'Turn on server ingestion' }).click();
     const headers = (await enabling).headers();
@@ -207,7 +211,9 @@ for (const [ds, field, reason] of [
   open(
     `the Ingest panel links to the ${field} setting when it is ${reason} server config`,
     async ({ page, request }) => {
-      const created = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
+      const created = await request.post('/api/v1/datasets', {
+        data: { dbName: ds, dbType: 'mem' },
+      });
       expect(created.ok()).toBe(true);
       await page.goto(`/ui/datasets/${ds}`);
       const status = page

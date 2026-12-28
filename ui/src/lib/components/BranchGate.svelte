@@ -6,7 +6,13 @@
     branch,
     canEdit = false,
   }: { name: string; branch: string; canEdit?: boolean } = $props();
-  const root = $derived('/$/gate/' + encodeURIComponent(name) + '/' + encodeURIComponent(branch));
+  const root = $derived(
+    '/api/v1/datasets/' +
+      encodeURIComponent(name) +
+      '/branches/' +
+      encodeURIComponent(branch) +
+      '/gate',
+  );
   type Suite = { suite: string; revision: string; state: string };
   type Run = { suite: string; stale: boolean; passed: boolean; overridden?: { reason: string } };
   let suites = $state<Suite[]>([]),

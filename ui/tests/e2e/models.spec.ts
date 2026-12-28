@@ -14,9 +14,9 @@ open.describe.configure({ mode: 'serial' });
 
 open('the Models section edits providers, roles and keys', async ({ page, request }) => {
   // a clean runtime layer, also when the test is retried
-  expect((await request.delete('/$/server/settings/models')).ok()).toBe(true);
+  expect((await request.delete('/api/v1/server/settings/models')).ok()).toBe(true);
   for (const name of ['anthropic', 'gw2'])
-    expect((await request.delete(`/$/server/secrets/${name}`)).ok()).toBe(true);
+    expect((await request.delete(`/api/v1/server/secrets/${name}`)).ok()).toBe(true);
 
   await page.goto('/ui/admin/server');
   const models = page.getByTestId('models-section');
@@ -94,7 +94,11 @@ open('the Models section edits providers, roles and keys', async ({ page, reques
   // no key reaches the page or an answer of the API
   expect(await page.content()).not.toContain(RUNTIME_KEY);
   expect(await page.content()).not.toContain(DECLARED_KEY);
-  for (const path of ['/$/server/secrets', '/$/server/settings/models', '/$/models'])
+  for (const path of [
+    '/api/v1/server/secrets',
+    '/api/v1/server/settings/models',
+    '/api/v1/server/models',
+  ])
     expect(await (await request.get(path)).text()).not.toContain(RUNTIME_KEY);
 
   // a role list and the removal of a declared provider override the server config too
@@ -153,8 +157,8 @@ open('the Models section edits providers, roles and keys', async ({ page, reques
   await add.getByLabel('Key (secret name)').fill('oai-key');
   await add.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(page.getByText('Added provider oai')).toBeVisible();
-  const oai = (await (await request.get('/$/server/settings/models')).json()).effective.providers
-    .oai;
+  const oai = (await (await request.get('/api/v1/server/settings/models')).json()).effective
+    .providers.oai;
   expect(oai).toEqual({
     kind: 'openai',
     endpoint: 'https://api.openai.com/v1',
@@ -181,14 +185,15 @@ open('the Models section edits providers, roles and keys', async ({ page, reques
   await ask.getByRole('button', { name: 'Cancel' }).click();
   await expect(ask).toHaveCount(0);
   expect(
-    (await (await request.get('/$/server/settings/models')).json()).effective.providers.oai.tls,
+    (await (await request.get('/api/v1/server/settings/models')).json()).effective.providers.oai
+      .tls,
   ).toBeUndefined();
   await panel.getByRole('button', { name: 'Save', exact: true }).click();
   await ask.getByRole('checkbox').check();
   await turnOff.click();
   await expect(ask).toHaveCount(0);
   await expect(providers.locator('[data-provider=oai]')).toContainText('unverified');
-  const listed = (await (await request.get('/$/models')).json()).providers.find(
+  const listed = (await (await request.get('/api/v1/server/models')).json()).providers.find(
     (p: { name: string }) => p.name === 'oai',
   );
   expect(listed.unverified).toBe(true);
@@ -199,7 +204,7 @@ open('the Models section edits providers, roles and keys', async ({ page, reques
     .click();
   await expect(providers.locator('[data-provider=oai]')).toHaveCount(0);
 
-  const k = await (await request.get('/$/server/settings/models')).json();
+  const k = await (await request.get('/api/v1/server/settings/models')).json();
   expect(k.runtime).toEqual({});
 });
 
@@ -212,7 +217,7 @@ test('people without server-admin see no Models section', async ({ page }) => {
 open(
   'a save of allowed models, per-model options and headers round-trips',
   async ({ page, request }) => {
-    expect((await request.delete('/$/server/settings/models')).ok()).toBe(true);
+    expect((await request.delete('/api/v1/server/settings/models')).ok()).toBe(true);
     await page.goto('/ui/admin/server');
     const panel = page.getByTestId('settings-model-configuration');
     const row = (field: string) => panel.locator(`[data-field="${field}"]`);
@@ -258,7 +263,7 @@ open(
       },
       headers: { 'X-Team': 'e2e' },
     };
-    const k = await (await request.get('/$/server/settings/models')).json();
+    const k = await (await request.get('/api/v1/server/settings/models')).json();
     expect(k.runtime).toEqual({ providers: { local: want } });
     expect(k.effective.providers.local).toMatchObject({ kind: 'openai', ...want });
 
@@ -285,10 +290,10 @@ open(
     await expect(
       row('providers.local.headers').getByText('the header Authorization carries a key'),
     ).toBeVisible();
-    expect((await (await request.get('/$/server/settings/models')).json()).runtime).toEqual({
+    expect((await (await request.get('/api/v1/server/settings/models')).json()).runtime).toEqual({
       providers: { local: want },
     });
 
-    expect((await request.delete('/$/server/settings/models')).ok()).toBe(true);
+    expect((await request.delete('/api/v1/server/settings/models')).ok()).toBe(true);
   },
 );

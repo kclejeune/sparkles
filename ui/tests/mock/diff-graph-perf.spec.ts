@@ -19,7 +19,7 @@ const links = (i: number) =>
   Array.from({ length: 25 }, (_, k) => `ex:s${(i * 7 + k) % 120} ex:p ex:o${(i + k * 3) % 60} .`);
 
 async function build(request: APIRequestContext) {
-  const r = await request.post('/$/datasets', {
+  const r = await request.post('/api/v1/datasets', {
     data: { dbName: 'lapse200', dbType: 'persistent' },
   });
   if (r.status() === 409) return;

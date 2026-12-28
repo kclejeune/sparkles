@@ -29,7 +29,7 @@ async function workbench(page: Page, saved?: 'SELECT' | 'UPDATE') {
   });
   if (saved) {
     await selectDataset(page, 'org');
-    await page.route('**/$/queries/org/named', (route) =>
+    await page.route('**/api/v1/datasets/org/stored-queries/named', (route) =>
       route.fulfill({
         json: {
           name: 'named',
@@ -154,12 +154,15 @@ test('parameter Enter and Mod+Enter run only the saved read with its values', as
   await ignoredKeys(field);
   await field.press('Enter');
   await expect(page.getByRole('tab', { name: /^Table/ })).toBeVisible();
-  expect(runs).toEqual(['/org/queries/named wanted=first']);
+  expect(runs).toEqual(['/api/v1/datasets/org/stored-queries/named/run wanted=first']);
   await field.fill('second');
   await field.press('ControlOrMeta+Enter');
   await expect
     .poll(() => runs)
-    .toEqual(['/org/queries/named wanted=first', '/org/queries/named wanted=second']);
+    .toEqual([
+      '/api/v1/datasets/org/stored-queries/named/run wanted=first',
+      '/api/v1/datasets/org/stored-queries/named/run wanted=second',
+    ]);
   const saved = params(page).getByRole('button', { name: 'Run saved query' });
   await expect(saved).toBeEnabled();
   await field.fill('third');
@@ -170,9 +173,9 @@ test('parameter Enter and Mod+Enter run only the saved read with its values', as
   await editor(page).press('ControlOrMeta+Enter');
   await expect(page.getByText(/4 quads inserted/)).toBeVisible();
   expect(runs).toEqual([
-    '/org/queries/named wanted=first',
-    '/org/queries/named wanted=second',
-    '/org/queries/named wanted=third',
+    '/api/v1/datasets/org/stored-queries/named/run wanted=first',
+    '/api/v1/datasets/org/stored-queries/named/run wanted=second',
+    '/api/v1/datasets/org/stored-queries/named/run wanted=third',
     `/org/update ${update}`,
   ]);
 });
@@ -280,7 +283,7 @@ for (const action of ['button', 'shortcut', 'shortcut after interrupting a read'
 async function formattingWorkbench(page: Page) {
   await page.addInitScript(() => localStorage.setItem('sparkles.formatOnRun', 'true'));
   const runs = await workbench(page);
-  const format = await holdRequest(page, /\/\$\/format$/);
+  const format = await holdRequest(page, /\/api\/v1\/tools\/format$/);
   return { runs, format };
 }
 
@@ -357,7 +360,7 @@ test('delayed prefix loading drops an update if the draft changes after formatti
 }) => {
   // Several components may request prefixes at startup. Hold them all so Run
   // has to request its own map after formatting.
-  const prefixes = /\/\$\/prefixes\/org$/;
+  const prefixes = /\/api\/v1\/datasets\/org\/settings\/prefixes$/;
   const startup: Route[] = [];
   await page.route(prefixes, (route) => {
     startup.push(route);
@@ -389,7 +392,7 @@ test('a saved query error identifies the submitted version and text without its 
   page,
 }) => {
   await workbench(page, 'SELECT');
-  await page.route('**/org/queries/named?**', (route) =>
+  await page.route('**/api/v1/datasets/org/stored-queries/named/run?**', (route) =>
     route.fulfill({ status: 400, json: { error: 'Invalid expression', line: 1, column: 8 } }),
   );
   await setEditorText(page, update);

@@ -38,7 +38,7 @@ describe('the review count badge', () => {
       return new Response(JSON.stringify(body), { status: 200 });
     });
     await Promise.all([reviewCounts.refresh('org'), reviewCounts.refresh('org')]);
-    expect(urls).toEqual(['/$/memory/org/maintenance']);
+    expect(urls).toEqual(['/api/v1/datasets/org/memory/maintenance']);
     expect(reviewCounts.of('org')?.open).toBe(3);
     // no member: no badge
     await reviewCounts.refresh('plain');

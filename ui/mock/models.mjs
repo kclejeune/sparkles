@@ -229,19 +229,23 @@ function secrets() {
 /** Handles the routes above; false when the request is not one of them. */
 export function handleModels(req, res, seg, ctx) {
   const { send, fail } = ctx;
-  if (seg[0] !== '$') return false;
-  const path = seg.slice(1).join('/');
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'server') return false;
+  const path = seg.slice(3).join('/');
   if (path === 'models') {
     if (req.method !== 'GET') return (fail(res, 405, 'method not allowed'), true);
     send(res, 200, status());
     return true;
   }
-  if (path === 'server/secrets') {
+  if (path === 'secrets') {
     send(res, 200, secrets());
     return true;
   }
-  if (seg[1] === 'server' && seg[2] === 'secrets' && seg.length === 4) {
-    const name = decodeURIComponent(seg[3]);
+  if (path === 'secrets/rotate' && req.method === 'POST') {
+    send(res, 200, { rotated: stored.size });
+    return true;
+  }
+  if (seg[3] === 'secrets' && seg.length === 5) {
+    const name = decodeURIComponent(seg[4]);
     if (req.method === 'PUT')
       void readBody(req).then(() => {
         stored.add(name);
@@ -253,7 +257,7 @@ export function handleModels(req, res, seg, ctx) {
     } else fail(res, 405, 'method not allowed');
     return true;
   }
-  if (path !== 'server/settings/models') return false;
+  if (path !== 'settings/models') return false;
   const url = new URL(req.url, 'http://mock');
   if (req.method === 'GET') {
     send(res, 200, modelsKind());

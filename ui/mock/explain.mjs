@@ -118,9 +118,17 @@ export function timedOutPlan(full) {
 }
 
 export async function handleExplain(req, res, url, seg, { datasets, send, fail, readBody }) {
-  if (seg[1] !== 'sparql' || seg[2] !== 'explain' || seg.length !== 3) return false;
-  const ds = datasets.get(seg[0] ?? '');
-  if (!ds) return (fail(res, 404, `No such dataset: ${seg[0] ?? ''}`), true);
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'ai' ||
+    seg[5] !== 'query-explanations' ||
+    seg.length !== 6
+  )
+    return false;
+  const ds = datasets.get(seg[3] ?? '');
+  if (!ds) return (fail(res, 404, `No such dataset: ${seg[3] ?? ''}`), true);
   if (req.method !== 'POST') return (fail(res, 405, 'method not allowed'), true);
   let body;
   try {
@@ -137,7 +145,7 @@ export async function handleExplain(req, res, url, seg, { datasets, send, fail, 
     [
       'plan',
       {
-        dataset: seg[0],
+        dataset: seg[3],
         commit: body.commit ?? null,
         queryType: 'SELECT',
         profile: 'given',

@@ -68,7 +68,7 @@ export async function searchEntities(
   if (opts.kind?.length) p.set('kind', opts.kind.join(','));
   if (opts.graph !== undefined) p.set('graph', opts.graph ?? 'default');
   if (opts.imports === false) p.set('imports', 'false');
-  const res = await request(`/$/ontology/${encodeURIComponent(ds)}/search?${p}`, {
+  const res = await request(`/api/v1/datasets/${encodeURIComponent(ds)}/ontology/search?${p}`, {
     headers: { Accept: 'application/json' },
     signal: opts.signal,
   });

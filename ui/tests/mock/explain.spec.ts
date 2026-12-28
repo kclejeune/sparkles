@@ -58,7 +58,9 @@ test('the Plan tab explains a finished run behind the Explanation switch', async
   await run(page, QUERY);
   const results = page.getByRole('region', { name: 'Results' });
   await results.getByRole('tab', { name: 'Plan' }).click();
-  const sent = page.waitForRequest((r) => r.url().endsWith('/org/sparql/explain'));
+  const sent = page.waitForRequest((r) =>
+    r.url().endsWith('/api/v1/datasets/org/ai/query-explanations'),
+  );
   await page.getByRole('checkbox', { name: 'Explanation' }).check();
   const body = (await sent).postDataJSON();
   expect(body.profile).toBe('given');

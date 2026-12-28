@@ -24,7 +24,9 @@ async function retype(page: Page, text: string) {
 }
 
 async function dataset(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(r.ok()).toBe(true);
 }
 const write = async (request: APIRequestContext, target: string, data: string) =>
@@ -37,7 +39,7 @@ const write = async (request: APIRequestContext, target: string, data: string) =
     ).ok(),
   ).toBe(true);
 const head = async (request: APIRequestContext, name: string) =>
-  (await (await request.get(`/$/branches/${name}/main`)).json()).head as number;
+  (await (await request.get(`/api/v1/datasets/$main/branches/main`)).json()).head as number;
 async function holds(request: APIRequestContext, name: string, pattern: string) {
   const r = await request.get(`/${name}/sparql?query=${encodeURIComponent(`ASK { ${pattern} }`)}`, {
     headers: { Accept: 'application/sparql-results+json' },

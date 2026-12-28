@@ -14,7 +14,7 @@ const branchPicker = (page: Page) => page.getByRole('combobox', { name: 'Branch'
 
 // Derive the owner, serving branch and non-adjacent parent from the independent mock.
 async function devReceipt(page: Page, seq: number) {
-  const list = await (await page.request.get('/$/branches/foaf')).json();
+  const list = await (await page.request.get('/api/v1/datasets/foaf/branches')).json();
   const dev = list.branches.find((b: { name: string }) => b.name === 'dev');
   return {
     headers: {
@@ -72,7 +72,7 @@ test('same-size files with the same name get independent queue decisions', async
   await rows.nth(2).getByRole('button', { name: 'Skip', exact: true }).click();
   await expect(rows.nth(2)).toContainText('Skipped');
 
-  const list = await (await page.request.get('/$/branches/scratch')).json();
+  const list = await (await page.request.get('/api/v1/datasets/scratch/branches')).json();
   const sent = page.waitForRequest('**/scratch/upload?**');
   await submit(upload).click();
   expect((await sent).headers()['if-match']).toBe(
@@ -121,7 +121,7 @@ test('a late drop cannot join the submitted batch or its receipt', async ({ page
 });
 
 test('a committed upload without a predecessor stays unknown', async ({ page }) => {
-  const { datasetId } = await (await page.request.get('/$/branches/scratch')).json();
+  const { datasetId } = await (await page.request.get('/api/v1/datasets/scratch/branches')).json();
   await page.route('**/scratch/upload?**', (route) =>
     route.fulfill({
       headers: { 'Sparkles-Dataset-Id': datasetId, 'Sparkles-Commit': '104' },
@@ -409,10 +409,10 @@ test('a replacement authentication session discards drafts and ignores a late up
   page,
 }) => {
   let csrfToken = 'first-session';
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -426,7 +426,7 @@ test('a replacement authentication session discards drafts and ignores a late up
       },
     }),
   );
-  await page.route('**/$/auth/logout', (route) => {
+  await page.route('**/api/v1/auth/logout', (route) => {
     csrfToken = 'second-session';
     return route.fulfill({ json: { redirect: null } });
   });
@@ -458,7 +458,7 @@ test('a replacement authentication session discards drafts and ignores a late up
     await submit(upload).click();
     expect((await sent).headers()['x-sparkles-csrf']).toBe('first-session');
     await page.route(
-      '**/$/branches/foaf',
+      '**/api/v1/datasets/foaf/branches',
       async (route) => {
         const response = await route.fetch();
         await releaseCheck.promise;
@@ -470,7 +470,7 @@ test('a replacement authentication session discards drafts and ignores a late up
     await expect(upload).toContainText('Checking the upload destination');
     await expect(upload.getByRole('button', { name: /^Stop / })).toBeEnabled();
     await page.getByRole('button', { name: 'Account: sam' }).click();
-    const replacement = page.waitForResponse('**/$/whoami');
+    const replacement = page.waitForResponse('**/api/v1/auth/me');
     await page.getByRole('menuitem', { name: 'Sign out' }).click();
     expect((await (await replacement).json()).csrfToken).toBe('second-session');
     await expect(page.locator('html')).toHaveAttribute('data-upload-abort-requested', 'true');
@@ -521,7 +521,7 @@ for (const change of ['same', 'branch', 'dataset'] as const) {
   test(`a saved upload waits for destination identity on return (${change})`, async ({ page }) => {
     const release = Promise.withResolvers<void>();
     let replaced = false;
-    await page.route('**/$/branches/foaf', async (route) => {
+    await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
       const response = await route.fetch();
       const data = await response.json();
       if (replaced) {
@@ -554,7 +554,7 @@ for (const change of ['same', 'branch', 'dataset'] as const) {
 
     try {
       replaced = true;
-      const pending = page.waitForRequest('**/$/branches/foaf');
+      const pending = page.waitForRequest('**/api/v1/datasets/foaf/branches');
       await page.goBack();
       await pending;
       await expect(
@@ -586,7 +586,7 @@ test('an obsolete branch-list response cannot discard the current upload draft',
 }) => {
   const release = Promise.withResolvers<void>();
   let requests = 0;
-  await page.route('**/$/branches/foaf', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
     const request = ++requests;
     const response = await route.fetch();
     const data = await response.json();
@@ -597,7 +597,7 @@ test('an obsolete branch-list response cannot discard the current upload draft',
   });
   await page.goto('/ui/datasets/foaf?branch=dev');
   await expect(branchPicker(page)).toHaveValue('dev');
-  const oldRequest = page.waitForRequest('**/$/branches/foaf');
+  const oldRequest = page.waitForRequest('**/api/v1/datasets/foaf/branches');
   await page.getByRole('button', { name: 'Reload branches' }).click();
   await oldRequest;
 
@@ -606,13 +606,13 @@ test('an obsolete branch-list response cannot discard the current upload draft',
     await page.getByRole('option', { name: /^scratch / }).click();
     await expect(page).toHaveURL(/\/ui\/datasets\/scratch$/);
     await expect(page.getByRole('heading', { name: 'scratch', exact: true })).toBeVisible();
-    const latest = page.waitForResponse('**/$/branches/foaf');
+    const latest = page.waitForResponse('**/api/v1/datasets/foaf/branches');
     await page.goBack();
     await latest;
     await expect(branchPicker(page)).toHaveValue('dev');
     const upload = panel(page);
     await chooser(upload).setInputFiles(file('current.ttl'));
-    const obsolete = page.waitForResponse('**/$/branches/foaf');
+    const obsolete = page.waitForResponse('**/api/v1/datasets/foaf/branches');
     release.resolve();
     await (await obsolete).finished();
     await page.evaluate(
@@ -629,10 +629,10 @@ test('an obsolete branch-list response cannot discard the current upload draft',
 
 test('signing out dismisses a completed upload toast from that session', async ({ page }) => {
   let signedIn = true;
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -646,7 +646,7 @@ test('signing out dismisses a completed upload toast from that session', async (
       },
     }),
   );
-  await page.route('**/$/auth/logout', (route) => {
+  await page.route('**/api/v1/auth/logout', (route) => {
     signedIn = false;
     return route.fulfill({ json: { redirect: null } });
   });
@@ -669,7 +669,7 @@ test('missing branch metadata cannot reactivate a previously identified batch', 
   page,
 }) => {
   let includeId = true;
-  await page.route('**/$/branches/foaf', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
     const response = await route.fetch();
     const data = await response.json();
     if (!includeId) delete data.branches.find((row: { name: string }) => row.name === 'dev').id;
@@ -693,10 +693,10 @@ test('missing branch metadata cannot reactivate a previously identified batch', 
 });
 
 async function legacyMain(page: Page) {
-  await page.route('**/$/branches/scratch', (route) =>
+  await page.route('**/api/v1/datasets/scratch/branches', (route) =>
     route.fulfill({ status: 501, json: { error: 'Branches unavailable' } }),
   );
-  await page.route('**/$/datasets/scratch', async (route) => {
+  await page.route('**/api/v1/datasets/scratch', async (route) => {
     const response = await route.fetch();
     const data = await response.json();
     delete data.id;
@@ -732,7 +732,7 @@ for (const [via, identity] of [
   }) => {
     const release = Promise.withResolvers<void>();
     let returning = false;
-    await page.route('**/$/branches/foaf', async (route) => {
+    await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
       const response = await route.fetch();
       const data = await response.json();
       if (returning) {
@@ -805,7 +805,7 @@ test('an owned upload can be stopped while its destination check is pending or f
     await finishUpload.promise;
     await route.abort();
   });
-  await page.route('**/$/branches/foaf', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
     if (!failing) return route.continue();
     await finishCheck.promise;
     await route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } });
@@ -852,7 +852,7 @@ test('a restored document verifies the upload again after pagehide cleared its d
   await chooser(upload).setInputFiles(file('before-exit.ttl'));
   await expect(submit(upload)).toBeEnabled();
   const release = Promise.withResolvers<void>();
-  await page.route('**/$/branches/foaf', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
     await release.promise;
     await route.continue();
   });
@@ -894,11 +894,11 @@ test('Back can stop the owned transfer while both statistics and identity are pe
     await expect(upload).toContainText('Dataset foaf · Branch main · Head');
     await expect(stop).toHaveCount(0);
 
-    await page.route('**/$/stats/foaf?branch=dev', async (route) => {
+    await page.route('**/api/v1/datasets/foaf/stats?branch=dev', async (route) => {
       await finishStats.promise;
       await route.continue();
     });
-    await page.route('**/$/branches/foaf', async (route) => {
+    await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
       await finishCheck.promise;
       await route.continue();
     });
@@ -925,7 +925,7 @@ test('a transient branch refresh keeps navigation but withholds upload actions',
   page,
 }) => {
   let failing = false;
-  await page.route('**/$/branches/foaf', (route) =>
+  await page.route('**/api/v1/datasets/foaf/branches', (route) =>
     failing
       ? route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } })
       : route.continue(),
@@ -944,7 +944,9 @@ test('a transient branch refresh keeps navigation but withholds upload actions',
 
   failing = true;
   const failed = () =>
-    page.waitForResponse((r) => r.url().endsWith('/$/branches/foaf') && r.status() === 503);
+    page.waitForResponse(
+      (r) => r.url().endsWith('/api/v1/datasets/foaf/branches') && r.status() === 503,
+    );
   await Promise.all([failed(), page.getByRole('tab', { name: 'Settings' }).click()]);
   await Promise.all([failed(), branchPicker(page).selectOption('main')]);
   await Promise.all([failed(), branchPicker(page).selectOption('dev')]);
@@ -962,7 +964,7 @@ test('a transient branch refresh keeps navigation but withholds upload actions',
 });
 
 test('reviewed uploads send the displayed serving UUID and head exactly once', async ({ page }) => {
-  const list = await (await page.request.get('/$/branches/foaf')).json();
+  const list = await (await page.request.get('/api/v1/datasets/foaf/branches')).json();
   const dev = list.branches.find((b: { name: string }) => b.name === 'dev');
   await page.goto('/ui/datasets/foaf?branch=dev');
   const upload = panel(page);
@@ -996,14 +998,14 @@ test('reviewed uploads send the displayed serving UUID and head exactly once', a
 
 test('loss of capability or identity never downgrades a reviewed main draft', async ({ page }) => {
   let mode = 'supported';
-  await page.route('**/$/branches/scratch', async (route) => {
+  await page.route('**/api/v1/datasets/scratch/branches', async (route) => {
     if (mode === 'legacy') return route.fulfill({ status: 501, json: { error: 'Unavailable' } });
     const response = await route.fetch();
     const data = await response.json();
     if (mode === 'unsupported') delete data.uploadBranchIfMatch;
     await route.fulfill({ response, json: data });
   });
-  await page.route('**/$/datasets/scratch', async (route) => {
+  await page.route('**/api/v1/datasets/scratch', async (route) => {
     const response = await route.fetch();
     const data = await response.json();
     delete data.id;
@@ -1036,11 +1038,13 @@ test('loss of capability or identity never downgrades a reviewed main draft', as
 test('a stale list is refused by the mock writer and the same queue requires fresh review', async ({
   page,
 }) => {
-  const list = await (await page.request.get('/$/branches/foaf')).json();
+  const list = await (await page.request.get('/api/v1/datasets/foaf/branches')).json();
   const dev = list.branches.find((b: { name: string }) => b.name === 'dev');
   const head = dev.head;
   dev.head--;
-  await page.route('**/$/branches/foaf', (route) => route.fulfill({ json: list }), { times: 1 });
+  await page.route('**/api/v1/datasets/foaf/branches', (route) => route.fulfill({ json: list }), {
+    times: 1,
+  });
   await page.goto('/ui/datasets/foaf?branch=dev');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('stale.ttl', '<urn:never-added> <urn:p> "x" .'));
@@ -1074,7 +1078,7 @@ test('a missing named branch keeps the batch through an unsupported check and a 
   await expect(upload).toContainText('The reviewed branch is unavailable');
   await expect(submit(upload)).toBeDisabled();
   await page.route(
-    '**/$/branches/foaf',
+    '**/api/v1/datasets/foaf/branches',
     (route) => route.fulfill({ status: 501, json: { error: 'Unavailable' } }),
     { times: 1 },
   );
@@ -1083,7 +1087,7 @@ test('a missing named branch keeps the batch through an unsupported check and a 
   await expect(upload).toContainText('could not be verified');
   await expect(chooser(upload)).toHaveCount(0);
   await page.route(
-    '**/$/branches/foaf',
+    '**/api/v1/datasets/foaf/branches',
     async (route) => {
       const response = await route.fetch();
       const data = await response.json();
@@ -1113,7 +1117,7 @@ test('a changed head requires review before submitting and inherited no-ops need
   await page.goto('/ui/datasets/foaf?branch=dev');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('draft.ttl'));
-  await page.route('**/$/branches/foaf', async (route) => {
+  await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
     const response = await route.fetch();
     const data = await response.json();
     data.branches.find((b: { name: string }) => b.name === 'dev').head = head;
@@ -1162,7 +1166,7 @@ test('a late ambiguous reply stays with its original UUID across replacement', a
   await sent;
   try {
     await page.route(
-      '**/$/branches/foaf',
+      '**/api/v1/datasets/foaf/branches',
       async (route) => {
         const response = await route.fetch();
         const data = await response.json();
@@ -1198,7 +1202,7 @@ test('duplicate branch rows and ambiguous refusals cannot authorize another POST
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('uncertain.ttl'));
   await page.route(
-    '**/$/branches/foaf',
+    '**/api/v1/datasets/foaf/branches',
     async (route) => {
       const response = await route.fetch();
       const data = await response.json();
@@ -1313,10 +1317,10 @@ test('a reviewed 401 refreshes the current caller once without retrying the uplo
 }) => {
   let reads = 0;
   let posts = 0;
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', (route) => {
+  await page.route('**/api/v1/auth/me', (route) => {
     reads++;
     return route.fulfill({
       json: {

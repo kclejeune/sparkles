@@ -21,7 +21,7 @@ const update = (request: APIRequestContext, sparql: string) =>
     .then((r) => expect(r.ok(), 'update').toBe(true));
 
 test.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   await update(

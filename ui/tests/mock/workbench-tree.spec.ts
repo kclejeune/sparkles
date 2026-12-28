@@ -121,7 +121,7 @@ test('a link to a class far down a long level scrolls the tree to its row', asyn
 test('the tree keeps its labels when a slow summary arrives after the first level', async ({
   page,
 }) => {
-  const summary = /\/\$\/ontology\/deep(\?.*)?$/;
+  const summary = /\/api\/v1\/datasets\/deep\/ontology(\?.*)?$/;
   await page.route(summary, async (route) => {
     await new Promise((r) => setTimeout(r, 2500));
     await route.continue();
@@ -138,7 +138,7 @@ test('the tree keeps its labels when a slow summary arrives after the first leve
 
 test('a refused list is not read again until another list is needed', async ({ page }) => {
   let reads = 0;
-  await page.route(/\/\$\/ontology\/deep\/entities/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/deep\/ontology\/entities/, async (route) => {
     reads++;
     await route.fulfill({ status: 500, body: 'refused' });
   });
@@ -183,7 +183,7 @@ test('a deleted selection leaves the pinned tree usable', async ({ page }) => {
       new URL(response.url()).pathname.endsWith('/hierarchy') &&
       new URL(response.url()).searchParams.get('iri') === missing,
   );
-  await page.route('**/$/ontology/deep/hierarchy?*', (route) => {
+  await page.route('**/api/v1/datasets/deep/ontology/hierarchy?*', (route) => {
     const params = new URL(route.request().url()).searchParams;
     if (params.get('iri') !== missing) return route.continue();
     return route.fulfill({ status: 404, body: 'The selected class was removed.' });
@@ -199,7 +199,7 @@ test('a deleted selection leaves the pinned tree usable', async ({ page }) => {
 });
 
 test('a direct reveal beyond the first page keeps its disclosure control', async ({ page }) => {
-  await page.route('**/$/ontology/deep/hierarchy?*', async (route) => {
+  await page.route('**/api/v1/datasets/deep/ontology/hierarchy?*', async (route) => {
     const u = new URL(route.request().url());
     if (u.searchParams.get('iri') !== DEEP + 'W1045') return route.continue();
     const response = await route.fetch();

@@ -60,14 +60,18 @@ const update = (request: APIRequestContext, target: string, sparql: string) =>
 
 /** `dev` types rex as a dog under Animal, and drops that tom is a cat. */
 async function kennel(request: APIRequestContext, name: string) {
-  const r = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: name, dbType: 'persistent' },
+  });
   expect(r.ok()).toBe(true);
   await update(
     request,
     name,
     `INSERT DATA { <urn:rex> a <urn:Dog> . <urn:tom> a <urn:Cat> . <urn:Cat> <${SUBCLASS}> <urn:Pet> }`,
   );
-  expect((await request.post(`/$/branches/${name}`, { data: { name: 'dev' } })).status()).toBe(201);
+  expect(
+    (await request.post(`/api/v1/datasets/${name}/branches`, { data: { name: 'dev' } })).status(),
+  ).toBe(201);
   await update(
     request,
     `${name}@dev`,
@@ -95,7 +99,7 @@ async function openMerge(page: Page, name: string) {
 
 /** Answer entailment requests of the merge routes with `diff`. */
 const entail = (page: Page, name: string, diff: EntailmentDiff | null, reason?: string) =>
-  page.route(`**/$/merge/${name}**`, async (route) => {
+  page.route(`**/api/v1/datasets/${name}**/merge`, async (route) => {
     const response = await route.fetch();
     const value = await response.json();
     const post = route.request().method() === 'POST' ? route.request().postDataJSON() : null;
@@ -175,8 +179,8 @@ test('each inference opens its proof, and Escape leaves one layer at a time', as
   await entail(page, 'cq-proof', DIFF);
   await program(page, 'cq-proof');
   const explained: Record<string, unknown>[] = [];
-  const head = (await (await request.get('/$/branches/cq-proof/main')).json()).head;
-  await page.route('**/$/reason/cq-proof/explain', async (route) => {
+  const head = (await (await request.get('/api/v1/datasets/cq-proof/branches/main')).json()).head;
+  await page.route('**/api/v1/datasets/cq-proof/reasoning/explain', async (route) => {
     const body = route.request().postDataJSON();
     explained.push(body);
     // the mock proves the gained row as a why-not of its store
@@ -211,26 +215,29 @@ test('each inference opens its proof, and Escape leaves one layer at a time', as
     });
   });
   let justified: { url: string; body: { at?: string; profile?: string } } | null = null;
-  await page.route(/\/\$\/reason\/cq-proof\/justify\?branch=dev$/, async (route) => {
-    justified = { url: route.request().url(), body: route.request().postDataJSON() };
-    await route.fulfill({
-      json: {
-        justificationFormat: 1,
-        commit: Number(justified.body.at),
-        checks: 2,
-        complete: true,
-        results: [
-          {
-            class: null,
-            finding: DIFF.newFindings[0],
-            holds: true,
-            complete: true,
-            justifications: [SUPPORT],
-          },
-        ],
-      },
-    });
-  });
+  await page.route(
+    /\/api\/v1\/datasets\/cq-proof\/reasoning\/justify\?branch=dev$/,
+    async (route) => {
+      justified = { url: route.request().url(), body: route.request().postDataJSON() };
+      await route.fulfill({
+        json: {
+          justificationFormat: 1,
+          commit: Number(justified.body.at),
+          checks: 2,
+          complete: true,
+          results: [
+            {
+              class: null,
+              finding: DIFF.newFindings[0],
+              holds: true,
+              complete: true,
+              justifications: [SUPPORT],
+            },
+          ],
+        },
+      });
+    },
+  );
   await openMerge(page, 'cq-proof');
   await tab(page, 'Inferences').click();
   // not computed is not none
@@ -287,7 +294,7 @@ test('each inference opens its proof, and Escape leaves one layer at a time', as
   await expect(proof).toContainText('the merged state is dev at commit');
   expect(justified!.body.profile).toBe('rdfs');
   expect(justified!.body.at).toBe(
-    String((await (await request.get('/$/branches/cq-proof/dev')).json()).head),
+    String((await (await request.get('/api/v1/datasets/cq-proof/branches/dev')).json()).head),
   );
   await page.keyboard.press('Escape');
   await expect(drawer(page)).toBeVisible();
@@ -316,7 +323,7 @@ test('a proof under other input graphs or from a cut tree is not claimed', async
   }
 
   await program(page, 'cq-scope');
-  await page.route('**/$/reason/cq-scope/explain', async (route) => {
+  await page.route('**/api/v1/datasets/cq-scope/reasoning/explain', async (route) => {
     const response = await route.fetch();
     const value = await response.json();
     for (const h of value.hypotheses)
@@ -339,7 +346,7 @@ test('the supports of a real merge are an inspection of the source alone', async
   await kennel(request, 'cq-inspect');
   await update(request, 'cq-inspect', 'INSERT DATA { <urn:only> <urn:on> <urn:main> }');
   await entail(page, 'cq-inspect', DIFF);
-  await page.route('**/$/reason/cq-inspect/justify?branch=dev', (route) =>
+  await page.route('**/api/v1/datasets/cq-inspect/reasoning/justify?branch=dev', (route) =>
     route.fulfill({
       json: {
         justificationFormat: 1,
@@ -365,7 +372,7 @@ test('a proof of a later commit is refused', async ({ page, request }) => {
   await kennel(request, 'cq-late');
   await entail(page, 'cq-late', DIFF);
   await program(page, 'cq-late');
-  await page.route('**/$/reason/cq-late/explain', (route) =>
+  await page.route('**/api/v1/datasets/cq-late/reasoning/explain', (route) =>
     route.fulfill({
       json: { mode: 'why', entailed: true, commit: 999, source: 'demand', more: false, trees: [] },
     }),
@@ -405,13 +412,13 @@ test('a branch that is replaced at the same commit makes the drawer stale', asyn
 }) => {
   await kennel(request, 'cq-replaced');
   let replaced = false;
-  await page.route('**/$/branches/cq-replaced', async (route) => {
+  await page.route('**/api/v1/datasets/cq-replaced/branches', async (route) => {
     const response = await route.fetch();
     const value = await response.json();
     if (replaced) for (const b of value.branches) if (b.name === 'dev') b.id = 'another-branch';
     await route.fulfill({ response, json: value });
   });
-  const listed = page.waitForResponse('**/$/branches/cq-replaced');
+  const listed = page.waitForResponse('**/api/v1/datasets/cq-replaced/branches');
   await openMerge(page, 'cq-replaced');
   await listed;
   await expect(state(page)).toHaveCount(0);
@@ -421,13 +428,13 @@ test('a branch that is replaced at the same commit makes the drawer stale', asyn
   await expect(state(page)).toContainText('The branch dev was replaced');
 
   // the refreshed preview read the new branch at the same commit
-  const relisted = page.waitForResponse('**/$/branches/cq-replaced');
+  const relisted = page.waitForResponse('**/api/v1/datasets/cq-replaced/branches');
   await drawer(page).getByRole('button', { name: 'Refresh the preview' }).click();
   await relisted;
   await expect(drawer(page).getByRole('region', { name: 'Added facts' })).toContainText('urn:note');
   await expect(state(page)).toHaveCount(0);
   // a later check still holds it to the new identity
-  await page.waitForResponse('**/$/branches/cq-replaced', { timeout: 20_000 });
+  await page.waitForResponse('**/api/v1/datasets/cq-replaced/branches', { timeout: 20_000 });
   await page.waitForTimeout(500);
   await expect(state(page)).toHaveCount(0);
 });
@@ -438,13 +445,13 @@ test('a branch replaced while the drawer is closed is stale when it opens again'
 }) => {
   await kennel(request, 'cq-reopen');
   let replaced = false;
-  await page.route('**/$/branches/cq-reopen', async (route) => {
+  await page.route('**/api/v1/datasets/cq-reopen/branches', async (route) => {
     const response = await route.fetch();
     const value = await response.json();
     if (replaced) for (const b of value.branches) if (b.name === 'dev') b.id = 'another-branch';
     await route.fulfill({ response, json: value });
   });
-  const listed = page.waitForResponse('**/$/branches/cq-reopen');
+  const listed = page.waitForResponse('**/api/v1/datasets/cq-reopen/branches');
   await openMerge(page, 'cq-reopen');
   await listed;
   await page.waitForTimeout(500);
@@ -463,7 +470,7 @@ test('a branch replaced while the drawer is closed is stale when it opens again'
     await expect(drawer(page)).toHaveCount(0);
   }
 
-  const relisted = page.waitForResponse('**/$/branches/cq-reopen');
+  const relisted = page.waitForResponse('**/api/v1/datasets/cq-reopen/branches');
   await drawer(page).getByRole('button', { name: 'Refresh the preview' }).click();
   await relisted;
   await expect(drawer(page).getByRole('region', { name: 'Added facts' })).toContainText('urn:note');
@@ -472,7 +479,7 @@ test('a branch replaced while the drawer is closed is stale when it opens again'
   await page.waitForTimeout(500);
   await page.keyboard.press('Escape');
   await expect(drawer(page)).toHaveCount(0);
-  const reopened = page.waitForResponse('**/$/branches/cq-reopen');
+  const reopened = page.waitForResponse('**/api/v1/datasets/cq-reopen/branches');
   await opener(page).click();
   await reopened;
   await page.waitForTimeout(500);
@@ -484,7 +491,7 @@ test('a late branch list cannot replace a newer one', async ({ page, request }) 
   const held: { release: () => void }[] = [];
   let hold = false;
   let ahead = 0;
-  await page.route('**/$/branches/cq-retired', async (route) => {
+  await page.route('**/api/v1/datasets/cq-retired/branches', async (route) => {
     const response = await route.fetch();
     const value = await response.json();
     for (const b of value.branches) if (b.name === 'main') b.head += ahead;
@@ -515,14 +522,16 @@ test('a late branch list cannot replace a newer one', async ({ page, request }) 
 test('a dry run that is dropped leaves nothing loading', async ({ page, request }) => {
   await kennel(request, 'cq-dropped');
   for (const name of ['same', 'broken'])
-    expect((await request.post('/$/branches/cq-dropped', { data: { name } })).status()).toBe(201);
+    expect(
+      (await request.post('/api/v1/datasets/cq-dropped/branches', { data: { name } })).status(),
+    ).toBe(201);
   let dry = 0;
-  await page.route('**/$/merge/cq-dropped', async (route) => {
+  await page.route('**/api/v1/datasets/cq-dropped/merge', async (route) => {
     dry++;
     await new Promise((r) => setTimeout(r, 60_000));
     await route.abort().catch(() => {});
   });
-  await page.route('**/$/merge/cq-dropped?source=broken**', (route) =>
+  await page.route('**/api/v1/datasets/cq-dropped/merge?source=broken**', (route) =>
     route.fulfill({ status: 503, json: { error: 'overloaded' } }),
   );
   await page.goto(merge('cq-dropped'));
@@ -548,7 +557,7 @@ test('a gate override shows its own preview beside the refusal it overrides', as
   request,
 }) => {
   await kennel(request, 'cq-gate');
-  await page.route('**/$/merge/cq-gate', async (route) => {
+  await page.route('**/api/v1/datasets/cq-gate/merge', async (route) => {
     const body = route.request().postDataJSON();
     const gate = {
       passed: false,
@@ -596,7 +605,7 @@ test('failed reads say why instead of showing nothing', async ({ page, request }
   await kennel(request, 'cq-fail');
   let status = 403;
   let hold: Promise<void> | null = null;
-  await page.route('**/$/merge/cq-fail', async (route) => {
+  await page.route('**/api/v1/datasets/cq-fail/merge', async (route) => {
     if (hold) await hold;
     if (!status) return route.fallback();
     await route.fulfill({ status, json: { error: `refused with ${status}` } });
@@ -680,8 +689,8 @@ test('the shapes tab shows what the merge does to the guard results', async ({ p
   await expect(state(page)).toHaveAttribute('data-state', 'unavailable');
   await expect(state(page)).toContainText('no write-time validation');
 
-  const head = (await (await request.get('/$/branches/cq-shapes/main')).json()).head;
-  await page.route(/\/\$\/validation\/cq-shapes$/, (route) =>
+  const head = (await (await request.get('/api/v1/datasets/cq-shapes/branches/main')).json()).head;
+  await page.route(/\/api\/v1\/datasets\/cq-shapes\/settings\/validation$/, (route) =>
     route.fulfill({
       json: {
         language: 'shacl',
@@ -704,7 +713,7 @@ test('the shapes tab shows what the merge does to the guard results', async ({ p
       },
     }),
   );
-  await page.route('**/$/merge/cq-shapes', async (route) => {
+  await page.route('**/api/v1/datasets/cq-shapes/merge', async (route) => {
     const response = await route.fetch();
     const value = await response.json();
     value.outcome = 'rejected';
@@ -757,7 +766,7 @@ test('the answers tab admits what is unknown and previews the removal of a suppo
   await expect(preview).toBeFocused();
   await expect(drawer(page)).toBeVisible();
   // opening the preview alone creates nothing
-  const { branches } = await (await request.get('/$/branches/cq-impact')).json();
+  const { branches } = await (await request.get('/api/v1/datasets/cq-impact/branches')).json();
   expect(branches).toHaveLength(2);
 });
 
@@ -767,7 +776,7 @@ test('an ontology edit opens the drawer over its preview, which a failed analysi
   const UNI = 'http://example.org/uni#';
   let answer = 422;
   const asked: URLSearchParams[] = [];
-  await page.route(/\/\$\/ontology\/uni\/axioms\?/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/uni\/ontology\/axioms\?/, async (route) => {
     const p = new URL(route.request().url()).searchParams;
     if (!p.has('entailments')) return route.fallback();
     asked.push(p);
@@ -793,7 +802,7 @@ test('an ontology edit opens the drawer over its preview, which a failed analysi
       },
     });
   });
-  await page.route('**/$/ontology/*/iri-policy?*', (route) =>
+  await page.route('**/api/v1/datasets/*/ontology/iri-policy?*', (route) =>
     route.fulfill({ json: { policies: [] } }),
   );
   await page.goto('/ui/workbench/ontology?ds=uni');

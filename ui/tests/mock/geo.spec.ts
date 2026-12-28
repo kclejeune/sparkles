@@ -56,7 +56,7 @@ SELECT ?label ?w WHERE {
   );
   const results = resultsRegion(page);
   await expect(results.getByRole('grid')).toContainText('Notre-Dame');
-  const converted = page.waitForRequest((r) => r.url().endsWith('/$/geo/convert'));
+  const converted = page.waitForRequest((r) => r.url().endsWith('/api/v1/tools/geo/convert'));
   await results.getByRole('tab', { name: 'Map' }).click();
   const literals = (await converted)
     .postDataJSON()
@@ -156,7 +156,7 @@ test('enabling the spatial index sends the server default predicates', async ({ 
   await group.click();
 
   const sent = page.waitForRequest(
-    (r) => r.method() === 'PUT' && r.url().includes('/$/geo/places'),
+    (r) => r.method() === 'PUT' && r.url().includes('/api/v1/datasets/places/indexes/geo'),
   );
   await dialog.getByRole('button', { name: 'Enable' }).click();
   const body = (await sent).postDataJSON();

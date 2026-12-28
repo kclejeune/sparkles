@@ -138,30 +138,33 @@ const post = (path: string, body: unknown) =>
   });
 
 export const status = (ds: string, signal?: AbortSignal) =>
-  json<GraphragStatus>(`/$/graphrag/${enc(ds)}`, { signal, cache: 'no-store' });
+  json<GraphragStatus>(`/api/v1/datasets/${enc(ds)}/ai/graphrag`, { signal, cache: 'no-store' });
 
 export const communities = (ds: string, signal?: AbortSignal) =>
-  json<Communities>(`/$/graphrag/${enc(ds)}/communities`, { signal, cache: 'no-store' });
+  json<Communities>(`/api/v1/datasets/${enc(ds)}/ai/graphrag/communities`, {
+    signal,
+    cache: 'no-store',
+  });
 
 export const community = (ds: string, iri: string, signal?: AbortSignal) =>
-  json<Community>(`/$/graphrag/${enc(ds)}/community?iri=${enc(iri)}`, {
+  json<Community>(`/api/v1/datasets/${enc(ds)}/ai/graphrag/community?iri=${enc(iri)}`, {
     signal,
     cache: 'no-store',
   });
 
 /** Start a build or a refresh. Without `confirm` the task waits for {@link confirm}. */
 export const start = (ds: string, mode: 'build' | 'refresh', confirm = false) =>
-  post(`/$/graphrag/${enc(ds)}/${mode}`, { confirm }) as Promise<Task>;
+  post(`/api/v1/datasets/${enc(ds)}/ai/graphrag/${mode}`, { confirm }) as Promise<Task>;
 
 export const confirm = (ds: string, task: string, yes: boolean) =>
-  post(`/$/graphrag/${enc(ds)}/confirm`, { task, confirm: yes });
+  post(`/api/v1/datasets/${enc(ds)}/ai/graphrag/confirm`, { task, confirm: yes });
 
 export const review = (
   ds: string,
   report: string,
   change: { status?: 'reviewed' | 'rejected'; title?: string; summary?: string },
 ) =>
-  post(`/$/graphrag/${enc(ds)}/review`, { report, ...change }) as Promise<{
+  post(`/api/v1/datasets/${enc(ds)}/ai/graphrag/review`, { report, ...change }) as Promise<{
     report: string;
     status: ReportStatus;
     commit: number | null;

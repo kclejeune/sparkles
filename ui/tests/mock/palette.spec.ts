@@ -163,7 +163,7 @@ test.describe('at 1440 pixels', () => {
   });
 
   test('`?` lists the saved queries and opens one', async ({ page }) => {
-    const put = await page.request.put('/$/queries/uni/people-by-name', {
+    const put = await page.request.put('/api/v1/datasets/uni/stored-queries/people-by-name', {
       data: { query: 'SELECT ?p WHERE { ?p ?q ?o } LIMIT 5', description: 'Everyone by name' },
     });
     expect(put.ok()).toBe(true);
@@ -187,8 +187,12 @@ test.describe('at 1440 pixels', () => {
       kind: 'SELECT',
       version: { version: 1, digest: 'once' },
     };
-    await page.route('**/$/queries/foaf', (route) => route.fulfill({ json: { queries: [query] } }));
-    await page.route('**/$/queries/foaf/once', (route) => route.fulfill({ json: query }));
+    await page.route('**/api/v1/datasets/foaf/stored-queries', (route) =>
+      route.fulfill({ json: { queries: [query] } }),
+    );
+    await page.route('**/api/v1/datasets/foaf/stored-queries/once', (route) =>
+      route.fulfill({ json: query }),
+    );
     await visit(page, '/ui/query?ds=foaf&saved=once');
     await expect(page.locator('.cm-content')).toContainText('LIMIT 9');
     await expect(page).toHaveURL(/query\?ds=foaf$/);
@@ -218,8 +222,12 @@ test.describe('at 1440 pixels', () => {
       kind: 'SELECT',
       version: { version: 1, digest: 'lookup' },
     };
-    await page.route('**/$/queries/foaf', (route) => route.fulfill({ json: { queries: [query] } }));
-    await page.route('**/$/queries/foaf/lookup', (route) => route.fulfill({ json: query }));
+    await page.route('**/api/v1/datasets/foaf/stored-queries', (route) =>
+      route.fulfill({ json: { queries: [query] } }),
+    );
+    await page.route('**/api/v1/datasets/foaf/stored-queries/lookup', (route) =>
+      route.fulfill({ json: query }),
+    );
     await visit(page, '/ui/query?ds=foaf&branch=dev&at=commit:60&against=main');
     await palette(page, '?');
     await option(page, 'lookup').click();

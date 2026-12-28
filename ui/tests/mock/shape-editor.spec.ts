@@ -27,7 +27,9 @@ const seed = `INSERT DATA {
 }`;
 async function setup(request: APIRequestContext, suffix = '') {
   const ds = `shape-editor-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}${suffix}`;
-  const created = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'persistent' } });
+  const created = await request.post('/api/v1/datasets', {
+    data: { dbName: ds, dbType: 'persistent' },
+  });
   expect(created.ok(), await created.text()).toBe(true);
   await update(request, ds, seed);
   return ds;
@@ -43,7 +45,7 @@ const open = (page: Page, ds: string, branch?: string) =>
   openShapeEditor(page, { ds, graph: GRAPH, branch });
 const commit = (page: Page) => commitPreview(page, { exact: true });
 async function reportHeaders(request: APIRequestContext, ds: string) {
-  const response = await request.get(`/$/branches/${ds}`);
+  const response = await request.get(`/api/v1/datasets/${ds}/branches`);
   expect(response.ok()).toBe(true);
   const body = await response.json();
   const main = body.branches.find((b: { name: string }) => b.name === 'main');
@@ -256,14 +258,14 @@ test('blocks protected/read-only writes and server guard refusals without losing
   request,
 }) => {
   const ds = await setup(request);
-  const protectedResponse = await request.patch(`/$/branches/${ds}/main`, {
+  const protectedResponse = await request.patch(`/api/v1/datasets/${ds}/branches/main`, {
     data: { protected: true },
   });
   expect(protectedResponse.ok()).toBe(true);
   await page.goto(`/ui/workbench/shapes?${new URLSearchParams({ ds, graph: GRAPH })}`);
   await expect(page.getByRole('button', { name: 'New node shape', exact: true })).toBeDisabled();
   await expect(page.getByText('This branch is protected.', { exact: false })).toBeVisible();
-  await request.patch(`/$/branches/${ds}/main`, { data: { protected: false } });
+  await request.patch(`/api/v1/datasets/${ds}/branches/main`, { data: { protected: false } });
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(page.getByRole('button', { name: 'New node shape', exact: true })).toBeEnabled();
   await changeCount(page, '3');
@@ -327,13 +329,13 @@ test('keeps readable graphs visible to readers and refuses triple-filtered autho
     canMintTokens: false,
     logout: false,
   };
-  await page.route('**/$/whoami', (route) => route.fulfill({ json: who }));
+  await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: who }));
   await page.goto(`/ui/workbench/shapes?${new URLSearchParams({ ds, graph: GRAPH })}`);
   await expect(tree(page)).toBeVisible();
   await expect(page.getByRole('button', { name: 'New node shape', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Preview commit', exact: true })).toBeDisabled();
-  await page.unroute('**/$/whoami');
-  await page.route('**/$/whoami', (route) =>
+  await page.unroute('**/api/v1/auth/me');
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: { ...who, datasets: { [ds]: 'write' }, restricted: { [ds]: { triples: true } } },
     }),
@@ -583,9 +585,11 @@ test('a branch permission refresh preserves a dirty shape and its pending fields
 }) => {
   const ds = await setup(request);
   const branch = 'draft';
-  expect((await request.post('/$/branches/' + ds, { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post(`/api/v1/datasets/${ds}/branches`, { data: { name: branch } })).ok(),
+  ).toBe(true);
   let refreshed = false;
-  await page.route(/\/\$\/whoami(\?|$)/, (route) => {
+  await page.route(/\/api\/v1\/auth\/me(\?|$)/, (route) => {
     const b = new URL(route.request().url()).searchParams.get('branch') ?? 'main';
     return route.fulfill({
       json: {
@@ -606,7 +610,7 @@ test('a branch permission refresh preserves a dirty shape and its pending fields
   const input = page.getByRole('textbox', { name: 'minCount value 1', exact: true });
   await input.fill('3');
   refreshed = true;
-  const reply = page.waitForResponse('**/$/whoami?branch=draft');
+  const reply = page.waitForResponse('**/api/v1/auth/me?branch=draft');
   await page.evaluate(
     async (path) => (await import(/* @vite-ignore */ path)).auth.load(),
     '/ui/src/lib/auth.svelte.ts',
@@ -631,11 +635,13 @@ test('switching callers clears the Shapes editor before replacement branch grant
 }) => {
   const ds = await setup(request);
   const branch = 'draft';
-  expect((await request.post('/$/branches/' + ds, { data: { name: branch } })).ok()).toBe(true);
+  expect(
+    (await request.post(`/api/v1/datasets/${ds}/branches`, { data: { name: branch } })).ok(),
+  ).toBe(true);
   let caller = 'curator';
   let release!: () => void;
   const held = new Promise<void>((resolve) => (release = resolve));
-  await page.route(/\/\$\/whoami(\?|$)/, async (route) => {
+  await page.route(/\/api\/v1\/auth\/me(\?|$)/, async (route) => {
     const b = new URL(route.request().url()).searchParams.get('branch') ?? 'main';
     const name = caller;
     if (name === 'replacement' && b === branch) await held;
@@ -669,7 +675,7 @@ test('switching callers clears the Shapes editor before replacement branch grant
   await expect(page.locator('dialog[open]')).toContainText('urn:shape-editor:Private');
 
   caller = 'replacement';
-  const pending = page.waitForRequest('**/$/whoami?branch=draft');
+  const pending = page.waitForRequest('**/api/v1/auth/me?branch=draft');
   try {
     await page.evaluate(
       async (path) => (await import(/* @vite-ignore */ path)).auth.load(),

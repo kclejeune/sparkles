@@ -426,7 +426,9 @@ test('on a branch the lookups ask the branch, and the arcs show what the branch 
   request,
 }) => {
   // a branch with an eleventh person in Lyon; main keeps ten
-  const made = await request.post('/$/branches/flows', { data: { name: 'rerouted' } });
+  const made = await request.post('/api/v1/datasets/flows/branches', {
+    data: { name: 'rerouted' },
+  });
   expect([201, 409]).toContain(made.status());
   if (made.status() === 201) {
     const u = await request.post('/flows@rerouted/update', {

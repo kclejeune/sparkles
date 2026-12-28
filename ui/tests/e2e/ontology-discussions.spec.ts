@@ -70,14 +70,14 @@ const UPDATE = (graph: string) =>
   `INSERT DATA { GRAPH <${graph}> { <urn:uuid:refused> a <${OA}Annotation> } }`;
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const loaded = await request.post(`/${DS}/data?graph=${encodeURIComponent(GRAPH)}`, {
     headers: { 'Content-Type': 'text/turtle' },
     data: TURTLE,
   });
   expect(loaded.ok(), await loaded.text()).toBe(true);
-  const b = await request.post(`/$/branches/${DS}`, { data: { name: BRANCH } });
+  const b = await request.post(`/api/v1/datasets/${DS}/branches`, { data: { name: BRANCH } });
   expect(b.ok(), await b.text()).toBe(true);
 });
 
@@ -122,7 +122,7 @@ open(
         `GRAPH <${DISCUSSIONS}> { ?t <urn:x-sparkles:discussion#resolved> false }`,
       ),
     ).toBe(2);
-    const log = await request.get(`/$/commits/${DS}?branch=${BRANCH}&limit=10`);
+    const log = await request.get(`/api/v1/datasets/${DS}/commits?branch=${BRANCH}&limit=10`);
     expect(log.ok(), await log.text()).toBe(true);
     const messages = (await log.json()).commits.map((c: { message?: string }) => c.message);
     expect(messages.slice(0, 5)).toEqual([
@@ -158,7 +158,9 @@ open(
 open(
   'a protected branch shows its threads with no composer and refuses a comment',
   async ({ page, request }) => {
-    const p = await request.patch(`/$/branches/${DS}/${BRANCH}`, { data: { protected: true } });
+    const p = await request.patch(`/api/v1/datasets/${DS}/branches/${BRANCH}`, {
+      data: { protected: true },
+    });
     expect(p.ok(), await p.text()).toBe(true);
     try {
       await openDiscussion(page, DS, BRANCH);
@@ -171,7 +173,9 @@ open(
       });
       expect(r.status()).toBe(403);
     } finally {
-      await request.patch(`/$/branches/${DS}/${BRANCH}`, { data: { protected: false } });
+      await request.patch(`/api/v1/datasets/${DS}/branches/${BRANCH}`, {
+        data: { protected: false },
+      });
     }
   },
 );
@@ -182,7 +186,7 @@ anonymous.describe('under auth', () => {
   anonymous.describe.configure({ mode: 'serial', timeout: 120_000 });
 
   anonymous.beforeAll(async ({ request }) => {
-    const r = await request.post('/$/datasets', {
+    const r = await request.post('/api/v1/datasets', {
       headers: admin(),
       data: { dbName: DISCUSSIONS_AUTH, dbType: 'mem' },
     });
@@ -203,7 +207,7 @@ anonymous.describe('under auth', () => {
   anonymous(
     'a reader sees the threads with no composer and is refused a comment',
     async ({ page }) => {
-      const login = await page.request.post('/$/auth/login', {
+      const login = await page.request.post('/api/v1/auth/login', {
         data: { user: READER, password: PASSWORD },
       });
       expect(login.ok()).toBe(true);

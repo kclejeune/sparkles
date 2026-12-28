@@ -133,7 +133,7 @@ describe('scrubReads', () => {
       urls.push(decodeURIComponent(url));
       const at = /at=commit%3A(\d+)/.exec(url)?.[1];
       if (at) return answer({ conforms: true, results: [] }, { 'Sparkles-Commit': at });
-      if (url.includes('/reason/')) return answer({ from: { commit: 3 }, to: { commit: 4 } });
+      if (url.includes('/reasoning/')) return answer({ from: { commit: 3 }, to: { commit: 4 } });
       return answer({ from: 3, to: 4, added: [], removed: [], truncated: false });
     });
     const reads = scrubReads('ds@dev');
@@ -142,8 +142,8 @@ describe('scrubReads', () => {
     await reads.entailments(range);
     await reads.shapes(range);
     expect(urls).toEqual([
-      '/$/ontology/ds/diff?graph=default&from=3&to=4&branch=dev',
-      '/$/reason/ds/diff?from=3&to=4&branch=dev',
+      '/api/v1/datasets/ds/ontology/diff?graph=default&from=3&to=4&branch=dev',
+      '/api/v1/datasets/ds/reasoning/diff?from=3&to=4&branch=dev',
       '/ds@dev/shacl?shapes=guard&at=commit:3',
       '/ds@dev/shacl?shapes=guard&at=commit:4',
     ]);

@@ -43,7 +43,9 @@ test('a query runs with variables, as JSON, a table and SPARQL', async ({ page }
   await expect(page.getByRole('button', { name: 'Run', exact: true })).toBeDisabled();
   await type(variables(page), '{"n": 3}');
   await page.getByLabel('Show SPARQL').check();
-  const sent = page.waitForRequest((r) => new URL(r.url()).pathname === '/world/graphql');
+  const sent = page.waitForRequest(
+    (r) => new URL(r.url()).pathname === '/api/v1/datasets/world/graphql',
+  );
   await doc(page).press('Control+Enter');
   const req = await sent;
   expect(req.postDataJSON()).toMatchObject({ operationName: 'People', variables: { n: 3 } });
@@ -101,7 +103,8 @@ test('a mutation is previewed and committed over the reviewed head', async ({ pa
   await expect(commit).toBeEnabled();
   await expect(page.getByText('"Dee"').first()).toBeVisible();
   const write = page.waitForRequest(
-    (r) => new URL(r.url()).pathname === '/world/graphql' && !r.url().includes('dryRun'),
+    (r) =>
+      new URL(r.url()).pathname === '/api/v1/datasets/world/graphql' && !r.url().includes('dryRun'),
   );
   await commit.click();
   expect((await write).headers()['if-match']).toBe(tag);
@@ -152,10 +155,14 @@ test('another account in the same browser sees no draft of the first', async ({
   await expect(doc(page)).toContainText('first: 7');
   // the session ends, and the next request finds someone else signed in
   await as('reader');
-  await page.route('**/world/graphql', (r) => r.fulfill({ status: 401, json: { error: 'no' } }), {
-    times: 1,
-  });
-  const who = page.waitForResponse((r) => new URL(r.url()).pathname === '/$/whoami');
+  await page.route(
+    '**/api/v1/datasets/world/graphql',
+    (r) => r.fulfill({ status: 401, json: { error: 'no' } }),
+    {
+      times: 1,
+    },
+  );
+  const who = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/auth/me');
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   expect((await (await who).json()).principal.name).toBe('reader');
   await expect(doc(page)).toContainText('allPerson(first: 10)');
@@ -210,12 +217,12 @@ test('a question to remove the configuration ends with its caller and its target
   // the session ends while the question is open, and another administrator is signed in
   await ask.click();
   await as('second-admin');
-  await page.route('**/$/graphql/world*', (r) =>
+  await page.route('**/api/v1/datasets/world/graphql/config*', (r) =>
     r.request().method() === 'DELETE'
       ? r.fulfill({ status: 401, json: { error: 'no' } })
       : r.fallback(),
   );
-  const who = page.waitForResponse((r) => new URL(r.url()).pathname === '/$/whoami');
+  const who = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/auth/me');
   await confirm.click();
   expect((await (await who).json()).principal.name).toBe('second-admin');
   await expect(confirm).toHaveCount(0);
@@ -239,7 +246,7 @@ test('a question asked beside the page reads its branch', async ({ page }) => {
   const branch = page.getByRole('combobox', { name: 'Branch' });
   const ask = async (question: string) => {
     const sent = page.waitForRequest(
-      (r) => new URL(r.url()).pathname === '/org/ask' && r.method() === 'POST',
+      (r) => new URL(r.url()).pathname === '/api/v1/datasets/org/ai/asks' && r.method() === 'POST',
     );
     await page.locator('#ask-thread-input').fill(question);
     await page.locator('#ask-thread-input').press('Enter');
@@ -262,7 +269,7 @@ test('a question on the Query page reads its branch', async ({ page }) => {
   await expect(page.locator('.cm-content')).toBeVisible({ timeout: 20_000 });
   await page.getByRole('button', { name: 'Ask', exact: true }).click();
   const sent = page.waitForRequest(
-    (r) => new URL(r.url()).pathname === '/org/ask' && r.method() === 'POST',
+    (r) => new URL(r.url()).pathname === '/api/v1/datasets/org/ai/asks' && r.method() === 'POST',
   );
   await page.locator('#ask-thread-input').fill('Who is in the payments team?');
   await page.locator('#ask-thread-input').press('Enter');

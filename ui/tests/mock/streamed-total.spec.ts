@@ -15,7 +15,7 @@ const DS = 'streamed';
 const PREFIXES = 'PREFIX ex: <http://example.org/>';
 
 test.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   const rows = Array.from({ length: 1100 }, (_, i) => `ex:n${i} ex:v ${i} .`).join(' ');

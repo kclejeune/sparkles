@@ -167,7 +167,7 @@ test('a saved download preserves the submitted version, digest and form after ed
   page,
 }) => {
   const requests: Request[] = [];
-  await page.route('**/$/queries/foaf/lookup', (route) =>
+  await page.route('**/api/v1/datasets/foaf/stored-queries/lookup', (route) =>
     route.fulfill({
       json: {
         name: 'lookup',
@@ -177,7 +177,7 @@ test('a saved download preserves the submitted version, digest and form after ed
       },
     }),
   );
-  await page.route('**/foaf@dev/queries/lookup?**', (route) => {
+  await page.route('**/api/v1/datasets/foaf/stored-queries/lookup/run?**branch=dev*', (route) => {
     const req = route.request();
     requests.push(req);
     const evidence = {

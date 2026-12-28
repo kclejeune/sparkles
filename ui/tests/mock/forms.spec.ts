@@ -25,7 +25,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ${sparql}`,
     .then((r) => expect(r.ok()).toBe(true));
 
 test.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   await update(
@@ -94,7 +94,7 @@ test('A2: the browser checks as the person types, without a request', async ({ p
   const form = await openEdit(page, 'omar');
   let checks = 0;
   page.on('request', (r) => {
-    if (r.url().includes('/$/forms/') && r.method() === 'POST') checks++;
+    if (r.url().includes('/forms') && r.method() === 'POST') checks++;
   });
   const email = form.getByLabel('Email', { exact: true });
   await email.fill('omar@example');
@@ -127,7 +127,9 @@ test('A3: Preview shows the server check under its field', async ({ page }) => {
 });
 
 test('A4: saves go to a session branch while main is protected', async ({ page, request }) => {
-  const p = await request.patch(`/$/branches/${DS}/main`, { data: { protected: true } });
+  const p = await request.patch(`/api/v1/datasets/${DS}/branches/main`, {
+    data: { protected: true },
+  });
   expect(p.ok()).toBe(true);
   try {
     const form = await openEdit(page, 'sofia');
@@ -152,7 +154,7 @@ test('A4: saves go to a session branch while main is protected', async ({ page, 
     );
     expect((await r.json()).boolean).toBe(false);
   } finally {
-    await request.patch(`/$/branches/${DS}/main`, { data: { protected: false } });
+    await request.patch(`/api/v1/datasets/${DS}/branches/main`, { data: { protected: false } });
   }
 });
 
@@ -452,7 +454,7 @@ test('Keep mine writes no value of a sequence path to a place it cannot prove', 
 test('the fields wait while a save is in flight', async ({ page }) => {
   let release = () => {};
   const held = new Promise<void>((r) => (release = r));
-  await page.route(`**/$/forms/${DS}/save*`, async (route) => {
+  await page.route(`**/api/v1/datasets/${DS}/forms/save*`, async (route) => {
     await held;
     await route.continue();
   });
@@ -477,7 +479,7 @@ test('a refused recheck cannot reuse an earlier reject-guard approval', async ({
     'INSERT DATA { ex:boundedCheck a ex:Person ; rdfs:label "Bounded Check"@en ; ex:worksFor ex:meridian }',
   );
   await page.route(
-    (url) => url.pathname === `/$/forms/${DS}`,
+    (url) => url.pathname === `/api/v1/datasets/${DS}/forms`,
     async (route) => {
       const response = await route.fetch();
       const model = await response.json();
@@ -490,7 +492,7 @@ test('a refused recheck cannot reuse an earlier reject-guard approval', async ({
   let checks = 0;
   let saves = 0;
   await page.route(
-    (url) => url.pathname === `/$/forms/${DS}/check`,
+    (url) => url.pathname === `/api/v1/datasets/${DS}/forms/check`,
     async (route) => {
       checks++;
       if (checks === 1) return route.continue();
@@ -504,7 +506,7 @@ test('a refused recheck cannot reuse an earlier reject-guard approval', async ({
     },
   );
   await page.route(
-    (url) => url.pathname === `/$/forms/${DS}/save`,
+    (url) => url.pathname === `/api/v1/datasets/${DS}/forms/save`,
     async (route) => {
       saves++;
       await route.fulfill({ status: 507, json: { error: 'Unexpected save after refused check' } });
@@ -522,14 +524,16 @@ test('a refused recheck cannot reuse an earlier reject-guard approval', async ({
   ).toBeVisible();
   const attempted = page.waitForResponse((response) => {
     const path = new URL(response.url()).pathname;
-    return path === `/$/forms/${DS}/check` || path === `/$/forms/${DS}/save`;
+    return (
+      path === `/api/v1/datasets/${DS}/forms/check` || path === `/api/v1/datasets/${DS}/forms/save`
+    );
   });
   await form.getByRole('button', { name: 'Save', exact: true }).click();
   const response = await attempted;
   expect(
     new URL(response.url()).pathname,
     'a refused check must invalidate previous approval',
-  ).toBe(`/$/forms/${DS}/check`);
+  ).toBe(`/api/v1/datasets/${DS}/forms/check`);
   expect(checks).toBe(3);
   expect(saves).toBe(0);
 });
@@ -544,7 +548,7 @@ test('node choices validate in the browser and switch fields in a single conditi
   );
   let tag = '';
   await page.route(
-    (url) => url.pathname === '/$/forms/' + DS,
+    (url) => url.pathname === `/api/v1/datasets/${DS}/forms`,
     async (route) => {
       const response = await route.fetch();
       tag = response.headers().etag;
@@ -625,7 +629,7 @@ test('blank-named graph values stay visible and read-only on an otherwise editab
   page,
 }) => {
   await page.route(
-    (url) => url.pathname === '/$/forms/' + DS,
+    (url) => url.pathname === `/api/v1/datasets/${DS}/forms`,
     async (route) => {
       const response = await route.fetch();
       const model = await response.json();
@@ -676,7 +680,7 @@ test('a stale Save asks for confirmation when the refreshed guard only warns', a
   page,
   request,
 }) => {
-  const guard = `/$/validation/${DS}`;
+  const guard = `/api/v1/datasets/${DS}/settings/validation`;
   const shapes = {
     inline: `@prefix sh: <http://www.w3.org/ns/shacl#> .
       <urn:PersonShape> a sh:NodeShape ; sh:targetClass <${W}Person> ;
@@ -696,11 +700,11 @@ test('a stale Save asks for confirmation when the refreshed guard only warns', a
     await update(request, 'INSERT DATA { ex:other ex:change "guard relaxed" }');
     let saves = 0;
     page.on('request', (r) => {
-      if (r.url().endsWith(`/$/forms/${DS}/save`)) saves++;
+      if (r.url().endsWith(`/api/v1/datasets/${DS}/forms/save`)) saves++;
     });
     const checks: number[] = [];
     page.on('response', (r) => {
-      if (r.url().endsWith(`/$/forms/${DS}/check`)) checks.push(r.status());
+      if (r.url().endsWith(`/api/v1/datasets/${DS}/forms/check`)) checks.push(r.status());
     });
     await form.getByRole('button', { name: 'Save', exact: true }).click();
     const confirm = form.getByRole('button', { name: 'Save with problems' });

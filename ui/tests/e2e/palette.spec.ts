@@ -1,6 +1,6 @@
 // The command palette against a real server (ROADMAP item 631): the page's commands with
 // the real formatter and query engine, entities through the server's ranking, a saved
-// query from `/$/queries`, the dataset's branches, and the phone.
+// query from `/api/v1/server/queries`, the dataset's branches, and the phone.
 
 import type { Page } from '@playwright/test';
 import { expect, server, test } from './fixtures';
@@ -45,10 +45,13 @@ test.describe('at 1440 pixels', () => {
   });
 
   test('`?` opens a stored query', async ({ page, request }) => {
-    const put = await request.put(`${server.url}/$/queries/${DATASET}/palette-people`, {
-      headers: { Authorization: `Bearer ${server.token}` },
-      data: { query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 4', description: 'Some subjects' },
-    });
+    const put = await request.put(
+      `${server.url}/api/v1/datasets/${DATASET}/stored-queries/palette-people`,
+      {
+        headers: { Authorization: `Bearer ${server.token}` },
+        data: { query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 4', description: 'Some subjects' },
+      },
+    );
     expect(put.ok(), await put.text()).toBe(true);
     await visit(page, '/ui/datasets');
     await palette(page, '?palette');

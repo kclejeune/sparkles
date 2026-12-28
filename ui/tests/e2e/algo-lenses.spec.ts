@@ -32,7 +32,7 @@ function data(): string {
 }
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const u = await request.post(`/${DS}/update`, {
     headers: { 'Content-Type': 'application/sparql-update' },
@@ -111,16 +111,20 @@ open('A5: a kept projection run answers other nodes from the cache', async ({ re
     keep: true,
   });
   const metric = async () => {
-    const m = await (await request.get('/$/metrics')).text();
+    const m = await (await request.get('/api/v1/server/metrics')).text();
     return Number(/^sparkles_algo_view_cache_hits_total (\d+)/m.exec(m)?.[1] ?? 0);
   };
-  const r1 = await request.post(`/$/algo/${DS}/run`, { data: body([`${EX}hub`]) });
+  const r1 = await request.post(`/api/v1/datasets/${DS}/algorithms/runs`, {
+    data: body([`${EX}hub`]),
+  });
   expect(r1.ok(), await r1.text()).toBe(true);
   const a = await r1.json();
   expect(a.run.cached).toBe(false);
   expect(a.results.bindings[0].node.value).toBe(`${EX}hub`);
   const hits = await metric();
-  const r2 = await request.post(`/$/algo/${DS}/run`, { data: body([`${EX}p1`, `${EX}p2`]) });
+  const r2 = await request.post(`/api/v1/datasets/${DS}/algorithms/runs`, {
+    data: body([`${EX}p1`, `${EX}p2`]),
+  });
   const b = await r2.json();
   expect(b.run.cached).toBe(true);
   expect(b.run.commit).toBe(a.run.commit);
@@ -130,16 +134,16 @@ open('A5: a kept projection run answers other nodes from the cache', async ({ re
   ]);
   expect(await metric()).toBeGreaterThan(hits);
   // a background run of another request is a task that needs only read, then kept
-  const r3 = await request.post(`/$/algo/${DS}/run`, {
+  const r3 = await request.post(`/api/v1/datasets/${DS}/algorithms/runs`, {
     data: { ...body([`${EX}hub`]), algorithm: 'wcc', params: {}, async: true },
   });
   expect(r3.status(), await r3.text()).toBe(202);
   const t = await r3.json();
   expect(t.kind).toBe('algo-view');
   await expect
-    .poll(async () => (await (await request.get(`/$/tasks/${t.id}`)).json()).state)
+    .poll(async () => (await (await request.get(`/api/v1/server/tasks/${t.id}`)).json()).state)
     .toBe('done');
-  const r4 = await request.post(`/$/algo/${DS}/run`, {
+  const r4 = await request.post(`/api/v1/datasets/${DS}/algorithms/runs`, {
     data: { ...body([`${EX}hub`]), algorithm: 'wcc', params: {} },
   });
   const c = await r4.json();

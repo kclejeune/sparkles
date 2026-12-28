@@ -12,8 +12,8 @@ test.describe.configure({ timeout: 60_000 });
 const UNI = 'http://example.org/uni#';
 
 test('the Communities tab drops the failure of the dataset before', async ({ page }) => {
-  const foaf = await hold(page, '**/$/graphrag/foaf', offline);
-  const org = await hold(page, '**/$/graphrag/org', (r) => r.fallback());
+  const foaf = await hold(page, '**/api/v1/datasets/foaf/ai/graphrag', offline);
+  const org = await hold(page, '**/api/v1/datasets/org/ai/graphrag', (r) => r.fallback());
   await page.goto('/ui/datasets/foaf?tab=communities');
   await foaf.asked;
   await follow(page, '/ui/datasets/org?tab=communities');
@@ -40,7 +40,7 @@ test('the locks dialog shows neither the error nor the locks of the repository b
   const locks = page.getByRole('button', { name: 'Locks', exact: true });
   await expect(locks.nth(1)).toBeVisible();
   let asked = 0;
-  await page.route('**/$/repositories/*/locks', (r) =>
+  await page.route('**/api/v1/server/backups/repositories/*/locks', (r) =>
     asked++ ? r.fulfill({ json: { locks: [] } }) : offline(r),
   );
   const dialog = page.getByRole('dialog', { name: /^Locks: / });
@@ -49,7 +49,9 @@ test('the locks dialog shows neither the error nor the locks of the repository b
   await dialog.getByRole('button', { name: 'Close' }).last().click();
 
   // the second repository is still loading, so only the error of the first could show
-  const second = await hold(page, '**/$/repositories/*/locks', (r) => r.fallback());
+  const second = await hold(page, '**/api/v1/server/backups/repositories/*/locks', (r) =>
+    r.fallback(),
+  );
   await locks.nth(1).click();
   await second.asked;
   await expect(dialog).toContainText('Loading…');
@@ -58,7 +60,7 @@ test('the locks dialog shows neither the error nor the locks of the repository b
   await expect(dialog).toContainText('No locks.');
   await dialog.getByRole('button', { name: 'Close' }).last().click();
 
-  const late = await hold(page, '**/$/repositories/*/locks', (r) =>
+  const late = await hold(page, '**/api/v1/server/backups/repositories/*/locks', (r) =>
     r.fulfill({ json: { locks: [lock] } }),
   );
   await locks.nth(0).click();
@@ -75,10 +77,14 @@ test('a failed retention preview stays out of the next policy’s dialog', async
   await page.goto('/ui/admin/backups?tab=policies');
   const buttons = page.getByRole('row').getByRole('button', { name: 'Retention' });
   await expect(buttons.nth(1)).toBeVisible();
-  await page.route('**/$/backup-policies/*/retention?dryRun=true', (r) =>
+  await page.route('**/api/v1/server/backups/policies/*/retention?dryRun=true', (r) =>
     r.fulfill({ json: { dryRun: true, delete: [], keep: [] } }),
   );
-  const late = await hold(page, '**/$/backup-policies/*/retention?dryRun=true', offline);
+  const late = await hold(
+    page,
+    '**/api/v1/server/backups/policies/*/retention?dryRun=true',
+    offline,
+  );
   await buttons.nth(0).click();
   await late.asked;
   const dialog = page.getByRole('dialog', { name: /^Retention of / });
@@ -100,7 +106,7 @@ for (const [button, dialogName, path, field, run] of [
     const dialog = page.getByRole('dialog', { name: dialogName });
     const input = dialog.getByLabel(field);
     if (field === 'From') await input.fill('1');
-    const url = (u: URL) => u.pathname === `/$/schema/foaf/${path}`;
+    const url = (u: URL) => u.pathname === `/api/v1/datasets/foaf/schema/${path}`;
     const newer = await hold(page, url, offline);
     const older = await hold(page, url, (r) => r.fallback());
     await input.press('Enter');
@@ -123,8 +129,8 @@ test('opening a second class of the overview keeps its spinner', async ({ page }
   await page.keyboard.press('l');
   const open = overview.getByRole('table').getByRole('button', { name: /^Open/ });
   await expect(open.nth(1)).toBeVisible();
-  const newer = await hold(page, '**/$/graph/org/groups', (r) => r.fallback());
-  const older = await hold(page, '**/$/graph/org/groups', (r) => r.fallback());
+  const newer = await hold(page, '**/api/v1/datasets/org/graph/groups', (r) => r.fallback());
+  const older = await hold(page, '**/api/v1/datasets/org/graph/groups', (r) => r.fallback());
   await open.nth(0).click();
   await older.asked;
   await open.nth(1).click();
@@ -146,7 +152,7 @@ test('Show more of the top classes drops a page of the graph before', async ({ p
     children: 0,
     parents: 0,
   });
-  await page.route('**/$/ontology/uni/hierarchy?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/hierarchy?*', async (route) => {
     const q = new URL(route.request().url()).searchParams;
     const other = q.get('graph') === 'urn:other';
     const name = `${other ? 'Other' : 'Default'}${Number(q.get('offset') ?? 0)}`;
@@ -189,8 +195,8 @@ test('the schema graph selector keeps the graphs of the dataset shown', async ({
   await selectDataset(page, 'foaf');
   const stats = (graph: string) => (r: import('@playwright/test').Route) =>
     r.fulfill({ json: { graphs: [{ name: graph, count: 1 }] } });
-  await page.route(/\/stats\/org(\?|$)/, stats('urn:graph-of-org'));
-  await page.route(/\/stats\/foaf(\?|$)/, stats('urn:graph-of-foaf'));
+  await page.route(/\/api\/v1\/datasets\/org\/stats(\?|$)/, stats('urn:graph-of-org'));
+  await page.route(/\/api\/v1\/datasets\/foaf\/stats(\?|$)/, stats('urn:graph-of-foaf'));
   const late = await hold(page, /\/stats\/foaf(\?|$)/, (r) => r.fallback());
   await page.goto('/ui/explore?ds=foaf&tab=schema');
   await late.asked;
@@ -209,11 +215,11 @@ test('the schema graph selector drops an answer of an earlier visit to its datas
   const stats = (graph: string) => (r: import('@playwright/test').Route) =>
     r.fulfill({ json: { graphs: [{ name: graph, count: 1 }] } });
   const options = page.getByRole('combobox', { name: 'Graph', exact: true }).locator('option');
-  await page.route(/\/stats\/foaf(\?|$)/, stats('urn:graph-now'));
+  await page.route(/\/api\/v1\/datasets\/foaf\/stats(\?|$)/, stats('urn:graph-now'));
   const early = await hold(page, /\/stats\/foaf(\?|$)/, stats('urn:graph-before'));
   await page.goto('/ui/explore?ds=foaf&tab=schema');
   await early.asked;
-  await page.route(/\/stats\/org(\?|$)/, stats('urn:graph-of-org'));
+  await page.route(/\/api\/v1\/datasets\/org\/stats(\?|$)/, stats('urn:graph-of-org'));
   await follow(page, '/ui/explore?ds=org&tab=schema');
   await expect(options.filter({ hasText: 'graph-of-org' })).toHaveCount(1);
   // the graphs of the dataset before go at once, not with the next answer
@@ -232,8 +238,8 @@ test('the watch button does not act on the watches of the entity before', async 
   page,
   request,
 }) => {
-  expect((await request.delete('/$/watches')).status()).toBe(204);
-  const made = await request.post('/$/watches', {
+  expect((await request.delete('/api/v1/server/watches')).status()).toBe(204);
+  const made = await request.post('/api/v1/server/watches', {
     data: { dataset: 'uni', branch: 'main', entity: `${UNI}Professor`, scope: 'entity' },
   });
   expect(made.ok(), await made.text()).toBe(true);
@@ -244,7 +250,7 @@ test('the watch button does not act on the watches of the entity before', async 
     });
     const late = await hold(
       page,
-      (u) => u.pathname === '/$/watches' && u.search.includes('Student'),
+      (u) => u.pathname === '/api/v1/server/watches' && u.search.includes('Student'),
       (r) => r.fallback(),
     );
     await follow(page, ontologyUrl({ ds: 'uni', iri: `${UNI}Student` }));
@@ -260,7 +266,7 @@ test('the watch button does not act on the watches of the entity before', async 
     await late.release();
     await expect(watch).toBeEnabled();
   } finally {
-    await request.delete('/$/watches');
+    await request.delete('/api/v1/server/watches');
   }
 });
 
@@ -268,8 +274,8 @@ test('a watch from an earlier visit leaves the dialog of the newer one alone', a
   page,
   request,
 }) => {
-  expect((await request.delete('/$/watches')).status()).toBe(204);
-  const posts = (u: URL) => u.pathname === '/$/watches' && !u.search;
+  expect((await request.delete('/api/v1/server/watches')).status()).toBe(204);
+  const posts = (u: URL) => u.pathname === '/api/v1/server/watches' && !u.search;
   const at = (name: string) => ontologyUrl({ ds: 'uni', iri: UNI + name });
   try {
     await page.goto(at('Professor'));
@@ -296,7 +302,7 @@ test('a watch from an earlier visit leaves the dialog of the newer one alone', a
     await expect(dialog).toBeHidden();
     await expect(page.getByRole('button', { name: 'Watching', exact: true })).toBeVisible();
   } finally {
-    await request.delete('/$/watches');
+    await request.delete('/api/v1/server/watches');
   }
 });
 
@@ -364,7 +370,7 @@ test('a reload and Load older of the history do not leave each other busy', asyn
     deleted: 0,
     quads: seq,
   });
-  await page.route('**/$/commits/foaf?*', (route) => {
+  await page.route('**/api/v1/datasets/foaf/commits?*', (route) => {
     const before = new URL(route.request().url()).searchParams.get('before');
     return route.fulfill({
       json: {
@@ -374,7 +380,7 @@ test('a reload and Load older of the history do not leave each other busy', asyn
         firstRetained: 1,
         complete: true,
         commits: before ? [commit(7)] : [commit(9), commit(8)],
-        next: '/$/commits/foaf?before=7&limit=20',
+        next: '/api/v1/datasets/foaf/commits?before=7&limit=20',
       },
     });
   });

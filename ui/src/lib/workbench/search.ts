@@ -31,9 +31,12 @@ export async function searchEntities(target: string, q: string, options: SearchO
   if (options.offset) p.set('offset', String(options.offset));
   if (options.at) p.set('at', options.at);
   if (options.inferences) p.set('inferences', 'true');
-  const page = await json<SearchPage>(`/$/ontology/${encodeURIComponent(target)}/search?${p}`, {
-    signal: options.signal,
-  });
+  const page = await json<SearchPage>(
+    `/api/v1/datasets/${encodeURIComponent(target)}/ontology/search?${p}`,
+    {
+      signal: options.signal,
+    },
+  );
   const pin = options.at?.match(/^(?:commit:)?(\d+)$/);
   if (pin && page.commit !== Number(pin[1]))
     throw new Error('Search returned a different revision.');

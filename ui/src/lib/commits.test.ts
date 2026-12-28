@@ -85,10 +85,10 @@ describe('history paging', () => {
 
   it('reads the next before= from the server link', () => {
     const shown = [commit(5), commit(4)];
-    expect(nextBefore({ next: '/$/commits/ds?before=4&limit=2' }, shown)).toBe(4);
+    expect(nextBefore({ next: '/api/v1/datasets/ds/commits?before=4&limit=2' }, shown)).toBe(4);
     expect(nextBefore({ next: null }, shown)).toBeNull();
     // a link without before= falls back to the oldest listed commit
-    expect(nextBefore({ next: '/$/commits/ds?limit=2' }, shown)).toBe(4);
+    expect(nextBefore({ next: '/api/v1/datasets/ds/commits?limit=2' }, shown)).toBe(4);
     expect(nextBefore({ next: '/x?before=1' }, [])).toBeNull();
   });
 

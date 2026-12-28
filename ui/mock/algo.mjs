@@ -354,20 +354,27 @@ function answer(result, view, cached, commit) {
 
 export async function handleAlgo(req, res, url, seg, ctx) {
   const { datasets, send, fail, readBody, tasks, nextTaskId, headSeq, queryOptions } = ctx;
-  if (seg[0] !== '$') return false;
-  if (seg[1] === 'tasks' && seg[2] && req.method === 'DELETE' && owned.has(seg[2])) {
-    const t = tasks.find((x) => x.id === seg[2]);
+  if (seg[0] !== 'api' || seg[1] !== 'v1') return false;
+  if (
+    seg[2] === 'server' &&
+    seg[3] === 'tasks' &&
+    seg[4] &&
+    seg[5] === 'cancel' &&
+    req.method === 'POST' &&
+    owned.has(seg[4])
+  ) {
+    const t = tasks.find((x) => x.id === seg[4]);
     if (!t || t.state !== 'running')
-      return (fail(res, 409, `task ${seg[2]} has finished`, { code: 'not-cancellable' }), true);
+      return (fail(res, 409, `task ${seg[4]} has finished`, { code: 'not-cancellable' }), true);
     t.cancelled = true;
     return (send(res, 202, t), true);
   }
-  if (seg[1] !== 'algo' || !seg[2]) return false;
-  const ds = datasets.get(seg[2]);
-  if (!ds) return (fail(res, 404, `no such dataset: /${seg[2]}`), true);
-  if (seg[3] === 'projections' && req.method === 'GET' && !seg[4])
+  if (seg[2] !== 'datasets' || !seg[3] || seg[4] !== 'algorithms') return false;
+  const ds = datasets.get(seg[3]);
+  if (!ds) return (fail(res, 404, `no such dataset: /${seg[3]}`), true);
+  if (seg[5] === 'projections' && req.method === 'GET' && !seg[6])
     return (send(res, 200, { dataset: ds.name, projections: ds.algoProjections ?? [] }), true);
-  if (seg[3] !== 'run' || req.method !== 'POST') return false;
+  if (seg[5] !== 'runs' || req.method !== 'POST') return false;
   let body;
   try {
     body = JSON.parse((await readBody(req)).toString('utf8') || '{}');

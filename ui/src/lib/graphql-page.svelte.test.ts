@@ -88,8 +88,12 @@ describe('running a document', () => {
     answer = () => reply({ data: { b: 1 }, extensions: { sparkles: { commit: 4 } } });
     const a = await ctrl.run();
     const [s] = runs();
-    expect(s.url.pathname).toBe('/world@dev/graphql');
-    expect(Object.fromEntries(s.url.searchParams)).toEqual({ reasoning: 'false', explain: 'true' });
+    expect(s.url.pathname).toBe('/api/v1/datasets/world/graphql');
+    expect(Object.fromEntries(s.url.searchParams)).toEqual({
+      reasoning: 'false',
+      explain: 'true',
+      branch: 'dev',
+    });
     expect(s.body).toEqual({ query: ctrl.query, operationName: 'B', variables: { n: 2 } });
     expect(s.headers.get('If-Match')).toBeNull();
     expect(a).toMatchObject({ commit: 4, errors: [], operation: { name: 'B' } });
@@ -321,7 +325,8 @@ describe('a mutation', () => {
       canApply: true,
       report: { outcome: 'commit' },
     });
-    expect(sent[0].url.pathname).toBe('/world@dev/graphql');
+    expect(sent[0].url.pathname).toBe('/api/v1/datasets/world/graphql');
+    expect(sent[0].url.searchParams.get('branch')).toBe('dev');
     expect(sent[0].url.searchParams.get('dryRun')).toBe('true');
     expect(sent[0].headers.get('Sparkles-Dry-Run')).toBe('true');
     expect(sent[0].headers.get('If-Match')).toBe(`W/"${DEV}:7:ttl"`);
@@ -390,7 +395,9 @@ describe('the configuration', () => {
   it('saves over the version it was opened on, and keeps edits after a conflict', async () => {
     const c = await config('c1@dev');
     expect(c.dirty).toBe(false);
-    expect(sent[0].url.pathname + sent[0].url.search).toBe('/$/graphql/c1?branch=dev');
+    expect(sent[0].url.pathname + sent[0].url.search).toBe(
+      '/api/v1/datasets/c1/graphql/config?branch=dev',
+    );
     c.form.mutations = true;
     c.message = ' with mutations ';
     answer = () => reply({ error: 'version 2 is installed' }, 412);

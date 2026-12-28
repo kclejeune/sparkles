@@ -191,7 +191,7 @@ test('the retention confirmation stacks over its preview and closes alone', asyn
     completed: '2026-01-01T00:00:00Z',
     logicalBytes: 1,
   };
-  await page.route('**/$/backup-policies/*/retention?dryRun=true', (route) =>
+  await page.route('**/api/v1/server/backups/policies/*/retention?dryRun=true', (route) =>
     route.fulfill({ json: { dryRun: true, delete: [backup], keep: [] } }),
   );
   await row.getByRole('button', { name: 'Retention' }).click();
@@ -218,7 +218,7 @@ test('a failed policy deletion shows in its dialog, which stays open while pendi
   await page.goto('/ui/admin/backups?tab=policies');
   let release!: () => void;
   const held = new Promise<void>((r) => (release = r));
-  await page.route('**/$/backup-policies/*', async (route) => {
+  await page.route('**/api/v1/server/backups/policies/*', async (route) => {
     if (route.request().method() !== 'DELETE') return route.fallback();
     await held;
     await route.fulfill({
@@ -259,7 +259,9 @@ test('garbage collection starts with a dry run', async ({ page }) => {
 });
 
 test('a running backup task can be cancelled from Activity', async ({ page, request }) => {
-  const res = await request.post('/$/repositories/local/verify', { data: { level: 'data' } });
+  const res = await request.post('/api/v1/server/backups/repositories/local/verify', {
+    data: { level: 'data' },
+  });
   expect(res.status()).toBe(202);
   const task = await res.json();
 
@@ -268,7 +270,7 @@ test('a running backup task can be cancelled from Activity', async ({ page, requ
   await expect(
     page.getByRole('listitem').filter({ hasText: 'cancelled at' }).first(),
   ).toBeVisible();
-  const after = await (await request.get(`/$/tasks/${task.id}`)).json();
+  const after = await (await request.get(`/api/v1/server/tasks/${task.id}`)).json();
   expect(after.state).toBe('cancelled');
 });
 
@@ -295,11 +297,11 @@ test('a GC dry run already complete at submission enables deletion without polli
   page,
 }) => {
   let polls = 0;
-  await page.route('**/$/tasks/fast-gc', (route) => {
+  await page.route('**/api/v1/server/tasks/fast-gc', (route) => {
     polls++;
     return route.abort();
   });
-  await page.route('**/$/repositories/local/gc', (route) =>
+  await page.route('**/api/v1/server/backups/repositories/local/gc', (route) =>
     route.fulfill({
       status: 202,
       json: {

@@ -63,7 +63,7 @@ test('edits during format and Explain keep comparison and download on the submit
   await page.addInitScript(() => localStorage.setItem('sparkles.formatOnRun', 'true'));
   let release!: () => void;
   const wait = new Promise<void>((resolve) => (release = resolve));
-  await page.route('**/$/format', async (route) => {
+  await page.route('**/api/v1/tools/format', async (route) => {
     await wait;
     await route.fulfill({ status: 422 });
   });
@@ -80,7 +80,7 @@ test('edits during format and Explain keep comparison and download on the submit
   await opts(page).click();
   const mode = page.getByRole('combobox', { name: 'Reasoning', exact: true });
   await mode.selectOption('demand');
-  const pending = page.waitForRequest('**/$/format');
+  const pending = page.waitForRequest('**/api/v1/tools/format');
   await runQueryButton(page).click();
   await pending;
   await setEditorText(page, 'ASK {}');
@@ -93,7 +93,9 @@ test('edits during format and Explain keep comparison and download on the submit
   expect(requests[0].body).toBe(text);
   expect(requests[0].params.get('send')).toBe('1000');
   expect(requests[0].params.get('reasoning')).toBe('demand');
-  const held = new Promise<Route>((resolve) => void page.route(/\/org\/explain/, resolve));
+  const held = new Promise<Route>(
+    (resolve) => void page.route(/\/api\/v1\/datasets\/org\/sparql\/plan/, resolve),
+  );
   await page.getByRole('button', { name: 'Explain', exact: true }).click();
   const explain = await held;
   await setEditorText(page, 'SELECT * {}');
@@ -163,12 +165,12 @@ test('keyboard operator drill-down returns focus to the matching plan node', asy
 });
 
 test('a failed sign-in check stays actionable without redirecting', async ({ page }) => {
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({ status: 503, json: { error: 'check unavailable' } }),
   );
   await page.goto('/ui/login');
   await expect(page.getByRole('alert')).toContainText('Could not check sign-in');
-  await page.unroute('**/$/whoami');
+  await page.unroute('**/api/v1/auth/me');
   await page.getByRole('button', { name: 'Retry sign-in check' }).click();
   await expect(page).not.toHaveURL(/\/login/);
 });

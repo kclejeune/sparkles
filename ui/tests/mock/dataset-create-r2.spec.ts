@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const catalog = '**/$/datasets';
+const catalog = '**/api/v1/datasets';
 const recoveryDataset = { name: 'recovery', type: 'mem', quads: 0 };
 
 async function openCreate(page: Page) {
@@ -24,7 +24,7 @@ test('a stalled create can stop waiting and requires a checked, explicit retry',
     }
     return route.fulfill({ status: 400, json: { error: 'Retry received' } });
   });
-  await page.route('**/$/datasets/recovery', (route) => {
+  await page.route('**/api/v1/datasets/recovery', (route) => {
     checks++;
     return checks === 1
       ? route.fulfill({ status: 503, json: { error: 'Catalog unavailable' } })
@@ -44,7 +44,7 @@ test('a stalled create can stop waiting and requires a checked, explicit retry',
     await expect(stop).toBeFocused();
     const interrupted = page.waitForEvent(
       'requestfailed',
-      (request) => request.url().endsWith('/$/datasets') && request.method() === 'POST',
+      (request) => request.url().endsWith('/api/v1/datasets') && request.method() === 'POST',
     );
     await page.keyboard.press('Enter');
     await interrupted;
@@ -105,7 +105,7 @@ test('an acknowledged name stays protected until the catalog observes it', async
     await releaseRefresh.promise;
     return route.fulfill({ json: { datasets: exists ? [recoveryDataset] : [] } });
   });
-  await page.route('**/$/datasets/recovery', async (route) => {
+  await page.route('**/api/v1/datasets/recovery', async (route) => {
     if (route.request().method() !== 'DELETE') return route.continue();
     exists = false;
     return route.fulfill({ status: 204 });
@@ -161,12 +161,12 @@ for (const admin of [true, false]) {
     page,
   }) => {
     let configs = 0;
-    await page.route('**/$/auth/config', (route) =>
+    await page.route('**/api/v1/auth/config', (route) =>
       ++configs === 1
         ? route.fulfill({ status: 503, json: { error: 'Auth temporarily unavailable' } })
         : route.fulfill({ json: { enabled: true, methods: ['password'] } }),
     );
-    await page.route('**/$/whoami', (route) =>
+    await page.route('**/api/v1/auth/me', (route) =>
       route.fulfill({
         json: {
           authEnabled: true,
@@ -226,7 +226,7 @@ test('a slow 401 body triggers one caller recheck', async ({ page }) => {
   await page.addInitScript(() => {
     const fetch = window.fetch.bind(window);
     window.fetch = (input, init) => {
-      if (input !== '/$/datasets' || init?.method !== 'POST') return fetch(input, init);
+      if (input !== '/api/v1/datasets' || init?.method !== 'POST') return fetch(input, init);
       const body = new ReadableStream({
         start(controller) {
           document.addEventListener(
@@ -245,10 +245,10 @@ test('a slow 401 body triggers one caller recheck', async ({ page }) => {
 
   let rechecks = 0;
   const rechecked = Promise.withResolvers<void>();
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', async (route) => {
+  await page.route('**/api/v1/auth/me', async (route) => {
     rechecks++;
     await route.fulfill({
       json: {

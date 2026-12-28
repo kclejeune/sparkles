@@ -296,7 +296,7 @@ test('the strip edits the projection and modifiers, and Count matches counts', a
 });
 
 test('a schema that does not load leaves typed IRIs, and the picker says why', async ({ page }) => {
-  await page.route(/\/\$\/schema\//, (route) =>
+  await page.route(/\/api\/v1\/datasets\/[^/]+\/schema/, (route) =>
     route.fulfill({ status: 403, contentType: 'application/json', body: '{"error":"forbidden"}' }),
   );
   await openPane(page, `${PREFIXES}SELECT * WHERE {\n  ?a foaf:knows ?b .\n}`);

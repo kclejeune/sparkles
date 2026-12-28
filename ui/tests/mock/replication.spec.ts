@@ -1,4 +1,4 @@
-// The Replication page (`/$/replication/{ds}`): the roles, a lag that is unknown, reads that
+// The Replication page (`/api/v1/datasets/{ds}/replication`): the roles, a lag that is unknown, reads that
 // fail, are refused or have no route, replies that arrive late, and the role changes.
 
 import { expect, test, type Page, type Route } from '@playwright/test';
@@ -6,7 +6,7 @@ import { follow, hold, offline } from '../helpers/held';
 
 test.describe.configure({ timeout: 60_000 });
 
-const URL_OF = '**/$/replication/uni';
+const URL_OF = '**/api/v1/datasets/uni/replication';
 const HEAD = {
   seq: 42,
   timestamp: '2026-10-01T10:00:00.000Z',
@@ -235,7 +235,7 @@ test.describe('role changes', () => {
   async function promotable(page: Page, reply: Reply) {
     const s = await serve(page, ok({ ...REPLICA, primaryHead: 44, lagCommits: 2, lagMs: 900 }));
     const posts: (string | null)[] = [];
-    await page.route('**/$/replication/uni/promote', (route) => {
+    await page.route('**/api/v1/datasets/uni/replication/promote', (route) => {
       posts.push(route.request().postData());
       return reply(route);
     });
@@ -266,7 +266,7 @@ test.describe('role changes', () => {
   test('a cancelled dialog changes nothing, by keyboard alone', async ({ page }) => {
     const s = await serve(page, ok(REPLICA));
     let posts = 0;
-    await page.route('**/$/replication/uni/*', (route) => {
+    await page.route('**/api/v1/datasets/uni/replication/*', (route) => {
       posts++;
       return route.abort();
     });
@@ -343,7 +343,11 @@ test.describe('role changes', () => {
     page,
   }) => {
     const { s, posts, dialog, confirm } = await promotable(page, ok({}));
-    const held = await hold(page, '**/$/replication/uni/promote', refuse(409, 'expected replica'));
+    const held = await hold(
+      page,
+      '**/api/v1/datasets/uni/replication/promote',
+      refuse(409, 'expected replica'),
+    );
     const name = dialog.getByLabel('Type the dataset name to confirm');
     await name.fill('uni');
     await confirm.click();
@@ -367,7 +371,7 @@ test.describe('role changes', () => {
   test('an empty permission answer offers no action until a full one', async ({ page }) => {
     await serve(page, ok(PRIMARY));
     let empty = true;
-    await page.route('**/$/whoami', (route) =>
+    await page.route('**/api/v1/auth/me', (route) =>
       empty ? route.fulfill({ status: 200, body: '' }) : route.fallback(),
     );
     await open(page);
@@ -382,7 +386,7 @@ test.describe('role changes', () => {
   test('a failed permission check offers no action until it succeeds', async ({ page }) => {
     await serve(page, ok(PRIMARY));
     let broken = true;
-    await page.route('**/$/whoami', (route) => (broken ? offline(route) : route.fallback()));
+    await page.route('**/api/v1/auth/me', (route) => (broken ? offline(route) : route.fallback()));
     await open(page);
     await expect(role(page)).toHaveText('Standalone');
     await expect(page.getByText('Could not check your permissions.')).toBeVisible();
@@ -394,7 +398,7 @@ test.describe('role changes', () => {
 
   test('a status read from before the change does not undo it', async ({ page }) => {
     const s = await serve(page, ok(PRIMARY));
-    await page.route('**/$/replication/uni/demote', ok({ role: 'demoted' }));
+    await page.route('**/api/v1/datasets/uni/replication/demote', ok({ role: 'demoted' }));
     await open(page);
     await expect(role(page)).toHaveText('Standalone');
     const held = await hold(page, URL_OF, ok(PRIMARY));
@@ -412,7 +416,7 @@ test.describe('role changes', () => {
 
   test('a caller without server-admin sees the status and no actions', async ({ page }) => {
     await serve(page, ok(PRIMARY));
-    await page.route('**/$/whoami', (route) =>
+    await page.route('**/api/v1/auth/me', (route) =>
       route.fulfill({
         json: {
           authEnabled: true,

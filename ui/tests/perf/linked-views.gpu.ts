@@ -70,7 +70,7 @@ test('A9. A lasso over 20,000 points updates the selection within 100 ms', async
   page,
 }, info) => {
   const map = await openOnGpu(page);
-  const r = await page.request.get('/$/vector/world/shipments/projection');
+  const r = await page.request.get('/api/v1/datasets/world/indexes/vector/shipments/projection');
   const xs = ((await r.json()).points as { x: number }[]).map((p) => p.x).sort((a, b) => a - b);
   expect(xs).toHaveLength(POINTS);
   const [ax, bx] = (await map.getAttribute('data-transform'))!.split(',').map(Number);

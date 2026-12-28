@@ -13,12 +13,12 @@ test.describe.configure({ timeout: 90_000 });
 const UNI = 'http://example.org/uni#';
 
 async function newBranch(request: APIRequestContext, name: string) {
-  const made = await request.post('/$/branches/uni', { data: { name } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name } });
   expect(made.status()).toBe(201);
 }
 
 test.beforeEach(async ({ request }) => {
-  expect((await request.delete('/$/watches')).status()).toBe(204);
+  expect((await request.delete('/api/v1/server/watches')).status()).toBe(204);
 });
 
 test('watches a subtree from the entity frame and lists the commits that change it', async ({
@@ -111,7 +111,9 @@ test('watches the inferred subtree and chooses the mail of own commits', async (
   await own.uncheck();
   await expect(own).not.toBeChecked();
   await expect
-    .poll(async () => (await (await request.get('/$/watches')).json()).watches[0].mailOwn)
+    .poll(
+      async () => (await (await request.get('/api/v1/server/watches')).json()).watches[0].mailOwn,
+    )
     .toBe(false);
   await own.check();
   await expect(own).toBeEnabled();
@@ -130,10 +132,10 @@ test('watches the inferred subtree and chooses the mail of own commits', async (
 
 test('says what a watch with a truncated hierarchy still matches', async ({ page, request }) => {
   for (const scope of ['subtree', 'inferred'])
-    await request.post('/$/watches', {
+    await request.post('/api/v1/server/watches', {
       data: { dataset: 'uni', entity: `${UNI}Professor`, scope },
     });
-  await page.route('**/$/watches', async (route) => {
+  await page.route('**/api/v1/server/watches', async (route) => {
     const answer = await route.fetch();
     const list = await answer.json();
     for (const w of list.watches ?? []) w.truncated = true;
@@ -171,7 +173,9 @@ test('a slow answer for one watch never shows under another', async ({ page, req
   await newBranch(request, branch);
   const ids: string[] = [];
   for (const entity of [`${UNI}Professor`, `${UNI}Student`]) {
-    const r = await request.post('/$/watches', { data: { dataset: 'uni', branch, entity } });
+    const r = await request.post('/api/v1/server/watches', {
+      data: { dataset: 'uni', branch, entity },
+    });
     ids.push((await r.json()).id);
   }
   for (const entity of ['Professor', 'Student']) {
@@ -182,7 +186,7 @@ test('a slow answer for one watch never shows under another', async ({ page, req
     expect(r.ok(), await r.text()).toBe(true);
   }
   // the first watch's matches answer only after the second's
-  await page.route(`**/$/watches/${ids[0]}/matches*`, async (route) => {
+  await page.route(`**/api/v1/server/watches/${ids[0]}/matches*`, async (route) => {
     await new Promise((r) => setTimeout(r, 1500));
     await route.continue();
   });
@@ -197,7 +201,7 @@ test('a slow answer for one watch never shows under another', async ({ page, req
 });
 
 test('the Watches page fits a phone', async ({ page, request }) => {
-  await request.post('/$/watches', {
+  await request.post('/api/v1/server/watches', {
     data: { dataset: 'uni', entity: `${UNI}Professor`, scope: 'subtree' },
   });
   await page.setViewportSize({ width: 390, height: 844 });

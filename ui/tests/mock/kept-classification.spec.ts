@@ -86,7 +86,7 @@ function keptEntity(url: URL, parents: unknown[] = []) {
 }
 
 async function stubKeptStatus(page: Page) {
-  await page.route('**/$/ontology/uni/classification?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classification?*', (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('part') !== 'status') return route.fallback();
     return route.fulfill({ json: kept(url) });
@@ -122,9 +122,10 @@ test('property and individual trees report classifier coverage beside materializ
   const reads: URL[] = [];
   page.on('request', (r) => {
     const url = new URL(r.url());
-    if (url.pathname.startsWith('/$/ontology/uni/') && r.method() === 'GET') reads.push(url);
+    if (url.pathname.startsWith('/api/v1/datasets/uni/ontology/') && r.method() === 'GET')
+      reads.push(url);
   });
-  await page.route('**/$/ontology/uni/classification?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classification?*', (route) => {
     const url = new URL(route.request().url());
     return route.fulfill({ json: { ...kept(url), entity: null } });
   });
@@ -167,7 +168,7 @@ test('a fresh empty class frame reads kept state without a session gate or POST'
     if (r.method() === 'POST' && /\/classify(?:\?|$)/.test(r.url())) posts.push(r.url());
   });
   await stubKeptStatus(page);
-  await page.route('**/$/ontology/uni/entity?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/entity?*', async (route) => {
     const url = new URL(route.request().url());
     if (!url.searchParams.has('classification')) return route.fallback();
     reads.push(url);
@@ -189,12 +190,12 @@ test('the class frame reads emitted taxonomy axioms at the kept pin on demand', 
 }) => {
   const reads: URL[] = [];
   await stubKeptStatus(page);
-  await page.route('**/$/ontology/uni/entity?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/entity?*', (route) => {
     const url = new URL(route.request().url());
     if (!url.searchParams.has('classification')) return route.fallback();
     return route.fulfill({ json: keptEntity(url) });
   });
-  await page.route('**/$/ontology/uni/axioms?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', (route) => {
     const url = new URL(route.request().url());
     if (!url.searchParams.has('classification')) return route.fallback();
     reads.push(url);
@@ -232,7 +233,7 @@ test('the class frame requests a scoped materialization only after the fallback 
   page,
 }) => {
   const reads: URL[] = [];
-  await page.route('**/$/ontology/uni/classification?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classification?*', (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('part') !== 'status') return route.fallback();
     return route.fulfill({
@@ -247,7 +248,7 @@ test('the class frame requests a scoped materialization only after the fallback 
       },
     });
   });
-  await page.route('**/$/ontology/uni/term?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/term?*', async (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('inferences') !== 'true') return route.fallback();
     reads.push(url);
@@ -278,11 +279,11 @@ test('classifying clears fallback permission even if the kept result is replaced
     outcome: null,
     entity: null,
   });
-  await page.route('**/$/ontology/uni/classification?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classification?*', (route) => {
     const url = new URL(route.request().url());
     return route.fulfill({ json: unavailable(url) });
   });
-  await page.route('**/$/ontology/uni/term?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/term?*', async (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('inferences') !== 'true') return route.fallback();
     reads.push(url);
@@ -320,7 +321,7 @@ test('classifying clears fallback permission even if the kept result is replaced
       },
     });
   });
-  await page.route('**/$/ontology/uni/classify?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classify?*', (route) => {
     const { commit, result, outcome } = kept(new URL(route.request().url()));
     const empty = { items: [], total: 0, limit: 100, truncated: false };
     return route.fulfill({
@@ -340,7 +341,7 @@ test('classifying clears fallback permission even if the kept result is replaced
       },
     });
   });
-  await page.route('**/$/ontology/uni/axioms?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('classification') !== 'kept') return route.fallback();
     expect(url.searchParams.get('resultId')).toBe('immutable-a');
@@ -390,7 +391,7 @@ test('full-IRI rendering uses the pinned IRI rather than a label or mutable pref
     ),
   );
   await stubKeptStatus(page);
-  await page.route('**/$/ontology/uni/entity?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/entity?*', async (route) => {
     const url = new URL(route.request().url());
     if (!url.searchParams.has('classification')) return route.fallback();
     const items = [
@@ -418,7 +419,7 @@ test('a language change keeps all new reads pinned to the completed result', asy
   );
   const reads: URL[] = [];
   await stubKeptStatus(page);
-  await page.route('**/$/ontology/uni/entity?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/entity?*', async (route) => {
     const url = new URL(route.request().url());
     if (!url.searchParams.has('classification')) return route.fallback();
     reads.push(url);
@@ -457,11 +458,11 @@ test('a failed inference page preserves valid pinned rows and retries only the r
   page.on('request', (r) => {
     if (r.method() === 'POST' && /\/classify(?:\?|$)/.test(r.url())) posts.push(r.url());
   });
-  await page.route('**/$/ontology/uni/entity?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/entity?*', (route) => {
     if (!new URL(route.request().url()).searchParams.has('classification')) return route.fallback();
     return route.fulfill({ status: 404, json: { error: 'Entity report unavailable' } });
   });
-  await page.route('**/$/ontology/uni/classification?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classification?*', async (route) => {
     const url = new URL(route.request().url());
     reads.push(url);
     const part = url.searchParams.get('part');
@@ -502,11 +503,11 @@ test('replacement between actual clause reads discards the whole assembled resul
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await page.route('**/$/ontology/uni/entity?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/entity?*', (route) => {
     if (!new URL(route.request().url()).searchParams.has('classification')) return route.fallback();
     return route.fulfill({ status: 404, json: { error: 'Entity report unavailable' } });
   });
-  await page.route('**/$/ontology/uni/classification?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classification?*', async (route) => {
     const url = new URL(route.request().url());
     const part = url.searchParams.get('part');
     if (part === 'equivalents') {
@@ -547,7 +548,7 @@ test('a deliberate scoped projection keeps clauses and reports its unavailable c
 }) => {
   const posts: string[] = [];
   let reads = 0;
-  await page.route('**/$/ontology/uni/classification?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classification?*', async (route) => {
     const url = new URL(route.request().url());
     // The sibling hierarchy can ask for parents when it already has a kept result.
     if (!['status', 'equivalents'].includes(url.searchParams.get('part') ?? ''))
@@ -564,7 +565,7 @@ test('a deliberate scoped projection keeps clauses and reports its unavailable c
       },
     });
   });
-  await page.route('**/$/ontology/uni/classify?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classify?*', async (route) => {
     posts.push(route.request().url());
     const args = route.request().postDataJSON();
     expect(args.projection).toBe('frame');
@@ -616,7 +617,7 @@ test('the explicit legacy tree pins both POST pages and refuses mixed content', 
   page,
 }) => {
   const posts: URL[] = [];
-  await page.route('**/$/ontology/uni/classify?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classify?*', async (route) => {
     const url = new URL(route.request().url());
     posts.push(url);
     const commit = Number(url.searchParams.get('at')!.split(':')[1]);
@@ -665,7 +666,7 @@ test('the selected inferred superclass clause shares pinned tree labels across b
   const reads: URL[] = [];
   let holdSummary = false;
   const heldSummaries: (() => Promise<void>)[] = [];
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     if (holdSummary) heldSummaries.push(() => route.continue());
     else await route.continue();
   });
@@ -695,7 +696,9 @@ test('the selected inferred superclass clause shares pinned tree labels across b
     else await fulfill();
   });
   expect(
-    (await request.post('/$/branches/uni', { data: { name: 'pinned-names-start' } })).ok(),
+    (
+      await request.post('/api/v1/datasets/uni/branches', { data: { name: 'pinned-names-start' } })
+    ).ok(),
   ).toBe(true);
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=pinned-names-start&inferred=1&iri=${encodeURIComponent(UNI + 'Professor')}`,
@@ -706,26 +709,29 @@ test('the selected inferred superclass clause shares pinned tree labels across b
   await expect(tree.getByRole('button', { name: 'Pinned teacher', exact: true })).toBeVisible();
   const clause = page.locator('.inferred-sup');
   holdSummary = true;
-  const renamed = await request.post('/$/ontology/uni/axioms?branch=pinned-names-start', {
-    data: {
-      remove: [
-        {
-          type: 'AnnotationAssertion',
-          property: 'http://www.w3.org/2000/01/rdf-schema#label',
-          subject: UNI + 'Teacher',
-          value: { '@value': 'Teacher', '@language': 'en' },
-        },
-      ],
-      add: [
-        {
-          type: 'AnnotationAssertion',
-          property: 'http://www.w3.org/2000/01/rdf-schema#label',
-          subject: UNI + 'Teacher',
-          value: { '@value': 'Head teacher', '@language': 'en' },
-        },
-      ],
+  const renamed = await request.post(
+    '/api/v1/datasets/uni/ontology/axioms?branch=pinned-names-start',
+    {
+      data: {
+        remove: [
+          {
+            type: 'AnnotationAssertion',
+            property: 'http://www.w3.org/2000/01/rdf-schema#label',
+            subject: UNI + 'Teacher',
+            value: { '@value': 'Teacher', '@language': 'en' },
+          },
+        ],
+        add: [
+          {
+            type: 'AnnotationAssertion',
+            property: 'http://www.w3.org/2000/01/rdf-schema#label',
+            subject: UNI + 'Teacher',
+            value: { '@value': 'Head teacher', '@language': 'en' },
+          },
+        ],
+      },
     },
-  });
+  );
   expect(renamed.ok(), await renamed.text()).toBe(true);
   await expect.poll(() => heldSummaries.length).toBeGreaterThan(0);
   await expect(clause.getByRole('button', { name: 'Pinned teacher', exact: true })).toBeVisible();
@@ -742,7 +748,9 @@ test('the selected inferred superclass clause shares pinned tree labels across b
   await page.getByRole('button', { name: 'Classify tree', exact: true }).click();
   await expect.poll(() => delayed.length).toBeGreaterThan(0);
   expect(
-    (await request.post('/$/branches/uni', { data: { name: 'pinned-names-next' } })).ok(),
+    (
+      await request.post('/api/v1/datasets/uni/branches', { data: { name: 'pinned-names-next' } })
+    ).ok(),
   ).toBe(true);
   await page.goto(
     `/ui/workbench/ontology?ds=uni&branch=pinned-names-next&inferred=1&iri=${encodeURIComponent(UNI + 'Professor')}`,

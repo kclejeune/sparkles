@@ -33,11 +33,14 @@ export type LicenseReport = Schemas['LicenseReport'];
 export type SourceTask = Task & { detail?: Schemas['SourceTask']['detail'] };
 
 const enc = encodeURIComponent;
-const resource = (id: string) => `/$/resources/${enc(id)}`;
-function versionOf(id: string, version: string): string {
+const resource = (id: string) => `/api/v1/server/catalog/resources/${enc(id)}`;
+function checkVersion(version: string) {
   // the browser would resolve the segment and send the request to another route
   if (version === '.' || version === '..')
     throw new Error(`A request cannot name the version ${version}.`);
+}
+function versionOf(id: string, version: string): string {
+  checkVersion(version);
   return `${resource(id)}/versions/${enc(version)}`;
 }
 
@@ -79,7 +82,7 @@ function send(
  * a catalog grant gets `404`.
  */
 export const listResources = (init?: SourceOptions) =>
-  json<ResourceList>('/$/resources', options(init));
+  json<ResourceList>('/api/v1/server/catalog/resources', options(init));
 
 /** One resource with the entity tag that an edit names. */
 export async function readResource(id: string): Promise<{ resource: Resource; etag: string }> {
@@ -88,7 +91,7 @@ export async function readResource(id: string): Promise<{ resource: Resource; et
 }
 
 export const createResource = (body: ResourceCreate, beforeSend?: BeforeSend) =>
-  json<Resource>('/$/resources', send(beforeSend, 'POST', body));
+  json<Resource>('/api/v1/server/catalog/resources', send(beforeSend, 'POST', body));
 export const updateResource = (
   id: string,
   body: ResourceUpdate,
@@ -140,14 +143,16 @@ export const promoteVersion = (
  */
 export const importLock = (id: string, version: string, init?: SourceOptions) =>
   json<SourceImportLock>(`${versionOf(id, version)}/lock`, options(init));
-export const installBundle = (id: string, version: string, ds: string, beforeSend?: BeforeSend) =>
-  json<SourceTask>(
-    `${versionOf(id, version)}/bundle/${enc(ds)}?async=true`,
+export const installBundle = (id: string, version: string, ds: string, beforeSend?: BeforeSend) => {
+  checkVersion(version);
+  return json<SourceTask>(
+    `/api/v1/datasets/${enc(ds)}/catalog/resources/${enc(id)}/versions/${enc(version)}/bundle?async=true`,
     send(beforeSend, 'POST'),
   );
+};
 
 export const planLoad = (recipe: SourceRecipe, beforeSend?: BeforeSend) =>
-  json<SourceLoadPlan>('/$/sources/plan', send(beforeSend, 'POST', recipe));
+  json<SourceLoadPlan>('/api/v1/server/catalog/sources/plan', send(beforeSend, 'POST', recipe));
 /** `ifMatch` names the head that the caller confirmed the replacement against. */
 export const loadRecipe = (
   ds: string,
@@ -156,20 +161,23 @@ export const loadRecipe = (
   beforeSend?: BeforeSend,
 ) =>
   json<SourceTask>(
-    `/$/sources/${enc(ds)}/load?async=true`,
+    `/api/v1/datasets/${enc(ds)}/catalog/load?async=true`,
     send(beforeSend, 'POST', recipe, ifMatch ? { 'If-Match': ifMatch } : {}),
   );
 export const readManifest = (ds: string, commit: number, init?: SourceOptions) =>
-  json<SourceProvenance>(`/$/sources/${enc(ds)}/manifests/${commit}`, options(init));
+  json<SourceProvenance>(`/api/v1/datasets/${enc(ds)}/catalog/manifests/${commit}`, options(init));
 export const reloadManifest = (ds: string, commit: number, beforeSend?: BeforeSend) =>
   json<SourceTask>(
-    `/$/sources/${enc(ds)}/manifests/${commit}/reload?async=true`,
+    `/api/v1/datasets/${enc(ds)}/catalog/manifests/${commit}/reload?async=true`,
     send(beforeSend, 'POST'),
   );
 
 export const harvest = (kind: HarvestKind, document: string, beforeSend?: BeforeSend) =>
-  json<HarvestPreview>('/$/sources/harvest', send(beforeSend, 'POST', { kind, document }));
+  json<HarvestPreview>(
+    '/api/v1/server/catalog/sources/harvest',
+    send(beforeSend, 'POST', { kind, document }),
+  );
 
 /** The totals of the source store, for server administrators. */
 export const sourceStorage = (init?: SourceOptions) =>
-  json<SourceStorage>('/$/sources/storage', options(init));
+  json<SourceStorage>('/api/v1/server/catalog/sources/storage', options(init));

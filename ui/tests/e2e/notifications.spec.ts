@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { expect, open } from './fixtures';
 import { notificationsLocators } from '../helpers/datasets';
 
-const URL = '/$/server/settings/notifications';
+const URL = '/api/v1/server/settings/notifications';
 
 type Received = { headers: IncomingHttpHeaders; body: Record<string, unknown> };
 

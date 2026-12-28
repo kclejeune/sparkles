@@ -392,6 +392,20 @@ const active = {
 };
 
 function classify(seg, method, url) {
+  if (seg[0] === 'api' && seg[1] === 'v1') {
+    if (seg[2] === 'server' && ['live', 'ready', 'metrics'].includes(seg[3])) return null;
+    if (seg[2] === 'datasets' && seg[3]) {
+      const ds = datasets.has(seg[3]) ? seg[3] : '$none';
+      const sub = seg[4] ?? '';
+      if (sub === 'sparql' && seg[5] === 'plan') return { op: 'explain', ds };
+      if (sub === 'sparql') return { op: 'query', ds };
+      if (['update', 'upload'].includes(sub)) return { op: sub, ds };
+      if (sub === 'validation' && seg[5] === 'shacl') return { op: 'shacl', ds };
+      if (sub === 'data') return { op: 'gsp', ds };
+      return { op: 'admin', ds };
+    }
+    return { op: 'admin', ds: '$none' };
+  }
   if (seg[0] === '$') {
     if (['ping', 'ready', 'metrics'].includes(seg[1])) return null;
     return { op: 'admin', ds: datasets.has(seg[2]) ? seg[2] : '$none' };
@@ -2724,7 +2738,7 @@ const server = http.createServer(async (req, res) => {
     ({ path, seg } = chosen);
     let datasets = allDatasets;
     if (chosen.name) {
-      const dsName = seg[0] === '$' ? (seg[1] === 'cache' ? seg[3] : seg[2]) : seg[0];
+      const dsName = seg[0] === 'api' && seg[1] === 'v1' && seg[2] === 'datasets' ? seg[3] : seg[0];
       const r = resolveBranch(allDatasets.get(dsName ?? ''), chosen.name);
       if (r.error) return send(res, ...r.error);
       if (r.ds) {
@@ -2940,7 +2954,8 @@ const server = http.createServer(async (req, res) => {
       return;
     // backup repositories, backups, policies and task cancellation (mock/backups.mjs)
     if (
-      seg[0] === '$' &&
+      seg[0] === 'api' &&
+      seg[1] === 'v1' &&
       (await handleBackups(req, res, url, seg, {
         datasets,
         tasks,
@@ -2953,15 +2968,28 @@ const server = http.createServer(async (req, res) => {
       }))
     )
       return;
-    if (seg[0] === '$') {
-      const [, what, name, extra] = seg;
-      const ds = name ? datasets.get(name) : undefined;
-      switch (what) {
-        case 'ping':
-          return send(res, 200, new Date().toISOString(), 'text/plain');
-        // the formatter, a stand-in: normalizes whitespace (see mockFormat) and reports
-        // unbalanced brackets as a syntax error
-        case 'format': {
+    if (seg[0] === 'api' && seg[1] === 'v1') {
+      const section = seg[2];
+      if (section === 'auth') {
+        if (seg[3] === 'me')
+          return send(
+            res,
+            200,
+            whoamiFor(req, [...datasets.keys()]) ?? {
+              authEnabled: false,
+              principal: { kind: 'local' },
+              method: 'none',
+              server: ['server-admin'],
+              datasets: Object.fromEntries([...datasets.keys()].map((n) => [n, 'admin'])),
+              canMintTokens: false,
+              logout: false,
+            },
+          );
+        if (seg[3] === 'config') return send(res, 200, { enabled: false });
+        return fail(res, 404, 'not found');
+      }
+      if (section === 'tools') {
+        if (seg[3] === 'format') {
           if (req.method !== 'POST') return fail(res, 405, 'method not allowed');
           let body;
           try {
@@ -2988,8 +3016,7 @@ const server = http.createServer(async (req, res) => {
             warnings: [],
           });
         }
-        // the linter, a stand-in (see mockLint)
-        case 'lint': {
+        if (seg[3] === 'lint') {
           if (req.method !== 'POST') return fail(res, 405, 'method not allowed');
           let body;
           try {
@@ -3011,211 +3038,213 @@ const server = http.createServer(async (req, res) => {
             diagnostics: mockLint(text),
           });
         }
-        // the mock runs open, like a server without --auth-config
-        case 'whoami':
-          return send(
-            res,
-            200,
-            whoamiFor(req, [...datasets.keys()]) ?? {
-              authEnabled: false,
-              principal: { kind: 'local' },
-              method: 'none',
-              server: ['server-admin'],
-              datasets: Object.fromEntries([...datasets.keys()].map((n) => [n, 'admin'])),
-              canMintTokens: false,
-              logout: false,
-            },
-          );
-        case 'auth':
-          if (name === 'config') return send(res, 200, { enabled: false });
-          return fail(res, 404, 'not found');
-        case 'ready': {
+        return fail(res, 404, `Unknown tool endpoint ${path}`);
+      }
+      if (section === 'server') {
+        const sub = seg[3];
+        if (!sub)
+          return send(res, 200, {
+            version: VERSION,
+            startedAt: startedAt.toISOString(),
+            uptimeSeconds: Math.round((Date.now() - startedAt.getTime()) / 1000),
+            readOnly: false,
+            locked: [],
+            datasets: [...datasets.values()].map(info),
+            limits: LIMITS,
+          });
+        if (sub === 'live') return send(res, 200, new Date().toISOString(), 'text/plain');
+        if (sub === 'ready') return send(res, 200, readyInfo());
+        if (sub === 'metrics') {
+          if (url.searchParams.get('format') === 'json') return send(res, 200, metricsSnapshot());
+          return send(res, 200, '# metrics: see ?format=json in the mock\n', 'text/plain');
+        }
+        if (sub === 'tasks') {
+          const id = seg[4];
+          if (id) {
+            const t = tasks.find((x) => x.id === id);
+            return t ? send(res, 200, t) : fail(res, 404, `No such task: ${id}`);
+          }
+          return send(res, 200, tasks.slice(0, 50));
+        }
+        return fail(res, 404, `Unknown server endpoint ${path}`);
+      }
+      if (section === 'datasets') {
+        const name = seg[3];
+        const sub = seg[4];
+        const extra = seg[5];
+        if (!name) {
+          if (req.method === 'GET')
+            return send(res, 200, { datasets: [...datasets.values()].map(info) });
+          if (req.method === 'POST') {
+            const p = await params(req, url);
+            const dbName = String(p.get('dbName') ?? '').replace(/^\//, '');
+            const dbType = String(p.get('dbType') ?? 'mem');
+            if (!/^[A-Za-z0-9_.-]+$/.test(dbName))
+              return fail(res, 400, 'Invalid dataset name', {
+                detail: 'Use letters, digits, "_", "-" or "."',
+              });
+            if (datasets.has(dbName)) return fail(res, 409, `Dataset "${dbName}" already exists`);
+            if (!['mem', 'persistent'].includes(dbType))
+              return fail(res, 400, 'dbType must be "mem" or "persistent"');
+            // `text`: true, "true" (a form), a configuration, or absent
+            let text = p.get('text') ?? null;
+            if (text === 'true') text = true;
+            if (text === 'false') text = null;
+            let textCfg = null;
+            if (text === true) textCfg = { predicates: 'all' };
+            else if (text && typeof text === 'object') textCfg = text;
+            else if (text !== null && text !== false)
+              return fail(res, 400, 'text must be true, false or a configuration object');
+            const preds = textCfg?.predicates ?? 'all';
+            if (
+              textCfg &&
+              preds !== 'all' &&
+              !(Array.isArray(preds) && preds.every((x) => typeof x === 'string'))
+            )
+              return fail(
+                res,
+                400,
+                `invalid text configuration: predicates: expected "all" or a list of IRIs, got ${JSON.stringify(preds)}`,
+              );
+            const created = makeDataset(dbName, dbType);
+            // mock only: the demo history (a bulk load and many updates whose states are
+            // no longer retained), for tests of the slider's hatched stretch that must
+            // not depend on what other tests did to the seeded `foaf` dataset
+            if (p.get('seedHistory') === true || p.get('seedHistory') === 'true') {
+              created.store.load(buildTurtle(), { format: 'text/turtle' });
+              created.baseQuads = created.store.size;
+              seedHistory(created);
+            }
+            if (textCfg)
+              created.text = {
+                predicates: preds,
+                graphs: { include: 'all', exclude: [], ...(textCfg.graphs ?? {}) },
+              };
+            return send(res, 201, info(created));
+          }
+          return fail(res, 405, 'method not allowed');
+        }
+        if (sub === 'ready') {
           const r = readyInfo();
-          if (!name) return send(res, 200, r);
           const d = r.datasets.find((x) => x.name === name);
           return d
             ? send(res, 200, { ...r, datasets: [d] })
             : fail(res, 404, `No such dataset: ${name}`);
         }
-        case 'metrics':
-          if (url.searchParams.get('format') === 'json') return send(res, 200, metricsSnapshot());
-          return send(res, 200, '# metrics: see ?format=json in the mock\n', 'text/plain');
-        case 'server':
-          return send(res, 200, {
-            version: VERSION,
-            startedAt: startedAt.toISOString(),
-            uptimeSeconds: Math.round((Date.now() - startedAt.getTime()) / 1000),
-            datasets: [...datasets.values()].map(info),
-            limits: LIMITS,
-          });
-        case 'datasets': {
-          if (!name) {
-            if (req.method === 'GET')
-              return send(res, 200, { datasets: [...datasets.values()].map(info) });
-            if (req.method === 'POST') {
-              const p = await params(req, url);
-              const dbName = String(p.get('dbName') ?? '').replace(/^\//, '');
-              const dbType = String(p.get('dbType') ?? 'mem');
-              if (!/^[A-Za-z0-9_.-]+$/.test(dbName))
-                return fail(res, 400, 'Invalid dataset name', {
-                  detail: 'Use letters, digits, "_", "-" or "."',
-                });
-              if (datasets.has(dbName)) return fail(res, 409, `Dataset "${dbName}" already exists`);
-              if (!['mem', 'persistent'].includes(dbType))
-                return fail(res, 400, 'dbType must be "mem" or "persistent"');
-              // `text`: true, "true" (a form), a configuration, or absent
-              let text = p.get('text') ?? null;
-              if (text === 'true') text = true;
-              if (text === 'false') text = null;
-              let textCfg = null;
-              if (text === true) textCfg = { predicates: 'all' };
-              else if (text && typeof text === 'object') textCfg = text;
-              else if (text !== null && text !== false)
-                return fail(res, 400, 'text must be true, false or a configuration object');
-              const preds = textCfg?.predicates ?? 'all';
-              if (
-                textCfg &&
-                preds !== 'all' &&
-                !(Array.isArray(preds) && preds.every((x) => typeof x === 'string'))
-              )
-                return fail(
-                  res,
-                  400,
-                  `invalid text configuration: predicates: expected "all" or a list of IRIs, got ${JSON.stringify(preds)}`,
-                );
-              const created = makeDataset(dbName, dbType);
-              // mock only: the demo history (a bulk load and many updates whose states are
-              // no longer retained), for tests of the slider's hatched stretch that must
-              // not depend on what other tests did to the seeded `foaf` dataset
-              if (p.get('seedHistory') === true || p.get('seedHistory') === 'true') {
-                created.store.load(buildTurtle(), { format: 'text/turtle' });
-                created.baseQuads = created.store.size;
-                seedHistory(created);
-              }
-              if (textCfg)
-                created.text = {
-                  predicates: preds,
-                  graphs: { include: 'all', exclude: [], ...(textCfg.graphs ?? {}) },
-                };
-              return send(res, 201, info(created));
-            }
-            break;
-          }
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
-          if (extra === 'clone' && req.method === 'POST') {
-            const p = await params(req, url);
-            const target = String(p.get('name') ?? '');
-            if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(target))
-              return fail(res, 400, `invalid dataset name '${target}'`);
-            if (datasets.has(target)) return fail(res, 409, `dataset /${target} already exists`);
-            const type = String(p.get('type') ?? 'persistent');
-            if (!['persistent', 'mem'].includes(type))
-              return fail(res, 400, `type must be persistent or mem, not '${type}'`);
-            const inferences = String(p.get('inferences') ?? 'copy');
-            if (!['copy', 'drop'].includes(inferences))
-              return fail(res, 400, `inferences must be copy or drop, not '${inferences}'`);
-            const mode = String(p.get('mode') ?? 'auto');
-            if (!['auto', 'link', 'rebuild'].includes(mode))
-              return fail(res, 400, `mode must be auto, link or rebuild, not '${mode}'`);
-            const jobs = String(p.get('jobs') ?? 'drop');
-            if (!['copy', 'drop'].includes(jobs))
-              return fail(res, 400, `jobs must be copy or drop, not '${jobs}'`);
-            // `graphs` from a JSON body, `graph` (repeatable) from the query string
-            const graphs = Array.isArray(p.get('graphs'))
-              ? p.get('graphs').map(String)
-              : url.searchParams.getAll('graph');
-            if (jobs === 'copy' && (graphs.length || inferences === 'drop'))
-              return fail(
-                res,
-                400,
-                'a clone copies the job records only with every graph of the head of the main branch, the inferred one included',
-              );
-            const keep = cloneGraphFilter(graphs);
-            const task = startTask('clone', ds, () => {
-              const started = Date.now();
-              const c = makeDataset(target, type);
-              const names = new Set();
-              for (const q of ds.store.match()) {
-                if (!keep(q.graph)) continue;
-                c.store.add(q);
-                names.add(q.graph.termType === 'DefaultGraph' ? '' : q.graph.value);
-              }
-              const partial = graphs.length > 0;
-              const copiesInferences =
-                inferences === 'copy' && (!partial || graphs.includes(INFERRED.value));
-              if (!copiesInferences)
-                for (const q of c.store.match(null, null, null, INFERRED)) c.store.delete(q);
-              c.baseQuads = c.store.size;
-              c.text = ds.text ? structuredClone(ds.text) : null;
-              c.textRebuilt = ds.text ? { at: new Date().toISOString(), ms: 12 } : null;
-              c.commits = [];
-              addCommit(c, 'create', 0, 0, { quads: c.store.size, bulk: true });
-              c.reasoning =
-                copiesInferences && ds.reasoning
-                  ? {
-                      ...ds.reasoning,
-                      ...(partial ? { stale: true } : {}),
-                    }
-                  : null;
-              const reason =
-                mode === 'rebuild'
-                  ? 'a rebuild was asked for'
-                  : ds.type === 'mem'
-                    ? 'the source is in memory'
-                    : ds.deltaInserts || ds.deltaDeletes
-                      ? 'the source has changes since its last compaction'
-                      : partial
-                        ? 'some graphs are left out'
-                        : null;
-              const method =
-                reason || type === 'mem' ? 'rebuild' : mode === 'link' ? 'link' : 'reflink';
-              c.origin = {
-                originFormat: 1,
-                clonedAt: new Date().toISOString(),
-                source: { name: ds.name, version: 0, generation: 'gen-0001', quads: ds.store.size },
-                forkedFrom: { id: ds.id, seq: headCommit(ds).seq },
-                inferences,
-                ...(partial ? { graphs } : {}),
-                method,
-              };
-              task.detail = {
-                method,
-                rebuildReason: reason,
-                type,
-                quads: c.store.size,
-                graphs: names.size,
-                bytes: c.store.size * 48,
-                millis: Date.now() - started,
-                ...(jobs === 'copy'
-                  ? { jobs: { runs: 3, paused: 2, deliveries: 1, schedules: 1, skipped: 0 } }
-                  : {}),
-              };
-              return `cloned /${ds.name} at commit ${headCommit(ds).seq} (${c.store.size} quads) into /${target}`;
-            });
-            task.target = target;
-            return send(res, 202, task);
-          }
+        const ds = datasets.get(name);
+        if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+        if (!sub) {
           if (req.method === 'GET') return send(res, 200, info(ds));
           if (req.method === 'DELETE') {
             datasets.delete(name);
             return send(res, 200, { ok: true });
           }
-          break;
+          return fail(res, 405, 'method not allowed');
         }
-        case 'stats':
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
-          {
-            const at = resolveAt(ds, url.searchParams.get('at'));
-            if (at.error) return send(res, ...at.error);
-            const view = at.store ? pastView(ds, at.store) : ds;
-            return send(res, 200, {
-              ...stats(view),
-              commit: at.seq,
-              at: at.headers['Sparkles-At'] ?? null,
-            });
-          }
-        case 'schema': {
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+        if (sub === 'clone' && req.method === 'POST') {
+          const p = await params(req, url);
+          const target = String(p.get('name') ?? '');
+          if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(target))
+            return fail(res, 400, `invalid dataset name '${target}'`);
+          if (datasets.has(target)) return fail(res, 409, `dataset /${target} already exists`);
+          const type = String(p.get('type') ?? 'persistent');
+          if (!['persistent', 'mem'].includes(type))
+            return fail(res, 400, `type must be persistent or mem, not '${type}'`);
+          const inferences = String(p.get('inferences') ?? 'copy');
+          if (!['copy', 'drop'].includes(inferences))
+            return fail(res, 400, `inferences must be copy or drop, not '${inferences}'`);
+          const mode = String(p.get('mode') ?? 'auto');
+          if (!['auto', 'link', 'rebuild'].includes(mode))
+            return fail(res, 400, `mode must be auto, link or rebuild, not '${mode}'`);
+          const jobs = String(p.get('jobs') ?? 'drop');
+          if (!['copy', 'drop'].includes(jobs))
+            return fail(res, 400, `jobs must be copy or drop, not '${jobs}'`);
+          // `graphs` from a JSON body, `graph` (repeatable) from the query string
+          const graphs = Array.isArray(p.get('graphs'))
+            ? p.get('graphs').map(String)
+            : url.searchParams.getAll('graph');
+          if (jobs === 'copy' && (graphs.length || inferences === 'drop'))
+            return fail(
+              res,
+              400,
+              'a clone copies the job records only with every graph of the head of the main branch, the inferred one included',
+            );
+          const keep = cloneGraphFilter(graphs);
+          const task = startTask('clone', ds, () => {
+            const started = Date.now();
+            const c = makeDataset(target, type);
+            const names = new Set();
+            for (const q of ds.store.match()) {
+              if (!keep(q.graph)) continue;
+              c.store.add(q);
+              names.add(q.graph.termType === 'DefaultGraph' ? '' : q.graph.value);
+            }
+            const partial = graphs.length > 0;
+            const copiesInferences =
+              inferences === 'copy' && (!partial || graphs.includes(INFERRED.value));
+            if (!copiesInferences)
+              for (const q of c.store.match(null, null, null, INFERRED)) c.store.delete(q);
+            c.baseQuads = c.store.size;
+            c.text = ds.text ? structuredClone(ds.text) : null;
+            c.textRebuilt = ds.text ? { at: new Date().toISOString(), ms: 12 } : null;
+            c.commits = [];
+            addCommit(c, 'create', 0, 0, { quads: c.store.size, bulk: true });
+            c.reasoning =
+              copiesInferences && ds.reasoning
+                ? {
+                    ...ds.reasoning,
+                    ...(partial ? { stale: true } : {}),
+                  }
+                : null;
+            const reason =
+              mode === 'rebuild'
+                ? 'a rebuild was asked for'
+                : ds.type === 'mem'
+                  ? 'the source is in memory'
+                  : ds.deltaInserts || ds.deltaDeletes
+                    ? 'the source has changes since its last compaction'
+                    : partial
+                      ? 'some graphs are left out'
+                      : null;
+            const method =
+              reason || type === 'mem' ? 'rebuild' : mode === 'link' ? 'link' : 'reflink';
+            c.origin = {
+              originFormat: 1,
+              clonedAt: new Date().toISOString(),
+              source: { name: ds.name, version: 0, generation: 'gen-0001', quads: ds.store.size },
+              forkedFrom: { id: ds.id, seq: headCommit(ds).seq },
+              inferences,
+              ...(partial ? { graphs } : {}),
+              method,
+            };
+            task.detail = {
+              method,
+              rebuildReason: reason,
+              type,
+              quads: c.store.size,
+              graphs: names.size,
+              bytes: c.store.size * 48,
+              millis: Date.now() - started,
+              ...(jobs === 'copy'
+                ? { jobs: { runs: 3, paused: 2, deliveries: 1, schedules: 1, skipped: 0 } }
+                : {}),
+            };
+            return `cloned /${ds.name} at commit ${headCommit(ds).seq} (${c.store.size} quads) into /${target}`;
+          });
+          task.target = target;
+          return send(res, 202, task);
+        }
+        if (sub === 'stats') {
+          const at = resolveAt(ds, url.searchParams.get('at'));
+          if (at.error) return send(res, ...at.error);
+          const view = at.store ? pastView(ds, at.store) : ds;
+          return send(res, 200, {
+            ...stats(view),
+            commit: at.seq,
+            at: at.headers['Sparkles-At'] ?? null,
+          });
+        }
+        if (sub === 'schema') {
           const limit = Number(url.searchParams.get('limit') ?? 1000);
           if (!Number.isInteger(limit) || limit < 1 || limit > 10000)
             return fail(res, 400, 'limit must be an integer from 1 to 10000');
@@ -3240,9 +3269,7 @@ const server = http.createServer(async (req, res) => {
             predicates: schemaPage(r.report.predicates, limit, null),
           });
         }
-        // stored queries: kept in memory, never run by the mock
-        case 'queries': {
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+        if (sub === 'stored-queries') {
           const store = (storedQueries[name] ??= new Map());
           if (!extra) return send(res, 200, { dataset: name, queries: [...store.values()] });
           if (req.method === 'GET') {
@@ -3270,13 +3297,19 @@ const server = http.createServer(async (req, res) => {
             if (!store.delete(extra)) return fail(res, 404, `no stored query '${extra}'`);
             return send(res, 204, '');
           }
-          break;
+          return fail(res, 405, 'method not allowed');
         }
-        case 'prefixes':
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+        if (sub === 'settings' && extra === 'prefixes') {
           return send(res, 200, { prefixes: ds.prefixes });
-        case 'compact':
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+        }
+        if (sub === 'cache' && extra === 'evictions' && req.method === 'POST') {
+          const cleared = ds.cache.entries;
+          const bytes = ds.cache.bytes;
+          ds.cache.entries = 0;
+          ds.cache.bytes = 0;
+          return send(res, 200, { cleared, bytes });
+        }
+        if (sub === 'compact') {
           return send(
             res,
             200,
@@ -3289,8 +3322,8 @@ const server = http.createServer(async (req, res) => {
               return `Merged delta into base (${ds.baseQuads} quads)`;
             }),
           );
-        case 'backup':
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+        }
+        if (sub === 'dumps') {
           return send(
             res,
             200,
@@ -3301,8 +3334,8 @@ const server = http.createServer(async (req, res) => {
               1500,
             ),
           );
-        case 'reason': {
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+        }
+        if (sub === 'reasoning') {
           if (req.method === 'GET' && extra === 'diff')
             return send(res, ...entailmentDiff(ds, url.searchParams));
           if (req.method === 'GET' && extra === 'diagnostics')
@@ -3380,10 +3413,10 @@ const server = http.createServer(async (req, res) => {
             ),
           );
         }
-        case 'commits': {
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+        if (sub === 'commits') {
           const head = headCommit(ds);
           const num = (k) => (url.searchParams.has(k) ? Number(url.searchParams.get(k)) : null);
+          if (extra === 'timeline') return send(res, 200, timeline(ds, url.searchParams));
           if (extra) {
             const m = /^(?:commit:)?(\d+)$/.exec(extra);
             const seq = extra === 'head' ? head.seq : m ? Number(m[1]) : NaN;
@@ -3395,7 +3428,6 @@ const server = http.createServer(async (req, res) => {
               return fail(res, 410, `commit metadata before ${seq + 1} is no longer retained`);
             return send(res, 200, { dataset: name, datasetId: ds.id, commit: c });
           }
-          if (extra === 'timeline') return send(res, 200, timeline(ds, url.searchParams));
           const limit = Math.min(num('limit') ?? 50, 1000);
           if (!(limit > 0)) return fail(res, 400, 'invalid commit range: limit=0');
           const before = num('before');
@@ -3417,10 +3449,10 @@ const server = http.createServer(async (req, res) => {
             ? null
             : after != null
               ? last.seq < head.seq
-                ? `/$/commits/${name}?after=${last.seq}&limit=${limit}`
+                ? `/api/v1/datasets/${name}/commits?after=${last.seq}&limit=${limit}`
                 : null
               : last.seq > ds.firstRetained
-                ? `/$/commits/${name}?before=${last.seq}&limit=${limit}`
+                ? `/api/v1/datasets/${name}/commits?before=${last.seq}&limit=${limit}`
                 : null;
           return send(
             res,
@@ -3439,11 +3471,11 @@ const server = http.createServer(async (req, res) => {
             commitHeaders(ds),
           );
         }
-        case 'text': {
-          if (!ds) return fail(res, 404, `No such dataset: ${name}`);
-          if (req.method === 'GET')
+        if (sub === 'indexes' && extra === 'text') {
+          const action = seg[6];
+          if (req.method === 'GET' && !action)
             return send(res, 200, ds.text ? textStatusJson(ds) : { enabled: false });
-          if (req.method === 'DELETE') {
+          if (req.method === 'DELETE' && !action) {
             ds.text = null;
             ds.textRebuilt = null;
             res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
@@ -3463,7 +3495,7 @@ const server = http.createServer(async (req, res) => {
               4000,
             );
           };
-          if (req.method === 'PUT') {
+          if (req.method === 'PUT' && !action) {
             const body = (await readBody(req)).toString('utf8').trim();
             let cfg = {};
             try {
@@ -3489,23 +3521,31 @@ const server = http.createServer(async (req, res) => {
             };
             return send(res, 202, building());
           }
-          if (req.method === 'POST' && extra === 'rebuild') {
+          if (req.method === 'POST' && action === 'rebuild') {
             if (!ds.text) return fail(res, 400, 'full-text search is not enabled');
             if (ds.textBuilding) return fail(res, 409, 'text index rebuild already running');
             return send(res, 202, building());
           }
-          break;
+          return fail(res, 405, 'method not allowed');
         }
-        case 'tasks': {
-          if (name) {
-            const t = tasks.find((x) => x.id === name);
-            return t ? send(res, 200, t) : fail(res, 404, `No such task: ${name}`);
+        if (sub === 'sparql' && extra === 'plan') {
+          const p = await params(req, url);
+          const query = p.get('query');
+          if (!query) return fail(res, 400, 'Missing query parameter');
+          try {
+            ds.store.query(
+              query.replace(/\bLIMIT\s+\d+/i, '') + (/\bLIMIT\b/i.test(query) ? '' : ''),
+              {
+                use_default_graph_as_union: true,
+              },
+            );
+          } catch (e) {
+            return send(res, 400, parseErr(e));
           }
-          return send(res, 200, tasks.slice(0, 50));
+          return send(res, 200, { algebra: sse(query), plan: plan(query, 0, 0, false) });
         }
       }
-      void extra;
-      return fail(res, 404, `Unknown admin endpoint ${path}`);
+      return fail(res, 404, `Unknown API endpoint ${path}`);
     }
 
     // per-dataset protocol

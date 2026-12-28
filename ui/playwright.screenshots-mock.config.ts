@@ -58,7 +58,7 @@ export default defineConfig({
   webServer: [
     {
       command: 'node mock/server.mjs',
-      url: `http://127.0.0.1:${darkMockPort}/$/ping`,
+      url: `http://127.0.0.1:${darkMockPort}/api/v1/server/live`,
       env: { PORT: darkMockPort },
       reuseExistingServer: false,
     },
@@ -71,7 +71,7 @@ export default defineConfig({
     },
     {
       command: 'node mock/server.mjs',
-      url: `http://127.0.0.1:${lightMockPort}/$/ping`,
+      url: `http://127.0.0.1:${lightMockPort}/api/v1/server/live`,
       env: { PORT: lightMockPort },
       reuseExistingServer: false,
     },

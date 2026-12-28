@@ -444,12 +444,17 @@ export async function handleReview(
   seg,
   { datasets, send, fail, readBody, createBranch },
 ) {
-  if (seg[0] !== '$') return false;
-  const [, what, name, action, arg] = seg;
-  const memoryRoute =
-    what === 'memory' &&
-    ['inbox', 'review', 'promote', 'reject', 'relink', 'edit'].includes(action);
-  if (!memoryRoute && what !== 'ingest') return false;
+  if (seg[0] !== 'api' || seg[1] !== 'v1' || seg[2] !== 'datasets' || !seg[3]) return false;
+  const name = seg[3];
+  const isMemory =
+    seg[4] === 'memory' &&
+    ['inbox', 'review', 'promote', 'reject', 'relink', 'edit'].includes(seg[5]);
+  const isIngest = seg[4] === 'ai' && seg[5] === 'ingestions';
+  const isIngestSettings = seg[4] === 'settings' && seg[5] === 'ingest' && seg.length === 6;
+  if (!isMemory && !isIngest && !isIngestSettings) return false;
+  const what = isMemory ? 'memory' : 'ingest';
+  const action = isMemory ? seg[5] : isIngestSettings ? 'settings' : seg[6];
+  const arg = isMemory ? seg[6] : isIngestSettings ? undefined : seg[7];
   const ds = datasets.get(name);
   if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
   const st = of(name);
@@ -469,11 +474,11 @@ export async function handleReview(
       return (
         send(res, 200, { dataset: name, keepText: st.keepText, profiles: st.profiles }), true
       );
-    if (action === 'settings' && req.method === 'PUT') {
+    if (action === 'settings' && (req.method === 'PUT' || req.method === 'PATCH')) {
       const b = await body();
-      if (typeof b?.keepText !== 'boolean')
-        return (fail(res, 400, 'expected `keepText`', { code: 'bad-request' }), true);
-      st.keepText = b.keepText;
+      if (!b || typeof b !== 'object')
+        return (fail(res, 400, 'expected a JSON object', { code: 'bad-request' }), true);
+      if (typeof b.keepText === 'boolean') st.keepText = b.keepText;
       return (send(res, 200, { keepText: st.keepText }), true);
     }
     if (action === 'profiles' && arg) {

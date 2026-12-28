@@ -81,7 +81,7 @@ test('switching from delayed text to recall drops the stale ranking and preserve
   await form.getByRole('button', { name: 'Search', exact: true }).click();
   await started.promise;
   await form.getByLabel('Retrieval').selectOption('recall');
-  const sent = page.waitForRequest('**/org/recall');
+  const sent = page.waitForRequest('**/api/v1/datasets/org/memory/recall');
   await form.getByRole('button', { name: 'Search', exact: true }).click();
   expect((await sent).postDataJSON()).toMatchObject({
     query: 'payments',

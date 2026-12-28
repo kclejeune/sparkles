@@ -34,7 +34,7 @@ export default defineConfig({
   webServer: [
     {
       command: 'node mock/server.mjs',
-      url: `http://127.0.0.1:${mockPort}/$/ping`,
+      url: `http://127.0.0.1:${mockPort}/api/v1/server/live`,
       env: { PORT: mockPort },
       reuseExistingServer: false,
     },

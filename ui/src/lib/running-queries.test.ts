@@ -68,7 +68,7 @@ describe('requests', () => {
     const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json([query]));
     vi.stubGlobal('fetch', fetch);
     await expect(listRunning('a b')).resolves.toEqual([query]);
-    expect(String(fetch.mock.calls[0][0])).toMatch(/\/\$\/running\?dataset=a%20b$/);
+    expect(String(fetch.mock.calls[0][0])).toMatch(/\/api\/v1\/server\/queries\?dataset=a%20b$/);
   });
 });
 

@@ -43,7 +43,7 @@ it('asks nothing about a source of a hidden catalog beyond the probe', async () 
   expect(sourceCatalog.visible).toBe(false);
   sourceCatalog.readUsage(['obo-go']);
   await sourceCatalog.changed();
-  expect(new Set(asked)).toEqual(new Set(['/$/resources']));
+  expect(new Set(asked)).toEqual(new Set(['/api/v1/server/catalog/resources']));
 });
 
 it('shows a visible catalog, and what the caller may change in it', async () => {

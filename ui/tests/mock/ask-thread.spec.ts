@@ -71,7 +71,9 @@ test('a turn shows its answer, its folds and its citations, and its actions work
   await expect(a).toContainText('mock · small, ok');
   await expect(a.getByRole('button', { name: 'Try harder' })).toBeVisible();
   // feedback goes through the feedback route
-  const fb = page.waitForRequest((r) => /\/\$\/asks\/org\/[^/]+\/feedback$/.test(r.url()));
+  const fb = page.waitForRequest((r) =>
+    /\/api\/v1\/datasets\/org\/ai\/asks\/[^/]+\/feedback$/.test(r.url()),
+  );
   await a.getByRole('group', { name: 'Feedback' }).getByRole('button', { name: 'Right' }).click();
   expect((await fb).postDataJSON()).toEqual({ outcome: 'accepted' });
   await expect(a.getByRole('button', { name: 'Right' })).toHaveAttribute('aria-pressed', 'true');
@@ -110,7 +112,7 @@ test('a follow-up continues the thread, which the history lists and reopens', as
   await expect(
     turn(t, 'Who is in the payments team?').getByRole('group', { name: 'Feedback' }),
   ).toBeVisible({ timeout: 15_000 });
-  const sent = page.waitForRequest((r) => r.url().endsWith('/org/ask'));
+  const sent = page.waitForRequest((r) => r.url().endsWith('/api/v1/datasets/org/ai/asks'));
   await askIn(t, 'and their start dates?');
   const body = (await sent).postDataJSON();
   expect(body.thread).toMatch(/^[0-9a-f]{16}$/);
@@ -134,7 +136,7 @@ test('a follow-up continues the thread, which the history lists and reopens', as
   await expect(stored).toContainText('is in the answer');
   // rows are not stored: Show rows runs the stored query again without a model
   const asks: string[] = [];
-  page.on('request', (r) => r.url().endsWith('/org/ask') && asks.push(r.url()));
+  page.on('request', (r) => r.url().endsWith('/api/v1/datasets/org/ai/asks') && asks.push(r.url()));
   await stored.getByRole('button', { name: /^Rows/ }).click();
   await stored.getByRole('button', { name: 'Show rows' }).click();
   await expect(stored.getByRole('grid')).toContainText('Kai Ito');
@@ -158,7 +160,7 @@ test('a record kept before stored answers reopens as a thread of its own', async
 
 test('Stop ends a running turn', async ({ page }) => {
   // the mock holds the stream before the summary for `hold: "summary"`
-  await page.route('**/org/ask', async (route) => {
+  await page.route('**/api/v1/datasets/org/ai/asks', async (route) => {
     const body = route.request().postDataJSON();
     await route.continue({ postData: JSON.stringify({ ...body, hold: 'summary' }) });
   });
@@ -180,7 +182,7 @@ test('a clarification is answered in the turn', async ({ page }) => {
   const a = turn(t, 'What does Ana work on?');
   const choices = a.getByRole('group', { name: 'Which one is meant' });
   await expect(choices).toContainText('Which "Ana" do you mean?', { timeout: 15_000 });
-  const sent = page.waitForRequest((r) => r.url().endsWith('/org/ask'));
+  const sent = page.waitForRequest((r) => r.url().endsWith('/api/v1/datasets/org/ai/asks'));
   await choices.getByRole('button', { name: /Ana Lima/ }).click();
   expect((await sent).postDataJSON().clarification).toEqual({
     id: 'mention',
@@ -193,11 +195,13 @@ test('a clarification is answered in the turn', async ({ page }) => {
 
 test.describe('the drawer on a Browse page', () => {
   test.beforeEach(async ({ request }) => {
-    const r = await request.put('/$/assistant/uni', { data: { enabled: true, send: 'rows' } });
+    const r = await request.put('/api/v1/datasets/uni/settings/assistant', {
+      data: { enabled: true, send: 'rows' },
+    });
     expect(r.ok()).toBe(true);
   });
   test.afterEach(async ({ request }) => {
-    await request.put('/$/assistant/uni', { data: {} });
+    await request.put('/api/v1/datasets/uni/settings/assistant', { data: {} });
   });
 
   test("a term page's Ask about this opens the drawer about the term", async ({ page }) => {
@@ -223,7 +227,7 @@ test.describe('the drawer on a Browse page', () => {
     await expect(d).toContainText('About Professor');
     const sugg = d.getByRole('group', { name: 'Suggested questions' });
     await expect(sugg.getByRole('button', { name: 'What are its subclasses?' })).toBeVisible();
-    const sent = page.waitForRequest((r) => r.url().endsWith('/uni/ask'));
+    const sent = page.waitForRequest((r) => r.url().endsWith('/api/v1/datasets/uni/ai/asks'));
     await sugg.getByRole('button', { name: 'What are its subclasses?' }).click();
     const body = (await sent).postDataJSON();
     expect(body.about).toEqual({ iri: UNI + 'Professor', label: 'Professor', kind: 'class' });
@@ -235,7 +239,7 @@ test.describe('the drawer on a Browse page', () => {
     ).toBeVisible({ timeout: 15_000 });
     // the chip can be removed, and the next question carries no resource
     await d.getByRole('button', { name: 'Remove the context About Professor' }).click();
-    const next = page.waitForRequest((r) => r.url().endsWith('/uni/ask'));
+    const next = page.waitForRequest((r) => r.url().endsWith('/api/v1/datasets/uni/ai/asks'));
     await d.getByRole('textbox', { name: 'Question' }).fill('How many people are there?');
     await d.getByRole('textbox', { name: 'Question' }).press('Enter');
     expect((await next).postDataJSON().about).toBeUndefined();
@@ -320,7 +324,7 @@ test('thread selection wins a reversed response and confirmed deletion retries o
   }));
   const deleting = Promise.withResolvers<void>();
   const deleted: string[] = [];
-  await page.route('**/$/asks/org?*', async (route) => {
+  await page.route('**/api/v1/datasets/org/ai/asks?*', async (route) => {
     const params = new URL(route.request().url()).searchParams;
     const id = params.get('id');
     if (route.request().method() === 'DELETE') {
@@ -340,7 +344,7 @@ test('thread selection wins a reversed response and confirmed deletion retries o
       json: { asks: t ? records.filter((r) => r.thread === t) : records.slice().reverse() },
     });
   });
-  await page.route('**/org@dev/recall', (route) =>
+  await page.route('**/api/v1/datasets/org/memory/recall?*branch=dev*', (route) =>
     route.fulfill({
       json: {
         dataset: 'org',
@@ -357,9 +361,10 @@ test('thread selection wins a reversed response and confirmed deletion retries o
   const list = page.getByRole('complementary', { name: 'Threads' });
   const recalls: string[] = [];
   page.on('request', (req) => {
-    if (new URL(req.url()).pathname.endsWith('/recall')) recalls.push(new URL(req.url()).pathname);
+    const u = new URL(req.url());
+    if (u.pathname.endsWith('/recall')) recalls.push(u.pathname + u.search);
   });
-  const first = page.waitForRequest(/asks\/org\?.*thread=first/);
+  const first = page.waitForRequest(/datasets\/org\/ai\/asks\?.*thread=first/);
   await list.getByRole('button', { name: /Question a/ }).click();
   await first;
   await list.getByRole('button', { name: /Question b/ }).click();
@@ -370,7 +375,7 @@ test('thread selection wins a reversed response and confirmed deletion retries o
   await selected.getByRole('button', { name: /^Sources/ }).click();
   await expect(selected).toContainText('Memory holds no facts with a source');
   // the evidence comes from the branch the answer read, never from main
-  expect(new Set(recalls)).toEqual(new Set(['/org@dev/recall']));
+  expect(new Set(recalls)).toEqual(new Set(['/api/v1/datasets/org/memory/recall?branch=dev']));
   const remove = thread(page).getByRole('button', { name: 'Delete', exact: true });
   page.once('dialog', (d) => d.dismiss());
   await remove.click();
@@ -396,7 +401,7 @@ test('an interrupted stream labels a partial answer and excludes it from follow-
   page,
 }) => {
   const requests: Record<string, unknown>[] = [];
-  await page.route('**/org/ask', (route) => {
+  await page.route('**/api/v1/datasets/org/ai/asks', (route) => {
     requests.push(route.request().postDataJSON());
     return route.fulfill({
       contentType: 'text/event-stream',
@@ -414,7 +419,7 @@ test('an interrupted stream labels a partial answer and excludes it from follow-
 for (const action of ['preview', 'answer', 'save'] as const) {
   test(`pinned Ask handoff for ${action} never executes SPARQL`, async ({ page }) => {
     const reads: string[] = [];
-    await page.route('**/org/ask', (route) => {
+    await page.route('**/api/v1/datasets/org/ai/asks', (route) => {
       const query = 'SELECT ?name WHERE { VALUES ?name { "rerun" } }';
       const results =
         action === 'answer'
@@ -461,7 +466,7 @@ for (const action of ['preview', 'answer', 'save'] as const) {
 test('a terminal Ask error retains the server explanation without a usage event', async ({
   page,
 }) => {
-  await page.route('**/org/ask', (r) =>
+  await page.route('**/api/v1/datasets/org/ai/asks', (r) =>
     r.fulfill({
       contentType: 'text/event-stream',
       body: 'event: error\ndata: {"code":"provider-unavailable","message":"unavailable"}\n\n',
@@ -479,7 +484,7 @@ test('a question carries the shared reasoning mode and the turn names it', async
   await page.getByRole('combobox', { name: 'Reasoning for Ask' }).selectOption('auto');
   await page.getByRole('combobox', { name: 'Rules for Ask' }).selectOption('owl-rl');
   const sent = page.waitForRequest(
-    (r) => new URL(r.url()).pathname === '/org/ask' && r.method() === 'POST',
+    (r) => new URL(r.url()).pathname === '/api/v1/datasets/org/ai/asks' && r.method() === 'POST',
   );
   await askIn(thread(page), 'How many people are there?');
   expect((await sent).postDataJSON()).toMatchObject({

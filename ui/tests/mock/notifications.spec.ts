@@ -9,7 +9,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
 import { notificationsLocators } from '../helpers/datasets';
 
-const URL = '/$/server/settings/notifications';
+const URL = '/api/v1/server/settings/notifications';
 
 test.beforeEach(async ({ request }) => {
   expect((await request.delete(URL)).ok()).toBe(true);

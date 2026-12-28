@@ -24,12 +24,16 @@ const update = (request: APIRequestContext, target: string, sparql: string) =>
     .then((r) => expect(r.ok(), `update on ${target}`).toBe(true));
 
 test.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: 'ledger', dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: 'ledger', dbType: 'persistent' },
+  });
   // a worker that starts again after a failed test finds it made
   if (r.status() === 409) return;
   expect(r.ok()).toBe(true);
   await update(request, 'ledger', 'INSERT DATA { <urn:acct:1> <urn:balance> 100 }');
-  const b = await request.post('/$/branches/ledger', { data: { name: 'dev', note: 'audit' } });
+  const b = await request.post('/api/v1/datasets/ledger/branches', {
+    data: { name: 'dev', note: 'audit' },
+  });
   expect(b.status()).toBe(201);
   await update(request, 'ledger@dev', 'INSERT DATA { <urn:acct:1> <urn:audited> true }');
 });
@@ -55,9 +59,9 @@ test('the branch selector keeps the branch in the URL and in every request', asy
   await expect(commits.nth(1)).toContainText('SPARQL update');
   await expect(commits.nth(1).getByRole('link', { name: 'main' })).toHaveCount(0);
   await expect(commits.nth(2).getByRole('link', { name: 'main' })).toBeVisible();
-  expect(asked).toContain('/$/stats/ledger?branch=dev');
-  expect(asked).toContain('/$/commits/ledger?limit=20&branch=dev');
-  expect(asked).toContain('/$/snapshots/ledger?branch=dev');
+  expect(asked).toContain('/api/v1/datasets/ledger/stats?branch=dev');
+  expect(asked).toContain('/api/v1/datasets/ledger/commits?limit=20&branch=dev');
+  expect(asked).toContain('/api/v1/datasets/ledger/snapshots?branch=dev');
 
   // a link opens the same branch
   await page.reload();
@@ -70,7 +74,7 @@ test('the branch selector keeps the branch in the URL and in every request', asy
 });
 
 test('older servers without memory branches keep the dataset page usable', async ({ page }) => {
-  await page.route('**/$/branches/scratch', (route) =>
+  await page.route('**/api/v1/datasets/scratch/branches', (route) =>
     route.fulfill({
       status: 501,
       contentType: 'application/json',
@@ -120,7 +124,7 @@ test('the Branches panel creates, protects and deletes branches', async ({ page,
   await expect(row(page, 'draft')).toHaveCount(0);
 
   // the server's answer counts when the list is behind
-  await request.post('/$/branches/ledger', { data: { name: 'late' } });
+  await request.post('/api/v1/datasets/ledger/branches', { data: { name: 'late' } });
   await panel(page).getByRole('button', { name: 'Reload branches' }).click();
   await row(page, 'late').getByRole('button', { name: 'Delete branch late' }).click();
   await update(request, 'ledger@late', 'INSERT DATA { <urn:acct:3> <urn:balance> 7 }');
@@ -135,7 +139,7 @@ test('an update on a branch through the query page, merged with the Merge button
   page,
   request,
 }) => {
-  await request.post('/$/branches/ledger', { data: { name: 'feature' } });
+  await request.post('/api/v1/datasets/ledger/branches', { data: { name: 'feature' } });
   await selectDataset(page, 'ledger');
   await page.goto('/ui/query');
   await page.getByRole('button', { name: /^Options/ }).click();
@@ -180,7 +184,7 @@ test('a merge with conflicts opens the merge page, and merges nothing on its own
   page,
   request,
 }) => {
-  await request.post('/$/branches/ledger', { data: { name: 'clash' } });
+  await request.post('/api/v1/datasets/ledger/branches', { data: { name: 'clash' } });
   await update(
     request,
     'ledger@clash',
@@ -191,7 +195,8 @@ test('a merge with conflicts opens the merge page, and merges nothing on its own
     'ledger',
     'DELETE DATA { <urn:acct:1> <urn:balance> 100 } ; INSERT DATA { <urn:acct:1> <urn:balance> 90 }',
   );
-  const mainHead = async () => (await (await request.get('/$/branches/ledger/main')).json()).head;
+  const mainHead = async () =>
+    (await (await request.get('/api/v1/datasets/ledger/branches/main')).json()).head;
   const head = await mainHead();
   await page.goto('/ui/datasets/ledger');
   await row(page, 'clash').getByRole('button', { name: 'Merge clash' }).click();
@@ -217,12 +222,14 @@ test('renaming the selected branch updates its URL and preserves identity and ch
   page,
   request,
 }) => {
-  const created = await request.post('/$/branches/ledger', { data: { name: 'rename-old' } });
+  const created = await request.post('/api/v1/datasets/ledger/branches', {
+    data: { name: 'rename-old' },
+  });
   const original = await created.json();
   expect(created.ok()).toBe(true);
   expect(
     (
-      await request.post('/$/branches/ledger', {
+      await request.post('/api/v1/datasets/ledger/branches', {
         data: { name: 'rename-child', from: 'rename-old' },
       })
     ).ok(),
@@ -239,21 +246,23 @@ test('renaming the selected branch updates its URL and preserves identity and ch
     'rename-new',
   );
   await expect(row(page, 'rename-old')).toHaveCount(0);
-  const renamed = await (await request.get('/$/branches/ledger/rename-new')).json();
+  const renamed = await (await request.get('/api/v1/datasets/ledger/branches/rename-new')).json();
   expect(renamed.id).toBe(original.id);
-  const child = await (await request.get('/$/branches/ledger/rename-child')).json();
+  const child = await (await request.get('/api/v1/datasets/ledger/branches/rename-child')).json();
   expect(child.upstream).toBe('rename-new');
 });
 
 test('memory branches are selectable and isolate writes from main', async ({ page, request }) => {
   expect(
     (
-      await request.post('/$/datasets', { data: { dbName: 'memory-branches', dbType: 'mem' } })
+      await request.post('/api/v1/datasets', { data: { dbName: 'memory-branches', dbType: 'mem' } })
     ).ok(),
   ).toBe(true);
-  expect((await request.post('/$/branches/memory-branches', { data: { name: 'dev' } })).ok()).toBe(
-    true,
-  );
+  expect(
+    (
+      await request.post('/api/v1/datasets/memory-branches/branches', { data: { name: 'dev' } })
+    ).ok(),
+  ).toBe(true);
   await update(request, 'memory-branches@dev', 'INSERT DATA { <urn:branch> <urn:p> 1 }');
   await page.goto('/ui/datasets/memory-branches?branch=dev');
   await expect(page.getByRole('combobox', { name: 'Branch', exact: true })).toHaveValue('dev');

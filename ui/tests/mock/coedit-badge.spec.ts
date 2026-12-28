@@ -11,10 +11,10 @@ async function openRoom(page: Page) {
   const leaves: string[] = [];
   const release = Promise.withResolvers<void>();
   await page.clock.install();
-  await page.route('**/$/auth/config', (route) =>
+  await page.route('**/api/v1/auth/config', (route) =>
     route.fulfill({ json: { enabled: true, methods: ['password'] } }),
   );
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,

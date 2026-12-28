@@ -344,9 +344,16 @@ async function json(req, ctx) {
 export async function handleGeo(req, res, url, seg, ctx) {
   if (!seeded) seed(ctx);
   const fail = (status, error) => ctx.send(res, status, { error });
-  // GET /{ds}/geo?bbox=…
-  if (seg[0] !== '$' && seg[1] === 'geo' && seg.length === 2) {
-    const ds = ctx.datasets.get(seg[0]);
+  // GET /api/v1/datasets/{ds}/search/geo?bbox=…
+  if (
+    seg[0] === 'api' &&
+    seg[1] === 'v1' &&
+    seg[2] === 'datasets' &&
+    seg[4] === 'search' &&
+    seg[5] === 'geo' &&
+    seg.length === 6
+  ) {
+    const ds = ctx.datasets.get(seg[3]);
     if (!ds) return false;
     if (req.method !== 'GET') return (fail(405, 'method not allowed'), true);
     const box = (url.searchParams.get('bbox') ?? '').split(',').map(Number);
@@ -386,10 +393,15 @@ export async function handleGeo(req, res, url, seg, ctx) {
     );
     return true;
   }
-  if (seg[0] !== '$' || seg[1] !== 'geo') return false;
-  const [, , name, extra] = seg;
-  // POST /$/geo/convert
-  if (name === 'convert' && !extra) {
+  // POST /api/v1/tools/geo/convert
+  if (
+    seg[0] === 'api' &&
+    seg[1] === 'v1' &&
+    seg[2] === 'tools' &&
+    seg[3] === 'geo' &&
+    seg[4] === 'convert' &&
+    seg.length === 5
+  ) {
     if (req.method !== 'POST') return (fail(405, 'method not allowed'), true);
     let body;
     try {
@@ -409,6 +421,16 @@ export async function handleGeo(req, res, url, seg, ctx) {
     ctx.send(res, 200, { results });
     return true;
   }
+  if (
+    seg[0] !== 'api' ||
+    seg[1] !== 'v1' ||
+    seg[2] !== 'datasets' ||
+    seg[4] !== 'indexes' ||
+    seg[5] !== 'geo'
+  )
+    return false;
+  const name = seg[3];
+  const extra = seg[6];
   const ds = name ? ctx.datasets.get(name) : undefined;
   if (!ds) return (fail(404, `No such dataset: ${name ?? ''}`), true);
   if (extra === 'rebuild') {

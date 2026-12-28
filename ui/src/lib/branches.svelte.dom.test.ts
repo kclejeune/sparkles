@@ -94,14 +94,15 @@ class BranchServer extends SimServer {
 
   protected answer(r: Request): Response {
     const { method, path } = r;
-    const [, , kind, ds, name] = path.split('/');
+    const [, , , , ds, kind, name] = path.split('/');
     const by = this.confirmed?.name ?? 'nobody';
     const line = `${method} ${path}`;
-    if (!may(this.confirmed, kind === 'branches' ? 'admin' : 'write'))
+    const body = r.body as Record<string, unknown> | null;
+    const isPreview = kind === 'merge' && body?.dryRun === true;
+    if (!may(this.confirmed, kind === 'branches' ? 'admin' : isPreview ? 'read' : 'write'))
       this.faults.push(`${line} for ${by}`);
-    const body = r.body as Record<string, string> | null;
-    const source = body?.source ?? r.url.searchParams.get('source') ?? '';
-    const target = body?.target ?? r.url.searchParams.get('target') ?? '';
+    const source = String(body?.source ?? r.url.searchParams.get('source') ?? '');
+    const target = String(body?.target ?? r.url.searchParams.get('target') ?? '');
     if (ds !== view.name) this.faults.push(`${line} from the page of ${view.name}`);
     for (const b of [name, source, target])
       if (b && b !== 'main' && !b.endsWith(`-${ds}`)) this.faults.push(`${line} names ${b}`);
@@ -114,8 +115,11 @@ class BranchServer extends SimServer {
       changes: { inserted: 1, deleted: 0 },
       conflictCount: 0,
     };
-    if (method === 'GET')
-      return reply({ ...outcome, conflictCount: target.startsWith('hot') ? 1 : 0 });
+    if (isPreview)
+      return reply({
+        dryRun: true,
+        merge: { ...outcome, conflictCount: target.startsWith('hot') ? 1 : 0 },
+      });
     this.writes.push(line);
     if (this.consent !== `${by} ${ds}`)
       this.faults.push(`${line} for ${by}, pressed for ${this.consent}`);
@@ -128,7 +132,7 @@ class BranchServer extends SimServer {
       return r.url.searchParams.has('force') || !name.startsWith('dev')
         ? reply(null, 204)
         : reply({ error: 'has unmerged commits', code: 'unmerged' }, 409);
-    return reply({ ...branch(body?.name ?? name, 'main'), grantsChanged: 1 });
+    return reply({ ...branch(String(body?.name ?? name), 'main'), grantsChanged: 1 });
   }
 }
 

@@ -250,7 +250,9 @@
   async function cancel() {
     if (!task) return;
     try {
-      await api.json(`/$/tasks/${encodeURIComponent(task.id)}`, { method: 'DELETE' });
+      await api.json(`/api/v1/server/tasks/${encodeURIComponent(task.id)}/cancel`, {
+        method: 'POST',
+      });
     } catch (e) {
       toasts.error('Could not cancel the run', e);
     }

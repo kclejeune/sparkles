@@ -107,7 +107,7 @@ test('a term page opens in the Workbench at the same IRI, and back to its page',
 });
 
 test('Open page keeps the session branch the editor works on', async ({ page, request }) => {
-  const made = await request.post('/$/branches/uni', { data: { name: 'dr-link' } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: 'dr-link' } });
   expect(made.status()).toBe(201);
   try {
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -120,7 +120,7 @@ test('Open page keeps the session branch the editor works on', async ({ page, re
     await open.click();
     await expect(page).toHaveURL(/\/ui\/browse\?.*branch=dr-link/);
   } finally {
-    await request.delete('/$/branches/uni/dr-link?force=true');
+    await request.delete('/api/v1/datasets/uni/branches/dr-link?force=true');
   }
 });
 
@@ -128,11 +128,11 @@ test('Similar terms on a session branch link to Similar by dataset and branch', 
   page,
   request,
 }) => {
-  const made = await request.post('/$/branches/uni', { data: { name: 'dr-sim' } });
+  const made = await request.post('/api/v1/datasets/uni/branches', { data: { name: 'dr-sim' } });
   expect(made.status()).toBe(201);
   try {
     // the mock has no vector index on uni, so the index and its neighbours are stubbed
-    await page.route('**/$/vector/uni**', (route) =>
+    await page.route('**/api/v1/datasets/uni/indexes/vector**', (route) =>
       route.fulfill({
         json: {
           indexes: [
@@ -172,7 +172,7 @@ test('Similar terms on a session branch link to Similar by dataset and branch', 
     expect(href.searchParams.get('ds')).toBe('uni');
     expect(href.searchParams.get('branch')).toBe('dr-sim');
   } finally {
-    await request.delete('/$/branches/uni/dr-sim?force=true');
+    await request.delete('/api/v1/datasets/uni/branches/dr-sim?force=true');
   }
 });
 

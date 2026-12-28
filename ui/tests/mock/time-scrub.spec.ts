@@ -23,7 +23,7 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
   sh:property [ sh:path ex:name ; sh:minCount 1 ] .`;
 
 async function build(request: APIRequestContext) {
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: 'scrubbed', dbType: 'persistent' },
   });
   if (made.status() === 409) return;
@@ -41,15 +41,18 @@ async function build(request: APIRequestContext) {
     });
     expect(r.ok(), insert).toBe(true);
   }
-  const guard = await request.put('/$/validation/scrubbed', {
+  const guard = await request.put('/api/v1/datasets/scrubbed/settings/validation', {
     data: { mode: 'warn', shapes: { inline: SHAPE } },
   });
   expect(guard.ok()).toBe(true);
-  expect((await request.post('/$/reason/scrubbed?profile=rdfs')).ok()).toBe(true);
+  expect((await request.post('/api/v1/datasets/scrubbed/reasoning?profile=rdfs')).ok()).toBe(true);
   await expect
-    .poll(async () => (await (await request.get('/$/commits/scrubbed')).json()).head, {
-      timeout: 60_000,
-    })
+    .poll(
+      async () => (await (await request.get('/api/v1/datasets/scrubbed/commits')).json()).head,
+      {
+        timeout: 60_000,
+      },
+    )
     .toBe(6);
 }
 
@@ -83,7 +86,8 @@ function positionReads(page: Page): URL[] {
   const asked: URL[] = [];
   page.on('request', (r) => {
     const u = new URL(r.url());
-    if (/^\/\$\/commits\/scrubbed\/commit:/.test(decodeURIComponent(u.pathname))) asked.push(u);
+    if (/^\/api\/v1\/datasets\/scrubbed\/commits\/commit:/.test(decodeURIComponent(u.pathname)))
+      asked.push(u);
   });
   return asked;
 }
@@ -124,7 +128,7 @@ test('commits that changed meaning are marked apart from data commits', async ({
 });
 
 test('a refused change log leaves the commits unmarked and says so', async ({ page }) => {
-  await page.route('**/scrubbed/history?*', offline);
+  await page.route('**/api/v1/datasets/scrubbed/changes?*', offline);
   await open(page);
   await expect(page.getByText('Commits are not marked.')).toContainText('offline');
   await expect(slider(page).locator('[data-mark]')).toHaveCount(0);
@@ -137,7 +141,8 @@ test('a late reply of an earlier position never replaces the current one', async
   await stepTo(page, 3);
   const late = await hold(
     page,
-    (u) => u.pathname === '/$/ontology/scrubbed/diff' && u.searchParams.get('to') === '2',
+    (u) =>
+      u.pathname === '/api/v1/datasets/scrubbed/ontology/diff' && u.searchParams.get('to') === '2',
     (r) => r.fallback(),
   );
   await handle(page).press('ArrowLeft');
@@ -158,7 +163,8 @@ test('a held arrow key reads only the commit it stops on', async ({ page }) => {
   const asked: string[] = [];
   page.on('request', (r) => {
     const u = new URL(r.url());
-    if (u.pathname === '/$/ontology/scrubbed/diff') asked.push(u.searchParams.get('to')!);
+    if (u.pathname === '/api/v1/datasets/scrubbed/ontology/diff')
+      asked.push(u.searchParams.get('to')!);
   });
   await handle(page).evaluate((el) => {
     for (let i = 0; i < 4; i++)
@@ -174,7 +180,8 @@ test('a drag updates the deltas while the button is still down', async ({ page }
   await handle(page).scrollIntoViewIfNeeded();
   const read = await hold(
     page,
-    (u) => u.pathname === '/$/ontology/scrubbed/diff' && u.searchParams.get('to') === '2',
+    (u) =>
+      u.pathname === '/api/v1/datasets/scrubbed/ontology/diff' && u.searchParams.get('to') === '2',
     (r) => r.fallback(),
   );
   const box = (await handle(page).boundingBox())!;
@@ -201,7 +208,9 @@ test('a failed read is unavailable, not a commit without changes, and recovers',
   await open(page);
   await stepTo(page, 3);
   let down = true;
-  await page.route('**/$/ontology/scrubbed/diff?*', (r) => (down ? offline(r) : r.fallback()));
+  await page.route('**/api/v1/datasets/scrubbed/ontology/diff?*', (r) =>
+    down ? offline(r) : r.fallback(),
+  );
   await handle(page).press('ArrowLeft');
   await state(page, 'Class hierarchy', 'unavailable');
   await expect(hierarchy(page)).toContainText('offline');
@@ -240,11 +249,13 @@ test('the first deltas are of the commit the slider shows, whatever head is by t
   const asked: string[] = [];
   page.on('request', (r) => {
     const path = new URL(r.url()).pathname;
-    if (/^\/\$\/commits\/scrubbed\/./.test(path)) asked.push(decodeURIComponent(path));
+    if (/^\/api\/v1\/datasets\/scrubbed\/commits\/./.test(path))
+      asked.push(decodeURIComponent(path));
   });
   const catalog = await hold(
     page,
-    (u) => u.pathname === '/$/commits/scrubbed' && u.searchParams.get('limit') === '500',
+    (u) =>
+      u.pathname === '/api/v1/datasets/scrubbed/commits' && u.searchParams.get('limit') === '500',
     // the catalog was read before a write that made commit 6
     async (r) => {
       const answer = await r.fetch();
@@ -260,14 +271,16 @@ test('the first deltas are of the commit the slider shows, whatever head is by t
   await catalog.release();
   await expect(handle(page)).toHaveAttribute('aria-valuenow', '5');
   await expect(hierarchy(page)).toContainText('commit 4 → commit 5');
-  expect(new Set(asked)).toEqual(new Set(['/$/commits/scrubbed/commit:5']));
+  expect(new Set(asked)).toEqual(new Set(['/api/v1/datasets/scrubbed/commits/commit:5']));
 });
 
 test('a catalog that cannot be read leaves the deltas unavailable, and Retry reads it', async ({
   page,
 }) => {
   let down = true;
-  await page.route('**/$/commits/scrubbed?limit=500*', (r) => (down ? offline(r) : r.fallback()));
+  await page.route('**/api/v1/datasets/scrubbed/commits?limit=500*', (r) =>
+    down ? offline(r) : r.fallback(),
+  );
   await page.goto('/ui/datasets/scrubbed');
   await page.getByRole('button', { name: 'Scrub', exact: true }).click();
   await state(page, 'Class hierarchy', 'unavailable');
@@ -284,7 +297,9 @@ test('a refresh that cannot read the catalog does not bring the old deltas back'
   await open(page);
   await state(page, 'Class hierarchy', 'ready');
   let down = true;
-  await page.route('**/$/commits/scrubbed?limit=500*', (r) => (down ? offline(r) : r.fallback()));
+  await page.route('**/api/v1/datasets/scrubbed/commits?limit=500*', (r) =>
+    down ? offline(r) : r.fallback(),
+  );
   const asked = positionReads(page);
   const refresh = slider(page).getByRole('button', { name: 'Refresh', exact: true });
   await refresh.click();
@@ -311,13 +326,15 @@ for (const [how, leave] of [
     page,
     request,
   }) => {
-    const made = await request.post('/$/branches/scrubbed', { data: { name: 'later' } });
+    const made = await request.post('/api/v1/datasets/scrubbed/branches', {
+      data: { name: 'later' },
+    });
     expect([200, 201, 409]).toContain(made.status());
     const asked = positionReads(page);
     const catalog = await hold(
       page,
       (u) =>
-        u.pathname === '/$/commits/scrubbed' &&
+        u.pathname === '/api/v1/datasets/scrubbed/commits' &&
         u.searchParams.get('limit') === '500' &&
         !u.searchParams.has('branch'),
       (r) => r.fallback(),
@@ -346,16 +363,20 @@ test('entailments follow the program of the branch on screen', async ({ page, re
     });
   const recorded = (profile: string, query = '') =>
     expect
-      .poll(async () => (await (await request.get(`/$/reason/programs${query}`)).json()).profile, {
-        timeout: 60_000,
-      })
+      .poll(
+        async () =>
+          (await (await request.get(`/api/v1/datasets/programs/reasoning${query}`)).json()).profile,
+        {
+          timeout: 60_000,
+        },
+      )
       .toBe(profile);
-  await post('/$/datasets', { data: { dbName: 'programs', dbType: 'persistent' } });
+  await post('/api/v1/datasets', { data: { dbName: 'programs', dbType: 'persistent' } });
   await update('programs', 'ex:knows a owl:SymmetricProperty');
-  await post('/$/reason/programs?profile=rdfs');
+  await post('/api/v1/datasets/programs/reasoning?profile=rdfs');
   await recorded('rdfs');
-  await post('/$/branches/programs', { data: { name: 'dev' } });
-  await post('/$/reason/programs?profile=owl-rl&branch=dev');
+  await post('/api/v1/datasets/programs/branches', { data: { name: 'dev' } });
+  await post('/api/v1/datasets/programs/reasoning?profile=owl-rl&branch=dev');
   await recorded('owl-rl', '?branch=dev');
   await update('programs', 'ex:ada ex:knows ex:bob');
   await update('programs@dev', 'ex:ada ex:knows ex:bob');

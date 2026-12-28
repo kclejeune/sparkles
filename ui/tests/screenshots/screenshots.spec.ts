@@ -376,7 +376,7 @@ test.describe('materialized ontology views', () => {
   const ds = 'screenshots-inferred';
   const ns = 'http://example.org/music#';
   test.beforeAll(async ({ request }) => {
-    const made = await request.post('/$/datasets', {
+    const made = await request.post('/api/v1/datasets', {
       data: { dbName: ds, dbType: 'persistent' },
     });
     expect(made.ok(), await made.text()).toBe(true);
@@ -400,15 +400,17 @@ test.describe('materialized ontology views', () => {
 :quartet a owl:NamedIndividual; rdfs:label "The quartet" .`,
     });
     expect(loaded.ok(), await loaded.text()).toBe(true);
-    const reasoned = await request.post(`/$/reason/${ds}`, { data: { profile: 'rdfs' } });
+    const reasoned = await request.post(`/api/v1/datasets/${ds}/reasoning`, {
+      data: { profile: 'rdfs' },
+    });
     expect(reasoned.ok(), await reasoned.text()).toBe(true);
     const task = await reasoned.json();
     await expect
-      .poll(async () => (await (await request.get(`/$/tasks/${task.id}`)).json()).state)
+      .poll(async () => (await (await request.get(`/api/v1/server/tasks/${task.id}`)).json()).state)
       .toBe('done');
   });
   test.afterAll(async ({ request }) => {
-    const removed = await request.delete(`/$/datasets/${ds}`);
+    const removed = await request.delete(`/api/v1/datasets/${ds}`);
     expect(removed.ok(), await removed.text()).toBe(true);
   });
 
@@ -458,7 +460,7 @@ test.describe('materialized ontology views', () => {
 // an entity's page at 1440 pixels, the landing page, and the entity's page on a phone.
 test.describe('browse', () => {
   test.beforeAll(async ({ request }) => {
-    const made = await request.post('/$/datasets', {
+    const made = await request.post('/api/v1/datasets', {
       data: { dbName: BROWSE_DATASET, dbType: 'mem' },
     });
     expect(made.ok() || made.status() === 409, await made.text()).toBe(true);

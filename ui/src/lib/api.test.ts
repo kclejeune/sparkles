@@ -69,7 +69,7 @@ describe('format', () => {
     const calls = stubFetch(() => jsonResponse(result));
     const r = await api.format({ text: 'ASK {}', language: 'sparql', cursorOffset: 3 });
     expect(r).toEqual(result);
-    expect(calls[0].url).toBe('/$/format');
+    expect(calls[0].url).toBe('/api/v1/tools/format');
     expect(calls[0].init.method).toBe('POST');
     expect(JSON.parse(String(calls[0].init.body))).toEqual({
       text: 'ASK {}',
@@ -154,9 +154,9 @@ describe('query', () => {
     await api.query('ds', 'SELECT * {}', { execution: 'auto' });
     expect(calls[1].url).toBe('/ds/sparql?execution=auto');
     await api.runStoredQuery('ds', 'q', {}, { execution: 'server' });
-    expect(calls[2].url).toBe('/ds/queries/q?at=head');
+    expect(calls[2].url).toBe('/api/v1/datasets/ds/stored-queries/q/run?at=head');
     await api.runStoredQuery('ds', 'q', {});
-    expect(calls[3].url).toBe('/ds/queries/q?at=head');
+    expect(calls[3].url).toBe('/api/v1/datasets/ds/stored-queries/q/run?at=head');
   });
 
   it('reads a streamed answer that stopped at the row limit as one with no total', async () => {
@@ -347,9 +347,9 @@ describe('schema', () => {
     expect(s.classes.next).toBeNull();
     expect(s.predicates.items).toHaveLength(1);
     expect(calls.map((c) => c.url)).toEqual([
-      '/$/schema/my%20ds?graph=union&reasoning=false&limit=3',
-      '/$/schema/my%20ds/classes?graph=union&reasoning=false&limit=3&cursor=1%3A3',
-      '/$/schema/my%20ds/classes?graph=union&reasoning=false&limit=3&cursor=1%3A6',
+      '/api/v1/datasets/my%20ds/schema?graph=union&reasoning=false&limit=3',
+      '/api/v1/datasets/my%20ds/schema/classes?graph=union&reasoning=false&limit=3&cursor=1%3A3',
+      '/api/v1/datasets/my%20ds/schema/classes?graph=union&reasoning=false&limit=3&cursor=1%3A6',
     ]);
   });
 
@@ -399,9 +399,9 @@ describe('commits and full-text admin', () => {
       jsonResponse({ head: 3, firstRetained: 0, complete: true, commits: [], next: null }),
     );
     await api.commits('my ds', { before: 20, limit: 25 });
-    expect(calls[0].url).toBe('/$/commits/my%20ds?limit=25&before=20');
+    expect(calls[0].url).toBe('/api/v1/datasets/my%20ds/commits?limit=25&before=20');
     await api.commits('ds');
-    expect(calls[1].url).toBe('/$/commits/ds');
+    expect(calls[1].url).toBe('/api/v1/datasets/ds/commits');
   });
 
   it('reads the text status, null when disabled', async () => {
@@ -427,7 +427,7 @@ describe('commits and full-text admin', () => {
     expect(calls[0].init.method).toBe('PUT');
     expect(JSON.parse(String(calls[0].init.body))).toEqual({ predicates: ['http://ex/label'] });
     await api.rebuildText('ds');
-    expect(calls[1].url).toBe('/$/text/ds/rebuild');
+    expect(calls[1].url).toBe('/api/v1/datasets/ds/indexes/text/rebuild');
     expect(calls[1].init.method).toBe('POST');
   });
 
@@ -487,7 +487,7 @@ describe('shex', () => {
     });
     expect(r.counts.conformant).toBe(1);
     const u = new URL(calls[0].url, 'http://x');
-    expect(u.pathname).toBe('/my%20ds/shex');
+    expect(u.pathname).toBe('/api/v1/datasets/my%20ds/validation/shex');
     expect(u.searchParams.get('graph')).toBe('union');
     expect(u.searchParams.get('reasoning')).toBe('false');
     expect(u.searchParams.get('results')).toBe('nonconformant');
@@ -623,11 +623,15 @@ describe('workbench downloads', () => {
     stored.version = 8;
     stored.digest = 'edited';
     const run = await pending;
-    expect(calls[0].url).toBe('/ds@review/queries/people?at=head&send=1&version=7');
+    expect(calls[0].url).toBe(
+      '/api/v1/datasets/ds/stored-queries/people/run?at=head&send=1&version=7&branch=review',
+    );
     expect(new Headers(calls[0].init.headers).get('Sparkles-Query-Digest')).toBe('original');
     current = '9';
     await run.replay!.download('text/csv');
-    expect(calls[1].url).toBe('/ds@review/queries/people?at=commit%3A41&version=7');
+    expect(calls[1].url).toBe(
+      '/api/v1/datasets/ds/stored-queries/people/run?at=commit%3A41&version=7&branch=review',
+    );
     expect(calls[1].init.method).toBe('POST');
     expect(calls[1].init.body).toBe('person=private+%26+value');
     expect(new Headers(calls[1].init.headers).get('Sparkles-Query-Digest')).toBe('original');
@@ -638,7 +642,7 @@ describe('workbench downloads', () => {
     expect(off.meta.commit).toBe(41);
     expect(calls[2].init.body).toBe(calls[0].init.body);
     expect(calls[2].url).toBe(
-      '/ds@review/queries/people?at=commit%3A41&version=7&send=1&reasoning=false',
+      '/api/v1/datasets/ds/stored-queries/people/run?at=commit%3A41&version=7&send=1&reasoning=false&branch=review',
     );
     expect(calls[2].init.signal).toBe(ctl.signal);
     expect(JSON.stringify(run)).not.toContain('private');

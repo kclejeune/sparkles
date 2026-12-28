@@ -1,6 +1,6 @@
 // The caller side of the randomized component tests (`*.dom.test.ts`), which run the real
 // `AuthStore`, API client and components against a server at the `fetch` boundary. The server
-// holds every answer to `/$/whoami` until the test gives it, and any other answer on
+// holds every answer to `/api/v1/auth/me` until the test gives it, and any other answer on
 // request, so a sequence can deliver answers late, in any order, or not at all.
 //
 // `server.confirmed` is the caller the newest answer named, or null while it is read again.
@@ -64,11 +64,11 @@ export abstract class SimServer {
     if (this.honorsAbort) signal?.throwIfAborted();
     this.requests++;
     const url = new URL(path, 'http://localhost');
-    if (url.pathname === '/$/auth/config') return reply({ enabled: true });
+    if (url.pathname === '/api/v1/auth/config') return reply({ enabled: true });
     const branch = url.searchParams.get('branch');
-    if (url.pathname === '/$/whoami' && branch === null) return this.#whoami();
-    if (url.pathname === '/$/refused') return reply({ error: 'sign in' }, 401);
-    if (url.pathname === '/$/auth/logout') {
+    if (url.pathname === '/api/v1/auth/me' && branch === null) return this.#whoami();
+    if (url.pathname === '/api/v1/refused') return reply({ error: 'sign in' }, 401);
+    if (url.pathname === '/api/v1/auth/logout') {
       this.caller = { name: 'anonymous', grant: 'none' };
       return reply({ redirect: null });
     }
@@ -78,7 +78,8 @@ export abstract class SimServer {
       path: decodeURIComponent(url.pathname),
       body: typeof init.body === 'string' ? JSON.parse(init.body) : null,
     };
-    const response = url.pathname === '/$/whoami' ? this.#onBranch(branch!) : this.answer(request);
+    const response =
+      url.pathname === '/api/v1/auth/me' ? this.#onBranch(branch!) : this.answer(request);
     if (!this.holding) return response;
     return new Promise((resolve, reject) => {
       const entry: Waiting = {

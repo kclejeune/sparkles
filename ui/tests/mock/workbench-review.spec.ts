@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 
 test('document conversion, semantic verdicts, DL results and checked support', async ({ page }) => {
   let commit = 0;
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('view') === 'diagram') {
       expect(url.searchParams.get('at')).toBe('commit:' + commit);
@@ -14,13 +14,13 @@ test('document conversion, semantic verdicts, DL results and checked support', a
     commit = (await response.json()).commit;
     await route.fulfill({ response });
   });
-  await page.route('**/$/schema/uni/profiles?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/schema/profiles?*', (route) => {
     expect(new URL(route.request().url()).searchParams.get('at')).toBe('commit:' + commit);
     return route.fulfill({
       json: { snapshot: { commit }, classes: [{ class: 'urn:A', instances: 37 }] },
     });
   });
-  await page.route('**/$/ontology/uni/parse', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/parse', (route) => {
     expect(route.request().postDataJSON()).toEqual({ as: 'document', text: 'Class: <urn:A>' });
     return route.fulfill({
       json: {
@@ -30,7 +30,7 @@ test('document conversion, semantic verdicts, DL results and checked support', a
       },
     });
   });
-  await page.route('**/$/branches/uni', (route) =>
+  await page.route('**/api/v1/datasets/uni/branches', (route) =>
     route.fulfill({
       json: {
         branches: [
@@ -40,7 +40,7 @@ test('document conversion, semantic verdicts, DL results and checked support', a
       },
     }),
   );
-  await page.route('**/$/ontology/uni/diff?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/diff?*', (route) => {
     const params = new URL(route.request().url()).searchParams;
     expect(params.get('fromBranch')).toBe('comparison');
     expect(params.get('toBranch')).toBe('main');
@@ -59,7 +59,7 @@ test('document conversion, semantic verdicts, DL results and checked support', a
       },
     });
   });
-  await page.route('**/$/ontology/uni/classify?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/classify?*', (route) => {
     const action = route.request().postDataJSON();
     if (action.justify) {
       expect(action.justify).toBe('SubClassOf(<urn:A> <urn:B>)');
@@ -96,13 +96,13 @@ test('document conversion, semantic verdicts, DL results and checked support', a
 
 test('a refactoring applies the previewed body and commit tag', async ({ page }) => {
   let commit = 0;
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     const response = await route.fetch();
     commit = (await response.json()).commit;
     await route.fulfill({ response });
   });
   const calls: { tag: string; body: unknown }[] = [];
-  await page.route('**/$/ontology/uni/axioms?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', (route) => {
     const req = route.request();
     if (req.method() !== 'POST') return route.continue();
     calls.push({ tag: req.headers()['if-match'], body: req.postDataJSON() });
@@ -139,9 +139,9 @@ test('branch grants control editing and a sequence reservation always targets ma
   request,
 }) => {
   const name = 'dev-f4-test';
-  expect((await request.post('/$/branches/uni', { data: { name } })).ok()).toBe(true);
+  expect((await request.post('/api/v1/datasets/uni/branches', { data: { name } })).ok()).toBe(true);
   try {
-    await page.route(/\/\$\/whoami(\?|$)/, (route) => {
+    await page.route(/\/api\/v1\/auth\/me(\?|$)/, (route) => {
       const branch = new URL(route.request().url()).searchParams.get('branch') ?? 'main';
       return route.fulfill({
         json: {
@@ -154,7 +154,7 @@ test('branch grants control editing and a sequence reservation always targets ma
         },
       });
     });
-    await page.route('**/$/ontology/uni/iri-policy?*', (route) => {
+    await page.route('**/api/v1/datasets/uni/ontology/iri-policy?*', (route) => {
       expect(new URL(route.request().url()).searchParams.get('branch')).toBe(name);
       return route.fulfill({
         json: {
@@ -166,12 +166,12 @@ test('branch grants control editing and a sequence reservation always targets ma
     });
     let reservations = 0;
     let failRefresh = false;
-    await page.route('**/$/ontology/uni?*', (route) => {
+    await page.route('**/api/v1/datasets/uni/ontology?*', (route) => {
       if (!failRefresh) return route.continue();
       failRefresh = false;
       return route.fulfill({ status: 503, json: { error: 'Head temporarily unavailable' } });
     });
-    await page.route('**/$/resources/terms/mint/uni', (route) => {
+    await page.route('**/api/v1/datasets/uni/catalog/resources/terms/mint', (route) => {
       reservations++;
       if (reservations === 1) return route.fulfill({ status: 403, json: { error: 'Forbidden' } });
       failRefresh = true;
@@ -187,7 +187,7 @@ test('branch grants control editing and a sequence reservation always targets ma
     const dialog = page.getByRole('dialog', { name: 'New class' });
     await expect(dialog.getByLabel('Label', { exact: true })).toHaveValue('');
     await expect(dialog.getByText('Reserve IRI')).toBeEnabled();
-    const refreshed = page.waitForResponse('**/$/whoami?branch=' + name);
+    const refreshed = page.waitForResponse('**/api/v1/auth/me?branch=' + name);
     await page.evaluate(
       async (path) => (await import(/* @vite-ignore */ path)).auth.load(),
       '/ui/src/lib/auth.svelte.ts',
@@ -207,7 +207,7 @@ test('branch grants control editing and a sequence reservation always targets ma
     await expect(dialog.getByText('Preview', { exact: true })).toBeEnabled();
     expect(reservations).toBe(2);
   } finally {
-    await request.delete('/$/branches/uni/' + name + '?force=true');
+    await request.delete(`/api/v1/datasets/uni/branches/${name}?force=true`);
   }
 });
 
@@ -215,13 +215,13 @@ test('history checks the axiom diff even when no changed triple names the entity
   page,
 }) => {
   const iri = 'http://example.org/uni#Department';
-  await page.route('**/$/commits/uni?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/commits?*', (route) => {
     if (new URL(route.request().url()).searchParams.get('limit') !== '10') return route.continue();
     return route.fulfill({
       json: { commits: [{ seq: 1, message: 'Changed a restriction' }], next: false },
     });
   });
-  await page.route('**/$/ontology/uni/diff?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/diff?*', (route) => {
     const p = new URL(route.request().url()).searchParams;
     expect([p.get('entity'), p.get('from'), p.get('to')]).toEqual([iri, '0', '1']);
     return route.fulfill({
@@ -265,7 +265,7 @@ for (const { kind, evidence, restricted, infer } of [
         fail = 'urn:missing';
       const calls: URL[] = [];
       if (restricted)
-        await page.route('**/$/whoami', (route) =>
+        await page.route('**/api/v1/auth/me', (route) =>
           route.fulfill({
             json: {
               authEnabled: true,
@@ -277,7 +277,7 @@ for (const { kind, evidence, restricted, infer } of [
             },
           }),
         );
-      await page.route('**/$/ontology/uni/search?*', (route) =>
+      await page.route('**/api/v1/datasets/uni/ontology/search?*', (route) =>
         route.fulfill({
           json: {
             commit: 17,
@@ -286,7 +286,7 @@ for (const { kind, evidence, restricted, infer } of [
           },
         }),
       );
-      await page.route('**/$/ontology/uni/hierarchy?*', (route) => {
+      await page.route('**/api/v1/datasets/uni/ontology/hierarchy?*', (route) => {
         const u = new URL(route.request().url());
         if (![ok, fail].includes(u.searchParams.get('iri') ?? '')) return route.continue();
         calls.push(u);
@@ -313,7 +313,7 @@ for (const { kind, evidence, restricted, infer } of [
 }
 
 test('refused previews retain their evidence and never allow apply', async ({ page }) => {
-  await page.route('**/$/ontology/uni/axioms?*', (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology/axioms?*', (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     return route.fulfill({
       status: 422,
@@ -345,11 +345,11 @@ test('refused previews retain their evidence and never allow apply', async ({ pa
 
 test('a live head update keeps both semantic diff revisions selected', async ({ page }) => {
   let head = 20;
-  await page.route('**/$/ontology/uni?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/ontology?*', async (route) => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...(await response.json()), commit: head } });
   });
-  await page.route('**/$/branches/uni', (route) =>
+  await page.route('**/api/v1/datasets/uni/branches', (route) =>
     route.fulfill({
       json: {
         branches: [
@@ -363,7 +363,7 @@ test('a live head update keeps both semantic diff revisions selected', async ({ 
   const updated = new Promise<void>((resolve) => {
     advance = resolve;
   });
-  await page.route('**/uni/changes?*', async (route) => {
+  await page.route('**/api/v1/datasets/uni/change-feed?*', async (route) => {
     await updated;
     await route.fulfill({
       contentType: 'text/event-stream',

@@ -21,7 +21,7 @@ import {
 
 // The mock server predates C30 policy discovery. These fixtures have no catalog.
 test.beforeEach(async ({ page }) => {
-  await page.route('**/$/ontology/*/iri-policy?*', (route) =>
+  await page.route('**/api/v1/datasets/*/ontology/iri-policy?*', (route) =>
     route.fulfill({ json: { policies: [] } }),
   );
 });
@@ -193,7 +193,7 @@ test('edits on a session branch: labels, XL, a move, a mapping', async ({ page, 
 
 test('collections, notes, a new concept and a stale edit', async ({ page, request }) => {
   await open(page);
-  const branch = (await (await request.get('/$/branches/thes')).json()).branches
+  const branch = (await (await request.get('/api/v1/datasets/thes/branches')).json()).branches
     .map((b: { name: string }) => b.name)
     .find((n: string) => n.startsWith('skos.'));
   await page.goto(`/ui/workbench/thesaurus?ds=thes&branch=${branch}`);
@@ -250,7 +250,9 @@ test('collections, notes, a new concept and a stale edit', async ({ page, reques
 });
 
 test('a protected branch is read-only', async ({ page, request }) => {
-  const p = await request.patch('/$/branches/thes/main', { data: { protected: true } });
+  const p = await request.patch('/api/v1/datasets/thes/branches/main', {
+    data: { protected: true },
+  });
   expect(p.ok()).toBe(true);
   try {
     await open(page, `&iri=${encodeURIComponent(TH + 'fish')}`);
@@ -263,7 +265,7 @@ test('a protected branch is read-only', async ({ page, request }) => {
     await expect(details.getByRole('status')).toContainText('the form is too');
     await expect(details.getByRole('button', { name: /^\+ Add/ }).first()).toBeDisabled();
   } finally {
-    await request.patch('/$/branches/thes/main', { data: { protected: false } });
+    await request.patch('/api/v1/datasets/thes/branches/main', { data: { protected: false } });
   }
 });
 
@@ -328,7 +330,7 @@ test('undo waits for the head tag', async ({ page }) => {
 });
 
 test('the forms are read-only for a caller whose grants cover some graphs', async ({ page }) => {
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -353,7 +355,7 @@ test('under auth the forms are read-only on a branch whose grants the page canno
   page,
   request,
 }) => {
-  await page.route('**/$/whoami', (route) =>
+  await page.route('**/api/v1/auth/me', (route) =>
     route.fulfill({
       json: {
         authEnabled: true,
@@ -366,7 +368,7 @@ test('under auth the forms are read-only on a branch whose grants the page canno
       },
     }),
   );
-  const branch = (await (await request.get('/$/branches/thes')).json()).branches
+  const branch = (await (await request.get('/api/v1/datasets/thes/branches')).json()).branches
     .map((b: { name: string }) => b.name)
     .find((n: string) => n.startsWith('skos.'));
   await page.goto(

@@ -113,6 +113,6 @@ describe('prefix validation and patches', () => {
     expect(bindPatch('kclj', KCLJ)).toEqual({ kclj: KCLJ });
     expect(deletePatch('notes')).toEqual({ notes: null });
     expect(prefixField('a.b')).toBe('a\\.b');
-    expect(prefixesUrl('my ds')).toBe('/$/settings/my%20ds/prefixes');
+    expect(prefixesUrl('my ds')).toBe('/api/v1/datasets/my%20ds/settings/prefixes');
   });
 });

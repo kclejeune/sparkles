@@ -55,7 +55,7 @@ describe('clone requests', () => {
       });
     });
     await cloneDataset('my wiki', 'sandbox', { type: 'mem', graphs: ['default'] });
-    expect(calls[0].url).toBe('/$/datasets/my%20wiki/clone');
+    expect(calls[0].url).toBe('/api/v1/datasets/my%20wiki/clone');
     expect(calls[0].init.method).toBe('POST');
     expect(JSON.parse(String(calls[0].init.body))).toEqual({
       name: 'sandbox',

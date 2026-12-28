@@ -1,7 +1,7 @@
 // The ontology editor against a real server without auth: an ontology loaded into a
 // persistent dataset of its own, browsed in the trees and the frame, then edited on a
 // session branch. Each edit is previewed as a dry run and committed through the
-// `/$/ontology` write routes. The test checks that main keeps none of the edits, that
+// `/api/v1/server/ontology` write routes. The test checks that main keeps none of the edits, that
 // undo takes a commit back and that the inferred class tree comes from the EL classifier.
 
 import type { APIRequestContext, Page } from '@playwright/test';
@@ -53,7 +53,7 @@ async function count(request: APIRequestContext, target: string, pattern: string
 const expand = (page: Page, name: string) => expandTreeItem(tree(page), name);
 
 open.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', { data: { dbName: DS, dbType: 'persistent' } });
+  const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
   const loaded = await request.post(`/${DS}/data`, {
     headers: { 'Content-Type': 'text/turtle' },
@@ -66,7 +66,7 @@ open(
   'kept class frames read without computing and pin their real backend pages',
   async ({ page, request }, info) => {
     const ds = `${DS}-kept`;
-    const created = await request.post('/$/datasets', {
+    const created = await request.post('/api/v1/datasets', {
       data: { dbName: ds, dbType: 'persistent' },
     });
     expect(created.ok(), await created.text()).toBe(true);

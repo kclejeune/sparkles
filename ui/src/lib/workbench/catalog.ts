@@ -14,7 +14,7 @@ export function localPolicy(name: string, iri: string | null) {
 export async function discover(target: string, graph: string | null, signal: AbortSignal) {
   const p = new URLSearchParams({ graph: graph ?? 'default' });
   const data = await json<{ policies: Policy[] }>(
-    `/$/ontology/${encodeURIComponent(target)}/iri-policy?${p}`,
+    `/api/v1/datasets/${encodeURIComponent(target)}/ontology/iri-policy?${p}`,
     { signal, cache: 'no-store' },
   );
   return data.policies;
@@ -22,7 +22,7 @@ export async function discover(target: string, graph: string | null, signal: Abo
 export async function reserve(target: string, policy: Policy, label: string) {
   const { name } = splitTarget(target);
   const answer = await json<{ iri: string }>(
-    `/$/resources/${encodeURIComponent(policy.resource)}/mint/${encodeURIComponent(name)}`,
+    `/api/v1/datasets/${encodeURIComponent(name)}/catalog/resources/${encodeURIComponent(policy.resource)}/mint`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

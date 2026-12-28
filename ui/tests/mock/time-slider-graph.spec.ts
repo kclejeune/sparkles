@@ -19,7 +19,7 @@ const update = (request: APIRequestContext, sparql: string, message: string) =>
     .then((r) => expect(r.ok(), `update: ${message}`).toBe(true));
 
 test.beforeAll(async ({ request }) => {
-  const r = await request.post('/$/datasets', {
+  const r = await request.post('/api/v1/datasets', {
     data: { dbName: 'chrono3', dbType: 'persistent' },
   });
   if (r.status() === 409) return;
@@ -157,11 +157,11 @@ test('A7: a commit that cannot be read leaves the graph where it was', async ({
 }) => {
   // Backup tests replace foaf's history. This private fixture can only read its head.
   const ds = 'pruned-graph';
-  const made = await request.post('/$/datasets', {
+  const made = await request.post('/api/v1/datasets', {
     data: { dbName: ds, dbType: 'persistent', seedHistory: true },
   });
   expect(made.ok() || made.status() === 409).toBe(true);
-  const history = await request.get(`/$/commits/${ds}?limit=1`);
+  const history = await request.get(`/api/v1/datasets/${ds}/commits?limit=1`);
   expect(history.ok()).toBe(true);
   const head = (await history.json()).head as number;
   const rows = await request.post(`/${ds}/sparql`, {
@@ -172,7 +172,7 @@ test('A7: a commit that cannot be read leaves the graph where it was', async ({
   const iri = (await rows.json()).results.bindings[0].s.value as string;
   // The catalog was read just before pruning. Known-gone stops are skipped by the
   // keyboard; a newly lost state must instead be refused by the real read endpoint.
-  await page.route(`**/$/commits/${ds}?*`, async (route) => {
+  await page.route(`**/api/v1/datasets/${ds}/commits?*`, async (route) => {
     const response = await route.fetch();
     const catalog = await response.json();
     await route.fulfill({
@@ -286,7 +286,7 @@ test.describe('U4: the class profile follows the schema slider', () => {
       .then((r) => expect(r.ok(), `update: ${message}`).toBe(true));
 
   test.beforeAll(async ({ request }) => {
-    const r = await request.post('/$/datasets', {
+    const r = await request.post('/api/v1/datasets', {
       data: { dbName: 'typed', dbType: 'persistent' },
     });
     if (r.status() === 409) return;
@@ -301,7 +301,8 @@ test.describe('U4: the class profile follows the schema slider', () => {
     const asked: string[] = [];
     page.on('request', (req) => {
       const u = new URL(req.url());
-      if (u.pathname === '/$/schema/typed/profiles') asked.push(u.searchParams.get('at') ?? 'head');
+      if (u.pathname === '/api/v1/datasets/typed/schema/profiles')
+        asked.push(u.searchParams.get('at') ?? 'head');
     });
     await page.goto('/ui/explore?ds=typed&tab=schema');
     await page.getByRole('button', { name: 'Schema history' }).click();
@@ -372,7 +373,7 @@ test('a long history is drawn in buckets, and zooming reads the commits of the r
   page,
 }) => {
   const seen: string[] = [];
-  await page.route(/\/\$\/commits\/chrono3\/timeline/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/chrono3\/commits\/timeline/, async (route) => {
     const u = new URL(route.request().url());
     seen.push(`timeline ${u.search}`);
     const num = (k: string, d: number) =>
@@ -381,7 +382,7 @@ test('a long history is drawn in buckets, and zooming reads the commits of the r
       json: timelineOf(num('from', 0), num('to', HEAD), num('buckets', 200)),
     });
   });
-  await page.route(/\/\$\/commits\/chrono3(\?.*)?$/, async (route) => {
+  await page.route(/\/api\/v1\/datasets\/chrono3\/commits(\?.*)?$/, async (route) => {
     const u = new URL(route.request().url());
     seen.push(`commits ${u.search}`);
     const limit = Number(u.searchParams.get('limit') ?? 50);
@@ -400,7 +401,7 @@ test('a long history is drawn in buckets, and zooming reads the commits of the r
         oldestReconstructable: 15_000,
         reconstructable: [{ from: 15_000, to: HEAD }],
         commits,
-        next: last > 0 ? `/$/commits/chrono3?before=${last}&limit=${limit}` : null,
+        next: last > 0 ? `/api/v1/datasets/chrono3/commits?before=${last}&limit=${limit}` : null,
       },
     });
   });

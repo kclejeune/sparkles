@@ -63,7 +63,7 @@ test('A1, A6 and a count: the pane draws, edits and counts on the server', async
 anonymous(
   'A13: a limited reader’s picker leaves out what it cannot see, and a typed IRI still works',
   async ({ page }) => {
-    const login = await page.request.post('/$/auth/login', {
+    const login = await page.request.post('/api/v1/auth/login', {
       data: { user: READER, password: PASSWORD },
     });
     expect(login.ok()).toBe(true);

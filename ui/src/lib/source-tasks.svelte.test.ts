@@ -34,8 +34,9 @@ beforeEach(async () => {
   auth.who = caller('ana');
   vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
     calls.push(`${init?.method ?? 'GET'} ${path}`);
-    if (path === '/$/whoami') return Response.json(auth.who);
-    const body = path === '/$/resources' ? list(records, create) : sourceTask({ id: '2' });
+    if (path === '/api/v1/auth/me') return Response.json(auth.who);
+    const body =
+      path === '/api/v1/server/catalog/resources' ? list(records, create) : sourceTask({ id: '2' });
     return new Response(JSON.stringify(body));
   });
   await sourceCatalog.refresh();
@@ -65,9 +66,11 @@ it('does not take a task of a restarted server for its own', async () => {
 it('retries a check or a fetch of another tab, and no load, since its recipe is unknown', async () => {
   const failed = { state: 'failed' as const };
   await retryOf(sourceTask({ ...failed, kind: 'source-fetch' }))?.();
-  expect(calls).toContain('POST /$/resources/obo-go/versions/2/fetch?async=true');
+  expect(calls).toContain(
+    'POST /api/v1/server/catalog/resources/obo-go/versions/2/fetch?async=true',
+  );
   await retryOf(sourceTask({ ...failed, kind: 'source-check' }))?.();
-  expect(calls).toContain('POST /$/resources/obo-go/check?async=true');
+  expect(calls).toContain('POST /api/v1/server/catalog/resources/obo-go/check?async=true');
   expect(retryOf(sourceTask({ ...failed, kind: 'source-load' }))).toBeNull();
   records = [readOnly(records[0])];
   await sourceCatalog.refresh();
@@ -80,7 +83,7 @@ it('checks the grants again when the server refuses a start', async () => {
   await expect(startSourceTask(['obo-go'], 'load', () => Promise.reject(refused))).rejects.toBe(
     refused,
   );
-  expect(calls).toContain('GET /$/resources');
+  expect(calls).toContain('GET /api/v1/server/catalog/resources');
 });
 
 it('cancels and retries under the current grants on each source of a task', async () => {

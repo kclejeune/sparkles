@@ -66,7 +66,7 @@ export type CheckOptions = {
 /** Check a query against the caller's view without running it. `ds` may name a branch. */
 export function checkQuery(ds: string, query: string, opts: CheckOptions = {}) {
   const { signal, ...rest } = opts;
-  return json<CheckResult>(`/${enc(ds)}/check`, {
+  return json<CheckResult>(`/api/v1/datasets/${enc(ds)}/sparql/check`, {
     ...post({ query, ...rest }),
     ...workspaceRead(signal),
   });
@@ -105,7 +105,7 @@ export function diagnoseQuery(
   } = {},
 ) {
   const { signal, ...rest } = opts;
-  return json<Diagnosis>(`/${enc(ds)}/sparql/diagnose`, {
+  return json<Diagnosis>(`/api/v1/datasets/${enc(ds)}/sparql/diagnose`, {
     ...post({ query, ...rest }),
     ...workspaceRead(signal),
   });
@@ -225,9 +225,9 @@ export type RecallRequest = {
 
 /** Recall on a dataset target, `name` or `name@branch`. */
 export const recall = (ds: string, req: RecallRequest, signal?: AbortSignal) =>
-  json<RecallResult>(`/${enc(ds)}/recall`, post(req, signal));
+  json<RecallResult>(`/api/v1/datasets/${enc(ds)}/memory/recall`, post(req, signal));
 
-/** `GET /$/memory/{ds}`: which graphs hold unreviewed agent memory. */
+/** `GET /api/v1/datasets/{ds}/settings/memory`: which graphs hold unreviewed agent memory. */
 export type MemorySettings = {
   agentGraphs: string[];
   consolidatedGraph?: string;
@@ -235,7 +235,10 @@ export type MemorySettings = {
 };
 
 export const memorySettings = (ds: string, signal?: AbortSignal) =>
-  json<MemorySettings>(`/$/memory/${enc(ds)}`, { signal, cache: 'no-store' });
+  json<MemorySettings>(`/api/v1/datasets/${enc(ds)}/settings/memory`, {
+    signal,
+    cache: 'no-store',
+  });
 
 /** A question and query a person suggested as a stored-query example. */
 export type Suggestion = {
@@ -250,18 +253,23 @@ export type Suggestion = {
 export const suggestExample = (
   ds: string,
   s: { question: string; query: string; explanation?: string },
-) => json<Suggestion>(`/$/queries/${enc(ds)}/suggestions`, post(s));
+) => json<Suggestion>(`/api/v1/datasets/${enc(ds)}/query-suggestions`, post(s));
 
 export async function suggestions(ds: string, signal?: AbortSignal): Promise<Suggestion[]> {
-  const body = await json<{ suggestions: Suggestion[] }>(`/$/queries/${enc(ds)}/suggestions`, {
-    ...workspaceRead(signal),
-    cache: 'no-store',
-  });
+  const body = await json<{ suggestions: Suggestion[] }>(
+    `/api/v1/datasets/${enc(ds)}/query-suggestions`,
+    {
+      ...workspaceRead(signal),
+      cache: 'no-store',
+    },
+  );
   return body?.suggestions ?? [];
 }
 
 export async function deleteSuggestion(ds: string, id: string): Promise<void> {
-  await request(`/$/queries/${enc(ds)}/suggestions?id=${enc(id)}`, { method: 'DELETE' });
+  await request(`/api/v1/datasets/${enc(ds)}/query-suggestions?id=${enc(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 // --- asking the server (Phase 2) ------------------------------------------------------
@@ -299,7 +307,7 @@ export type AssistantSettings = {
 };
 
 export const assistantSettings = (ds: string, signal?: AbortSignal) =>
-  json<AssistantSettings>(`/$/assistant/${enc(ds)}`, {
+  json<AssistantSettings>(`/api/v1/datasets/${enc(ds)}/settings/assistant`, {
     ...workspaceRead(signal),
     cache: 'no-store',
   });
@@ -583,7 +591,7 @@ export async function askStream(
   on: (e: AskEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await request(`/${enc(ds)}/ask`, {
+  const res = await request(`/api/v1/datasets/${enc(ds)}/ai/asks`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify(body),
@@ -714,7 +722,7 @@ export async function askHistory(
 ): Promise<AskRecord[]> {
   const q = new URLSearchParams({ limit: String(o.limit ?? 50) });
   if (o.thread) q.set('thread', o.thread);
-  const body = await json<{ asks: AskRecord[] }>(`/$/asks/${enc(ds)}?${q}`, {
+  const body = await json<{ asks: AskRecord[] }>(`/api/v1/datasets/${enc(ds)}/ai/asks?${q}`, {
     ...workspaceRead(signal),
     cache: 'no-store',
   });
@@ -722,11 +730,13 @@ export async function askHistory(
 }
 
 export async function deleteAsk(ds: string, id?: string): Promise<void> {
-  await request(`/$/asks/${enc(ds)}${id ? `?id=${enc(id)}` : ''}`, { method: 'DELETE' });
+  await request(`/api/v1/datasets/${enc(ds)}/ai/asks${id ? `?id=${enc(id)}` : ''}`, {
+    method: 'DELETE',
+  });
 }
 
 export type Feedback = 'accepted' | 'edited' | 'rejected';
 
 export async function askFeedback(ds: string, id: string, outcome: Feedback): Promise<void> {
-  await request(`/$/asks/${enc(ds)}/${enc(id)}/feedback`, post({ outcome }));
+  await request(`/api/v1/datasets/${enc(ds)}/ai/asks/${enc(id)}/feedback`, post({ outcome }));
 }
