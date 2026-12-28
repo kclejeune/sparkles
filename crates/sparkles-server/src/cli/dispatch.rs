@@ -162,7 +162,11 @@ fn resolve(
                 path,
                 "graph ontology check" | "graph reason run" | "graph reason classify"
             ) && positional_indices(cmd, args).next().is_some());
+    // An explicit MCP bridge URL already selects the target. Do not translate
+    // the ambient server or its dataset into a second set of bridge arguments.
+    let bridge_url = path == "ai mcp" && option(args, "--url").is_some();
     let remote = !local
+        && !bridge_url
         && !file_mode
         && option(args, "--parse-only").is_none()
         && option(args, "--effective").is_none()
@@ -611,6 +615,7 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
                         | "--store"
                         | "--dataset"
                         | "--server"
+                        | "--url"
                         | "--format"
                         | "--input-format"
                         | "--endpoint"

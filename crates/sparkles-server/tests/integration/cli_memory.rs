@@ -2824,7 +2824,7 @@ fn memory_loc() {
     assert_eq!(setup["connection"]["transport"], "stdio");
     assert!(setup["hooks"].is_null());
     assert!(setup["notice"].as_str().unwrap().contains("sparkles serve"));
-    let tools = discover_setup(&f, &setup["connection"], "");
+    let tools = discover_setup(&mut f.cmd(), &setup["connection"], "");
     assert_eq!(tools["_meta"]["io.sparkles/target"]["defaultDataset"], DS);
     let (code, j, e) = local(&["init"]);
     assert_eq!(code, Some(0), "{j:#} {e}");
@@ -3138,14 +3138,13 @@ fn memory_hook_diagnoses_an_unavailable_server_within_one_deadline() {
     );
 }
 
-fn discover_setup(f: &Fixture, connection: &Value, token: &str) -> Value {
+fn discover_setup(cmd: &mut Command, connection: &Value, token: &str) -> Value {
     let args = connection["args"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_str().unwrap());
-    let mut child = f
-        .cmd()
+    let mut child = cmd
         .args(args)
         .env("SPARKLES_TOKEN", token)
         .stdin(Stdio::piped())
@@ -3187,7 +3186,12 @@ fn memory_setup_bridge_discovers_the_authenticated_callers_limits() {
     assert_eq!(setup["connection"]["transport"], "bridge");
     assert_eq!(setup["connection"]["target"], s.url);
     assert!(!setup.to_string().contains(s.token("ana")));
-    let listing = discover_setup(&f, &setup["connection"], s.token("ana"));
+    // The host launching the generated command may have a different default server.
+    let listing = discover_setup(
+        f.cmd().env("SPARKLES_SERVER", "http://127.0.0.1:1"),
+        &setup["connection"],
+        s.token("ana"),
+    );
     let target = &listing["_meta"]["io.sparkles/target"];
     assert_eq!(target["transport"], "http");
     assert_eq!(target["datasets"], json!([DS]));

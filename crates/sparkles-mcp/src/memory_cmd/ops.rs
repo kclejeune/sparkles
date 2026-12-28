@@ -3524,13 +3524,20 @@ fn promote_items(
     let preview = preview.get("merge").unwrap_or(&preview);
     let mut out = json!({ "promote": p, "branch": branch, "preview": preview });
     if merge {
-        let mut body = json!({ "source": branch, "target": "main" });
-        if let (Some(s), Some(t)) = (
+        let (Some(source), Some(target)) = (
             preview["source"]["seq"].as_u64(),
             preview["target"]["seq"].as_u64(),
-        ) {
-            body["expect"] = json!({ "source": s, "target": t });
-        }
+        ) else {
+            return Err(CmdError::error(
+                "bad-response",
+                format!("the facts are on branch {branch}, but the merge preview did not include both heads"),
+            )
+            .with_detail(json!({ "branch": branch })));
+        };
+        let body = json!({
+            "source": branch, "target": "main",
+            "expect": { "source": source, "target": target }
+        });
         let r = conn
             .post_json(&path, &body)?
             .check()
@@ -4151,6 +4158,54 @@ fn export(env: &Env, a: ExportArgs) -> Result<i32, CmdError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promotion_requires_both_preview_heads_before_merging() {
+        use axum::{Json, Router, routing::post};
+
+        let dataset = "ds";
+        let base = format!("/api/v1/datasets/{dataset}");
+        for (preview, can_merge) in [
+            (json!({"source": {"seq": 7}}), false),
+            (json!({"merge": {"target": {"seq": 0}}}), false),
+            (
+                json!({"merge": {"source": {"seq": 7}, "target": {"seq": 0}}}),
+                true,
+            ),
+        ] {
+            let (tx, requests) = std::sync::mpsc::channel();
+            let app = Router::new()
+                .route(
+                    &format!("{base}/memory/promote"),
+                    post(|| async { Json(json!({"branch": "review"})) }),
+                )
+                .route(
+                    &format!("{base}/merge"),
+                    post(move |Json(body): Json<Value>| {
+                        tx.send(body).unwrap();
+                        let response = preview.clone();
+                        async move { Json(response) }
+                    }),
+                );
+            let conn = Conn::with_router(dataset, app);
+            let result = promote_items(&conn, &[], None, true);
+            let sent: Vec<_> = requests.try_iter().collect();
+            assert_eq!(
+                sent[0],
+                json!({"source": "review", "target": "main", "dryRun": true})
+            );
+            if can_merge {
+                result.unwrap();
+                assert_eq!(sent.len(), 2);
+                assert_eq!(sent[1]["expect"], json!({"source": 7, "target": 0}));
+            } else {
+                assert_eq!(sent.len(), 1);
+                let err = result.unwrap_err();
+                assert_eq!(err.code, "bad-response");
+                assert_eq!(err.detail, Some(json!({"branch": "review"})));
+            }
+        }
+    }
 
     #[test]
     fn session_graphs_have_the_documented_structure() {

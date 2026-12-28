@@ -1590,11 +1590,11 @@ fn operations_by_id() -> BTreeMap<&'static str, Vec<Entry>> {
     let rename = calls.remove("renameDataset").unwrap();
     assert!(calls.insert("updateDataset", rename).is_none());
     for (id, source) in [
-        ("getPrefixes", "getAllPrefixes"),
         ("cherryPick", "previewCherryPick"),
         ("merge", "previewMerge"),
         ("revert", "previewRevert"),
         ("getSettings", "getAggregateErrors"),
+        ("getSettings", "getAllPrefixes"),
         ("getSettings", "getAssistantSettings"),
         ("getSettings", "getAutoClassification"),
         ("getSettings", "getCompaction"),
