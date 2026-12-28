@@ -437,30 +437,58 @@ tasks.withType<Test>().configureEach {
 }
 
 // The JVM checks the JNI calls that the native library makes in this run. It also reports
-// JNA, which calls Java methods without looking for an exception afterwards, on nearly
-// every UniFFI call. Its output therefore goes to a file instead of the console, and the
-// task fails on any other report. The native library itself calls no Java method, so a
-// report about a `Call...Method` function is never about it. The file is kept on a failure.
+// JNA on nearly every UniFFI call, over 1 GB in all, so its output goes to a file. JniCheckLog
+// (in the test sources) reads the file, and the task fails on a report that is not JNA's.
+val jniLog = tasks.test.get().temporaryDir.resolve("vm.log")
+val jniReport = tasks.test.get().temporaryDir.resolve("jni-check.txt")
+val jniCheckMain = "io.github.kclejeune.sparkles.jena.JniCheckLogKt"
+
+// Removes the log however the tests end. After a failure an excerpt of it stays in
+// jni-check.txt: the reports that are not JNA's and the last lines.
+val jniCheckCleanup = tasks.register("jniCheckCleanup") {
+    val (log, report, checker) = Triple(jniLog, jniReport, jniCheckMain)
+    val checkerClasspath: FileCollection = sourceSets.test.get().runtimeClasspath
+    val processes = serviceOf<ExecOperations>()
+    doLast {
+        try {
+            // the check of a passing run deletes a log without findings
+            if (log.exists() && !report.exists()) {
+                processes.javaexec {
+                    classpath(checkerClasspath)
+                    mainClass = checker
+                    args(log, report, "--tail")
+                    isIgnoreExitValue = true
+                }
+            }
+        } finally {
+            log.delete()
+        }
+        if (report.exists()) logger.error("An excerpt of the JVM's output is in $report")
+    }
+}
 tasks.test {
-    val vmLog = temporaryDir.resolve("vm.log")
+    val (log, report, checker) = Triple(jniLog, jniReport, jniCheckMain)
+    val checkerClasspath: FileCollection = sourceSets.test.get().runtimeClasspath
+    val processes = serviceOf<ExecOperations>()
     jvmArgs(
         "-Xcheck:jni",
         "-XX:+UnlockDiagnosticVMOptions",
         "-XX:-DisplayVMOutput",
         "-XX:+LogVMOutput",
-        "-XX:LogFile=${vmLog.relativeTo(projectDir)}",
+        "-XX:LogFile=${log.relativeTo(projectDir)}",
     )
-    doFirst { vmLog.delete() }
+    finalizedBy(jniCheckCleanup)
+    doFirst {
+        log.delete()
+        report.delete()
+    }
     doLast {
-        val report = Regex("WARNING in native method|WARNING: JNI|FATAL ERROR in native method")
-        val fromJna = Regex("without checking exceptions when required to from Call\\w*Method")
-        val found = vmLog.useLines { lines ->
-            lines.filter { report.containsMatchIn(it) && !fromJna.containsMatchIn(it) }.take(20).toList()
+        processes.javaexec {
+            classpath(checkerClasspath)
+            mainClass = checker
+            args(log, report)
         }
-        if (found.isNotEmpty()) {
-            throw GradleException("-Xcheck:jni reported (see $vmLog):\n" + found.joinToString("\n"))
-        }
-        vmLog.delete()
+        log.delete()
     }
 }
 
