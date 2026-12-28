@@ -5,8 +5,8 @@ description: Layer startup flags, locked settings files, sealed secrets, live re
 # Configuration and sizing
 
 Sparkles layers startup flags and environment variables, a shared JSON settings file, and
-per-dataset runtime settings stored inside the data directory. Run a dry run before
-serving traffic to inspect effective limits on the host.
+per-dataset runtime settings stored inside the data directory. Check effective limits with
+`--dry-run` before serving traffic.
 
 ```mermaid
 flowchart TD

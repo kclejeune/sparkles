@@ -124,7 +124,6 @@ callbacks through `Control` without embedding an HTTP server or task queue.
 Stored quads and commit history are authoritative; derived indexes
 (Tantivy full-text, quantized HNSW vectors, packed R-tree spatial, schema summaries,
 materialized inferences) track their own build identity, freshness, and fallback rules.
-Architecture references for each subsystem:
 
 - **[Storage engine](storage-engine.md):** 64-bit term IDs, front-coded and FSST
   vocabularies, Format 5, 6, and 7 layouts, WAL v3, group commit, load planning, segment
