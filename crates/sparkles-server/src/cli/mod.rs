@@ -1,5 +1,14 @@
 //! CLI definition (`Cli`, `Cmd`), shared CLI helpers, target selection, and subcommand modules.
 
+// Human progress must never be interleaved with structured diagnostics.
+macro_rules! progress_note {
+    ($($arg:tt)*) => {
+        if !crate::cli::report::structured() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 pub(crate) mod commands;
 pub(crate) mod common;
 #[cfg(any(
@@ -13,10 +22,11 @@ mod discovery;
 mod dispatch;
 pub(crate) use dispatch::parse;
 pub(crate) use report::usage;
+mod native;
 pub(crate) mod progress;
-mod report;
+pub(crate) mod report;
 mod routes;
-mod surface;
+pub(crate) mod surface;
 pub(crate) mod target;
 mod tls;
 
@@ -336,6 +346,10 @@ pub(crate) struct StoreArgs {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
+    #[command(hide = true)]
+    Native(native::Native),
+    #[command(hide = true)]
+    LocalSettings(commands::settings::LocalSettings),
     /// Print the server version, build details and compatible file formats
     Version {
         /// Include the build identity, enabled features, allocator and format versions

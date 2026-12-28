@@ -40,7 +40,7 @@ pub struct InferCommandArgs {
 pub struct RemotePreviewArgs {
     /// A server to preview the run on instead of a local database (with --dataset and
     /// --dry-run)
-    #[arg(long, requires_all = ["dataset", "dry_run"], conflicts_with = "loc")]
+    #[arg(long, requires = "dataset", conflicts_with = "loc")]
     pub server: Option<String>,
     /// The dataset on --server
     #[arg(long, requires = "server")]
@@ -404,7 +404,67 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     {
         bail!("--dry-run applies to inference materialization only");
     }
+    if why.is_some() || why_not.is_some() {
+        let mode = if why_not.is_some() { "whyNot" } else { "why" };
+        let text = why.or(why_not).expect("explanation text");
+        return explain_cli(
+            loc.as_deref(),
+            server.as_deref(),
+            dataset.as_deref(),
+            insecure_http,
+            &text,
+            mode,
+            source.as_deref(),
+            profile.as_deref(),
+            max_trees,
+            max_depth,
+            max_missing,
+            max_hypotheses,
+            timeout,
+            &format,
+        );
+    }
     if let Some(server) = server {
+        let ds = crate::cli::common::remote_dataset("infer", Some(&server), dataset.as_deref())?;
+        if !sparkles::catalog::valid_name(ds.split('@').next().unwrap()) {
+            bail!("invalid dataset name");
+        }
+        if status || clear || check || diff.is_some() {
+            let mut query = Vec::new();
+            let (method, suffix) = if status {
+                ("GET", "")
+            } else if clear {
+                ("DELETE", "")
+            } else if check {
+                query.push(("justify".into(), justify.to_string()));
+                query.push(("maxChecks".into(), max_checks.to_string()));
+                ("GET", "/diagnostics")
+            } else {
+                let (from, to) = diff
+                    .as_deref()
+                    .and_then(|v| v.split_once(".."))
+                    .context("expected FROM..TO")?;
+                query.extend([("from".into(), from.into()), ("to".into(), to.into())]);
+                if let Some(p) = profile {
+                    query.push(("profile".into(), p));
+                }
+                ("GET", "/diff")
+            };
+            if let Some(t) = timeout {
+                query.push(("timeout".into(), t.to_string()));
+            }
+            let q = crate::cli::common::encode_query_pairs(&query);
+            let value = crate::cli::common::remote_dataset_json(
+                Some(&server),
+                Some(&ds),
+                insecure_http,
+                method,
+                |ds| format!("/api/v1/datasets/{ds}/reasoning{suffix}?{q}"),
+                None,
+            )?;
+            return crate::cli::report::line(&mut std::io::stdout().lock(), &value);
+        }
+
         if no_validate {
             bail!("--no-validate requires --loc");
         }
@@ -431,14 +491,22 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             threads,
             max_inferred,
         )?;
-        let ds = crate::cli::common::remote_dataset("infer", Some(&server), dataset.as_deref())?;
+        if !dry_run {
+            let value = crate::cli::common::remote_dataset_json(
+                Some(&server),
+                Some(&ds),
+                insecure_http,
+                "POST",
+                |ds| format!("/api/v1/datasets/{ds}/reasoning"),
+                Some(&request),
+            )?;
+            return crate::cli::report::line(&mut std::io::stdout().lock(), &value);
+        }
         #[cfg(feature = "auth")]
-        return super::update::print_preview(&mut crate::remote::client::preview_reasoning(
-            &server,
-            insecure_http,
-            &ds,
-            &request,
-        )?);
+        return super::update::print_preview(
+            "graph reason run",
+            &mut crate::remote::client::preview_reasoning(&server, insecure_http, &ds, &request)?,
+        );
         #[cfg(not(feature = "auth"))]
         {
             let _ = request;
@@ -489,50 +557,29 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             &format,
         );
     }
-    if why.is_some() || why_not.is_some() {
-        let mode = if why_not.is_some() { "whyNot" } else { "why" };
-        let text = why.or(why_not).expect("explanation text");
-        return explain_cli(
-            &loc,
-            &text,
-            mode,
-            source.as_deref(),
-            profile.as_deref(),
-            max_trees,
-            max_depth,
-            max_missing,
-            max_hypotheses,
-            timeout,
-            &format,
-        );
-    }
     // bad check options exit with 2, before any work
     let closure = match Closure::parse(&closure) {
         Some(c) => c,
-        None => {
-            eprintln!("error: unknown closure '{closure}' (expected subclass or none)");
-            std::process::exit(2);
-        }
+        None => crate::cli::report::invalid(format_args!(
+            "error: unknown closure '{closure}' (expected subclass or none)"
+        )),
     };
     if let Err(bad) = diagnostics::select_checks(&checks) {
-        eprintln!("error: unknown diagnostics check '{bad}'");
-        std::process::exit(2);
+        crate::cli::report::invalid(format_args!("error: unknown diagnostics check '{bad}'"))
     }
     let graphs = match diagnostics::parse_graphs(&graphs) {
         Ok(g) => g,
-        Err(bad) => {
-            eprintln!("error: --graph must be default or an absolute IRI, not '{bad}'");
-            std::process::exit(2);
-        }
+        Err(bad) => crate::cli::report::invalid(format_args!(
+            "error: --graph must be default or an absolute IRI, not '{bad}'"
+        )),
     };
     let extras = sparkles_reasoner::Extras::parse(&vocab, geo_default_geometry)?;
     extras.validate()?;
     if check && !(1..=diagnostics::MAX_LIMIT).contains(&limit) {
-        eprintln!(
+        crate::cli::report::invalid(format_args!(
             "error: --limit must be between 1 and {}",
             diagnostics::MAX_LIMIT
-        );
-        std::process::exit(2);
+        ))
     }
     let diagnostic_timeout = if check {
         validation_timeout(timeout)
@@ -563,11 +610,10 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                         sparkles_reasoner::Profile::ShaclAf(_)
                     ))
                 ) {
-                    eprintln!(
+                    crate::cli::report::invalid(format_args!(
                         "error: --query-only cannot take the shacl-af profile, whose \
                          rules run only in a materialization"
-                    );
-                    std::process::exit(2);
+                    ))
                 }
                 s.profile = Some(p.clone());
                 s.requested_profile = p.trim().eq_ignore_ascii_case("auto").then(|| "auto".into());
@@ -576,11 +622,10 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             // a fetch loads graphs into the store and records them with a
             // materialization, which a query-only setting does not have
             if refresh_imports || imports.as_deref() == Some("fetch") {
-                eprintln!(
+                crate::cli::report::invalid(format_args!(
                     "error: --query-only takes --imports none or dataset, and no \
                      --refresh-imports; fetch the imports with a materialization"
-                );
-                std::process::exit(2);
+                ))
             }
             if let Some(i) = cli_inputs(
                 &data_graphs,
@@ -595,7 +640,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         }
         s.validate()?;
         setting::write(&loc, Some(&s))?;
-        eprintln!("query-time reasoning default set to {mode}");
+        progress_note!("query-time reasoning default set to {mode}");
         if query_only || (profile.is_none() && rules.is_none() && !check && extras.is_empty()) {
             return Ok(());
         }
@@ -606,7 +651,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     if clear {
         let n = sparkles_reasoner::clear(&store)?;
         state::write_reasoning_file(&loc, None)?;
-        eprintln!("removed {n} inferred triples");
+        progress_note!("removed {n} inferred triples");
         return Ok(());
     }
     if explicit_run || !check || profile.is_some() || rules.is_some() || !extras.is_empty() {
@@ -671,10 +716,10 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             };
             let f = sparkles_reasoner::fetch_imports(&store, &inputs, &refresh, &qopts)?;
             for i in &f.fetched {
-                eprintln!("fetched owl:imports <{i}>");
+                progress_note!("fetched owl:imports <{i}>");
             }
             for w in &f.warnings {
-                eprintln!("warning: {w}");
+                progress_note!("warning: {w}");
             }
             fetched.extend(f.fetched);
         }
@@ -741,7 +786,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                     sparkles::preview::catch::<()>(Err(error.downcast::<sparkles::Error>()?))?
                 }
             };
-            return super::update::local_preview(&loc, &store, &report);
+            return super::update::local_preview("graph reason run", &loc, &store, &report);
         }
         let r = result?;
         // lets `sparkles serve` pick the inferences up for this database, with
@@ -762,7 +807,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         } else {
             String::new()
         };
-        eprintln!(
+        progress_note!(
             "{} inferred triples{route_note} ({} rules, {} ms; {}) → graph <{}>{}",
             r.inferred,
             r.rules,
@@ -772,7 +817,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             validation_note(r.receipt.as_ref().and_then(|r| r.validation.as_deref()))
         );
         for w in r.warnings {
-            eprintln!("warning: {w}");
+            progress_note!("warning: {w}");
         }
     }
     if !check {
@@ -825,10 +870,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             reasoning::diagnostics_json(&name, diagnostic_dataset.store(), info.as_ref(), &dopts)
         }) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            std::process::exit(2);
-        }
+        Err(e) => crate::cli::report::invalid(format_args!("error: {e:#}")),
     };
     if let Some(supports) = &supports {
         supports.attach(&mut j);
@@ -984,7 +1026,10 @@ fn cli_inputs(
 #[cfg(feature = "reasoning")]
 #[allow(clippy::too_many_arguments)]
 fn explain_cli(
-    loc: &std::path::Path,
+    loc: Option<&std::path::Path>,
+    server: Option<&str>,
+    dataset: Option<&str>,
+    insecure_http: bool,
     text: &str,
     mode: &str,
     source: Option<&str>,
@@ -998,18 +1043,28 @@ fn explain_cli(
 ) -> Result<()> {
     use sparkles::reasoning::explain as ex;
     if !(1..=ex::MAX_TREES).contains(&max_trees) {
-        eprintln!("error: --max-trees must be between 1 and {}", ex::MAX_TREES);
-        std::process::exit(2);
+        crate::cli::report::invalid(format_args!(
+            "error: --max-trees must be between 1 and {}",
+            ex::MAX_TREES
+        ))
     }
     if !(1..=ex::MAX_DEPTH).contains(&max_depth) {
-        eprintln!("error: --max-depth must be between 1 and {}", ex::MAX_DEPTH);
-        std::process::exit(2);
+        crate::cli::report::invalid(format_args!(
+            "error: --max-depth must be between 1 and {}",
+            ex::MAX_DEPTH
+        ))
     }
-    if !loc.join("CURRENT").exists() {
-        bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
-    }
-    let ds = sparkles::Dataset::open(loc)?;
-    let prefixes: Vec<(String, String)> = ds.prefixes().into_iter().collect();
+    let ds = if server.is_none() {
+        let loc = loc.context("--store is required")?;
+        crate::cli::common::require_database(loc)?;
+        Some(sparkles::Dataset::open(loc)?)
+    } else {
+        None
+    };
+    let prefixes: Vec<(String, String)> = ds
+        .as_ref()
+        .map(|d| d.prefixes().into_iter().collect())
+        .unwrap_or_default();
     let triple = ex::triple_from_text(text, &prefixes)?;
     let term = ex::term_json;
     let request = serde_json::json!({"triple":{"s":term(&triple[0]),"p":term(&triple[1]),"o":term(&triple[2])},
@@ -1020,17 +1075,39 @@ fn explain_cli(
         None => None,
         Some(t) => match Duration::try_from_secs_f64(t) {
             Ok(d) if t > 0.0 => Some(d),
-            _ => {
-                eprintln!("error: --timeout must be a positive number of seconds");
-                std::process::exit(2);
-            }
+            _ => crate::cli::report::invalid(format_args!(
+                "error: --timeout must be a positive number of seconds"
+            )),
         },
+    };
+    let Some(ds) = ds else {
+        let name = dataset.context("--dataset is required")?;
+        if !sparkles::catalog::valid_name(name) {
+            bail!("invalid dataset name");
+        }
+        let mut body = request;
+        if let Some(t) = timeout {
+            body["timeout"] = t.into();
+        }
+        body.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        let value = crate::cli::common::remote_dataset_json(
+            server,
+            Some(name),
+            insecure_http,
+            "POST",
+            |ds| format!("/api/v1/datasets/{ds}/reasoning/explain"),
+            Some(&body),
+        )?;
+        crate::cli::report::line(&mut std::io::stdout().lock(), &value)?;
+        if mode == "why" && value["entailed"] == false {
+            std::process::exit(1)
+        }
+        return Ok(());
     };
     let e = match ds.reasoning().explain(&req) {
         Ok(e) => e,
         Err(sparkles::Error::Component(c)) if c.code == ex::REASONING_BUDGET => {
-            eprintln!("error: {}", c.message);
-            std::process::exit(2);
+            crate::cli::report::invalid(format_args!("error: {}", c.message))
         }
         Err(e) => return Err(e.into()),
     };
@@ -1599,7 +1676,7 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
     };
     bar.finish();
     let total_ms = t_total.elapsed().as_millis() as u64;
-    eprintln!(
+    progress_note!(
         "{emitted} inferred triples exported ({} rules, reason {} ms, total {} ms, peak {} bytes{})",
         report.rules,
         reason_ms,

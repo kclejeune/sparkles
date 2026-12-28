@@ -537,7 +537,7 @@ fn remote_query_refuses_explicit_local_options_even_at_their_defaults() {
                 "query",
                 "--dataset",
                 "ds",
-                "--query",
+                "--file",
                 "missing.rq",
             ],
         ),

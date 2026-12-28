@@ -535,7 +535,15 @@ fn settings_commands() {
     #[cfg(not(unix))]
     {
         // Set the same runtime layer without a POSIX shell editor.
-        run(&["config", "reset", "--dataset", "demo", "assistant.explain"]).ok();
+        run(&[
+            "config",
+            "reset",
+            "--yes",
+            "--dataset",
+            "demo",
+            "assistant.explain",
+        ])
+        .ok();
         run(&[
             "config",
             "set",
@@ -578,6 +586,7 @@ fn settings_commands() {
     let o = run(&[
         "config",
         "reset",
+        "--yes",
         "--dataset",
         "demo",
         "assistant.historyDays",
@@ -589,7 +598,7 @@ fn settings_commands() {
         "{}",
         o.stdout
     );
-    let o = run(&["config", "reset", "--dataset", "demo", "memory"]).ok();
+    let o = run(&["config", "reset", "--yes", "--dataset", "demo", "memory"]).ok();
     assert!(
         o.stdout.contains("memory on /demo: runtime layer cleared"),
         "{}",
@@ -976,7 +985,14 @@ fn declared_prefixes() {
     assert_eq!(v["prefixes"]["ex"], "http://ex.org/");
     run(
         &s,
-        &["config", "reset", "--dataset", "slurp", "prefixes.notes"],
+        &[
+            "config",
+            "reset",
+            "--yes",
+            "--dataset",
+            "slurp",
+            "prefixes.notes",
+        ],
     )
     .ok();
     let (_, v) = s.call("GET", "/api/v1/datasets/slurp/settings/prefixes", None);

@@ -400,7 +400,7 @@ pub struct Target {
     #[arg(long)]
     pub loc: Option<PathBuf>,
     /// A server to ask instead of a local database (with --dataset)
-    #[arg(long, env = "SPARKLES_SERVER")]
+    #[arg(long)]
     pub server: Option<String>,
     /// The dataset on --server
     #[arg(long, requires = "server")]
@@ -550,7 +550,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                             && let Some(inf) =
                                 format_inferences(&opened_json(&name_of(loc), &o, &req))
                         {
-                            eprintln!("inferences: {inf}");
+                            progress_note!("inferences: {inf}");
                         }
                         let doc = render_ontology_doc(
                             &format,
@@ -585,7 +585,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                         println!("{}", serde_json::to_string_pretty(&j)?);
                     } else {
                         if inferences {
-                            eprintln!(
+                            progress_note!(
                                 "inferences: {}",
                                 format_inferences_header(inf_hdr.as_deref())
                             );
@@ -1313,13 +1313,13 @@ fn render_ontology_doc<'a>(
             let (s, rep) =
                 owl::manchester::document(r, header, axioms, owl::WriteOptions::default())?;
             if rep.skipped_count > 0 {
-                eprintln!(
+                progress_note!(
                     "WARN --format omn omitted {} axioms that Manchester syntax cannot represent",
                     rep.skipped_count
                 );
             }
             if rep.skipped_header_count > 0 {
-                eprintln!(
+                progress_note!(
                     "WARN --format omn omitted {} header annotations that Manchester syntax cannot represent",
                     rep.skipped_header_count
                 );
@@ -1329,13 +1329,13 @@ fn render_ontology_doc<'a>(
         "obo" => {
             let (s, rep) = owl::obo::document(r, header, axioms, owl::WriteOptions::default())?;
             if rep.skipped_count > 0 {
-                eprintln!(
+                progress_note!(
                     "WARN --format obo omitted {} axioms that OBO 1.4 cannot represent",
                     rep.skipped_count
                 );
             }
             if rep.skipped_header_count > 0 {
-                eprintln!(
+                progress_note!(
                     "WARN --format obo omitted {} header annotations that OBO 1.4 cannot represent",
                     rep.skipped_header_count
                 );
@@ -1346,13 +1346,13 @@ fn render_ontology_doc<'a>(
             let (s, rep) =
                 owl::obographs::document(r, header, axioms, owl::WriteOptions::default())?;
             if rep.skipped_count > 0 {
-                eprintln!(
+                progress_note!(
                     "WARN --format obographs omitted {} axioms that OBO Graphs JSON cannot represent",
                     rep.skipped_count
                 );
             }
             if rep.skipped_header_count > 0 {
-                eprintln!(
+                progress_note!(
                     "WARN --format obographs omitted {} header annotations that OBO Graphs JSON cannot represent",
                     rep.skipped_header_count
                 );
@@ -1427,24 +1427,36 @@ pub(crate) fn finish_classify(
         f => bail!("unknown --format {f}: ofn, owx, omn, obo, obographs, json or text"),
     }
     if j["partial"].as_bool() == Some(true) {
-        eprintln!(
-            "partial answer: the run stopped before it finished, {} classes may miss superclasses, consistency {}",
-            j["incompleteCount"].as_u64().unwrap_or(0),
-            j["consistency"].as_str().unwrap_or("unknown"),
+        crate::cli::report::diagnostic(
+            "incomplete-classification",
+            format_args!(
+                "partial answer: the run stopped before it finished, {} classes may miss superclasses, consistency {}",
+                j["incompleteCount"].as_u64().unwrap_or(0),
+                j["consistency"].as_str().unwrap_or("unknown"),
+            ),
+            "Review coverage and classification limits.",
         );
     } else if j["stats"]["coverageStopped"].as_bool() == Some(true) {
-        eprintln!(
-            "incomplete answer: a deadline, a cancellation or the memory budget stopped the check of which classes keep their answer, so all {} classes may miss entailments. Consistency is unknown.",
-            j["incompleteCount"].as_u64().unwrap_or(0),
+        crate::cli::report::diagnostic(
+            "incomplete-classification",
+            format_args!(
+                "incomplete answer: a deadline, a cancellation or the memory budget stopped the check of which classes keep their answer, so all {} classes may miss entailments. Consistency is unknown.",
+                j["incompleteCount"].as_u64().unwrap_or(0),
+            ),
+            "Review coverage and classification limits.",
         );
     } else if j["complete"].as_bool() == Some(false) {
         // as ELK warns of the axioms outside its fragment
-        eprintln!(
-            "incomplete answer: {} axioms left out or used in part, {} triples that map to no axiom, {} classes may miss entailments, consistency {}; --strict refuses instead",
-            j["excludedCount"].as_u64().unwrap_or(0),
-            j["stats"]["unmapped"].as_u64().unwrap_or(0),
-            j["incompleteCount"].as_u64().unwrap_or(0),
-            j["consistency"].as_str().unwrap_or("unknown"),
+        crate::cli::report::diagnostic(
+            "incomplete-classification",
+            format_args!(
+                "incomplete answer: {} axioms left out or used in part, {} triples that map to no axiom, {} classes may miss entailments, consistency {}; --strict refuses instead",
+                j["excludedCount"].as_u64().unwrap_or(0),
+                j["stats"]["unmapped"].as_u64().unwrap_or(0),
+                j["incompleteCount"].as_u64().unwrap_or(0),
+                j["consistency"].as_str().unwrap_or("unknown"),
+            ),
+            "Review coverage and classification limits.",
         );
     }
     let consistent = j["consistent"].as_bool().unwrap_or(false);
@@ -1503,9 +1515,11 @@ fn guards(g: GuardsArgs, opts: StoreOptions) -> Result<()> {
         return Ok(());
     }
     print!("{}", j["shapes"].as_str().unwrap_or(""));
-    eprintln!(
+    progress_note!(
         "{} shapes enforce {} axioms, and {} axioms are not enforced as a whole",
-        j["shapeCount"], j["enforcedAxioms"], j["unenforcedAxioms"]
+        j["shapeCount"],
+        j["enforcedAxioms"],
+        j["unenforcedAxioms"]
     );
     for u in j["unenforced"].as_array().into_iter().flatten() {
         let part = if u["partial"] == J::Bool(true) {
@@ -1513,14 +1527,14 @@ fn guards(g: GuardsArgs, opts: StoreOptions) -> Result<()> {
         } else {
             ""
         };
-        eprintln!(
+        progress_note!(
             "not enforced{part}: {}: {}",
             u["axiom"].as_str().unwrap_or(""),
             u["reason"].as_str().unwrap_or("")
         );
     }
     if j["unmapped"].as_u64().unwrap_or(0) > 0 {
-        eprintln!(
+        progress_note!(
             "{} triples map to no axiom, and no shape enforces them",
             j["unmapped"]
         );
@@ -1631,25 +1645,25 @@ fn module(m: ModuleArgs, opts: StoreOptions) -> Result<()> {
             }
         }
         if j["complete"] != J::Bool(true) {
-            eprintln!(
+            progress_note!(
                 "the classification of the ontology is incomplete, so it can miss entailments that no slice is charged for"
             );
         }
     } else {
-        eprintln!(
+        progress_note!(
             "{} of {} logical axioms ({} module)",
             j["logicalAxioms"],
             j["ontologyAxioms"],
             j["kind"].as_str().unwrap_or("")
         );
         for u in j["unknown"].as_array().into_iter().flatten() {
-            eprintln!(
+            progress_note!(
                 "the ontology does not mention <{}>",
                 u.as_str().unwrap_or("")
             );
         }
         if j["unmapped"].as_u64().unwrap_or(0) > 0 {
-            eprintln!(
+            progress_note!(
                 "{} triples map to no axiom, and no module holds their meaning",
                 j["unmapped"]
             );

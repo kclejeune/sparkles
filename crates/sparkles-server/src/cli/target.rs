@@ -386,6 +386,12 @@ impl clap::FromArgMatches for CheckTargets {
                 m.try_contains_id(id).unwrap_or(false) && m.value_source(id) == Some(CommandLine)
             })
         };
+        if matches!(name, "load" | "patch") && explicit("dry_run") && explicit("commit_digests") {
+            return Err(clap::Error::raw(
+                ErrorKind::ArgumentConflict,
+                "--commit-digests changes a persistent setting and cannot be used with --dry-run",
+            ));
+        }
         let local = match name {
             "dataset" => "data_dir",
             "ontology" | "reason" if explicit("file") => "file",

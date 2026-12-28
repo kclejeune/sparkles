@@ -207,11 +207,7 @@ fn infer_run_materializes_before_checking_with_the_default_profile() {
         report["findings"][0]["basis"], "uses-inferences",
         "{report}"
     );
-    assert!(
-        stderr(&run).contains("inferred triples"),
-        "{}",
-        stderr(&run)
-    );
+    assert!(stderr(&run).is_empty(), "{}", stderr(&run));
     let record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(db.join("reasoning.json")).unwrap()).unwrap();
     assert_eq!(record["requestedProfile"], "auto", "{record}");

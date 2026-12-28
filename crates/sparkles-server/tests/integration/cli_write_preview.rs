@@ -1160,12 +1160,11 @@ mod remote_infer {
         let dir = tempfile::tempdir().unwrap();
         for (args, status, what) in [
             (&["--dry-run", "--store", "db"][..], 2, "--store"),
-            (&[], 2, "--dry-run"),
             (&["--dry-run", "--storage", "layer"], 1, "graph storage"),
             (&["--dry-run", "--refresh-imports"], 1, "imports"),
             (&["--dry-run", "--imports", "fetch"], 1, "imports"),
             (&["--dry-run", "--max-inferred", "0"], 1, "--max-inferred"),
-            (&["--dry-run", "--status"], 1, "materialization"),
+            (&["--dry-run", "--status"], 2, "--status"),
         ] {
             let target = &[
                 "graph",

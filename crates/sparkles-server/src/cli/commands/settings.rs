@@ -116,6 +116,9 @@ enum SettingsCmd {
     /// included, are reported and not applied, since only the server's own settings file
     /// can lock (exit status 1 when a patch fails)
     Apply {
+        /// Apply only the defaults and the entry of this dataset
+        #[arg(long)]
+        dataset: Option<String>,
         /// A settings file in the format of serve --settings
         #[arg(value_name = "FILE")]
         file: PathBuf,
@@ -465,7 +468,7 @@ mod remote {
                     diff_cmd(&c, dataset.as_deref())
                 }
             }
-            SettingsCmd::Apply { file } => apply(&c, &file),
+            SettingsCmd::Apply { file, dataset } => apply(&c, &file, dataset.as_deref()),
             SettingsCmd::Check { .. } => unreachable!("check runs offline"),
             #[cfg(any(feature = "shacl", feature = "shex"))]
             SettingsCmd::Validation { .. } => unreachable!("validation runs locally"),
@@ -796,26 +799,6 @@ mod remote {
         }
     }
 
-    /// Run `$VISUAL`, else `$EDITOR`, else `vi`, on `path`, through the shell so that the
-    /// variable may hold arguments.
-    fn run_editor(path: &Path) -> Result<()> {
-        let editor = ["VISUAL", "EDITOR"]
-            .iter()
-            .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
-            .unwrap_or_else(|| "vi".into());
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("{editor} \"$1\""))
-            .arg("sh")
-            .arg(path)
-            .status()
-            .with_context(|| format!("cannot run the editor {editor:?}"))?;
-        if !status.success() {
-            bail!("the editor {editor:?} exited with {status}; nothing was sent");
-        }
-        Ok(())
-    }
-
     fn edit(c: &Client, owner: &Owner, kind: &str) -> Result<()> {
         let dir = tempfile::Builder::new()
             .prefix("sparkles-settings-")
@@ -834,7 +817,7 @@ mod remote {
                 .context("the server sent no ETag")?;
             let original = format!("{}\n", serde_json::to_string_pretty(&runtime)?);
             std::fs::write(&file, keep.take().unwrap_or_else(|| original.clone()))?;
-            run_editor(&file)?;
+            super::run_editor(&file)?;
             let text = std::fs::read_to_string(&file)?;
             let new: J = match serde_json::from_str(&text) {
                 Ok(v @ J::Object(_)) => v,
@@ -1132,7 +1115,7 @@ mod remote {
 
     // ----------------------------------------------------------------- apply ------
 
-    fn apply(c: &Client, file: &Path) -> Result<()> {
+    fn apply(c: &Client, file: &Path, selected: Option<&str>) -> Result<()> {
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("cannot read {}", file.display()))?;
         crate::settings::Declared::parse(&text, crate::settings::Providers::Unchecked)
@@ -1184,7 +1167,15 @@ mod remote {
                 skipped.push(json!({ "dataset": name, "reason": "no such dataset on the server" }));
             }
         }
-        for name in &on_server {
+        if let Some(name) = selected
+            && !on_server.iter().any(|n| n == name)
+        {
+            bail!("no such dataset: /{name}");
+        }
+        for name in on_server
+            .iter()
+            .filter(|name| selected.is_none_or(|ds| ds == name.as_str()))
+        {
             let mut kinds = defaults.clone();
             if let Some(e) = entries.get(name) {
                 for (k, v) in entry_kinds(e) {
@@ -1279,5 +1270,112 @@ mod remote {
             );
         }
         Ok(())
+    }
+}
+
+/// Run `$VISUAL`, else `$EDITOR`, else `vi`, on `path`, through the shell so that the
+/// variable may hold arguments.
+fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    let editor = ["VISUAL", "EDITOR"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into());
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(path)
+        .status()
+        .with_context(|| format!("cannot run the editor {editor:?}"))?;
+    if !status.success() {
+        bail!("the editor {editor:?} exited with {status}; nothing was sent");
+    }
+    Ok(())
+}
+
+#[derive(Args)]
+pub(crate) struct LocalSettings {
+    #[arg(value_parser=["diff","edit"])]
+    operation: String,
+    #[arg(long)]
+    loc: std::path::PathBuf,
+    #[arg(value_parser=["compaction","describe","quota"])]
+    kind: Option<String>,
+    #[arg(long,value_parser=["json","text"])]
+    format: Option<String>,
+}
+
+impl LocalSettings {
+    pub(crate) fn run(self, opts: sparkles::store::StoreOptions) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        use serde_json::{Value, json};
+        use std::io::IsTerminal;
+        let edit = self.operation == "edit";
+        if edit {
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "config edit requires a terminal"
+            );
+            ensure!(self.kind.is_some(), "select compaction, describe or quota");
+        }
+        // Hold the database lock across editing and validation so the layer
+        // cannot be replaced between reading and saving it.
+        let ds = crate::cli::common::open_dataset(&self.loc, opts)?;
+        let settings = ds.settings();
+        let mut layers = json!({});
+        let compaction = serde_json::to_value(settings.compaction().get())?;
+        if compaction != json!({}) {
+            layers["compaction"] = compaction;
+        }
+        let describe = settings.describe().get();
+        if describe != Default::default() {
+            layers["describe"] = serde_json::to_value(describe)?;
+        }
+        let quota = serde_json::to_value(settings.quota().get())?;
+        if quota["source"] == "dataset" {
+            layers["quota"] = json!({"maxBytes":quota["maxBytes"]});
+        }
+        if edit {
+            let kind = self.kind.as_deref().unwrap();
+            let mut layer = layers.get(kind).cloned().unwrap_or_else(|| json!({}));
+            let dir = tempfile::tempdir()?;
+            let file = dir.path().join("settings.json");
+            std::fs::write(&file, serde_json::to_vec_pretty(&layer)?)?;
+            run_editor(&file)?;
+            let next: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+            ensure!(next.is_object(), "settings must be a JSON object");
+            if layer != next {
+                match kind {
+                    "compaction" => settings
+                        .compaction()
+                        .set(serde_json::from_value(next.clone())?)?,
+                    "describe" => settings
+                        .describe()
+                        .set(serde_json::from_value(next.clone())?)?,
+                    _ => {
+                        ensure!(
+                            next.as_object().unwrap().len() == 1,
+                            "expected only maxBytes"
+                        );
+                        let bytes = next["maxBytes"]
+                            .as_u64()
+                            .context("maxBytes must be an unsigned integer")?;
+                        settings.quota().set(bytes)?;
+                    }
+                }
+                layer = next;
+            }
+            layers = json!({"settings":layer});
+            crate::cli::report::envelope(&mut layers, "config edit", "ok");
+        } else if let Some(kind) = self.kind {
+            layers = layers.get(kind).cloned().unwrap_or_else(|| json!({}));
+        }
+        if self.format.as_deref() == Some("json") {
+            crate::cli::report::line(&mut std::io::stdout().lock(), &layers)
+        } else {
+            println!("{}", serde_json::to_string_pretty(&layers)?);
+            Ok(())
+        }
     }
 }

@@ -35,6 +35,22 @@ pub(super) fn line(out: &mut impl Write, value: &impl serde::Serialize) -> Resul
     Ok(())
 }
 
+pub(super) fn envelope(doc: &mut serde_json::Value, command: &str, status: &str) {
+    doc["version"] = VERSION.into();
+    doc["command"] = command.into();
+    doc["status"] = status.into();
+}
+
+pub(super) fn patch_batch(
+    target: &str,
+    receipts: &[serde_json::Value],
+    partial: bool,
+) -> Result<()> {
+    let mut doc = json!({"target": target, "receipts": receipts});
+    envelope(&mut doc, "patch", if partial { "partial" } else { "ok" });
+    line(&mut io::stdout().lock(), &doc)
+}
+
 pub(super) fn receipt(
     loc: &Path,
     branch: &str,
@@ -136,7 +152,26 @@ pub(crate) fn structured() -> bool {
     false
 }
 
+/// Emit a diagnostic without changing a command-specific exit status.
+pub(crate) fn diagnostic(code: &str, message: impl std::fmt::Display, hint: &str) {
+    if !structured() {
+        eprintln!("{message}");
+        return;
+    }
+    structured_error(code, message, hint);
+}
+
+pub(crate) fn invalid(message: impl std::fmt::Display) -> ! {
+    diagnostic("usage", message, "Check the schema and command arguments.");
+    std::process::exit(2)
+}
+
 pub(crate) fn fail(code: &str, message: impl std::fmt::Display, hint: &str, exit: i32) -> ! {
+    structured_error(code, message, hint);
+    std::process::exit(exit)
+}
+
+fn structured_error(code: &str, message: impl std::fmt::Display, hint: &str) {
     let mut error = message.to_string();
     if let Ok(token) = std::env::var("SPARKLES_TOKEN")
         && !token.is_empty()
@@ -154,7 +189,6 @@ pub(crate) fn fail(code: &str, message: impl std::fmt::Display, hint: &str, exit
         _ => json!({"code":code,"error":error,"hint":hint}),
     };
     eprintln!("{diagnostic}");
-    std::process::exit(exit)
 }
 
 pub(crate) fn usage(error: clap::Error) -> ! {

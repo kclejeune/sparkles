@@ -134,10 +134,17 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
                 },
             },
         );
-        return super::update::local_preview(&loc, &store, &sparkles::preview::catch(result)?);
+        return super::update::local_preview(
+            "patch",
+            &loc,
+            &store,
+            &sparkles::preview::catch(result)?,
+        );
     }
     let many = a.files.len() > 1;
     let mut committed = 0;
+    let batch = many && a.receipt.as_deref() == Some("json");
+    let mut receipts = Vec::new();
     for path in &a.files {
         let t0 = std::time::Instant::now();
         let o = decoded(path)
@@ -165,6 +172,9 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
             });
         let o = match o {
             Err(error) if committed > 0 => {
+                if batch {
+                    crate::cli::report::patch_batch(&loc.to_string_lossy(), &receipts, true)?;
+                }
                 return Err(error.context(crate::cli::report::Partial(format!(
                     "partial patch application after {committed} commit(s)"
                 ))));
@@ -172,7 +182,9 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
             other => other?,
         };
         committed += usize::from(o.receipt.committed);
-        if a.receipt.is_some() {
+        if batch {
+            receipts.push(serde_json::to_value(&o.receipt)?);
+        } else if a.receipt.is_some() {
             crate::cli::report::receipt(
                 &loc,
                 &store.branch_name(),
@@ -188,10 +200,13 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
             summary(&o, t0.elapsed().as_secs_f64() * 1000.0)
         );
         if many {
-            eprintln!("{}: {line}", name(path));
+            progress_note!("{}: {line}", name(path));
         } else {
-            eprintln!("{line}");
+            progress_note!("{line}");
         }
+    }
+    if batch {
+        crate::cli::report::patch_batch(&loc.to_string_lossy(), &receipts, false)?;
     }
     Ok(())
 }

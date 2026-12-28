@@ -40,6 +40,7 @@ pub mod query;
 pub mod quota;
 #[cfg(feature = "reasoning")]
 pub mod reason;
+pub mod remote_validation;
 #[cfg(feature = "auth")]
 pub mod resources;
 pub mod running;

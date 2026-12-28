@@ -37,13 +37,7 @@ fn load_reads_each_jena_syntax_in_place_and_names_a_broken_file() {
         let file = file.to_str().unwrap();
         expect(
             dir.path(),
-            &[
-                "tools",
-                "convert",
-                nt.to_str().unwrap(),
-                "--output-file",
-                file,
-            ],
+            &["tools", "convert", nt.to_str().unwrap(), "--output", file],
             0,
         );
         let db = dir.path().join(format!("db-{ext}"));

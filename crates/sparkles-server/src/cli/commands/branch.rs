@@ -1436,8 +1436,19 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
         }
     }
     if a.format == "json" {
-        println!("{}", serde_json::to_string_pretty(j)?);
-        return Ok(());
+        let mut doc = j.clone();
+        crate::cli::report::envelope(
+            &mut doc,
+            "branch merge",
+            if a.dry_run {
+                "preview"
+            } else if out.code() == 0 {
+                "ok"
+            } else {
+                "partial"
+            },
+        );
+        return crate::cli::report::line(&mut std::io::stdout().lock(), &doc);
     }
     if let Out::Refused(j) = out {
         print_gate(&j["gate"]);

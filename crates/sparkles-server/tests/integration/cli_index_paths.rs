@@ -158,11 +158,11 @@ fn read_only_index_commands_leave_missing_db_uncreated() {
     ];
     if cfg!(feature = "text") {
         routes.push(vec!["index", "text", "status", "--store", loc]);
-        routes.push(vec!["index", "text", "disable", "--store", loc]);
+        routes.push(vec!["index", "text", "disable", "--yes", "--store", loc]);
     }
     if cfg!(feature = "geo") {
         routes.push(vec!["index", "geo", "status", "--store", loc]);
-        routes.push(vec!["index", "geo", "disable", "--store", loc]);
+        routes.push(vec!["index", "geo", "disable", "--yes", "--store", loc]);
     }
     for args in routes {
         let out = expect(&args, 1);
@@ -259,7 +259,7 @@ fn text_index_commands_manage_settings_and_files() {
     assert_eq!(rebuilt["docs"], 1);
     assert!(rebuilt["epoch"].as_u64().unwrap() > before["epoch"].as_u64().unwrap());
 
-    expect(&["index", "text", "disable", "--store", &db], 0);
+    expect(&["index", "text", "disable", "--yes", "--store", &db], 0);
     assert!(!settings.exists());
     assert!(!files.exists());
     assert_eq!(status()["enabled"], false);
@@ -350,7 +350,7 @@ fn geo_index_commands_manage_settings_and_files() {
     assert_eq!(recovered["files"]["opened"], false);
     assert!(packed.is_file());
     assert_eq!(fs::read(&settings).unwrap(), saved);
-    expect(&["index", "geo", "disable", "--store", &db], 0);
+    expect(&["index", "geo", "disable", "--yes", "--store", &db], 0);
     assert!(!settings.exists());
     assert!(!files.exists());
     assert_eq!(status()["enabled"], false);

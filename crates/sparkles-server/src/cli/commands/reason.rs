@@ -77,7 +77,7 @@ pub struct OwlOptions {
     #[arg(long = "file", value_name = "FILE", conflicts_with_all = ["file", "loc"])]
     file_option: Option<PathBuf>,
     /// Ontology server for EL, DL or QL
-    #[arg(long, env = "SPARKLES_SERVER")]
+    #[arg(long)]
     server: Option<String>,
     /// Dataset on --server
     #[arg(long, requires = "server")]
@@ -173,6 +173,9 @@ fn infer_options(cmd: Command) -> Command {
     };
     cmd.mut_args(|a| {
         let id = a.get_id().as_str();
+        if matches!(id, "server" | "dataset" | "insecure-http" | "yes") {
+            return a;
+        }
         if id == "loc" {
             return a.help("Local database directory");
         }
@@ -237,6 +240,11 @@ pub fn validate(reason: &ArgMatches) -> clap::error::Result<()> {
     }
     let profile = args.get_one::<String>("profile").unwrap().as_str();
     let owl = matches!(profile, "owl-el" | "owl-dl" | "owl-ql");
+    if owl && args.get_flag("dry_run") {
+        return Err(conflict(
+            "unsupported-preview: OWL classification has no dry run",
+        ));
+    }
     if owl && !cfg!(feature = "ontology") {
         return Err(conflict("built without the `ontology` feature"));
     }

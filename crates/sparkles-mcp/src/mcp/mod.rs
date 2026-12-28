@@ -123,6 +123,10 @@ pub struct McpArgs {
     #[cfg(feature = "auth")]
     #[arg(long, value_name = "URL", conflicts_with_all = ["loc", "data"])]
     pub url: Option<String>,
+    // The public dispatcher binds --server --dataset to this exact target.
+    #[cfg(feature = "auth")]
+    #[arg(long, requires = "url", hide = true)]
+    pub bridge_dataset: Option<String>,
     /// The API token the bridge sends (instead of SPARKLES_TOKEN or the saved login)
     #[cfg(feature = "auth")]
     #[arg(long, value_name = "TOKEN", requires = "url")]
@@ -1011,7 +1015,17 @@ pub fn run_with_hooks(
                 "--model-config and --model-secret apply only with local databases (--loc); a bridged server uses its own model configuration"
             );
         }
-        return bridge::run(url, args.token.clone(), args.insecure_http);
+        if let Some(name) = &args.bridge_dataset
+            && !sparkles::catalog::valid_name(name)
+        {
+            bail!("invalid --dataset name");
+        }
+        return bridge::run(
+            url,
+            args.token.clone(),
+            args.insecure_http,
+            args.bridge_dataset,
+        );
     }
     if !(args.timeout.is_finite() && args.timeout > 0.0) {
         bail!("--timeout expects a positive number of seconds");

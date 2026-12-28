@@ -340,7 +340,12 @@ pub fn run(
         reporter.close();
     }
     if dry_run {
-        return super::update::local_preview(&loc, &store, &sparkles::preview::catch(result)?);
+        return super::update::local_preview(
+            "load",
+            &loc,
+            &store,
+            &sparkles::preview::catch(result)?,
+        );
     }
     let (input, r) = result?;
     if receipt.is_some() {
@@ -349,7 +354,7 @@ pub fn run(
     let added = if r.committed { r.commit.inserted } else { 0 };
     let after = store.snapshot().len();
     let secs = t.elapsed().as_secs_f64();
-    eprintln!(
+    progress_note!(
         "{} @ {} · loaded {added} quads from {input} input quads in {:.2}s ({:.0} quads/s); database now has {after} quads; commit {}{}",
         loc.display(),
         store.branch_name(),

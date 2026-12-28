@@ -531,6 +531,7 @@ pub async fn serve<R, W>(
     client: reqwest::Client,
     base: String,
     token: Option<String>,
+    dataset: Option<String>,
     input: R,
     output: W,
 ) -> Result<()>
@@ -539,7 +540,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (bridge, writer) = bridge_with_writer(client, base, token);
-    let ((), result) = tokio::join!(writer.run(output), drive(bridge, input));
+    let ((), result) = tokio::join!(writer.run(output), drive(bridge, input, dataset));
     result
 }
 
@@ -563,7 +564,47 @@ fn bridge_with_writer(
     (bridge, writer)
 }
 
-async fn drive(bridge: Arc<Bridge>, input: impl AsyncRead + Unpin) -> Result<()> {
+// Select a dataset for calls and prompts before forwarding any bytes. Stored
+// tools are already bound by the server and their arguments are query
+// parameters, so an exact dataset cannot be enforced for those tools here.
+fn bind_dataset(msg: &mut Value, dataset: &str) -> bool {
+    match msg["method"].as_str() {
+        Some("tools/call" | "prompts/get") => {
+            if msg
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .is_none_or(|name| name.contains("__") || name == "list_datasets")
+            {
+                return false;
+            }
+            let args = &mut msg["params"]["arguments"];
+            if args.is_null() {
+                *args = json!({});
+            }
+            let Some(args) = args.as_object_mut() else {
+                return false;
+            };
+            args.entry("dataset")
+                .or_insert_with(|| dataset.into())
+                .as_str()
+                == Some(dataset)
+        }
+        Some("resources/read" | "resources/subscribe" | "resources/unsubscribe") => msg
+            .pointer("/params/uri")
+            .and_then(Value::as_str)
+            .and_then(|uri| uri.strip_prefix("sparkles://"))
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(name, _)| name == dataset),
+        Some("resources/list") => false,
+        _ => true,
+    }
+}
+
+async fn drive(
+    bridge: Arc<Bridge>,
+    input: impl AsyncRead + Unpin,
+    dataset: Option<String>,
+) -> Result<()> {
     let mut input = BufReader::new(input);
     let mut frame = InputFrame::default();
     let mut ordinary = JoinSet::new();
@@ -609,11 +650,19 @@ async fn drive(bridge: Arc<Bridge>, input: impl AsyncRead + Unpin) -> Result<()>
         if raw.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(msg) = serde_json::from_slice::<Value>(&raw) else {
+        let Ok(mut msg) = serde_json::from_slice::<Value>(&raw) else {
             tracing::warn!(target: "sparkles::mcp::bridge", "discarding invalid JSON from MCP stdin");
             continue;
         };
+        let outside = dataset
+            .as_deref()
+            .is_some_and(|name| !bind_dataset(&mut msg, name));
         let method = msg["method"].as_str().unwrap_or_default();
+        let raw = if dataset.is_some() && matches!(method, "tools/call" | "prompts/get") {
+            serde_json::to_vec(&msg)?
+        } else {
+            raw
+        };
         let id = msg
             .get("id")
             .filter(|_| msg.get("method").is_some())
@@ -657,12 +706,16 @@ async fn drive(bridge: Arc<Bridge>, input: impl AsyncRead + Unpin) -> Result<()>
             _ if msg.get("id").is_some_and(|id| is_reply(&msg, id)) => (&mut peer_replies, 1),
             _ => (&mut ordinary, DEFAULT_MAX_CONCURRENT),
         };
-        if tasks.len() >= limit {
+        if outside || tasks.len() >= limit {
             if let (Some(id), Some(key)) = (&id, key) {
                 let bytes = match encode_error(
                     id,
                     -32000,
-                    "MCP bridge has no free request slots",
+                    if outside {
+                        "MCP request is outside the selected dataset"
+                    } else {
+                        "MCP bridge has no free request slots"
+                    },
                     "not_started",
                 ) {
                     Ok(bytes) => bytes,
@@ -761,7 +814,12 @@ async fn drive(bridge: Arc<Bridge>, input: impl AsyncRead + Unpin) -> Result<()>
 }
 
 /// `sparkles mcp --url URL`.
-pub fn run(url: &str, token: Option<String>, insecure: bool) -> Result<()> {
+pub fn run(
+    url: &str,
+    token: Option<String>,
+    insecure: bool,
+    dataset: Option<String>,
+) -> Result<()> {
     let remote = crate::remote::Remote::open(Some(url), insecure)?;
     let token = token.filter(|t| !t.is_empty()).or(remote.token);
     let client = reqwest::Client::builder()
@@ -777,6 +835,7 @@ pub fn run(url: &str, token: Option<String>, insecure: bool) -> Result<()> {
         client,
         remote.base,
         token,
+        dataset,
         tokio::io::stdin(),
         tokio::io::stdout(),
     ));

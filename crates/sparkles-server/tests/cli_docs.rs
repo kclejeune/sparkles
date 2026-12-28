@@ -244,10 +244,10 @@ fn help_and_unknown_option_exit_codes() {
     // `backup` itself opens a database, and lists them
     let backup = out(&run(&["backup", "--help"]));
     assert!(backup.contains("Store and engine options"), "{backup}");
-    // a hidden flag still parses where it is ignored
+    // An engine flag is rejected where the command cannot use it.
     assert_eq!(
         run(&["tools", "openapi", "--cache-mb", "64"]).status.code(),
-        Some(0)
+        Some(2)
     );
     assert!(out(&run(&["query", "--help"])).contains("--outbound-block-private"));
 }

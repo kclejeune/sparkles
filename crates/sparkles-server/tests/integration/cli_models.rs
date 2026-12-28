@@ -186,9 +186,9 @@ fn pull_list_verify_rm() {
     assert_eq!(v[0]["ok"], false);
     assert!(v[0]["error"].as_str().unwrap().contains("config.json"));
 
-    ok(&models(&dir, &url, &["rm", &reference]));
+    ok(&models(&dir, &url, &["rm", "--yes", &reference]));
     assert!(!snap.exists());
-    let o = models(&dir, &url, &["rm", &reference]);
+    let o = models(&dir, &url, &["rm", "--yes", &reference]);
     assert!(!o.status.success(), "removing a missing snapshot fails");
     let out = ok(&models(&dir, &url, &["list", "--format", "json"]));
     assert_eq!(out.trim(), "[]");

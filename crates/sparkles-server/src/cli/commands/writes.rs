@@ -254,7 +254,7 @@ mod remote {
                 } else {
                     "unchanged head"
                 };
-                eprintln!(
+                progress_note!(
                     "{target} · loaded{count}{inputs} · {current:?} · {kind} {}:{}",
                     r.dataset_id.as_deref().unwrap(),
                     r.commit_seq.unwrap()
@@ -289,7 +289,7 @@ mod remote {
             } else {
                 Load::Rdf(single(&sources[0], stage)?)
             };
-            self.report_preview(self.send(request, &opts.dry_run()))
+            self.report_preview("load", self.send(request, &opts.dry_run()))
         }
 
         pub fn preview_patch(
@@ -312,11 +312,15 @@ mod remote {
                     } => result,
                 }
             })?;
-            self.report_preview(result)
+            self.report_preview("patch", result)
         }
 
         /// Print a preview as `load --loc --dry-run` does, and fail for a refused one.
-        fn report_preview(&self, result: sparkles_client::Result<Receipt>) -> Result<()> {
+        fn report_preview(
+            &self,
+            command: &str,
+            result: sparkles_client::Result<Receipt>,
+        ) -> Result<()> {
             let (mut doc, refused) = match result {
                 Ok(r) => (r.body, false),
                 Err(sparkles_client::Error::Status(status)) if status.body["dryRun"] == true => {
@@ -328,7 +332,7 @@ mod remote {
                 }
             };
             let outcome = doc["outcome"].as_str().unwrap_or_default().to_owned();
-            doc["version"] = report::VERSION.into();
+            report::envelope(&mut doc, command, "preview");
             println!("{doc}");
             ensure!(!refused, "preview outcome: {outcome}");
             Ok(())
@@ -341,6 +345,8 @@ mod remote {
             input: &InputOptions,
         ) -> Result<()> {
             let mut committed = 0;
+            let batch = paths.len() > 1 && self.report.as_deref() == Some("json");
+            let mut receipts = Vec::new();
             let mut previous = None;
             // Keep one listener registered between requests, including while
             // the next input is waiting for its first bytes or being decoded.
@@ -363,7 +369,11 @@ mod remote {
                         check_after(&r, last)?;
                     }
                     committed += usize::from(r.committed == Some(true));
-                    self.receipt("patch", &r)?;
+                    if batch {
+                        receipts.push(r.body.clone());
+                    } else {
+                        self.receipt("patch", &r)?;
+                    }
                     let outcome = if r.body["aborted"] == true {
                         "aborted · head"
                     } else if r.committed == Some(true) {
@@ -376,7 +386,7 @@ mod remote {
                     } else {
                         String::new()
                     };
-                    eprintln!(
+                    progress_note!(
                         "{prefix}{} · inserted {} · deleted {} · {outcome} {}",
                         self.target,
                         r.body["inserted"],
@@ -388,12 +398,18 @@ mod remote {
                 })();
                 if let Err(e) = result {
                     if committed > 0 {
+                        if batch {
+                            report::patch_batch(&self.target, &receipts, true)?;
+                        }
                         return Err(e.context(report::Partial(format!(
                             "partial patch application after {committed} commit(s)"
                         ))));
                     }
                     return Err(e);
                 }
+            }
+            if batch {
+                report::patch_batch(&self.target, &receipts, false)?;
             }
             Ok(())
         }

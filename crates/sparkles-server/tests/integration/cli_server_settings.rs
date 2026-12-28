@@ -549,7 +549,14 @@ fn global_settings_and_secrets_commands() {
     );
     // reset --global says which value applies now
     let o = run(
-        &["config", "reset", "--scope", "server", "models.roles.draft"],
+        &[
+            "config",
+            "reset",
+            "--yes",
+            "--scope",
+            "server",
+            "models.roles.draft",
+        ],
         "",
     )
     .ok();
@@ -564,6 +571,7 @@ fn global_settings_and_secrets_commands() {
         &[
             "config",
             "reset",
+            "--yes",
             "--scope",
             "server",
             "models.providers.gw.budget.tokensPerDay",
@@ -641,7 +649,7 @@ fn global_settings_and_secrets_commands() {
     assert!(o.stderr.contains("no value"), "{}", o.stderr);
     let o = run(&["server", "secrets", "set", ".bad"], "x\n");
     assert_eq!(o.code, Some(1));
-    let o = run(&["server", "secrets", "unset", "gw"], "").ok();
+    let o = run(&["server", "secrets", "unset", "--yes", "gw"], "").ok();
     assert!(
         o.stdout.contains("the declared source applies; used by gw"),
         "{}",

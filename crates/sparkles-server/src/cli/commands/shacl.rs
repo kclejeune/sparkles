@@ -52,7 +52,10 @@ pub enum ShaclCmd {
 }
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["loc", "data", "server"])))]
 pub struct ShaclValidateArgs {
+    #[command(flatten)]
+    pub remote: super::remote_validation::RemoteValidation,
     /// Database directory
     #[arg(long)]
     pub loc: Option<PathBuf>,
@@ -96,6 +99,7 @@ pub fn run(cmd_args: ShaclCommandArgs, opts: StoreOptions) -> Result<()> {
         None => args,
     };
     let ShaclValidateArgs {
+        remote,
         loc,
         data,
         shapes,
@@ -108,7 +112,20 @@ pub fn run(cmd_args: ShaclCommandArgs, opts: StoreOptions) -> Result<()> {
     let timeout = validation_timeout(timeout);
     let fmt = shacl::ReportFormat::from_name(&format)
         .with_context(|| format!("unknown report format '{format}'"))?;
-    let shapes = read_shapes(&shapes.context("--shapes is required")?)?;
+    let path = shapes.context("--shapes is required")?;
+    if remote.server.is_some() {
+        let (text, syntax, _) = read_shapes_text(&path)?;
+        return remote.validate(
+            "shacl",
+            syntax.media_type(),
+            text,
+            &graph,
+            no_inferences,
+            timeout.map(|t| t.as_secs_f64()),
+            vec![],
+        );
+    }
+    let shapes = read_shapes(&path)?;
     let store = open_or_load(loc, &data, opts)?;
     let graph = validation_common::GraphParam::parse(&graph)?;
     let snap = store.snapshot();

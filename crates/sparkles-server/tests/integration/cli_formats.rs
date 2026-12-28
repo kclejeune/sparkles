@@ -170,6 +170,7 @@ fn every_fixture_opens_answers_writes_and_restores() {
             &[
                 "dataset",
                 "migrate",
+                "--yes",
                 "--data-dir",
                 data_s,
                 "--check",
@@ -284,7 +285,7 @@ fn every_fixture_opens_answers_writes_and_restores() {
         let plan: J = serde_json::from_str(&ok(
             h,
             &[
-                "dataset", "migrate", "--store", db, "--check", "--format", "json",
+                "dataset", "migrate", "--yes", "--store", db, "--check", "--format", "json",
             ],
         ))
         .unwrap();
@@ -318,6 +319,7 @@ fn every_pre_release_fixture_is_refused_by_the_cli() {
             &[
                 "dataset",
                 "migrate",
+                "--yes",
                 "--data-dir",
                 data.to_str().unwrap(),
                 "--check",
@@ -360,6 +362,7 @@ fn a_newer_index_format_is_refused_by_name() {
         &[
             "dataset",
             "migrate",
+            "--yes",
             "--data-dir",
             data.to_str().unwrap(),
             "--check",
@@ -411,6 +414,7 @@ fn migrate_check_reports_an_interrupted_run_and_changes_nothing() {
         &[
             "dataset",
             "migrate",
+            "--yes",
             "--data-dir",
             data.to_str().unwrap(),
             "--check",
@@ -430,6 +434,7 @@ fn migrate_check_reports_an_interrupted_run_and_changes_nothing() {
         &[
             "dataset",
             "migrate",
+            "--yes",
             "--data-dir",
             data.to_str().unwrap(),
             "--check",
@@ -449,6 +454,7 @@ fn migrate_check_reports_an_interrupted_run_and_changes_nothing() {
         &[
             "dataset",
             "migrate",
+            "--yes",
             "--data-dir",
             data.to_str().unwrap(),
             "--format",
@@ -563,6 +569,7 @@ fn newer_shapes_refuse_only_their_dataset() {
         &[
             "dataset",
             "migrate",
+            "--yes",
             "--data-dir",
             d,
             "--check",
@@ -616,6 +623,7 @@ fn algo_catalog_cli_inventory_and_future_plan() {
     let args = [
         "dataset",
         "migrate",
+        "--yes",
         "--store",
         db.to_str().unwrap(),
         "--check",

@@ -434,6 +434,27 @@ fn discovery_matches_installed_help_aliases_and_completions() {
     assert_eq!(inventory["exitCodes"]["partial"], 4);
     let commands = inventory["commands"].as_array().unwrap();
     let lookup = |path: &[&str]| commands.iter().find(|item| item["path"] == json!(path));
+    assert_eq!(
+        lookup(&["graph", "reason", "explain"]).unwrap()["experimental"],
+        true
+    );
+    assert_eq!(
+        lookup(&["tools", "convert"]).unwrap()["experimental"],
+        false
+    );
+    for item in commands {
+        assert!(
+            !item["flags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|flag| matches!(
+                    flag.as_str(),
+                    Some("json" | "loc" | "data" | "out" | "results" | "bridge-dataset")
+                )),
+            "{item}"
+        );
+    }
     for name in ["convert", "compare"] {
         assert_eq!(lookup(&["tools", name]).unwrap()["aliases"], json!([]));
     }
@@ -656,7 +677,7 @@ fn local_administration_and_legacy_backup_round_trip() {
         256 << 20
     );
     assert_eq!(
-        local(&["config", "reset", "quota"], &[])["source"],
+        local(&["config", "reset", "--yes", "quota"], &[])["source"],
         "default"
     );
     assert_eq!(
@@ -667,7 +688,7 @@ fn local_administration_and_legacy_backup_round_trip() {
         "off"
     );
     assert_eq!(
-        local(&["config", "reset", "compaction"], &[])["own"],
+        local(&["config", "reset", "--yes", "compaction"], &[])["own"],
         json!({})
     );
     assert_eq!(local(&["dataset", "verify"], &["--quick"])["status"], "ok");
@@ -985,6 +1006,342 @@ fn live_json_lines_separate_terminal_errors_and_partial_results() {
                 }
             );
             assert_eq!(records[0]["data"]["commit"], 1);
+        }
+    }
+}
+
+#[test]
+fn preview_rejects_persistent_settings_before_open() {
+    let temp = tempfile::tempdir().unwrap();
+    for cmd in ["load", "patch"] {
+        let out = run(
+            temp.path(),
+            None,
+            &[
+                cmd,
+                "--store",
+                "missing",
+                "--dry-run",
+                "--commit-digests",
+                "--format",
+                "json",
+                "missing.nt",
+            ],
+        );
+        assert!(expect(&out, 2).contains("persistent setting"));
+        assert!(!temp.path().join("missing").exists());
+    }
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn owl_preview_never_publishes_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("in.ofn"),
+        "Ontology( Declaration(Class(<urn:A>)) )",
+    )
+    .unwrap();
+    for existing in [false, true] {
+        let path = dir.join("result.ofn");
+        if existing {
+            fs::write(&path, "keep").unwrap();
+        }
+        let out = run(
+            dir,
+            None,
+            &[
+                "graph",
+                "reason",
+                "run",
+                "--profile",
+                "owl-el",
+                "--file",
+                "in.ofn",
+                "--output",
+                "result.ofn",
+                "--dry-run",
+                "--yes",
+            ],
+        );
+        assert!(expect(&out, 2).contains("unsupported-preview"));
+        assert_eq!(
+            fs::read_to_string(path).ok().as_deref(),
+            existing.then_some("keep")
+        );
+    }
+}
+
+#[test]
+fn invalid_catalog_query_leaves_directory_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let out = run(
+        dir,
+        None,
+        &[
+            "query",
+            "--data-dir",
+            ".",
+            "--dataset",
+            "books",
+            "--invalid",
+        ],
+    );
+    assert!(expect(&out, 2).contains("--invalid"));
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+}
+
+#[test]
+fn preview_batch_merge_and_partial_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("a.nt"), "<urn:a> <urn:p> <urn:b> .\n").unwrap();
+    fs::write(dir.join("one.rdfp"), "A <urn:c> <urn:p> <urn:b> .\n").unwrap();
+    fs::write(dir.join("two.rdfp"), "A <urn:d> <urn:p> <urn:b> .\n").unwrap();
+    fs::write(dir.join("bad.rdfp"), "bad\n").unwrap();
+    let check = |args: &[&str], command: &str, status: &str, code: i32| {
+        let out = run(
+            dir,
+            None,
+            &[args, &["--store", "db", "--format", "json"]].concat(),
+        );
+        expect(&out, code);
+        let v = doc(&out);
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["status"], status);
+        assert_eq!(v["command"], command);
+        if code == 0 {
+            assert!(out.stderr.is_empty(), "{out:?}");
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+                status
+            );
+        }
+    };
+    check(&["load", "--create", "a.nt"], "load", "ok", 0);
+    check(&["load", "--dry-run", "a.nt"], "load", "preview", 0);
+    check(&["patch", "--dry-run", "one.rdfp"], "patch", "preview", 0);
+    check(&["patch", "one.rdfp", "bad.rdfp"], "patch", "partial", 4);
+    check(&["patch", "one.rdfp", "two.rdfp"], "patch", "ok", 0);
+    ok(dir, &["branch", "create", "topic", "--store", "db"]);
+    check(
+        &["branch", "merge", "topic", "--dry-run"],
+        "branch merge",
+        "preview",
+        0,
+    );
+    check(&["branch", "merge", "topic"], "branch merge", "ok", 0);
+}
+
+#[test]
+fn stdout_and_conversion_formats_are_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("a.ttl"), "<urn:a> <urn:p> <urn:b> .\n").unwrap();
+    ok(dir, &["load", "--store", "db", "--create", "a.ttl"]);
+    let out = ok(dir, &["dump", "--store", "db", "--output", "-"]);
+    assert!(!out.stdout.is_empty());
+    for (syntax, text) in [
+        ("ttl", "<urn:a> <urn:p> <urn:b> .\n"),
+        ("csv", "a,b\n1,2\n"),
+        ("tsv", "a\tb\n1\t2\n"),
+    ] {
+        fs::write(dir.join("source"), text).unwrap();
+        let out = ok(
+            dir,
+            &[
+                "tools",
+                "convert",
+                "source",
+                "--input-format",
+                syntax,
+                "--output-format",
+                "nt",
+                "--output",
+                "data.nt",
+            ],
+        );
+        assert!(out.stdout.is_empty());
+        assert!(!fs::read(dir.join("data.nt")).unwrap().is_empty());
+    }
+    let quads = ok(
+        dir,
+        &[
+            "tools",
+            "convert",
+            "--input",
+            "source",
+            "--input-format",
+            "tsv",
+            "--output-format",
+            "nq",
+            "--graph",
+            "urn:g",
+            "--output",
+            "-",
+        ],
+    );
+    assert!(String::from_utf8_lossy(&quads.stdout).contains("<urn:g>"));
+    assert!(!dir.join("-").exists());
+}
+
+#[cfg(all(
+    feature = "auth",
+    feature = "shacl",
+    feature = "shex",
+    feature = "reasoning"
+))]
+#[test]
+fn remote_validation_explanation_and_dataset_routes() {
+    use super::cli_update_support::HttpProbe;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("shapes.ttl"), "").unwrap();
+    fs::write(dir.join("s.shex"), "<urn:S> {}").unwrap();
+    expect(
+        &run(
+            dir,
+            None,
+            &["graph", "validate", "shacl", "--shapes", "shapes.ttl"],
+        ),
+        2,
+    );
+    for (args, path) in [
+        (
+            &["graph", "validate", "shacl", "--shapes", "shapes.ttl"][..],
+            "POST /api/v1/datasets/books/validation/shacl",
+        ),
+        (
+            &[
+                "graph", "validate", "shex", "--schema", "s.shex", "--node", "<urn:x>", "--shape",
+                "<urn:S>",
+            ],
+            "POST /api/v1/datasets/books/validation/shex",
+        ),
+        (
+            &[
+                "graph",
+                "reason",
+                "explain",
+                "--why",
+                "<urn:a> <urn:p> <urn:b>",
+            ],
+            "POST /api/v1/datasets/books/reasoning/explain",
+        ),
+        (&["dataset", "stats"], "GET /api/v1/datasets/books/stats"),
+        (
+            &["index", "text", "status"],
+            "GET /api/v1/datasets/books/indexes/text",
+        ),
+        (
+            &["branch", "snapshot", "list"],
+            "GET /api/v1/datasets/books/snapshots",
+        ),
+        (&["graph", "schema"], "GET /api/v1/datasets/books/schema"),
+        (
+            &["dataset", "delete", "--yes"],
+            "DELETE /api/v1/datasets/books",
+        ),
+    ] {
+        let server = HttpProbe::new(Some(("200 OK", r#"{"conforms":true,"entailed":true}"#)));
+        ok(
+            dir,
+            &[
+                args,
+                &[
+                    "--server",
+                    &server.url,
+                    "--dataset",
+                    "books",
+                    "--format",
+                    "json",
+                ],
+            ]
+            .concat(),
+        );
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].line.starts_with(path), "{requests:?}");
+    }
+}
+
+#[cfg(all(feature = "ontology", feature = "shex", feature = "shacl"))]
+#[test]
+fn offline_variants_ignore_remote_environment_and_errors_are_structured() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("in.ofn"),
+        "Ontology( Declaration(Class(<urn:A>)) )",
+    )
+    .unwrap();
+    fs::write(dir.join("server.toml"), r#"{"version":1}"#).unwrap();
+    fs::write(dir.join("shapes.ttl"), "").unwrap();
+    fs::write(dir.join("s.shex"), "<urn:S> {}").unwrap();
+    for args in [
+        &["config", "check", "--config", "server.toml"][..],
+        &["graph", "ontology", "check", "in.ofn"],
+        &["graph", "ontology", "check", "--format", "json", "in.ofn"],
+        &[
+            "graph",
+            "reason",
+            "run",
+            "--profile",
+            "owl-el",
+            "--file",
+            "in.ofn",
+        ],
+        &[
+            "graph",
+            "validate",
+            "shacl",
+            "--parse-only",
+            "--file",
+            "shapes.ttl",
+        ],
+        &[
+            "graph",
+            "validate",
+            "shex",
+            "--parse-only",
+            "--file",
+            "s.shex",
+        ],
+    ] {
+        let out = Command::new(BIN)
+            .current_dir(dir)
+            .env("SPARKLES_SERVER", "http://127.0.0.1:1")
+            .env("SPARKLES_DATASET", "books")
+            .args(args)
+            .output()
+            .unwrap();
+        expect(&out, 0);
+    }
+    fs::write(dir.join("bad.shex"), "<urn:S> {").unwrap();
+    for args in [
+        &[
+            "graph", "validate", "shex", "--store", "db", "--schema", "bad.shex", "--node",
+            "<urn:x>",
+        ][..],
+        &[
+            "graph",
+            "reason",
+            "explain",
+            "--store",
+            "db",
+            "--why",
+            "x",
+            "--max-trees",
+            "0",
+        ],
+    ] {
+        let out = run(dir, None, &[args, &["--format", "json"]].concat());
+        let error: Value = serde_json::from_str(expect(&out, 2)).unwrap();
+        for key in ["code", "error", "hint"] {
+            assert!(error[key].is_string());
         }
     }
 }

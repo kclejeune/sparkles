@@ -152,6 +152,7 @@ impl Plan {
 }
 
 pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
+    a.out = a.out.filter(|p| p.as_os_str() != "-");
     if a.loc.is_none() {
         a.dataset = Some(crate::cli::common::remote_dataset(
             "dump",

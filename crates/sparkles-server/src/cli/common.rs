@@ -28,12 +28,12 @@ pub(crate) fn report_index_overrides(
     if let (Some(requested), Some(saved)) = (vocab_codec, saved.vocab_codec)
         && requested != saved
     {
-        eprintln!(
+        progress_note!(
             "dataset index settings choose vocabulary codec {saved}. The --vocab-codec {requested} flag supplies the default"
         );
     }
     if no_patterns && saved.patterns == Some(true) {
-        eprintln!(
+        progress_note!(
             "dataset index settings enable predicate patterns. The --no-patterns flag supplies the default"
         );
     }
@@ -248,7 +248,7 @@ pub(crate) fn open_local_write(
     let store = open(opts)?;
     if no_validate {
         if store.guard_required() {
-            eprintln!("warning: --no-validate: write-time validation is skipped");
+            progress_note!("warning: --no-validate: write-time validation is skipped");
         }
         return Ok(store);
     }
@@ -284,13 +284,11 @@ pub(crate) fn no_remote<T>(_: &str, _: bool) -> Result<T> {
 }
 
 /// Percent-encode a single path segment or query value for remote CLI endpoints.
-#[cfg(any(feature = "auth", feature = "ontology"))]
 pub(crate) fn percent_encode(v: &str) -> String {
     percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
 /// Encode `(key, value)` query pairs using `NON_ALPHANUMERIC` percent-encoding.
-#[cfg(feature = "ontology")]
 pub(crate) fn encode_query_pairs(query: &[(String, String)]) -> String {
     query
         .iter()
@@ -553,8 +551,9 @@ pub(crate) fn validation_timeout(seconds: Option<f64>) -> Option<Duration> {
         {
             return duration;
         }
-        eprintln!("error: --timeout must be a finite, representable number of nonnegative seconds");
-        std::process::exit(2)
+        crate::cli::report::invalid(format_args!(
+            "error: --timeout must be a finite, representable number of nonnegative seconds"
+        ))
     })
 }
 

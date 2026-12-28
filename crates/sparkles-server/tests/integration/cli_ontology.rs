@@ -1165,7 +1165,14 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
         serde_json::json!(["http://example.org/irl#K", "http://example.org/irl#S"]),
         "{j}"
     );
-    assert!(err(&o).contains("incomplete answer"), "{}", err(&o));
+    let diagnostic: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
+    assert!(
+        diagnostic["error"]
+            .as_str()
+            .unwrap()
+            .contains("incomplete answer"),
+        "{diagnostic}"
+    );
     let o = sparkles(
         dir,
         &[
@@ -2115,7 +2122,7 @@ fn ontology_writers_remote_server_stdout_formats() {
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
-                "--input",
+                "--data-dir",
                 "data",
             ])
             .env_remove("SPARKLES_AUTH_CONFIG")
@@ -3036,7 +3043,7 @@ fn entities_entity_and_inferences_over_remote_server() {
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
-                "--input",
+                "--data-dir",
                 "data",
             ])
             .env_remove("SPARKLES_AUTH_CONFIG")

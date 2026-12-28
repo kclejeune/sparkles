@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
 };
 
-type Args = Vec<OsString>;
+pub(super) type Args = Vec<OsString>;
 
 fn option(args: &[OsString], flag: &str) -> Option<usize> {
     args.iter()
@@ -17,7 +17,7 @@ fn option(args: &[OsString], flag: &str) -> Option<usize> {
         .position(|word| word == flag)
 }
 
-fn take(args: &mut Args, flag: &str) -> Result<Option<OsString>> {
+pub(super) fn take(args: &mut Args, flag: &str) -> Result<Option<OsString>> {
     let Some(i) = option(args, flag) else {
         return Ok(None);
     };
@@ -32,7 +32,7 @@ fn take(args: &mut Args, flag: &str) -> Result<Option<OsString>> {
     Ok(Some(value))
 }
 
-fn switch(args: &mut Args, flag: &str) -> bool {
+pub(super) fn switch(args: &mut Args, flag: &str) -> bool {
     if let Some(i) = option(args, flag) {
         args.remove(i);
         true
@@ -41,12 +41,49 @@ fn switch(args: &mut Args, flag: &str) -> bool {
     }
 }
 
+struct CatalogTarget {
+    dir: PathBuf,
+    name: String,
+    acquire: bool,
+}
+
+// Skip option values when deciding whether an ontology file was supplied
+// positionally or a later step of a chain has begun.
+fn positional_indices<'a>(
+    cmd: &'a Command,
+    args: &'a [OsString],
+) -> impl Iterator<Item = usize> + 'a {
+    let mut skip = false;
+    args.iter().enumerate().filter_map(move |(index, value)| {
+        if std::mem::take(&mut skip) {
+            return None;
+        }
+        let Some(text) = value.to_str() else {
+            return Some(index);
+        };
+        if !text.starts_with('-') || text == "-" {
+            return Some(index);
+        }
+        skip = cmd.get_arguments().any(|arg| {
+            arg.get_action().takes_values()
+                && (arg
+                    .get_long()
+                    .is_some_and(|name| text.strip_prefix("--") == Some(name))
+                    || arg.get_short().is_some_and(|short| {
+                        text.strip_prefix('-') == Some(short.encode_utf8(&mut [0; 4]))
+                    }))
+        });
+        None
+    })
+}
+
 fn resolve(
+    cmd: &Command,
     path: &str,
     catalog_target: bool,
     handler: &mut &'static str,
     args: &mut Args,
-) -> Result<Option<sparkles::Catalog>> {
+) -> Result<Option<CatalogTarget>> {
     let mut catalog = None;
     let has = |k| option(args, k).is_some();
     let endpoint = has("--endpoint");
@@ -54,7 +91,17 @@ fn resolve(
     let input = has("--input");
     let dir = has("--data-dir");
     let offline = has("--offline");
-    let local = store || dir || input || offline || endpoint;
+    let local = store || dir || input && path != "dataset archive import" || offline || endpoint;
+    if (super::native::supports(path) || path.starts_with("graph reason "))
+        && local
+        && (has("--server") || has("--dataset") && !dir)
+    {
+        return Err(clap::Error::raw(
+            ErrorKind::ArgumentConflict,
+            "--store or --input conflicts with --server and --dataset",
+        )
+        .into());
+    }
     let everyday = matches!(
         path,
         "load" | "query" | "update" | "patch" | "dump" | "log" | "diff"
@@ -87,38 +134,64 @@ fn resolve(
             ),
         ));
     }
-    if dir && (everyday || catalog_target) {
+    if dir && (everyday || catalog_target || path == "config diff") {
         ensure!(
             !store && !has("--server"),
             "--data-dir conflicts with --store and --server"
         );
         let dir = PathBuf::from(take(args, "--data-dir")?.unwrap());
         let name = take(args, "--dataset")?.context("--data-dir needs --dataset NAME")?;
-        let name = name.to_str().context("invalid --dataset")?;
-        ensure!(dir.is_dir(), "no such catalog {}", dir.display());
-        if path != "log" && option(args, "--dry-run").is_none() {
-            let (guard, _) = sparkles::Catalog::open_deferred(&dir, Default::default())?;
-            catalog = Some(guard);
-        }
-        let db = sparkles::Catalog::inspect(dir)?
-            .into_iter()
-            .find(|d| d.name == name)
-            .and_then(|d| d.path)
-            .context("no such persistent dataset")?;
-        args.extend(["--store".into(), db.into_os_string()]);
+        catalog = Some(CatalogTarget {
+            dir,
+            name: name
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid --dataset"))?,
+            acquire: path != "log" && option(args, "--dry-run").is_none(),
+        });
+        // Validate the complete typed invocation with a placeholder. Recover the
+        // catalog and look up its current path only after validation succeeds.
+        args.extend(["--store".into(), ".".into()]);
     }
+    let file_mode = (path.starts_with("graph ontology ")
+        || matches!(
+            path,
+            "graph reason run" | "graph reason classify" | "graph reason dl-query"
+        ))
+        && (option(args, "--file").is_some()
+            || matches!(
+                path,
+                "graph ontology check" | "graph reason run" | "graph reason classify"
+            ) && positional_indices(cmd, args).next().is_some());
     let remote = !local
+        && !file_mode
+        && option(args, "--parse-only").is_none()
+        && option(args, "--effective").is_none()
+        && option(args, "--scope").is_none()
+        && super::routes::REMOTE_DATASET.contains(&path)
         && (option(args, "--server").is_some() || std::env::var_os("SPARKLES_SERVER").is_some());
     if remote
-        && (everyday
-            || path.starts_with("graph ")
-            || path.starts_with("branch ")
-            || path.starts_with("config "))
         && option(args, "--dataset").is_none()
-        && option(args, "--scope").is_none()
         && let Some(dataset) = std::env::var_os("SPARKLES_DATASET")
     {
         args.extend(["--dataset".into(), dataset]);
+    }
+    if remote
+        && (path.starts_with("graph validate ")
+            || path.starts_with("graph reason ")
+            || path.starts_with("graph ontology "))
+        && option(args, "--server").is_none()
+        && let Some(server) = std::env::var_os("SPARKLES_SERVER")
+    {
+        args.extend(["--server".into(), server]);
+    }
+    if super::native::supports(path) && (option(args, "--server").is_some() || remote) {
+        if option(args, "--server").is_none()
+            && let Some(server) = std::env::var_os("SPARKLES_SERVER")
+        {
+            args.extend(["--server".into(), server]);
+        }
+        *handler = "native";
+        return Ok(catalog);
     }
     if endpoint {
         ensure!(
@@ -131,7 +204,45 @@ fn resolve(
             "rupdate"
         };
     }
+    if matches!(path, "tools compare" | "tools convert") && input {
+        while let Some(i) = option(args, "--input") {
+            ensure!(
+                args.get(i + 1)
+                    .is_some_and(|v| !v.as_encoded_bytes().starts_with(b"--")),
+                "missing value after --input"
+            );
+            args.remove(i);
+        }
+    }
     match path {
+        "ai mcp" if remote => {
+            let url = take(args, "--server")?
+                .or_else(|| std::env::var_os("SPARKLES_SERVER"))
+                .context("missing --server")?;
+            if let Some(dataset) = take(args, "--dataset")? {
+                args.extend(["--bridge-dataset".into(), dataset]);
+            }
+            args.extend(["--url".into(), url]);
+        }
+        "tools map draft" if input => {
+            let source = take(args, "--input")?.unwrap();
+            args.extend(["--connection".into(), source]);
+        }
+        "graph reason run"
+        | "graph reason classify"
+        | "graph reason dl-query"
+        | "graph ontology parse"
+        | "graph ontology module"
+        | "graph ontology guards"
+            if input =>
+        {
+            let file = take(args, "--input")?.unwrap();
+            args.extend(["--file".into(), file]);
+        }
+        "graph ontology check" if input => {
+            let file = take(args, "--input")?.unwrap();
+            args.insert(0, file);
+        }
         "dump" if option(args, "--output-dir").is_some() => {
             *handler = "backup";
             if let Some(format) = take(args, "--format")? {
@@ -140,10 +251,60 @@ fn resolve(
             let dir = take(args, "--output-dir")?.unwrap();
             args.extend(["--out".into(), dir]);
         }
-        "tools convert" if option(args, "--input-format").is_some() => {
-            let format = take(args, "--input-format")?.unwrap();
+        "tools convert"
+            if [
+                "--mapping-kind",
+                "--source",
+                "--connection",
+                "--max-json-mb",
+                "--csvw-mode",
+                "--csvw-check",
+                "--csvw-errors",
+                "--lookup",
+                "--graph",
+            ]
+            .iter()
+            .any(|v| option(args, v).is_some()) =>
+        {
+            let format = take(args, "--input-format")?
+                .context("table mapping requires --input-format csv or tsv")?;
             ensure!(format == "csv" || format == "tsv", "expected csv or tsv");
+            args.extend(["--input-format".into(), format]);
+            if let Some(output) = take(args, "--output-format")? {
+                args.extend(["--format".into(), output]);
+            }
             *handler = "csv convert";
+        }
+        "graph reason explain"
+        | "graph reason status"
+        | "graph reason clear"
+        | "graph reason diagnostics"
+        | "graph reason diff"
+            if remote =>
+        {
+            *handler = "infer";
+            match path {
+                "graph reason explain"
+                    if option(args, "--why").is_none() && option(args, "--why-not").is_none() =>
+                {
+                    return Err(clap::Error::raw(
+                        ErrorKind::MissingRequiredArgument,
+                        "expected --why or --why-not",
+                    )
+                    .into());
+                }
+                "graph reason status" => args.push("--status".into()),
+                "graph reason clear" => args.push("--clear".into()),
+                "graph reason diagnostics" => args.push("--check".into()),
+                "graph reason diff" if option(args, "--diff").is_none() => {
+                    let i = args
+                        .iter()
+                        .position(|a| a.to_str().is_some_and(|v| v.contains("..")))
+                        .context("expected FROM..TO")?;
+                    args.insert(i, "--diff".into());
+                }
+                _ => {}
+            }
         }
         "graph reason run"
             if option(args, "--server").is_some()
@@ -156,6 +317,13 @@ fn resolve(
                         )
                     }) =>
         {
+            if option(args, "--check").is_some() {
+                return Err(clap::Error::raw(
+                    ErrorKind::ArgumentConflict,
+                    "remote materialization does not support --check",
+                )
+                .into());
+            }
             *handler = "infer"
         }
         "query"
@@ -167,6 +335,18 @@ fn resolve(
         }
         "server secrets rekey" if switch(args, "--recovery-kit") => {
             *handler = "secrets recovery-kit"
+        }
+        "config edit" | "config diff" if store || catalog.is_some() => {
+            *handler = "local-settings";
+            args.insert(
+                0,
+                if path == "config edit" {
+                    "edit"
+                } else {
+                    "diff"
+                }
+                .into(),
+            );
         }
         "config set" if args.first().is_some_and(|v| v == "reason-query") => {
             args.remove(0);
@@ -215,6 +395,21 @@ fn resolve(
             }
         }
         "log" if switch(args, "--changes") => *handler = "history",
+        p if p.starts_with("dataset catalog ") => {
+            if let Some(name) = take(args, "--dataset")? {
+                args.insert(0, name);
+            }
+        }
+        "dataset create" | "dataset delete" | "dataset rename" => {
+            if let Some(name) = take(args, "--dataset")? {
+                args.insert(0, name);
+            }
+            if path == "dataset rename"
+                && let Some(to) = take(args, "--to")?
+            {
+                args.push(to);
+            }
+        }
         "dataset clone" if store => *handler = "clone",
         "dataset clone" => {
             let name = take(args, "--dataset")?.context("dataset clone needs --dataset NAME")?;
@@ -299,21 +494,9 @@ fn controls(
     if yes && handler.starts_with("graphrag ") && option(args, "--confirm").is_none() {
         args.push("--confirm".into());
     }
-    let action = path.split_whitespace().last().unwrap_or_default();
-    let destructive = matches!(
-        action,
-        "delete"
-            | "drop"
-            | "remove"
-            | "restore"
-            | "restore-server"
-            | "reseed"
-            | "gc"
-            | "revoke"
-            | "clear"
-            | "break-lock"
-    ) || option(args, "--overwrite").is_some();
-    // Memory forget owns its confirmation so it can list the affected graphs.
+    let destructive = super::routes::DESTRUCTIVE.contains(&path)
+        || option(args, "--overwrite").is_some()
+        || path == "backup repo locks" && option(args, "--break").is_some();
     if destructive && !preview && !yes {
         ensure!(
             !non_interactive && std::io::stdin().is_terminal(),
@@ -324,12 +507,32 @@ fn controls(
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         ensure!(matches!(answer.trim(), "y" | "yes"), "cancelled");
+        if supports("yes") {
+            args.push("--yes".into());
+        }
     }
     Ok(())
 }
 
 fn flags(path: &str, handler: &str, args: &mut Args, cmd: &Command) -> Result<()> {
     let supports = |flag| cmd.get_arguments().any(|a| a.get_long() == Some(flag));
+    if handler == "native" {
+        let mut target = vec![path.into()];
+        for key in ["--server", "--dataset", "--log-format"] {
+            if let Some(value) = take(args, key)? {
+                target.extend([key.into(), value]);
+            }
+        }
+        for key in ["--non-interactive", "--insecure-http"] {
+            if switch(args, key) {
+                target.push(key.into());
+            }
+        }
+        target.push("--".into());
+        target.append(args);
+        *args = target;
+        return Ok(());
+    }
     let preview = option(args, "--dry-run").is_some();
     if matches!(path, "load" | "patch")
         && let Some(format) = take(args, "--format")?
@@ -351,7 +554,7 @@ fn flags(path: &str, handler: &str, args: &mut Args, cmd: &Command) -> Result<()
     for arg in args.iter_mut().take_while(|a| *a != "--") {
         let Some(word) = arg.to_str() else { continue };
         let new = match word {
-            "--definition" if handler == "queries put" => "--json",
+            "--definition" if matches!(handler, "queries put" | "algo projections put") => "--json",
             "--store" => "--loc",
             "--mount" if matches!(path, "serve" | "config check" | "config show") => "--loc",
             "--data-dir" if supports("data") && !supports("data-dir") => "--data",
@@ -421,6 +624,9 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
                         | "--definition"
                         | "--reasoning"
                         | "--profile"
+                        | "--why"
+                        | "--why-not"
+                        | "--output-format"
                 )
             {
                 return vec![OsString::from(key), OsString::from(value)];
@@ -529,23 +735,59 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
             format!("unknown or incomplete command {term:?}. {hint}\nRun sparkles help --all.\n"),
         ))
     };
+    let mut step_end = args.len();
+    if cmd.get_arguments().any(|a| a.is_trailing_var_arg_set())
+        && let Some(step) = positional_indices(cmd, &args[end..]).find(|&i| {
+            matches!(
+                args[end + i].to_str(),
+                Some("reason" | "reduce" | "relax" | "materialize" | "classify" | "check")
+            )
+        })
+    {
+        step_end = end + step;
+    }
+    // Check scoped globals at the selected leaf, even if supplied before
+    // the root or inherited from a parent group.
+    for word in args[1..first]
+        .iter()
+        .chain(&inherited)
+        .chain(args[end..step_end].iter().take_while(|a| *a != "--"))
+    {
+        let Some(flag) = word
+            .to_str()
+            .and_then(|s| s.strip_prefix("--"))
+            .map(|s| s.split('=').next().unwrap())
+        else {
+            continue;
+        };
+        if matches!(flag, "loc" | "data" | "results" | "json" | "out" | "global") {
+            return Err(clap::Error::raw(
+                ErrorKind::UnknownArgument,
+                format!("retired option, see sparkles help {path}\n"),
+            )
+            .into());
+        }
+        let public_arg = cmd.get_arguments().find(|a| {
+            a.get_long() == Some(flag)
+                || a.get_visible_aliases()
+                    .is_some_and(|aliases| aliases.contains(&flag))
+        });
+        if flag == "dry-run" && public_arg.is_none() {
+            anyhow::bail!("unsupported-preview: {path} has no dry run");
+        }
+        if !public_arg.is_some_and(|arg| surface::accepts(cmd, arg)) {
+            return Err(clap::Error::raw(
+                ErrorKind::UnknownArgument,
+                format!("unexpected argument '--{flag}' for {path}\n"),
+            )
+            .into());
+        }
+    }
     let mut tail = inherited;
     tail.extend(args.split_off(end));
     args.truncate(first);
     let non_interactive = option(&args, "--non-interactive").is_some()
         || option(&tail, "--non-interactive").is_some();
-    if tail.iter().take_while(|a| *a != "--").any(|a| {
-        matches!(
-            a.to_str().and_then(|s| s.split('=').next()),
-            Some("--loc" | "--data" | "--results" | "--json" | "--out" | "--global")
-        )
-    }) {
-        return Err(clap::Error::raw(
-            ErrorKind::UnknownArgument,
-            format!("retired option, see sparkles help {path}\n"),
-        )
-        .into());
-    }
     ensure!(
         super::routes::MUTATIONS.contains(&path.as_str()) || option(&tail, "--yes").is_none(),
         "--yes is only valid for mutations"
@@ -555,14 +797,27 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         .position(|v| v == "--")
         .map(|i| tail.split_off(i))
         .unwrap_or_default();
+    // Resolve variants after removing the common confirmation flag so it
+    // cannot obscure a leading positional setting or operation.
+    let yes = switch(&mut tail, "--yes");
     let catalog_target = cmd.get_arguments().any(|a| a.get_id() == "catalog-dir");
-    let catalog = resolve(&path, catalog_target, &mut handler, &mut tail)?;
+    let catalog = resolve(cmd, &path, catalog_target, &mut handler, &mut tail)?;
     let mut typed = Cli::command();
     typed.build();
     let leaf = handler
         .split_whitespace()
         .try_fold(&typed, |c, w| c.find_subcommand(w))
         .context("command unavailable in this build")?;
+    if yes {
+        tail.push("--yes".into());
+    }
+    if non_interactive && path == "config edit" {
+        return Err(clap::Error::raw(
+            ErrorKind::ArgumentConflict,
+            "--non-interactive refuses to launch an editor. Use config set or apply.",
+        )
+        .into());
+    }
     controls(&path, handler, &mut tail, leaf, non_interactive)?;
     flags(&path, handler, &mut tail, leaf)?;
     for word in handler.split_whitespace() {
@@ -591,8 +846,25 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
     }
     args.extend(tail);
     args.extend(operands);
-    let matches = typed.try_get_matches_from_mut(args)?;
-    Ok((typed, matches, catalog))
+    let mut matches = typed.try_get_matches_from_mut(&args)?;
+    let mut guard = None;
+    if let Some(CatalogTarget { dir, name, acquire }) = catalog {
+        use clap::FromArgMatches;
+        Cli::from_arg_matches(&matches)?;
+        ensure!(dir.is_dir(), "no such catalog {}", dir.display());
+        if acquire {
+            guard = Some(sparkles::Catalog::open_deferred(&dir, Default::default())?.0);
+        }
+        let db = sparkles::Catalog::inspect(dir)?
+            .into_iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.path)
+            .context("no such persistent dataset")?;
+        let i = option(&args, "--loc").context("catalog target requires a store")?;
+        args[i + 1] = db.into_os_string();
+        matches = typed.try_get_matches_from_mut(args)?;
+    }
+    Ok((typed, matches, guard))
 }
 
 #[cfg(test)]
@@ -604,6 +876,45 @@ mod tests {
             parse(line.split_whitespace().map(OsString::from).collect())?;
         Ok(Cli::from_arg_matches_mut(&mut matches)?)
     }
+    #[test]
+    fn every_destructive_operation_requires_explicit_consent() {
+        let command = Command::new("test");
+        assert_eq!(super::super::routes::DESTRUCTIVE.len(), 33);
+        for &path in super::super::routes::DESTRUCTIVE {
+            assert!(super::super::routes::MUTATIONS.contains(&path), "{path}");
+            let err = controls(path, "", &mut vec![], &command, true).unwrap_err();
+            assert!(err.to_string().contains("confirmation required"), "{path}");
+            controls(path, "", &mut vec!["--yes".into()], &command, true).unwrap();
+        }
+    }
+
+    #[cfg(feature = "default")]
+    #[test]
+    fn noninteractive_dispatch_blocks_every_destructive_leaf() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                for &path in super::super::routes::DESTRUCTIVE {
+                    let target = if path == "config reset" {
+                        " --scope server"
+                    } else {
+                        ""
+                    };
+                    let line = format!("sparkles --non-interactive {path}{target}");
+                    let Err(err) = parse_line(&line) else {
+                        panic!("accepted {line}")
+                    };
+                    assert!(
+                        err.to_string().contains("confirmation required"),
+                        "{line}: {err}"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn dispatches_public_paths_and_rejects_ambiguous_writes() {
         std::thread::Builder::new()
@@ -627,6 +938,10 @@ mod tests {
                     "sparkles dataset delete --non-interactive --data-dir db books",
                     "sparkles query --store db --dry-run ASK{}",
                     "sparkles query --loc db ASK{}",
+                    "sparkles tools openapi --cache-mb 1",
+                    "sparkles tools convert --out data.nt",
+                    "sparkles graph reason explain --server http://localhost --dataset books",
+                    "sparkles graph reason run --server http://localhost --dataset books --clear",
                 ] {
                     assert!(parse_line(line).is_err(), "{line}");
                 }

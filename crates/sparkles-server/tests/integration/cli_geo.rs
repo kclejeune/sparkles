@@ -144,7 +144,7 @@ fn geo_index_lifecycle() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("maxVertices"));
     std::fs::write(Path::new(&db).join("geo.json"), b"{}").unwrap();
     // disable
-    expect(&["index", "geo", "disable", "--store", &db], 0);
+    expect(&["index", "geo", "disable", "--yes", "--store", &db], 0);
     assert!(!Path::new(&db).join("geo.json").exists());
     assert_eq!(status(&db)["enabled"], false);
 }

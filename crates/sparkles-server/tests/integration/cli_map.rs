@@ -949,7 +949,7 @@ fn explicit_mapping_refusals_leave_the_store_and_server_untouched() {
         ),
         (
             &["tools", "map", "render", "map.yml", "--store", "db"][..],
-            "unexpected argument '--loc'",
+            "unexpected argument '--store'",
         ),
     ] {
         let o = expect_ambient(d, args, Some(url), 2);

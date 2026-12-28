@@ -7,8 +7,8 @@
 //! the mapping of `sparkles load` ([`crate::cli::commands::csv::Tables`]).
 //!
 //! Inputs are files, directories (with `--recursive`) or standard input. Their syntax is
-//! `--syntax`, else the file extension, else what [`super::sniff`] makes of the first
-//! bytes. The output is one stream (standard output or `--output-file`), or with
+//! `--input-format`, else the file extension, else what [`super::sniff`] makes of the first
+//! bytes. The output is one stream (standard output or `--output`), or with
 //! `--out-dir` one file per input, converted in parallel.
 
 use super::jsonld::{Collector, JsonLd, JsonLdArgs};
@@ -41,17 +41,17 @@ pub struct ConvertArgs {
     /// N3, TriX, RDF Thrift, RDF Protobuf, RDF/JSON, CSV, TSV, short names (ttl, nt, nq,
     /// trix, rt, rpb, rj, …) or a media type (default: from the file extension, else
     /// from the content; N-Quads for standard input that is neither)
-    #[arg(long, value_name = "LANG")]
+    #[arg(long = "input-format", value_name = "LANG")]
     syntax: Option<String>,
-    /// Output syntax (default: from --output-file's extension, else N-Quads, which is
+    /// Output syntax (default: from --output's extension, else N-Quads, which is
     /// N-Triples for the default graph)
-    #[arg(long, visible_aliases = ["out", "format"], value_name = "LANG")]
+    #[arg(long = "output-format", visible_alias = "format", value_name = "LANG")]
     output: Option<String>,
     /// Write the output to this file instead of standard output (its extension picks the
     /// syntax and the compression). The output goes to a temporary file that replaces
     /// FILE only when every input converted without errors. An output that is one of the
     /// inputs, by its path, a symbolic link or a hard link, is refused.
-    #[arg(long, short = 'o', value_name = "FILE", conflicts_with_all = ["count", "sink", "validate", "out_dir"])]
+    #[arg(long = "output", short = 'o', value_name = "FILE", conflicts_with_all = ["count", "sink", "validate", "out_dir"])]
     output_file: Option<PathBuf>,
     /// Write one file per input into this directory, at the input's path relative to
     /// the directory it was found in, with the output syntax's extension
@@ -114,7 +114,7 @@ pub struct ConvertArgs {
     #[arg(long, default_value = "auto", value_name = "CODEC")]
     compression: String,
     /// Compress the output: gzip (the default when no codec is named), zstd, brotli or
-    /// lz4 (default: from --output-file's extension)
+    /// lz4 (default: from --output's extension)
     #[arg(long, num_args = 0..=1, default_missing_value = "gzip", value_name = "CODEC")]
     compress: Option<String>,
     #[command(flatten)]
@@ -214,7 +214,7 @@ impl Syntax {
     }
 }
 
-/// What `--syntax` names: an RDF syntax or a table.
+/// What `--input-format` names: an RDF syntax or a table.
 fn named_kind(name: &str) -> Option<Kind> {
     match name.to_ascii_lowercase().as_str() {
         "csv" | "text/csv" => Some(Kind::Table(TabularKind::Csv)),
@@ -322,7 +322,7 @@ impl Input {
                 let rel = PathBuf::from(f.file_name().unwrap_or(f.as_os_str()));
                 match Input::file(f, Some(rel), forced, how) {
                     Ok(i) => inputs.push(i),
-                    Err(Skip::Unknown(why)) => bail!("{}: {why} (use --syntax)", f.display()),
+                    Err(Skip::Unknown(why)) => bail!("{}: {why} (use --input-format)", f.display()),
                     Err(Skip::Error(e)) => return Err(e),
                 }
             } else {
@@ -350,7 +350,7 @@ impl Input {
         }
     }
 
-    /// Standard input: of the syntax `--syntax` names, else of the syntax its first
+    /// Standard input: of the syntax `--input-format` names, else of the syntax its first
     /// bytes show, else N-Quads.
     fn stdin(forced: Option<Kind>, how: &Find) -> Result<Input> {
         let base = how.base.map(str::to_string);
@@ -365,14 +365,14 @@ impl Input {
             Sniffed::Found(Kind::Rdf(Syntax::Rdf(RdfFormat::NTriples))) => nquads,
             Sniffed::Found(k) => k,
             Sniffed::Unknown => nquads,
-            Sniffed::Ambiguous(c) => bail!("stdin: {} (use --syntax)", ambiguous(&c)),
+            Sniffed::Ambiguous(c) => bail!("stdin: {} (use --input-format)", ambiguous(&c)),
         };
         let input = Input::new("stdin".into(), None, kind, base);
         *input.prefetched.lock() = Some(Box::new(std::io::Cursor::new(head).chain(r)));
         Ok(input)
     }
 
-    /// A file: of the syntax `--syntax` names, else its extension, else its content.
+    /// A file: of the syntax `--input-format` names, else its extension, else its content.
     fn file(
         f: &Path,
         rel: Option<PathBuf>,
@@ -710,7 +710,8 @@ struct Run {
 
 /// `sparkles convert`: exits with status 1 when an input had errors, or warnings under
 /// `--strict`.
-pub fn run(a: ConvertArgs) -> Result<()> {
+pub fn run(mut a: ConvertArgs) -> Result<()> {
+    a.output_file = a.output_file.filter(|p| p.as_os_str() != "-");
     let (check, strict) = (a.check || a.validate, a.strict || a.validate);
     let compression = parse_compression(&a.compression)?;
     let skip_dir = match &a.out_dir {
@@ -758,7 +759,7 @@ pub fn run(a: ConvertArgs) -> Result<()> {
     }
     let started = Instant::now();
     let writes = !(a.count || a.sink || a.validate);
-    // --output-file, written when no input had errors
+    // --output, written when no input had errors
     let mut staged = None;
     let mut out = if writes {
         let format = match (&a.output, &a.output_file) {

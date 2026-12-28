@@ -249,8 +249,15 @@ unsafe fn run() -> Result<ExitCode> {
         Cmd::Dataset { .. } | Cmd::Branch { .. } | Cmd::Merge(_) => "warn,sparkles::audit=info",
         _ => "warn",
     };
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| default_filter.into());
+    let filter = if cli::report::structured()
+        && !matches!(cli.cmd, Cmd::Serve(_))
+        && !matches!(cli.log_format, LogFormat::Json)
+    {
+        "off".into()
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| default_filter.into())
+    };
     let otel_settings = match &cli.cmd {
         Cmd::Serve(args) => args.otel_settings(),
         _ => otel::Settings::default(),
@@ -419,6 +426,8 @@ fn run_command(
         Cmd::Running(args) => commands::running::run(args),
         Cmd::Tasks(args) => commands::tasks::run(args),
         Cmd::Models(args) => commands::models::run(args),
+        Cmd::Native(args) => args.run(),
+        Cmd::LocalSettings(args) => args.run(opts),
         Cmd::Dataset { cmd } => commands::dataset::run(cmd, opts),
         #[cfg(feature = "auth")]
         Cmd::Source(args) => commands::resources::run(args),

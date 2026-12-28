@@ -109,7 +109,11 @@ fn walk<'a>(
             .filter(|a| !a.is_hide_set())
             .flat_map(|a| a.get_long_and_visible_aliases().unwrap_or_default())
             .collect();
+        let experimental = super::routes::ROUTES.iter().any(|(name, _, experimental)| {
+            *experimental && name.split_whitespace().eq(path.iter().copied())
+        });
         let item = json!({
+            "experimental": experimental,
             "version": report::VERSION, "type": "command", "path": path,
             "aliases": aliases, "flags": flags, "available": available(path),
             "about": child.get_about().map(ToString::to_string),

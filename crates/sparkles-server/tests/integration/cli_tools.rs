@@ -85,10 +85,17 @@ fn convert_streams_between_syntaxes() {
         out(&o)
             .contains("<http://example.org/alice> <http://xmlns.com/foaf/0.1/name> \"Alice\"@en .")
     );
-    // Turtle keeps the input's prefixes; `riot` is an alias; standard input with --syntax
+    // Turtle keeps the input's prefixes; `riot` is an alias; standard input with --input-format
     let o = run_stdin(
         dir,
-        &["tools", "convert", "--syntax", "ttl", "--output", "turtle"],
+        &[
+            "tools",
+            "convert",
+            "--input-format",
+            "ttl",
+            "--output-format",
+            "turtle",
+        ],
         TTL.as_bytes(),
     );
     assert!(o.status.success(), "{}", err(&o));
@@ -98,12 +105,22 @@ fn convert_streams_between_syntaxes() {
         out(&o)
     );
     // named graphs: dropped with a warning for a triple syntax, or merged
-    let o = run(dir, &["tools", "convert", "g.trig", "--output", "nt"]);
+    let o = run(
+        dir,
+        &["tools", "convert", "g.trig", "--output-format", "nt"],
+    );
     assert_eq!(out(&o).lines().count(), 1);
     assert!(err(&o).contains("dropped 1 quad"), "{}", err(&o));
     let o = run(
         dir,
-        &["tools", "convert", "g.trig", "--output", "nt", "--merge"],
+        &[
+            "tools",
+            "convert",
+            "g.trig",
+            "--output-format",
+            "nt",
+            "--merge",
+        ],
     );
     assert_eq!(out(&o).lines().count(), 2);
     let o = run(dir, &["tools", "convert", "g.trig"]);
@@ -112,7 +129,10 @@ fn convert_streams_between_syntaxes() {
     let o = run(dir, &["tools", "convert", "a.ttl", "--compress"]);
     assert_eq!(&o.stdout[..2], &[0x1f, 0x8b]);
     // unknown syntax
-    let o = run(dir, &["tools", "convert", "a.ttl", "--output", "csv"]);
+    let o = run(
+        dir,
+        &["tools", "convert", "a.ttl", "--output-format", "csv"],
+    );
     assert!(!o.status.success());
 }
 
@@ -227,7 +247,7 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
             "lib.ttl",
             "--jsonld-mode",
             "expand",
-            "--output",
+            "--output-format",
             "ttl",
         ],
     );
@@ -355,7 +375,7 @@ fn convert_never_destroys_its_input_or_an_existing_output() {
                 "o/same.nt",
                 "--out-dir",
                 "o",
-                "--output",
+                "--output-format",
                 "nt",
                 "--overwrite",
                 "--yes",
@@ -609,26 +629,29 @@ fn convert_sniffs_the_syntax() {
         b"<http://e/s> <http://e/p> \"x\" .\n",
     );
     assert_eq!(out(&o), "stdin: 1 quads\n", "{}", err(&o));
-    // TriX, RDF Thrift and RDF Protobuf written by convert, read back without --syntax
+    // TriX, RDF Thrift and RDF Protobuf written by convert, read back without --input-format
     for fmt in ["trix", "rt", "rpb"] {
-        let o = run(dir, &["tools", "convert", "g.trig", "--output", fmt]);
+        let o = run(dir, &["tools", "convert", "g.trig", "--output-format", fmt]);
         assert!(o.status.success(), "{}", err(&o));
         let o = run_stdin(dir, &["tools", "convert", "--count"], &o.stdout);
         assert_eq!(out(&o), "stdin: 2 quads\n", "{fmt}: {}", err(&o));
     }
     // compressed standard input is decompressed before it is sniffed
-    let o = run(dir, &["tools", "convert", "a.ttl.gz", "--output", "ttl"]);
+    let o = run(
+        dir,
+        &["tools", "convert", "a.ttl.gz", "--output-format", "ttl"],
+    );
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(&o.stdout).unwrap();
     let o = run_stdin(dir, &["tools", "convert", "--count"], &gz.finish().unwrap());
     assert_eq!(out(&o), "stdin: 3 triples\n", "{}", err(&o));
-    // an extension or --syntax wins over the content
+    // an extension or --input-format wins over the content
     std::fs::write(dir.join("lies.nt"), TTL).unwrap();
     let o = run(dir, &["tools", "convert", "--count", "lies.nt"]);
     assert_eq!(o.status.code(), Some(1));
     let o = run_stdin(
         dir,
-        &["tools", "convert", "--count", "--syntax", "nt"],
+        &["tools", "convert", "--count", "--input-format", "nt"],
         TTL.as_bytes(),
     );
     assert_eq!(o.status.code(), Some(1));
@@ -649,7 +672,10 @@ fn convert_sniffs_the_syntax() {
 fn convert_and_load_take_jena_syntaxes() {
     let d = setup();
     let dir = d.path();
-    let o = run(dir, &["tools", "convert", "g.trig", "--output", "trix"]);
+    let o = run(
+        dir,
+        &["tools", "convert", "g.trig", "--output-format", "trix"],
+    );
     assert!(o.status.success(), "{}", err(&o));
     let trix = out(&o);
     assert!(
@@ -659,21 +685,24 @@ fn convert_and_load_take_jena_syntaxes() {
     std::fs::write(dir.join("g.trix"), &trix).unwrap();
     let o = run(dir, &["tools", "compare", "g.trig", "g.trix"]);
     assert!(o.status.success(), "{}", err(&o));
-    let o = run(dir, &["tools", "convert", "g.trix", "--output", "rt"]);
+    let o = run(
+        dir,
+        &["tools", "convert", "g.trix", "--output-format", "rt"],
+    );
     assert!(o.status.success(), "{}", err(&o));
     std::fs::write(dir.join("g.rt"), &o.stdout).unwrap();
     let o = run(dir, &["tools", "compare", "g.rt", "g.trig"]);
     assert!(o.status.success(), "{}", err(&o));
     let o = run_stdin(
         dir,
-        &["tools", "convert", "--syntax", "trix", "--count"],
+        &["tools", "convert", "--input-format", "trix", "--count"],
         trix.as_bytes(),
     );
     assert_eq!(out(&o), "stdin: 2 quads\n", "{}", err(&o));
     // a broken document is an error with the reader's message
     let o = run_stdin(
         dir,
-        &["tools", "convert", "--syntax", "trix"],
+        &["tools", "convert", "--input-format", "trix"],
         b"<trix><graph>",
     );
     assert_eq!(o.status.code(), Some(1));

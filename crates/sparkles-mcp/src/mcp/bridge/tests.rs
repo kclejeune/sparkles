@@ -89,6 +89,7 @@ impl Harness {
             client,
             server.url.clone(),
             None,
+            None,
             ObserveEof(stdin, eof.clone()),
             wrap(stdout),
         ));
@@ -126,6 +127,20 @@ impl Harness {
             .expect("bridge shutdown deadline")
             .unwrap()
     }
+}
+
+#[test]
+fn scoped_requests_select_one_dataset() {
+    let mut request = json!({"method":"tools/call","params":{"name":"sparql_query","arguments":{"query":"ASK{}"}}});
+    assert!(bind_dataset(&mut request, "books"));
+    assert_eq!(request["params"]["arguments"]["dataset"], "books");
+    assert!(!bind_dataset(&mut request, "other"));
+    request["params"]["name"] = "other__stored".into();
+    assert!(!bind_dataset(&mut request, "books"));
+    let mut resource =
+        json!({"method":"resources/read","params":{"uri":"sparkles://books/schema"}});
+    assert!(bind_dataset(&mut resource, "books"));
+    assert!(!bind_dataset(&mut resource, "other"));
 }
 
 fn ping(id: impl Into<Value>) -> Value {
@@ -1431,7 +1446,7 @@ async fn queued_watch_expiry_before_the_timer_tick_releases_the_id() {
             .await
     );
     let (mut input, stdin) = duplex(4096);
-    let intake = tokio::spawn(drive(bridge, stdin));
+    let intake = tokio::spawn(drive(bridge, stdin, None));
     input
         .write_all(format!("{}\n", watch(7)).as_bytes())
         .await

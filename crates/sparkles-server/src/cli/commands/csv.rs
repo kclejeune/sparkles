@@ -315,11 +315,11 @@ struct Job {
 
 /// The tables among `files` (and, with `--mapping` and no table file, the mapping's own
 /// tables), each with its mapping. RDF files are left out.
-fn jobs(files: &[PathBuf], args: &CsvArgs) -> Result<Vec<Job>> {
+fn jobs(files: &[PathBuf], args: &CsvArgs, force_table: bool) -> Result<Vec<Job>> {
     let mut cache = Cache::default();
     let tables: Vec<&PathBuf> = files
         .iter()
-        .filter(|f| tabular::tabular_kind(f).is_some())
+        .filter(|f| force_table || tabular::tabular_kind(f).is_some())
         .collect();
     if tables.is_empty() {
         if let Some(m) = &args.mapping
@@ -528,7 +528,7 @@ pub(super) fn direct(files: &[PathBuf], args: &CsvArgs) -> Result<Option<Direct>
     if files.iter().any(|p| tabular::tabular_kind(p).is_none()) {
         return Ok(None);
     }
-    let (jobs, keys) = order_for_keys(jobs(files, args)?, args)?;
+    let (jobs, keys) = order_for_keys(jobs(files, args, false)?, args)?;
     if jobs.is_empty() || (jobs.len() != 1 && !args.standard()) {
         return Ok(None);
     }
@@ -613,7 +613,7 @@ pub fn prepare(
     if args.lookup && lookup.is_none() {
         bail!("--lookup reads the target database, so it needs --loc");
     }
-    let (jobs, keys) = order_for_keys(jobs(files, args)?, args)?;
+    let (jobs, keys) = order_for_keys(jobs(files, args, false)?, args)?;
     // CSVW table URLs can introduce paths absent from the command line.
     for job in &jobs {
         check_input(&job.path)?;
@@ -695,6 +695,8 @@ pub enum CsvCmd {
         /// CSV and TSV files (compressed or not); none with --mapping converts the
         /// mapping's tables
         files: Vec<PathBuf>,
+        #[arg(long, value_parser = ["csv", "tsv"])]
+        input_format: Option<String>,
         #[command(flatten)]
         csv: CsvArgs,
         /// Output syntax: nt, nq or ttl
@@ -725,12 +727,15 @@ pub fn run(args: CsvCmdArgs) -> Result<()> {
     match args.cmd {
         CsvCmd::Convert {
             files,
+            input_format,
             csv,
             format,
             graph,
             output,
         } => {
-            if let Some(f) = files.iter().find(|f| tabular::tabular_kind(f).is_none()) {
+            if input_format.is_none()
+                && let Some(f) = files.iter().find(|f| tabular::tabular_kind(f).is_none())
+            {
                 bail!("{}: not a .csv or .tsv file", f.display());
             }
             if files.is_empty() && csv.mapping.is_none() {
@@ -751,8 +756,9 @@ pub fn run(args: CsvCmdArgs) -> Result<()> {
             if csv.lookup {
                 bail!("--lookup reads a database; use it with sparkles load --store");
             }
-            let (jobs, keys) = order_for_keys(jobs(&files, &csv)?, &csv)?;
+            let (jobs, keys) = order_for_keys(jobs(&files, &csv, input_format.is_some())?, &csv)?;
             // written through a temporary file that replaces the output at the end
+            let output = output.filter(|p| p.as_os_str() != "-");
             let staged = match &output {
                 Some(p) => Some(crate::tools::out_file::OutFile::create(
                     p,
@@ -770,6 +776,9 @@ pub fn run(args: CsvCmdArgs) -> Result<()> {
             for (i, job) in jobs.iter().enumerate() {
                 let input = tabular::open(&job.path, None)?;
                 let mut o = options(job, &csv, i);
+                if let Some(syntax) = &input_format {
+                    o.tsv = syntax == "tsv";
+                }
                 o.keys = keys.clone();
                 let stats = tabular::write(input, &o, &mut out, format, graph.as_ref())?;
                 report(&job.path.display().to_string(), &stats, job.note.as_deref());

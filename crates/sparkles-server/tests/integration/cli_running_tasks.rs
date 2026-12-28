@@ -212,6 +212,7 @@ fn running_cancel_selects_a_registration_and_reports_refusals() {
         "server",
         "queries",
         "cancel",
+        "--yes",
         "q-1",
         "--registration",
         "9:q-1",
@@ -227,10 +228,10 @@ fn running_cancel_selects_a_registration_and_reports_refusals() {
     let wanted = "DELETE /api/v1/server/queries/q-1?registration=9%3Aq-1&principal=user%3Abob";
     assert_eq!(s.seen(), [wanted, wanted]);
 
-    let out = s.run(&["server", "queries", "cancel", "q-1"]);
+    let out = s.run(&["server", "queries", "cancel", "--yes", "q-1"]);
     common::assert_exit_code(&out, 1, &["ambiguous"]);
     assert!(common::stderr(&out).contains("--registration"));
-    let out = s.run(&["server", "queries", "cancel", "gone"]);
+    let out = s.run(&["server", "queries", "cancel", "--yes", "gone"]);
     common::assert_exit_code(&out, 1, &["gone"]);
     assert!(common::stderr(&out).contains("no running query \"gone\""));
 }
@@ -327,11 +328,11 @@ fn tasks_cancel_reports_what_the_server_decided() {
             _ => (404, json!({ "error": "no such task" })),
         }
     });
-    let out = s.run(&["server", "tasks", "cancel", "7"]);
+    let out = s.run(&["server", "tasks", "cancel", "--yes", "7"]);
     common::assert_exit_code(&out, 0, &["7"]);
     assert_eq!(common::stdout(&out), "cancelling task 7\n");
     // a task that still waited for its turn has ended with the answer
-    let out = s.run(&["server", "tasks", "cancel", "6"]);
+    let out = s.run(&["server", "tasks", "cancel", "--yes", "6"]);
     common::assert_exit_code(&out, 0, &["6"]);
     assert_eq!(common::stdout(&out), "cancelled task 6\n");
     for (id, wanted) in [
@@ -339,7 +340,7 @@ fn tasks_cancel_reports_what_the_server_decided() {
         ("9", "admin access to /wiki required (403)"),
         ("a/b", "no task \"a/b\""),
     ] {
-        let out = s.run(&["server", "tasks", "cancel", id]);
+        let out = s.run(&["server", "tasks", "cancel", "--yes", id]);
         common::assert_exit_code(&out, 1, &[id]);
         assert_eq!(common::stdout(&out), "");
         assert!(
@@ -361,8 +362,8 @@ fn a_success_that_does_not_describe_the_request_is_an_error() {
     const HTML: &str = "<html>signed out</html>";
     let show = ["server", "tasks", "show", "7"];
     let watch = ["server", "tasks", "show", "7", "--watch"];
-    let stop_task = ["server", "tasks", "cancel", "7"];
-    let stop_query = ["server", "queries", "cancel", "q-1"];
+    let stop_task = ["server", "tasks", "cancel", "--yes", "7"];
+    let stop_query = ["server", "queries", "cancel", "--yes", "q-1"];
     let cases: &[(&[&str], u16, &str, &str)] = &[
         (&["server", "queries", "list"], 200, HTML, "no JSON array"),
         (
@@ -645,12 +646,12 @@ fn both_commands_read_a_real_server() {
     common::assert_exit_code(&out, 0, &["server", "tasks", "list"]);
     assert_eq!(common::stdout(&out), "no tasks\n");
     for args in [
-        ["server", "queries", "cancel", "absent"],
-        ["server", "tasks", "cancel", "absent"],
-        ["server", "tasks", "show", "absent"],
+        &["server", "queries", "cancel", "--yes", "absent"][..],
+        &["server", "tasks", "cancel", "--yes", "absent"],
+        &["server", "tasks", "show", "absent"],
     ] {
-        let out = run(port, &args);
-        common::assert_exit_code(&out, 1, &args);
+        let out = run(port, args);
+        common::assert_exit_code(&out, 1, args);
         assert!(
             common::stderr(&out).contains("\"absent\""),
             "{}",

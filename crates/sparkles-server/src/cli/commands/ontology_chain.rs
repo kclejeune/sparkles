@@ -350,7 +350,7 @@ fn follow(
         let args = std::iter::once("sparkles ontology".to_string()).chain(rest);
         let step = match Next::try_parse_from(args) {
             Ok(n) => n.step,
-            Err(e) => e.exit(),
+            Err(e) => crate::cli::report::usage(e),
         };
         rest = step.io().rest.clone();
         if step.io().server.is_some() {
@@ -522,36 +522,36 @@ fn log_write_report(
     report: &sparkles::owl::WriteReport,
 ) {
     if report.skipped_count > 0 {
-        eprintln!(
+        progress_note!(
             "WARN {}: {} axioms could not be represented in the target syntax and were omitted",
             path.display(),
             report.skipped_count
         );
         for s in report.skipped.iter().take(UNMAPPED_LOGGED) {
-            eprintln!(
+            progress_note!(
                 "WARN   omitted ({}): {}",
                 s.reason,
                 renderer.axiom(&s.axiom)
             );
         }
         if report.skipped_count > UNMAPPED_LOGGED {
-            eprintln!(
+            progress_note!(
                 "WARN   and {} more",
                 report.skipped_count - UNMAPPED_LOGGED.min(report.skipped.len())
             );
         }
     }
     if report.skipped_header_count > 0 {
-        eprintln!(
+        progress_note!(
             "WARN {}: {} header annotations could not be represented in the target syntax and were omitted",
             path.display(),
             report.skipped_header_count
         );
         for reason in report.skipped_header.iter().take(UNMAPPED_LOGGED) {
-            eprintln!("WARN   omitted header: {reason}");
+            progress_note!("WARN   omitted header: {reason}");
         }
         if report.skipped_header_count > UNMAPPED_LOGGED {
-            eprintln!(
+            progress_note!(
                 "WARN   and {} more header annotations",
                 report.skipped_header_count - UNMAPPED_LOGGED.min(report.skipped_header.len())
             );
@@ -617,19 +617,19 @@ fn reasoner(name: Option<&str>, emr: bool) -> Result<bool> {
     match n.as_str() {
         "elk" => Ok(true),
         "hermit" | "jfact" => {
-            eprintln!(
+            progress_note!(
                 "WARN --reasoner {name} is ignored: the classifier runs with its Horn rules in its place, and refuses an incomplete answer unless --strict false is given"
             );
             Ok(false)
         }
         "whelk" | "structural" => {
-            eprintln!(
+            progress_note!(
                 "WARN --reasoner {name} is ignored: the classifier runs with its Horn rules in its place"
             );
             Ok(false)
         }
         "emr" if emr => {
-            eprintln!(
+            progress_note!(
                 "WARN --reasoner {name} is ignored: the OWL 2 EL classifier runs, as ELK would, and asserts named superclasses only"
             );
             Ok(true)
@@ -693,10 +693,10 @@ fn materialize_options(a: &MaterializeArgs) -> Result<MaterializeOptions> {
         iris.extend(parse_terms(&text, &mut warnings));
     }
     for w in &warnings {
-        eprintln!("WARN {w}");
+        progress_note!("WARN {w}");
     }
     if iris.is_empty() && !(a.term.is_empty() && a.term_file.is_empty()) {
-        eprintln!(
+        progress_note!(
             "WARN no term is a valid IRI: every object property of the ontology is materialized, as ROBOT does"
         );
     }
@@ -713,24 +713,24 @@ const UNMAPPED_LOGGED: usize = 5;
 /// which a classification counts as left out.
 fn log(r: &Report, unmapped: &sparkles::owl::classify::Unmapped) {
     for w in &r.warnings {
-        eprintln!("WARN {w}");
+        progress_note!("WARN {w}");
     }
     if !r.excluded.is_empty() {
-        eprintln!(
+        progress_note!(
             "WARN the classifier left out {} axioms outside OWL 2 EL or used them only in part, so the inferred axioms may be incomplete; --strict true refuses instead",
             r.excluded.len()
         );
     }
     if unmapped.count > 0 {
-        eprintln!(
+        progress_note!(
             "WARN {} triples of the input map to no axiom, so the inferred axioms may be incomplete; --strict true refuses instead",
             unmapped.count
         );
         for t in unmapped.triples.iter().take(UNMAPPED_LOGGED) {
-            eprintln!("WARN   unmapped: {t} .");
+            progress_note!("WARN   unmapped: {t} .");
         }
         if unmapped.count > UNMAPPED_LOGGED {
-            eprintln!(
+            progress_note!(
                 "WARN   and {} more",
                 unmapped.count - UNMAPPED_LOGGED.min(unmapped.triples.len())
             );
@@ -764,7 +764,7 @@ fn failed(e: TransformError, dump: Option<&Path>, w: &WorkingOntology) -> anyhow
                 Ok(())
             });
         if let Err(x) = written {
-            eprintln!(
+            progress_note!(
                 "WARN cannot write the unsatisfiable module to {}: {x}",
                 path.display()
             );

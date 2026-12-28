@@ -27,9 +27,11 @@ pub enum ShexCmd {
 }
 
 #[derive(Args, Debug)]
-#[command(group(ArgGroup::new("source").required(true).args(["loc", "data"])))]
+#[command(group(ArgGroup::new("source").required(true).args(["loc", "data", "server"])))]
 #[command(group(ArgGroup::new("selection").required(true).args(["map", "shape_map", "node"])))]
 pub struct ValidateArgs {
+    #[command(flatten)]
+    pub remote: super::remote_validation::RemoteValidation,
     /// Database directory
     #[arg(long)]
     pub loc: Option<PathBuf>,
@@ -166,8 +168,7 @@ mod enabled {
 
     /// Usage, parse and schema errors: exit status 2.
     fn usage(msg: impl std::fmt::Display) -> ! {
-        eprintln!("error: {msg}");
-        std::process::exit(2)
+        crate::cli::report::invalid(format_args!("error: {msg}"))
     }
 
     fn syntax(what: &str, e: &ParseError) -> ! {
@@ -227,6 +228,43 @@ mod enabled {
                 .chain(&a.map)
                 .chain(&a.externs),
         )?;
+        if a.remote.server.is_some() {
+            let mut body = serde_json::json!({"schema": read_text(&a.schema)});
+            if let Some(fmt) = a.schema_format {
+                body["schemaFormat"] = fmt.into();
+            }
+            if let Some(path) = &a.externs {
+                body["externs"] = read_text(path).into();
+            }
+            if let Some(path) = &a.map {
+                let text = read_text(path);
+                body["map"] = if path.extension().is_some_and(|e| e == "json") {
+                    serde_json::from_str(&text).unwrap_or_else(|e| usage(e))
+                } else {
+                    text.into()
+                };
+            } else if let Some(map) = a.shape_map {
+                body["map"] = map.into();
+            } else if let Some(node) = a.node {
+                body["map"] = format!("{node}@{}", a.shape.as_deref().unwrap_or("START")).into();
+            }
+            let mut query = vec![
+                ("stats", a.stats.to_string()),
+                ("semact-trace", a.semact_trace.to_string()),
+            ];
+            if a.only_nonconformant {
+                query.push(("results", "nonconformant".into()));
+            }
+            return a.remote.validate(
+                "shex",
+                "application/json",
+                body.to_string(),
+                &a.graph,
+                a.no_inferences,
+                a.timeout,
+                query,
+            );
+        }
         let schema = read_schema(&a.schema, None, a.schema_format.as_deref());
         let externs = a.externs.as_deref().map(|x| read_schema(x, None, None));
         // imports: relative IRIs against the schema's directory, any readable file, and
@@ -330,9 +368,11 @@ mod enabled {
         out.flush()?;
         if a.stats && format != ShexFormat::Json {
             let s = &results.stats;
-            eprintln!(
+            progress_note!(
                 "{} pairs, {} evaluations, waves per stratum {:?}",
-                s.pairs, s.evaluations, s.waves
+                s.pairs,
+                s.evaluations,
+                s.waves
             );
         }
         if !results.conforms {

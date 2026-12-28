@@ -132,7 +132,10 @@ fn shex_validation_from_the_command_line() {
     );
 
     // off: writes are no longer validated
-    let o = sparkles(dir, &["config", "reset", "validation", "--store", "db"]);
+    let o = sparkles(
+        dir,
+        &["config", "reset", "--yes", "validation", "--store", "db"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(!dir.join("db/validation-schema.shex").exists());
     let o = sparkles(

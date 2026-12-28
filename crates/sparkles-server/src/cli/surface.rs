@@ -97,6 +97,7 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
     let has_dataset = has("dataset");
     let serve = matches!(path, "serve" | "config check");
     cmd = cmd.mut_args(|arg| match arg.get_long() {
+        None if handler.starts_with("source ") && arg.get_id() == "dataset" => arg.long("dataset"),
         None if handler.starts_with("settings ") && arg.get_id() == "dataset" => arg
             .long("dataset")
             .required(false)
@@ -106,7 +107,12 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
             .action(ArgAction::Set)
             .value_parser(["server"])
             .help("Select server-wide settings"),
-        Some("json") if handler == "queries put" => arg.long("definition").value_name("FILE"),
+        Some("json") if matches!(handler, "queries put" | "algo projections put") => {
+            arg.long("definition").value_name("FILE")
+        }
+        None if matches!(path, "dataset create" | "dataset delete" | "dataset rename") => {
+            arg.required(false)
+        }
         None if path == "diff" && arg.get_id() == "from" => arg.long("from"),
         None if path == "diff" && arg.get_id() == "to" => arg.long("to"),
         None if path == "dataset clone" && arg.get_id() == "source" => arg.long("dataset"),
@@ -158,6 +164,68 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
                 .help("Stopped catalog containing --dataset"),
         );
     }
+    if matches!(
+        path,
+        "graph reason explain"
+            | "graph reason clear"
+            | "graph reason status"
+            | "graph reason diagnostics"
+            | "graph reason diff"
+    ) {
+        cmd = cmd
+            .mut_arg("loc", |a| a.required(false))
+            .arg(Arg::new("server").long("server").value_name("URL"))
+            .arg(Arg::new("dataset").long("dataset").value_name("NAME"))
+            .arg(flag("insecure-http", "Allow plain HTTP to a remote server"));
+    }
+    if super::native::supports(path) || path == "ai mcp" {
+        cmd = cmd.mut_args(|a| {
+            if matches!(a.get_id().as_str(), "loc" | "data") {
+                a.required(false)
+            } else {
+                a
+            }
+        });
+        for name in ["server", "dataset", "insecure-http", "format"] {
+            if name == "format" && path == "ai mcp"
+                || name == "dataset" && path.starts_with("backup ")
+                || cmd.get_arguments().any(|a| a.get_long() == Some(name))
+            {
+                continue;
+            }
+            let arg = match name {
+                "server" => Arg::new("remote-server").long(name).value_name("URL"),
+                "dataset" => Arg::new("remote-dataset").long(name).value_name("NAME"),
+                "format" => Arg::new("remote-format")
+                    .long(name)
+                    .value_parser(["json"])
+                    .help("Remote JSON response"),
+                _ => flag("insecure-http", "Allow plain HTTP to a remote server"),
+            };
+            cmd = cmd.arg(arg);
+        }
+    }
+    if matches!(
+        path,
+        "graph reason run"
+            | "graph reason classify"
+            | "graph reason dl-query"
+            | "graph ontology check"
+            | "graph ontology parse"
+            | "graph ontology module"
+            | "graph ontology guards"
+            | "tools compare"
+            | "tools convert"
+            | "tools map draft"
+    ) && !has_input
+    {
+        cmd = cmd.arg(
+            Arg::new("input-path")
+                .long("input")
+                .value_name("FILE")
+                .action(ArgAction::Append),
+        );
+    }
     let options: &[(&str, &str, &str)] = match path {
         "config show" => &[
             ("store", "DIR", "Read local settings"),
@@ -165,6 +233,15 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
             ("data-dir", "DIR", "Catalog for --effective"),
             ("mount", "NAME=PATH", "Database for --effective"),
         ],
+        "config diff" => &[
+            ("store", "DIR", "Read local settings"),
+            ("data-dir", "DIR", "Stopped catalog containing --dataset"),
+        ],
+        "config edit" => &[(
+            "store",
+            "DIR",
+            "Edit local compaction, describe or quota settings",
+        )],
         "config set" | "config reset" => &[("store", "DIR", "Change local settings")],
         "dataset clone" => &[("store", "DIR", "Clone a local database to --to DIR")],
         "dump" => &[(
@@ -172,7 +249,14 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
             "DIR",
             "Write an N-Quads backup in this directory",
         )],
-        "tools convert" => &[("input-format", "FORMAT", "Read a CSV or TSV table")],
+        "backup protected check" | "backup protected restore" => {
+            &[("name", "NAME", "Remote backup name")]
+        }
+        "dataset create" | "dataset delete" => &[("dataset", "NAME", "Dataset name")],
+        "dataset rename" => &[
+            ("dataset", "NAME", "Dataset name"),
+            ("to", "NAME", "New dataset name"),
+        ],
         "graph validate shacl" | "graph validate shex" => {
             &[("file", "FILE", "Schema file for --parse-only")]
         }
@@ -188,6 +272,25 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
         }
     }
     match path {
+        "tools convert" => {
+            cmd = cmd.group(
+                clap::ArgGroup::new("template_input")
+                    .multiple(true)
+                    .args(["template", "mapping"]),
+            );
+            let csv = source.find_subcommand("csv")?.find_subcommand("convert")?;
+            for arg in csv
+                .get_arguments()
+                .filter(|a| a.get_long().is_some() && a.get_long() != Some("format"))
+            {
+                if !cmd
+                    .get_arguments()
+                    .any(|a| a.get_id() == arg.get_id() || a.get_long() == arg.get_long())
+                {
+                    cmd = cmd.arg(arg.clone());
+                }
+            }
+        }
         "server secrets rekey" => cmd = cmd.arg(flag("recovery-kit", "Write a recovery kit")),
         "query" | "update" => {
             cmd = cmd.arg(
@@ -221,6 +324,89 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
         "auth token create" => cmd = cmd.arg(flag("offline", "Generate a static token offline")),
         "server live" => cmd = cmd.about("Check server liveness"),
         _ => {}
+    }
+    // Include variant-specific flags before validating the public spelling.
+    // The selected handler enforces its own required arguments and conflicts.
+    let variants: &[&str] = match path {
+        "query" => &["rsparql"],
+        "update" => &["rupdate"],
+        "dump" => &["backup"],
+        "config set" => &["settings validation set", "compaction", "quota", "infer"],
+        "config check" => &["settings check"],
+        "config show" => &["config show"],
+        "auth token create" => &["auth gen-token"],
+        "graph validate shacl" => &["shacl parse"],
+        "graph validate shex" => &["shex parse"],
+        "dataset clone" => &["clone"],
+        "server secrets rekey" => &["secrets recovery-kit"],
+        _ => &[],
+    };
+    for variant in variants {
+        let Some(other) = variant
+            .split_whitespace()
+            .try_fold(source, |c, w| c.find_subcommand(w))
+        else {
+            continue;
+        };
+        for arg in other.get_arguments() {
+            let Some(long) = arg.get_long() else {
+                continue;
+            };
+            if arg.is_hide_set()
+                || (*variant == "infer"
+                    && !matches!(
+                        long,
+                        "rules"
+                            | "profile"
+                            | "imports"
+                            | "data-graph"
+                            | "ontology-graph"
+                            | "vocab"
+                            | "location-mapping"
+                            | "geo-default-geometry"
+                    ))
+                || matches!(
+                    long,
+                    "json"
+                        | "results"
+                        | "loc"
+                        | "data"
+                        | "default"
+                        | "from-archive"
+                        | "service"
+                        | "query"
+                        | "update"
+                )
+                || cmd.get_arguments().any(|a| {
+                    a.get_id() == arg.get_id()
+                        || a.get_long() == Some(long)
+                        || a.get_short().is_some() && a.get_short() == arg.get_short()
+                })
+            {
+                continue;
+            }
+            use clap::builder::Resettable::Reset;
+            let mut arg = arg
+                .clone()
+                .required(false)
+                .requires(Reset)
+                .conflicts_with(Reset)
+                .group(Reset);
+            if long == "out" {
+                if cmd.get_arguments().any(|a| a.get_long() == Some("output")) {
+                    continue;
+                }
+                arg = arg.long("output");
+            }
+            cmd = cmd.arg(arg);
+        }
+    }
+    if path == "config set" {
+        cmd = cmd.arg(
+            Arg::new("query-default")
+                .long("query-default")
+                .value_name("MODE"),
+        );
     }
     Some(cmd)
 }
@@ -264,6 +450,20 @@ pub(super) fn command(man: bool) -> Command {
         }
     })
     .mut_subcommands(|c| super::scope_global_args(c, &[]))
+}
+
+/// Hidden implementation selectors are kept for clap dependency resolution.
+/// They are unavailable both to the dispatcher and to compatibility capture.
+pub(crate) fn accepts(command: &Command, arg: &Arg) -> bool {
+    !arg.is_hide_set()
+        || !(arg.is_global_set()
+            || matches!(
+                arg.get_long(),
+                Some("json" | "path" | "source" | "bridge-dataset")
+            )
+            || command.get_groups().any(|group| {
+                group.get_id() == "unsupported" && group.get_args().any(|id| id == arg.get_id())
+            }))
 }
 
 pub(super) fn search(term: &str) -> impl Iterator<Item = String> {
@@ -313,6 +513,19 @@ mod tests {
                         18
                     );
                     assert_eq!(leaves(&cmd), 260);
+                    for path in super::super::routes::REMOTE_DATASET {
+                        let leaf = path
+                            .split_whitespace()
+                            .try_fold(&cmd, |c, word| c.find_subcommand(word))
+                            .unwrap();
+                        for flag in ["server", "dataset"] {
+                            assert!(
+                                leaf.get_arguments()
+                                    .any(|a| !a.is_hide_set() && a.get_long() == Some(flag)),
+                                "{path} --{flag}"
+                            );
+                        }
+                    }
                 }
                 let _ = paths;
                 assert_eq!(

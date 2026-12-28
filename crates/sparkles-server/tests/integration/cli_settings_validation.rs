@@ -107,8 +107,8 @@ fn validation_round_trips_with_joined_and_separate_options() {
     assert_eq!(report(&refused[0]), report(&refused[1]));
     assert!(guard_files.iter().all(|p| !p.exists()));
 
-    let joined_disable = ["config", "reset", "validation", "--store=db"];
-    let disable = ["config", "reset", "validation", "--store", "db"];
+    let joined_disable = ["config", "reset", "--yes", "validation", "--store=db"];
+    let disable = ["config", "reset", "--yes", "validation", "--store", "db"];
     let mut installed_configs = Vec::new();
     for (set, disable) in [
         (&joined_set[..], &joined_disable[..]),
@@ -188,7 +188,7 @@ fn local_target_and_argument_rejections() {
             "takes a local --store DIR",
         ),
         (
-            "config reset validation --store untouched --server invalid-server-url",
+            "config reset --yes validation --store untouched --server invalid-server-url",
             1,
             "takes a local --store DIR",
         ),
@@ -204,8 +204,8 @@ fn local_target_and_argument_rejections() {
         ),
         (
             "config show validation --store untouched --branch other",
-            1,
-            "this command does not take --branch",
+            2,
+            "unexpected argument '--branch'",
         ),
         (
             "config show validation --store untouched --dataset org",
@@ -219,7 +219,7 @@ fn local_target_and_argument_rejections() {
             "--schema",
         ),
         (
-            "config reset validation --store untouched --mode warn",
+            "config reset --yes validation --store untouched --mode warn",
             2,
             "unexpected argument",
         ),
@@ -312,8 +312,8 @@ fn disable_recovers_a_broken_guard() {
     );
     let config = dir.join("db/validation.json");
     for args in [
-        &["config", "reset", "validation", "--store=db"][..],
-        &["config", "reset", "validation", "--store", "db"][..],
+        &["config", "reset", "--yes", "validation", "--store=db"][..],
+        &["config", "reset", "--yes", "validation", "--store", "db"][..],
     ] {
         std::fs::write(&config, "not a validation config").unwrap();
         let status = run(dir, &["config", "show", "validation", "--store", "db"]);

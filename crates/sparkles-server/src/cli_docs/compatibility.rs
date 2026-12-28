@@ -50,7 +50,10 @@ fn walk_command(command: &Command, depth: usize, budget: &mut WalkBudget) -> Val
     // A hidden flag still parses, so it stays in the contract, marked hidden: hiding a
     // visible flag keeps the command lines that pass it working, and removing it later
     // is still a removal.
-    for arg in command.get_arguments() {
+    for arg in command
+        .get_arguments()
+        .filter(|a| crate::cli::surface::accepts(command, a))
+    {
         let range = arg.get_num_args().unwrap_or_default();
         let mut choices: Vec<_> = arg
             .get_value_parser()
