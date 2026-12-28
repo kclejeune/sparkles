@@ -1464,6 +1464,33 @@ test('ontology-inferred', async ({ page, request }) => {
   await shoot(page, 'ontology-inferred');
 });
 
+test('ontology-diff', async ({ page, request }) => {
+  const classified = await request.post('/$/ontology/uni/classify', {
+    data: { imports: 'dataset', mode: 'lenient', assertions: false },
+  });
+  expect(classified.ok(), await classified.text()).toBe(true);
+  await openTree(page, 'Class', 'Professor');
+  const hierarchyMode = page.getByRole('group', { name: 'Hierarchy mode' });
+  await expect(hierarchyMode.getByRole('button', { name: 'Diff', exact: true })).toBeVisible({
+    timeout: 30_000,
+  });
+  await hierarchyMode.getByRole('button', { name: 'Diff', exact: true }).click();
+  await expect(
+    page.getByRole('heading', { name: /Asserted vs\. Inferred Diff/ }),
+  ).toBeVisible({ timeout: 30_000 });
+  const classifyBtn = page.getByRole('button', { name: 'Classify tree', exact: true });
+  if (await classifyBtn.isVisible()) await classifyBtn.click();
+  const diffTree = page.locator('.diff-pane').getByRole('tree');
+  await expect(diffTree).toBeVisible({ timeout: 30_000 });
+  for (const n of ['Agent', 'Person', 'Employee', 'Teacher']) {
+    const expand = diffTree.getByRole('button', { name: `Expand ${n}` });
+    if (await expand.isVisible()) await expand.click();
+  }
+  await expect(diffTree.getByRole('button', { name: 'Professor', exact: true }).first()).toBeVisible();
+  await expect(page.locator('.frame [data-section="sub"]')).toContainText('teaches some Course');
+  await shoot(page, 'ontology-diff');
+});
+
 test('ontology-dl-query', async ({ page }) => {
   // the DL Query tab with the answers of a definition-shaped expression, the reasoning
   // label, and the frame of the instance the answers link to

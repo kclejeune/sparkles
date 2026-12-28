@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that every `crates/sparkles…` path cited in the documentation exists.
+"""Check documentation `crates/sparkles…` citations and light/dark screenshot parity.
 
 Scans README.md and docs/**/*.md (docs/plans is private and skipped), the
 crates' README files, and with --code also the comments of the Rust sources. A path ends
@@ -9,7 +9,10 @@ trailing punctuation are dropped, `…` and globs (`*`) are matched with glob, a
 `../../crates/x` or `crates.io/api/v1/crates/x`, are not citations of this repository and
 are skipped, and so are the paths in PLANNED.
 
-Exits 1 and lists `file:line: path` for each path that does not exist.
+Also checks 1:1 parity between dark PNG screenshots in `docs/images/` and their
+light-mode counterparts in `docs/images/light/`.
+
+Exits 1 and lists `file:line: path` for each path that does not exist or parity mismatch.
 """
 
 import glob
@@ -130,6 +133,34 @@ def comment_text(line):
     return line[i:] if i >= 0 else ""
 
 
+def check_screenshot_parity(root=ROOT):
+    """Verify 1:1 parity between docs/images/*.png and docs/images/light/*.png."""
+    images_dir = os.path.join(root, "docs", "images")
+    light_dir = os.path.join(images_dir, "light")
+    if not os.path.isdir(images_dir):
+        return []
+    dark = {
+        entry.name
+        for entry in os.scandir(images_dir)
+        if entry.is_file() and entry.name.endswith(".png")
+    }
+    light = (
+        {
+            entry.name
+            for entry in os.scandir(light_dir)
+            if entry.is_file() and entry.name.endswith(".png")
+        }
+        if os.path.isdir(light_dir)
+        else set()
+    )
+    problems = []
+    for name in sorted(dark - light):
+        problems.append(f"docs/images/{name}: missing light counterpart docs/images/light/{name}")
+    for name in sorted(light - dark):
+        problems.append(f"docs/images/light/{name}: orphan light screenshot without docs/images/{name}")
+    return problems
+
+
 def main():
     with_code = "--code" in sys.argv[1:]
     missing = []
@@ -145,10 +176,16 @@ def main():
                     for p in expand(path):
                         if not exists(p):
                             missing.append(f"{rel}:{n}: {p}")
+    parity = check_screenshot_parity(ROOT)
     for m in missing:
         print(m)
-    if missing:
-        print(f"{len(missing)} cited paths do not exist", file=sys.stderr)
+    for p in parity:
+        print(p)
+    if missing or parity:
+        if missing:
+            print(f"{len(missing)} cited paths do not exist", file=sys.stderr)
+        if parity:
+            print(f"{len(parity)} screenshot light/dark parity issues", file=sys.stderr)
         return 1
     return 0
 
