@@ -1,84 +1,63 @@
 ---
-description: Compare Sparkles with Blazegraph and Ontotext GraphDB and plan a migration of RDF data, search, rules and validation.
+description: Migrate RDF datasets, query hints, search indexes, reasoning rules, and validation shapes from Blazegraph or Ontotext GraphDB to Sparkles.
 ---
 
 # Blazegraph and GraphDB
 
-Blazegraph and Ontotext GraphDB power many long-running RDF deployments. Standard RDF data
-and SPARQL 1.1 queries move to Sparkles with minimal edits, while vendor query hints,
-external search connectors, virtual SQL graphs and multi-node clusters require design changes.
-Sparkles has no published peer benchmarks against Blazegraph or GraphDB; use
-[Benchmarks](../BENCHMARKS.md) to gauge Sparkles behavior on standard suites and benchmark
-your own queries before cutting over.
+Blazegraph and Ontotext GraphDB power many long-running RDF deployments. Standard RDF data and SPARQL 1.1 queries move to Sparkles with minimal edits, while vendor optimizer hints, external search connectors, virtual SQL graphs, and multi-node consensus clusters require architectural adjustments. Sparkles has no published peer benchmarks against Blazegraph or GraphDB; consult [Benchmarks](../BENCHMARKS.md) for Sparkles baselines and time representative queries on target hardware before cutover.
 
-## Positioning and tradeoffs
+## Positioning and operational boundaries
 
-- **Blazegraph:** an open-source Java triplestore widely deployed in legacy Wikidata Query
-  Service instances, built on RDF 1.1 and SPARQL 1.1 with custom query hints,
-  Gather-Apply-Scatter (GAS) graph programs and a quorum-replicated high-availability mode,
-  without newer RDF 1.2 or SHACL features.
-- **Ontotext GraphDB:** a commercial Java RDF store providing multi-node clusters,
-  Elasticsearch and Solr connectors, Ontop-based virtual SQL graphs, Kafka integration and an
-  enterprise workbench with federation support.
-- **Sparkles:** an Apache-2.0 Rust binary with native OWL 2 EL, RL, QL and DL reasoning, SHACL
-  and ShEx write guards, commit-level branches and embedded Tantivy, HNSW vector and GeoSPARQL
-  indexes. Sparkles uses a single writer per dataset with optional asynchronous read replicas
-  and does not provide multi-node consensus clustering, live virtual SQL graphs or external
-  Elasticsearch connectors.
+- **Blazegraph:** an open-source Java triplestore built on RDF 1.1 and SPARQL 1.1 with custom optimizer hints, Gather-Apply-Scatter (GAS) graph programs, and quorum-replicated high availability, without newer RDF 1.2 or SHACL features.
+- **Ontotext GraphDB:** a commercial Java RDF store offering multi-node clusters, Elasticsearch and Solr connectors, Ontop virtual SQL repositories, Kafka integration, and an enterprise workbench.
+- **Sparkles:** an Apache-2.0 Rust binary with native OWL 2 EL, RL, QL, and DL reasoning, SHACL and ShEx write guards, commit-level branches, and embedded Tantivy, HNSW vector, and GeoSPARQL indexes. Sparkles runs one writer per dataset with optional asynchronous read replicas and manual promotion ([Backup, restore, and replication](../deploy/backup-and-replication.md#replication)); it does not provide quorum write clusters, live virtual SQL graphs, or external Elasticsearch connectors.
 
 ## Moving from Blazegraph
 
-1. Export each namespace as N-Quads from Blazegraph and load the dump into Sparkles.
+Export each Blazegraph namespace as N-Quads, bulk-load offline, verify store integrity, and start the server:
 
-   ```sh
-   sparkles load --create --loc ./db blazegraph-export.nq.gz
-   ```
+```sh
+sparkles load --create --loc ./db blazegraph-export.nq.gz
+sparkles check --loc ./db
+sparkles serve --loc catalog=./db
+```
 
-2. Remove `hint:Query` and `hint:Prior` optimizer hints from saved SPARQL queries. Inspect
-   converted query plans with [query explain](../querying/README.md#explaining-queries) to
-   verify join order.
-3. Replace Blazegraph extensions with Sparkles equivalents:
-   - **`bds:search`:** switch to [full-text search](../search/README.md#full-text-search) over
-     configured predicates and analyzers.
-   - **GAS graph traversals:** translate breadth-first, shortest-path and PageRank workloads
-     to [path search](../search/README.md#path-search) and
-     [graph algorithms](../guides/analyze.md).
-   - **Reification and statement metadata:** Blazegraph RDR places statements directly in
-     subject position, whereas RDF 1.2 places triple terms in object position linked via
-     `rdf:reifies`; verify that your export format preserves statement annotations (plain
-     N-Quads exports drop RDR annotations unless converted) and rewrite RDR queries for
-     [RDF 1.2 formats](../querying/formats-and-tooling.md#rdf-12-and-result-formats).
-4. Replace high-availability write quorums with a single primary writer backed by
-   [asynchronous read replicas](../operations/README.md#replication) and
-   [incremental backups](../operations/README.md#backups), or keep Blazegraph where quorum
-   leader failover is mandatory.
+Replace Blazegraph query hints, extensions, and HA patterns before switching production clients:
+
+| Blazegraph feature | Sparkles equivalent | Migration note |
+|---|---|---|
+| `hint:Query`, `hint:Prior` | Cost-based planner | Strip hints and inspect join order via `POST /{dataset}/explain`. |
+| `bds:search` | [Text, vector, entity, and spatial search](../features/search-and-spatial.md) | Configure target predicates and analyzers on the dataset text index. |
+| GAS graph programs | [Paths and graph algorithms](../features/paths-and-graph-algorithms.md) | Port BFS, shortest path, and PageRank to `SERVICE path:search` and `SERVICE algo:`. |
+| Reification Done Right (RDR) | [RDF 1.2, provenance, and time](../learn/statements-and-provenance.md) | Plain N-Quads drops RDR metadata; convert annotations to RDF 1.2 triple terms with `rdf:reifies`. |
+| HA write quorum | [Backup, restore, and replication](../deploy/backup-and-replication.md#replication) | Move to single-writer primary plus async read replicas, or retain Blazegraph when quorum failover is mandatory. |
 
 ## Moving from Ontotext GraphDB
 
-1. Export each repository as N-Quads (excluding inferred graphs so Sparkles computes clean
-   closures from asserted data) and load it with `sparkles load`.
-2. Map reasoning rulesets and ontologies:
-   - **RDFS, OWL-Horst and OWL 2 RL:** choose materialized closures, separate derived-layer
-     storage or query-time reasoning in
-     [choosing a reasoning mode](../reasoning/README.md#choosing-a-reasoning-mode).
-   - **OWL 2 EL and DL ontologies:** classify directly with the native
-     [OWL 2 classifier](../reasoning/owl-classification.md) instead of external Protégé or
-     ROBOT pipelines.
-3. Port validation and search integrations:
-   - **SHACL validation:** load existing SHACL shapes as
-     [write-time validation guards](../reasoning/validation.md#write-time-validation) and
-     verify any custom constraints against
-     [SHACL, ShEx and drafting limits](../reasoning/validation.md#status-and-limits).
-   - **Lucene, Elasticsearch and Similarity connectors:** replace external search connectors
-     with embedded [BM25 full-text](../search/README.md#full-text-search),
-     [entity typeahead](../search/README.md#entity-search) and
-     [HNSW vector search](../search/README.md#vector-search-and-embeddings).
-   - **Virtual SQL repositories:** materialize relational tables into Sparkles through
-     [R2RML, RML or YARRRML mappings](../USAGE.md#mappings-r2rml-rml-and-yarrrml) on a load
-     schedule, since Sparkles does not serve live virtual SQL graphs.
+Export each GraphDB repository as N-Quads while excluding inferred graphs so Sparkles computes clean closures from asserted triples, then bulk-load with `sparkles load` and run `sparkles check`.
 
-## Verification
+Map GraphDB reasoning, validation, search, and virtualization features to Sparkles equivalents:
 
-Compare asserted triple counts by named graph, verify inferred triple counts under the chosen
-reasoning profile, run SHACL validation on a sample write and time your slowest analytical
-and search queries against the source server before switching clients.
+| GraphDB feature | Sparkles equivalent | Migration note |
+|---|---|---|
+| RDFS, OWL-Horst, OWL 2 RL | [Reasoning and rules](../features/reasoning-and-rules.md) | Choose materialized closures, layered derived storage, or query-time reasoning. |
+| External OWL 2 EL or DL tools | [OWL 2 classification](../features/owl-classification.md) | Run tiered EL and DL classification and Manchester DL queries natively. |
+| SHACL validation | [SHACL, ShEx, and write guards](../features/validation-and-guards.md) | Attach existing shapes as write-time guards and preview commits with dry runs. |
+| Lucene, Elasticsearch, Similarity | [Text, vector, entity, and spatial search](../features/search-and-spatial.md) | Replace external connectors with embedded BM25, entity typeahead, and HNSW vector indexes. |
+| Ontop virtual SQL repositories | [Storage, loading, and mappings](../features/storage-and-loading.md) | Materialize SQL or Parquet exports on a schedule with R2RML, RML, or YARRRML mappings. |
+
+## Verification endpoints and cutover checks
+
+Inspect query plans, trigger rule materialization, test SHACL conformance, and verify SPARQL answers against the running server before switching clients:
+
+```http
+POST /{dataset}/explain
+POST /$/reason/{dataset}
+POST /{dataset}/shacl
+POST /{dataset}/sparql
+```
+
+1. Compare asserted triple counts by named graph against the source repository.
+2. Verify inferred triple counts under the selected reasoning profile.
+3. Run dry-run updates (`POST /{dataset}/update?dryRun=true`) to verify SHACL write guards on valid and invalid writes.
+4. Benchmark your slowest analytical and search queries on target hardware while keeping the source server available for rollback.

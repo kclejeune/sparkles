@@ -1,19 +1,14 @@
 ---
-description: Compare labeled property graphs such as Neo4j with RDF 1.2 in Sparkles, map graph exports and translate Cypher queries to SPARQL.
+description: Map labeled property graphs such as Neo4j to RDF 1.2 in Sparkles, connect read-only openCypher and Bolt clients, and port queries to SPARQL.
 ---
 
 # Property graphs and Neo4j
 
-Labeled property graphs (LPGs) such as Neo4j store nodes and directed edges with inline
-key-value properties and query them with Cypher or GQL. Sparkles stores RDF 1.2 graphs queried
-with SPARQL and a read-only openCypher subset, adding global IRI identity, OWL 2 reasoning, SHACL validation and branches. No
-published benchmarks compare Sparkles against Neo4j; see [Benchmarks](../BENCHMARKS.md) for
-Sparkles' path search and graph algorithm timings.
+Labeled property graphs such as Neo4j store nodes and directed relationships with inline key-value properties and query them with Cypher or GQL. Sparkles stores RDF 1.2 graphs queried with SPARQL and a read-only openCypher subset over HTTP and Bolt, adding global IRI identity, OWL 2 reasoning, SHACL write guards, and versioned branches. No published benchmarks compare Sparkles against Neo4j; see [Benchmarks](../BENCHMARKS.md) for Sparkles path-search and graph-algorithm measurements.
 
 ## Model mapping
 
-How do labeled property-graph nodes, relationships and edge properties translate to RDF 1.2
-triples and triple terms?
+Nodes, labels, relationships, and inline edge properties map directly onto RDF 1.2 triples and triple terms:
 
 ```mermaid
 flowchart TD
@@ -21,56 +16,52 @@ flowchart TD
   E1["LPG edge: WORKS_AT with since 2022"] --> R2["RDF 1.2 triple term: ex:ada ex:worksAt ex:acme with ex:since 2022"]
 ```
 
-- **Nodes and properties:** each node becomes an IRI subject, node labels become `rdf:type`
-  triples and node properties become literal triples.
-- **Edges and edge properties:** each relationship becomes a triple; edge weights, timestamps
-  and confidence scores attach via RDF 1.2 triple terms or explicit claim nodes
-  ([statements about statements](../learn/rdf-graphs.md#statements-about-statements)).
-- **Standards versus LPG tradeoffs:** global IRIs merge external schemas without ID mapping,
-  and OWL 2 plus SHACL run inside the store; Neo4j keeps native Cypher/GQL ergonomics, a wider
-  standalone Graph Data Science catalog and multi-node clustering.
+| Property graph concept | RDF 1.2 in Sparkles | Migration note |
+|---|---|---|
+| Node and ID | Subject IRI | Global IRIs merge external vocabularies without ID remapping. |
+| Node labels | `rdf:type` triples | Multiple labels map directly to multiple RDFS or OWL classes. |
+| Node properties | Literal triples | Typed literals and language tags attach directly to the subject IRI. |
+| Directed edge | Triple `(s, p, o)` | Relationship types become IRI predicates. |
+| Edge properties | RDF 1.2 triple terms or claim nodes | OpenCypher reads edge properties from RDF 1.2 reifiers ([RDF 1.2, provenance, and time](../learn/statements-and-provenance.md)). |
 
-## Exporting and mapping graph data
+Global IRIs and built-in OWL 2 and SHACL enforcement simplify schema governance across sources, while Neo4j retains native Cypher/GQL writes, a wider standalone Graph Data Science catalog, and multi-node clustering.
 
-1. Export nodes and relationships from Neo4j as CSV or Parquet files with stable node IDs.
-2. Convert tables directly with CSV loading for prototypes, or write a
-   [YARRRML or RML mapping](../USAGE.md#mappings-r2rml-rml-and-yarrrml) to assign stable IRIs,
-   `rdf:type` classes and explicit relationship or claim nodes for edge properties (RML-star is
-   unimplemented; load RDF 1.2 triple terms directly from RDF 1.2 Turtle or N-Quads or write
-   them via SPARQL Update).
-3. Load the mapped data into a fresh store.
+## Exporting and loading graph data
 
-   ```sh
-   sparkles load --create --loc ./db --mapping graph.yarrrml
-   ```
+Export nodes and relationships from Neo4j as CSV or Parquet files with stable node IDs. For prototypes, load tables directly; for production graphs, write a YARRRML or RML mapping to emit stable IRIs, `rdf:type` classes, and relationship or claim nodes ([Storage, loading, and mappings](../features/storage-and-loading.md)). Because RML-star is unimplemented, load RDF 1.2 triple terms directly from RDF 1.2 Turtle or N-Quads, or write them through SPARQL Update.
 
-See [comparison with tables and property graphs](../learn/rdf-graphs.md#comparison-with-tables-and-property-graphs)
-for worked examples of nodes, edge annotations and named graphs.
+Bulk-load the mapped graph offline, check integrity, and start the server with the Bolt listener enabled when existing Neo4j read drivers will connect:
 
-## Running Cypher
+```sh
+sparkles load --create --loc ./db --mapping graph.yarrrml
+sparkles check --loc ./db
+sparkles serve --loc catalog=./db --bolt-bind 127.0.0.1:7687 --bolt-default-dataset catalog
+```
 
-Sparkles runs read-only openCypher queries over the RDF data at
-[`/{ds}/cypher`](../API.md#cypher) and with [`sparkles cypher`](../USAGE.md#cypher). Edge
-properties come from RDF 1.2 reifiers, so claim nodes appear as ordinary nodes. Changes to
-the data use SPARQL Update.
+See [Configuration and sizing](../deploy/configure.md) and [Access control and security](../deploy/access-control.md) before binding Bolt outside loopback.
 
-Neo4j's drivers connect to the [Bolt listener](../USAGE.md#neo4j-drivers-over-bolt), which is
-off by default. It answers reads in auto-commit queries and transactions, with bookmarks and
-streamed results. A write clause fails, and indexes, constraints, users and most `SHOW` commands
-of Neo4j have no counterpart in Cypher.
+## OpenCypher and Bolt
+
+Sparkles serves read-only openCypher over HTTP alongside dataset-level Cypher settings (`namespace`, preferred `languages`, and `multi-valued` behavior):
+
+```http
+POST /{dataset}/cypher
+GET  /$/cypher/{dataset}
+PUT  /$/cypher/{dataset}
+```
+
+Every Cypher query runs under the caller's dataset grants, graph views, and memory budgets. When `--bolt-bind` is enabled, Neo4j drivers connect over Bolt for auto-commit reads, read transactions, bookmarks, and streamed results. Cypher write clauses fail, and Neo4j index, constraint, user, and most `SHOW` commands have no Cypher counterpart; perform all data writes through SPARQL Update or Graph Store endpoints ([HTTP and protocol API](../reference/http-api.md)).
 
 ## Translating Cypher to SPARQL
 
-Queries that Sparkles does not run as Cypher, and queries that need SPARQL features, can be
-rewritten by hand. The option `sparkles cypher --sparql` prints the SPARQL form of a query as
-a start. Node-edge match patterns rewrite to SPARQL triple patterns:
+Queries that write data, call federated endpoints, or use SPARQL-only extensions move to SPARQL. Print the compiled SPARQL for an existing Cypher read query to get a starting point:
 
-```cypher
-MATCH (p:Person)-[:WORKS_AT]->(o:Organization)
-WHERE o.country = "DE"
-RETURN p.name, o.name
-LIMIT 20
+```sh
+sparkles cypher --sparql \
+  'MATCH (p:Person)-[:WORKS_AT]->(o:Organization) WHERE o.country = "DE" RETURN p.name, o.name LIMIT 20'
 ```
+
+Hand-written SPARQL matches the same graph cleanly:
 
 ```sparql
 PREFIX ex: <https://example.org/>
@@ -86,20 +77,12 @@ SELECT ?personName ?orgName WHERE {
 LIMIT 20
 ```
 
-- **Variable-length paths:** rewrite `-[:KNOWS*1..4]->` to the ARQ path range
-  `ex:knows{1,4}`, which returns one row per walk. Cypher never reuses a relationship within
-  one path, so counts can differ on cyclic graphs. Add `DISTINCT` when only the endpoints
-  matter, or use [path search](../search/README.md#path-search) when the query needs the edge
-  sequence.
-- **Graph algorithms:** map PageRank, connected components, BFS, label propagation, triangle
-  count, k-core and FastRP to [Sparkles graph algorithms](../guides/analyze.md).
-- **Hybrid search:** combine graph patterns with embedded
-  [full-text](../search/README.md#full-text-search),
-  [vector](../search/README.md#vector-search-and-embeddings) and
-  [GeoSPARQL](../search/README.md#geosparql) predicates in one SPARQL query.
+- **Variable-length paths:** rewrite bounded walks such as `-[:KNOWS*1..4]->` to `ex:knows{1,4}` and add `DISTINCT` when only endpoints matter, because Cypher never repeats an edge within one path; use `SERVICE path:search` when the query needs the edge sequence ([Paths and graph algorithms](../features/paths-and-graph-algorithms.md)).
+- **Graph algorithms:** map PageRank, connected components, Leiden, Louvain, betweenness, k-core, and FastRP to `SERVICE algo:` ([Paths and graph algorithms](../features/paths-and-graph-algorithms.md)).
+- **Hybrid search:** combine graph patterns with embedded BM25 full-text, HNSW vector, and GeoSPARQL predicates in one query ([Text, vector, entity, and spatial search](../features/search-and-spatial.md)).
 
-## Verification
+## Rollback and cutover checks
 
-Compare counts of entities per class, relationships per predicate and edge annotations against
-the export. Add [SHACL shapes](../reasoning/validation.md) for required node and edge fields,
-then verify query answers and latency on representative multi-hop traversals.
+1. Compare entity counts per class, relationship counts per predicate, and edge-property counts against the Neo4j export.
+2. Add SHACL shapes as write guards for required node and edge fields ([SHACL, ShEx, and write guards](../features/validation-and-guards.md)).
+3. Verify read-only Bolt driver behavior, SPARQL answer parity, and multi-hop traversal latency before retiring the source Neo4j cluster.

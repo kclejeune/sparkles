@@ -1,67 +1,51 @@
 ---
-description: Compare Sparkles with Stardog and plan a migration of RDF graphs, reasoning rules, validation shapes and virtual data sources.
+description: Migrate RDF graphs, virtual data pipelines, reasoning profiles, ICV constraints, and stored queries from Stardog to Sparkles.
 ---
 
 # Stardog
 
-Stardog is a commercial knowledge graph platform centered on virtualized enterprise data
-access, query-time reasoning and multi-node clustering. Sparkles is an Apache-2.0 single-writer
-Rust engine covering SPARQL 1.0 to 1.2, native OWL 2 reasoning, SHACL and ShEx validation,
-versioned branches and embedded search. Sparkles has no published peer benchmarks against
-Stardog; review [Benchmarks](../BENCHMARKS.md) for Sparkles' baseline suites and measure your
-own queries on target hardware before committing to a migration.
+Stardog is a commercial knowledge graph platform built around virtualized enterprise data access, query-time reasoning, and multi-node clustering. Sparkles is an Apache-2.0 single-writer Rust engine with SPARQL 1.0 to 1.2, native OWL 2 reasoning and classification, SHACL and ShEx write guards, versioned branches, and embedded search. Sparkles has no published peer benchmarks against Stardog; inspect [Benchmarks](../BENCHMARKS.md) for Sparkles baselines and measure representative queries on target hardware before cutover.
 
-## Positioning and tradeoffs
+## Positioning and operational boundaries
 
-- **Stardog strengths:** live virtual graphs over relational databases and cloud warehouses, a
-  BI/SQL endpoint for reporting tools, clustered high availability and commercial support.
-- **Sparkles scope:** one Apache-2.0 binary with native OWL 2 EL, RL, QL and DL
-  classification, incremental views, Git-like dataset branches with dry-run write previews,
-  embedded full-text, vector and GeoSPARQL indexes and scoped MCP and Ask workflows.
-- **Architectural boundaries:** Sparkles runs one writer per dataset with optional
-  asynchronous read replicas and manual promotion, does not serve live virtual SQL graphs and
-  does not expose a SQL/BI wire protocol.
+- **Stardog strengths:** live virtual graphs over relational databases and cloud warehouses, a BI/SQL endpoint for reporting tools, clustered high availability, and commercial support.
+- **Sparkles scope:** one Apache-2.0 binary combining native OWL 2 EL, RL, QL, and DL classification, incremental views, Git-like dataset branches with dry-run write previews, embedded BM25, vector, and GeoSPARQL indexes, and scoped MCP and Ask workflows.
+- **Architectural boundaries:** Sparkles runs one writer per dataset with optional asynchronous read replicas and manual promotion ([Backup, restore, and replication](../deploy/backup-and-replication.md#replication)), does not serve live virtual SQL graphs, and does not expose a SQL/BI wire protocol.
 
 ## Data and virtual graph migration
 
-1. Export each Stardog database as N-Quads to preserve named graphs and load the file into a
-   fresh Sparkles store.
+Export each Stardog database as N-Quads to preserve named graphs, bulk-load offline, verify store integrity, and start the server:
 
-   ```sh
-   sparkles load --create --loc ./db stardog-export.nq.gz
-   ```
+```sh
+sparkles load --create --loc ./db stardog-export.nq.gz
+sparkles check --loc ./db
+sparkles serve --loc catalog=./db
+```
 
-2. Plan replacements for Stardog Virtual Graphs. Export or query upstream relational or
-   Parquet tables and materialize them into Sparkles using
-   [R2RML, RML or YARRRML mappings](../USAGE.md#mappings-r2rml-rml-and-yarrrml). On shared
-   Atlas (approximate), YARRRML mapping loads 1M rows to 4M triples in 2.88 s and Parquet
-   mapping converts 10M rows to 20M triples in 11.6 s
-   ([loading results](../benchmarks/loading/RESULTS.md#tables-through-mappings)).
-3. Replace BI/SQL connectors with parameterized
-   [stored queries](../server/README.md#stored-queries) returning CSV or TSV, or read-only
-   [GraphQL](../server/README.md#graphql) views over the graph.
+Replace Stardog Virtual Graphs by exporting upstream relational or Parquet tables and materializing them into Sparkles on a schedule with R2RML, RML, or YARRRML mappings ([Storage, loading, and mappings](../features/storage-and-loading.md)). Measured mapping throughput appears in [Loading and index builds](../benchmarks/loading/RESULTS.md).
 
-## Reasoning, validation and queries
+Replace BI/SQL reporting connectors with parameterized stored queries returning CSV or TSV, or read-only GraphQL views over HTTP:
 
-- **Query-time reasoning and OWL profiles:** map Stardog's SL, RDFS, RL and QL reasoning
-  modes to [Sparkles reasoning modes](../reasoning/README.md#choosing-a-reasoning-mode)
-  (RDFS on read, OWL 2 QL query rewriting, Datalog or materialized OWL 2 RL closures). For
-  full ontology hierarchy checks, run the native
-  [OWL 2 classifier](../reasoning/owl-classification.md) and reuse kept classifications
-  across restarts.
-- **Integrity Constraint Validation (ICV):** translate Stardog ICV axioms into
-  [SHACL or ShEx write guards](../reasoning/validation.md#write-time-validation) or
-  [protected branch gate suites](../reasoning/validation.md#gate-suite-validation).
-- **Path and full-text queries:** translate Stardog `PATHS` queries to
-  [Sparkles path search](../search/README.md#path-search) and Stardog full-text queries to
-  [BM25 search](../search/README.md#full-text-search).
-- **Stored queries and named-graph security:** move Stardog stored queries into
-  [Sparkles stored queries](../server/README.md#stored-queries) and map named-graph and
-  role permissions to
-  [graph and triple protections](../server/README.md#graph-and-triple-protections).
+```http
+PUT  /$/queries/{dataset}/{name}
+GET  /{dataset}/queries/{name}
+POST /{dataset}/graphql
+```
 
-## Verification
+## Feature translation
 
-Check asserted and inferred counts across named graphs, test SHACL guards on invalid writes,
-verify caller grants under restricted roles and benchmark latency-sensitive queries on the
-target host before retiring Stardog.
+| Stardog feature | Sparkles equivalent | Migration note |
+|---|---|---|
+| SL, RDFS, RL, QL reasoning | [Reasoning and rules](../features/reasoning-and-rules.md) | Choose RDFS on read, OWL 2 QL rewriting, Datalog, or materialized OWL 2 RL closures. |
+| Ontology classification | [OWL 2 classification](../features/owl-classification.md) | Run native EL and DL classification and reuse kept classifications across restarts. |
+| Integrity Constraint Validation | [SHACL, ShEx, and write guards](../features/validation-and-guards.md) | Port ICV axioms to SHACL or ShEx write guards and protected-branch gate suites. |
+| `PATHS` queries | [Paths and graph algorithms](../features/paths-and-graph-algorithms.md) | Rewrite path traversals with `SERVICE path:search`. |
+| Full-text search | [Text, vector, entity, and spatial search](../features/search-and-spatial.md) | Enable embedded BM25 search and query through `text:query`. |
+| Stored queries and graph security | [Access control and security](../deploy/access-control.md) | Move stored queries to `/$/queries/{dataset}` and map roles to dataset, graph, and triple grants. |
+
+## Rollback and cutover checks
+
+1. Compare asserted and inferred triple counts across default and named graphs against Stardog.
+2. Send dry-run updates (`POST /{dataset}/update?dryRun=true`) to verify that ported SHACL or ShEx write guards reject invalid mutations.
+3. Test stored queries and GraphQL endpoints under restricted caller roles to confirm grant enforcement.
+4. Run a backup restore drill ([Backup, restore, and replication](../deploy/backup-and-replication.md)) and keep Stardog intact until latency-sensitive workloads stabilize on Sparkles.
