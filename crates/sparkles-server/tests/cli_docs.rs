@@ -119,7 +119,7 @@ fn openapi_document() {
     assert!(o.status.success());
     let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
-    assert!(doc["paths"]["/$/datasets"]["get"].is_object());
+    assert!(doc["paths"]["/api/v1/datasets"]["get"].is_object());
     assert!(
         doc["components"]["parameters"]["kind"]["schema"]["enum"]
             .as_array()
@@ -131,7 +131,7 @@ fn openapi_document() {
             == "#/components/schemas/IndexSettings"
     );
     for method in ["get", "put", "patch", "delete"] {
-        let operation = &doc["paths"]["/$/settings/{ds}/{kind}"][method];
+        let operation = &doc["paths"]["/api/v1/datasets/{ds}/settings/{kind}"][method];
         assert!(
             operation["parameters"]
                 .as_array()

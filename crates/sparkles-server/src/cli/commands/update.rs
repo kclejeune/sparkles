@@ -29,7 +29,7 @@ pub(crate) struct Args {
     /// One self-contained SPARQL operation. Repeat to commit the batch atomically (1 MiB total).
     #[arg(long, conflicts_with_all = ["text", "update"])]
     statement: Vec<String>,
-    /// A message recorded with the commit (shown by `log` and in /$/commits)
+    /// A message recorded with the commit (shown by `log` and in /api/v1/datasets/{ds}/commits)
     #[arg(long)]
     message: Option<String>,
     /// A server to send this to instead of a local database (with --dataset).

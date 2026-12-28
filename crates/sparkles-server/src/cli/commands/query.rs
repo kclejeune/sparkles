@@ -214,7 +214,7 @@ pub fn run(
             }
             if progress {
                 bail!(
-                    "--progress requires a local query. A server reports the progress of a query sent with Sparkles-Progress: true at /$/running/{{id}}"
+                    "--progress requires a local query. A server reports the progress of a query sent with Sparkles-Progress: true at /api/v1/server/queries/{{id}}"
                 );
             }
             if live && !matches!(fmt.as_str(), "jsonl" | "json" | "text") {

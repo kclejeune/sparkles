@@ -333,7 +333,7 @@ fn memory_redaction_refusal_keeps_an_existing_source_without_a_cache() {
     let (status, output) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(status, 200, "{output:#}");
@@ -419,7 +419,7 @@ fn refused_file_keeps_its_source_across_a_normalized_path_collision() {
     let (status, output) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(status, 200, "{output:#}");
@@ -490,7 +490,7 @@ fn memory_redaction_refusal_keeps_an_existing_source_after_path_policy_changes()
     let (status, output) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(status, 200, "{output:#}");
@@ -529,7 +529,7 @@ fn memory_redaction_refusal_keeps_imports_hidden_by_a_refused_instruction_file()
     let (status, output) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(status, 200, "{output:#}");
@@ -590,7 +590,7 @@ fn check_hidden_instruction_owner(user: bool) {
     let (code, output) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(code, 200, "{output:#}");
@@ -664,7 +664,7 @@ fn status_reports_removed_cursor_rule_despite_refused_rule_with_same_graph() {
     let (code, output) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(code, 200, "{output:#}");
@@ -721,7 +721,7 @@ fn status_matches_public_source_with_an_unrelated_masked_candidate() {
     let (code, output) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(code, 200, "{output:#}");
@@ -738,7 +738,7 @@ fn status_matches_public_source_with_an_unrelated_masked_candidate() {
     let (code, output) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(code, 200, "{output:#}");
@@ -804,7 +804,7 @@ fn check_redacted_project_commands(flag: Option<&str>) {
             let (status, output) = s.json(
                 "admin",
                 "PUT",
-                &format!("/$/settings/{DS}/memory"),
+                &format!("/api/v1/datasets/{DS}/settings/memory"),
                 Some(&settings),
             );
             assert_eq!(status, 200, "{output:#}");
@@ -2079,7 +2079,7 @@ fn memory_transcripts_of_other_harnesses() {
     let (st, _) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(st, 200);
@@ -2259,7 +2259,7 @@ fn memory_aider_histories_in_directory_and_root_are_two_sessions() {
     let (st, _) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(st, 200);
@@ -2314,7 +2314,7 @@ fn memory_forget_sessions_keeps_memories_named_session() {
     let (st, _) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(st, 200);
@@ -2399,7 +2399,7 @@ fn memory_transcripts_review_and_export() {
     let (st, _) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(st, 200);
@@ -2463,7 +2463,7 @@ fn memory_transcripts_review_and_export() {
     let (st, _) = s.json(
         "admin",
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         Some(&settings),
     );
     assert_eq!(st, 200);
@@ -3124,7 +3124,7 @@ fn memory_hook_diagnoses_an_unavailable_server_within_one_deadline() {
             BufReader::new(&stream).read_line(&mut line).unwrap();
             assert!(
                 line.contains(if ping {
-                    "/$/ping"
+                    "/api/v1/server/live"
                 } else {
                     "/api/v1/datasets/org/memory/brief"
                 }),

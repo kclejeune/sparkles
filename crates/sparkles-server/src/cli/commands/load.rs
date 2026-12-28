@@ -70,7 +70,7 @@ pub struct LoadArgs {
     /// With --check: load nothing when any IRI or language tag has a warning
     #[arg(long, requires = "check")]
     pub strict: bool,
-    /// A message recorded with the commit (shown by `log` and in /$/commits)
+    /// A message recorded with the commit (shown by `log` and in /api/v1/datasets/{ds}/commits)
     #[arg(long)]
     pub message: Option<String>,
     /// A server to send this to instead of a local database (with --dataset)

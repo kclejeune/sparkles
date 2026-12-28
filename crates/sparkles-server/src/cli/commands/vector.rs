@@ -15,7 +15,7 @@ pub enum Action {
     /// `config` holds the dimension `dim` gives, or a placeholder when `dim` is `None`:
     /// a local create then takes the dimension of the vectors the predicate holds, and
     /// a create on a server sends no dimension, so that the server infers it as
-    /// `PUT /$/vector/{ds}/{name}` does.
+    /// `PUT /api/v1/datasets/{ds}/indexes/vector/{name}` does.
     Create {
         name: String,
         config: VectorIndexConfig,
@@ -601,7 +601,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
     use crate::cli::common::{open_remote_dataset, percent_encode as enc, send_remote_request};
     use reqwest::Method;
     let (r, ds) = open_remote_dataset(t.server.as_deref(), t.dataset.as_deref(), t.insecure_http)?;
-    let base = format!("/$/vector/{}", enc(ds));
+    let base = format!("/api/v1/datasets/{}/indexes/vector", enc(ds));
     let target = format!("{} /{ds} @ main", r.base);
     // follow a build until it is over
     let wait = |name: &str, quiet: QuietArg| -> Result<J> {

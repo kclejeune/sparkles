@@ -881,7 +881,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     });
 }
 
-/// The body of `POST /$/reason/{ds}` for the options of a remote preview. An option that
+/// The body of `POST /api/v1/datasets/{ds}/reasoning` for the options of a remote preview. An option that
 /// was not given is left out, so that the server's own default applies.
 #[cfg(feature = "reasoning")]
 #[allow(clippy::too_many_arguments)]
@@ -1041,7 +1041,13 @@ fn explain_cli(
             serde_json::to_string_pretty(&ex::explanation_json(&e))?
         );
     } else {
-        print!("{}", ex::explanation_text(&e, &prefixes));
+        let proof = ex::explanation_text(&e, &prefixes);
+        crate::cli::diagnostic::Diagnostic::new(prefixes).show(
+            &mut std::io::stdout().lock(),
+            "explanation[reason]",
+            text,
+            &[("proof", proof)],
+        )?;
     }
     if !found {
         std::process::exit(1);

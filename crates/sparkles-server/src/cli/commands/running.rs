@@ -1,5 +1,5 @@
 //! `sparkles running`: the queries that a server is running, with their live progress,
-//! through `GET /$/running` and `DELETE /$/running/{id}`.
+//! through `GET /api/v1/server/queries` and `DELETE /api/v1/server/queries/{id}`.
 
 use super::live::{LiveArgs, WatchArgs};
 use anyhow::{Result, bail};
@@ -83,7 +83,7 @@ mod remote {
         let r = live::open(args)?;
         match cmd {
             RunningCmd::List(list) => {
-                let mut path = "/$/running".to_string();
+                let mut path = "/api/v1/server/queries".to_string();
                 if let Some(ds) = &list.dataset {
                     path = format!("{path}?dataset={}", enc(ds.trim_matches('/')));
                 }
@@ -135,7 +135,7 @@ mod remote {
             .filter_map(|(k, v)| v.map(|v| format!("{k}={}", enc(v))))
             .collect();
         let sep = if query.is_empty() { "" } else { "?" };
-        format!("/$/running/{}{sep}{}", enc(id), query.join("&"))
+        format!("/api/v1/server/queries/{}{sep}{}", enc(id), query.join("&"))
     }
 
     fn render(rows: &[J]) -> String {
@@ -240,10 +240,13 @@ mod remote {
 
         #[test]
         fn a_cancellation_encodes_its_selectors() {
-            assert_eq!(cancel_path("a/b", None, None), "/$/running/a%2Fb");
+            assert_eq!(
+                cancel_path("a/b", None, None),
+                "/api/v1/server/queries/a%2Fb"
+            );
             assert_eq!(
                 cancel_path("q", Some("r:1"), Some("user:bob")),
-                "/$/running/q?registration=r%3A1&principal=user%3Abob"
+                "/api/v1/server/queries/q?registration=r%3A1&principal=user%3Abob"
             );
         }
     }

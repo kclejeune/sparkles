@@ -65,7 +65,7 @@ pub enum QueriesCmd {
             required_unless_present = "json"
         )]
         query: Option<PathBuf>,
-        /// File with the whole definition as JSON (as `PUT /$/queries/{ds}/{name}`)
+        /// File with the whole definition as JSON (as `PUT /api/v1/datasets/{ds}/stored-queries/{name}`)
         #[arg(long)]
         json: Option<PathBuf>,
         /// A parameter: NAME:TYPE or NAME:TYPE=DEFAULT (repeatable). Types: iri, string,
@@ -623,17 +623,15 @@ impl RemoteTarget<'_> {
             "run" => Method::POST,
             _ => Method::GET,
         };
-        let mut path = if action == "run" {
-            format!("/{}/queries", segment(ds)?)
-        } else {
-            format!("/$/queries/{}", segment(ds)?)
-        };
+        let mut path = format!("/api/v1/datasets/{}/stored-queries", segment(ds)?);
         if let Some(n) = name {
             path.push('/');
             path.push_str(&segment(n)?);
         }
         if action == "versions" {
             path.push_str("/versions");
+        } else if action == "run" {
+            path.push_str("/run");
         }
         let mut params = form_urlencoded::Serializer::new(String::new());
         if let Some(v) = version {

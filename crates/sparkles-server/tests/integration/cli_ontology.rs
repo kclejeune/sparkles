@@ -194,7 +194,7 @@ fn classify_a_file_and_a_database() {
     let o = sparkles(dir, &["ontology", "classify", "el.ofn", "--format", "text"]);
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     let s = out(&o);
-    assert!(s.contains("unsatisfiable http://ex.org/Rock"), "{s}");
+    assert!(s.contains("error[unsatisfiable]\n  --> ns1:Rock"), "{s}");
     let o = sparkles(
         dir,
         &["ontology", "classify", "el.ofn", "--allow-unsatisfiable"],
@@ -1105,7 +1105,7 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(
-        out(&o).contains("incomplete http://example.org/irl#K"),
+        out(&o).contains("warning[incomplete]\n  --> ns1:K"),
         "{}",
         out(&o)
     );
@@ -2020,12 +2020,13 @@ fn ontology_writers_remote_server_stdout_formats() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let url = format!("http://127.0.0.1:{port}");
-    // Wait until /$/ping responds 200
+    // Wait until /api/v1/server/live responds 200
     loop {
         if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
             use std::io::{Read as _, Write as _};
-            let _ = stream
-                .write_all(b"GET /$/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(
+                b"GET /api/v1/server/live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            );
             let mut resp = String::new();
             let _ = stream.read_to_string(&mut resp);
             if resp.starts_with("HTTP/1.1 200") {
@@ -2840,8 +2841,9 @@ fn entities_entity_and_inferences_over_remote_server() {
     loop {
         if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
             use std::io::{Read as _, Write as _};
-            let _ = stream
-                .write_all(b"GET /$/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(
+                b"GET /api/v1/server/live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            );
             let mut resp = String::new();
             let _ = stream.read_to_string(&mut resp);
             if resp.starts_with("HTTP/1.1 200") {
@@ -3287,13 +3289,13 @@ fn entities_entity_and_inferences_remote_prefix_failure_does_not_fall_through() 
     assert_ne!(
         o.status.code(),
         Some(0),
-        "failed /$/prefixes lookup must fail CLI instead of returning a different entity: stdout={} stderr={}",
+        "failed /api/v1/datasets/onto/settings/prefixes lookup must fail CLI instead of returning a different entity: stdout={} stderr={}",
         out(&o),
         err(&o)
     );
     assert!(
         !entity_called.load(Ordering::Relaxed),
-        "CLI must not fall through to /api/v1/datasets/onto/ontology/entity after /$/prefixes failure"
+        "CLI must not fall through to /api/v1/datasets/onto/ontology/entity after /api/v1/datasets/onto/settings/prefixes failure"
     );
     assert!(
         err(&o).contains("503") || err(&o).contains("prefix store unavailable"),

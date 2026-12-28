@@ -303,7 +303,27 @@ mod enabled {
             Err(e) => return Err(e),
         };
         let mut out = std::io::stdout().lock();
-        out.write_all(write_report(&results, format, a.stats).as_bytes())?;
+        if format == ShexFormat::Text && !results.conforms {
+            let mut diagnostic =
+                crate::cli::diagnostic::Diagnostic::new(schema.prefixes().iter().cloned());
+            for r in &results.results {
+                let title = match r.status {
+                    sparkles_shex::Status::Conformant => "conformant[ShEx]",
+                    sparkles_shex::Status::Nonconformant => "nonconformant[ShEx]",
+                };
+                diagnostic.show(
+                    &mut out,
+                    title,
+                    &r.node.as_term().to_string(),
+                    &[
+                        ("shape", sparkles_shex::report::label_str(&r.shape)),
+                        ("reason", r.reason.clone().unwrap_or_default()),
+                    ],
+                )?;
+            }
+        } else {
+            out.write_all(write_report(&results, format, a.stats).as_bytes())?;
+        }
         if matches!(format, ShexFormat::Json | ShexFormat::ShapeMap) {
             writeln!(out)?;
         }

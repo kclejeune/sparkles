@@ -255,7 +255,10 @@ fn remote(
     );
     set("max-rows", args.max_rows.map(J::from));
     set("max-rows-produced", args.max_rows_produced.map(J::from));
-    let path = format!("/{}/cypher", common::percent_encode(&dataset));
+    let path = format!(
+        "/api/v1/datasets/{}/cypher",
+        common::percent_encode(&dataset)
+    );
     let req = r
         .req(reqwest::Method::POST, &path)
         .header("content-type", "application/json")

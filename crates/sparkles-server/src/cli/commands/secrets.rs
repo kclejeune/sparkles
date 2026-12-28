@@ -1,5 +1,5 @@
 //! `sparkles secrets`: the runtime values of model secrets on a running server (spec C19
-//! §11.2 and §11.4), through `/$/server/secrets`. `set` reads the value from standard
+//! §11.2 and §11.4), through `/api/v1/server/secrets`. `set` reads the value from standard
 //! input, or from a prompt with echo off on a terminal, and never from an argument or an
 //! environment variable, so that a key ends up neither in the shell history nor in the
 //! process list. No subcommand prints a value, and the server never returns one.
@@ -170,7 +170,7 @@ mod remote {
 
     fn secrets(r: &Remote) -> Result<J> {
         let resp = r
-            .req(Method::GET, "/$/server/secrets")
+            .req(Method::GET, "/api/v1/server/secrets")
             .header("accept", "application/json")
             .send()
             .with_context(|| format!("cannot reach {}", r.base))?;
@@ -317,7 +317,10 @@ mod remote {
         let body = Zeroizing::new(json!({ "value": value.as_str() }).to_string());
         drop(value);
         let resp = r
-            .req(Method::PUT, &format!("/$/server/secrets/{}", enc(name)))
+            .req(
+                Method::PUT,
+                &format!("/api/v1/server/secrets/{}", enc(name)),
+            )
             .header("content-type", "application/json")
             .body(body.as_bytes().to_vec())
             .send()
@@ -334,7 +337,10 @@ mod remote {
     fn unset(r: &Remote, name: &str, json_out: bool) -> Result<()> {
         crate::models::check_secret_name(name).map_err(|e| anyhow::anyhow!("{e}"))?;
         let resp = r
-            .req(Method::DELETE, &format!("/$/server/secrets/{}", enc(name)))
+            .req(
+                Method::DELETE,
+                &format!("/api/v1/server/secrets/{}", enc(name)),
+            )
             .send()
             .with_context(|| format!("cannot reach {}", r.base))?;
         let status = resp.status().as_u16();

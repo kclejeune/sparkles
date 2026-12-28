@@ -324,7 +324,7 @@ fn serve_sh_starts() {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        let body = get(port, &format!("/$/datasets/{ds}"), "application/json");
+        let body = get(port, &format!("/api/v1/datasets/{ds}"), "application/json");
         let _ = child.kill();
         let _ = child.wait();
         assert!(

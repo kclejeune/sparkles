@@ -110,7 +110,7 @@ impl Remote {
         };
         self.call(
             method,
-            &format!("/$/repositories/{repo}{suffix}"),
+            &format!("/api/v1/server/backups/repositories/{repo}{suffix}"),
             &[],
             body,
         )
@@ -135,7 +135,7 @@ impl Remote {
             }
             return self.call(
                 Method::POST,
-                &format!("/$/backups/{}", datasets[0]),
+                &format!("/api/v1/datasets/{}/backups", datasets[0]),
                 &[],
                 Some(body),
             );
@@ -149,7 +149,7 @@ impl Remote {
             json!(datasets)
         };
         if whole {
-            self.call(Method::POST, "/$/server/backups", &[], Some(body))
+            self.call(Method::POST, "/api/v1/server/backups", &[], Some(body))
         } else {
             self.repository(repo, "/backups", Some(body))
         }
@@ -169,7 +169,10 @@ impl Remote {
             if !state::valid_name(ds) {
                 bail!("invalid dataset name");
             }
-            return self.get(&format!("/$/backups/{ds}"), &[("repository", repo)]);
+            return self.get(
+                &format!("/api/v1/datasets/{ds}/backups"),
+                &[("repository", repo)],
+            );
         }
         let q = [("dataset", dataset), ("datasetId", id), ("policy", policy)]
             .into_iter()
@@ -184,7 +187,7 @@ impl Remote {
     fn pages(&self, repo: &str, filters: &[(&str, &str)], find: Option<&str>) -> Result<Vec<J>> {
         let cli = Cli::new()?;
         let client = self.client()?;
-        let path = format!("/$/repositories/{repo}/backups");
+        let path = format!("/api/v1/server/backups/repositories/{repo}/backups");
         let mut cursor = None::<String>;
         let mut backups = Vec::new();
         loop {
@@ -238,7 +241,7 @@ impl Remote {
         if !state::valid_name(&ds) {
             bail!("invalid dataset name");
         }
-        let path = format!("/$/backups/{ds}/{repo}/{name}");
+        let path = format!("/api/v1/datasets/{ds}/backups/{repo}/{name}");
         match action {
             "show" => self.get(&path, &[]),
             "delete" => self.call(Method::DELETE, &path, &[], None),

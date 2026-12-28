@@ -1,7 +1,7 @@
 //! `sparkles settings`: the layered settings of spec C19 §8 and local write-time
 //! validation of spec C10. `check` validates a settings file of `serve --settings`
-//! offline. Remote subcommands use `/$/settings/{ds}/{kind}` or the server-wide
-//! `/$/server/settings/{kind}` with `--global`. They use the server and token of the
+//! offline. Remote subcommands use `/api/v1/datasets/{ds}/settings/{kind}` or the server-wide
+//! `/api/v1/server/settings/{kind}` with `--global`. They use the server and token of the
 //! other remote commands.
 
 use anyhow::{Context, Result, bail};
@@ -190,10 +190,10 @@ impl Owner {
     /// The route of every kind of a dataset, or of one kind.
     fn path(&self, kind: Option<&str>) -> String {
         match (self, kind) {
-            (Owner::Dataset(ds), None) => format!("/$/settings/{ds}"),
-            (Owner::Dataset(ds), Some(k)) => format!("/$/settings/{ds}/{}", enc(k)),
+            (Owner::Dataset(ds), None) => format!("/api/v1/datasets/{ds}/settings"),
+            (Owner::Dataset(ds), Some(k)) => format!("/api/v1/datasets/{ds}/settings/{}", enc(k)),
             (Owner::Server, k) => {
-                format!("/$/server/settings/{}", enc(k.unwrap_or(SERVER_KIND)))
+                format!("/api/v1/server/settings/{}", enc(k.unwrap_or(SERVER_KIND)))
             }
         }
     }
@@ -1095,7 +1095,7 @@ mod remote {
         let names: Vec<String> = match dataset {
             Some(d) => vec![d.to_string()],
             None => {
-                let a = c.call(Method::GET, "/$/datasets", None, None)?;
+                let a = c.call(Method::GET, "/api/v1/datasets", None, None)?;
                 let a = c.ok(a, &Owner::Dataset(String::new()))?;
                 a.body["datasets"]
                     .as_array()
@@ -1166,7 +1166,7 @@ mod remote {
         };
         let defaults = entry_kinds(&doc["defaults"]);
         let entries: Map<String, J> = doc["datasets"].as_object().cloned().unwrap_or_default();
-        let a = c.call(Method::GET, "/$/datasets", None, None)?;
+        let a = c.call(Method::GET, "/api/v1/datasets", None, None)?;
         let a = c.ok(a, &Owner::Dataset(String::new()))?;
         let on_server: Vec<String> = a.body["datasets"]
             .as_array()

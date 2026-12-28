@@ -67,9 +67,7 @@ fn exit_statuses() {
     );
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(
-        out(&o).starts_with(
-            "<http://ex.org/carol> @ START :: Focus = <http://ex.org/carol>, Status = nonconformant"
-        ),
+        out(&o).starts_with("nonconformant[ShEx]\n  --> ex:carol\n   |\n   |      shape  START"),
         "{}",
         out(&o)
     );

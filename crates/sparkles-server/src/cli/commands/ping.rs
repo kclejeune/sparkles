@@ -11,10 +11,10 @@ pub struct PingArgs {
     /// certificate is verified, except one of a loopback address (localhost, 127.0.0.1
     /// or ::1), which the server's own probe reaches by an address its certificate does
     /// not name.
-    #[arg(default_value = "127.0.0.1:3030")]
+    #[arg(long, env = "SPARKLES_SERVER", default_value = "127.0.0.1:3030")]
     server: String,
     /// The path to ask for
-    #[arg(long, default_value = "/$/ready")]
+    #[arg(long, default_value = "/api/v1/server/ready")]
     path: String,
     /// Seconds to wait for an answer, for all attempts together
     #[arg(long, default_value_t = 4.0)]
@@ -34,14 +34,7 @@ fn candidates(server: &str, path: &str) -> Vec<String> {
     };
     let server = server.trim_end_matches('/');
     if server.starts_with("http://") || server.starts_with("https://") {
-        let has_path = server
-            .split_once("://")
-            .is_some_and(|(_, rest)| rest.contains('/'));
-        return vec![if has_path {
-            server.to_string()
-        } else {
-            format!("{server}{path}")
-        }];
+        return vec![format!("{server}{path}")];
     }
     vec![
         format!("http://{server}{path}"),
@@ -125,19 +118,19 @@ mod tests {
     #[test]
     fn urls_to_try() {
         assert_eq!(
-            candidates("127.0.0.1:3030", "/$/ready"),
+            candidates("127.0.0.1:3030", "/api/v1/server/ready"),
             [
-                "http://127.0.0.1:3030/$/ready",
-                "https://127.0.0.1:3030/$/ready"
+                "http://127.0.0.1:3030/api/v1/server/ready",
+                "https://127.0.0.1:3030/api/v1/server/ready"
             ]
         );
         assert_eq!(
-            candidates("http://localhost:3030/", "$/ping"),
-            ["http://localhost:3030/$/ping"]
+            candidates("http://localhost:3030/", "api/v1/server/live"),
+            ["http://localhost:3030/api/v1/server/live"]
         );
         assert_eq!(
-            candidates("https://h:1/$/ready", "/x"),
-            ["https://h:1/$/ready"]
+            candidates("https://h:1/prefix/", "/api/v1/server/ready"),
+            ["https://h:1/prefix/api/v1/server/ready"]
         );
         let l = |u: &str| loopback(&reqwest::Url::parse(u).unwrap());
         assert!(l("https://localhost:1/"));

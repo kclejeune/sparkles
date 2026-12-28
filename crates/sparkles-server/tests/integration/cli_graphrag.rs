@@ -307,7 +307,7 @@ fn an_older_server_is_not_asked_to_build_another_configuration() {
     let posts = || {
         let seen = seen.lock().unwrap();
         seen.iter()
-            .filter(|l| l.starts_with("POST /$/graphrag/"))
+            .filter(|l| l.starts_with("POST /api/v1/datasets/org/ai/graphrag/"))
             .count()
     };
     assert_eq!(posts(), 0, "{seen:?}");

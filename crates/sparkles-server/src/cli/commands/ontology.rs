@@ -1423,7 +1423,7 @@ pub(crate) fn finish_classify(
     match format {
         "ofn" | "owx" | "omn" | "obo" | "obographs" => print!("{doc}"),
         "json" => println!("{}", serde_json::to_string_pretty(j)?),
-        "text" => print_classify(j),
+        "text" => print_classify(j)?,
         f => bail!("unknown --format {f}: ofn, owx, omn, obo, obographs, json or text"),
     }
     if j["partial"].as_bool() == Some(true) {
@@ -1801,7 +1801,7 @@ fn remote_text_with_inferences(
         at.dataset.as_deref(),
         at.insecure_http,
         "GET",
-        |ds| format!("/$/ontology/{ds}{path}?{q}"),
+        |ds| format!("/api/v1/datasets/{ds}/ontology{path}?{q}"),
         None,
         Some("sparkles-inferences"),
     )
@@ -1820,12 +1820,14 @@ fn remote_prefixes(at: &Target) -> Result<std::collections::BTreeMap<String, Str
             at.dataset.as_deref(),
             at.insecure_http,
             "GET",
-            |ds| format!("/$/prefixes/{ds}"),
+            |ds| format!("/api/v1/datasets/{ds}/settings/prefixes"),
             None,
         )?;
         let ds = at.dataset.as_deref().unwrap_or_default();
         let map = j["prefixes"].as_object().ok_or_else(|| {
-            anyhow::anyhow!("invalid /$/prefixes/{ds} response: missing prefixes object")
+            anyhow::anyhow!(
+                "invalid /api/v1/datasets/{ds}/settings/prefixes response: missing prefixes object"
+            )
         })?;
         Ok(map
             .iter()
@@ -1854,7 +1856,10 @@ pub(super) fn read_chain(
     }
     let mut query = read.query();
     let path = |suffix: &str, query: &[(String, String)]| {
-        format!("/$/ontology/{ds}{suffix}?{}", encode_query_pairs(query))
+        format!(
+            "/api/v1/datasets/{ds}/ontology{suffix}?{}",
+            encode_query_pairs(query)
+        )
     };
     let response = client.check(
         client.req(reqwest::Method::GET, &path("", &query)).send(),
@@ -2020,7 +2025,10 @@ pub(super) fn write_chain(
         at.insecure_http,
     )?;
     let request = client
-        .req(reqwest::Method::POST, &format!("/$/ontology/{ds}/axioms"))
+        .req(
+            reqwest::Method::POST,
+            &format!("/api/v1/datasets/{ds}/ontology/axioms"),
+        )
         .header("if-match", etag)
         .header("content-type", "application/json")
         .body(body.to_string());
@@ -2066,7 +2074,7 @@ fn remote_post(at: &Target, path: &str, body: &J) -> Result<J> {
         at.dataset.as_deref(),
         at.insecure_http,
         "POST",
-        |ds| format!("/$/ontology/{ds}{path}"),
+        |ds| format!("/api/v1/datasets/{ds}/ontology{path}"),
         Some(body),
     )
 }
@@ -2077,7 +2085,7 @@ fn remote_post_text(at: &Target, path: &str, body: &J) -> Result<String> {
         at.dataset.as_deref(),
         at.insecure_http,
         "POST",
-        |ds| format!("/$/ontology/{ds}{path}"),
+        |ds| format!("/api/v1/datasets/{ds}/ontology{path}"),
         Some(body),
         None,
     )?
@@ -2394,7 +2402,8 @@ fn print_check(j: &J, format: &str) -> Result<()> {
     Ok(())
 }
 
-fn print_classify(j: &J) {
+fn print_classify(j: &J) -> std::io::Result<()> {
+    let mut diagnostic = crate::cli::diagnostic::Diagnostic::default();
     let n = |k: &str| j[k].as_u64().unwrap_or(0);
     let consistency = match j["consistency"].as_str() {
         Some("unknown") => "consistency unknown",
@@ -2408,7 +2417,12 @@ fn print_classify(j: &J) {
         n("unsatisfiableCount"),
     );
     for c in j["unsatisfiable"].as_array().into_iter().flatten() {
-        println!("  unsatisfiable {}", c.as_str().unwrap_or(""));
+        diagnostic.show(
+            &mut std::io::stdout().lock(),
+            "error[unsatisfiable]",
+            c.as_str().unwrap_or(""),
+            &[("class", "Equivalent to owl:Nothing".into())],
+        )?;
     }
     if j["partial"].as_bool() == Some(true) {
         println!(
@@ -2416,7 +2430,12 @@ fn print_classify(j: &J) {
             n("incompleteCount")
         );
         for c in j["incomplete"].as_array().into_iter().flatten() {
-            println!("  incomplete {}", c.as_str().unwrap_or(""));
+            diagnostic.show(
+                &mut std::io::stdout().lock(),
+                "warning[incomplete]",
+                c.as_str().unwrap_or(""),
+                &[],
+            )?;
         }
     }
     if j["complete"].as_bool() != Some(true) && n("excludedCount") > 0 {
@@ -2435,7 +2454,12 @@ fn print_classify(j: &J) {
                         e["message"].as_str().unwrap_or("")
                     )
                 });
-            println!("  {why}\n    {}", e["ofn"].as_str().unwrap_or(""));
+            diagnostic.show(
+                &mut std::io::stdout().lock(),
+                "warning[excluded]",
+                e["ofn"].as_str().unwrap_or(""),
+                &[("reason", why)],
+            )?;
         }
     }
     let unmapped = j["stats"]["unmapped"].as_u64().unwrap_or(0);
@@ -2468,7 +2492,12 @@ fn print_classify(j: &J) {
             j["consistency"].as_str().unwrap_or("unknown")
         );
         for c in j["incomplete"].as_array().into_iter().flatten() {
-            println!("  incomplete {}", c.as_str().unwrap_or(""));
+            diagnostic.show(
+                &mut std::io::stdout().lock(),
+                "warning[incomplete]",
+                c.as_str().unwrap_or(""),
+                &[],
+            )?;
         }
     }
     let s = &j["stats"];
@@ -2511,6 +2540,7 @@ fn print_classify(j: &J) {
             w.get("removed").and_then(J::as_u64).unwrap_or(0)
         );
     }
+    Ok(())
 }
 
 fn print_dl_query(j: &J, format: &str) -> Result<()> {

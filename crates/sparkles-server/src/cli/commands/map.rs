@@ -771,7 +771,7 @@ fn remote_put(
     message: Option<&str>,
 ) -> Result<()> {
     use crate::remote::JsonBody;
-    let mut path = format!("/$/mappings/{}/{}", enc(ds), enc(name));
+    let mut path = format!("/api/v1/datasets/{}/mappings/{}", enc(ds), enc(name));
     if let Some(d) = description {
         path.push_str(&format!("?description={}", enc(d)));
     }
@@ -810,7 +810,7 @@ fn remote_put(
 
 #[cfg(feature = "auth")]
 fn remote_get(r: &crate::remote::Remote, ds: &str, name: &str, version: Option<u64>) -> Result<()> {
-    let mut path = format!("/$/mappings/{}/{}", enc(ds), enc(name));
+    let mut path = format!("/api/v1/datasets/{}/mappings/{}", enc(ds), enc(name));
     if let Some(v) = version {
         path.push_str(&format!("?version={v}"));
     }
@@ -826,7 +826,7 @@ fn remote_get(_: &(), _: &str, _: &str, _: Option<u64>) -> Result<()> {
 
 #[cfg(feature = "auth")]
 fn remote_list(r: &crate::remote::Remote, ds: &str) -> Result<()> {
-    let j = r.get_json(&format!("/$/mappings/{}", enc(ds)))?;
+    let j = r.get_json(&format!("/api/v1/datasets/{}/mappings", enc(ds)))?;
     for m in j["mappings"].as_array().cloned().unwrap_or_default() {
         println!(
             "{}  v{}  {}  {}",
@@ -849,7 +849,7 @@ fn remote_delete(r: &crate::remote::Remote, ds: &str, name: &str) -> Result<()> 
     crate::cli::common::send_remote_request(
         r,
         reqwest::Method::DELETE,
-        &format!("/$/mappings/{}/{}", enc(ds), enc(name)),
+        &format!("/api/v1/datasets/{}/mappings/{}", enc(ds), enc(name)),
         Some(ds),
         None,
     )?;
@@ -910,7 +910,12 @@ fn remote_run(
     if let Some(b) = &inputs.base {
         q.push(format!("base={}", enc(b)));
     }
-    let path = format!("/{}/mappings/{}/run?{}", enc(ds), enc(name), q.join("&"));
+    let path = format!(
+        "/api/v1/datasets/{}/mappings/{}/run?{}",
+        enc(ds),
+        enc(name),
+        q.join("&")
+    );
     let mut req = r
         .req(reqwest::Method::POST, &path)
         .header("accept", "application/json");

@@ -1475,7 +1475,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             remote,
         } => {
             if remote.enabled() {
-                return remote.get("/$/repositories", &[]);
+                return remote.get("/api/v1/server/backups/repositories", &[]);
             }
             let path = config_path(&config)?;
             let f = load_or_empty(&path)?;

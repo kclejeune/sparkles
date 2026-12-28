@@ -184,10 +184,12 @@ impl Target {
         rest: &str,
         body: Option<&J>,
     ) -> Result<J> {
-        let path = format!(
-            "/$/jobs/{}{rest}",
-            crate::cli::common::percent_encode(dataset)
-        );
+        let ds = crate::cli::common::percent_encode(dataset);
+        let path = if rest == "/settings" {
+            format!("/api/v1/datasets/{ds}/settings/jobs")
+        } else {
+            format!("/api/v1/datasets/{ds}/jobs{rest}")
+        };
         crate::cli::common::send_remote_json(remote, method, &path, Some(dataset), body)
     }
 
@@ -243,7 +245,7 @@ impl Target {
                 let who = crate::cli::common::send_remote_json(
                     remote,
                     reqwest::Method::GET,
-                    "/$/whoami",
+                    "/api/v1/auth/me",
                     None,
                     None,
                 )?;
@@ -378,7 +380,7 @@ impl Target {
         })
     }
 
-    /// A run with its `analysis` member, as `GET /$/jobs/{ds}/{id}` answers it.
+    /// A run with its `analysis` member, as `GET /api/v1/datasets/{ds}/jobs/{id}` answers it.
     fn get(&self, run: Uuid, principal: &str) -> Result<J> {
         self.get_within(run, principal, None)?
             .with_context(|| format!("the server did not answer about run {run}"))
@@ -402,7 +404,7 @@ impl Target {
             #[cfg(feature = "auth")]
             Target::Remote { remote, dataset } => {
                 let path = format!(
-                    "/$/jobs/{}/{run}",
+                    "/api/v1/datasets/{}/jobs/{run}",
                     crate::cli::common::percent_encode(dataset)
                 );
                 let answer = crate::cli::common::get_remote_json_within(
@@ -430,7 +432,7 @@ impl Target {
             #[cfg(feature = "auth")]
             Target::Remote { dataset, .. } => json!({
                 "run": run,
-                "href": format!("/$/jobs/{}/{run}", crate::cli::common::percent_encode(dataset)),
+                "href": format!("/api/v1/datasets/{}/jobs/{run}", crate::cli::common::percent_encode(dataset)),
             }),
         }
     }
@@ -524,7 +526,7 @@ fn run_id(id: &J) -> Result<Uuid> {
     serde_json::from_value(id.clone()).context("the answer names no run")
 }
 
-/// The principal IRI that the server records for the caller `/$/whoami` describes. A
+/// The principal IRI that the server records for the caller `/api/v1/auth/me` describes. A
 /// personal token acts for its owner.
 #[cfg_attr(not(feature = "auth"), allow(dead_code))]
 fn caller_principal(principal: &J) -> Option<String> {
@@ -1235,7 +1237,7 @@ mod tests {
         let id = Uuid::nil();
         assert_eq!(
             text(&out),
-            format!("facts: run {id} queued\njob: /$/jobs/ds/{id}\n")
+            format!("facts: run {id} queued\njob: /api/v1/datasets/ds/jobs/{id}\n")
         );
         assert!(start.elapsed() < Duration::from_secs(20));
     }
@@ -1247,12 +1249,12 @@ mod tests {
             "name": "facts",
             "run": {"id": id, "state": "failed", "reason": "refused",
                     "analysis": {"freshness": "unknown", "checkedCommit": 4, "assessment": null}},
-            "job": {"run": id, "href": format!("/$/jobs/ds/{id}")},
+            "job": {"run": id, "href": format!("/api/v1/datasets/ds/jobs/{id}")},
         });
         assert_eq!(
             text(&out),
             format!(
-                "facts: run {id} failed, unknown at commit 4\nreason: refused\njob: /$/jobs/ds/{id}\n"
+                "facts: run {id} failed, unknown at commit 4\nreason: refused\njob: /api/v1/datasets/ds/jobs/{id}\n"
             )
         );
         assert_eq!(

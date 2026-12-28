@@ -1,5 +1,5 @@
-//! `sparkles tasks`: the background tasks of a server, through `GET /$/tasks`,
-//! `GET /$/tasks/{id}` and `DELETE /$/tasks/{id}`.
+//! `sparkles tasks`: the background tasks of a server, through `GET /api/v1/server/tasks`,
+//! `GET /api/v1/server/tasks/{id}` and `POST /api/v1/server/tasks/{id}/cancel`.
 
 use super::live::{LiveArgs, WatchArgs};
 use anyhow::{Result, bail};
@@ -95,7 +95,7 @@ mod remote {
                     args,
                     &list.watch,
                     || {
-                        let mut rows = live::rows(&r, "/$/tasks", "tasks", &STATES)?;
+                        let mut rows = live::rows(&r, "/api/v1/server/tasks", "tasks", &STATES)?;
                         rows.retain(|t| {
                             (!list.active || active(t)) && dataset.is_none_or(|d| concerns(t, d))
                         });
@@ -139,7 +139,7 @@ mod remote {
     }
 
     fn path(id: &str) -> String {
-        format!("/$/tasks/{}", enc(id))
+        format!("/api/v1/server/tasks/{}", enc(id))
     }
 
     fn fetch(r: &Remote, id: &str) -> Result<J> {
@@ -152,7 +152,7 @@ mod remote {
     }
 
     fn cancel(r: &Remote, id: &str, format: Format) -> Result<()> {
-        let answer = live::call(r, Method::DELETE, &path(id))?;
+        let answer = live::call(r, Method::POST, &format!("{}/cancel", path(id)))?;
         match answer.status {
             202 => {
                 // A task that waited for its turn has ended by the time of the answer.

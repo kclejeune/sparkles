@@ -157,20 +157,20 @@ fn settings_file_restart_reload_and_declared_datasets() {
         let s = Server::start(&data, &args);
         let (st, v) = s.call(
             "PATCH",
-            "/$/settings/demo/assistant",
+            "/api/v1/datasets/demo/settings/assistant",
             Some(json!({"historyDays": 7})),
         );
         assert_eq!(st, 200, "{v}");
         // A9
-        let (st, v) = s.call("DELETE", "/$/datasets/demo", None);
+        let (st, v) = s.call("DELETE", "/api/v1/datasets/demo", None);
         assert_eq!((st, v["code"].as_str()), (409, Some("declared-dataset")));
-        let (_, v) = s.call("GET", "/$/datasets/demo", None);
+        let (_, v) = s.call("GET", "/api/v1/datasets/demo", None);
         assert_eq!(v["declared"], true);
     }
     assert!(loc.join("assistant.json").exists());
     // a restart keeps the runtime value
     let s = Server::start(&data, &args);
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/demo/settings/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 7);
     assert_eq!(v["sources"]["historyDays"], "runtime");
     #[cfg(unix)]
@@ -188,13 +188,15 @@ fn check_settings_reload(s: &Server, f: &Path) {
     .unwrap();
     s.hup();
     eventually(|| {
-        s.call("GET", "/$/settings/demo/assistant", None).1["effective"]["explain"] == true
+        s.call("GET", "/api/v1/datasets/demo/settings/assistant", None)
+            .1["effective"]["explain"]
+            == true
     });
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/demo/settings/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 7);
     let (st, v) = s.call(
         "DELETE",
-        "/$/settings/demo/assistant?field=historyDays",
+        "/api/v1/datasets/demo/settings/assistant?field=historyDays",
         None,
     );
     assert_eq!(st, 200);
@@ -208,8 +210,8 @@ fn check_settings_reload(s: &Server, f: &Path) {
     .unwrap();
     s.hup();
     // Wait for the joint reload to finish before inspecting both file reports.
-    eventually(|| s.call("GET", "/$/settings", None).1["models"]["error"].is_string());
-    let (_, status) = s.call("GET", "/$/settings", None);
+    eventually(|| s.call("GET", "/api/v1/server/settings", None).1["models"]["error"].is_string());
+    let (_, status) = s.call("GET", "/api/v1/server/settings", None);
     for report in [&status, &status["models"]] {
         assert!(
             report["error"]
@@ -220,7 +222,7 @@ fn check_settings_reload(s: &Server, f: &Path) {
         assert!(report["errorAt"].is_string(), "{status}");
     }
     assert!(!status.to_string().contains("everything"), "{status}");
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/demo/settings/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 40);
     assert_eq!(v["effective"]["explain"], true);
 
@@ -230,14 +232,16 @@ fn check_settings_reload(s: &Server, f: &Path) {
     )
     .unwrap();
     s.hup();
-    eventually(|| s.call("GET", "/$/settings", None).1["models"].get("error") == Some(&J::Null));
-    let (code, status) = s.call("GET", "/$/settings", None);
+    eventually(|| {
+        s.call("GET", "/api/v1/server/settings", None).1["models"].get("error") == Some(&J::Null)
+    });
+    let (code, status) = s.call("GET", "/api/v1/server/settings", None);
     assert_eq!(code, 200, "{status}");
     for report in [&status, &status["models"]] {
         assert_eq!(report.get("error"), Some(&J::Null), "{status}");
         assert_eq!(report.get("errorAt"), Some(&J::Null), "{status}");
     }
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/demo/settings/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 50);
 }
 
@@ -380,20 +384,20 @@ fn check_editor(s: &Server, home: &Path, dir: &Path) {
     };
     let o = edit("", &json!({"historyDays": 9}), None).ok();
     assert!(o.stdout.contains("2 fields changed"), "{}", o.stdout);
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/demo/settings/assistant", None);
     assert_eq!(v["runtime"], json!({"historyDays": 9}));
     // a change made meanwhile is a 412: declining keeps the server's value
     let race = dir.join("race1");
     let o = edit("n\n", &json!({"historyDays": 12}), Some(&race));
     assert_eq!(o.code, Some(1));
     assert!(o.stderr.contains("since they were read"), "{}", o.stderr);
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/demo/settings/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 11);
     // accepting opens the editor again on the current settings
     let race = dir.join("race2");
     let o = edit("y\n", &json!({"historyDays": 12}), Some(&race)).ok();
     assert!(o.stderr.contains("since they were read"), "{}", o.stderr);
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/demo/settings/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 12);
     // a locked field in the editor is refused, and the user may decline to edit again
     let o = edit("n\n", &json!({"historyDays": 12, "send": "rows"}), None);
@@ -425,7 +429,7 @@ fn settings_commands() {
     );
     let (st, v) = s.call(
         "POST",
-        "/$/datasets",
+        "/api/v1/datasets",
         Some(json!({"dbName": "other", "dbType": "mem"})),
     );
     assert!(st == 200 || st == 201, "{st} {v}");
@@ -486,7 +490,7 @@ fn settings_commands() {
     assert!(o.stderr.contains("settings file"), "{}", o.stderr);
     let o = run(&["settings", "set", "demo", "nosuch.x=1"]);
     assert_eq!(o.code, Some(1));
-    assert!(o.stderr.contains("no settings kind"), "{}", o.stderr);
+    assert!(o.stderr.contains("unknown settings kind"), "{}", o.stderr);
 
     // diff: the runtime values against the declared values and defaults
     let o = run(&["settings", "diff"]).ok();
@@ -553,7 +557,7 @@ fn settings_commands() {
         "{}",
         o.stdout
     );
-    let (_, v) = s.call("GET", "/$/settings/demo/memory", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/demo/settings/memory", None);
     assert_eq!(v["runtime"], json!({}));
 
     // apply: defaults to every dataset, entries to theirs, locks reported
@@ -582,7 +586,7 @@ fn settings_commands() {
         "{}",
         o.stdout
     );
-    let (_, v) = s.call("GET", "/$/settings/other/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/other/settings/assistant", None);
     assert_eq!(v["runtime"], json!({"explain": true, "historyDays": 3}));
     assert_eq!(v["locked"], json!(["send"]));
     // a null in an entry resets that field, over a value the defaults give it too
@@ -596,7 +600,7 @@ fn settings_commands() {
     )
     .unwrap();
     run(&["settings", "apply", file.to_str().unwrap()]).ok();
-    let (_, v) = s.call("GET", "/$/settings/other/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/other/settings/assistant", None);
     assert_eq!(v["runtime"], json!({"explain": true}));
     // a patch that a lock refuses fails that dataset only
     std::fs::write(
@@ -687,7 +691,7 @@ fn memory_init_and_maintenance() {
     assert_eq!(a["extract"]["providers"][0]["provider"], "local", "{j:#}");
     assert_eq!(a["extract"]["providers"][0]["send"], "documents");
     assert!(a["note"].as_str().unwrap().contains("rows"));
-    let (_, v) = s.call("GET", "/$/settings/fresh/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/fresh/settings/assistant", None);
     assert_eq!(v["effective"]["send"], "documents");
     assert_eq!(v["sources"]["ingest"], "runtime");
     // a second init leaves the runtime values alone
@@ -715,13 +719,13 @@ fn memory_init_and_maintenance() {
         o.stdout
     );
     assert!(!o.stdout.contains("note:"), "{}", o.stdout);
-    let (_, v) = s.call("GET", "/$/settings/locked/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/locked/settings/assistant", None);
     assert_eq!(v["effective"]["send"], "schema");
 
     // --no-ingest
     let j = mem("plain", &["init", "--no-ingest", "--json"]).ok().json();
     assert_eq!(j["assistant"]["status"], "skipped");
-    let (_, v) = s.call("GET", "/$/settings/plain/assistant", None);
+    let (_, v) = s.call("GET", "/api/v1/datasets/plain/settings/assistant", None);
     assert_eq!(v["runtime"], json!({}));
 
     // maintenance: two sessions assert the same fact about known entities
@@ -951,8 +955,8 @@ fn index_settings_resolve_per_dataset_and_survive_server_restart() {
         "--loc",
         &two_loc,
     ];
-    let one_index = "/$/settings/one/index";
-    let two_index = "/$/settings/two/index";
+    let one_index = "/api/v1/datasets/one/settings/index";
+    let two_index = "/api/v1/datasets/two/settings/index";
     {
         let server = Server::start(&data, &args);
         let (status, first) = server.call("GET", one_index, None);
@@ -1106,9 +1110,18 @@ fn index_settings_resolve_per_dataset_and_survive_server_restart() {
 }
 
 fn compact_for_index_test(server: &Server, name: &str) {
-    let (status, task) = server.call("POST", &format!("/$/compact/{name}"), None);
+    let (name, query) = name
+        .split_once('@')
+        .map_or((name, String::new()), |(ds, b)| {
+            (ds, format!("?branch={b}"))
+        });
+    let (status, task) = server.call(
+        "POST",
+        &format!("/api/v1/datasets/{name}/compact{query}"),
+        None,
+    );
     assert_eq!(status, 202, "{task}");
-    let task_url = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    let task_url = format!("/api/v1/server/tasks/{}", task["id"].as_str().unwrap());
     eventually(|| {
         let (_, task) = server.call("GET", &task_url, None);
         if task["finished"].is_null() {
@@ -1133,7 +1146,7 @@ fn existing_server_codec_is_inherited_and_dataset_rename_rebinds_index_policy() 
         let server = Server::start(&data, &["--vocab-codec", "fsst"]);
         let (status, result) = server.call(
             "POST",
-            "/$/datasets",
+            "/api/v1/datasets",
             Some(json!({"dbName": "legacy", "dbType": "tdb2"})),
         );
         assert!(status == 200 || status == 201, "{status} {result}");
@@ -1142,8 +1155,8 @@ fn existing_server_codec_is_inherited_and_dataset_rename_rebinds_index_policy() 
     fsst_store(&data.join("databases/legacy"));
 
     let server = Server::start(&data, &["--settings", settings.to_str().unwrap()]);
-    let main = "/$/settings/legacy/index";
-    let branch = "/$/settings/legacy/index?branch=work";
+    let main = "/api/v1/datasets/legacy/settings/index";
+    let branch = "/api/v1/datasets/legacy/settings/index?branch=work";
     let (_, before) = server.call("GET", main, None);
     assert_eq!(before["effective"]["vocabCodec"], "fsst");
     assert_eq!(before["sources"]["vocabCodec"], "default");
@@ -1166,7 +1179,7 @@ fn existing_server_codec_is_inherited_and_dataset_rename_rebinds_index_policy() 
 
     let (status, response) = server.call("PATCH", main, Some(json!({"vocabCodec": "front"})));
     assert_eq!(status, 200, "{response}");
-    compact_for_index_test(&server, "legacy?branch=work");
+    compact_for_index_test(&server, "legacy@work");
     let (status, response) = server.call("DELETE", &format!("{main}?field=vocabCodec"), None);
     assert_eq!(status, 200, "{response}");
     let (_, main_defaults) = server.call("GET", main, None);
@@ -1187,12 +1200,12 @@ fn existing_server_codec_is_inherited_and_dataset_rename_rebinds_index_policy() 
     compact_for_index_test(&server, "legacy");
     assert!(fsst("legacy"));
     let (status, renamed) = server.call(
-        "POST",
+        "PATCH",
         "/api/v1/datasets/legacy",
         Some(json!({"name": "renamed"})),
     );
     assert_eq!(status, 200, "{renamed}");
-    let (status, renamed) = server.call("GET", "/$/settings/renamed/index", None);
+    let (status, renamed) = server.call("GET", "/api/v1/datasets/renamed/settings/index", None);
     assert_eq!(status, 200, "{renamed}");
     assert_eq!(
         renamed["effective"],
@@ -1238,7 +1251,7 @@ fn index_settings_put_omitting_codec_keeps_inherited_fsst() {
     let server = Server::start(&temp.path().join("data"), &["--loc", &loc]);
     let (status, response) = server.call(
         "PUT",
-        "/$/settings/demo/index",
+        "/api/v1/datasets/demo/settings/index",
         Some(json!({"patterns": false})),
     );
     assert_eq!(status, 200, "{response}");
@@ -1263,7 +1276,7 @@ fn index_settings_put_omitting_patterns_keeps_invocation_default() {
     );
     let (status, response) = server.call(
         "PUT",
-        "/$/settings/demo/index",
+        "/api/v1/datasets/demo/settings/index",
         Some(json!({"vocabCodec": "fsst"})),
     );
     assert_eq!(status, 200, "{response}");
@@ -1282,7 +1295,7 @@ fn index_settings_put_explicit_inherited_codec_keeps_a_durable_pin() {
         let server = Server::start(&data, &["--loc", &loc]);
         let (status, response) = server.call(
             "PUT",
-            "/$/settings/demo/index",
+            "/api/v1/datasets/demo/settings/index",
             Some(json!({"vocabCodec": "fsst"})),
         );
         assert_eq!(status, 200, "{response}");
@@ -1290,7 +1303,7 @@ fn index_settings_put_explicit_inherited_codec_keeps_a_durable_pin() {
         assert_eq!(response["sources"]["vocabCodec"], "runtime");
     }
     let server = Server::start(&data, &["--vocab-codec", "front", "--loc", &loc]);
-    let (_, response) = server.call("GET", "/$/settings/demo/index", None);
+    let (_, response) = server.call("GET", "/api/v1/datasets/demo/settings/index", None);
     assert_eq!(response["effective"]["vocabCodec"], "fsst");
     assert_eq!(response["sources"]["vocabCodec"], "runtime");
 }
@@ -1323,7 +1336,7 @@ fn index_settings_diff_uses_the_servers_base() {
             .ok()
             .json()
         };
-        let url = "/$/settings/demo/index";
+        let url = "/api/v1/datasets/demo/settings/index";
         let (status, response) = server.call(
             "PUT",
             url,
@@ -1369,13 +1382,13 @@ fn in_memory_index_settings_rebind_after_dataset_rename() {
     );
     let (status, result) = server.call(
         "POST",
-        "/$/datasets",
+        "/api/v1/datasets",
         Some(json!({"dbName": "original", "dbType": "mem"})),
     );
     assert!(status == 200 || status == 201, "{status} {result}");
     let (status, result) = server.call(
         "PATCH",
-        "/$/settings/original/index",
+        "/api/v1/datasets/original/settings/index",
         Some(json!({"patterns": false})),
     );
     assert_eq!(status, 200, "{result}");
@@ -1384,12 +1397,12 @@ fn in_memory_index_settings_rebind_after_dataset_rename() {
         json!({"vocabCodec": "front", "patterns": false})
     );
     let (status, result) = server.call(
-        "POST",
+        "PATCH",
         "/api/v1/datasets/original",
         Some(json!({"name": "renamed"})),
     );
     assert_eq!(status, 200, "{result}");
-    let (status, result) = server.call("GET", "/$/settings/renamed/index", None);
+    let (status, result) = server.call("GET", "/api/v1/datasets/renamed/settings/index", None);
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["sources"]["vocabCodec"], "declared");
     assert_eq!(result["runtime"], json!({"patterns": false}));
@@ -1404,10 +1417,12 @@ fn in_memory_index_settings_rebind_after_dataset_rename() {
         std::fs::write(&settings, "{}").unwrap();
         server.hup();
         eventually(|| {
-            server.call("GET", "/$/settings/renamed/index", None).1["sources"]["vocabCodec"]
+            server
+                .call("GET", "/api/v1/datasets/renamed/settings/index", None)
+                .1["sources"]["vocabCodec"]
                 == "default"
         });
-        let (_, result) = server.call("GET", "/$/settings/renamed/index", None);
+        let (_, result) = server.call("GET", "/api/v1/datasets/renamed/settings/index", None);
         assert_eq!(result["effective"]["vocabCodec"], "fsst");
     }
 }

@@ -158,7 +158,10 @@ pub fn export(args: ExportArgs, opts: StoreOptions) -> Result<()> {
                 args.target.dataset.as_deref(),
                 args.target.insecure_http,
             )?;
-            let mut route = format!("/$/export/{}", crate::cli::common::percent_encode(ds));
+            let mut route = format!(
+                "/api/v1/datasets/{}/archive",
+                crate::cli::common::percent_encode(ds)
+            );
             let mut params = Vec::new();
             if let Some(at) = args.at {
                 params.push(format!("at={}", crate::cli::common::percent_encode(&at)));

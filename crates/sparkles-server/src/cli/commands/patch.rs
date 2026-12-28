@@ -32,7 +32,7 @@ pub struct PatchArgs {
     /// The form of the patches: text or binary (RDF Thrift)
     #[arg(long, value_parser = ["text", "binary"])]
     format: Option<String>,
-    /// A message recorded with each commit (shown by `log` and in /$/commits)
+    /// A message recorded with each commit (shown by `log` and in /api/v1/datasets/{ds}/commits)
     #[arg(long)]
     message: Option<String>,
     /// A server to send the patches to instead of a local database (with --dataset)

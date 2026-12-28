@@ -69,7 +69,9 @@ fn version_path(resource: &str, version: &str) -> Result<String> {
     if !crate::resources::valid_version(version) {
         bail!("invalid resource version {version:?}");
     }
-    Ok(format!("/$/resources/{resource}/versions/{version}"))
+    Ok(format!(
+        "/api/v1/server/catalog/resources/{resource}/versions/{version}"
+    ))
 }
 
 fn resource_id(s: &str) -> Result<&str> {
@@ -95,16 +97,28 @@ pub(crate) fn run(args: SourceArgs) -> Result<()> {
     let (method, path, body) = match args.command {
         Command::List { all } => (
             Method::GET,
-            if all { "/$/resources" } else { "/$/sources" }.into(),
+            if all {
+                "/api/v1/server/catalog/resources"
+            } else {
+                "/api/v1/server/catalog/sources"
+            }
+            .into(),
             None,
         ),
         Command::Add { document } => {
             let bytes =
                 std::fs::read(&document).with_context(|| format!("read {}", document.display()))?;
-            (Method::POST, "/$/resources".into(), Some(bytes))
+            (
+                Method::POST,
+                "/api/v1/server/catalog/resources".into(),
+                Some(bytes),
+            )
         }
         Command::Delete { resource } => {
-            let path = format!("/$/resources/{}", resource_id(&resource)?);
+            let path = format!(
+                "/api/v1/server/catalog/resources/{}",
+                resource_id(&resource)?
+            );
             let existing = remote.check(remote.req(Method::GET, &path).send(), None)?;
             let etag = existing
                 .headers()
@@ -125,12 +139,12 @@ pub(crate) fn run(args: SourceArgs) -> Result<()> {
         }
         Command::Plan { recipe } => (
             Method::POST,
-            "/$/sources/plan".into(),
+            "/api/v1/server/catalog/sources/plan".into(),
             Some(std::fs::read(recipe)?),
         ),
         Command::Harvest { kind, document } => (
             Method::POST,
-            "/$/sources/harvest".into(),
+            "/api/v1/server/catalog/sources/harvest".into(),
             Some(serde_json::to_vec(
                 &json!({"kind": kind, "document": std::fs::read_to_string(document)?}),
             )?),
@@ -142,18 +156,21 @@ pub(crate) fn run(args: SourceArgs) -> Result<()> {
         ),
         Command::Load { dataset, recipe } => (
             Method::POST,
-            format!("/$/sources/{}/load", dataset_name(&dataset)?),
+            format!("/api/v1/datasets/{}/catalog/load", dataset_name(&dataset)?),
             Some(std::fs::read(recipe)?),
         ),
         Command::Manifest { dataset, commit } => (
             Method::GET,
-            format!("/$/sources/{}/manifests/{commit}", dataset_name(&dataset)?),
+            format!(
+                "/api/v1/datasets/{}/catalog/manifests/{commit}",
+                dataset_name(&dataset)?
+            ),
             None,
         ),
         Command::Reload { dataset, commit } => (
             Method::POST,
             format!(
-                "/$/sources/{}/manifests/{commit}/reload",
+                "/api/v1/datasets/{}/catalog/manifests/{commit}/reload",
                 dataset_name(&dataset)?
             ),
             None,
@@ -192,7 +209,7 @@ pub(crate) fn run(args: SourceArgs) -> Result<()> {
         } => (
             Method::POST,
             format!(
-                "/$/resources/{}/mint/{}",
+                "/api/v1/server/catalog/resources/{}/mint/{}",
                 resource_id(&resource)?,
                 dataset_name(&dataset)?
             ),

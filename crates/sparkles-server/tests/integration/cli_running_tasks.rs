@@ -269,7 +269,7 @@ fn tasks_show_watches_until_the_task_ends() {
     let args = ["tasks", "show", "7", "--watch", "--interval", "0.1"];
     let out = s.run(&args);
     common::assert_exit_code(&out, 0, &args);
-    assert_eq!(s.seen(), ["GET /$/tasks/7"; 3]);
+    assert_eq!(s.seen(), ["GET /api/v1/server/tasks/7"; 3]);
     assert!(common::stdout(&out).contains("state        done\n"));
     assert_eq!(common::stderr(&out), "");
 
@@ -298,19 +298,19 @@ fn tasks_show_watches_until_the_task_ends() {
 #[test]
 fn tasks_cancel_reports_what_the_server_decided() {
     let s = Scripted::start(|method, path, _| {
-        assert_eq!(method, "DELETE");
-        match path {
-            "/$/tasks/7" => (202, task("running")),
-            "/$/tasks/6" => {
+        assert_eq!(method, "POST");
+        match path.strip_suffix("/cancel").unwrap() {
+            "/api/v1/server/tasks/7" => (202, task("running")),
+            "/api/v1/server/tasks/6" => {
                 let mut queued = task("cancelled");
                 queued["id"] = "6".into();
                 (202, queued)
             }
-            "/$/tasks/8" => (
+            "/api/v1/server/tasks/8" => (
                 409,
                 json!({ "error": "task 8 has finished", "code": "not-cancellable" }),
             ),
-            "/$/tasks/9" => (403, json!({ "error": "admin access to /wiki required" })),
+            "/api/v1/server/tasks/9" => (403, json!({ "error": "admin access to /wiki required" })),
             _ => (404, json!({ "error": "no such task" })),
         }
     });
@@ -335,7 +335,10 @@ fn tasks_cancel_reports_what_the_server_decided() {
             common::stderr(&out)
         );
     }
-    assert_eq!(s.seen().last().unwrap(), "DELETE /$/tasks/a%2Fb");
+    assert_eq!(
+        s.seen().last().unwrap(),
+        "POST /api/v1/server/tasks/a%2Fb/cancel"
+    );
 }
 
 /// A proxy, another server or another task can answer with a success, which is none of the

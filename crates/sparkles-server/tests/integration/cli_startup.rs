@@ -77,7 +77,7 @@ fn data_with_a_bad_dataset(dir: &Path) -> std::path::PathBuf {
         .unwrap();
     for n in ["a", "bad"] {
         let r = c
-            .post(format!("{}/$/datasets?dbName={n}&dbType=tdb2", s.base))
+            .post(format!("{}/api/v1/datasets?dbName={n}&dbType=tdb2", s.base))
             .send()
             .unwrap();
         assert!(r.status().is_success(), "{}", r.text().unwrap());
@@ -192,15 +192,19 @@ fn port_zero_reports_each_servers_own_listener() {
     assert_eq!(settled(&mut first).0, 200);
     assert_eq!(settled(&mut second).0, 200);
     assert_eq!(
-        get(&format!("{}/$/datasets/first", first.base)).unwrap().0,
+        get(&format!("{}/api/v1/datasets/first", first.base))
+            .unwrap()
+            .0,
         200
     );
     assert_eq!(
-        get(&format!("{}/$/datasets/first", second.base)).unwrap().0,
+        get(&format!("{}/api/v1/datasets/first", second.base))
+            .unwrap()
+            .0,
         404
     );
     assert_eq!(
-        get(&format!("{}/$/datasets/second", second.base))
+        get(&format!("{}/api/v1/datasets/second", second.base))
             .unwrap()
             .0,
         200
@@ -454,7 +458,12 @@ fn deployment_reopens_after_drain_and_excludes_a_second_writer() {
         let log = dir.path().join(format!("server-{watch}.log"));
         let mut server = start(&data, &args, &log);
         assert_eq!(settled(&mut server).0, 200);
-        assert_eq!(get(&format!("{}/$/ping", server.base)).unwrap().0, 200);
+        assert_eq!(
+            get(&format!("{}/api/v1/server/live", server.base))
+                .unwrap()
+                .0,
+            200
+        );
         let mut other = common::ServerProcess::spawn(
             common::serve().args(args),
             std::fs::File::create(dir.path().join("second.log")).unwrap(),
@@ -558,7 +567,7 @@ fn deployment_limits_reach_the_running_server() {
         &dir.path().join("serve.log"),
     );
     assert_eq!(settled(&mut s).0, 200);
-    let (_, status) = get(&format!("{}/$/server", s.base)).unwrap();
+    let (_, status) = get(&format!("{}/api/v1/server", s.base)).unwrap();
     assert_eq!(status["limits"]["maxRows"], 456, "{status}");
     assert_eq!(status["limits"]["maxUpdateBodyBytes"], 1 << 20);
     let (_, memory) = get(&format!("{}/api/v1/server/memory", s.base)).unwrap();
@@ -669,7 +678,7 @@ fn a_segment_tier_opens_with_the_server() {
         .no_proxy()
         .build()
         .unwrap()
-        .post(format!("{}/$/datasets?dbName=m&dbType=mem", s.base))
+        .post(format!("{}/api/v1/datasets?dbName=m&dbType=mem", s.base))
         .send()
         .unwrap();
     assert!(r.status().is_success(), "{r:?}");

@@ -67,7 +67,7 @@ fn remote(a: &QuotaArgs) -> Result<J> {
         a.dataset.as_deref(),
         a.insecure_http,
         method,
-        |ds| format!("/$/quota/{ds}"),
+        |ds| format!("/api/v1/datasets/{ds}/settings/quota"),
         body.as_ref(),
     )
 }

@@ -29,7 +29,7 @@ fn connect(port: u16) -> TcpStream {
 
 /// HEAD leaves no body to read before the next request on this socket.
 fn ping(mut s: &TcpStream) -> std::io::Result<()> {
-    s.write_all(b"HEAD /$/ping HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    s.write_all(b"HEAD /api/v1/server/live HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
     let mut reader = BufReader::new(s);
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
@@ -53,7 +53,7 @@ fn serve_times_out_dripping_headers_while_answering_other_clients() {
         &dir.path().join("serve.log"),
     );
     common::wait_ready(port);
-    let url = format!("http://127.0.0.1:{port}/$/metrics");
+    let url = format!("http://127.0.0.1:{port}/api/v1/server/metrics");
     let metric = metrics(&url);
     let timed_out = "sparkles_http_connections_closed_total{reason=\"header_timeout\"}";
     // The first request also has a transport deadline. On a reused connection
@@ -65,7 +65,7 @@ fn serve_times_out_dripping_headers_while_answering_other_clients() {
             ping(&slow).unwrap();
         }
         let start = Instant::now();
-        slow.write_all(b"GET /$/ping HTTP/1.1\r\nHost: localhost\r\nX-Test: ")
+        slow.write_all(b"GET /api/v1/server/live HTTP/1.1\r\nHost: localhost\r\nX-Test: ")
             .unwrap();
         slow.set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();

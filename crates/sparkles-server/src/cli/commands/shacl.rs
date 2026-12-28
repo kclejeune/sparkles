@@ -123,7 +123,49 @@ pub fn run(cmd_args: ShaclCommandArgs, opts: StoreOptions) -> Result<()> {
     vopts.timeout = timeout;
     let report = sparkles_shacl::validate(&snap, &shapes, &vopts)?;
     let mut out = std::io::stdout().lock();
-    out.write_all(&shacl::write_report(&report, fmt)?)?;
+    if fmt == shacl::ReportFormat::Text {
+        let mut diagnostic = crate::cli::diagnostic::Diagnostic::new(store.prefixes());
+        writeln!(
+            out,
+            "conforms: {} ({} results)",
+            report.conforms,
+            report.results.len()
+        )?;
+        for r in &report.results {
+            let severity = r
+                .severity
+                .as_str()
+                .rsplit('#')
+                .next()
+                .unwrap_or("Violation");
+            diagnostic.show(
+                &mut out,
+                &format!("{severity}[SHACL]"),
+                &r.focus_node.to_string(),
+                &[
+                    ("constraint", r.source_constraint_component.to_string()),
+                    ("shape", r.source_shape.to_string()),
+                    (
+                        "path",
+                        r.result_path
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                    ),
+                    (
+                        "value",
+                        r.value
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                    ),
+                    ("message", r.message().unwrap_or_default().into()),
+                ],
+            )?;
+        }
+    } else {
+        out.write_all(&shacl::write_report(&report, fmt)?)?;
+    }
     if fmt == shacl::ReportFormat::Json {
         writeln!(out)?;
     }

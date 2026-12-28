@@ -537,7 +537,10 @@ fn remote_relink(target: &Target, name: &str, format: RelinkFormat) -> Result<()
         remote
             .req(
                 reqwest::Method::POST,
-                &format!("/$/branches/{ds}/{}/relink", name.replace('/', "%2F")),
+                &format!(
+                    "/api/v1/datasets/{ds}/branches/{}/relink",
+                    name.replace('/', "%2F")
+                ),
             )
             .header("Prefer", "respond-async")
             .send(),
@@ -556,7 +559,7 @@ fn remote_relink(target: &Target, name: &str, format: RelinkFormat) -> Result<()
         }
         let mut message = String::new();
         report = loop {
-            let task = remote.get_json(&format!("/$/tasks/{id}"))?;
+            let task = remote.get_json(&format!("/api/v1/server/tasks/{id}"))?;
             if let Some(next) = task["message"].as_str().filter(|m| *m != message) {
                 eprintln!("{next}");
                 message = next.to_owned();
@@ -882,7 +885,7 @@ fn remote_send(t: &Target, method: &str, rest: &str, body: Option<J>) -> Result<
             t.dataset.as_deref(),
             t.insecure_http,
             method,
-            |ds| format!("/$/branches/{ds}{rest}"),
+            |ds| format!("/api/v1/datasets/{ds}/branches{rest}"),
             body.as_ref(),
         )?;
         return Ok(J::Null);
@@ -892,7 +895,7 @@ fn remote_send(t: &Target, method: &str, rest: &str, body: Option<J>) -> Result<
         t.dataset.as_deref(),
         t.insecure_http,
         method,
-        |ds| format!("/$/branches/{ds}{rest}"),
+        |ds| format!("/api/v1/datasets/{ds}/branches{rest}"),
         body.as_ref(),
     )
 }
@@ -1264,9 +1267,7 @@ fn parse_resolution(v: &J) -> Result<sparkles::branch::Resolution> {
 /// Run a merge, revert or cherry-pick on a server, or preview it. `path` is the route
 /// with the query its POST takes, and `body` holds every option.
 ///
-/// A preview is a GET, which a read-only server answers too. Its query holds each option
-/// of `body` but resolutions and expected heads. With one of those the preview is the
-/// POST's dry run, so it always judges the merge that was asked for.
+/// Native previews submit the same options with an explicit dryRun flag.
 #[cfg(feature = "auth")]
 fn remote_conflict_outcome(
     r: &crate::remote::Remote,
@@ -1276,21 +1277,13 @@ fn remote_conflict_outcome(
     mut body: J,
 ) -> Result<Out> {
     use crate::remote::JsonBody;
-    let resp = if dry_run && body.get("resolutions").is_none() && body.get("expect").is_none() {
-        let sep = if path.contains('?') { '&' } else { '?' };
-        let query = preview_query(&body)?;
-        r.req(reqwest::Method::GET, &format!("{path}{sep}{query}"))
-            .send()
-    } else {
-        if dry_run {
-            body["dryRun"] = true.into();
-        }
-        r.req(reqwest::Method::POST, path)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-    }
-    .with_context(|| format!("cannot reach {}", r.base))?;
+    prepare_merge(&mut body, dry_run)?;
+    let resp = r
+        .req(reqwest::Method::POST, path)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .with_context(|| format!("cannot reach {}", r.base))?;
     let status = resp.status();
     if !status.is_success() && status != reqwest::StatusCode::UNAUTHORIZED {
         let text = resp.text()?;
@@ -1337,35 +1330,15 @@ fn refused_preview(j: &J) -> Option<J> {
     Some(j)
 }
 
-/// The options of a request body as the query of its GET preview. An option without a
-/// query parameter is an error, since a preview without it would show another merge.
 #[cfg(feature = "auth")]
-fn preview_query(body: &J) -> Result<String> {
-    let mut q = form_urlencoded::Serializer::new(String::new());
-    for (k, v) in body.as_object().into_iter().flatten() {
-        match (k.as_str(), v) {
-            // it changes nothing that a preview shows, but the merge refuses a bad one
-            ("message", J::String(m)) => {
-                sparkles::annotations::validate_user_message(m)?;
-            }
-            ("exempt", J::Array(iris)) => {
-                for iri in iris.iter().filter_map(J::as_str) {
-                    q.append_pair(k, iri);
-                }
-            }
-            ("squash", J::Bool(b)) => {
-                q.append_pair(k, if *b { "true" } else { "false" });
-            }
-            (
-                "source" | "target" | "ff" | "conflicts" | "onConflict" | "inferences",
-                J::String(s),
-            ) => {
-                q.append_pair(k, s);
-            }
-            _ => bail!("the server's preview does not take {k}"),
-        }
+fn prepare_merge(body: &mut J, dry_run: bool) -> Result<()> {
+    if let Some(message) = body["message"].as_str() {
+        sparkles::annotations::validate_user_message(message)?;
     }
-    Ok(q.finish())
+    if dry_run {
+        body["dryRun"] = true.into();
+    }
+    Ok(())
 }
 
 #[cfg(feature = "auth")]
@@ -1415,7 +1388,13 @@ fn remote_merge(a: &MergeArgs, res: Option<J>) -> Result<Out> {
     if let Some(m) = &a.message {
         body["message"] = m.clone().into();
     }
-    remote_conflict_outcome(&r, ds, a.dry_run, &format!("/$/merge/{ds}"), body)
+    remote_conflict_outcome(
+        &r,
+        ds,
+        a.dry_run,
+        &format!("/api/v1/datasets/{ds}/merge"),
+        body,
+    )
 }
 
 #[cfg(not(feature = "auth"))]
@@ -1455,7 +1434,11 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
     }
     if let Out::Refused(j) = out {
         print_gate(&j["gate"]);
-        println!("nothing merged");
+        if a.dry_run {
+            println!("the merge would be refused");
+        } else {
+            println!("nothing merged");
+        }
         return Ok(());
     }
     let base = match j["base"]["branch"].as_str() {
@@ -1826,7 +1809,7 @@ fn remote_pick(pick: &Pick, branch: &str, a: &PickArgs, res: Option<J>) -> Resul
     if let Some(m) = &a.message {
         body["message"] = m.clone().into();
     }
-    let path = format!("/$/{route}/{ds}?{}", q.finish());
+    let path = format!("/api/v1/datasets/{ds}/{route}?{}", q.finish());
     remote_conflict_outcome(&r, ds, a.dry_run, &path, body)
 }
 
@@ -1871,22 +1854,14 @@ mod merge_tests {
             "source": "a b", "ff": "only", "squash": true, "message": "m",
             "exempt": ["urn:p", "urn:q"], "inferences": "include",
         });
-        let q = preview_query(&body).unwrap();
-        for part in [
-            "source=a+b",
-            "ff=only",
-            "squash=true",
-            "exempt=urn%3Ap",
-            "exempt=urn%3Aq",
-            "inferences=include",
-        ] {
-            assert!(q.split('&').any(|p| p == part), "{part}: {q}");
-        }
-        for key in ["resolutions", "expect", "gateOverride", "base"] {
-            let e = preview_query(&json!({ key: {} })).unwrap_err();
-            assert!(e.to_string().contains(key), "{e}");
-        }
-        let e = preview_query(&json!({ "message": "a\u{7}b" })).unwrap_err();
+        let mut preview = body.clone();
+        prepare_merge(&mut preview, true).unwrap();
+        assert_eq!(
+            preview.as_object_mut().unwrap().remove("dryRun"),
+            Some(json!(true))
+        );
+        assert_eq!(preview, body);
+        let e = prepare_merge(&mut json!({ "message": "a\u{7}b" }), true).unwrap_err();
         assert!(e.to_string().contains("U+0007"), "{e}");
     }
 

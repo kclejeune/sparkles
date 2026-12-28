@@ -2,6 +2,13 @@
 
 pub(crate) mod commands;
 pub(crate) mod common;
+#[cfg(any(
+    feature = "shacl",
+    feature = "shex",
+    feature = "reasoning",
+    feature = "ontology"
+))]
+mod diagnostic;
 mod discovery;
 pub(crate) mod progress;
 mod report;
@@ -495,7 +502,7 @@ pub(crate) enum Cmd {
     Views(commands::views::ViewsArgs),
     /// Define, run and inspect maintained analyses, on a local database or on a server
     Analysis(commands::analysis::AnalysisArgs),
-    /// Ask a server whether it is ready (GET /$/ready), over HTTPS or HTTP: exit status 0
+    /// Ask a server whether it is ready (GET /api/v1/server/ready), over HTTPS or HTTP: exit status 0
     /// when it answers 200. The container image's health check runs it.
     #[cfg(feature = "auth")]
     Ping(commands::ping::PingArgs),
@@ -544,7 +551,7 @@ pub(crate) enum Cmd {
     /// Manage dataset replication: status, promote, demote, pause, resume, reseed, follow
     Replication(replication::cli::ReplicationCmd),
     /// Print the OpenAPI 3.1 description of the HTTP API (also served at
-    /// /$/openapi.json and /$/openapi.yaml)
+    /// /api/v1/openapi.json and /api/v1/openapi.yaml)
     Openapi {
         /// json or yaml
         #[arg(long, value_enum, default_value_t = openapi::OutputFormat::Json)]

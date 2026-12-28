@@ -255,12 +255,12 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
         Ok(())
     };
     let (method, path, body, dataset) = match cmd {
-        DatasetCmd::List { .. } => (Method::GET, "/$/datasets".into(), None, None),
+        DatasetCmd::List { .. } => (Method::GET, "/api/v1/datasets".into(), None, None),
         DatasetCmd::Create { name, kind, .. } => {
             valid(name)?;
             (
                 Method::POST,
-                "/$/datasets".into(),
+                "/api/v1/datasets".into(),
                 Some(json!({"dbName": name,
                 "dbType": if kind == "persistent" {"persistent"} else {"mem"}})),
                 None,
@@ -270,7 +270,7 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
             valid(name)?;
             (
                 Method::DELETE,
-                format!("/$/datasets/{name}"),
+                format!("/api/v1/datasets/{name}"),
                 None,
                 Some(name.as_str()),
             )
@@ -279,8 +279,8 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
             valid(name)?;
             valid(new_name)?;
             (
-                Method::POST,
-                format!("/$/datasets/{name}/rename"),
+                Method::PATCH,
+                format!("/api/v1/datasets/{name}"),
                 Some(json!({"name": new_name})),
                 Some(name.as_str()),
             )
@@ -297,7 +297,7 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
             valid(name)?;
             (
                 Method::POST,
-                format!("/$/datasets/{source}/clone"),
+                format!("/api/v1/datasets/{source}/clone"),
                 Some(json!({"name": name, "at": at, "inferences": inferences, "jobs": jobs})),
                 Some(source.as_str()),
             )
@@ -316,7 +316,7 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
             value = crate::cli::common::send_remote_json(
                 &remote,
                 Method::GET,
-                &format!("/$/tasks/{id}"),
+                &format!("/api/v1/server/tasks/{id}"),
                 dataset,
                 None,
             )?;
@@ -342,7 +342,7 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
         return crate::cli::common::send_remote_json(
             &remote,
             Method::GET,
-            &format!("/$/datasets/{name}"),
+            &format!("/api/v1/datasets/{name}"),
             Some(name),
             None,
         );

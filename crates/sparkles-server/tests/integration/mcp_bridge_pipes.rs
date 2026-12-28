@@ -41,7 +41,7 @@ async fn overload_burst_through_pipes_preserves_cancellation_and_all_replies() {
     timeout(Duration::from_secs(20), async {
         let (seen, mut requests) = mpsc::unbounded_channel();
         let app = Router::new().route(
-            "/$/mcp",
+            "/mcp",
             post(move |Json(msg): Json<Value>| {
                 let seen = seen.clone();
                 async move {
@@ -119,7 +119,7 @@ async fn stalled_stdout_pipe_exits_with_stdin_open_and_no_second_line() {
     timeout(Duration::from_secs(20), async {
         let (seen, mut requests) = mpsc::unbounded_channel();
         let app = Router::new().route(
-            "/$/mcp",
+            "/mcp",
             post(move |Json(msg): Json<Value>| {
                 let seen = seen.clone();
                 async move {

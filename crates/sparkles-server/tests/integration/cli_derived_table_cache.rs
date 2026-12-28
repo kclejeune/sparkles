@@ -78,7 +78,10 @@ impl Server {
 
     fn demand_twice(&self) {
         self.client
-            .post(format!("{}/$/datasets?dbName=ds&dbType=mem", self.base))
+            .post(format!(
+                "{}/api/v1/datasets?dbName=ds&dbType=mem",
+                self.base
+            ))
             .send()
             .unwrap()
             .error_for_status()
@@ -119,7 +122,7 @@ fn serve_applies_the_cache_budget_and_reports_retained_usage() {
     ] {
         let server = Server::start(&args);
         server.demand_twice();
-        let all = server.json("/$/stats");
+        let all = server.json("/api/v1/server/stats");
         let cache = &all["derivedTableCache"];
         assert_eq!(cache["scope"], "process");
         assert_eq!(cache["capacityBytes"], capacity);
@@ -134,7 +137,10 @@ fn serve_applies_the_cache_budget_and_reports_retained_usage() {
             assert!(cache["tables"].as_u64().unwrap() > 0);
             assert!(cache["hits"].as_u64().unwrap() > 0);
         }
-        assert_eq!(&server.json("/$/stats/ds")["derivedTableCache"], cache);
+        assert_eq!(
+            &server.json("/api/v1/datasets/ds/stats")["derivedTableCache"],
+            cache
+        );
         let memory = server.json("/api/v1/server/memory");
         assert_eq!(&memory["caches"]["derivedTable"], cache);
         assert_eq!(memory["pool"]["capacityBytes"], 64u64 << 20);

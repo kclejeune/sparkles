@@ -349,7 +349,7 @@ impl Bar {
         }
     }
 
-    /// Show the progress of a server's task as `/$/tasks/{id}` describes it.
+    /// Show the progress of a server's task as `/api/v1/server/tasks/{id}` describes it.
     #[cfg(any(feature = "backup", feature = "auth"))]
     pub(crate) fn show_task(&self, task: &serde_json::Value) {
         if let Some(painter) = &self.0 {

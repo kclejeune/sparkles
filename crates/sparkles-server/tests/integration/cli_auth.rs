@@ -603,7 +603,7 @@ fn browser_login() {
     let _ = child.wait();
 }
 
-/// `sparkles mcp --url`: a stdio bridge to the `/$/mcp` of a running server, signed in
+/// `sparkles mcp --url`: a stdio bridge to the `/mcp` of a running server, signed in
 /// with the saved login or `--token`.
 #[cfg(feature = "mcp")]
 #[test]

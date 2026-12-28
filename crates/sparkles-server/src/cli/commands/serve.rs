@@ -226,7 +226,7 @@ pub struct ServeArgs {
     )]
     pub geo_grids: Option<PathBuf>,
     /// Set a dataset's write-time validation at startup from NAME=CONFIG.json (the
-    /// body of PUT /$/validation/{ds}), or with NAME alone validate it with the
+    /// body of PUT /api/v1/datasets/{ds}/settings/validation), or with NAME alone validate it with the
     /// configuration it has; the data is validated in full and the result logged
     #[arg(
         long,
@@ -313,14 +313,14 @@ pub struct ServeArgs {
     /// Do not log one line per request (target `sparkles::access`)
     #[arg(long, help_heading = "Logging, metrics, and tracing")]
     pub no_access_log: bool,
-    /// Disable /$/metrics and stop recording request metrics
+    /// Disable /api/v1/server/metrics and stop recording request metrics
     #[arg(long, help_heading = "Logging, metrics, and tracing")]
     pub no_metrics: bool,
     /// Datasets with their own metric labels; the others share `$other`
     #[arg(long, default_value_t = obs::DEFAULT_METRICS_MAX_DATASETS, help_heading = "Logging, metrics, and tracing")]
     pub metrics_max_datasets: usize,
     /// Also expose Fuseki's metric names (fuseki_requests, fuseki_requests_good,
-    /// fuseki_requests_bad, ...) on /$/metrics, for dashboards built for Fuseki
+    /// fuseki_requests_bad, ...) on /api/v1/server/metrics, for dashboards built for Fuseki
     #[arg(
         long,
         conflicts_with = "no_metrics",
@@ -568,7 +568,7 @@ pub struct ServeArgs {
     /// socket
     #[arg(long, value_name = "NAME", help_heading = "Network and HTTP")]
     pub public_host: Vec<String>,
-    /// Who may use POST /$/format: on (every caller the server admits), authenticated
+    /// Who may use POST /api/v1/tools/format: on (every caller the server admits), authenticated
     /// (not the anonymous principal) or off
     #[cfg(feature = "fmt")]
     #[arg(long, value_enum, default_value_t = state::FormatEndpoint::On, value_name = "MODE", help_heading = "Optional services and models")]
@@ -745,7 +745,7 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub schema_statistics_above: state::StatisticsAbove,
-    /// Largest request body of POST /$/format, in MiB (0: unlimited)
+    /// Largest request body of POST /api/v1/tools/format, in MiB (0: unlimited)
     #[cfg(feature = "fmt")]
     #[arg(
         long,

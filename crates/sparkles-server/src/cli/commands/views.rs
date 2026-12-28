@@ -223,7 +223,7 @@ fn remote(a: &ViewsArgs) -> Result<J> {
     };
     let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
     let enc = |s: &str| -> String { form_urlencoded::byte_serialize(s.as_bytes()).collect() };
-    let base = format!("/$/views/{}", enc(ds));
+    let base = format!("/api/v1/datasets/{}/views", enc(ds));
     match &a.cmd {
         ViewsCmd::List => send_remote_json(&r, Method::GET, &base, Some(ds), None),
         ViewsCmd::Get { name } => send_remote_json(
@@ -263,11 +263,11 @@ fn remote(a: &ViewsArgs) -> Result<J> {
             None,
         ),
         ViewsCmd::Graphs => {
-            let path = format!("/$/view-graphs/{}", enc(ds));
+            let path = format!("/api/v1/datasets/{}/view-graphs", enc(ds));
             send_remote_json(&r, Method::GET, &path, Some(ds), None)
         }
         ViewsCmd::Declassify { graph } => {
-            let path = format!("/$/view-graphs/{}/declassify", enc(ds));
+            let path = format!("/api/v1/datasets/{}/view-graphs/declassify", enc(ds));
             let body = json!({ "graph": graph });
             send_remote_json(&r, Method::POST, &path, Some(ds), Some(&body))?;
             Ok(json!({ "declassified": graph }))
@@ -515,7 +515,11 @@ pub fn live(target: crate::cli::target::RemoteTarget, query: &str, fmt: &str) ->
     let crate::cli::target::RemoteTarget { base, dataset } = target;
     let r = Remote::open_base(base)?;
     let enc = |s: &str| -> String { form_urlencoded::byte_serialize(s.as_bytes()).collect() };
-    let path = format!("/{}/live?query={}", enc(&dataset), enc(query));
+    let path = format!(
+        "/api/v1/datasets/{}/live?query={}",
+        enc(&dataset),
+        enc(query)
+    );
     let resp = r.check(
         r.req(reqwest::Method::GET, &path)
             .header("accept", "text/event-stream")

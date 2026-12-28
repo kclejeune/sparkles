@@ -97,7 +97,10 @@ fn a_clone_between_servers_matches_the_exported_archives() {
         .error_for_status()
         .unwrap();
     let task: Value = serde_json::from_str(&accepted.text().unwrap()).unwrap();
-    let url = format!("{b_url}/$/tasks/{}", task["id"].as_str().unwrap());
+    let url = format!(
+        "{b_url}/api/v1/server/tasks/{}",
+        task["id"].as_str().unwrap()
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     let task = loop {
         let task = get(&url);
@@ -108,7 +111,7 @@ fn a_clone_between_servers_matches_the_exported_archives() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(task["state"], "done", "{task}");
-    let tasks = get(&format!("{a_url}/$/tasks"));
+    let tasks = get(&format!("{a_url}/api/v1/server/tasks"));
     let export = tasks
         .as_array()
         .unwrap()

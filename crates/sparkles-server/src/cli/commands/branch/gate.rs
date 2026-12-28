@@ -1,6 +1,6 @@
 //! `sparkles branch gate`: the gate suites a protected branch requires on its merges and
 //! the run records of its gated merges (spec C31). Each command prints the document of
-//! the matching `/$/gate` route, on a local directory as on a server.
+//! the matching `/api/v1/datasets/{ds}/branches/{name}/gate` route, on a local directory as on a server.
 
 use super::{MAIN, Target};
 use anyhow::Result;
@@ -144,7 +144,7 @@ pub(super) fn coded(e: sparkles::Error) -> anyhow::Error {
     anyhow::anyhow!("{}: {e}", e.code())
 }
 
-/// The `gate_requirement` audit event, as the server writes it for `PUT /$/gate`.
+/// The `gate_requirement` audit event, as the server writes it for `PUT /api/v1/datasets/{ds}/branches/{name}/gate`.
 fn audit_requirement(
     s: &Store,
     branch: &str,
@@ -168,7 +168,7 @@ fn audit_requirement(
     });
 }
 
-/// A page of run history in the form of `GET /$/gate/{ds}/{branch}/runs`.
+/// A page of run history in the form of `GET /api/v1/datasets/{ds}/branches/{branch}/gate/runs`.
 fn local_runs(s: &Store, name: &str, after: Option<u64>, limit: usize) -> sparkles::Result<J> {
     let b = s.branch(name)?;
     let snap = b.snapshot();
@@ -187,7 +187,7 @@ fn local_runs(s: &Store, name: &str, after: Option<u64>, limit: usize) -> sparkl
     Ok(json!({ "branch": name, "runs": runs, "next": page.next }))
 }
 
-/// Call a `/$/gate` route. A refusal keeps the server's code, which tells a missing
+/// Call a `/api/v1/datasets/{ds}/branches/{name}/gate` route. A refusal keeps the server's code, which tells a missing
 /// branch, an unprotected one and a caller without `admin` apart.
 #[cfg(feature = "auth")]
 fn remote(target: &Target, method: &str, name: &str, rest: &str, body: Option<&J>) -> Result<J> {
@@ -204,7 +204,10 @@ fn remote(target: &Target, method: &str, name: &str, rest: &str, body: Option<&J
     )?;
     let mut request = r.req(
         reqwest::Method::from_bytes(method.as_bytes())?,
-        &format!("/$/gate/{ds}/{}{rest}", name.replace('/', "%2F")),
+        &format!(
+            "/api/v1/datasets/{ds}/branches/{}/gate{rest}",
+            name.replace('/', "%2F")
+        ),
     );
     if let Some(b) = body {
         request = request

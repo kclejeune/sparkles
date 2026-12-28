@@ -610,7 +610,7 @@ fn remote(
     let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
     let transfer = download::Transfer::new(rt, plan, &r)?;
     let encoded = crate::cli::common::percent_encode(ds);
-    let path = format!("/{encoded}/data");
+    let path = format!("/api/v1/datasets/{encoded}/data");
     let request = |method, query: &[(&str, String)], media: &str| {
         let mut request = transfer
             .request(method, &with_query(&path, query))
@@ -679,7 +679,10 @@ fn remote(
         return Ok(());
     }
     let prefixes = transfer
-        .send(transfer.request(reqwest::Method::GET, &format!("/{encoded}/prefixes")))?
+        .send(transfer.request(
+            reqwest::Method::GET,
+            &format!("/api/v1/datasets/{encoded}/prefixes"),
+        ))?
         .checked()?
         .json()?;
     let prefixes: Vec<(String, String)> = prefixes["prefixes"]

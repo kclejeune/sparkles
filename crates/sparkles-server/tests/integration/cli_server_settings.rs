@@ -769,7 +769,7 @@ fn provider_presets_and_insecure_warning() {
     let o = run(&["settings", "set", "--preset", "ollama", "x"]);
     assert_eq!(o.code, Some(2), "{}", o.stderr);
 
-    // certificate checks off: unverified in GET /$/models, and a warning in the log
+    // certificate checks off: unverified in GET /api/v1/server/models, and a warning in the log
     run(&[
         "settings",
         "set",

@@ -39,7 +39,7 @@ pub struct RunArgs {
     /// nodeSimilarity, triangleCount, clustering, kCore, bfs, sssp, fastRP or node2vec
     #[arg(required_unless_present = "request")]
     algorithm: Option<String>,
-    /// The whole request as JSON (as `POST /$/algo/{ds}/run`), instead of the options below
+    /// The whole request as JSON (as `POST /api/v1/datasets/{ds}/algorithms/run`), instead of the options below
     #[arg(long, conflicts_with_all = ["algorithm", "projection", "predicate", "direction", "param"])]
     request: Option<PathBuf>,
     /// A named projection
@@ -139,7 +139,7 @@ pub enum ProjectionsCmd {
         #[arg(long)]
         loc: PathBuf,
         name: String,
-        /// The definition as JSON (as `PUT /$/algo/{ds}/projections/{name}`)
+        /// The definition as JSON (as `PUT /api/v1/datasets/{ds}/algorithms/projections/{name}`)
         #[arg(long, conflicts_with_all = ["predicate", "direction", "node_class", "weight"])]
         json: Option<PathBuf>,
         /// A predicate whose triples are edges (repeatable)

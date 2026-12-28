@@ -71,7 +71,7 @@ fn local(loc: &std::path::Path, a: &DescribeArgs, opts: StoreOptions) -> Result<
 fn remote(a: &DescribeArgs) -> Result<J> {
     use crate::cli::common::{open_remote_dataset, send_remote_json};
     let (r, ds) = open_remote_dataset(a.server.as_deref(), a.dataset.as_deref(), a.insecure_http)?;
-    let path = format!("/$/describe/{ds}");
+    let path = format!("/api/v1/datasets/{ds}/settings/describe");
     if a.default {
         send_remote_json(&r, reqwest::Method::DELETE, &path, Some(ds), None)
     } else if !a.set.is_empty() {

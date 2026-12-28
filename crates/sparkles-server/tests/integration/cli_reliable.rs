@@ -687,7 +687,7 @@ mod remote {
         assert!(
             requests[1]
                 .line
-                .starts_with("HEAD /ds/data?at=snapshot%3Amissing")
+                .starts_with("HEAD /api/v1/datasets/ds/data?at=snapshot%3Amissing")
         );
         assert_eq!(fs::read(path).unwrap(), b"original");
     }

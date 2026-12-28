@@ -1,5 +1,5 @@
 //! `sparkles notify`: outbound notifications on a running server (spec C21 §9), through
-//! `GET /$/notifications` and `POST /$/notifications/test/{channel}`. The channels and
+//! `GET /api/v1/server/notifications` and `POST /api/v1/server/notifications/test/{channel}`. The channels and
 //! routes are changed with `sparkles settings set --global notifications.…` and their
 //! secrets with `sparkles secrets set`.
 
@@ -94,7 +94,7 @@ mod remote {
     }
 
     fn status(r: &Remote, json: bool) -> Result<()> {
-        let (code, v, body) = call(r, Method::GET, "/$/notifications")?;
+        let (code, v, body) = call(r, Method::GET, "/api/v1/server/notifications")?;
         if !(200..300).contains(&code) {
             return Err(refused(r, code, &body));
         }
@@ -161,7 +161,7 @@ mod remote {
     }
 
     fn test(r: &Remote, channel: &str, json: bool) -> Result<()> {
-        let path = format!("/$/notifications/test/{}", enc(channel));
+        let path = format!("/api/v1/server/notifications/test/{}", enc(channel));
         let (code, v, body) = call(r, Method::POST, &path)?;
         if json && (200..300).contains(&code) {
             println!("{}", serde_json::to_string_pretty(&v)?);
