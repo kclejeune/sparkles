@@ -33,8 +33,9 @@ use super::value::{Value, order_cmp};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{O, P, S};
+use crate::sparql::charged::{IdMap, IdSet};
 use oxsdatatypes::{Double, Float};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use spargebra::algebra::AggregateFunction;
 use std::cmp::Ordering;
 
@@ -1913,13 +1914,13 @@ pub(crate) fn exec_weighted_group(
     };
 
     let mut states: Vec<Vec<WeightedAcc>> = (0..aggs.len()).map(|_| Vec::new()).collect();
-    let mut distinct_sets: Vec<Option<FxHashSet<(usize, Id)>>> = aggs
+    let mut distinct_sets: Vec<Option<IdSet<(usize, Id)>>> = aggs
         .iter()
-        .map(|(_, agg)| agg.distinct.then(FxHashSet::default))
+        .map(|(_, agg)| agg.distinct.then(IdSet::default))
         .collect();
 
-    let mut single_groups: FxHashMap<Id, usize> = FxHashMap::default();
-    let mut multi_groups: FxHashMap<Box<[Id]>, usize> = FxHashMap::default();
+    let mut single_groups: IdMap<Id, usize> = IdMap::default();
+    let mut multi_groups: IdMap<Box<[Id]>, usize> = IdMap::default();
     let mut group_keys: Vec<Vec<Id>> = (0..keys.len()).map(|_| Vec::new()).collect();
     let mut num_groups: usize = 0;
 

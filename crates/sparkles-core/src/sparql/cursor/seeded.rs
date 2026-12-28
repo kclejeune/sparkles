@@ -21,7 +21,7 @@ thread_local! {
 }
 
 struct Seed {
-    seen: Charged<hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>, OwnedCharge>,
+    seen: Charged<hashbrown::HashSet<u64, crate::sparql::charged::IdBuildHasher>, OwnedCharge>,
     start: u64,
     frontier: Charged<Vec<u64>, OwnedCharge>,
     next: Charged<Vec<u64>, OwnedCharge>,

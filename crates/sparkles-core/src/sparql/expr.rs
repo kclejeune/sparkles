@@ -1,5 +1,6 @@
 //! Compiled SPARQL expressions and the function library (ARQ `expr` + `function`).
 
+use super::charged::IdSet;
 use super::ctx::{Ctx, TermKind};
 use super::fnlib;
 use super::table::{Table, VarId};
@@ -804,7 +805,7 @@ pub(super) const IRI_IN_HASH_THRESHOLD: usize = 8;
 /// evaluation. Its heap backing is pre-admitted against query memory before allocation
 /// and held until the last `Arc<IriInSet>` drops.
 pub struct IriInSet {
-    ids: FxHashSet<Id>,
+    ids: IdSet<Id>,
     has_base: bool,
     has_delta: bool,
     has_local: bool,
@@ -890,7 +891,7 @@ impl IriInSet {
                 Err(_) => return None,
             }
         };
-        let mut ids = FxHashSet::default();
+        let mut ids = IdSet::default();
         if ids.try_reserve(list.len()).is_err() {
             return None;
         }

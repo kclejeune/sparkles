@@ -33,6 +33,7 @@ use super::op::{
 };
 use crate::error::{Error, Result};
 use crate::id::Id;
+use crate::sparql::charged::IdMap;
 use crate::sparql::ctx::{Charge, Ctx, RetainedCharge, table_bytes};
 use crate::sparql::exec::{PAR_MIN_LEN, PAR_THRESHOLD, stat_aggregate};
 use crate::sparql::exprcache::Report as ExprReport;
@@ -40,7 +41,6 @@ use crate::sparql::plan::Agg;
 use crate::sparql::table::{Table, VarId};
 use hashbrown::HashTable;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use spargebra::algebra::AggregateFunction;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -282,7 +282,7 @@ fn sample_key_stats(table: &Table, key_cols: &[Option<usize>], limit: usize) -> 
     match key_cols {
         [Some(col)] => {
             let col = &table.cols[*col];
-            let mut seen: FxHashMap<Id, usize> = FxHashMap::default();
+            let mut seen: IdMap<Id, usize> = IdMap::default();
             let mut row = 0;
             while row < table.len {
                 sampled += 1;
@@ -304,7 +304,7 @@ fn sample_key_stats(table: &Table, key_cols: &[Option<usize>], limit: usize) -> 
         }
         [Some(c0), Some(c1)] => {
             let (col0, col1) = (&table.cols[*c0], &table.cols[*c1]);
-            let mut seen: FxHashMap<(Id, Id), usize> = FxHashMap::default();
+            let mut seen: IdMap<(Id, Id), usize> = IdMap::default();
             let mut row = 0;
             while row < table.len {
                 sampled += 1;
@@ -325,7 +325,7 @@ fn sample_key_stats(table: &Table, key_cols: &[Option<usize>], limit: usize) -> 
             }
         }
         _ => {
-            let mut seen: FxHashMap<Vec<Id>, usize> = FxHashMap::default();
+            let mut seen: IdMap<Vec<Id>, usize> = IdMap::default();
             let mut key = vec![Id::UNDEF; key_cols.len()];
             let mut row = 0;
             while row < table.len {

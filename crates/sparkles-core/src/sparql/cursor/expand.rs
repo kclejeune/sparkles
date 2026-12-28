@@ -10,10 +10,10 @@
 use super::{Buffer, CursorOptions, Operator, PendingBuffer, copy_rows, exec};
 use crate::error::Result;
 use crate::id::Id;
+use crate::sparql::charged::IdSet;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::plan::{Kind, Node};
 use crate::sparql::table::{Table, VarId};
-use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
 /// Whether a plan node runs as an expanding operator over its input's batches.
@@ -139,7 +139,7 @@ struct Calls {
 
 /// The distinct argument values a search has made calls with, and the cap on them.
 struct CallKeys {
-    seen: FxHashSet<Vec<Id>>,
+    seen: IdSet<Vec<Id>>,
     /// The most distinct values the eager kernel searches.
     limit: usize,
     /// The identifiers of the widest key held, which every key of one search shares.
@@ -151,7 +151,7 @@ struct CallKeys {
 impl CallKeys {
     fn new(limit: usize) -> Self {
         Self {
-            seen: FxHashSet::default(),
+            seen: IdSet::default(),
             limit,
             width: 0,
         }

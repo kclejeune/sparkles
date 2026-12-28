@@ -70,6 +70,8 @@ use std::ops::Deref;
 /// and rotates it left by 26 on 64-bit hosts, so a shift of 38 or more leaves
 /// all seven hashbrown tag bits zero. Fold high bits down before multiplying.
 pub(super) type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
+pub(super) type IdMap<K, V> = std::collections::HashMap<K, V, IdBuildHasher>;
+pub(super) type IdSet<K> = std::collections::HashSet<K, IdBuildHasher>;
 
 #[derive(Default)]
 pub(super) struct IdHasher(rustc_hash::FxHasher);
@@ -78,6 +80,11 @@ impl std::hash::Hasher for IdHasher {
     #[inline]
     fn write_u64(&mut self, word: u64) {
         self.0.write_u64(word ^ (word >> 32));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.0.write_usize(n);
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -1266,11 +1273,11 @@ mod tests {
         use std::hash::BuildHasher;
 
         // The top seven bits let hashbrown rule out unrelated keys in a bucket group.
-        for shift in [0, 38, 42, 47] {
+        for shift in [0, 38, 40, 42, 47] {
             let mut tags = [false; 128];
             for n in 1..=4096 {
                 let id = Id::new(crate::id::Tag::Vocab, n << shift);
-                let hash = IdBuildHasher::default().hash_one(id.0);
+                let hash = IdBuildHasher::default().hash_one(id);
                 assert_eq!(hash, Rows::hash(&[id]));
                 tags[(hash >> 57) as usize] = true;
             }
@@ -1349,7 +1356,7 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn format6_rows_distribute_table_tags() {
-        for shift in [0, 38, 42, 47] {
+        for shift in [0, 38, 40, 42, 47] {
             for width in [2, 3] {
                 let (mut tags, mut low) = ([false; 128], [false; 128]);
                 for n in 1..=4096u64 {

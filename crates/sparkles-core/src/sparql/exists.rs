@@ -95,6 +95,7 @@
 //! the rows are probed. A build that would exceed the budget, or fails for another
 //! reason than cancellation or a timeout, leaves the EXISTS to per-row evaluation.
 
+use super::charged::IdSet;
 use super::ctx::{Charge, Ctx, RetainedCharge};
 use super::exec::PAR_MIN_LEN;
 use super::expr::{ExistsSpec, Expr, Row, ebv};
@@ -395,16 +396,16 @@ struct Partial {
 }
 
 enum KeySet {
-    One(FxHashSet<Id>),
-    Many(FxHashSet<Box<[Id]>>),
+    One(IdSet<Id>),
+    Many(IdSet<Box<[Id]>>),
 }
 
 impl KeySet {
     fn empty(width: usize) -> Self {
         if width == 1 {
-            Self::One(FxHashSet::default())
+            Self::One(IdSet::default())
         } else {
-            Self::Many(FxHashSet::default())
+            Self::Many(IdSet::default())
         }
     }
 
@@ -1294,7 +1295,7 @@ fn prepare(
 /// single-key form inserts IDs directly into the set.
 fn observe_keys<K: std::hash::Hash + Eq>(
     ctx: &Ctx,
-    seen: &mut FxHashSet<K>,
+    seen: &mut IdSet<K>,
     need: usize,
     t: &Table,
     risky: &[Slot],
@@ -1346,7 +1347,7 @@ fn build(ctx: &Ctx, node: &Node, mut meta: KeyMeta<'_>) -> Result<Build> {
     let full = if width == 1 {
         KeySet::One(cols[0].iter().copied().collect())
     } else {
-        let mut s: FxHashSet<Box<[Id]>> = FxHashSet::default();
+        let mut s: IdSet<Box<[Id]>> = IdSet::default();
         for i in 0..t.len() {
             if i % 4096 == 0 {
                 ctx.check()?;
@@ -1382,8 +1383,8 @@ fn build_streaming(ctx: &Arc<Ctx>, node: &Node, mut meta: KeyMeta<'_>) -> Result
         retained: charge,
         ..
     } = &mut meta;
-    let mut one: FxHashSet<Id> = FxHashSet::default();
-    let mut many: FxHashSet<Box<[Id]>> = FxHashSet::default();
+    let mut one: IdSet<Id> = IdSet::default();
+    let mut many: IdSet<Box<[Id]>> = IdSet::default();
     // Size the set for the pattern's estimated solutions when a quarter of the
     // remaining budget covers them, so that it does not rehash as it fills. Growing
     // from empty spent a fifth of a NOT EXISTS query in rehashing.

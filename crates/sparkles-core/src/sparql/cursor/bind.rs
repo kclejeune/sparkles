@@ -12,6 +12,7 @@
 use crate::error::Result;
 use crate::id::{Id, PAYLOAD_MASK, Tag};
 use crate::index::{O, P, Perm, S};
+use crate::sparql::charged::{IdMap, IdSet};
 use crate::sparql::ctx::RetainedCharge;
 use crate::sparql::exec::{self, ColumnEval, OptionalColumn, Split, SplitOutcome};
 use crate::sparql::expr::{Expr, Func};
@@ -19,7 +20,6 @@ use crate::sparql::exprcache;
 use crate::sparql::plan::{Kind, Node};
 use crate::sparql::table::VarId;
 use crate::sparql::{Ctx, Table};
-use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::Function;
 
 pub(super) struct Admission {
@@ -472,14 +472,14 @@ pub(super) struct Reuse {
     input: VarId,
     direct_str_input: bool,
     mode: Mode,
-    values: FxHashMap<Id, Id>,
+    values: IdMap<Id, Id>,
     /// Direct offsets for a complete, contiguous first integer domain. The hash
     /// map remains authoritative for later outliers and mixed batches.
     dense: Option<(u64, Vec<Id>)>,
     charge: Option<RetainedCharge>,
     expected_reuse: bool,
     max_entries: usize,
-    sketch: FxHashSet<Id>,
+    sketch: IdSet<Id>,
     /// The sketch filled without admitting the map. The next batch declines, so the
     /// exact count of the batch that filled it can still admit through fallback feedback.
     exhausted: bool,
@@ -921,7 +921,7 @@ impl Reuse {
             self.decline();
             return Ok(false);
         };
-        let mut seen = FxHashSet::with_capacity_and_hasher(sample, Default::default());
+        let mut seen = IdSet::with_capacity_and_hasher(sample, Default::default());
         let mut repeats = 0;
         for (row, id) in keys.iter().take(sample).enumerate() {
             if row.is_multiple_of(1024) {
@@ -1077,7 +1077,7 @@ impl Reuse {
             // the survivors still need, with the removed entries' tombstones, and a later
             // insertion could then grow it past the size its live entries justify.
             let old = std::mem::take(&mut self.values);
-            self.values = FxHashMap::with_capacity_and_hasher(old.len(), Default::default());
+            self.values = IdMap::with_capacity_and_hasher(old.len(), Default::default());
             self.values.extend(old);
         }
     }
@@ -1118,8 +1118,8 @@ impl Reuse {
             }
             self.dense = None;
         }
-        let mut slots: Option<FxHashMap<Id, Id>> =
-            (self.values.len() >= self.max_entries).then(FxHashMap::default);
+        let mut slots: Option<IdMap<Id, Id>> =
+            (self.values.len() >= self.max_entries).then(IdMap::default);
         for (row, key) in keys.iter().enumerate() {
             if row.is_multiple_of(4096) {
                 ctx.check()?;
@@ -2546,7 +2546,7 @@ mod tests {
         assert_eq!(pending_entries(&reuse), 0);
         assert_eq!(
             reuse.values.capacity(),
-            FxHashMap::<Id, Id>::with_capacity_and_hasher(1000, Default::default()).capacity()
+            IdMap::<Id, Id>::with_capacity_and_hasher(1000, Default::default()).capacity()
         );
     }
 
@@ -2991,7 +2991,7 @@ mod tests {
                 // A rebuilt table has a fresh table's room, with no tombstones to use it up.
                 assert_eq!(
                     reuse.values.capacity(),
-                    FxHashMap::<Id, Id>::with_capacity_and_hasher(
+                    IdMap::<Id, Id>::with_capacity_and_hasher(
                         reuse.values.len(),
                         Default::default()
                     )
@@ -4286,7 +4286,7 @@ mod tests {
                 }
                 // A batch whose misses met a refusal evaluates each distinct key once,
                 // by the map or after it.
-                let distinct = keys.iter().collect::<FxHashSet<_>>().len();
+                let distinct = keys.iter().collect::<IdSet<_>>().len();
                 for (finished, evaluated) in &reuse.refusals {
                     assert!(reused, "{name} at {budget}");
                     assert_eq!(

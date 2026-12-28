@@ -30,13 +30,13 @@ use super::binary::{gather, map_bytes};
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::Result;
 use crate::id::Id;
+use crate::sparql::charged::IdMap;
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::eqkey::{EqKey, eq_key};
 use crate::sparql::exec;
 use crate::sparql::expr::Expr;
 use crate::sparql::plan::{JoinAlgo, Kind, Node};
 use crate::sparql::table::{Table, VarId};
-use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 /// The rows of the first batch read from each input.
@@ -51,7 +51,7 @@ struct Side {
     /// The candidate key of each held row, computed once when the row is read, since
     /// the row is indexed and probed with it.
     keys: Vec<EqKey>,
-    keyed: FxHashMap<Id, Vec<u32>>,
+    keyed: IdMap<Id, Vec<u32>>,
     loose: Vec<u32>,
     /// The input has no more rows.
     done: bool,
@@ -70,7 +70,7 @@ impl Side {
     fn discard_history(&mut self) -> Result<()> {
         self.held = None;
         self.keys = Vec::new();
-        self.keyed = FxHashMap::default();
+        self.keyed = IdMap::default();
         self.loose = Vec::new();
         self.position_bytes = 0;
         if let Some(charge) = &mut self.charge {
@@ -196,7 +196,7 @@ impl Ripple {
             Ok(Side {
                 held: None,
                 keys: Vec::new(),
-                keyed: FxHashMap::default(),
+                keyed: IdMap::default(),
                 loose: Vec::new(),
                 done: false,
                 want: FIRST_BATCH,
@@ -487,7 +487,7 @@ impl Ripple {
         for side in &mut self.sides {
             side.held = None;
             side.keys = Vec::new();
-            side.keyed = FxHashMap::default();
+            side.keyed = IdMap::default();
             side.loose = Vec::new();
             side.position_bytes = 0;
             if let Some(charge) = &mut side.charge {

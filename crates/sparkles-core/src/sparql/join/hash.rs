@@ -17,6 +17,7 @@
 //! cannot take.
 use crate::error::{Error, Result};
 use crate::id::Id;
+use crate::sparql::charged::IdMap;
 use crate::sparql::charged::{Account, Charged, IdBuildHasher};
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::eqkey::{EqKey, eq_key};
@@ -25,7 +26,6 @@ use crate::sparql::exists::Warmup;
 use crate::sparql::expr::Expr;
 use crate::sparql::table::{Table, VarId};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 
 /// The build row of a pair that has none: the OPTIONAL extension of a probe row.
@@ -69,7 +69,7 @@ pub(crate) struct HashIndex {
 
 struct Part {
     /// Where each key's rows start in `rows`, and how many there are.
-    slots: FxHashMap<Id, (u32, u32)>,
+    slots: IdMap<Id, (u32, u32)>,
     rows: Vec<u32>,
 }
 
@@ -235,8 +235,8 @@ impl Part {
         keys: &[Id],
         rows: impl ExactSizeIterator<Item = u32> + Clone,
     ) -> Result<Part> {
-        let mut slots: FxHashMap<Id, (u32, u32)> =
-            FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
+        let mut slots: IdMap<Id, (u32, u32)> =
+            IdMap::with_capacity_and_hasher(rows.len(), Default::default());
         let mut slot_of: Vec<u32> = Vec::with_capacity(rows.len());
         // Slot zero is the start of the first group.
         let mut ends = vec![0u32];
@@ -490,7 +490,7 @@ impl<A: Account> Counts<A> {
 
 fn tuple_hash(ids: impl Iterator<Item = Id>) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = crate::sparql::charged::IdHasher::default();
     for id in ids {
         id.0.hash(&mut h);
     }

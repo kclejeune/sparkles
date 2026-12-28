@@ -29,7 +29,8 @@ use super::acc::{
 use super::deferred::{Deferred, subtotal};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
-use crate::sparql::charged::{Charged, IdBuildHasher, Rows as GroupKeys};
+use crate::sparql::charged::IdMap;
+use crate::sparql::charged::{Charged, Rows as GroupKeys};
 use crate::sparql::ctx::{Charge, Ctx, RetainedCharge};
 use crate::sparql::exec::{
     AggState, DirectScratch, ScratchAdmit, SumAcc, SumAdmit, stat_aggregate,
@@ -41,7 +42,6 @@ use crate::sparql::table::{Table, VarId};
 use crate::spill::{QuerySpill, SpillKind, SpillReader, SpillRun, SpillWriter};
 use oxsdatatypes::Double;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use spargebra::algebra::AggregateFunction;
 use std::ops::Range;
 use std::sync::Arc;
@@ -163,8 +163,8 @@ pub(super) enum Source {
 
 /// Groups found by their keys, in order of first appearance.
 pub(super) enum Index {
-    One(std::collections::HashMap<Id, u32, IdBuildHasher>),
-    Many(FxHashMap<Box<[Id]>, u32>),
+    One(IdMap<Id, u32>),
+    Many(IdMap<Box<[Id]>, u32>),
 }
 
 impl Index {

@@ -38,7 +38,8 @@ use super::table::{Materialized, Table, VarId};
 use crate::algo::memory::bytes;
 use crate::error::{BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::sparql::charged::IdMap;
+use rustc_hash::FxHashSet;
 use spargebra::algebra::{Expression, GraphPattern, OrderExpression, PropertyPathExpression};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use std::sync::Arc;
@@ -677,8 +678,8 @@ fn analyze_lateral<'a>(ctx: &Ctx, spec: &'a LateralSpec) -> Option<LateralShape<
 // ------------------------------------------------------------ Key lookup helpers ------
 
 enum KeyMap {
-    One(FxHashMap<Id, usize>),
-    Many(FxHashMap<Box<[Id]>, usize>),
+    One(IdMap<Id, usize>),
+    Many(IdMap<Box<[Id]>, usize>),
 }
 
 impl KeyMap {
@@ -714,7 +715,7 @@ impl KeyMap {
         // Read group keys directly. No allocation of an intermediate Vec<Vec<Id>>
         // and no second copy when the map owns a composite key.
         let map = if width == 1 {
-            let mut m = FxHashMap::with_capacity_and_hasher(n, Default::default());
+            let mut m = IdMap::with_capacity_and_hasher(n, Default::default());
             for i in 0..n {
                 if i.is_multiple_of(1024) {
                     ctx.check()?;
@@ -725,7 +726,7 @@ impl KeyMap {
             }
             KeyMap::One(m)
         } else {
-            let mut m = FxHashMap::with_capacity_and_hasher(n, Default::default());
+            let mut m = IdMap::with_capacity_and_hasher(n, Default::default());
             for i in 0..n {
                 if i.is_multiple_of(64) {
                     ctx.check()?;

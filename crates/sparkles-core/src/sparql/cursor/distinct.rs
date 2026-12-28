@@ -21,12 +21,12 @@
 use super::Buffer;
 use crate::error::{Error, Result};
 use crate::id::Id;
+use crate::sparql::charged::IdBuildHasher;
 use crate::sparql::charged::{Charged, Rows};
 use crate::sparql::ctx::{Ctx, RetainedCharge, is_memory_refusal};
 use crate::sparql::distinct::{adjacent, ordinal, rows_eq};
 use crate::sparql::table::VarId;
 use crate::spill::{QuerySpill, SpillKind, SpillReader, SpillRun, SpillWriter};
-use rustc_hash::FxBuildHasher;
 use std::sync::Arc;
 
 /// A buffer of the set, charged on the query's retained account (item 1183).
@@ -36,7 +36,7 @@ type Held<V> = Charged<V, Option<RetainedCharge>>;
 /// its hashing per row. Wider rows live in one flat arena of IDs, and a table holds
 /// their row numbers, both on one charge of their allocations.
 enum Seen {
-    One(Held<hashbrown::HashSet<Id, FxBuildHasher>>),
+    One(Held<hashbrown::HashSet<Id, IdBuildHasher>>),
     Many(Held<Rows>),
 }
 
