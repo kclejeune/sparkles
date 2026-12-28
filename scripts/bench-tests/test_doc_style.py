@@ -157,8 +157,13 @@ class PageRules(unittest.TestCase):
     def test_outline_and_contrast_apply_to_conforming_pages(self):
         sections = page("".join(f"## Part {i}\n\n" for i in range(6)))
         self.assertEqual(found(sections, "docs/features/a.md"), [(13, "outline")])
+        self.assertEqual(found(sections, "docs/learn/use-cases/a.md"), [(13, "outline")])
+        self.assertEqual(found(sections, "docs/learn/chapter.md"), [])
+        many_sections = page("".join(f"## Part {i}\n\n" for i in range(13)))
+        self.assertEqual(found(many_sections, "docs/learn/chapter.md"), [(27, "outline")])
         self.assertEqual(found(sections, "docs/API.md"), [])
         self.assertEqual(found(page("## A\n\n### B\n\n## C\n\n### D\n\n### E\n"), "docs/features/a.md"), [(5, "outline")])
+        self.assertEqual(found(page("## A\n\n### B\n\n## C\n\n### D\n\n### E\n"), "docs/learn/chapter.md"), [(5, "outline")])
         contrast = page("It reads a rather than b.\n" * 3)
         self.assertEqual(found(contrast, "docs/features/a.md"), [(1, "contrast")])
         self.assertEqual(found(contrast, "docs/API.md"), [])
@@ -204,8 +209,12 @@ class PageRules(unittest.TestCase):
     def test_budgets(self):
         body = page("word " * 300)
         self.assertEqual(found(body, "docs/features/README.md"), [(1, "budget")])
+        self.assertEqual(found(body, "docs/learn/README.md"), [(1, "budget")])
         self.assertEqual(found(body, "docs/features/load.md"), [])
         self.assertEqual(found(page("word " * 1200), "docs/features/load.md"), [(1, "budget")])
+        self.assertEqual(found(page("word " * 1200), "docs/learn/use-cases/ops.md"), [(1, "budget")])
+        self.assertEqual(found(page("word " * 1200), "docs/learn/chapter.md"), [])
+        self.assertEqual(found(page("word " * 4500), "docs/learn/chapter.md"), [(1, "budget")])
         self.assertEqual(found(page("word " * 1200), "docs/API.md"), [])
         self.assertEqual(found(page("```\n" + "word " * 400 + "\n```\n"), "docs/features/README.md"), [])
 

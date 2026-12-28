@@ -84,6 +84,7 @@ NOT_PUBLIC = (
 
 LANDING_WORDS = 300
 TASK_WORDS = 1200
+CHAPTER_WORDS = 4500
 BUDGETS = {
     "docs/README.md": LANDING_WORDS,
     "docs/get-started/README.md": LANDING_WORDS,
@@ -94,7 +95,7 @@ BUDGETS = {
     "docs/reference/README.md": LANDING_WORDS,
 }
 # Directories that hold only task and concept pages.
-TASK_DIRS = ("docs/get-started/", "docs/features/", "docs/learn/", "docs/deploy/")
+TASK_DIRS = ("docs/get-started/", "docs/features/", "docs/learn/use-cases/", "docs/deploy/")
 
 CELL_WORDS = 35
 ROW_WORDS = 80
@@ -113,6 +114,7 @@ SUBTITLE_WORDS = 12
 PRIVATE = "docs/plans/"
 PAGE_RULES = {"no-title", "outline", "contrast", "budget"}
 MAX_SECTIONS = 5
+CHAPTER_MAX_SECTIONS = 12
 # /home/user and /home/<user> are placeholders. A file:// address in code can be an example.
 HOME_PATH = re.compile(r"(?<![\w.])/(?:home|Users)/(?!(?:user|you|me|username|USER)\b)[\w.-]+")
 FILE_URL = re.compile(r"\bfile://", re.IGNORECASE)
@@ -307,9 +309,17 @@ def private_target(name, target):
     return path == "docs/plans" or path.startswith(PRIVATE)
 
 
+def is_learn_chapter(name):
+    """Whether NAME is a top-level textbook chapter under docs/learn/."""
+    return (name.startswith("docs/learn/") and name != "docs/learn/README.md"
+            and "/" not in name.removeprefix("docs/learn/"))
+
+
 def budget(name):
     if name in BUDGETS:
         return BUDGETS[name]
+    if is_learn_chapter(name):
+        return CHAPTER_WORDS
     return TASK_WORDS if name.startswith(TASK_DIRS) else None
 
 
@@ -379,11 +389,11 @@ def conforming(name):
     return any(name == page or name.startswith(page + "/") for page in CONFORMING)
 
 
-def check_outline(headings):
+def check_outline(headings, max_sections=MAX_SECTIONS):
     """Findings on the section tree, given each heading's (line, depth)."""
     sections = [line for line, depth in headings if depth == 2]
-    if len(sections) > MAX_SECTIONS:
-        yield sections[MAX_SECTIONS], f"{len(sections)} H2 sections, group them under at most {MAX_SECTIONS}"
+    if len(sections) > max_sections:
+        yield sections[max_sections], f"{len(sections)} H2 sections, group them under at most {max_sections}"
     children = []
     for line, depth in [*headings, (0, 2)]:
         if depth == 3:
@@ -478,7 +488,8 @@ def check_text(name, text):
         findings.add((1, "no-title", "no H1"))
 
     if conforming(name):
-        for number, message in check_outline(headings):
+        section_limit = CHAPTER_MAX_SECTIONS if is_learn_chapter(name) else MAX_SECTIONS
+        for number, message in check_outline(headings, max_sections=section_limit):
             findings.add((number, "outline", message))
         contrasts = len(CONTRAST.findall(readable.replace("\n", " ")))
         allowed = max(2, len(text.splitlines()) // 100)
