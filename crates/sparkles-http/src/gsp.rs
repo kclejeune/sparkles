@@ -160,12 +160,12 @@ async fn graph_body(
     let quads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counted = quads.clone();
     // an export reads every block once: keep the blocks queries use cached
-    let snap = snap.without_cache_fill();
+    let snap = Arc::new(snap.without_cache_fill());
     let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
     let deadline = opts.deadline;
-    let export = move |mut s: GraphOut<'_, &mut LimitedWriter<stream::SwitchWriter>>| -> sparkles::Result<()> {
-        let _prepared = prepared;
-        if opts.rdfs.is_some() {
+    let rdfs = opts.rdfs.is_some().then(|| {
+        let snap = snap.clone();
+        move || {
             // The graph cursor runs the same per-graph rewrite as a SPARQL
             // CONSTRUCT. Keep named and default bindings disjoint in a quad export.
             let query = match what {
@@ -176,8 +176,14 @@ async fn graph_body(
                 }
                 _ => "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
             };
-            let mut cursor =
-                sparkles::sparql::graph_cursor(Arc::new(snap), query, &opts, &Default::default())?;
+            sparkles::sparql::graph_cursor(snap, query, &opts, &Default::default())
+        }
+    });
+    let export = move |mut s: GraphOut<'_, &mut LimitedWriter<stream::SwitchWriter>>,
+                       cursor: Option<sparkles::sparql::GraphCursor>|
+          -> sparkles::Result<()> {
+        let _prepared = prepared;
+        if let Some(mut cursor) = cursor {
             while let Some(batch) = cursor.next_batch()? {
                 for q in batch.quads() {
                     if matches!(what, Export::Dataset) {
@@ -249,11 +255,17 @@ async fn graph_body(
         .then(|| jsonld::Direct::current(None))
         .flatten();
     let cancel = cancel_guard.0.clone();
-    let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| match direct {
-        Some(direct) => direct.run(cancel, deadline, limit, None, |push| {
-            export(GraphOut::Direct(push))
-        }),
-        None => export(GraphOut::new(fmt, prefixes, w)),
+    let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| {
+        let cursor = rdfs.map(|open| open()).transpose()?;
+        match direct {
+            Some(direct) => {
+                let budget = cursor.as_ref().map(|c| c.output_budget());
+                direct.run(cancel, deadline, limit, budget, |push| {
+                    export(GraphOut::Direct(push), cursor)
+                })
+            }
+            None => export(GraphOut::new(fmt, prefixes, w), cursor),
+        }
     };
     let timeouts = stream_timeouts(&st);
     let (name, st) = (ds.name.clone(), Arc::downgrade(&st));

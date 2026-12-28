@@ -6156,6 +6156,7 @@ dependencies = [
  "sparkles",
  "sparkles-backup",
  "sparkles-bolt",
+ "sparkles-budget",
  "sparkles-client",
  "sparkles-cypher",
  "sparkles-fmt",

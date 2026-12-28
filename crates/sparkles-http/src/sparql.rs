@@ -529,7 +529,7 @@ async fn run_query_text(
     // when a previous execution of the graph query was quick.
     let force_pool = force_pool
         || opts.progress.is_some()
-        || (matches!(rfmt, OutFormat::Rdf(RdfFormat::JsonLd { .. })) && jsonld::requested());
+        || (matches!(rfmt, OutFormat::Rdf(RdfFormat::JsonLd { .. })) && jsonld::requested(&params));
     let auto_req = cursor::AutoRequest {
         timeouts: stream_timeouts(&st),
         query: query.text,

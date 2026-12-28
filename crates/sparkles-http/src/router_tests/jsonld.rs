@@ -383,6 +383,17 @@ async fn direct_forms_match_plain_jsonld_for_graphs_datasets_and_cursors() {
         )
         .await;
     }
+    s.state
+        .get("ds")
+        .unwrap()
+        .dataset
+        .reasoning()
+        .rdfs()
+        .set(sparkles::reasoning::rdfs::NewSchema::Graph(
+            "default".into(),
+        ))
+        .unwrap();
+    compare_forms(&s, "/ds/data?default&rdfs=true").await;
 }
 
 #[tokio::test]
@@ -448,5 +459,20 @@ async fn a_small_frame_cannot_bypass_the_plain_response_byte_limits() {
         let r = get_accept(&s.app, &uri, None).await;
         assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
         assert_eq!(r.json()["budget"], "result-bytes");
+    }
+}
+
+#[tokio::test]
+async fn force_accept_keeps_the_plain_jsonld_body() {
+    let s = server();
+    for execution in ["auto", "streaming"] {
+        let params = format!("execution={execution}&force-accept");
+        let plain = small_query(&s, &format!("{params}&format=jsonld")).await;
+        let form = small_query(&s, &format!("{params}&jsonld=compact")).await;
+        assert_eq!(plain.status, StatusCode::OK, "{}", plain.text());
+        assert_eq!(form.status, StatusCode::OK, "{}", form.text());
+        assert!(form.content_type.starts_with("text/plain"));
+        assert_eq!(plain.json()[0]["@id"], "http://example.org/a");
+        assert_eq!(form.body, plain.body, "{execution}");
     }
 }

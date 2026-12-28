@@ -14,6 +14,7 @@ doctest = false
 [dependencies]
 sparkles = { workspace = true, features = ["zstd", "brotli"] }
 sparkles-runtime.workspace = true
+sparkles-budget.workspace = true
 sparkles-reasoner = { workspace = true, optional = true }
 sparkles-shacl = { workspace = true, optional = true }
 sparkles-shex = { workspace = true, optional = true }

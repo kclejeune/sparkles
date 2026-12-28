@@ -220,7 +220,7 @@ fn write_cursor_execution(
                 cursor.cancellation_token(),
                 cursor.deadline(),
                 None,
-                Some(cursor.memory_meter()),
+                Some(cursor.output_budget()),
                 |push| {
                     let budget = cursor.output_budget();
                     // Reserve the same serializer workspace as the ordinary RDF writer.
@@ -568,7 +568,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
     // `Sparkles-Describe-Truncated` as the eager answer does.
     let early = !(options.describe.max_triples.is_some() && names_describe(&query));
     let open_ds = ds.clone();
-    let direct = jsonld::Direct::current(Some((&options, limit)));
+    let direct = jsonld::Direct::for_query(&params, &options, limit);
     let opening = stream::open_and_serialize_controlled::<OpenMeta, OpenState, _, _, _>(
         limit,
         early,
@@ -762,7 +762,7 @@ pub(super) async fn run_auto_pool(
     let final_report = deferred.clone();
 
     let open_ds = ds.clone();
-    let direct = jsonld::Direct::current(Some((&options, limit)));
+    let direct = jsonld::Direct::for_query(params, &options, limit);
     let opening = stream::open_and_serialize_controlled(
         limit,
         /* early */ false,
