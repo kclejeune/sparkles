@@ -457,6 +457,33 @@ pub enum PathEnd {
     Var(VarId),
 }
 
+/// Index operations for one set-valued path step. Instruction zero accepts
+/// an endpoint and continues with another iteration of the step.
+#[derive(Debug)]
+pub struct CompoundPath {
+    pub(super) code: Vec<PathStep>,
+    pub(super) excluded: Vec<u64>,
+    pub(super) first: usize,
+    pub(super) reverse: bool,
+    pub(super) identity: Identity,
+}
+
+/// Where a step can succeed without traversing an edge.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Identity {
+    Never,
+    GraphNode,
+    AnyTerm,
+}
+
+#[derive(Debug)]
+pub(super) enum PathStep {
+    Accept,
+    Split(usize, usize),
+    Link(u64, bool, usize),
+    Except(std::ops::Range<usize>, bool, usize),
+}
+
 #[derive(Clone)]
 pub struct PathSpec {
     pub subj: PathEnd,
@@ -470,6 +497,8 @@ pub struct PathSpec {
     /// for index-based traversal of an alternative of predicates from a bound or
     /// constant end: each predicate with its direction, in place of an edge plan
     pub preds: Option<Vec<(u64, bool)>>,
+    /// A set-valued closure compiled for index traversal.
+    pub compound: Option<Arc<CompoundPath>>,
     pub graph: GraphFilter,
     pub graph_var: Option<VarId>,
     /// edge variables of the child plan (src, dst) when not simple
@@ -7037,6 +7066,113 @@ impl<'a> Planner<'a> {
         Ok(Some(preds))
     }
 
+    /// Compile from the end back to the start. Each instruction names its
+    /// continuation, so alternatives share their suffix and loops need only
+    /// one back edge. A reverse traversal also reverses sequence order.
+    fn compound_path(
+        &self,
+        inner: &PropertyPathExpression,
+        reverse: bool,
+    ) -> Result<Option<Arc<CompoundPath>>> {
+        use PropertyPathExpression as PP;
+        // A sequence introduces a fresh variable. Even with a constant
+        // start, its second half has two variable ends, whose identity
+        // solutions range only over subjects and objects in the graph.
+        fn identity(p: &PP) -> Option<Identity> {
+            use Identity::*;
+            Some(match p {
+                PP::NamedNode(_) | PP::NegatedPropertySet(_) => Never,
+                PP::Alternative(a, b) => identity(a)?.max(identity(b)?),
+                PP::Sequence(a, b) => identity(a)?.min(identity(b)?).min(GraphNode),
+                PP::Reverse(p) | PP::OneOrMore(p) => identity(p)?,
+                PP::ZeroOrMore(p) | PP::ZeroOrOne(p) => {
+                    identity(p)?;
+                    AnyTerm
+                }
+                _ => return None,
+            })
+        }
+        // Virtual links may require arbitrary algebra. Counted extensions also
+        // keep their edge plan, including when nested inside a W3C closure.
+        if self.ctx.rdfs.is_some() {
+            return Ok(None);
+        }
+        let Some(identity) = identity(inner) else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        if super::compound::MATERIALIZE.get() {
+            return Ok(None);
+        }
+        fn compile(
+            planner: &Planner<'_>,
+            p: &PP,
+            rev: bool,
+            next: usize,
+            code: &mut PlanningVec<PathStep>,
+            excluded: &mut PlanningVec<u64>,
+        ) -> Result<usize> {
+            use PathStep::*;
+            let step = match p {
+                PP::NamedNode(n) => Link(planner.path_predicate(n)?.0, rev, next),
+                PP::NegatedPropertySet(set) => {
+                    let begin = excluded.len();
+                    for n in set {
+                        excluded.push(planner.path_predicate(n)?.0)?;
+                    }
+                    excluded[begin..].sort_unstable();
+                    Except(begin..excluded.len(), rev, next)
+                }
+                PP::Reverse(p) => return compile(planner, p, !rev, next, code, excluded),
+                PP::Sequence(a, b) => {
+                    let (a, b) = if rev { (b, a) } else { (a, b) };
+                    let mid = compile(planner, b, rev, next, code, excluded)?;
+                    return compile(planner, a, rev, mid, code, excluded);
+                }
+                PP::Alternative(a, b) => Split(
+                    compile(planner, a, rev, next, code, excluded)?,
+                    compile(planner, b, rev, next, code, excluded)?,
+                ),
+                PP::ZeroOrOne(p) => Split(next, compile(planner, p, rev, next, code, excluded)?),
+                PP::ZeroOrMore(body) | PP::OneOrMore(body) => {
+                    let branch = code.len();
+                    code.push(Split(next, next))?;
+                    let first = compile(planner, body, rev, branch, code, excluded)?;
+                    code[branch] = Split(next, first);
+                    return Ok(if matches!(p, PP::ZeroOrMore(_)) {
+                        branch
+                    } else {
+                        first
+                    });
+                }
+                _ => unreachable!("unsupported path retains its edge plan"),
+            };
+            code.push(step)?;
+            Ok(code.len() - 1)
+        }
+
+        let mut code = self.planning_vec()?;
+        let mut excluded = self.planning_vec()?;
+        code.push(PathStep::Accept)?;
+        let first = compile(self, inner, reverse, 0, &mut code, &mut excluded)?;
+        self.admit_payload(|layout| {
+            layout.slots::<CompoundPath>(1)?;
+            layout.slots::<usize>(2)
+        })?;
+        let (code, instructions) = code.into_parts();
+        let (excluded, terms) = excluded.into_parts();
+        for credit in [instructions, terms].into_iter().flatten() {
+            self.retain_planning(credit);
+        }
+        Ok(Some(Arc::new(CompoundPath {
+            code,
+            excluded,
+            first,
+            reverse,
+            identity,
+        })))
+    }
+
     fn path_description(&self, p: &PathItem) -> Result<String> {
         use std::fmt::Write;
         let mut active = self.branch_payload.borrow_mut();
@@ -7130,8 +7266,19 @@ impl<'a> Planner<'a> {
                 return super::joinorder::join_admitted(left, n, self);
             }
         };
-        let Some((gf, gvar)) = self.graph_filter(&p.graph)? else {
-            return Ok(Node::empty(left.vars.clone()));
+        let const_end = matches!(p.s, PT::C(_)) || matches!(p.o, PT::C(_));
+        let (gf, gvar) = match self.graph_filter(&p.graph)? {
+            Some(filter) => filter,
+            // FROM NAMED alone leaves the default graph empty. A constant
+            // can still match itself without reading a triple.
+            None if matches!(p.graph, ActiveGraph::Default)
+                && const_end
+                && !max_one
+                && count.is_none() =>
+            {
+                (GraphFilter::Set(Vec::new()), None)
+            }
+            None => return Ok(Node::empty(left.vars.clone())),
         };
         let to_end = |x: PT| match x {
             PT::C(id) => PathEnd::Const(id),
@@ -7154,7 +7301,6 @@ impl<'a> Planner<'a> {
             _ => None,
         });
         let bound_side = bound_var.is_some() && !left.vars.is_empty() && gvar.is_none();
-        let const_end = matches!(p.s, PT::C(_)) || matches!(p.o, PT::C(_));
         // A closure over an alternative of predicates and inverse predicates with a
         // bound or constant end walks from that end by index lookups, rather than
         // reading every edge of the alternative into memory first.
@@ -7162,12 +7308,21 @@ impl<'a> Planner<'a> {
             (None, None) if bound_side || const_end => self.alt_preds(inner)?,
             _ => None,
         };
+        let compound = if simple.is_none() && count.is_none() && !max_one {
+            // A certain binding may be on the object even if the subject
+            // column exists but contains unbound rows.
+            let reverse = matches!(p.s, PT::V(s) if matches!(p.o, PT::C(_))
+                || (bound_side && bound_var != Some(s)));
+            self.compound_path(inner, reverse)?
+        } else {
+            None
+        };
         // Either the edge plan or the binding side, or both, become children.
         // Charge the exact child slots as each input becomes known.
         let mut children = self.planning_vec()?;
         let mut edge_vars = None;
         let simple = match simple {
-            None if preds.is_some() => None,
+            None if preds.is_some() || compound.is_some() => None,
             Some((id, _)) if self.ctx.unknown_const(id) && min == 1 => {
                 return Ok(Node::empty(left.vars.clone()));
             }
@@ -7221,6 +7376,7 @@ impl<'a> Planner<'a> {
             max_one,
             simple,
             preds,
+            compound,
             graph: gf,
             graph_var: gvar,
             edge_vars,
@@ -7235,7 +7391,9 @@ impl<'a> Planner<'a> {
                 vars.push(*v);
             }
         }
-        if let Some(g) = gvar {
+        if let Some(g) = gvar
+            && (spec.compound.is_none() || !vars.contains(&g))
+        {
             vars.push(g);
         }
         let fanout = 10.0;

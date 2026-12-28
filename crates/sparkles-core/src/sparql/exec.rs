@@ -15436,6 +15436,12 @@ fn path(
     vars: &[VarId],
 ) -> Result<(Table, usize)> {
     let left = if bound_from_left { inputs.pop() } else { None };
+    if spec.compound.is_some() {
+        return Ok((
+            super::compound::evaluate(ctx, spec, left.as_ref(), vars)?,
+            0,
+        ));
+    }
     let edges = inputs.pop();
     let graphs = path_graphs(ctx, spec)?;
     let (sv, ov, pvars) = path_vars(spec);
@@ -15717,7 +15723,11 @@ pub(super) struct PathWalk {
 
 impl PathWalk {
     pub(super) fn new(ctx: &Ctx, spec: &PathSpec, vars: &[VarId]) -> Result<Self> {
-        let graphs = path_graphs(ctx, spec)?;
+        let graphs = if spec.compound.is_some() {
+            Vec::new()
+        } else {
+            path_graphs(ctx, spec)?
+        };
         Ok(Self {
             edges: None,
             spec: spec.clone(),
@@ -15912,7 +15922,12 @@ impl PathWalk {
                             _ => {
                                 let cursor =
                                     self.cursor.get_or_insert_with(|| StartNodes::new(spec));
-                                match cursor.next_admitted_owned(ctx, g.graph, charge)? {
+                                match cursor.next_admitted_owned(
+                                    ctx,
+                                    g.graph,
+                                    charge,
+                                    START_CHUNK,
+                                )? {
                                     Some(chunk) => chunk,
                                     None => {
                                         self.last_chunk = true;
@@ -15986,7 +16001,7 @@ struct StartSide {
 /// never charged twice.
 enum StartChargeMut<'a, 'ctx> {
     Borrowed(&'a Charge<'ctx>),
-    Owned(&'a mut OwnedCharge),
+    Owned(&'a mut dyn super::charged::Account),
 }
 
 impl StartChargeMut<'_, '_> {
@@ -16049,8 +16064,14 @@ impl StartSide {
 
 impl StartNodes {
     pub(super) fn new(spec: &PathSpec) -> Self {
-        let sides = if spec.min > 0 {
-            match spec.simple {
+        // A mandatory first link restricts the possible starts of a
+        // compound +. Nullable steps and * need the whole graph domain.
+        let first = spec.compound.as_ref().and_then(|p| match p.code[p.first] {
+            super::plan::PathStep::Link(id, rev, _) => Some((id, rev)),
+            _ => None,
+        });
+        let sides = if spec.min > 0 && (spec.compound.is_none() || first.is_some()) {
+            match spec.simple.or(first) {
                 Some((p, rev)) => {
                     vec![StartSide::new(
                         if rev { Perm::Pos } else { Perm::Pso },
@@ -16082,11 +16103,13 @@ impl StartNodes {
         ctx: &Ctx,
         graph: &GraphFilter,
         charge: &mut StartChargeMut<'_, '_>,
+        limit: usize,
     ) -> Result<(u64, usize)> {
         let num_sides = self.sides.len().max(1);
         let room = ctx.memory_room();
         let bytes_per_slot = ((num_sides * 2 + 1) * std::mem::size_of::<u64>()) as u64;
-        let max_chunk = ((room / 8) / bytes_per_slot).clamp(1, START_CHUNK as u64) as usize;
+        let max_chunk =
+            ((room / 8) / bytes_per_slot).clamp(1, START_CHUNK.min(limit) as u64) as usize;
 
         for i in 0..self.sides.len() {
             if self.sides[i].at < self.sides[i].held.len() || self.sides[i].done {
@@ -16163,7 +16186,7 @@ impl StartNodes {
         sides_charge: &Charge<'a>,
     ) -> Result<Option<(Vec<u64>, Charge<'a>)>> {
         let mut charge = StartChargeMut::Borrowed(sides_charge);
-        let (bound, total_take) = self.refill_sides(ctx, graph, &mut charge)?;
+        let (bound, total_take) = self.refill_sides(ctx, graph, &mut charge, START_CHUNK)?;
         if total_take == 0 {
             return Ok(None);
         }
@@ -16181,15 +16204,16 @@ impl StartNodes {
     /// `total_charge` in place (initially holding `self.retained_bytes()`), leaving it
     /// equal to `self.retained_bytes() + chunk.capacity() * 8` on return without ever
     /// charging a surviving buffered side twice.
-    fn next_admitted_owned(
+    pub(super) fn next_admitted_owned(
         &mut self,
         ctx: &Ctx,
         graph: &GraphFilter,
-        total_charge: &mut OwnedCharge,
+        total_charge: &mut dyn super::charged::Account,
+        limit: usize,
     ) -> Result<Option<Vec<u64>>> {
         let (bound, total_take) = {
             let mut charge = StartChargeMut::Owned(total_charge);
-            self.refill_sides(ctx, graph, &mut charge)?
+            self.refill_sides(ctx, graph, &mut charge, limit)?
         };
         if total_take == 0 {
             total_charge.resize(self.retained_bytes())?;
@@ -18261,6 +18285,7 @@ mod path_lookup_tests {
             max_one: false,
             simple: None,
             preds: None,
+            compound: None,
             graph: GraphFilter::One(g1),
             graph_var: None,
             edge_vars: None,
@@ -18317,6 +18342,7 @@ mod path_lookup_tests {
             max_one: false,
             simple: Some((p_id, false)),
             preds: None,
+            compound: None,
             graph: GraphFilter::Default,
             graph_var: None,
             edge_vars: None,
@@ -18422,6 +18448,7 @@ mod path_lookup_tests {
                 max_one: false,
                 simple,
                 preds,
+                compound: None,
                 graph: GraphFilter::One(g2),
                 graph_var: None,
                 edge_vars: None,
@@ -24065,6 +24092,7 @@ mod map_batch_tests {
             max_one: false,
             simple: None,
             preds: None,
+            compound: None,
             graph: GraphFilter::Default,
             graph_var: None,
             edge_vars: None,
@@ -24193,6 +24221,7 @@ mod map_batch_tests {
             max_one: true,
             simple: None,
             preds: None,
+            compound: None,
             graph: GraphFilter::Default,
             graph_var: None,
             edge_vars: None,
@@ -24252,6 +24281,7 @@ mod map_batch_tests {
             max_one: false,
             simple: None,
             preds: None,
+            compound: None,
             graph: GraphFilter::Default,
             graph_var: None,
             edge_vars: None,
@@ -24611,6 +24641,7 @@ mod reach_seen_tests {
             max_one: false,
             simple: Some((p, false)),
             preds: None,
+            compound: None,
             graph: GraphFilter::Default,
             graph_var: None,
             edge_vars: None,
@@ -24982,6 +25013,7 @@ mod reach_seen_tests {
             max_one: false,
             simple: Some((p, false)),
             preds: None,
+            compound: None,
             graph: GraphFilter::Default,
             graph_var: None,
             edge_vars: None,

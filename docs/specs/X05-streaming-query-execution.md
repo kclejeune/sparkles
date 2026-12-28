@@ -682,10 +682,15 @@ no room for the memo called a SERVICE inside such an EXISTS once per row, 60,000
 60,000 rows in one test. A variable that only a FILTER inside the EXISTS reads still
 forces evaluation per row, as it does in eager execution.
 
-A transitive path over a sequence or alternative reads its edge relation from a child
-cursor into charged adjacency maps on first demand. Without a bound input it then walks
-one start node at a time from the sorted sources of those edges. With a bound input it
-expands one input batch at a time. COUNT(DISTINCT *) keeps a charged set of the
+A compound SPARQL closure walks the index from a constant or a bound endpoint.
+With both ends free, it reads sorted starts in chunks. Each pull can resume within
+one step of a sequence, alternative, inverse or negated property set. The walk
+charges the pending index positions and the set of graph nodes paired with path
+instructions. A node can therefore occupy several entries when it occurs at
+different positions in the path. Paths that need a child plan, including counted
+extensions and virtual RDFS links, still read its edges into charged adjacency maps.
+
+COUNT(DISTINCT *) keeps a charged set of the
 distinct rows of each group. Local LATERAL subqueries and the ARQ property functions
 run their eager kernel on one input batch at a time, like the other expanding
 operators, so a LIMIT above them stops their input early. Remote LATERAL, SERVICE,

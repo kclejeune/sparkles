@@ -1,8 +1,7 @@
 //! Transitive paths without inputs, walked one start node at a time. The reached
 //! nodes of one start are charged state that later pulls resume, and the start nodes
-//! of the graph being walked are charged while they are kept. A path over a sequence
-//! or alternative first reads its edge plan's batches into a charged edge relation,
-//! which it keeps while it walks.
+//! of the graph being walked are charged while they are kept. Compiled closures
+//! resume inside a step. Paths requiring an algebra child retain its edge relation.
 use super::{Buffer, CursorOptions, Operator, PendingBuffer, exec};
 use crate::error::Result;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
@@ -50,7 +49,47 @@ pub(super) fn order(node: &Node) -> Vec<VarId> {
     }
 }
 
+/// A compiled walk over either one input batch or the path alone.
+pub(super) struct Compound {
+    walk: crate::sparql::compound::Walk<OwnedCharge>,
+    input: Option<Buffer>,
+}
+
+impl Compound {
+    pub(super) fn new(
+        ctx: &Arc<Ctx>,
+        spec: &crate::sparql::plan::PathSpec,
+        input: Option<Buffer>,
+    ) -> Result<Box<Self>> {
+        let walk = crate::sparql::compound::Walk::new(ctx, spec, || OwnedCharge::new(ctx, 0))?;
+        Ok(Box::new(Self { walk, input }))
+    }
+
+    pub(super) fn next(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        spec: &crate::sparql::plan::PathSpec,
+        vars: &[VarId],
+        cap: usize,
+    ) -> Result<Option<Buffer>> {
+        let input = self.input.as_ref().map(|b| &b.table);
+        let mut output = None;
+        while let Some(pair) = self.walk.next(ctx, spec, input)? {
+            let batch = match &mut output {
+                Some(b) => b,
+                None => output.insert(Buffer::new(ctx, vars, cap)?),
+            };
+            pair.append(spec, input, &mut batch.table);
+            if batch.table.len == cap {
+                break;
+            }
+        }
+        Ok(output)
+    }
+}
+
 pub(super) struct Walk {
+    compound: Option<Box<Compound>>,
     walk: exec::PathWalk,
     seeded: Option<super::seeded::Seeds>,
     pending: PendingBuffer,
@@ -67,6 +106,7 @@ impl Walk {
             unreachable!("a walk is a path")
         };
         Ok(Self {
+            compound: None,
             seeded: super::seeded::Seeds::constant(spec),
             walk: exec::PathWalk::new(ctx, spec, &node.vars)?,
             pending: PendingBuffer::default(),
@@ -93,6 +133,15 @@ impl Walk {
         vars: &[VarId],
         cap: usize,
     ) -> Result<Option<Buffer>> {
+        if self.spec.compound.is_some() {
+            let walk = match &mut self.compound {
+                Some(w) => w,
+                None => self.compound.insert(Compound::new(ctx, &self.spec, None)?),
+            };
+            let batch = walk.next(ctx, &self.spec, vars, cap)?;
+            self.finished = batch.is_none();
+            return Ok(batch);
+        }
         if let Some(seeds) = &mut self.seeded {
             let batch = seeds.next(ctx, &self.spec, vars, cap)?;
             self.finished = batch.is_none();

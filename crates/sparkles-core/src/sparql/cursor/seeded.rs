@@ -439,6 +439,7 @@ mod tests {
             max_one: false,
             simple: Some((id("urn:p").0, false)),
             preds: None,
+            compound: None,
             graph: GraphFilter::Default,
             graph_var: None,
             edge_vars: None,

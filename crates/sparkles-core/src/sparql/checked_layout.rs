@@ -710,6 +710,12 @@ impl<'a> Layout<'a> {
             Kind::Path { spec, .. } => {
                 self.slots::<super::plan::PathSpec>(1)?;
                 self.optional_vector(spec.preds.as_ref())?;
+                if let Some(path) = &spec.compound {
+                    self.slots::<super::plan::CompoundPath>(1)?;
+                    self.slots::<usize>(2)?;
+                    self.vector(&path.code)?;
+                    self.vector(&path.excluded)?;
+                }
                 self.graph(&spec.graph)
             }
             Kind::Service {

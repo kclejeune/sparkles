@@ -1210,6 +1210,9 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
                 spec.graph,
                 spec.count
             );
+            if let Some(path) = &spec.compound {
+                let _ = write!(s, " compound={path:?}");
+            }
             if let Some(g) = spec.graph_var {
                 let _ = write!(s, " graph=?{}", ctx.var_name(g));
             }

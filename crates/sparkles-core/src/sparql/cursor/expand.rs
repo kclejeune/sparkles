@@ -3,8 +3,8 @@
 //! from the start nodes of their input, LATERAL, ARQ property functions, registered
 //! property functions that declare a prefix output over an input, and text, hybrid,
 //! history and spatial calls whose arguments their input binds. Each input
-//! batch runs through the eager kernel. A path over a sequence or alternative first
-//! reads its edge plan into a charged edge relation, which every batch then walks. Its output is charged state that later pulls
+//! batch runs through the eager kernel. Compiled paths resume within each input row.
+//! Output is charged state that later pulls
 //! resume, so one batch that expands into many solutions leaves the following batches
 //! bounded by the caller's cap. The input demand follows the expansion seen so far.
 use super::{Buffer, CursorOptions, Operator, PendingBuffer, copy_rows, exec};
@@ -93,6 +93,7 @@ pub(super) struct Expand {
     node: Node,
     pending: PendingBuffer,
     seeded: Option<super::seeded::Seeds>,
+    compound: Option<Box<super::walk::Compound>>,
     template: Option<Box<crate::sparql::lateral_batch::Template>>,
     /// Output rows per input row in the batches so far, at least one.
     ratio: f64,
@@ -218,6 +219,7 @@ impl Expand {
             node,
             pending: PendingBuffer::default(),
             seeded: None,
+            compound: None,
             template: None,
             ratio: 1.0,
             edges: None,
@@ -319,6 +321,7 @@ impl Expand {
         child_done
             && self.pending.is_empty()
             && self.seeded.is_none()
+            && self.compound.is_none()
             && self.remote.as_ref().is_none_or(|r| r.held.is_none())
     }
 
@@ -435,6 +438,13 @@ impl Expand {
             if !self.pending.is_empty() {
                 return self.pending.take_batch(ctx, cap);
             }
+            if let (Some(walk), Kind::Path { spec, .. }) = (&mut self.compound, &self.node.kind) {
+                if let Some(batch) = walk.next(ctx, spec, vars, cap)? {
+                    ctx.produced(batch.table.len)?;
+                    return Ok(Some(batch));
+                }
+                self.compound = None;
+            }
             if let (Some(seeds), Kind::Path { spec, .. }) = (&mut self.seeded, &self.node.kind) {
                 if let Some(batch) = seeds.next(ctx, spec, vars, cap)? {
                     ctx.produced(batch.table.len)?;
@@ -463,6 +473,10 @@ impl Expand {
                 return Ok(None);
             };
             let input = if let Kind::Path { spec, .. } = &self.node.kind {
+                if spec.compound.is_some() {
+                    self.compound = Some(super::walk::Compound::new(ctx, spec, Some(input))?);
+                    continue;
+                }
                 let mut slot = Some(input);
                 if let Some(seeds) = super::seeded::Seeds::bound(spec, &mut slot) {
                     self.seeded = Some(seeds);

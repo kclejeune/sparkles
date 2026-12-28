@@ -78,6 +78,7 @@ Sparkles extends the core pipeline with specialized scan, filter, cardinality, a
 
 ### Join operators, paths and star fusion
 
+- **Compound property paths** such as `(:p/:q)+` follow index ranges from either bound end. The cursor keeps visited node and instruction pairs for one start, so a short pull can stop inside a step.
 - **Batched path frontiers:** `p*` and `p+` expand large BFS levels via one merged index pass instead of per-node seeks.
 - **Fused reachability counts:** `COUNT(*)`, `COUNT(?x)`, or `COUNT(DISTINCT ?x)` over a constant-end transitive path counts nodes during traversal (`EXPLAIN`: `[reached nodes counted as the walk found them]`). Once the visited hash set reaches the size of a base-vocabulary bitmap (1 bit/term, up to 2^31 terms), base IDs move to the budgeted bitmap and non-base IDs move to a smaller set, freeing the old set without increasing peak memory.
 - **Selective column decoding:** Scans decode only referenced columns into the block cache.

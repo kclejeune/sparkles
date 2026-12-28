@@ -110,10 +110,9 @@ fn closure_state_counts_against_the_memory_budget() {
 }
 
 #[test]
-fn edge_relation_of_a_closure_counts_against_the_memory_budget() {
-    // Two unbound ends over an alternative need the whole edge relation, which is
-    // charged as it is built: about 190 bytes for each edge of a chain against the
-    // 16 of each edge row and result row.
+fn unbound_alternative_charges_the_walk_from_a_hub() {
+    // The walk from one hub must remember all its endpoints, including
+    // the positions at which the two branches continue from each one.
     let mut data = String::new();
     for i in 0..20_000 {
         let p = if i % 2 == 0 { "r" } else { "d" };
@@ -139,6 +138,42 @@ fn edge_relation_of_a_closure_counts_against_the_memory_budget() {
             panic!()
         };
         assert!(rows[0][0].starts_with("\"20000\""), "{mode:?}: {rows:?}");
+    }
+}
+
+#[test]
+fn selective_compound_walk_fits_without_the_step_relation() {
+    use std::fmt::Write;
+    let mut data = String::new();
+    for i in 0..20_000 {
+        writeln!(data, "<urn:s{i}> <urn:p> <urn:m{i}> .").unwrap();
+        writeln!(data, "<urn:m{i}> <urn:q> <urn:o{i}> .").unwrap();
+    }
+    let store = store(&data);
+    let opts = QueryOptions {
+        max_memory_bytes: Some(1 << 20),
+        no_cache: true,
+        ..Default::default()
+    };
+    for mode in MODES {
+        for (q, expected) in [
+            ("SELECT ?o { <urn:s7> (<urn:p>/<urn:q>)+ ?o }", "<urn:o7>"),
+            ("SELECT ?s { ?s (<urn:p>/<urn:q>)+ <urn:o7> }", "<urn:s7>"),
+            (
+                "SELECT ?o { VALUES ?s { <urn:s7> } ?s (<urn:p>/<urn:q>)+ ?o }",
+                "<urn:o7>",
+            ),
+            (
+                "SELECT ?s { VALUES ?o { <urn:o7> } ?s (<urn:p>/<urn:q>)+ ?o }",
+                "<urn:s7>",
+            ),
+        ] {
+            assert_eq!(
+                run(&store, q, &opts, mode).unwrap(),
+                Rows::Select(vec![vec![expected.to_owned()]]),
+                "{mode:?} {q}"
+            );
+        }
     }
 }
 
@@ -307,7 +342,7 @@ fn bound_seed_alternative_closure_returns_the_same_answers() {
         }
         want.sort();
         let bound = format!("SELECT ?s ?t WHERE {{ VALUES ?s {{ {values} }} ?s {path} ?t }}");
-        // The same closure with both ends unbound reads the whole edge relation.
+        // The filter selects the same seeds after an unbound walk.
         let unbound = format!(
             "SELECT ?s ?t WHERE {{ ?s {path} ?t FILTER(?s IN ({})) }}",
             seeds
