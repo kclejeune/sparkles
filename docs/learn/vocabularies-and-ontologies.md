@@ -40,14 +40,14 @@ OWA guarantees **monotonicity**: adding new triples to a graph can produce addit
 
 Relational tables enforce the **Unique-Name Assumption (UNA)**: two distinct primary keys (`service_id = 12` and `service_id = 19`) always denote two distinct entities.
 
-OWL 2 makes **no Unique-Name Assumption (No-UNA)**: two different IRIs (`ops:payments-gateway` and `ops:billing-api`) might denote two separate services, or they might be two names for the exact same service minted by different systems. Until an explicit axiom declares them equal (`owl:sameAs`) or distinct (`owl:differentFrom`), a reasoner leaves their identity open.
+OWL 2 makes **no Unique-Name Assumption (No-UNA)**: two different IRIs (`ops:payments-gateway` and `ops:billing-api`) might denote two separate services, or they might be two names for the exact same service minted by different systems. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical consequences (such as functional or inverse-functional properties, keys, or disjoint classes) prove them equal or distinct, a reasoner leaves their identity open.
 
 ```mermaid
 flowchart TD
     missing["Omitted triple: ops:refund-worker ops:runbook ?x"] --> owa["Open-World Assumption (OWA)"]
     owa --> unknown["Treated as unknown; another feed may supply it"]
     alias["Two IRIs: ops:payments-gateway and ops:billing-api"] --> una["No Unique-Name Assumption (No-UNA)"]
-    una --> merge["owl:sameAs merges facts; owl:differentFrom separates them"]
+    una --> merge["Equality or inequality follows from sameAs, differentFrom, or OWL axioms"]
 ```
 
 No-UNA turns cross-system entity resolution into a first-class logical operation. When `ops:telemetry-feed` asserts `ops:payments-gateway owl:sameAs ops:billing-api`, every fact about one IRI applies to the other without rewriting historical records or mutating upstream feeds.
@@ -100,7 +100,7 @@ RDFS deliberately stays minimal so its closure is tiny and trivial to compute. F
 1. **Transitivity and inverse edges:** RDFS cannot state that `ops:dependsOn` chains across multiple hops (connecting `ops:checkout` to `ops:ledger-db`), nor that `ops:dependedOnBy` is its exact reverse.
 2. **Multi-predicate property chains:** RDFS cannot compose two distinct predicates into one relationship, such as inferring that a service depending on a component affected by an incident is `ops:impactedBy` that incident.
 3. **Entity identity:** RDFS has no equality primitive (`owl:sameAs`) and no inequality primitive (`owl:differentFrom`), so `ops:payments-gateway` and `ops:billing-api` remain disconnected nodes.
-4. **Mutually exclusive classes and contradictions:** RDFS has no negation or disjointness. It can never state that `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` cannot overlap; an RDFS graph can **never** be logically inconsistent.
+4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness. It can never state that `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` cannot overlap; outside recognized datatype clashes under D-entailment (such as an ill-typed literal), an RDFS graph cannot express logical contradictions.
 5. **Intensional class definitions:** RDFS supports only **extensional** membership (explicitly asserting instance types or inheriting up `rdfs:subClassOf`). It cannot define a class by logical conditions on its outgoing edges, such as "every component that depends on at least one sensitive store."
 
 ## SKOS taxonomies versus OWL classes
@@ -147,19 +147,19 @@ OWL 2 enriches predicates (distinguishing **object properties** linking individu
 - **Transitivity (`owl:TransitiveProperty`):** if *x P y* and *y P z*, then *x P z*. Declaring `ops:dependsOn` transitive closes arbitrary dependency chains automatically.
 - **Inverse properties (`owl:inverseOf`, written *P*⁻):** *x P y* implies *y Q x*. Exposing `ops:dependedOnBy` as the inverse of `ops:dependsOn` answers reverse-impact lookups without storing duplicate edges.
 - **Symmetry (`owl:SymmetricProperty`):** *x P y* implies *y P x* (useful for peer peering links or co-location).
-- **Functionality (`owl:FunctionalProperty`):** each subject has at most one value for *P*. Because of No-UNA, if a functional property links *x* to both *a* and *b*, OWL 2 infers `a owl:sameAs b` instead of throwing an error, contradicting only when `owl:differentFrom` separates them.
+- **Functionality (`owl:FunctionalProperty`):** each subject has at most one value for *P*. Because of No-UNA, if a functional object property links *x* to both *a* and *b*, OWL 2 infers `a owl:sameAs b` instead of throwing an error, contradicting only when *a* and *b* are proven distinct (via `owl:differentFrom`, disjoint classes, or distinct literal values on a functional datatype property).
 - **Property chains (`owl:propertyChainAxiom`, written *P*₁ ∘ *P*₂ ⊑ *R*):** composes a sequence of distinct predicates into one target predicate. Declaring the chain `ops:dependsOn` followed by `ops:affectedBy` as a sub-property of `ops:impactedBy` propagates incidents upstream across every transitive dependency.
 
 ### Existential versus universal restrictions
 
 Description Logic builds anonymous class expressions by restricting what an individual connects to along a property. Two quantifiers form the core of OWL 2 class expressions, and confusing them is the single most common modeling mistake in OWL:
 
-- **Existential restriction (∃*P*.*C*, `owl:someValuesFrom`):** denotes the set of all individuals having **at least one** *P* edge pointing to an instance of *C*. Defining `ops:RequiresHumanApproval` as equivalent to `∃ops:dependsOn.ops:SensitiveStore` captures every service with at least one sensitive dependency.
+- **Existential restriction (∃*P*.*C*, `owl:someValuesFrom`):** denotes the set of all individuals having **at least one** *P* edge pointing to an instance of *C*. Declaring `∃ops:dependsOn.ops:SensitiveStore` as a subclass of `ops:RequiresHumanApproval` captures every component with at least one sensitive dependency.
 - **Universal restriction (∀*P*.*C*, `owl:allValuesFrom`):** denotes the set of all individuals whose *P* edges, **if any exist at all**, point **only** to instances of *C*.
 
 Two sharp logical consequences distinguish ∀*P*.*C* from ∃*P*.*C* under the Open-World Assumption:
 
-1. **Vacuous truth:** an isolated service with *zero* `ops:dependsOn` edges satisfies `∀ops:dependsOn.ops:ApprovedService` vacuously, because it has no counterexample edge pointing outside `ops:ApprovedService`. Existential quantification requires at least one witness edge, while universal quantification does not.
+1. **Vacuous truth versus missing triples:** within a specific mathematical interpretation where an individual has *zero* `ops:dependsOn` successors, that individual satisfies ∀*dependsOn*.*ApprovedService* vacuously (no counterexample successor exists) and fails ∃*dependsOn*.*ApprovedService* (no witness successor exists). However, merely having zero *asserted* triples in an OWL graph entails neither universal satisfaction nor existential failure under OWA, because the ontology still admits models with additional unasserted dependencies. An OWL reasoner entails `∀ops:dependsOn.ops:ApprovedService` only when an explicit axiom, such as max-0 cardinality (`≤ 0 ops:dependsOn`) or a closure axiom, rules out unasserted successors.
 2. **Propagation versus recognition:** asserting that *x* belongs to ∀*P*.*C* alongside an edge *x P y* forces the reasoner to infer that *y* belongs to *C* (propagating types onto targets). Conversely, seeing three edges from *x* along *P* whose targets all belong to *C* still does *not* prove *x* satisfies ∀*P*.*C* under OWA, because an unknown fourth edge might exist outside the graph.
 
 ### Boolean constructors, cardinality, and disjointness
@@ -170,7 +170,7 @@ OWL 2 combines named classes and restrictions using set-theoretic operators and 
 - **Union (*A* ⊔ *B*, `owl:unionOf`):** individuals belonging to *A*, *B*, or both.
 - **Complement (¬*A*, `owl:complementOf`):** every individual in the domain that does not belong to *A*.
 - **Disjointness (*A* ⊓ *B* ⊑ ⊥, `owl:disjointWith`):** declares that no individual can belong to both classes simultaneously. Asserting membership in both turns the ontology inconsistent.
-- **Qualified cardinality (≥ *n P*.*C*, ≤ *n P*.*C*, = *n P*.*C*):** constrains how many *distinct* instances of *C* an individual relates to via *P* (such as requiring a high-availability service to have at least two replicas in distinct regions). Under No-UNA, proving ≥ 2 requires proving that two targets are `owl:differentFrom` each other, and ≤ 1 merges two targets via `owl:sameAs` unless declared distinct.
+- **Qualified cardinality (≥ *n P*.*C*, ≤ *n P*.*C*, = *n P*.*C*):** constrains how many *distinct* instances of *C* an individual relates to via *P* (such as requiring a high-availability service to have at least two replicas in distinct regions). Under No-UNA, proving ≥ 2 requires proving that two targets are distinct (via `owl:differentFrom` or disjoint classes), and ≤ 1 merges two targets via `owl:sameAs` unless axioms prove them distinct.
 
 ### The operations policy in OWL 2
 
@@ -195,20 +195,19 @@ ops:affectedBy a owl:ObjectProperty ;
 ops:impactedBy a owl:ObjectProperty ;
     owl:propertyChainAxiom ( ops:dependsOn ops:affectedBy ) .
 
-# Intensional class definition via existential restriction
-ops:RequiresHumanApproval a owl:Class ;
-    owl:equivalentClass [
-        a owl:Restriction ;
-        owl:onProperty ops:dependsOn ;
-        owl:someValuesFrom ops:SensitiveStore
-    ] .
+# Sufficient condition via left-hand existential restriction (valid in OWL 2 RL)
+ops:RequiresHumanApproval a owl:Class .
+[ a owl:Restriction ;
+  owl:onProperty ops:dependsOn ;
+  owl:someValuesFrom ops:SensitiveStore ]
+    rdfs:subClassOf ops:RequiresHumanApproval .
 
 # Mutual exclusion for contradiction detection
 ops:AutoDeployEligible a owl:Class ;
     owl:disjointWith ops:RequiresHumanApproval .
 ```
 
-Nothing in those triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they logically entail every indirect exposure and flag any conflicting auto-deploy tag. Combining the TBox above with the ABox catalog from Chapter 1 completes the formal model that Chapter 5 feeds into a reasoner.
+Writing the approval rule as a one-way subclass inclusion (`∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval`) instead of `owl:equivalentClass` keeps the TBox inside the tractable OWL 2 RL profile, which allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside equivalence axioms. Nothing in those triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they logically entail every indirect exposure and flag any conflicting auto-deploy tag. Combining the TBox above with the ABox catalog from Chapter 1 completes the formal model that Chapter 5 feeds into a reasoner.
 
 ## Optional intuition check
 
@@ -222,9 +221,9 @@ No. Under open-world semantics, `rdfs:domain` acts as an inference rule rather t
 
 ### Universal versus existential restrictions on isolated nodes
 
-Consider a standalone service with zero outgoing `ops:dependsOn` triples. Does it satisfy the universal restriction `∀ops:dependsOn.ops:ApprovedService`, the existential restriction `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
+Consider a standalone service with zero asserted `ops:dependsOn` triples in an OWL graph. Does the ontology entail membership in `∀ops:dependsOn.ops:ApprovedService`, membership in `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
 
-It satisfies the universal restriction vacuously because no outgoing edge points outside `ops:ApprovedService`. It does not satisfy the existential restriction because no witness edge to an approved service exists.
+Neither. Under the Open-World Assumption, zero asserted triples rule out neither an unasserted unapproved dependency (which falsifies `∀`) nor the absence of any approved dependency (which falsifies `∃`). Vacuous truth of `∀ops:dependsOn.ops:ApprovedService` holds inside an interpretation known to have zero successors, and an OWL reasoner entails it only when an explicit axiom such as max-0 cardinality (`≤ 0 ops:dependsOn`) or a closure axiom rules out unasserted dependencies.
 
 ## In Sparkles
 

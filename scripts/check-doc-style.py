@@ -94,8 +94,8 @@ BUDGETS = {
     "docs/deploy/README.md": LANDING_WORDS,
     "docs/reference/README.md": LANDING_WORDS,
 }
-# Directories that hold only task and concept pages.
-TASK_DIRS = ("docs/get-started/", "docs/features/", "docs/learn/use-cases/", "docs/deploy/")
+# Directories that hold task and concept pages (top-level docs/learn/ chapters take CHAPTER_WORDS).
+TASK_DIRS = ("docs/get-started/", "docs/features/", "docs/learn/", "docs/deploy/")
 
 CELL_WORDS = 35
 ROW_WORDS = 80

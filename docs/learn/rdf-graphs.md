@@ -54,7 +54,7 @@ An IRI names a persistent resource that other graphs, queries, or external syste
 
 ### Typed and language-tagged literals
 
-A **literal** represents a scalar value such as text, a number, a boolean, or a calendar date. Every literal consists of a **lexical form** (a Unicode string) paired with a **datatype IRI** from XML Schema Datatypes (`xsd:`) or RDF core:
+A **literal** represents a scalar value such as text, a number, a boolean, or a calendar date. Every literal consists of a **lexical form** (a Unicode string) paired with a **datatype IRI** (commonly from XML Schema Datatypes `xsd:` or RDF core, though any IRI may identify a datatype):
 
 - **Plain strings:** `"Sunday"` has datatype `xsd:string`.
 - **Language-tagged strings:** `"Checkout API"@en` carries a BCP 47 language tag with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
@@ -64,7 +64,7 @@ Separating lexical form from value space explains a subtle property of RDF: `"1"
 
 ### Blank nodes as existential placeholders
 
-A **blank node** is an unnamed node local to a graph. Engineers arriving from SQL often mistake a blank node for an auto-increment primary key, which leads to broken data designs.
+A **blank node** is an unnamed node scoped to an RDF dataset. A single blank node can appear across multiple graphs within the same dataset, though it has no global identity outside that dataset. Engineers arriving from SQL often mistake a blank node for an auto-increment primary key, which leads to broken data designs.
 
 In RDF's formal semantics, a blank node is an **existentially quantified variable** (`∃x`): writing a blank node asserts "there exists some entity with these properties" without assigning it a global name. Consider a recurring maintenance window attached to the checkout service:
 
@@ -76,7 +76,7 @@ _:win1 ops:weekday "Sunday" .
 _:win1 ops:durationMinutes 30 .
 ```
 
-The label `_:win1` is purely a serialization handle local to one file. Two consequences follow directly from existential semantics:
+The label `_:win1` is a serialization handle scoped to one parsed document or dataset (inside a single TriG dataset file, the same label can span graphs within that dataset, whereas separate files never share blank nodes). Two consequences follow directly from existential semantics:
 
 - **No cross-file identity:** if two separate files both use the label `_:win1`, parsing and merging them standardizes the labels apart so they denote two distinct nodes. Re-loading the same file twice mints fresh blank nodes each time instead of updating the original node.
 - **No external references:** another system cannot point to a blank node from outside the dataset, because it has no global IRI.
@@ -249,17 +249,17 @@ Pause on two common traps before moving on.
 
 Suppose two separate Turtle files both define a maintenance window using the label `_:win1` and are loaded into the same dataset. Do their triples merge onto one node?
 
-No. Blank nodes are existential placeholders scoped to a single document. Parsing and merging two files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
+No. Blank-node labels are existential placeholders scoped to one parsed document or dataset. Parsing and merging two separate files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
 
 ### Lexical versus value equality
 
 Can a single RDF graph contain both `"1"^^xsd:integer` and `"01"^^xsd:integer` as objects of the same predicate on one subject?
 
-Yes. An RDF graph is a set of *RDF terms*, and those two literals have distinct lexical strings, so both edges coexist in the graph even though query filters compare them as equal integers in the numeric value space.
+Yes. An RDF graph is a set of *triples*, and those two literals are distinct RDF terms with different lexical forms, so both triples coexist in the graph even though query filters compare them as equal integers in the numeric value space.
 
 ## In Sparkles
 
-Sparkles stores RDF 1.2 quads in compact sorted index trees and parses Turtle, TriG, N-Triples, N-Quads, RDF/XML, and JSON-LD directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 6:
+Sparkles stores RDF 1.2 quads in compressed sorted permutation indexes and parses Turtle, TriG, N-Triples, N-Quads, RDF/XML, and JSON-LD directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 6:
 
 ```sh
 sparkles load --create --loc ./ops-book ops-catalog.trig

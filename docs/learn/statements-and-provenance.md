@@ -37,7 +37,7 @@ ops:review-42 a rdf:Statement ;
 
 Classic reification solves the addressing problem at a high structural cost:
 
-- **Four-triple overhead:** every annotated edge requires four extra triples before attaching a single provenance attribute, quadrupling graph size on heavily cited datasets.
+- **Four-triple structural overhead:** reifying one statement requires four structural triples (`rdf:type`, `rdf:subject`, `rdf:predicate`, and `rdf:object`) on top of the asserted base triple (five triples total when asserted, or four for the reification quad alone) before attaching a single provenance attribute.
 - **No structural integrity:** standard RDF imposes no constraint guaranteeing that an `rdf:Statement` node has exactly one subject, one predicate, and one object. Malformed graphs can omit a component or attach two conflicting `rdf:object` edges to one statement node.
 - **Expensive query joins:** finding metadata for a dependency requires a four-way self-join matching the statement node's type and three component edges alongside the base triple.
 
@@ -183,7 +183,7 @@ Transaction time. On Monday, Tuesday's commit did not exist yet, so replaying Mo
 
 ## In Sparkles
 
-Sparkles indexes RDF 1.2 triple terms natively in its dictionary and supports Turtle 1.2, TriG 1.2, N-Triples 1.2, and N-Quads 1.2 alongside SPARQL 1.2 annotation queries. Every write creates an immutable transaction-time commit that queries can replay by revision or branch, while PROV-O reifiers and valid-time intervals live inside the graph itself.
+Sparkles indexes RDF 1.2 triple terms natively in its dictionary and supports Turtle 1.2, TriG 1.2, N-Triples 1.2, and N-Quads 1.2 alongside SPARQL 1.2 annotation queries. Every write that changes the dataset creates an immutable transaction-time commit (no-op writes create no commit), and queries can replay retained commit history by revision or branch while PROV-O reifiers and valid-time intervals live inside the graph itself.
 
 See [Versions and branches](../features/versions-and-branches.md) for transaction-time snapshots, diffs, and branch isolation, and [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md) for PROV-O claim pipelines and valid-time projections.
 

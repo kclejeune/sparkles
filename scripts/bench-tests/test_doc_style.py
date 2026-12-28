@@ -213,6 +213,8 @@ class PageRules(unittest.TestCase):
         self.assertEqual(found(body, "docs/features/load.md"), [])
         self.assertEqual(found(page("word " * 1200), "docs/features/load.md"), [(1, "budget")])
         self.assertEqual(found(page("word " * 1200), "docs/learn/use-cases/ops.md"), [(1, "budget")])
+        self.assertEqual(found(page("word " * 1200), "docs/learn/appendices/page.md"), [(1, "budget")])
+        self.assertEqual(found(page("word " * 300), "docs/learn/appendices/page.md"), [])
         self.assertEqual(found(page("word " * 1200), "docs/learn/chapter.md"), [])
         self.assertEqual(found(page("word " * 4500), "docs/learn/chapter.md"), [(1, "budget")])
         self.assertEqual(found(page("word " * 1200), "docs/API.md"), [])

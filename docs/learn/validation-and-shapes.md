@@ -93,7 +93,7 @@ ops:ApprovalGatedShape a sh:NodeShape ;
 
 When evaluated against `ops-catalog.trig`, `ops:ServiceShape` fails with one `MinCountConstraintComponent` violation on `ops:refund-worker` for the missing runbook path.
 
-When evaluated against the entailed graph from Chapter 5, `ops:ApprovalGatedShape` also catches all four inferred approval-gated services until each records an `ops:approverGroup`.
+When evaluated against the entailed graph from Chapter 5, `ops:ApprovalGatedShape` also catches all four inferred approval-gated service IRIs (three distinct services under `owl:sameAs`) until each records an `ops:approverGroup`.
 
 ### SHACL Compact Syntax
 
@@ -110,7 +110,7 @@ shape ops:ServiceShape -> ops:Service {
 }
 ```
 
-For cross-field business rules that core constraint components cannot express (such as verifying that a review date is not earlier than a creation date), **SHACL-SPARQL** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
+SHACL Core handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between a creation date and a review date). For multi-hop or arithmetic business rules that core constraint components cannot express (such as verifying that a service's `ops:sloTarget` does not exceed the `ops:sloTarget` of its dependencies), **SHACL-SPARQL** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
 
 ## ShEx
 
@@ -127,7 +127,7 @@ This separation fits data-exchange boundaries where one RDF graph serves multipl
 
 ### ShEx Compact Syntax
 
-Here is the operations service contract written in **ShEx Compact Syntax** (`ops-schema.shex`):
+Here is the operations service and approval contract written in **ShEx Compact Syntax** (`ops-schema.shex`):
 
 ```text
 PREFIX ops:  <https://ops.example/>
@@ -145,13 +145,23 @@ ops:ServiceShape EXTRA a {
 }
 
 ops:ComponentShape {
-  rdfs:label rdf:langString +
+  rdfs:label rdf:langString *
+}
+
+ops:ApprovalGatedShape {
+  ops:approverGroup IRI +
 }
 ```
 
 Each triple constraint takes regular-expression cardinality markers: omitted means exactly one, `?` means zero or one, `+` means one or more, and `*` means zero or more.
 
-The modifier `EXTRA a` permits a service to hold additional `rdf:type` values (such as inferred `ops:RequiresHumanApproval`) while still matching the shape, and `@ops:ComponentShape` recursively validates every dependency target against its own shape.
+The modifier `EXTRA a` permits a service to hold additional `rdf:type` values (such as inferred `ops:RequiresHumanApproval`) while still matching the shape.
+
+The nested reference `@ops:ComponentShape` is **acyclic** (pointing from `ops:ServiceShape` to the component shape, not back) and checks any labels present on dependency targets as language-tagged strings. Using zero-or-more (`*`) allows unlabelled aliases such as `ops:payments-gateway` before alias reasoning merges them.
+
+Compared with `ops-shapes.ttl`, both schemas reject `ops:refund-worker` on raw `ops-catalog.trig` solely for its missing `ops:runbook` and reject inferred `ops:RequiresHumanApproval` services lacking `ops:approverGroup`.
+
+The ShEx schema additionally checks `rdf:langString` datatypes, optional `xsd:decimal` SLO targets, and nested dependency labels, while omitting SHACL's `sh:uniqueLang true` check (which core ShEx does not express natively).
 
 ## Choosing between SHACL and ShEx and recursive complexity
 
@@ -168,12 +178,12 @@ Choose **SHACL** when validation contracts live inside the RDF dataset beside th
 
 ### Complexity of recursive shapes
 
-Validation cost depends sharply on whether shapes reference each other cyclically.
+Validation cost depends on whether shapes reference each other cyclically and whether triple expressions require non-deterministic choice.
 
-- **Non-recursive shapes:** checking local property constraints and acyclic nested shapes runs in polynomial time (`PTIME` data complexity), inspecting each focus node's immediate neighborhood deterministically.
-- **Recursive shapes with negation:** suppose `ops:SafeServiceShape` requires every dependency target to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx). On a cyclic dependency graph, assigning shapes around a cycle becomes **NP-complete** in general, and cyclic negation can produce zero consistent assignments or multiple conflicting ones.
+- **Non-recursive SHACL Core shapes:** checking local property constraints and acyclic nested shapes runs in polynomial time (`PTIME` data complexity), inspecting each focus node's reachable neighborhood deterministically.
+- **Recursive shapes and cyclic negation:** suppose `ops:SafeServiceShape` requires every dependency target to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx). Under proposed recursive extensions to SHACL (such as stable-model or supported-model semantics), validating recursive shapes is **NP-complete** in data complexity, and unstratified cyclic negation can yield zero consistent assignments or multiple conflicting ones.
 
-Because of that mathematical boundary, W3C SHACL 1.0 Core intentionally leaves recursive shape semantics undefined, whereas ShEx explicitly restricts negation across cycles to **stratified recursion** (well-founded fixed-point semantics) so validation over cyclic graphs stays well-defined and tractable.
+W3C SHACL 1.0 Core intentionally leaves recursive shape semantics undefined. ShEx defines recursive validation by restricting negation across cycles to **stratified recursion**, which ensures well-defined semantics; stratified negation alone does not guarantee polynomial-time validation for unrestricted ShEx schemas, because non-deterministic regular bag expressions and disjunctions remain NP-complete unless restricted to deterministic fragments.
 
 ## Write-time guards and release gates
 
@@ -213,7 +223,7 @@ conforms: false (1 result)
   [Violation] MinCountConstraintComponent focus=<https://ops.example/refund-worker> path=<https://ops.example/runbook> shape=_:b2 : Every service needs exactly one runbook IRI.
 ```
 
-Run the equivalent ShEx check with an inline shape map:
+Run the corresponding ShEx check over `ops:Service` instances with an inline shape map (pair `{FOCUS a ops:RequiresHumanApproval}@ops:ApprovalGatedShape` on an entailed graph to check approval groups):
 
 ```sh
 sparkles shex validate --loc ./ops-book \

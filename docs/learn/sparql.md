@@ -165,7 +165,9 @@ More broadly, evaluating a fixed BGP join has polynomial **data complexity** (pr
 
 ## Named graphs and RDF 1.2 annotations
 
-Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, which is why the query above misses `ops:refund-worker`: the alias linking `ops:payments-gateway` to `ops:billing-api` resides inside the named graph `ops:telemetry-feed`.
+Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, so the query above cannot see `ops:telemetry-feed`.
+
+Even after merging that telemetry graph into the active default graph, a plain `ops:dependsOn+` path still misses `ops:refund-worker`, because standard SPARQL treats `owl:sameAs` as an ordinary predicate instead of an equality rule. Following aliases requires either an explicit path alternation or OWL entailment ([Chapter 5](reasoning-and-proofs.md)).
 
 ### Querying named graphs
 
@@ -214,7 +216,7 @@ SELECT ?claim ?oldOwner ?ended WHERE {
 
 A grouped query may project only its grouping variables and aggregate expressions. `HAVING` filters groups *after* aggregation completes, whereas `FILTER` inside `WHERE` filters individual rows before grouping.
 
-Solution modifiers such as `ORDER BY`, `OFFSET`, and `LIMIT` run last on the projected sequence:
+Solution modifiers execute in a defined sequence: `ORDER BY` sorts solution mappings *before* `SELECT` projection (allowing queries to order by unprojected variables), followed by duplicate elimination and pagination with `OFFSET` and `LIMIT`:
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -254,13 +256,13 @@ WHERE {
 
 ## Atomic mutations with SPARQL Update
 
-Reading a graph and writing back changes in two separate steps creates race conditions and half-migrated states. **SPARQL Update** modifies graphs atomically inside one transaction.
+Reading a graph and writing back changes in two separate steps creates race conditions and half-migrated states. **SPARQL Update** expresses graph mutations declaratively on the server. The W3C specification mandates atomicity for individual operations such as `DELETE ... INSERT ... WHERE` and leaves request-wide atomicity and isolation to each engine; transactional stores such as Sparkles execute an entire update request atomically under snapshot isolation.
 
 - **Ground mutations (`INSERT DATA` and `DELETE DATA`):** add or remove explicit triples or quads without evaluating a `WHERE` clause.
-- **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the snapshot before modification, apply all deletions, and apply all insertions as one atomic step.
+- **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the pre-update graph state, apply all matched deletions, and apply all insertions as one atomic operation.
 - **Graph management (`LOAD`, `CLEAR`, `DROP`, and graph copy/move operations):** manage whole named graphs in bulk.
 
-Replacing a retired database edge with a new dependency executes atomically so no concurrent reader observes zero database dependencies:
+Replacing a retired database edge with a new dependency executes as one atomic operation, and under snapshot isolation in transactional stores such as Sparkles no concurrent reader observes zero database dependencies:
 
 ```sparql
 PREFIX ops: <https://ops.example/>

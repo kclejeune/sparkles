@@ -4,13 +4,13 @@ description: A first-principles textbook covering RDF 1.2, provenance, SPARQL, R
 
 # The Semantic Web book
 
-A refund worker depends on a payments gateway. A separate telemetry feed identifies that gateway as the billing API, which reads a customer ledger. Connecting those records reveals indirect exposure to sensitive data and changes deployment policy.
+A refund worker depends on a payments gateway. Separate telemetry identifies that gateway as the billing API, which reads a customer ledger. Connecting those records reveals sensitive data exposure and changes deployment policy.
 
-Relational databases and JSON documents tie identifiers to one application schema. The W3C Semantic Web stack uses global identifiers so datasets merge by set union, attaches provenance to statements, encodes schemas as formal logic, and validates concrete snapshots with shape languages.
+Relational tables and JSON tie keys to one schema. The W3C Semantic Web stack uses global identifiers so datasets merge by union, attaches statement provenance, encodes formal logic, and validates snapshots with shapes.
 
 ## Bottom-up progression
 
-Each chapter defines its primitives before building higher layers, keeping every W3C specification independent of any single tool. Each chapter closes with a short Sparkles note linking to feature guides.
+Each chapter builds bottom-up on standard W3C specifications, closing with a short Sparkles note and feature-guide links.
 
 ```mermaid
 flowchart TD
@@ -25,7 +25,7 @@ flowchart TD
 
 ## Shared running example
 
-Chapters 1 through 6 develop one software-operations graph describing services, data stores, runbooks, incidents, and a telemetry feed. Every Turtle, TriG, SPARQL, OWL, SHACL, and ShEx example follows standard W3C syntax and runs in any conformant engine, including Sparkles (see [Install](../get-started/install.md)).
+Chapters 1 through 6 build one operations graph of services, stores, runbooks, incidents, and telemetry. Snippets use standard W3C syntax; fragments assume chapter prefixes, OWL declarations, loaded graphs, and explicit reasoning graph selection (Sparkles defaults reasoning to the default graph). See [Install](../get-started/install.md).
 
 ## Chapter guide
 
