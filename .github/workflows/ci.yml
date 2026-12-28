@@ -1,5 +1,5 @@
-# Only the Linux x86_64 Rust job can use a larger runner. Both runner
-# classes execute the same checks in one checkout and one Boxington lease.
+# Only the Linux x86_64 Rust and Clippy jobs can use a larger runner. Both runner
+# classes execute the same checks in one checkout and one Boxington lease per job.
 name: CI
 
 # Only pull requests use the diff to narrow the Rust checks.
@@ -178,21 +178,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: pnpm --dir ui test
 
-  rust:
-    name: Rust (linux-amd64)
+  clippy:
+    name: Clippy (linux-amd64)
     needs: changes
-    if: needs.changes.outputs.tests == 'true' || needs.changes.outputs.doctests == 'true' || needs.changes.outputs.clippy == 'true'
+    if: needs.changes.outputs.clippy == 'true'
     # A merge group does not identify every contributing PR's head repository.
     runs-on: ${{ !inputs.github-hosted && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
-    timeout-minutes: 180
+    timeout-minutes: 45
     env:
-      TESTS: ${{ needs.changes.outputs.tests }}
-      DOCTESTS: ${{ needs.changes.outputs.doctests }}
-      CLIPPY: ${{ needs.changes.outputs.clippy }}
+      TESTS: "false"
+      DOCTESTS: "false"
+      CLIPPY: "true"
       CARGO_PROFILE_DEV_LTO: "off"
       MBX_GC_MAX_SIZE: 6GiB
       MISE_DISABLE_TOOLS: mr-boxington
-      JENA_VERSION: "6.2.0"
     steps:
       - name: Detect Namespace caches
         id: namespace
@@ -201,10 +200,12 @@ jobs:
         run: |
           if [[ -d "${NSC_GIT_MIRROR:-}" ]]; then echo 'mirror=true' >> "$GITHUB_OUTPUT"; fi
           if [[ -n "${NSC_CACHE_PATH:-}" ]] && mountpoint -q "$NSC_CACHE_PATH"; then echo 'volume=true' >> "$GITHUB_OUTPUT"; fi
-      - if: steps.namespace.outputs.mirror == 'true'
+      - &mirror-checkout
+        if: steps.namespace.outputs.mirror == 'true'
         uses: namespacelabs/nscloud-checkout-action@c79409f8642d7fca9c1169a97f84d7ada5de1f9e # v9.0.2
         with: {persist-credentials: false}
-      - if: steps.namespace.outputs.mirror != 'true'
+      - &github-checkout
+        if: steps.namespace.outputs.mirror != 'true'
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Free disk space
         run: &free-disk scripts/ci-free-disk.sh start 60
@@ -222,7 +223,7 @@ jobs:
           cache-bin: false
           env-vars: &rust-cache-env CARGO CC CFLAGS CXX CMAKE RUST MBX
           shared-key: tests-linux-amd64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: actions/cache/restore@v4
         if: runner.environment == 'github-hosted'
         id: mbx-store
@@ -250,6 +251,100 @@ jobs:
       - name: Disk space before compilation
         id: ready
         run: &free-disk-wait scripts/ci-free-disk.sh wait
+      - uses: jdx/mise-action@v5
+        if: ${{ !cancelled() }}
+        with:
+          install_args: node github:wasm-bindgen/wasm-bindgen@0.2.130
+      - name: Run Clippy
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          scripts/ci-memory.sh 30 &
+          sampler=$!
+          trap 'kill "$sampler" 2> /dev/null || true' EXIT
+          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m 40m \
+            mbx sparkles-task -- scripts/ci-rust.sh || {
+            status=$?
+            ps -eo pid,ppid,stat,etime,rss,args --sort=-rss | head -n 40 | cut -c1-200
+            free -h
+            exit "$status"
+          }
+      # The mounted volume persists across refs and failed builds. Leave room
+      # for the separately mounted target, Cargo and the toolchain.
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
+        run: mbx gc
+      - name: Disk space after compilation
+        if: ${{ always() }}
+        run: &free-disk-report scripts/ci-free-disk.sh report
+      - name: Remove swap
+        if: ${{ always() && env.CI_SWAP != '' }}
+        run: &remove-swap scripts/ci-swap.sh remove
+
+  rust:
+    name: Rust (linux-amd64)
+    needs: changes
+    if: needs.changes.outputs.tests == 'true' || needs.changes.outputs.doctests == 'true'
+    # A merge group does not identify every contributing PR's head repository.
+    runs-on: ${{ !inputs.github-hosted && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    env:
+      TESTS: ${{ needs.changes.outputs.tests }}
+      DOCTESTS: ${{ needs.changes.outputs.doctests }}
+      CLIPPY: "false"
+      CARGO_PROFILE_DEV_LTO: "off"
+      MBX_GC_MAX_SIZE: 6GiB
+      MISE_DISABLE_TOOLS: mr-boxington
+      JENA_VERSION: "6.2.0"
+    steps:
+      - name: Detect Namespace caches
+        id: namespace
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        shell: bash
+        run: |
+          if [[ -d "${NSC_GIT_MIRROR:-}" ]]; then echo 'mirror=true' >> "$GITHUB_OUTPUT"; fi
+          if [[ -n "${NSC_CACHE_PATH:-}" ]] && mountpoint -q "$NSC_CACHE_PATH"; then echo 'volume=true' >> "$GITHUB_OUTPUT"; fi
+      - *mirror-checkout
+      - *github-checkout
+      - name: Free disk space
+        run: *free-disk
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh ci
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with: { cache: false, rustflags: "" }
+      - name: Add swap on small runners
+        env: { SWAP_GIB: "2" }
+        run: *add-swap
+      - uses: Swatinem/rust-cache@v2.9.3
+        if: runner.environment == 'github-hosted'
+        with:
+          cache-bin: false
+          env-vars: *rust-cache-env
+          shared-key: tests-linux-amd64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache/restore@v4
+        if: runner.environment == 'github-hosted'
+        id: mbx-store
+        with:
+          path: *test-store
+          key: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
+      - uses: jdx/mr-boxington-action@v1.10.2
+        id: boxington
+        with:
+          backend: local
+          version: 2.5.1
+          cache-links: false
+          empty-volume-fallback: false
+      # Writing the placeholder before compilation keeps the server build script fresh.
+      - name: UI placeholder
+        run: *ui-placeholder
+      - name: Disk space before compilation
+        id: ready
+        run: *free-disk-wait
       - name: Find the pinned nextest on the volume
         id: nextest
         if: env.TESTS == 'true' && env.SPARKLES_NVME != ''
@@ -267,10 +362,6 @@ jobs:
       - name: Fetch the conformance suites
         if: ${{ !cancelled() && env.TESTS == 'true' }}
         run: scripts/fetch-test-suites.sh "$RUNNER_TEMP/test-suites" >> "$GITHUB_ENV"
-      - uses: jdx/mise-action@v5
-        if: ${{ !cancelled() && env.CLIPPY == 'true' }}
-        with:
-          install_args: node github:wasm-bindgen/wasm-bindgen@0.2.130
       - name: Install SoftHSM
         if: ${{ !cancelled() && env.TESTS == 'true' }}
         run: |
@@ -305,7 +396,7 @@ jobs:
               tar -xz --strip-components=1 -C "$JENA_HOME"
             touch "$JENA_HOME/.ready"
           fi
-      - name: Run workspace tests, doctests, Clippy, PKCS#11 and Jena clients
+      - name: Run workspace tests, doctests, PKCS#11 and Jena clients
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
           JENA_HOME: *jena-home
@@ -359,10 +450,10 @@ jobs:
           key: ${{ steps.mbx-store.outputs.cache-primary-key }}
       - name: Disk space after compilation
         if: ${{ always() }}
-        run: &free-disk-report scripts/ci-free-disk.sh report
+        run: *free-disk-report
       - name: Remove swap
         if: ${{ always() && env.CI_SWAP != '' }}
-        run: scripts/ci-swap.sh remove
+        run: *remove-swap
 
   # Opt-in compatibility checks build the server with one feature set at a time.
   features:
@@ -491,7 +582,7 @@ jobs:
   # run was skipped, failed or was cancelled.
   result:
     name: CI result
-    needs: [changes, checks, rust]
+    needs: [changes, checks, rust, clippy]
     if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04

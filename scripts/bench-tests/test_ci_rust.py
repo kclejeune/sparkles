@@ -12,8 +12,16 @@ ROOT = Path(__file__).resolve().parents[2]
 class RustJob(unittest.TestCase):
     def test_one_lease_and_unconditional_report_upload(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        clippy = workflow.split("\n  clippy:\n")[1].split("\n  rust:\n")[0]
         rust = workflow.split("\n  rust:\n")[1].split("\n  features:\n")[0]
+        self.assertEqual(clippy.count("mbx sparkles-task -- scripts/ci-rust.sh"), 1)
+        self.assertIn('CLIPPY: "true"', clippy)
+        self.assertIn('TESTS: "false"', clippy)
+        self.assertIn('DOCTESTS: "false"', clippy)
+        self.assertIn("node github:wasm-bindgen/wasm-bindgen@0.2.130", clippy)
         self.assertEqual(rust.count("mbx sparkles-task -- scripts/ci-rust.sh"), 1)
+        self.assertIn('CLIPPY: "false"', rust)
+        self.assertNotIn("wasm-bindgen", rust)
         self.assertIn("uses: actions/upload-artifact@v4\n"
                       "        if: ${{ !cancelled() && env.TESTS == 'true' }}", rust)
         self.assertIn("path: ${{ runner.temp }}/reports/*.xml", rust)

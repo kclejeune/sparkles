@@ -7,6 +7,7 @@ import sys
 
 ALWAYS = ("changes", "checks")
 GROUPS = ("tests", "doctests", "clippy")
+RUST_GROUPS = ("tests", "doctests")
 
 
 def problems(needs):
@@ -17,7 +18,8 @@ def problems(needs):
         value = outputs.get(group)
         if value not in ("true", "false"):
             found.append(f"changes: the {group} output is {value!r} instead of 'true' or 'false'")
-    expected["rust"] = "success" if any(outputs.get(g) == "true" for g in GROUPS) else "skipped"
+    expected["rust"] = "success" if any(outputs.get(g) == "true" for g in RUST_GROUPS) else "skipped"
+    expected["clippy"] = "success" if outputs.get("clippy") == "true" else "skipped"
     for job, result in expected.items():
         actual = needs.get(job, {}).get("result", "missing")
         if actual != result:

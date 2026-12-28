@@ -13,7 +13,8 @@ spec.loader.exec_module(ci_result)
 def needs(selected):
     outputs = {group: str(group in selected).lower() for group in ci_result.GROUPS}
     states = {"changes": {"result": "success", "outputs": outputs}, "checks": {"result": "success"}}
-    states["rust"] = {"result": "success" if selected else "skipped"}
+    states["rust"] = {"result": "success" if selected & set(ci_result.RUST_GROUPS) else "skipped"}
+    states["clippy"] = {"result": "success" if "clippy" in selected else "skipped"}
     return states
 
 
@@ -41,9 +42,10 @@ class ResultTest(unittest.TestCase):
                 else:
                     outputs[group] = invalid
                 self.assertIn(f"changes: the {group} output", ci_result.problems(states)[0])
-        states = needs(set())
-        del states["rust"]
-        self.assertIn("rust: missing", ci_result.problems(states)[0])
+        for job in ("rust", "clippy"):
+            states = needs(set())
+            del states[job]
+            self.assertIn(f"{job}: missing", ci_result.problems(states)[0])
         self.assertIn("new-job: no result rule", ci_result.problems(dict(needs(set()), **{"new-job": {}})))
 
 
@@ -53,13 +55,20 @@ class WorkflowTest(unittest.TestCase):
         jobs = set(re.findall(r"^  ([a-z][a-z0-9-]*):$", text[text.index("\njobs:\n"):], re.M))
         block = text[text.index("\n  result:\n"):]
         listed = set(re.search(r"needs: \[([^\]]*)\]", block).group(1).split(", "))
-        self.assertEqual(listed, {*ci_result.ALWAYS, "rust"})
+        self.assertEqual(listed, {*ci_result.ALWAYS, "rust", "clippy"})
         rust = text.split("\n  rust:\n")[1].split("\n    steps:", 1)[0]
-        condition = " || ".join(f"needs.changes.outputs.{g} == 'true'" for g in ci_result.GROUPS)
+        condition = " || ".join(f"needs.changes.outputs.{g} == 'true'" for g in ci_result.RUST_GROUPS)
         self.assertIn(f"if: {condition}\n", rust)
         for group in ci_result.GROUPS:
             self.assertIn(f"{group}: ${{{{ steps.filter.outputs.{group} }}}}", text)
+        for group in ci_result.RUST_GROUPS:
             self.assertIn(f"{group.upper()}: ${{{{ needs.changes.outputs.{group} }}}}", rust)
+        self.assertIn('CLIPPY: "false"', rust)
+        clippy = text.split("\n  clippy:\n")[1].split("\n    steps:", 1)[0]
+        self.assertIn("if: needs.changes.outputs.clippy == 'true'\n", clippy)
+        self.assertIn('TESTS: "false"', clippy)
+        self.assertIn('DOCTESTS: "false"', clippy)
+        self.assertIn('CLIPPY: "true"', clippy)
         # Two run only by hand, and the pruner tests nothing.
         self.assertEqual(jobs - listed, {"result", "features", "other-platforms", "prune-caches"})
 

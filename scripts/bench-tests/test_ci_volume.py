@@ -17,12 +17,14 @@ HOSTED = "runner.environment == 'github-hosted'"
 class RunnerPolicy(unittest.TestCase):
     def test_merge_groups_fall_back_to_github_even_when_a_large_runner_is_set(self):
         ci = (WORKFLOWS / "ci.yml").read_text()
+        clippy = ci.split("\n  clippy:\n")[1].split("\n  rust:\n")[0]
         rust = ci.split("\n  rust:\n")[1].split("\n  features:\n")[0]
-        self.assertIn("runs-on: ${{ !inputs.github-hosted && github.event_name != 'merge_group' && "
-                      + GUARD + " }}", rust)
+        for job in (clippy, rust):
+            self.assertIn("runs-on: ${{ !inputs.github-hosted && github.event_name != 'merge_group' && "
+                          + GUARD + " }}", job)
 
     def test_large_runners_and_rust_cache_actions_are_mutually_exclusive(self):
-        for name, expected in (("ci", 1), ("server-artifacts", 1), ("jvm-bindings", 1),
+        for name, expected in (("ci", 2), ("server-artifacts", 1), ("jvm-bindings", 1),
                                ("node-packages", 3), ("python-wheels", 1)):
             text = (WORKFLOWS / f"{name}.yml").read_text()
             if name != "ci":
@@ -47,7 +49,7 @@ class RunnerPolicy(unittest.TestCase):
                     if re.search("uses: (Swatinem/rust-cache|actions/cache/(restore|save))@", step):
                         self.assertIn(HOSTED, step, name)
         ci = (WORKFLOWS / "ci.yml").read_text()
-        self.assertEqual(ci.count("vars.SPARKLES_RUNNER"), 3)
+        self.assertEqual(ci.count("vars.SPARKLES_RUNNER"), 6)
         self.assertIn('tools=$SPARKLES_NVME/nextest/$NEXTEST_VERSION', ci)
         self.assertIn("steps.nextest.outputs.warm != 'true'", ci)
         server = (WORKFLOWS / "server-artifacts.yml").read_text()
@@ -57,7 +59,7 @@ class RunnerPolicy(unittest.TestCase):
         self.assertLess(server.index("*builder-volume"), server.index("*builder-rust"))
 
     def test_namespace_checkout_and_fallback(self):
-        for name, uses in (("ci", 1), ("server-artifacts", 3), ("jvm-bindings", 3),
+        for name, uses in (("ci", 2), ("server-artifacts", 3), ("jvm-bindings", 3),
                            ("node-packages", 3), ("python-wheels", 2)):
             text = (WORKFLOWS / f"{name}.yml").read_text()
             with self.subTest(workflow=name):
