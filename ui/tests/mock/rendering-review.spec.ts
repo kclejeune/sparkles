@@ -129,7 +129,8 @@ test('an unselected blank hierarchy row lazily reads its usable local labels', a
   }
 });
 async function preferences(page: Page, mode: 'label' | 'prefixed' | 'iri', languages = 'fr, en') {
-  await page.getByRole('button', { name: 'Rendering preferences', exact: true }).click();
+  await page.getByRole('button', { name: 'Display', exact: true }).click();
+  await page.getByRole('menuitem', { name: /Languages & rendering/ }).click();
   const dialog = page.getByRole('dialog', { name: 'Rendering preferences' });
   await dialog.getByRole('combobox', { name: 'Show entities by' }).selectOption(mode);
   await dialog.getByRole('textbox', { name: 'Language order' }).fill(languages);

@@ -249,8 +249,8 @@ test('A11: the keyboard reaches every element and edits with announcements', asy
   await expect(pane(page).getByRole('dialog', { name: 'Pattern element' })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(pane(page).getByRole('dialog', { name: 'Pattern element' })).toHaveCount(0);
-  // E adds an edge from a form
-  await page.keyboard.press('e');
+  // Shift+E adds an edge from a form
+  await page.keyboard.press('Shift+E');
   await expect(pane(page).getByLabel('From', { exact: true })).toBeFocused();
   await page.keyboard.type('?org');
   await page.keyboard.press('Tab');

@@ -437,7 +437,8 @@ test('a language change keeps all new reads pinned to the completed result', asy
   await page.goto(`/ui/browse?ds=uni&iri=${encodeURIComponent(UNI + 'Professor')}`);
   const region = page.getByRole('region', { name: 'Inferred class axioms', exact: true });
   await expect(region.getByRole('link', { name: 'Historical teacher', exact: true })).toBeVisible();
-  await page.getByRole('button', { name: 'Rendering preferences', exact: true }).click();
+  await page.getByRole('button', { name: 'Display', exact: true }).click();
+  await page.getByRole('menuitem', { name: /Languages & rendering/ }).click();
   const dialog = page.getByRole('dialog', { name: 'Rendering preferences' });
   await dialog.getByRole('textbox', { name: 'Language order' }).fill('fr, en');
   await dialog.getByRole('button', { name: 'Apply', exact: true }).click();

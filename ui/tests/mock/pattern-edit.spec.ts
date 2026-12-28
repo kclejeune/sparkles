@@ -102,10 +102,10 @@ test('A11: a query is built from an empty editor with the keyboard alone', async
   await expect(live(page)).toHaveText('Added ?company, a ex:Company, waiting for an edge');
   // waiting nodes write nothing
   expect(await textOf(page)).toBe('');
-  // E on the focused node opens the predicate picker, ranked by the class's profile
+  // Shift+E on the focused node opens the predicate picker, ranked by the class's profile
   await tabTo(page, 'variable ?engineer');
   await expect(focused(page)).toContainText('waiting for an edge');
-  await page.keyboard.press('e');
+  await page.keyboard.press('Shift+E');
   const predicate = pane(page).getByLabel('Predicate', { exact: true });
   await expect(predicate).toBeFocused();
   await expect(pane(page).getByRole('option').first()).toContainText('used by the class');
@@ -124,7 +124,7 @@ test('A11: a query is built from an empty editor with the keyboard alone', async
   // a second edge to a new variable, then a filter on it with F
   await expect(pane(page)).not.toContainText('Add a node to start');
   await tabTo(page, 'variable ?company');
-  await page.keyboard.press('e');
+  await page.keyboard.press('Shift+E');
   await page.keyboard.type('ex:basedIn');
   await page.keyboard.press('Tab');
   await page.keyboard.type('?city');

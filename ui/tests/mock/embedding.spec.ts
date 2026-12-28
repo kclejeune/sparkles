@@ -413,18 +413,18 @@ test("Explore links to the map of the open branch, with that branch's index", as
   expect(new Set(asked)).toEqual(new Set([listing]));
 });
 
-test('Shift+M colours the points by Leiden communities, and the address keeps it', async ({
+test('Shift+C colours the points by Leiden communities, and the address keeps it', async ({
   page,
 }) => {
   await openMap(page, 'foaf', 'embedding');
   await expect(page.getByTestId('facts')).toContainText('57 entities');
-  await page.keyboard.press('Shift+M');
+  await page.keyboard.press('Shift+C');
   await expect(page.getByLabel('Colour by', { exact: true })).toHaveValue('leiden');
   await expect(page.getByLabel('Legend')).toContainText('community');
   await expect(page).toHaveURL(/by=leiden/);
   await page.reload();
   await expect(page.getByLabel('Legend')).toContainText('community');
-  await page.keyboard.press('Shift+M');
+  await page.keyboard.press('Shift+C');
   await expect(page.getByLabel('Colour by', { exact: true })).toHaveValue('class');
 });
 

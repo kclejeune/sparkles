@@ -24,7 +24,8 @@ async function failing(page: Page, url: string | RegExp | ((url: URL) => boolean
 
 /** Set the order of the label languages, which reads the entity's names again. */
 async function languages(page: Page, order: string) {
-  await page.getByRole('button', { name: 'Rendering preferences', exact: true }).click();
+  await page.getByRole('button', { name: 'Display', exact: true }).click();
+  await page.getByRole('menuitem', { name: /Languages & rendering/ }).click();
   const dialog = page.getByRole('dialog', { name: 'Rendering preferences' });
   await dialog.getByRole('textbox', { name: 'Language order' }).fill(order);
   await dialog.getByRole('button', { name: 'Apply', exact: true }).click();

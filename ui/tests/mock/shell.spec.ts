@@ -317,7 +317,7 @@ test.describe('at 1440 pixels', () => {
         seen.some((n) => n.includes(name)),
         `${name} in ${seen.join(', ')}`,
       ).toBe(true);
-    expect(seen.some((n) => n.startsWith('Theme'))).toBe(true);
+    expect(seen.some((n) => n.startsWith('Display'))).toBe(true);
   });
 });
 

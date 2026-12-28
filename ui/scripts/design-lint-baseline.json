@@ -3,11 +3,10 @@
   "totals": {
     "known-breakpoint": 33,
     "no-literal-style": 1923,
-    "no-raw-control": 45,
-    "platform-hint": 4,
+    "no-raw-control": 44,
+    "platform-hint": 1,
     "primary-is-action": 5,
-    "shortcut-conflict": 1,
-    "shortcut-registry": 12
+    "shortcut-registry": 4
   },
   "files": {
     "src/lib/browse/EntitySearchList.svelte": {
@@ -421,8 +420,7 @@
     },
     "src/lib/components/OverviewView.svelte": {
       "known-breakpoint": 1,
-      "no-literal-style": 15,
-      "shortcut-registry": 2
+      "no-literal-style": 15
     },
     "src/lib/components/PageActions.svelte": {
       "no-literal-style": 1,
@@ -439,13 +437,9 @@
       "no-literal-style": 38,
       "shortcut-registry": 1
     },
-    "src/lib/components/PatternCanvas.svelte": {
-      "shortcut-registry": 1
-    },
     "src/lib/components/PatternPane.svelte": {
       "no-literal-style": 54,
-      "primary-is-action": 1,
-      "shortcut-registry": 3
+      "primary-is-action": 1
     },
     "src/lib/components/PatternPanel.svelte": {
       "no-literal-style": 18,
@@ -644,9 +638,6 @@
     "src/lib/components/TokenScopeForm.svelte": {
       "no-literal-style": 9
     },
-    "src/lib/components/TopBar.svelte": {
-      "no-raw-control": 1
-    },
     "src/lib/components/TreeCrumbs.svelte": {
       "no-literal-style": 2
     },
@@ -697,12 +688,6 @@
     "src/lib/components/WriteValidationPanel.svelte": {
       "no-literal-style": 6
     },
-    "src/lib/edit-session.svelte.ts": {
-      "shortcut-registry": 1
-    },
-    "src/lib/keymap.ts": {
-      "shortcut-conflict": 1
-    },
     "src/lib/workbench/ConceptPicker.svelte": {
       "no-literal-style": 5
     },
@@ -731,8 +716,7 @@
     },
     "src/routes/browse/+page.svelte": {
       "known-breakpoint": 1,
-      "no-literal-style": 20,
-      "shortcut-registry": 1
+      "no-literal-style": 20
     },
     "src/routes/cli/authorize/+page.svelte": {
       "no-literal-style": 3
@@ -766,8 +750,7 @@
       "shortcut-registry": 1
     },
     "src/routes/graphql/+page.svelte": {
-      "known-breakpoint": 1,
-      "platform-hint": 1
+      "known-breakpoint": 1
     },
     "src/routes/login/+page.svelte": {
       "no-literal-style": 2
@@ -779,7 +762,6 @@
       "known-breakpoint": 1,
       "no-literal-style": 67,
       "no-raw-control": 2,
-      "platform-hint": 2,
       "shortcut-registry": 1
     },
     "src/routes/similar/+page.svelte": {

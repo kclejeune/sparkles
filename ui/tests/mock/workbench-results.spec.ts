@@ -183,7 +183,8 @@ test('phone settings dismiss one layer per Escape and palette commands work offl
   await open(page);
   await page.getByRole('button', { name: 'Menu', exact: true }).click();
   const menu = page.getByRole('dialog', { name: 'Menu', exact: true });
-  await menu.getByRole('button', { name: 'Rendering preferences' }).click();
+  await menu.getByRole('button', { name: 'Display', exact: true }).click();
+  await page.getByRole('menuitem', { name: /Languages & rendering/ }).click();
   await expect(page.getByRole('dialog', { name: 'Rendering preferences' })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(menu).toBeVisible();

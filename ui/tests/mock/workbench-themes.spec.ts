@@ -48,8 +48,8 @@ for (const [layout, viewport, hasTouch] of [
       const editor = page.getByRole('textbox', { name: 'SPARQL query' });
       const comment = editor.locator('.cm-line span').filter({ hasText: 'Readable comment' });
       const menu = page.locator('.menu-button');
-      const theme = page.getByRole('combobox', { name: 'Theme' });
-      async function showTheme() {
+      const display = page.getByRole('button', { name: 'Display', exact: true });
+      async function showDisplay() {
         if (layout === 'phone') {
           await target(menu);
           await expect(menu).toHaveAttribute('aria-expanded', 'false');
@@ -58,7 +58,19 @@ for (const [layout, viewport, hasTouch] of [
           await target(page.getByRole('button', { name: 'Close menu' }));
           await expectNoSidewaysScroll(page, 'Menu');
         }
-        await target(theme);
+        await target(display);
+      }
+      async function chooseTheme(name: 'System' | 'Light' | 'Dark') {
+        await display.click();
+        await page.getByRole('menuitemradio', { name, exact: true }).click();
+      }
+      async function expectThemeChecked(name: 'System' | 'Light' | 'Dark') {
+        await display.click();
+        await expect(page.getByRole('menuitemradio', { name, exact: true })).toHaveAttribute(
+          'aria-checked',
+          'true',
+        );
+        await page.keyboard.press('Escape');
       }
       async function scheme(expected: 'light' | 'dark') {
         await expect(root).toHaveCSS('color-scheme', expected);
@@ -71,18 +83,18 @@ for (const [layout, viewport, hasTouch] of [
       await scheme('light');
       await page.emulateMedia({ colorScheme: 'dark' });
       await scheme('dark');
-      await showTheme();
-      await expect(theme).toHaveValue('system');
-      await theme.selectOption('light');
+      await showDisplay();
+      await expectThemeChecked('System');
+      await chooseTheme('Light');
       await scheme('light');
       await page.reload();
-      await showTheme();
-      await expect(theme).toHaveValue('light');
+      await showDisplay();
+      await expectThemeChecked('Light');
       await scheme('light');
       await page.emulateMedia({ colorScheme: 'light' });
-      await theme.selectOption('dark');
+      await chooseTheme('Dark');
       await scheme('dark');
-      await theme.selectOption('system');
+      await chooseTheme('System');
       await scheme('light');
       expect(await page.evaluate(() => localStorage.getItem('sparkles.theme'))).toBeNull();
       if (layout === 'phone') await page.getByRole('button', { name: 'Close menu' }).click();

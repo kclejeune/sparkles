@@ -122,9 +122,9 @@ test('an alternative makes a UNION, whose handle adds a branch', async ({ page }
   await form.getByRole('button', { name: 'Add', exact: true }).click();
   await expect.poll(() => textOf(page)).toContain('UNION { ?p ex:advises ?c . }');
   await expect.poll(async () => (await groups(page)).length).toBe(3);
-  // E on a handle adds an edge in its group, and Delete removes the group
+  // Shift+E on a handle adds an edge in its group, and Delete removes the group
   await tabTo(page, 'group UNION · 3 of 3');
-  await page.keyboard.press('e');
+  await page.keyboard.press('Shift+E');
   await expect(form).toContainText('In UNION · 3 of 3');
   await page.keyboard.press('Escape');
   await tabTo(page, 'group UNION · 3 of 3');

@@ -1,7 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 const UNI = 'http://example.org/uni#';
 async function preferences(page: Page, mode: 'label' | 'prefixed' | 'iri', languages = 'fr, en') {
-  await page.getByRole('button', { name: 'Rendering preferences', exact: true }).click();
+  await page.getByRole('button', { name: 'Display', exact: true }).click();
+  await page.getByRole('menuitem', { name: /Languages & rendering/ }).click();
   const dialog = page.getByRole('dialog', { name: 'Rendering preferences' });
   await dialog.getByRole('combobox', { name: 'Show entities by' }).selectOption(mode);
   await dialog.getByRole('textbox', { name: 'Language order' }).fill(languages);
@@ -55,7 +56,8 @@ test('a phone can edit preferences and invalid language tags cannot be saved', a
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/ui/browse?ds=uni');
   await page.getByRole('button', { name: 'Menu', exact: true }).click();
-  await page.getByRole('button', { name: 'Rendering preferences', exact: true }).click();
+  await page.getByRole('button', { name: 'Display', exact: true }).click();
+  await page.getByRole('menuitem', { name: /Languages & rendering/ }).click();
   const dialog = page.getByRole('dialog', { name: 'Rendering preferences' });
   await dialog.getByRole('textbox', { name: 'Language order' }).fill('not_a_tag');
   await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeDisabled();
