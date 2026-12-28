@@ -4,7 +4,7 @@ description: Learn SPARQL 1.2 from first principles, covering graph homomorphism
 
 # 3. Querying and updating with SPARQL
 
-Once facts from multiple sources live in one RDF dataset, answering real questions means traversing multi-hop relationships, handling optional attributes on incomplete records, scoping reads to specific named graphs, and inspecting statement annotations. **SPARQL** (SPARQL Protocol and RDF Query Language) is the W3C query and update language built for that graph model: instead of hand-coding table joins and recursive SQL queries over fixed schemas, a query declares a graph pattern and lets the engine find every matching subgraph. By the end of this chapter, queries traverse multi-hop dependencies across `ops-catalog.trig` and `ops:telemetry-feed`, read attached provenance reviews, aggregate exposure counts, and migrate edges inside one atomic transaction.
+Once facts from multiple sources live in one RDF dataset, answering real questions means traversing multi-hop relationships, handling optional attributes on incomplete records, scoping reads to specific named graphs, and inspecting statement annotations. **SPARQL** (SPARQL Protocol and RDF Query Language), defined in the W3C [SPARQL 1.2 Query Language](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/) specifications (extending SPARQL 1.1 with RDF 1.2 triple terms and annotations), is the query and update language built for that graph model: instead of hand-coding table joins and recursive SQL queries over fixed schemas, a query declares a graph pattern and lets the engine find every matching subgraph. By the end of this chapter, queries traverse multi-hop dependencies across `ops-catalog.trig` and `ops:telemetry-feed`, read attached provenance reviews, aggregate exposure counts, and migrate edges inside one atomic transaction.
 
 Examples across Chapters 3 through 6 query the `ops-catalog.trig` dataset from [Chapter 1](rdf-graphs.md) together with the dependency annotation on `ops:billing-api` from [Chapter 2](statements-and-provenance.md).
 
@@ -68,6 +68,10 @@ Three-valued logic prevents a single unexpected literal in an open, schema-free 
 - **Negation of errors:** logical negation preserves errors (`!error = error`). Consequently, `FILTER(?slo < 99.95)` and `FILTER(!(?slo < 99.95))` both discard any service whose `?slo` is unbound or typed as a string.
 - **Explicit bound checks:** use `BOUND(?var)` inside a filter whenever missing values must pass through an alternative branch.
 
+> **Check your intuition:** In `ops-catalog.trig`, `ops:refund-worker` has no `ops:sloTarget` triple. Does it survive `FILTER(?slo < 99.95)` or `FILTER(!(?slo < 99.95))`?
+>
+> **Answer:** Neither. Evaluating a comparison on an unbound `?slo` yields *error* under three-valued logic, negating *error* still yields *error*, and `FILTER` drops both *false* and *error*. Use `BOUND(?slo)` explicitly when missing values must stay in the result.
+
 ## Optional patterns, negation, and alternatives
 
 Plain triple patterns behave as inner joins: querying `?service ops:runbook ?runbook` drops `ops:refund-worker` immediately because no runbook triple exists for it. Four algebraic operators handle incomplete graphs, exclusions, branching schemas, and computed values.
@@ -112,6 +116,10 @@ SELECT ?name WHERE {
   FILTER(LANG(?name) = "en")
 }
 ```
+
+> **Check your intuition:** Suppose a left-hand pattern binds only `?service`, followed by `MINUS { ?other ops:owner ops:team-platform }`. How many rows does `MINUS` remove?
+>
+> **Answer:** Zero. Set-difference negation with `MINUS` removes a left-hand solution only when it is compatible with a right-hand solution *and* shares at least one bound variable with it. When variable names are disjoint, use `FILTER NOT EXISTS` or align the shared variable name.
 
 ### Alternatives and computed bindings
 
@@ -167,7 +175,7 @@ More broadly, evaluating a fixed BGP join has polynomial **data complexity** (pr
 
 Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, so the query above cannot see `ops:telemetry-feed`.
 
-Even after merging that telemetry graph into the active default graph, a plain `ops:dependsOn+` path still misses `ops:refund-worker`, because standard SPARQL treats `owl:sameAs` as an ordinary predicate instead of an equality rule. Following aliases requires either an explicit path alternation or OWL entailment ([Chapter 5](reasoning-and-proofs.md)).
+Even after merging that telemetry graph into the active default graph, a plain `ops:dependsOn+` path still misses `ops:refund-worker`, because standard SPARQL treats `owl:sameAs` as an ordinary predicate instead of an equality rule. Following aliases requires either an explicit path alternation or OWL entailment ([Chapter 5](reasoning-and-proofs.md)), standardized for SPARQL query evaluation by W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/).
 
 ### Querying named graphs
 
@@ -340,22 +348,6 @@ WHERE  { ops:billing-api ops:dependsOn ops:ledger-db }
 Deleting an asserted triple removes only that edge; any `rdf:reifies` provenance reifiers attached to its triple term stay in the graph as historical audit evidence unless deleted explicitly.
 
 Combining these operators across `ops-catalog.trig` answers the full operational picture: property paths trace multi-hop exposure to `ops:ledger-db`, optional patterns expose the missing runbook on `ops:refund-worker`, named-graph clauses reach into `ops:telemetry-feed`, annotation patterns read architecture reviews, and atomic updates rewrite live edges safely.
-
-## Optional intuition check
-
-Pause on two classic SPARQL evaluation traps.
-
-### Unbound variables in negated filters
-
-In `ops-catalog.trig`, `ops:refund-worker` has no `ops:sloTarget` triple. Does it survive `FILTER(?slo < 99.95)` or `FILTER(!(?slo < 99.95))`?
-
-Neither. Evaluating a comparison on an unbound `?slo` yields *error* under three-valued logic, negating *error* still yields *error*, and `FILTER` drops both *false* and *error*. Use `BOUND(?slo)` explicitly when missing values must stay in the result.
-
-### Shared variables in `MINUS`
-
-Suppose a left-hand pattern binds only `?service`, followed by `MINUS { ?other ops:owner ops:team-platform }`. How many rows does `MINUS` remove?
-
-Zero. Set-difference negation with `MINUS` removes a left-hand solution only when it is compatible with a right-hand solution *and* shares at least one bound variable with it. When variable names are disjoint, use `FILTER NOT EXISTS` or align the shared variable name.
 
 ## In Sparkles
 

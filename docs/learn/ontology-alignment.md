@@ -79,7 +79,7 @@ Preventing category clashes across dozens of domain vocabularies requires agreei
 
 ### Continuants and occurrents in BFO
 
-**Basic Formal Ontology (BFO)**, standardized as **ISO/IEC 21838-2**, is the most widely adopted upper ontology in scientific, biomedical, and industrial engineering knowledge graphs. BFO publishes opaque persistent IRIs under `http://purl.obolibrary.org/obo/` (for example, `BFO_0000002` for continuant and `BFO_0000003` for occurrent); readable names such as `bfo:Continuant` appear below for clarity.
+**[Basic Formal Ontology (BFO)](https://basic-formal-ontology.org/)**, standardized as **[ISO/IEC 21838-2](https://www.iso.org/standard/74572.html)**, is the most widely adopted upper ontology in scientific, biomedical, and industrial engineering knowledge graphs. BFO publishes opaque persistent IRIs under `http://purl.obolibrary.org/obo/` (for example, `BFO_0000002` for continuant and `BFO_0000003` for occurrent); readable names such as `bfo:Continuant` appear below for clarity.
 
 Every entity under `bfo:Entity` (`BFO_0000001`) falls into exactly one of two mutually disjoint top-level branches:
 
@@ -146,10 +146,10 @@ Now suppose an integration script mistakenly asserts `ops:Incident owl:equivalen
 
 BFO represents a realist, scientific upper ontology designed for strict OWL classification. Other widely deployed standard vocabularies make different ontological commitments to fit different workloads:
 
-- **DOLCE (Descriptive Ontology for Linguistic and Cognitive Engineering):** organizes categories around human cognition and language, distinguishing **endurants** (continuants), **perdurants** (occurrents), qualities, and social constructs such as legal organizations and contracts. Teams modeling cultural heritage, legal norms, or social artifacts often prefer DOLCE when social context matters as much as physical reality.
+- **[DOLCE](https://www.loa.istc.cnr.it/dolce/overview.html) (Descriptive Ontology for Linguistic and Cognitive Engineering):** organizes categories around human cognition and language, distinguishing **endurants** (continuants), **perdurants** (occurrents), qualities, and social constructs such as legal organizations and contracts. Teams modeling cultural heritage, legal norms, or social artifacts often prefer DOLCE when social context matters as much as physical reality.
 - **PROV-O (W3C Provenance Ontology):** provides a compact three-class provenance spine (`prov:Entity`, `prov:Activity`, `prov:Agent`) introduced in [Chapter 2](statements-and-provenance.md). PROV-O uses OWL 2 RL as its design baseline (with W3C PROV-O Appendix A identifying five union-domain and union-range axioms outside strict OWL 2 RL), letting teams track lineage, derivation, and revision history without committing to a full philosophical upper ontology.
 - **SKOS (Simple Knowledge Organization System):** organizes controlled vocabularies as concept schemes (`skos:ConceptScheme`) containing concepts (`skos:Concept`) linked by `skos:broader` and `skos:narrower` for search facets and thesauri, avoiding strict set-theoretic subclass entailments as covered in [Chapter 4](vocabularies-and-ontologies.md).
-- **Schema.org:** serves web publishing and heterogeneous search markup by replacing `rdfs:domain` and `rdfs:range` with advisory `schema:domainIncludes` and `schema:rangeIncludes` annotations. Those annotations carry zero formal RDFS or OWL entailment, preventing unintended type inference when thousands of publishers reuse properties loosely across domains.
+- **[Schema.org](https://schema.org/):** serves web publishing and heterogeneous search markup by replacing `rdfs:domain` and `rdfs:range` with advisory `schema:domainIncludes` and `schema:rangeIncludes` annotations. Those annotations carry zero formal RDFS or OWL entailment, preventing unintended type inference when thousands of publishers reuse properties loosely across domains.
 
 | Standard | Ontological stance | Disjointness and entailment | Primary domain fit |
 |---|---|---|---|
@@ -169,7 +169,7 @@ When teams first map two vocabularies, many correspondences are approximate, gen
 
 - **SKOS exact and close matches:** SKOS mapping predicates are OWL object properties under `skos:mappingRelation`, carrying formal subproperty, symmetry, transitivity, and disjointness entailments without asserting OWL class equivalence or `owl:sameAs`. In the W3C SKOS Reference, `skos:exactMatch` is symmetric, transitive, and disjoint with hierarchical and associative mapping links, expressing high-confidence interchangeability across schemes without asserting individual identity; `skos:closeMatch` is symmetric and intentionally non-transitive so approximate matches do not chain (*A* ≈ *B* and *B* ≈ *C* does not entail *A* ≈ *C*).
 - **SKOS hierarchical and associative matches:** `skos:broadMatch` and `skos:narrowMatch` are mutual OWL inverse object properties specializing the broader and narrower concept hierarchy, while `skos:relatedMatch` is symmetric and inherits the disjointness between associative and transitive hierarchical relations, keeping editorial links separate from formal class subsumption.
-- **SSSOM (Simple Standard for Sharing Ontological Mappings):** standardizes mappings as governed metadata records in a portable TSV format (with JSON and RDF serializations) paired with a YAML mapping-set header declaring metadata and custom CURIE prefixes.
+- **[SSSOM](https://mapping-commons.github.io/sssom/) (Simple Standard for Sharing Ontological Mappings):** standardizes mappings as governed metadata records in a portable TSV format (with JSON and RDF serializations) paired with a YAML mapping-set header declaring metadata and custom CURIE prefixes.
 
 Every SSSOM row requires four slots: `subject_id`, `predicate_id`, `object_id`, and `mapping_justification` (using standardized terms from the SEMAPV vocabulary).
 
@@ -226,7 +226,7 @@ Mature reference ontologies such as ChEBI or SNOMED CT contain hundreds of thous
 
 A naive shortcut extracts a 1-hop or 2-hop graph neighborhood around the twenty target IRIs. That heuristic is **logically unsound**: omitting an intermediate property chain, an equivalence definition, or a disjointness axiom three hops away silently drops valid entailments or hides contradictions.
 
-**Syntactic Locality Module Extraction (SLME)** solves slicing with a formal mathematical guarantee. Given a full ontology *O* and a **seed signature** Σ (the set of class, property, and individual IRIs the local project cares about), SLME computes a subset of axioms *M* ⊆ *O* that preserves every OWL 2 DL entailment built from Σ: for every axiom α whose entities lie in Σ, *M* entails α if and only if *O* entails α.
+**Syntactic Locality Module Extraction (SLME)** solves slicing with a formal mathematical guarantee (see [Del Vescovo et al.](https://ceur-ws.org/Vol-875/regular_paper_4.pdf) on syntactic versus semantic locality). Given a full ontology *O* and a **seed signature** Σ (the set of class, property, and individual IRIs the local project cares about), SLME computes a subset of axioms *M* ⊆ *O* that preserves every OWL 2 DL entailment built from Σ: for every axiom α whose entities lie in Σ, *M* entails α if and only if *O* entails α.
 
 SLME achieves this in polynomial time without running a full DL reasoner by applying sufficient **syntactic locality** grammar tests over each axiom's structure. Under **bottom locality** (`⊥`), classes and properties outside the current module signature are interpreted as empty sets (empty classes and empty binary relations); under **top locality** (`⊤`), they are interpreted as universal sets (the full domain for classes and the universal Cartesian product for properties). Named individuals are not substituted with `owl:Nothing` or `owl:Thing`. An axiom is discarded only when the structural test proves it becomes a tautology under that interpretation, so any axiom that could contribute to a seed entailment is retained. Three module variants serve distinct alignment jobs:
 
@@ -281,7 +281,7 @@ PREFIX dcterms: <http://purl.org/dc/terms/>
                 <https://finance.example/ontology/2026-09-20> .
 ```
 
-For long-lived shared vocabularies, identifier stability matters as much as release pinning. Human-readable IRIs (`ops:BillingApiService`) can remain stable when maintainers refuse to rename them, yet they create pressure to rename identifiers whenever a team restructures or rebrands a concept, leaving misleading local names behind when they stay frozen. Mature consortia such as the OBO Foundry avoid that coupling by minting **opaque persistent IRIs** (`ops:OPS_0001042`) and storing display names in `rdfs:label` and synonym annotations, so wording updates never tempt breaking renames or disrupt external queries.
+For long-lived shared vocabularies, identifier stability matters as much as release pinning. Human-readable IRIs (`ops:BillingApiService`) can remain stable when maintainers refuse to rename them, yet they create pressure to rename identifiers whenever a team restructures or rebrands a concept, leaving misleading local names behind when they stay frozen. Mature consortia such as the [OBO Foundry](https://obofoundry.org/) avoid that coupling by minting **opaque persistent IRIs** (`ops:OPS_0001042`) and storing display names in `rdfs:label` and synonym annotations, so wording updates never tempt breaking renames or disrupt external queries.
 
 ### Safe deprecation and replacement
 

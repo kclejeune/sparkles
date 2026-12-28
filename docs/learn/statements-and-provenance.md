@@ -43,7 +43,7 @@ Classic reification solves the addressing problem at a high structural cost:
 
 ## RDF 1.2 triple terms and reifiers
 
-RDF 1.2 resolves classic reification's bloat and fragility by introducing two complementary primitives: **triple terms** and **reifiers**.
+[W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/) resolves classic reification's bloat and fragility by introducing two complementary primitives: **triple terms** and **reifiers**.
 
 ### Triple terms
 
@@ -81,9 +81,13 @@ Writing a `rdf:reifies` triple does **not** assert the embedded triple as true i
 
 This separation solves a recurring knowledge-graph problem: recording disputed, proposed, or retired claims without polluting live queries. When `ops:billing-api` later migrates off `ops:ledger-db`, removing the single asserted triple immediately removes the service from active dependency queries, while `ops:review-42` stays intact as historical evidence that the dependency once passed review.
 
+> **Check your intuition:** Suppose a dataset contains only `ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>>` and its PROV-O metadata, with no standalone triple for the dependency itself. Does a query for `ops:billing-api ops:dependsOn ?dep` return `ops:ledger-db`?
+>
+> **Answer:** No. Reifying a triple term describes a statement without asserting it as true. Removing an asserted edge hides it from live dependency queries while keeping `ops:review-42` intact as historical provenance.
+
 ## Turtle 1.2 annotation syntax
 
-When a graph asserts a triple and attaches provenance to it at the same time, repeating the subject, predicate, and object inside `<<( ... )>>` is verbose. Turtle 1.2 defines **annotation syntax** using `{| ... |}` directly after the object:
+When a graph asserts a triple and attaches provenance to it at the same time, repeating the subject, predicate, and object inside `<<( ... )>>` is verbose. [Turtle 1.2](https://www.w3.org/TR/rdf12-turtle/) defines **annotation syntax** using `{| ... |}` directly after the object:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -107,7 +111,7 @@ ops:billing-api ops:dependsOn ops:ledger-db ~ ops:review-42
 
 ## Source provenance with PROV-O
 
-The W3C **PROV-O** ontology (`http://www.w3.org/ns/prov#`) defines a standard vocabulary for provenance centered on three classes: **entities** (artifacts or claims), **activities** (reviews, pipelines, or migrations), and **agents** (people, teams, or automated services). Five PROV-O predicates give reifiers interoperable audit trails:
+The W3C **[PROV-O](https://www.w3.org/TR/prov-o/)** ontology (`http://www.w3.org/ns/prov#`) defines a standard vocabulary for provenance centered on three classes: **entities** (artifacts or claims), **activities** (reviews, pipelines, or migrations), and **agents** (people, teams, or automated services). Five PROV-O predicates give reifiers interoperable audit trails:
 
 - **Source derivation (`prov:wasDerivedFrom`):** connects a claim reifier to the document, ticket, or text passage supporting it.
 - **Attribution (`prov:wasAttributedTo`):** identifies the human author, team, or automated pipeline that produced the claim.
@@ -159,27 +163,15 @@ flowchart LR
     end
 ```
 
-Modeling valid time in RDF attaches explicit start and end timestamps to claim reifiers using **half-open intervals** `[validFrom, validUntil)` with explicit UTC offsets. Half-open intervals prevent boundary ambiguity when consecutive states meet at the exact transition instant (`2026-09-07T00:00:00Z` belongs solely to the new interval).
+Modeling valid time in RDF attaches explicit start and end timestamps to claim reifiers using **half-open intervals** `[validFrom, validUntil)` with explicit UTC offsets. Half-open intervals prevent boundary ambiguity when consecutive states meet at the exact transition instant (`2026-09-07T00:00:00Z` belongs solely to the new interval). For domains requiring structured temporal entities and Allen interval relations such as overlap or containment, the W3C [Time Ontology in OWL (OWL-Time)](https://www.w3.org/TR/owl-time/) provides standard classes and properties for instants, intervals, and durations.
 
 Distinguishing an omitted `validUntil` (still open or unbounded) from an explicit unknown marker prevents queries from treating incomplete historical records as active forever.
 
+> **Check your intuition:** Service ownership transfers in reality on Monday, and an engineer records that transfer in the store on Tuesday. Which timeline changes for Monday at noon when the Tuesday commit lands, and which timeline still reports the old owner for Monday's automated deployment gate?
+>
+> **Answer:** Valid time updates retroactively so Tuesday queries over Monday's real-world interval return the new owner. Transaction time stays append-only, so replaying Monday's store commit still returns the old owner that Monday's deployment gate observed.
+
 Re-integrated into the operations dataset, RDF 1.2 turns the plain dependency catalog from Chapter 1 into an auditable record: active edges answer operational queries directly, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain inspectable via `rdf:reifies`, and separate timelines distinguish store commits from real-world effective dates.
-
-## Optional intuition check
-
-Pause on two subtle distinctions in statement metadata.
-
-### Reification vs. assertion
-
-Suppose a dataset contains only `ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>>` and its PROV-O metadata, with no standalone triple for the dependency itself. Does a query for `ops:billing-api ops:dependsOn ?dep` return `ops:ledger-db`?
-
-No. Reifying a triple term describes a statement without asserting it as true. Removing an asserted edge hides it from live dependency queries while keeping `ops:review-42` intact as historical provenance.
-
-### Backdated corrections and timelines
-
-Service ownership transfers in reality on Monday, and an engineer records that transfer in the store on Tuesday. Which timeline answers "which team did Monday's automated deployment gate see"?
-
-Transaction time. On Monday, Tuesday's commit did not exist yet, so replaying Monday's store commit returns the old team, whereas querying valid time on Tuesday returns the new team for Monday's real-world interval.
 
 ## In Sparkles
 

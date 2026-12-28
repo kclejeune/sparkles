@@ -64,7 +64,7 @@ Separating terminology from instance assertions allows ontology authors to verif
 
 ## RDF Schema and its limits
 
-**RDF Schema (RDFS)** is the lightweight vocabulary layer sitting directly above RDF. It adds four inference primitives to the triple model:
+**[RDF Schema (RDFS)](https://www.w3.org/TR/rdf-schema/)** is the lightweight vocabulary layer sitting directly above RDF. It adds four inference primitives to the triple model:
 
 - **Class hierarchy (`rdfs:subClassOf`):** every instance of a narrower class is also an instance of every broader class (`C ⊑ D`).
 - **Property hierarchy (`rdfs:subPropertyOf`):** every edge using a narrower predicate implies an edge using the broader predicate (`P ⊑ Q`).
@@ -92,7 +92,11 @@ Because RDFS operates under open-world entailment, `rdfs:domain` and `rdfs:range
 
 Suppose a new triple asserts that `ops:worker-9` depends on `ops:ledger-db` without assigning any class to the worker. RDFS never rejects the write; it entails that the worker belongs to `ops:Component`.
 
-The same rule creates a subtle modeling hazard: if an author mistakenly asserts that an owner team (`ops:team-payments`) depends on `ops:ledger-db`, RDFS calmly entails that the team is an `ops:Component` instead of signaling a type mismatch. Overly narrow `rdfs:domain` declarations pollute graphs with unintended types whenever predicates are reused broadly.
+The same rule creates a subtle modeling hazard: overly narrow `rdfs:domain` declarations pollute graphs with unintended types whenever predicates are reused broadly across unrelated resources.
+
+> **Check your intuition:** The operations TBox declares `ops:dependsOn rdfs:domain ops:Component`. If an engineer accidentally asserts that `ops:team-payments` depends on `ops:ledger-db`, does RDFS reject the triple?
+>
+> **Answer:** No. Under open-world semantics, `rdfs:domain` acts as an inference rule rather than a write check, so RDFS silently entails `ops:team-payments a ops:Component` instead of raising an error.
 
 ### Limits of RDFS expressivity
 
@@ -106,7 +110,7 @@ RDFS deliberately stays minimal so its closure is tiny and trivial to compute. F
 
 ## SKOS taxonomies vs. OWL classes
 
-Before reaching for formal logic, teams often need controlled vocabularies for navigation, tagging, and multilingual search. **SKOS** (Simple Knowledge Organization System) models informal **concept schemes** without imposing set-theoretic inheritance.
+Before reaching for formal logic, teams often need controlled vocabularies for navigation, tagging, and multilingual search. **[SKOS](https://www.w3.org/TR/skos-reference/)** (Simple Knowledge Organization System) models informal **concept schemes** without imposing set-theoretic inheritance.
 
 | Dimension | SKOS (`skos:Concept`) | OWL (`owl:Class`) |
 |---|---|---|
@@ -132,7 +136,7 @@ Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when
 
 ## OWL 2 and Description Logic
 
-**OWL 2** (Web Ontology Language) addresses every limit of RDFS by grounding RDF vocabularies in **Description Logic (DL)**, a family of decidable fragments of first-order logic. Description Logic organizes knowledge into three primitives: **classes** (unary predicates denoting sets of individuals, called *concepts* in DL literature), **properties** (binary relations between individuals or between individuals and literals, called *roles*), and **individuals** (named entities).
+**OWL 2** (Web Ontology Language), defined in the W3C [OWL 2 Structural Specification](https://www.w3.org/TR/owl2-syntax/) and [OWL 2 Direct Semantics](https://www.w3.org/TR/owl2-direct-semantics/), addresses every limit of RDFS by grounding RDF vocabularies in **Description Logic (DL)**, a family of decidable fragments of first-order logic. Description Logic organizes knowledge into three primitives: **classes** (unary predicates denoting sets of individuals, called *concepts* in DL literature), **properties** (binary relations between individuals or between individuals and literals, called *roles*), and **individuals** (named entities).
 
 ### Extensional vs. intensional definitions
 
@@ -164,6 +168,10 @@ Two sharp logical consequences distinguish ∀*P*.*C* from ∃*P*.*C* under the 
 
 1. **Vacuous truth versus missing triples:** within a specific mathematical interpretation where an individual has *zero* `ops:dependsOn` successors, that individual satisfies ∀*dependsOn*.*ApprovedService* vacuously (no counterexample successor exists) and fails ∃*dependsOn*.*ApprovedService* (no witness successor exists). However, merely having zero *asserted* triples in an OWL graph entails neither universal satisfaction nor existential failure under OWA, because the ontology still admits models with additional unasserted dependencies. An OWL reasoner entails `∀ops:dependsOn.ops:ApprovedService` when axioms guarantee every possible target belongs to `ops:ApprovedService`, for example via a range axiom (`ops:dependsOn rdfs:range ops:ApprovedService`), or via a closure axiom or max-0 cardinality on a simple (non-transitive) property.
 2. **Propagation versus recognition:** asserting that *x* belongs to ∀*P*.*C* alongside an edge *x P y* forces the reasoner to infer that *y* belongs to *C* (propagating types onto targets). Conversely, seeing three edges from *x* along *P* whose targets all belong to *C* still does *not* prove *x* satisfies ∀*P*.*C* under OWA, because an unknown fourth edge might exist outside the graph.
+
+> **Check your intuition:** Consider a standalone service with zero asserted `ops:dependsOn` triples in an OWL graph. Does the ontology entail membership in `∀ops:dependsOn.ops:ApprovedService`, membership in `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
+>
+> **Answer:** Neither. Under the Open-World Assumption, zero asserted triples rule out neither an unasserted unapproved dependency (which falsifies ∀) nor the absence of any approved dependency (which falsifies ∃). Vacuous truth of ∀*dependsOn*.*ApprovedService* holds inside an interpretation known to have zero successors, while in an OWL knowledge base the universal restriction is entailed when axioms guarantee every target is an `ops:ApprovedService` (such as `ops:dependsOn rdfs:range ops:ApprovedService`), even if successors remain unknown.
 
 ### Boolean constructors, cardinality, and disjointness
 
@@ -211,22 +219,6 @@ ops:AutoDeployEligible a owl:Class ;
 ```
 
 Writing the approval rule as a one-way subclass inclusion (`∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval`) instead of `owl:equivalentClass` keeps the TBox inside the tractable OWL 2 RL profile, which allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside equivalence axioms. Nothing in those triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they logically entail every indirect exposure and flag any conflicting auto-deploy tag. Combining the TBox above with the ABox catalog from Chapter 1 completes the formal model that Chapter 5 feeds into a reasoner.
-
-## Optional intuition check
-
-Pause on two frequent modeling surprises in RDFS and OWL.
-
-### Domain axioms on mismatched subjects
-
-The operations TBox declares `ops:dependsOn rdfs:domain ops:Component`. If an engineer accidentally asserts that `ops:team-payments` depends on `ops:ledger-db`, does RDFS reject the triple?
-
-No. Under open-world semantics, `rdfs:domain` acts as an inference rule rather than a write check, so RDFS silently entails `ops:team-payments a ops:Component` instead of raising an error.
-
-### Universal vs. existential restrictions on isolated nodes
-
-Consider a standalone service with zero asserted `ops:dependsOn` triples in an OWL graph. Does the ontology entail membership in `∀ops:dependsOn.ops:ApprovedService`, membership in `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
-
-Neither. Under the Open-World Assumption, zero asserted triples rule out neither an unasserted unapproved dependency (which falsifies ∀) nor the absence of any approved dependency (which falsifies ∃). Vacuous truth of ∀*dependsOn*.*ApprovedService* holds inside an interpretation known to have zero successors, while in an OWL knowledge base the universal restriction is entailed when axioms guarantee every target is an `ops:ApprovedService` (such as `ops:dependsOn rdfs:range ops:ApprovedService`), even if successors remain unknown.
 
 ## In Sparkles
 

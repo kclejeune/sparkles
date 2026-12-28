@@ -41,7 +41,7 @@ Validating the entailed graph turns indirect logical facts into enforceable cont
 
 ## SHACL
 
-**SHACL** (Shapes Constraint Language) is the W3C Recommendation for validating RDF graphs. A SHACL **shapes graph** is itself encoded in RDF triples and evaluated against a **data graph** to produce a structured **validation report** containing a boolean conformance flag and one result entry per violation (identifying the focus node, property path, failing constraint component, and severity).
+**[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) is the W3C Recommendation for validating RDF graphs. A SHACL **shapes graph** is itself encoded in RDF triples and evaluated against a **data graph** to produce a structured **validation report** containing a boolean conformance flag and one result entry per violation (identifying the focus node, property path, failing constraint component, and severity).
 
 ### Core SHACL primitives
 
@@ -95,6 +95,10 @@ When evaluated against `ops-catalog.trig`, `ops:ServiceShape` fails with one `Mi
 
 When evaluated against the entailed graph from Chapter 5, `ops:ApprovalGatedShape` also catches all four inferred approval-gated service IRIs (three equivalence classes under the known `owl:sameAs` relationships) until each records an `ops:approverGroup`.
 
+> **Check your intuition:** `ops:ApprovalGatedShape` targets `ops:RequiresHumanApproval` and requires an `ops:approverGroup`. If that shape runs strictly against raw `ops-catalog.trig` without reasoning, does it flag `ops:refund-worker`?
+>
+> **Answer:** No. No asserted triple in `ops-catalog.trig` tags `ops:refund-worker` as `ops:RequiresHumanApproval`. That membership appears only after OWL reasoning closes the telemetry alias and transitive dependency chain, so policy shapes targeting inferred classes must validate the entailed graph.
+
 ### SHACL Compact Syntax
 
 Authoring nested blank nodes in Turtle becomes verbose on large schemas. **SHACL Compact Syntax (SHACLC)** expresses the exact same SHACL core constraints in a concise grammar without manual blank nodes:
@@ -114,7 +118,7 @@ SHACL Core handles direct property-pair comparisons on the same node (such as `s
 
 ## ShEx
 
-**ShEx** (Shape Expressions, developed by the W3C ShEx Community Group) approaches RDF validation as a **graph grammar**, analogous to RelaxNG or TypeScript structural interfaces for graph neighborhoods.
+**[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions, developed by the W3C ShEx Community Group) approaches RDF validation as a **graph grammar**, analogous to RelaxNG or TypeScript structural interfaces for graph neighborhoods.
 
 ### Decoupled schemas and shape maps
 
@@ -193,22 +197,6 @@ Running SHACL or ShEx as an occasional batch audit catches broken triples only a
 - **Protected branch gates:** combine SHACL or ShEx shape suites, OWL consistency and unsatisfiability checks, and regression SPARQL queries on staging branches so ontology updates, shape edits, and instance data merge together only when every check passes.
 
 This closes the full six-chapter operations lifecycle: RDF 1.2 stores the service catalog, telemetry feed, and provenance reviews; SPARQL queries and updates them atomically; OWL 2 RL entails `ops:RequiresHumanApproval` across graphs with inspectable proofs; and SHACL or ShEx write guards reject missing runbooks and approver groups on both asserted and inferred classes.
-
-## Optional intuition check
-
-Pause on two validation architecture decisions.
-
-### Raw vs. entailed validation
-
-`ops:ApprovalGatedShape` targets `ops:RequiresHumanApproval` and requires an `ops:approverGroup`. If that shape runs strictly against raw `ops-catalog.trig` without reasoning, does it flag `ops:refund-worker`?
-
-No. No asserted triple in `ops-catalog.trig` tags `ops:refund-worker` as `ops:RequiresHumanApproval`. That membership appears only after OWL reasoning closes the telemetry alias and transitive dependency chain, so policy shapes targeting inferred classes must validate the entailed graph.
-
-### Separate consumers on one graph
-
-Suppose one RDF dataset must satisfy a strict completeness schema on internal ingest and a narrower subset schema when exported to an external partner. Which validation mechanism keeps node targeting separate from shape structure?
-
-ShEx with external shape maps. Because a ShEx schema defines structural blueprints without hard-coding global `sh:targetClass` bindings, each pipeline supplies its own shape map over the same dataset cleanly.
 
 ## In Sparkles
 

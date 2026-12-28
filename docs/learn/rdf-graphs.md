@@ -6,7 +6,7 @@ description: Learn RDF from first principles, covering global IRIs, triples as d
 
 Software systems accumulate facts about the same real-world entities in separate places. A service catalog records which team owns each service, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in relational tables or JSON documents forces engineers to reconcile local numeric keys (`service_id = 42` in one database means something unrelated in another) and migrate schemas whenever a new attribute arrives.
 
-The **Resource Description Framework (RDF)** is the W3C data model designed to merge facts across organizational boundaries without a shared central schema or key registry. By the end of this chapter, those separate service, database, and telemetry records combine into one connected graph where a checkout service, a billing API, and a customer ledger database join directly through shared global identifiers while keeping live telemetry isolated in its own named graph.
+The **Resource Description Framework (RDF)**, defined in [W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/), is the data model designed to merge facts across organizational boundaries without a shared central schema or key registry. By the end of this chapter, those separate service, database, and telemetry records combine into one connected graph where a checkout service, a billing API, and a customer ledger database join directly through shared global identifiers while keeping live telemetry isolated in its own named graph.
 
 ## Global identity and IRIs
 
@@ -28,7 +28,7 @@ flowchart LR
 
 An **RDF graph** is a mathematical **set** of triples. Being a set carries two immediate consequences: triples have no intrinsic row order, and asserting the same triple twice produces the exact same graph with no duplicate edges.
 
-Written without any syntactic shorthand (a line-oriented format called **N-Triples**), three facts about an operations catalog take three period-terminated lines:
+Written without any syntactic shorthand (a line-oriented format called **[N-Triples](https://www.w3.org/TR/rdf12-n-triples/)**), three facts about an operations catalog take three period-terminated lines:
 
 ```turtle
 <https://ops.example/checkout> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ops.example/Service> .
@@ -50,7 +50,7 @@ Engineering teams frequently use the terms *graph database*, *ontology*, and *kn
 | Ontology | Formal, reusable, machine-readable model of a domain. | Defines classes, properties, and optional logical axioms (such as OWL disjointness) independently of any single dataset. |
 | Knowledge graph | Graph of real-world facts linking entities and relationships across sources. | Holds instances, relationships, and optional provenance or schema terms; often paired with ontologies and hosted in a graph database. |
 
-A knowledge graph does not strictly require a formal ontology or a dedicated graph database, though production Semantic Web stacks often combine all three. In that pattern, a **graph database** stores the triples and executes queries, one or more **ontologies** define shared meaning, and a **knowledge graph** populates the domain facts; when a reasoner or entailment regime is enabled, queries can read asserted and inferred edges together. In the operations catalog, the triples linking the checkout service, billing API, and customer ledger database form a knowledge graph that, once paired with an ontology and an enabled reasoner inside a graph database, derives policy classifications automatically.
+A knowledge graph does not strictly require a formal ontology or a dedicated graph database, though production Semantic Web stacks often combine all three. In that pattern, a **graph database** stores the triples and executes queries, one or more **ontologies** define shared meaning, and a **knowledge graph** populates the domain facts; when a reasoner or entailment regime is enabled, queries can read asserted and inferred edges together. In the operations catalog, the triples linking the checkout service, billing API, and customer ledger database form a knowledge graph that, once paired with an ontology and an enabled reasoner inside a graph database, derives policy classifications automatically. For a broader survey of knowledge graph data models, deductive and inductive methods, and system architectures, see [Hogan et al., *Knowledge Graphs*](https://arxiv.org/abs/2003.02320).
 
 ### Labeled property graphs vs. RDF graphs
 
@@ -80,13 +80,17 @@ A **literal** represents a scalar value such as text, a number, a boolean, or a 
 - **Language-tagged strings:** `"Checkout API"@en` carries a BCP 47 language tag with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
 - **Explicit typed literals:** `"2026-09-15"^^xsd:date` and `"2026-09-15T12:00:00Z"^^xsd:dateTime` bind a lexical string to a formal value space.
 
-Separating lexical form from value space explains a subtle property of RDF: `"1"^^xsd:integer` and `"01"^^xsd:integer` are distinct RDF terms (so a graph can hold both as separate objects), yet their **values** in the integer value space are equal when a query evaluates numeric comparisons.
+Separating lexical form from value space explains a subtle property of RDF literals: distinct lexical strings can denote the same typed value during query comparisons while remaining distinct RDF terms inside a graph.
+
+> **Check your intuition:** Can a single RDF graph contain both `"1"^^xsd:integer` and `"01"^^xsd:integer` as objects of the same predicate on one subject?
+>
+> **Answer:** Yes. An RDF graph is a set of triples, and those two literals are distinct RDF terms with different lexical forms, so both triples coexist in the graph even though query filters compare them as equal integers in the numeric value space.
 
 ### Blank nodes as existential placeholders
 
 A **blank node** is an unnamed node scoped to an RDF dataset. A single blank node can appear across multiple graphs within the same dataset, though it has no global identity outside that dataset. Engineers arriving from SQL often mistake a blank node for an auto-increment primary key, which leads to broken data designs.
 
-In RDF's formal semantics, a blank node is an **existentially quantified variable** (`∃x`): writing a blank node asserts "there exists some entity with these properties" without assigning it a global name. Consider a recurring maintenance window attached to the checkout service:
+In [RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), a blank node is an **existentially quantified variable** (`∃x`): writing a blank node asserts "there exists some entity with these properties" without assigning it a global name. Consider a recurring maintenance window attached to the checkout service:
 
 ```turtle
 PREFIX ops: <https://ops.example/>
@@ -103,13 +107,17 @@ The label `_:win1` is a serialization handle scoped to one parsed document or da
 
 Blank nodes fit small, self-contained composite structures (such as an address record, a maintenance window, or an anonymous OWL class expression) that no outside graph needs to reference. Mint a stable IRI for any entity that another query, feed, or audit log will link to later.
 
+> **Check your intuition:** Suppose two separate Turtle files both define a maintenance window using the label `_:win1` and are loaded into the same dataset. Do their triples merge onto one node?
+>
+> **Answer:** No. Blank-node labels are existential placeholders scoped to one parsed document or dataset. Parsing and merging two separate files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
+
 ### Triple terms
 
 RDF 1.2 introduces a fourth term kind, the **triple term** `<<( s p o )>>`, which encapsulates an entire triple as an atomic value in object position. Triple terms allow a graph to attach provenance, citations, and timestamps to individual edges, which [Chapter 2](statements-and-provenance.md) develops in full.
 
 ## Turtle syntax step by step
 
-Writing full angle-bracket IRIs on every line obscures the structure of a graph. **Turtle** (Terse RDF Triple Language) is the standard human-readable RDF syntax. Every Turtle shorthand expands mechanically into ordinary triples without changing the underlying graph.
+Writing full angle-bracket IRIs on every line obscures the structure of a graph. **[Turtle](https://www.w3.org/TR/rdf12-turtle/)** (Terse RDF Triple Language) is the standard human-readable RDF syntax. Every Turtle shorthand expands mechanically into ordinary triples without changing the underlying graph.
 
 ### Prefix declarations
 
@@ -166,7 +174,7 @@ RDF solves source isolation by grouping graphs into an **RDF dataset**:
 - **Default graph:** one unnamed graph present in every dataset.
 - **Named graphs:** zero or more pairs `(name, graph)`, where the graph name is an IRI (or blank node) identifying a source, ingestion batch, or security boundary.
 
-Recording which graph holds a triple extends `(subject, predicate, object)` into a four-tuple `(graph, subject, predicate, object)` called a **quad**. Within a single dataset, two named graphs can assert facts about the same IRI without collapsing into one source, and replacing an upstream feed means replacing one named graph cleanly.
+Recording which graph holds a triple extends `(subject, predicate, object)` into a four-tuple `(graph, subject, predicate, object)` called a **quad**, serialized line by line in [N-Quads](https://www.w3.org/TR/rdf12-n-quads/). Within a single dataset, two named graphs can assert facts about the same IRI without collapsing into one source, and replacing an upstream feed means replacing one named graph cleanly.
 
 ```mermaid
 flowchart LR
@@ -181,7 +189,7 @@ flowchart LR
     end
 ```
 
-**TriG** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
+**[TriG](https://www.w3.org/TR/rdf12-trig/)** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
 
 The following operations dataset (`ops-catalog.trig`) serves as the shared running example across Chapters 1 through 6. The default graph records four services (checkout, billing API, refund worker, and status page) with their owning teams, SLO targets, and runbooks, alongside two data stores (a customer ledger PII store and a session cache). The refund worker (`ops:refund-worker`) depends on a payments gateway and intentionally omits a runbook; inside the `ops:telemetry-feed` named graph, telemetry equates that gateway to the billing API via OWL's `owl:sameAs` predicate (developed in [Chapter 4](vocabularies-and-ontologies.md)) and logs an incident affecting the billing API:
 
@@ -260,22 +268,6 @@ Each data model makes different structural tradeoffs:
 Relational tables fit uniform transactional records governed by a single application schema, and property graphs fit single-database traversals with no cross-organization merging. RDF fits domains where knowledge crosses team or vendor boundaries, accumulates provenance, or depends on shared formal definitions.
 
 Together, the primitives above complete the base operations dataset (`ops-catalog.trig`): global IRIs link services to databases without join keys, typed literals preserve dates and SLO numbers, a blank node groups the maintenance window, and `ops:telemetry-feed` isolates runtime aliases and incidents from the curated catalog.
-
-## Optional intuition check
-
-Pause on two common traps before moving on.
-
-### Blank-node identity across files
-
-Suppose two separate Turtle files both define a maintenance window using the label `_:win1` and are loaded into the same dataset. Do their triples merge onto one node?
-
-No. Blank-node labels are existential placeholders scoped to one parsed document or dataset. Parsing and merging two separate files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
-
-### Lexical vs. value equality
-
-Can a single RDF graph contain both `"1"^^xsd:integer` and `"01"^^xsd:integer` as objects of the same predicate on one subject?
-
-Yes. An RDF graph is a set of *triples*, and those two literals are distinct RDF terms with different lexical forms, so both triples coexist in the graph even though query filters compare them as equal integers in the numeric value space.
 
 ## In Sparkles
 

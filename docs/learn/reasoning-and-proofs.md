@@ -6,7 +6,7 @@ description: Learn semantic reasoning from first principles, covering logic foun
 
 An ontology written in [Chapter 4](vocabularies-and-ontologies.md) sits inert as passive triples until a **reasoner** computes its logical consequences. Much as a static type checker deduces implicit types and catches impossible definitions before deployment, a deterministic reasoner derives every entailed fact under the chosen profile, flags contradictions, and outputs inspectable proof trees.
 
-Choosing a reasoner also involves an algorithmic tradeoff between expressive power and computational cost, which is why W3C standardized three tractable OWL 2 profiles (EL, QL, and RL) beside RDFS and full OWL 2 DL. By the end of this chapter, each profile runs on a concrete modeling problem, and combining the operations TBox from [Chapter 4](vocabularies-and-ontologies.md) with `ops-catalog.trig` and `ops:telemetry-feed` from [Chapter 1](rdf-graphs.md) produces a five-rule proof that `ops:refund-worker` requires human approval.
+Choosing a reasoner also involves an algorithmic tradeoff between expressive power and computational cost, which is why W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (EL, QL, and RL) beside RDFS and full OWL 2 DL, summarized in the [OWL 2 Overview](https://www.w3.org/TR/owl2-overview/). By the end of this chapter, each profile runs on a concrete modeling problem, and combining the operations TBox from [Chapter 4](vocabularies-and-ontologies.md) with `ops-catalog.trig` and `ops:telemetry-feed` from [Chapter 1](rdf-graphs.md) produces a five-rule proof that `ops:refund-worker` requires human approval.
 
 ## Logic foundations
 
@@ -41,7 +41,7 @@ Entailment quantifies over all possible models (often infinitely many), while de
 
 Model existence defines two distinct health checks over an ontology:
 
-- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* of *K* has *C*ᴵ ≠ ∅. When *C*ᴵ = ∅ in every model of *K*, *C* is **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`). An unsatisfiable class can coexist with an otherwise consistent ontology as long as no axiom forces an instance into *C* (absence of explicit named instances alone is not enough, because an axiom such as `⊤ ⊑ ∃R.C` forces an anonymous element into *C* and makes *K* inconsistent). Defining a class as a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` makes that class unsatisfiable while leaving *K* consistent when no assertion or axiom forces an element into it.
+- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* of *K* has *C*ᴵ ≠ ∅. When *C*ᴵ = ∅ in every model of *K*, *C* is **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`). An unsatisfiable class can coexist with an otherwise consistent ontology as long as no axiom forces an instance into *C* (absence of explicit named instances alone is not enough, because an axiom such as `⊤ ⊑ ∃R.C` forces an instance, possibly unnamed, into *C* and makes *K* inconsistent). Defining a class as a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` makes that class unsatisfiable while leaving *K* consistent when no assertion or axiom forces an element into it.
 - **Consistency and logical explosion:** a knowledge base *K* is **consistent** when it has at least one model and **inconsistent** when it has **zero** models (such as asserting `ops:refund-worker a ops:AutoDeployEligible` once it also belongs to `ops:RequiresHumanApproval`). Because entailment asks whether α holds in every model of *K*, an empty set of models makes *K* ⊨ α hold vacuously for **every** statement α. Logicians call this collapse **logical explosion** (*ex falso quodlibet*: from falsehood, anything follows).
 
 ### Monotonicity vs. non-monotonicity
@@ -178,6 +178,10 @@ To guarantee finite rewrites, OWL 2 QL omits `owl:TransitiveProperty`, property 
 
 Choose OWL 2 QL when instance data is huge or mutates constantly, materialization is undesirable, and the ontology stays within hierarchies, inverses, disjointness, and right-hand existentials.
 
+> **Check your intuition:** Why can OWL 2 QL rewrite `owl:inverseOf` into a finite SPARQL union over asserted triples, yet deliberately excludes `owl:TransitiveProperty`?
+>
+> **Answer:** An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`), keeping the rewritten query finite and in `AC⁰` data complexity. Transitivity spans unbounded hop counts that cannot be expanded into any finite non-recursive union of conjunctive queries.
+
 ### OWL 2 RL
 
 **OWL 2 RL** (Rule Language) is engineered for **forward-chaining rule execution over instance graphs** where operational data drives entailment. Its semantics are defined directly as a standardized set of first-order Datalog rules (the OWL 2 RL/RDF ruleset) covering `owl:sameAs`, transitivity, inverses, symmetry, property chains, functional properties, existential restrictions on the left-hand side of subclass axioms, and disjointness contradiction checks.
@@ -219,9 +223,13 @@ To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand exis
 
 Choose OWL 2 RL for operational knowledge graphs, entity resolution with `owl:sameAs`, transitive impact chains, and rule-based policy enforcement over instance data.
 
+> **Check your intuition:** Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every service has some owner team?
+>
+> **Answer:** Forward chaining materializes concrete triples in the ABox. Materializing a right-hand existential forces the engine to mint a fresh blank node, and cyclic rules would mint new blank nodes forever instead of terminating in a finite `PTIME` Datalog fixpoint.
+
 ### OWL 2 DL
 
-**OWL 2 DL** provides the full decidable expressivity of the Description Logic `SROIQ(D)`. It supports arbitrary combinations of disjunctions (*A* ⊔ *B*), complements (¬*A*), universal restrictions (∀*P*.*C*), qualified cardinality restrictions (≥ *n P*.*C*, ≤ *n P*.*C*), nominals, inverses, and property chains, subject to global regularity constraints and the **simple-role restriction** (cardinality axioms, self-restrictions, and certain property characteristics may reference only simple object properties, never transitive properties or properties implied by chains).
+**OWL 2 DL** provides the full decidable expressivity of the Description Logic [`SROIQ(D)`](https://www.cs.ox.ac.uk/ian.horrocks/Publications/download/2006/HoKS06a.pdf) (Horrocks, Kutz, and Sattler, 2006). It supports arbitrary combinations of disjunctions (*A* ⊔ *B*), complements (¬*A*), universal restrictions (∀*P*.*C*), qualified cardinality restrictions (≥ *n P*.*C*, ≤ *n P*.*C*), nominals, inverses, and property chains, subject to global regularity constraints and the **simple-role restriction** (cardinality axioms, self-restrictions, and certain property characteristics may reference only simple object properties, never transitive properties or properties implied by chains).
 
 Consider a high-assurance deployment policy that none of the three tractable profiles can express completely. Every component is either an approved or a legacy component (both tracked), and a hardened service must depend only on approved components while running at least two replicas in distinct regions via a separate simple property `ops:hasReplicaIn` (because `ops:dependsOn` is transitive):
 
@@ -280,7 +288,7 @@ The five levels trade expressivity against algorithmic guarantees along a clear 
 
 ## Practical reasoner optimizations
 
-If core OWL 2 DL decision problems (consistency, satisfiability, and subsumption) are `N2ExpTime-complete` in the worst case, it is reasonable to ask how real reasoners such as **ELK**, **HermiT**, **Konclude**, and **Sparkles** classify ontologies with tens of thousands of classes in milliseconds or seconds.
+If core OWL 2 DL decision problems (consistency, satisfiability, and subsumption) are `N2ExpTime-complete` in the worst case, it is reasonable to ask how real reasoners such as **[ELK](https://doi.org/10.1007/s10817-013-9296-3)**, **[HermiT](https://doi.org/10.1007/s10817-014-9305-1)**, **[Konclude](https://doi.org/10.1016/j.websem.2014.06.003)**, and **Sparkles** classify ontologies with tens of thousands of classes in milliseconds or seconds.
 
 Worst-case complexity measures adversarial inputs. Real engineering and biomedical ontologies are overwhelmingly Horn-shaped (intersections, existentials, and hierarchies) with sparse islands of disjunction or counting. Modern reasoners exploit that structure through seven algorithmic techniques:
 
@@ -341,22 +349,6 @@ Retracting `ops:telemetry-feed` removes the `owl:sameAs` premise and invalidates
 When a TBox contains an unsatisfiable class or an ABox triggers a contradiction (such as asserting `ops:refund-worker a ops:AutoDeployEligible`), scanning thousands of ontology axioms by hand is impractical. A **minimal justification** isolates an inclusion-minimal subset of axioms that still entails the contradiction (removing any single axiom breaks the entailment, though another justification with a different axiom count may exist), pinpointing the exact conflicting definitions so authors can repair the root cause.
 
 On the running operations platform, these pieces fit together in two layers: an OWL 2 EL or DL classifier audits the TBox schema for unsatisfiable classes before release, while OWL 2 RL closes the catalog and `ops:telemetry-feed` ABox so `ops:RequiresHumanApproval` derivations and `ops:AutoDeployEligible` contradictions come with inspectable proofs.
-
-## Optional intuition check
-
-Pause on two profile design boundaries before moving to validation.
-
-### Transitivity in OWL 2 QL
-
-Why can OWL 2 QL rewrite `owl:inverseOf` into a finite SPARQL union over asserted triples, yet deliberately excludes `owl:TransitiveProperty`?
-
-An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`), keeping the rewritten query finite and in `AC⁰` data complexity. Transitivity spans unbounded hop counts that cannot be expanded into any finite non-recursive union of conjunctive queries.
-
-### Right-hand existentials in OWL 2 RL
-
-Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every service has some owner team?
-
-Forward chaining materializes concrete triples in the ABox. Materializing a right-hand existential forces the engine to mint a fresh blank node, and cyclic rules would mint new blank nodes forever instead of terminating in a finite `PTIME` Datalog fixpoint.
 
 ## In Sparkles
 
