@@ -763,10 +763,15 @@ async fn databases_are_datasets_and_branches() {
     }
 }
 
+/// Let cancellation or the deadline stop `ENDLESS` before a fast CPU hits the row limit.
+fn allow_endless(st: &mut AppState) {
+    st.limits.max_rows = usize::MAX;
+}
+
 /// B14 with the server's own queries.
 #[tokio::test]
 async fn a_reset_stops_a_query() {
-    let s = Bolt::new().await;
+    let s = Bolt::with(allow_endless).await;
     let mut c = s.client().await;
     c.run(ENDLESS).await.success();
     c.send(0x3F, vec![dict([("n", int(-1))])]).await;
@@ -802,6 +807,7 @@ async fn a_reset_stops_a_query() {
 #[tokio::test]
 async fn the_server_caps_the_time() {
     let s = Bolt::with(|st| {
+        allow_endless(st);
         st.default_timeout = Duration::from_millis(400);
         st.limits.max_timeout = Some(Duration::from_millis(800));
     })
