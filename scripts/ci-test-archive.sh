@@ -42,6 +42,7 @@ case $part in
 esac
 
 echo "$part: tests from $(date -u +%H:%M:%S)"
+test_status=0
 if [ "${DIRECT:-false}" = true ]; then
   # Keep both reports outside the managed target, including on test failure.
   mkdir -p "$out/reports"
@@ -53,11 +54,19 @@ if [ "${DIRECT:-false}" = true ]; then
     if [ -f target/nextest/ci/junit.xml ]; then
       mv target/nextest/ci/junit.xml "$out/reports/$label.xml"
     fi
-    return "$status"
+    # Defer the first failure until the other suite and packaging finish.
+    if [ "$test_status" -eq 0 ]; then
+      test_status=$status
+    fi
   }
   if [ "$part" = rest ]; then
     run_tests rest -E 'not group(=timing)'
     run_tests timing -E 'group(=timing)' --test-threads=1
+    # When neither invocation reached the test runner, a cached executable
+    # could belong to an earlier build.
+    if [ "$test_status" -ne 0 ] && [ ! -f "$out/reports/rest.xml" ] && [ ! -f "$out/reports/timing.xml" ]; then
+      exit "$test_status"
+    fi
   else
     run_tests "$part"
   fi
@@ -76,6 +85,9 @@ else
   mbx nextest archive --locked "${packages[@]}" --zstd-level -7 --archive-file "$out/raw.tar.zst"
 fi
 if [ "$part" = rest ]; then
+  # The upload also runs after failures. Expose only a completed archive.
+  tar --zstd -cf "$out/sparkles.tar.zst" target/debug/sparkles
   mkdir -p "$out/server"
-  tar --zstd -cf "$out/server/sparkles.tar.zst" target/debug/sparkles
+  mv "$out/sparkles.tar.zst" "$out/server/"
 fi
+exit "$test_status"

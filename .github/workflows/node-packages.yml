@@ -361,7 +361,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: npm
-    concurrency: publish-npm
+    concurrency:
+      group: publish-npm
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write

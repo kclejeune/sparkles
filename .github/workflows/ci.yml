@@ -317,6 +317,8 @@ jobs:
   # runners each build instead feeds its own set of archive consumers.
   build-rest:
     name: Build tests (rest)
+    outputs:
+      server: ${{ steps.server.outputs.artifact-id }}
     # Its workspace crates' outputs and incremental state take 5.1 GiB. A smaller limit
     # drops most of the state, and the next run compiles those crates from nothing.
     env: { PART: rest, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
@@ -496,7 +498,8 @@ jobs:
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
-        if: env.PART == 'rest'
+        id: server
+        if: ${{ !cancelled() && env.PART == 'rest' }}
         with:
           name: server-debug
           path: ${{ runner.temp }}/rest/server
@@ -789,6 +792,7 @@ jobs:
   pkcs11:
     name: PKCS#11 mutual TLS
     needs: build-rest
+    if: ${{ !cancelled() && needs.build-rest.outputs.server != '' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
@@ -826,6 +830,7 @@ jobs:
   jena-clients:
     name: Jena clients
     needs: build-rest
+    if: ${{ !cancelled() && needs.build-rest.outputs.server != '' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:

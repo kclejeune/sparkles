@@ -1864,7 +1864,9 @@ client versions may miss cache entries or lack features used by these build scri
 
 With `SPARKLES_RUNNER_LARGE` set, each selected build runs nextest in place under
 its target lease. The `rest` job runs the timing group separately with one test
-thread. Doctests run directly in a parallel job on the same class of runner.
+thread. If a test fails, the job still uploads both JUnit reports and the debug
+server. The PKCS#11 and Jena checks run when the server upload succeeds.
+Doctests run directly in a parallel job on the same class of runner.
 
 Fork pull requests, runs with **github-hosted** checked and runs without a large
 runner use archives. Each build holds its target lease until nextest writes its archives
@@ -1917,8 +1919,10 @@ sections. The `py-vX.Y.Z`, `jvm-vX.Y.Z` and `node-vX.Y.Z` tags can retry one
 registry at the same commit as the canonical tag. Prefer rerunning failed jobs
 so the original tested archives remain available.
 
-Each registry has a separate GitHub environment. Restrict its deployment tags and
-configure required reviewers before enabling the corresponding repository variable.
+Each registry has a separate GitHub environment and publication queue.
+One publication runs at a time per registry and up to 100 can wait in its queue.
+Restrict its deployment tags and configure required reviewers before enabling the
+corresponding repository variable.
 The publish job starts only after a clean [advisory scan](#dependency-advisories) of the
 tagged commit. The publisher checks the SHA-256 manifest, creates GitHub attestations tied to
 the source commit and workflow, and verifies them before upload. It retains the

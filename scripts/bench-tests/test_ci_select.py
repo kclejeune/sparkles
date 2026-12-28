@@ -124,7 +124,12 @@ class RunnerSelection(unittest.TestCase):
         self.assertEqual(len(archives), 5)
         for step in archives:
             self.assertIn("if: needs.changes.outputs.direct == 'false'", step)
-        self.assertIn("if: env.PART == 'rest'\n        with:\n          name: server-debug", build)
+        self.assertIn("server: ${{ steps.server.outputs.artifact-id }}", build)
+        self.assertIn("id: server\n        if: ${{ !cancelled() && env.PART == 'rest' }}\n"
+                      "        with:\n          name: server-debug", build)
+        for job in ("pkcs11", "jena-clients"):
+            client = workflow.split(f"\n  {job}:\n")[1].split("    steps:", 1)[0]
+            self.assertIn("if: ${{ !cancelled() && needs.build-rest.outputs.server != '' }}", client)
         script = (SCRIPTS / "ci-test-archive.sh").read_text().split('elif [ "$part" = rest ]')[0]
         self.assertIn("run_tests rest -E 'not group(=timing)'", script)
         self.assertIn("run_tests timing -E 'group(=timing)' --test-threads=1", script)

@@ -448,6 +448,7 @@ class Packages(unittest.TestCase):
                 "--source-digest",
                 "--signer-workflow",
                 f"environment: {registry}",
+                f"concurrency:\n      group: publish-{registry}\n      cancel-in-progress: false\n      queue: max\n",
                 "id-token: write",
                 f"package_publish.py {registry} publish",
             ):

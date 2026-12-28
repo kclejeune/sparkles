@@ -296,7 +296,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: pypi
-    concurrency: publish-pypi
+    concurrency:
+      group: publish-pypi
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write

@@ -1,0 +1,7 @@
+# actionlint 1.7.12 predates GitHub's publication queue setting. Remove this
+# exception once the parser supports queue. test_package_publish.py checks
+# the exact group, cancellation policy and queue in each publisher.
+paths:
+  .github/workflows/{jvm-bindings,node-packages,python-wheels}.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

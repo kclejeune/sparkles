@@ -292,7 +292,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: maven
-    concurrency: publish-maven
+    concurrency:
+      group: publish-maven
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write

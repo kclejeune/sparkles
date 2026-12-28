@@ -2,8 +2,10 @@
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -55,6 +57,43 @@ class ArchiveTest(unittest.TestCase):
         self.assertIn("select=(-E 'group(=timing)')", ci)
         self.assertIn("select=(-E 'not group(=timing)')", ci)
         self.assertIn("-E 'group(=timing)'", (ROOT / "scripts/ci-test-archive.sh").read_text())
+
+    @unittest.skipUnless(shutil.which("zstd"), "requires zstd for the debug server archive")
+    def test_direct_rest_keeps_both_reports_and_server_on_failure(self):
+        for ordinary, timing in ((100, 0), (0, 101), (100, 101), (0, 0), (96, 96)):
+            with self.subTest(ordinary=ordinary, timing=timing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                scripts = root / "scripts"
+                scripts.mkdir()
+                script = shutil.copy(ROOT / "scripts/ci-test-archive.sh", scripts)
+                mbx = scripts / "mbx"
+                mbx.write_text("""#!/usr/bin/env bash
+set -eu
+mkdir -p target/nextest/ci target/debug
+echo server > target/debug/sparkles
+case "${!#}" in
+  'not group(=timing)') label=rest; status=$ORDINARY ;;
+  --test-threads=1) label=timing; status=$TIMING ;;
+  *) exit 2 ;;
+esac
+# Simulate a failed compile with a stale debug executable and no test report.
+if [ "$status" != 96 ]; then echo "$label" > target/nextest/ci/junit.xml; fi
+exit "$status"
+""")
+                mbx.chmod(0o755)
+                env = dict(os.environ, DIRECT="true", ORDINARY=str(ordinary), TIMING=str(timing),
+                           PATH=str(scripts) + os.pathsep + os.environ["PATH"])
+                out = root / "out"
+                result = subprocess.run(["bash", script, "rest", out], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, ordinary or timing, result.stderr)
+                if ordinary == 96:
+                    self.assertFalse((out / "server").exists())
+                    continue
+                for label in ("rest", "timing"):
+                    self.assertEqual((out / "reports" / f"{label}.xml").read_text().strip(), label)
+                archive = out / "server/sparkles.tar.zst"
+                self.assertEqual(subprocess.check_output(["tar", "--zstd", "-xOf", archive,
+                                                          "target/debug/sparkles"]), b"server\n")
 
     def test_windows_shards_share_one_archive_and_the_same_filter(self):
         workflow = (ROOT / ".github/workflows/windows-storage.yml").read_text()
