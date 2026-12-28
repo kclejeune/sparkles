@@ -87,6 +87,7 @@
                   ;
                 sparkles-deps = self'.packages.sparkles-cli.passthru.deps3p;
                 sparkles-deps-foundation = self'.packages.sparkles-cli.passthru.depsFoundation;
+                sparkles-deps-core = self'.packages.sparkles-cli.passthru.depsCore;
                 sparkles-deps-engine = self'.packages.sparkles-cli.passthru.depsEngine;
                 sparkles-tests-deps = self'.packages.sparkles-cli.passthru.testsDeps;
                 sparkles-ffi-deps = self'.packages.sparkles-ffi.passthru.cargoArtifacts;

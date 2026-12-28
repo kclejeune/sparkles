@@ -16,7 +16,8 @@
 # binding's closure changes):
 # - `foundationCrates`: workspace crates used by `sparkles-server` with no dependency on
 #   `sparkles-core`.
-# - `engineCrates`: `sparkles-core`, its satellites, and the `sparkles` facade.
+# - `coreCrates`: only `sparkles-core`.
+# - `engineCrates`: the satellites of `sparkles-core` and the `sparkles` facade.
 # - `serverCrates`: the server/CLI binary crate (`sparkles-server`).
 # - `unitTestCrates`: transitive default-feature and dev-dependency closure of
 #   `cargo test -p sparkles-core -p sparkles --lib` (`checks.sparkles-tests`).
@@ -72,15 +73,94 @@ let
       (lib.fileset.maybeMissing (../crates + "/${name}/src/bin"))
     ];
 
+  # Only standalone modules declared with `#[cfg(test)] mod ...;` in sparkles-core.
+  # Keep this list explicit. A name ending in tests.rs is not proof that the file
+  # is unused by production code, a build script or an include! macro.
+  coreTestModules = lib.fileset.unions [
+    ../crates/sparkles-core/src/migrate/path_tests.rs
+    ../crates/sparkles-core/src/migrate/recovery_tests.rs
+    ../crates/sparkles-core/src/replication/v2/tests.rs
+    ../crates/sparkles-core/src/sparql/access_tests.rs
+    ../crates/sparkles-core/src/sparql/algoexport/tests.rs
+    ../crates/sparkles-core/src/sparql/callback_guard_tests.rs
+    ../crates/sparkles-core/src/sparql/charset_answer_tests.rs
+    ../crates/sparkles-core/src/sparql/charsets_tests.rs
+    ../crates/sparkles-core/src/sparql/costcal_tests.rs
+    ../crates/sparkles-core/src/sparql/depth_tests.rs
+    ../crates/sparkles-core/src/sparql/exists_tests.rs
+    ../crates/sparkles-core/src/sparql/exprcache_tests.rs
+    ../crates/sparkles-core/src/sparql/graph_group_tests.rs
+    ../crates/sparkles-core/src/sparql/group_tests.rs
+    ../crates/sparkles-core/src/sparql/halfjoin_distinct_tests.rs
+    ../crates/sparkles-core/src/sparql/indexjoin_tests.rs
+    ../crates/sparkles-core/src/sparql/join_tests.rs
+    ../crates/sparkles-core/src/sparql/joinorder_tests.rs
+    ../crates/sparkles-core/src/sparql/keyprobe_tests.rs
+    ../crates/sparkles-core/src/sparql/keyset_count_tests.rs
+    ../crates/sparkles-core/src/sparql/output/native/tests.rs
+    ../crates/sparkles-core/src/sparql/output/tests.rs
+    ../crates/sparkles-core/src/sparql/output/text/tests.rs
+    ../crates/sparkles-core/src/sparql/page_ownership_tests.rs
+    ../crates/sparkles-core/src/sparql/pattern_tests.rs
+    ../crates/sparkles-core/src/sparql/plan_fidelity_tests.rs
+    ../crates/sparkles-core/src/sparql/plan_refs_tests.rs
+    ../crates/sparkles-core/src/sparql/query_memory/child_tests.rs
+    ../crates/sparkles-core/src/sparql/reach_agg_tests.rs
+    ../crates/sparkles-core/src/sparql/results/cache_tests.rs
+    ../crates/sparkles-core/src/sparql/results/chunk_ownership_tests.rs
+    ../crates/sparkles-core/src/sparql/results/direct_wire_tests.rs
+    ../crates/sparkles-core/src/sparql/results/encode/tests.rs
+    ../crates/sparkles-core/src/sparql/results/output_boundary_tests.rs
+    ../crates/sparkles-core/src/sparql/results/rowout/tests.rs
+    ../crates/sparkles-core/src/sparql/sample_tests.rs
+    ../crates/sparkles-core/src/sparql/stats_tests.rs
+    ../crates/sparkles-core/src/sparql/strfilter_tests.rs
+    ../crates/sparkles-core/src/sparql/strict_decode_tests.rs
+    ../crates/sparkles-core/src/sparql/strict_decode_w2_tests.rs
+    ../crates/sparkles-core/src/sparql/tests.rs
+    ../crates/sparkles-core/src/store/bound_read_source/tests.rs
+    ../crates/sparkles-core/src/store/branch_ops_tests.rs
+    ../crates/sparkles-core/src/store/branch_tests.rs
+    ../crates/sparkles-core/src/store/bulk_runs_tests.rs
+    ../crates/sparkles-core/src/store/change_request_tests.rs
+    ../crates/sparkles-core/src/store/close_tests.rs
+    ../crates/sparkles-core/src/store/compaction_tests.rs
+    ../crates/sparkles-core/src/store/configuration_history/tests.rs
+    ../crates/sparkles-core/src/store/control_tests.rs
+    ../crates/sparkles-core/src/store/evidence_view/tests.rs
+    ../crates/sparkles-core/src/store/family_log/tests.rs
+    ../crates/sparkles-core/src/store/family_tests.rs
+    ../crates/sparkles-core/src/store/gate_tests.rs
+    ../crates/sparkles-core/src/store/group_index_tests.rs
+    ../crates/sparkles-core/src/store/history_flight_tests.rs
+    ../crates/sparkles-core/src/store/holds_tests.rs
+    ../crates/sparkles-core/src/store/index_format_tests.rs
+    ../crates/sparkles-core/src/store/lock_tests.rs
+    ../crates/sparkles-core/src/store/managed_history/tests.rs
+    ../crates/sparkles-core/src/store/managed_tests.rs
+    ../crates/sparkles-core/src/store/mem_history_tests.rs
+    ../crates/sparkles-core/src/store/memory_branch_tests.rs
+    ../crates/sparkles-core/src/store/par_blocks_tests.rs
+    ../crates/sparkles-core/src/store/preflight_tests.rs
+    ../crates/sparkles-core/src/store/publish_tests.rs
+    ../crates/sparkles-core/src/store/stored_nodes_tests.rs
+    ../crates/sparkles-core/src/store/wal/frames_tests.rs
+    ../crates/sparkles-core/src/stored/metric/tests.rs
+    ../crates/sparkles-core/src/stored/tests.rs
+  ];
+
   # Runtime sources of a single crate: manifest, `src/`, optional `build.rs`, and any
   # embedded runtime assets, strictly excluding `tests/`, `examples/`, `benches/`, `fuzz/`,
   # `proptest-regressions/`, and `target/`.
   crateRuntimeFileset =
     name:
+    let
+      src = ../crates + "/${name}/src";
+    in
     lib.fileset.unions (
       [
         (../crates + "/${name}/Cargo.toml")
-        (../crates + "/${name}/src")
+        (if name == "sparkles-core" then lib.fileset.difference src coreTestModules else src)
         (lib.fileset.maybeMissing (../crates + "/${name}/build.rs"))
       ]
       ++ (crateExtraRuntimePaths.${name} or [ ])
@@ -178,12 +258,11 @@ let
     "sparkles-lsp"
   ];
 
-  # Layer 2 (engine): `sparkles-core`, its satellite crates (including `sparkles-mapping`,
-  # `sparkles-schema`, and `sparkles-incremental`), and the `sparkles` facade.
-  # Editing `sparkles-server` hits Layers 0, 1, and 2 in the cache and recompiles only
-  # `sparkles-server` plus final linking.
+  # Layer 2 compiles the core with the server's features, before its dependents.
+  coreCrates = [ "sparkles-core" ];
+
+  # Layer 3 adds the satellite crates and the `sparkles` facade.
   engineCrates = [
-    "sparkles-core"
     "sparkles-mapping"
     "sparkles-schema"
     "sparkles-incremental"
@@ -196,7 +275,7 @@ let
     "sparkles"
   ];
 
-  # Layer 3 (server): the server runtime, HTTP router/handlers, MCP, assist
+  # Layer 4 (server): the server runtime, HTTP router/handlers, MCP, assist
   # (ingest/GraphRAG/ask/explain), and CLI binary crate.
   serverCrates = [
     "sparkles-runtime"
@@ -1119,14 +1198,20 @@ let
         ;
     });
 
-  engineLayerCrates = foundationCrates ++ engineCrates;
-  cliCrates = foundationCrates ++ engineCrates ++ serverCrates;
+  coreLayerCrates = foundationCrates ++ coreCrates;
+  engineLayerCrates = coreLayerCrates ++ engineCrates;
+  cliCrates = engineLayerCrates ++ serverCrates;
 
   missingCliRoots = lib.filter (c: !(lib.elem c serverCrates)) cliRoots;
   missingBindingRoots = lib.filter (c: !(lib.elem c excludedWorkspaceCrates)) bindingRoots;
   missingFoundation = missingFromClosure {
     crates = foundationCrates;
     roots = foundationCrates;
+    includeAllOptional = true;
+  };
+  missingCore = missingFromClosure {
+    crates = coreLayerCrates;
+    roots = coreCrates;
     includeAllOptional = true;
   };
   missingEngine = missingFromClosure {
@@ -1157,9 +1242,9 @@ let
     targetProfile = "wasm32";
   };
   overlappingLayers = lib.unique (
-    lib.intersectLists foundationCrates engineCrates
-    ++ lib.intersectLists foundationCrates serverCrates
-    ++ lib.intersectLists engineCrates serverCrates
+    lib.intersectLists foundationCrates coreCrates
+    ++ lib.intersectLists coreLayerCrates engineCrates
+    ++ lib.intersectLists engineLayerCrates serverCrates
   );
 
   # Overlay the real files of `crates` (and optionally the vendored crates plus extra
@@ -1278,17 +1363,16 @@ let
 in
 assert lib.assertMsg (overlappingLayers == [ ])
   "nix/sources.nix: crates listed in multiple CLI build layers: ${lib.concatStringsSep ", " overlappingLayers}";
-assert lib.assertMsg (
-  !(lib.elem "sparkles-core" foundationCrates)
-) "nix/sources.nix: sparkles-core belongs in engineCrates, not foundationCrates";
 assert lib.assertMsg (missingCliRoots == [ ])
   "nix/sources.nix: serverCrates is missing declared CLI build roots: ${lib.concatStringsSep ", " missingCliRoots}";
 assert lib.assertMsg (missingBindingRoots == [ ])
   "nix/sources.nix: excludedWorkspaceCrates is missing declared binding roots: ${lib.concatStringsSep ", " missingBindingRoots}";
 assert lib.assertMsg (missingFoundation == [ ])
   "nix/sources.nix: foundationCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingFoundation}";
+assert lib.assertMsg (missingCore == [ ])
+  "nix/sources.nix: core layer is missing workspace dependencies: ${lib.concatStringsSep ", " missingCore}";
 assert lib.assertMsg (missingEngine == [ ])
-  "nix/sources.nix: foundationCrates ++ engineCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingEngine}";
+  "nix/sources.nix: engine layer is missing workspace dependencies: ${lib.concatStringsSep ", " missingEngine}";
 assert lib.assertMsg (missingServer == [ ])
   "nix/sources.nix: CLI layers are missing workspace dependencies: ${lib.concatStringsSep ", " missingServer}";
 assert lib.assertMsg (missingUnitTest == [ ])
@@ -1308,8 +1392,10 @@ assert lib.assertMsg (missingFmtWasm == [ ])
     workspaceDepsSrc
     workspaceDummySrc
     foundationCrates
-    engineCrates
-    serverCrates
+    coreLayerCrates
+    engineLayerCrates
+    cliCrates
+    coreTestModules
     unitTestCrates
     bindingDepCrates
     fmtWasmCrates

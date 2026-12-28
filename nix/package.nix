@@ -2,24 +2,13 @@
 # stats, infer, shacl) and the Fuseki-compatible server (`sparkles serve`).
 # With `ui = null` the web UI is not built (no Node.js) and /ui shows a placeholder.
 #
-# The build is layered in four Crane derivations using incremental zstd artifacts
-# (`target.tar.zst` + `.prev` chains on Linux):
-#   0. `deps3p` (`sparkles-3p-deps`) builds registry dependencies with the real
-#      oxrdfxml patch. Workspace crates and spargebra stay stubbed.
-#   1. `depsFoundation` (`sparkles-deps-foundation`): builds on `deps3p` and compiles
-#      the vendored crates plus all upstream and independent workspace crates that do not
-#      depend on `sparkles-core` (`sparkles-ontology`, `sparkles-owl`, `sparkles-geometry`,
-#      `sparkles-text`, `sparkles-graph`, `sparkles-fmt`, `sparkles-embed`,
-#      `sparkles-office`, `sparkles-openapi`, `sparkles-lsp`, etc.). Editing
-#      `sparkles-core`, satellites, `sparkles`, or the server crates hits Layers 0 and 1
-#      in the cache.
-#   2. `depsEngine` (`sparkles-deps-engine`): builds on `depsFoundation` and compiles
-#      `sparkles-core`, its satellites (`mapping`, `schema`, `incremental`, `reasoner`,
-#      `shacl`, `shex`, `graphql`, `cypher`, `backup`), and the `sparkles` facade, keeping
-#      `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist`, and `sparkles-server`
-#      stubbed. Editing the server crates hits Layers 0, 1, and 2 in the cache.
-#   3. `sparkles-cli` (`bin`): builds on `depsEngine`, compiling `sparkles-runtime`,
-#      `sparkles-http`, `sparkles-mcp`, `sparkles-assist`, and `sparkles-server`, and linking the final binary.
+# Five Crane layers share incremental zstd artifacts on Linux. Each layer builds
+# sparkles-server with the same Cargo features and stubs the crates above it.
+#   0. deps3p builds the registry dependencies and the real oxrdfxml patch.
+#   1. depsFoundation adds the vendored crates and independent workspace crates.
+#   2. depsCore adds sparkles-core.
+#   3. depsEngine adds its satellites and the sparkles facade.
+#   4. sparkles-cli adds the server crates and links the binary.
 #
 # The unit tests (`passthru.tests`, the flake's `sparkles-tests` check) use their own
 # `testsDeps` layer on top of `deps3p` and a scoped test fileset, so test/fixture edits
@@ -60,6 +49,9 @@ let
     cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../Cargo.lock; };
   };
 
+  serverArgs = "--locked -p sparkles-server${featureArgs}";
+  serverBuild = "cargoWithProfile build ${serverArgs}";
+
   # Layer 0 depends on Cargo.lock, the manifests and the oxrdfxml source.
   # Test-only dev-dependencies live in `testsDeps` below.
   deps3p = craneLib.buildDepsOnly (
@@ -67,47 +59,28 @@ let
     // {
       pname = "sparkles-3p";
       dummySrc = sources.workspaceDummySrc;
-      buildPhaseCargoCommand = "cargoWithProfile build --locked -p sparkles-server${featureArgs}";
+      buildPhaseCargoCommand = serverBuild;
       doCheck = false;
     }
   );
 
-  # Layer 1: foundation crates (vendored crates + workspace crates independent of
-  # sparkles-core, including sparkles-owl). Running the exact `-p sparkles-server` command
-  # keeps Cargo feature unification identical across all four layers while stubbed upper
-  # crates compile in fractions of a second.
-  foundationSrc = sources.mkWorkspaceLayerSrc {
-    crates = sources.foundationCrates;
-  };
+  # Keep Cargo's feature unification identical even while the server is stubbed.
+  serverLayer =
+    pname: crates: cargoArtifacts:
+    craneLib.mkCargoDerivation (
+      commonArgs
+      // {
+        inherit pname cargoArtifacts;
+        src = sources.mkWorkspaceLayerSrc { inherit crates; };
+        buildPhaseCargoCommand = serverBuild;
+        doCheck = false;
+        doInstallCargoArtifacts = true;
+      }
+    );
 
-  depsFoundation = craneLib.mkCargoDerivation (
-    commonArgs
-    // {
-      pname = "sparkles-deps-foundation";
-      src = foundationSrc;
-      cargoArtifacts = deps3p;
-      buildPhaseCargoCommand = "cargoWithProfile build --locked -p sparkles-server${featureArgs}";
-      doCheck = false;
-      doInstallCargoArtifacts = true;
-    }
-  );
-
-  # Layer 2: engine, satellites, and the `sparkles` facade (`sparkles-server` stays stubbed).
-  engineSrc = sources.mkWorkspaceLayerSrc {
-    crates = sources.foundationCrates ++ sources.engineCrates;
-  };
-
-  depsEngine = craneLib.mkCargoDerivation (
-    commonArgs
-    // {
-      pname = "sparkles-deps-engine";
-      src = engineSrc;
-      cargoArtifacts = depsFoundation;
-      buildPhaseCargoCommand = "cargoWithProfile build --locked -p sparkles-server${featureArgs}";
-      doCheck = false;
-      doInstallCargoArtifacts = true;
-    }
-  );
+  depsFoundation = serverLayer "sparkles-deps-foundation" sources.foundationCrates deps3p;
+  depsCore = serverLayer "sparkles-deps-core" sources.coreLayerCrates depsFoundation;
+  depsEngine = serverLayer "sparkles-deps-engine" sources.engineLayerCrates depsCore;
 
   # Decoupled dependency layer for the engine and facade unit tests (`checks.sparkles-tests`),
   # inheriting `deps3p` so shared third-party crates are not compiled twice.
@@ -126,6 +99,7 @@ let
   testSrc = sources.mkWorkspaceLayerSrc {
     crates = sources.unitTestCrates;
     extraFilesets = [
+      sources.coreTestModules
       ../crates/sparkles-core/tests
       ../testsuite/trix
       ../testsuite/evidence
@@ -159,10 +133,10 @@ let
     platforms = lib.platforms.unix;
   };
 
-  # Layer 3: the binary, without the UI (build.rs embeds a placeholder page). It is the
+  # Layer 4: the binary, without the UI (build.rs embeds a placeholder page). It is the
   # same derivation for `sparkles` and `sparkles-cli`.
   serverSrc = sources.mkWorkspaceLayerSrc {
-    crates = sources.foundationCrates ++ sources.engineCrates ++ sources.serverCrates;
+    crates = sources.cliCrates;
   };
 
   bin = craneLib.buildPackage (
@@ -172,7 +146,7 @@ let
       src = serverSrc;
       cargoArtifacts = depsEngine;
 
-      cargoExtraArgs = "--locked -p sparkles-server${featureArgs}";
+      cargoExtraArgs = serverArgs;
       # the unit tests are their own derivation (`tests`)
       doCheck = false;
 
@@ -200,6 +174,7 @@ let
         inherit
           deps3p
           depsFoundation
+          depsCore
           depsEngine
           testsDeps
           tests
@@ -232,6 +207,7 @@ else
       inherit
         deps3p
         depsFoundation
+        depsCore
         depsEngine
         testsDeps
         tests

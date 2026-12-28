@@ -67,12 +67,14 @@ record is asserted here. The Outcome describes its current investigation scope.
 
 ## Outcome
 
-The CI consolidation work landed separately. The flake now uses a four-layer Crane build
+The CI consolidation work landed separately. The original four-layer Crane build
 (`sparkles-deps`, `sparkles-deps-foundation`, `sparkles-deps-engine` and `sparkles-cli`)
-with shared `lib.fileset` filtering (`nix/sources.nix`), a decoupled `sparkles-tests-deps`
+used shared `lib.fileset` filtering (`nix/sources.nix`), a decoupled `sparkles-tests-deps`
 layer for `checks.sparkles-tests`, and two-layer Crane builds for `sparkles-ffi` and
 `sparkles-node-native` alongside strict `binding-deps` filesets for all three language
-bindings.
+bindings. The current [five-layer build](../DEVELOPMENT.md#how-the-rust-build-is-layered)
+separates `sparkles-deps-core` from its satellites. The measurements below describe
+the original build.
 
 On `wally` (`x86_64-linux`, `-j 1 --cores 8`, revision `83a16238c`), an end-to-end build
 confirmed zero lower-layer recompilation across the four CLI layers. `sparkles-deps` built

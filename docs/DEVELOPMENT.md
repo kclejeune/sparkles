@@ -2208,30 +2208,20 @@ their own `nix.conf`.
 
 ### How the Rust build is layered
 
-crane builds `sparkles` and `sparkles-cli` in four derivations chained through zstd
-`target.tar.zst` archives (`nix/package.nix`, using shared `lib.fileset` helpers from
-`nix/sources.nix`). On Linux the pinned crane hook writes incremental delta archives, while
-on Darwin it writes full archives. The first derivation (`sparkles-deps`, `passthru.deps3p`)
-compiles only third-party crates from `Cargo.lock`, workspace manifests and target-discovery
-entrypoints (`src/lib.rs`, `src/main.rs` and `src/bin`), with every workspace crate and
-vendored crates stubbed, so it rebuilds only when a `Cargo.toml`, `Cargo.lock` or
-discovered target entrypoint changes. The second derivation (`sparkles-deps-foundation`,
-`passthru.depsFoundation`) overlays and compiles the vendored crates together with the
-upstream and independent workspace crates that do not depend on `sparkles-core`
-(`sparkles-budget`, `sparkles-alloc`, `sparkles-shaclc`, `sparkles-ontology`,
-`sparkles-owl`, `sparkles-geometry`, `sparkles-text`, `sparkles-graph`, `sparkles-fmt`,
-`sparkles-modelstore`, `sparkles-embed`, `sparkles-office`, `sparkles-memory-import`,
-`sparkles-client`, `sparkles-bolt`, `sparkles-openapi` and `sparkles-lsp`). The third derivation (`sparkles-deps-engine`, `passthru.depsEngine`)
-overlays and compiles `sparkles-core`, its satellite crates (`sparkles-mapping`,
-`sparkles-schema`, `sparkles-incremental`, `sparkles-backup`, `sparkles-graphql`, `sparkles-cypher`,
-`sparkles-shacl`, `sparkles-shex`, `sparkles-reasoner`) and the `sparkles` facade while
-keeping `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist` and `sparkles-server` stubbed. The fourth
-derivation (`sparkles-cli`) overlays `crates/sparkles-runtime`, `crates/sparkles-http`, `crates/sparkles-mcp`, `crates/sparkles-assist`
-and `crates/sparkles-server`, compiles them and links the binary.
-Source-content edits inside the server crates that preserve workspace metadata
-therefore reuse the first three layers, and source-content edits inside `sparkles-core`
-or a satellite reuse the third-party and foundation layers (including `sparkles-owl`,
-`sparkles-openapi` and `sparkles-lsp`).
+Crane builds the CLI in five derivations chained through zstd `target.tar.zst`
+archives. Linux uses incremental archives and Darwin uses full archives. Each layer
+in [package.nix](../nix/package.nix) builds `sparkles-server` with the same features.
+Crane stubs the crates above that layer so Cargo resolves the same dependency graph.
+
+1. `sparkles-deps` builds third-party dependencies with the real `oxrdfxml` patch.
+2. `sparkles-deps-foundation` adds the remaining vendored code and workspace crates
+   that do not depend on `sparkles-core`.
+3. `sparkles-deps-core` adds `sparkles-core`.
+4. `sparkles-deps-engine` adds its satellites and the `sparkles` facade.
+5. `sparkles-cli` adds the server crates and links the binary.
+
+With unchanged manifests and target layout, a server edit reuses the first four
+layers, a satellite edit reuses the first three and a core edit reuses the first two.
 Adding a workspace crate or changing a local path dependency requires updating the
 matching crate lists in `nix/sources.nix`, where evaluation-time closure assertions fail
 before compilation if any dependency is omitted.
@@ -2241,12 +2231,15 @@ embeds no UI in the binary, and `sparkles` is a small wrapper that sets `SPARKLE
 to the UI's store path, from which the server reads the UI at run time. A UI change
 therefore rebuilds the UI and the wrapper, and no Rust code. Builds outside Nix, such as
 `mise run build` and the Dockerfile, embed `ui/build` in the binary. The `sparkles-tests`
-check uses its own `sparkles-tests-deps` layer on top of `sparkles-deps` (for the
-dev-dependencies and default-feature build of `cargo test -p sparkles-core -p sparkles
---lib`) and a scoped fileset containing `crates/sparkles-core/tests` and
-`testsuite/{trix,evidence}` without `sparkles-server`. Source-content edits to tests,
-examples, benchmarks, documentation or unrelated crates that do not change workspace
-manifests or discovered targets therefore leave `sparkles-cli` and lower layers unchanged.
+check uses its own `sparkles-tests-deps` layer on top of `sparkles-deps`. It runs the
+library tests of `sparkles-io`, `sparkles-evidence`, `sparkles-core` and `sparkles` with
+the core test tree and the TriX, evidence and read receipt fixtures.
+
+Production builds exclude only the in-source core test modules listed in
+`coreTestModules` in [sources.nix](../nix/sources.nix). The unit test check adds
+them back. Each listed file must have a declaration gated by `#[cfg(test)]` and
+must be unused by build scripts and compile-time includes. Inline tests and
+unlisted modules remain part of the production source.
 
 The JVM native library (`nix/jvm.nix`, `sparkles-ffi`) and the Node-API addon
 (`nix/node.nix`, `sparkles-node-native`) are each built in two crane layers from their own
@@ -2282,18 +2275,19 @@ dependency layer built by crane would not match its build.
 
 The `.drv` paths show what a change rebuilds. After a change to `crates/sparkles-server`,
 `nix path-info --derivation` prints the same path as before for
-`.#packages.x86_64-linux.sparkles.cargoArtifacts` (`deps3p`), `sparkles.depsFoundation`
-and `sparkles.depsEngine`. After a change to `crates/sparkles-core`, `cargoArtifacts` and
+`.#packages.x86_64-linux.sparkles.cargoArtifacts` (`deps3p`), `sparkles.depsFoundation`,
+`sparkles.depsCore` and `sparkles.depsEngine`. After a satellite edit, `sparkles.depsCore`
+keeps its path. After a change to `crates/sparkles-core`, `cargoArtifacts` and
 `depsFoundation` stay unchanged, together with `sparkles-ffi.cargoArtifacts` and
 `sparkles-node-native.cargoArtifacts`. In the same way,
 `.#packages.x86_64-linux.sparkles-cli`, which is also `sparkles.passthru.unwrapped`, keeps
-its path across a UI, documentation, binding or test-only change, and
+its path across a UI, documentation, binding or listed test module change, and
 `.#packages.x86_64-linux.sparkles-fmt-wasm` keeps its path across a change to any crate
 other than the formatter's runtime sources.
 
 Fine-grained per-crate Nix builds with crate2nix remain under investigation
 ([ROADMAP.md](ROADMAP.md), item 92, and [X13](specs/X13-per-crate-nix-builds.md)). Until a
-matched comparison shows an advantage over the four-layer crane build, the flake stays on
+matched comparison shows an advantage over the five-layer Crane build, the flake stays on
 crane.
 
 ## Third-party licenses
