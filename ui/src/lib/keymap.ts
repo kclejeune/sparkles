@@ -603,18 +603,26 @@ export function ariaKeyShortcuts(chord: string, mac = isMacPlatform()): string {
 
 function isVisibleDialog(el: Element, doc: Document): boolean {
   if (el.tagName === 'DIALOG' && !el.hasAttribute('open')) return false;
-  if (el.getAttribute('data-state') === 'closed') return false;
   if (el.getAttribute('aria-modal') === 'false') return false;
-  if (el.closest('[hidden], [aria-hidden="true"], [data-state="closed"]')) return false;
   const view = doc.defaultView;
-  if (view && typeof view.getComputedStyle === 'function') {
-    const style = view.getComputedStyle(el);
+  const canCompute = view && typeof view.getComputedStyle === 'function';
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
     if (
-      style.display === 'none' ||
-      style.visibility === 'hidden' ||
-      style.visibility === 'collapse'
+      cur.hasAttribute('hidden') ||
+      cur.getAttribute('aria-hidden') === 'true' ||
+      cur.getAttribute('data-state') === 'closed'
     ) {
       return false;
+    }
+    if (canCompute) {
+      const style = view.getComputedStyle(cur);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        style.visibility === 'collapse'
+      ) {
+        return false;
+      }
     }
   }
   return true;

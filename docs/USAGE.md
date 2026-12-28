@@ -5058,7 +5058,7 @@ carry the number of links they stand for.
 The breadcrumb above the picture shows the open path, such as `Overview › Researcher ›
 30 – 39`. A crumb, or `Backspace`, closes the levels below it, and the other classes
 and groups stay where they were. Pinching or the mouse wheel zooms, and dragging pans.
-**List** (`L`) shows the drawn nodes as a table with their size, class and links, which
+**List** (`Shift+O`) shows the drawn nodes as a table with their size, class and links, which
 is also how a screen reader reads the picture. With the picture focused, `Tab` moves
 through the largest nodes on screen, `Enter` opens one, the arrow keys pan, `+` and `−`
 zoom and `0` fits the picture.
@@ -5297,7 +5297,7 @@ as `?person` for `ex:Person`, and the edge that first uses it writes `?person a
 ex:Person` too. With an empty editor the pane offers **+ Node** and the five classes with
 the most instances, and the first edge writes the whole query.
 
-**+ Edge** (`E`, or **Edge from here** in a node's panel) writes a triple pattern from a
+**+ Edge** (`Shift+E`, or **Edge from here** in a node's panel) writes a triple pattern from a
 source, a predicate and a target. The predicate picker lists predicates that instances of
 the source's class use, then those whose values are instances of the target's class, each
 with its count, then the rest. It also accepts a full IRI or a prefixed name that the list
@@ -5368,7 +5368,7 @@ screen reader reads the pattern. With the canvas focused, `Tab` and `Shift+Tab` 
 through the elements in text order, the arrow keys move to the nearest element in that
 direction, `Shift` with an arrow moves the focused node by 16 pixels, `Enter` opens the
 element's panel, `Delete` removes the focused element, `O` toggles optional on an edge,
-`N`, `E` and `F` add a node, an edge from the focused node and a filter on the focused
+`N`, `Shift+E` and `F` add a node, an edge from the focused node and a filter on the focused
 variable, and `Escape` closes a form or panel, then returns to the editor. A polite live
 region announces each edit.
 

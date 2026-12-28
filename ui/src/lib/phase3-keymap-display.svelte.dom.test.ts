@@ -337,6 +337,23 @@ describe('? Keyboard Shortcuts sheet and G chord navigation', () => {
     const nonModal = document.createElement('div');
     nonModal.setAttribute('role', 'dialog');
     nonModal.setAttribute('aria-modal', 'false');
+    const displayNoneAncestor = document.createElement('div');
+    displayNoneAncestor.style.display = 'none';
+    const childInDisplayNone = document.createElement('div');
+    childInDisplayNone.setAttribute('role', 'dialog');
+    displayNoneAncestor.appendChild(childInDisplayNone);
+    const visibilityHiddenAncestor = document.createElement('div');
+    visibilityHiddenAncestor.style.visibility = 'hidden';
+    const visibilityHiddenMid = document.createElement('div');
+    const childInVisibilityHidden = document.createElement('div');
+    childInVisibilityHidden.setAttribute('role', 'dialog');
+    visibilityHiddenMid.appendChild(childInVisibilityHidden);
+    visibilityHiddenAncestor.appendChild(visibilityHiddenMid);
+    const hiddenAttrAncestor = document.createElement('div');
+    hiddenAttrAncestor.hidden = true;
+    const childInHiddenAttr = document.createElement('div');
+    childInHiddenAttr.setAttribute('role', 'dialog');
+    hiddenAttrAncestor.appendChild(childInHiddenAttr);
     document.body.append(
       closedNative,
       closedBits,
@@ -345,6 +362,9 @@ describe('? Keyboard Shortcuts sheet and G chord navigation', () => {
       visibilityHidden,
       ariaHidden,
       nonModal,
+      displayNoneAncestor,
+      visibilityHiddenAncestor,
+      hiddenAttrAncestor,
     );
     expect(hasOpenModal()).toBe(false);
 

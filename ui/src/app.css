@@ -1280,7 +1280,8 @@
       min-width: var(--target-size);
     }
     [data-slot='sheet-close'],
-    [data-slot='dialog-close'] {
+    [data-slot='dialog-close'],
+    [data-slot='dialog-content'] button {
       min-width: var(--target-size);
       min-height: var(--target-size);
     }
