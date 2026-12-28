@@ -107,6 +107,7 @@ every later extension or compatibility goal is built.
 | Spec | Summary | Status |
 |---|---|---|
 | [A01](A01-shared-entity-representation/README.md) | Versioned entity profiles, cross-domain fixtures, offline replay and managed integration over C25, C27, C26 and F22 records. | implemented |
+| [A02](A02-nimbus-binary-cache-backend/README.md) | Self-hosted `nimbus` Nix binary-cache all-Sparkles backend over `urn:nimbus:*` named graphs, graph-native closure GC and build-time SBOM correlation. | specified (post-0.1.0, Wave G) |
 | [CI](CI-commit-identity.md) | Durable dataset IDs, gap-free commit sequences, commit receipts, `/$/commits`, `sparkles log`, change digests, ETags and the change feed. | implemented (Phases 1–3) |
 | [C01](C01-observability-and-budgets.md) | Sparkles supports request IDs, access logs, readiness, derived-index health, WAL replay progress, metrics, OpenTelemetry, budgets, disconnect cancellation and container headroom. Wave G covers further diagnostics (1735) and streaming observability (467). | implemented in part |
 | [C02](C02-schema-discovery.md) | Server-computed dataset schema at `GET /$/schema/{ds}` with VoID exports, SHACL constraints, class profiles, commit diffs, drafted shapes, CLI and UI browser. | implemented |
@@ -143,6 +144,7 @@ every later extension or compatibility goal is built.
 | [C34](C34-audit-and-erasure/README.md) | Tamper-evident access and agent audit streams, personal-data erasure across history and backups, field-level encryption, PII detection and verifiable credentials. | specified |
 | [C35](C35-read-receipts/README.md) | One versioned receipt of what a read answered from, shared by the engine, the HTTP description and the web UI, with reserved members for later digests and signatures. | implemented in part (Phase 1, part of Phase 2) |
 | [C36](C36-cdc-and-external-index-sync/README.md) | Durable cursor-checkpointed CDC streams over committed RDF deltas with pluggable asynchronous sinks (webhooks, Kafka, NATS, Elasticsearch/OpenSearch, Qdrant) preserving MVCC and ACL isolation. | specified (0.2.0) |
+| [C37](C37-otel-threat-correlation-graph/README.md) | OTLP telemetry and security threat correlation graph combining batched eBPF, audit, SBOM and advisory feeds, standing F13 rules, F14 analytics and optional Tier-2 raw log drill-down. | specified (post-0.1.0, Wave G) |
 | [F01](F01-cypher.md) | Read-only openCypher subset compiled to SPARQL algebra over a property-graph view of RDF using RDF 1.2 reifiers, served at `/{ds}/cypher` and `sparkles cypher`. | implemented in part (Phase 1) |
 | [F03](F03-full-text-search/README.md) | BM25 full-text search over literals with Tantivy via Jena's `text:query`, supporting Lucene query syntax, highlighting and per-language stemming. | implemented in part (Phases 1–2, most of Phase 3) |
 | [F04](F04-vector-search.md) | `spk:vector` literals, similarity functions, `spk:vectorSearch`, per-predicate HNSW vector indexes and hybrid ranking with full-text search. | implemented in part (Phases 1, 1b, 2, most of Phase 3) |

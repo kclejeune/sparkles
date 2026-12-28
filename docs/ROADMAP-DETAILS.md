@@ -122,7 +122,7 @@ remain intact for post-merge re-baseline in Wave G.
 Waves D through F organize the core v1 work into **29 workstreams**
 (`D2`–`D4`, `D6`–`D11`, `E1`–`E12`, `F1`, `F2` and `F4`–`F9`) across **9 parallel execution batches**,
 paired with the [pre-0.1.0 expanded release queue](#pre-010-expanded-release-queue). Wave G holds
-**281 evidence-gated post-release items** and the remaining deferred tail phases of
+**283 evidence-gated post-release items** and the remaining deferred tail phases of
 narrowed v1 umbrellas so that multi-quarter rewrites and speculative breadth do
 not block the initial release. The existing correctness, conformance,
 performance and resource gates apply throughout.
@@ -310,12 +310,12 @@ ordered-family stream and F30 failover work.
 
 ### Wave G. Evidence-gated breadth and distributed operation
 
-Wave G retains **281 deferred post-release items** and the remaining deferred
+Wave G retains **283 deferred post-release items** and the remaining deferred
 tail phases of the narrowed v1 umbrellas. Work moves from Wave G into an
 active release only when post-v1 workloads demonstrate concrete demand and the
 prerequisites in each spec or in [extension decisions](specs/EXTENSION-DECISIONS.md) are met.
 
-#### Deferred post-release clusters (280 items)
+#### Deferred post-release clusters (282 items)
 
 | Cluster | Deferred items | Scope and adoption gate |
 |---|---:|---|
@@ -330,6 +330,7 @@ prerequisites in each spec or in [extension decisions](specs/EXTENSION-DECISIONS
 | **AI, multimodal, local models, catalog metadata and extra evaluations** | 15 | `6`, `15`, `26`, `41`, `42`, `100`, `260`, `261`, `264`, `344`, `407`, `526`, `536`, `914`, `1052`. Multimodal PNG/WAV ingestion (`15`), local GPU/ONNX/GGUF runtimes and Candle pooling (`26`, `1052`), GraphRAG configuration selection on the remaining surfaces (`100`), ChatGPT-plan model access (`344`), Croissant catalog export (`526`), provider model/billing catalog (`536`), paid multi-model and GraphRAG eval sweeps (`6`, `260`, `261`, `264`), software-inventory corpus review (`407`), cold CLI schema cache (`914`), and MCP/U04 telemetry coupling (`42`). |
 | **Bindings, protocol, linter and path extensions** | 23 | `32`, `36`, `37`, `55`, `69`, `79`, `80`, `444`, `445`, `491`–`493`, `900`, `1163`, `1182`, `1199`, `1345`, `1377`, `1457`, `1471`, `1736`, `1805`, `1806`. X10 reusable plans across bindings (`32`), first-call Python load overhead (`445`), C23 batched updates and triggers (`36`, `900`), GraphQL Phase 2 backend (`37`), gated replays and restricted MCP merges (`1377`, `1457`), assertion-aware check (`1163`), offline backup licence gates (`1471`), Nushell completions (`55`), ARQ extras (`69`), linter reach (`444`), settings changes made outside the server routes (`1805`), Node and JVM history status parity (`1806`) and F07 path micro-variants (`79`, `80`, `491`–`493`, `1736`). |
 | **Deferred comparators, extra demos and CI/build optimizations** | 26 | `290`, `399`, `405`, `500`, `564`, `567`–`569`, `575`–`577`, `601`, `656`, `677`, `762`, `774`, `791`, `792`, `794`–`796`, `1060`, `1078`, `1082`, `1083`, `1243`. External comparator harnesses (Nemo incremental, Konclude realization, Ontop QL, GraphDB/Stardog RL, OWL API justifications, hybrid-core placement), Demos 2.2, 2.3, 2.5, 2.6 and 2.7, remote-CI hardening tail (`762`), and build/CI optimizations revisited if CI becomes a proven bottleneck. |
+| **Security telemetry and Nix binary-cache applications** | 2 | `1825`, `1826`. Post-`0.1.0` OTLP, eBPF, audit and SBOM threat correlation graph with two-tier log retention (`1825`, [C37](specs/C37-otel-threat-correlation-graph/README.md)) and the self-hosted `nimbus` Nix binary-cache all-Sparkles backend with build-time SBOM integration (`1826`, [A02](specs/A02-nimbus-binary-cache-backend/README.md)). Neither blocks `0.1.0`. |
 
 #### Deferred tail phases of narrowed v1 umbrellas
 
@@ -1091,6 +1092,8 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | 1788 | **Wider static query satisfiability.** `check_query` knows only the disjointness that `owl:disjointWith` states between named classes, and `sparkles lint --ontology` reads neither RDF/XML nor property disjointness, restrictions and imports. Read every form of class disjointness in `check_query`, combine the constants of `FILTER` and `VALUES` with the patterns, and take an ontology in the HTTP lint endpoint, the language server and the bindings. Acceptance covers each form with a query that data consistent with the ontology cannot match. | [X04](specs/X04-linter.md#35-patterns-without-a-match), [C17](specs/C17-agent-memory.md) | M | Low |
 | 1239 | **Exact admission for further planner storage.** Under a checked source, some plan storage is admitted with a conservative allowance instead of its exact size, so a checked plan can be refused while its real use is still within the source's allowance. The item admits that storage at its exact size and keeps the existing refusal tests passing. | [C31](specs/C31-checks-and-protected-merges/SPEC.md#candidate-phases) | S | Low |
 | 460 | **Git sync and remotes.** This parent indexes two-way server remotes over RDF Patch after 66 and 74. The F25 Outcome records the shipped serialization, export and ref import modes. | [F25](specs/F25-git-sync-and-remotes/README.md) | M–L | Medium |
+| 1825 | **OpenTelemetry, eBPF, audit and SBOM threat correlation graph (post-0.1.0, Wave G).** Deliver an OTLP HTTP/gRPC collector (`/v1/traces`, `/v1/logs`, `/v1/metrics`) and two-tier ingestion pipeline sustaining 5,000 to 10,000 distilled events per second in 1 to 5 s group-committed batches (100% security, audit and eBPF events, 100% tail-sampled `WARN`/`ERROR`/anomalous traces, 1 to 5% head-sampled normal traces and topology edges, Tantivy full-text search on high-signal logs, and optional Tier-2 VictoriaLogs/Quickwit raw log drill-down), CycloneDX/SPDX/OSV/NVD/KEV/CrowdSec/GitHub connectors with RDF 1.2 provenance, F13 standing detection rules, F14 attack-path and blast-radius analytics, and a Threat Dashboard UI with F06 temporal forensic replay. Does not block `v0.1.0-rc.1`. | [C37](specs/C37-otel-threat-correlation-graph/README.md) | XL | High |
+| 1826 | **Self-hosted Nix binary cache (`nimbus`) all-Sparkles backend and build-time SBOM integration (post-0.1.0, Wave G).** Deliver a unified all-Sparkles storage backend for self-hosted `nimbus` deployments (`urn:nimbus:auth`, `urn:nimbus:store` and `urn:nimbus:cache:<name>` named graphs with SHACL constraints, zero SQLite split, retaining D1 for Cloudflare Workers and R2/S3 for chunk blobs), an HTTP and embedded `sparkles-ffi`/`sparkles-node` adapter for sub-millisecond `get-missing-paths` and `narinfo` serving, graph-native `references*` closure GC, reverse-dependency and byte-accounting queries, unified proxy resolution and a Phase 4 build-time SBOM bridge into [C37](specs/C37-otel-threat-correlation-graph/README.md). Does not block `v0.1.0-rc.1`. | [A02](specs/A02-nimbus-binary-cache-backend/README.md) | L | High |
 
 ## Tier 4: worth doing, not urgent
 

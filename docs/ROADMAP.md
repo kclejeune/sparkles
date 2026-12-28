@@ -149,6 +149,13 @@ and outlier tuning, desktop and heavy UI expansion, multimodal and local model
 runtimes, additional query languages, extra comparators and demos, and
 post-merge optimization backlogs, alongside the remaining deferred tail phases
 of narrowed v1 umbrellas.
+
+Post-0.1.0 application and security platforms in Wave G also include the
+OpenTelemetry, eBPF, audit and SBOM threat correlation graph (`1825`,
+[C37](specs/C37-otel-threat-correlation-graph/README.md)) and the self-hosted
+`nimbus` Nix binary-cache all-Sparkles backend with build-time SBOM integration
+(`1826`, [A02](specs/A02-nimbus-binary-cache-backend/README.md)). Neither item
+blocks `0.1.0`.
 [Wave G deferred scope](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 
 ## Engineering reference

@@ -470,6 +470,14 @@ Read the [design provenance](C35-read-receipts/SPEC.md#provenance).
 
 Read the [design provenance](C36-cdc-and-external-index-sync/SPEC.md#provenance).
 
+## OpenTelemetry, eBPF, audit and SBOM threat correlation graph
+
+Read the [design provenance](C37-otel-threat-correlation-graph/SPEC.md#provenance).
+
+## Self-hosted Nix binary cache (`nimbus`) all-Sparkles backend
+
+Read the [design provenance](A02-nimbus-binary-cache-backend/SPEC.md#provenance).
+
 ## Extension decision records
 
 Read the [provenance note](EXTENSION-DECISIONS.md#provenance).
