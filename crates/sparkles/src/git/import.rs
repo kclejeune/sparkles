@@ -2668,6 +2668,8 @@ mod tests {
     use oxrdf::{BlankNode, Literal, NamedNode};
     use std::sync::atomic::AtomicBool;
 
+    const EMPTY_GIT_SYNC_CONFIG: &str = r#"{"formatVersion":1,"remotes":{}}"#;
+
     fn run_git(dir: &Path, args: &[&str]) -> GitResult<String> {
         GitRepo::open(dir, DEFAULT_GIT_TIMEOUT)?.run_text(args)
     }
@@ -3822,7 +3824,11 @@ mod tests {
         let git = ground("http://example.org/git", "http://example.org/1");
         let (_s, src) = open_temp_dataset();
         insert_all(&src, std::slice::from_ref(&local));
-        fs::write(src.store().root().unwrap().join("git-sync.json"), "{}").unwrap();
+        fs::write(
+            src.store().root().unwrap().join("git-sync.json"),
+            EMPTY_GIT_SYNC_CONFIG,
+        )
+        .unwrap();
         let (_r, upstream, repo) = exported_repo(std::slice::from_ref(&git));
         let out = tempfile::tempdir().unwrap();
         let clone_dir = out.path().join("clone");
@@ -5047,7 +5053,11 @@ mod tests {
             !genesis(&src),
             "the source's first commit is still readable"
         );
-        fs::write(src.store().root().unwrap().join("git-sync.json"), "{}").unwrap();
+        fs::write(
+            src.store().root().unwrap().join("git-sync.json"),
+            EMPTY_GIT_SYNC_CONFIG,
+        )
+        .unwrap();
         let capture = src.store().backup_capture("r4").unwrap();
         let out = tempfile::tempdir().unwrap();
         let restored_dir = out.path().join("restored");
@@ -5066,6 +5076,10 @@ mod tests {
             ..ff_opts()
         };
         assert!(!restored_dir.join("git-sync.json").exists());
+        assert_eq!(
+            fs::read_to_string(restored_dir.join("restore-paused/git-sync.json")).unwrap(),
+            EMPTY_GIT_SYNC_CONFIG
+        );
         let report = restored.import_git_ref(repo.path(), &opts).unwrap();
         assert!(report.branch_created);
         let imported = quad_set(&restored.branch("git/origin/main").unwrap());

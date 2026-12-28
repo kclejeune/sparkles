@@ -386,7 +386,7 @@ async fn dataset_config_is_member_scoped_and_restored_before_publication() {
             }
             "query-reasoning.json" => r#"{"queryReasoningFormat":2,"default":"auto"}"#,
             "ingest.json" => r#"{"format":1,"keepText":false}"#,
-            "git-sync.json" => r#"{"formatVersion":1,"remotes":{}}"#,
+            "git-sync.json" => r#"{"formatVersion":1}"#, // Omitted remotes default to an empty map.
             _ => r#"{"format":1}"#,
         };
         fs::write(source.join(name), value).unwrap();
@@ -826,6 +826,7 @@ async fn git_sync_bounds_and_explicit_version_apply_to_capture_and_restore() {
     let manifest = repo.manifest("git").await.unwrap();
     padded.push(b' ');
     for bytes in [
+        b"{}".to_vec(),
         br#"{"remotes":{}}"#.to_vec(),
         br#"{"formatVersion":null}"#.to_vec(),
         br#"{"formatVersion":"1"}"#.to_vec(),
