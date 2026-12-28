@@ -93,7 +93,7 @@ ops:ApprovalGatedShape a sh:NodeShape ;
 
 When evaluated against `ops-catalog.trig`, `ops:ServiceShape` fails with one `MinCountConstraintComponent` violation on `ops:refund-worker` for the missing runbook path.
 
-When evaluated against the entailed graph from Chapter 5, `ops:ApprovalGatedShape` also catches all four inferred approval-gated service IRIs (three distinct services under `owl:sameAs`) until each records an `ops:approverGroup`.
+When evaluated against the entailed graph from Chapter 5, `ops:ApprovalGatedShape` also catches all four inferred approval-gated service IRIs (three equivalence classes under the known `owl:sameAs` relationships) until each records an `ops:approverGroup`.
 
 ### SHACL Compact Syntax
 

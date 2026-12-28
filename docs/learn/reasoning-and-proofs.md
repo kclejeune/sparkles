@@ -148,7 +148,7 @@ flowchart TD
 
 Once those rules close over the dataset, a single triple pattern returns four IRIs (`ops:billing-api`, `ops:checkout`, `ops:payments-gateway`, and `ops:refund-worker`).
 
-Those four IRIs represent three distinct services because `owl:sameAs` equates the payments gateway with the billing API:
+Those four IRIs form three equivalence classes under the known `owl:sameAs` relationships (without additional inequality axioms, OWL leaves further identities open):
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -230,7 +230,7 @@ If core OWL 2 DL decision problems (consistency, satisfiability, and subsumption
 
 Worst-case complexity measures adversarial inputs. Real engineering and biomedical ontologies are overwhelmingly Horn-shaped (intersections, existentials, and hierarchies) with sparse islands of disjunction or counting. Modern reasoners exploit that structure through seven algorithmic techniques:
 
-- **Tiered and hybrid classification (Konclude, Sparkles):** select the lowest consequence-based tier the axioms require, using polynomial-time OWL 2 EL saturation when possible and Horn-SHIQ saturation (`ExpTime`-complete in worst-case combined complexity, yet free of disjunctive branching) to classify Horn axioms before invoking bounded disjunctive DL rules or tableaux search on non-Horn axioms.
+- **Tiered and hybrid classification (Konclude, Sparkles):** pair fast consequence-based saturation with fallback DL reasoning so Horn-shaped axioms finish without disjunctive branching. Konclude couples adapted saturation with tableau reasoning, while Sparkles selects the lowest consequence-based tier the axioms require (polynomial-time OWL 2 EL saturation, then Horn-SHIQ saturation, before invoking bounded disjunctive DL rules on non-Horn axioms).
 - **General Concept Inclusion (GCI) absorption:** rewrite general axioms (*C* ⊑ *D*) into definitions attached directly to named classes whenever possible. Without absorption, every GCI acts as a global disjunction (¬*C* ⊔ *D*) that forces a tableaux reasoner to branch on every single node in the model.
 - **Hypertableaux and anywhere blocking (HermiT, Konclude):** hypertableaux replace blind binary disjunction splitting with hyperresolution rules that prune redundant branches, while anywhere blocking stops existential node expansion as soon as an identical label pattern appears anywhere in the candidate model.
 - **Locality-based module extraction:** before running expensive checks for a target class or query, extract the minimal syntactic locality module of axioms that preserves every OWL 2 DL entailment over that signature, discarding unrelated parts of a huge ontology.
