@@ -170,9 +170,12 @@ flowchart TD
     q1{"Same upper-ontology<br/>category?"} -->|"No"| r1["Domain predicate or<br/>skos:relatedMatch"]
     q1 -->|"Yes"| q2{"Vetted for<br/>logical reasoning?"}
     q2 -->|"No"| r2["SSSOM record +<br/>skos:closeMatch"]
-    q2 -->|"Yes"| q3{"Co-extensive in<br/>every model?"}
-    q3 -->|"No"| r3["One-way rdfs:subClassOf<br/>bridge + classify"]
-    q3 -->|"Yes"| r4["owl:equivalentClass /<br/>owl:sameAs + strict gate"]
+    q2 -->|"Yes"| q3{"Exact identity or<br/>co-extensive classes?"}
+    q3 -->|"Yes (classes)"| r4["owl:equivalentClass<br/>+ strict gate"]
+    q3 -->|"Yes (individuals)"| r5["owl:sameAs<br/>+ strict gate"]
+    q3 -->|"No"| q4{"One class subsumes<br/>the other (A ⊑ B)?"}
+    q4 -->|"Yes"| r3["One-way rdfs:subClassOf<br/>bridge + classify"]
+    q4 -->|"No (overlap only)"| r6["SSSOM + skos:closeMatch<br/>(non-entailing)"]
 ```
 
 ### Soft mappings with SSSOM and SKOS

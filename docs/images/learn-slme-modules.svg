@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 446" width="680" height="446" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 494" width="680" height="494" role="img" aria-labelledby="title desc">
   <title id="title">SLME locality module extraction comparison against an unsound 1-hop slice</title>
-  <desc id="desc">Three-panel comparison over the same six-class ontology hierarchy with seed signature M and X where M is a subclass of P and P is a subclass of X. Panel 1 shows the BOT bottom-locality module keeping the upward cone (M, P, X, Top). Panel 2 shows the TOP top-locality module keeping the downward cone (Sub2, Sub, M, P, X). Panel 3 shows the STAR fixed-point module keeping the compact core (M subclass of P and P subclass of X) inside BOT intersect TOP, contrasted with a dashed red 1-hop neighborhood around M that drops P subclass of X and breaks entailment of M subclass of X.</desc>
+  <desc id="desc">Three-panel comparison over the same six-class ontology chain Sub subclass of M subclass of P subclass of Q subclass of X subclass of Top with identical seed signature Sigma = {M, X}. Panel 1 shows the BOT bottom-locality module keeping the 4 upward axioms (M to P to Q to X to Top) and dropping Sub subclass of M. Panel 2 shows the TOP top-locality module keeping the 4 downward axioms (Sub to M to P to Q to X) and dropping X subclass of Top. Panel 3 shows the STAR fixed-point module keeping the 3-axiom core (M to P, P to Q, Q to X) inside BOT intersect TOP, contrasted with the dashed red 1-hop neighborhood around the exact same seed Sigma = {M, X}, which keeps 4 axioms across two disconnected islands ({Sub, M, P} and {Q, X, Top}) yet drops P subclass of Q and breaks entailment of M subclass of X.</desc>
   <style>
     :root {
       --sp-card: #ffffff;
@@ -43,152 +43,154 @@
   </style>
 
   <!-- Outer frame -->
-  <rect x="6" y="6" width="668" height="434" rx="14" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <rect x="6" y="6" width="668" height="482" rx="14" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
 
-  <!-- Header -->
-  <text x="22" y="34" fill="var(--sp-fg)" font-size="15.5" font-weight="700">SLME Locality Modules vs. Unsound 1-Hop Slice</text>
-  <text x="658" y="34" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">Seed Σ = {M, X} · entails M ⊑ X</text>
+  <!-- Stacked header for generous fallback-font clearance -->
+  <text x="22" y="32" fill="var(--sp-fg)" font-size="15" font-weight="700">SLME Locality Modules vs. Unsound 1-Hop Slice</text>
+  <text x="22" y="51" fill="var(--sp-muted-fg)" font-size="12" class="mono">Seed Σ = {M, X} · Sub ⊑ M ⊑ P ⊑ Q ⊑ X ⊑ Top · entails M ⊑ X</text>
 
   <!-- ================= PANEL 1: BOT (x=20..224) ================= -->
-  <rect x="20" y="52" width="204" height="320" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="32" y="74" fill="var(--sp-info)" font-size="13.5" font-weight="700">1. BOT (⊥-locality)</text>
-  <text x="32" y="92" fill="var(--sp-muted-fg)" font-size="12">Upward cone from Σ</text>
+  <rect x="20" y="68" width="204" height="354" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="32" y="90" fill="var(--sp-info)" font-size="13.5" font-weight="700">1. BOT (⊥-locality)</text>
+  <text x="32" y="108" fill="var(--sp-muted-fg)" font-size="12">Upward cone from Σ</text>
 
-  <!-- BOT kept region -->
-  <path d="M 38 110 H 206 V 206 H 112 V 270 H 38 Z" fill="var(--sp-info-wash)" stroke="var(--sp-info)" stroke-width="1.3" />
+  <!-- BOT kept region: M, P, Q, X, Top -->
+  <path d="M 42 166 H 134 V 122 H 204 V 210 H 106 V 316 H 42 Z" fill="var(--sp-info-wash)" stroke="var(--sp-info)" stroke-width="1.3" />
 
   <!-- Edges (Panel 1) -->
-  <!-- Dimmed: Sub2 -> Sub, Sub -> M -->
-  <line x1="142" y1="306" x2="96" y2="306" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
-  <line x1="74" y1="292" x2="74" y2="262" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
-  <!-- Active: M -> P, P -> X, P -> Top, X -> Top -->
-  <line x1="74" y1="234" x2="74" y2="198" stroke="var(--sp-info)" stroke-width="2" />
-  <polygon points="70,202 74,194 78,202" fill="var(--sp-info)" />
-  <line x1="94" y1="180" x2="144" y2="180" stroke="var(--sp-info)" stroke-width="2" />
-  <polygon points="140,176 148,180 140,184" fill="var(--sp-info)" />
-  <line x1="86" y1="166" x2="112" y2="138" stroke="var(--sp-info)" stroke-width="2" />
-  <polygon points="107,138 115,135 113,143" fill="var(--sp-info)" />
-  <line x1="158" y1="166" x2="132" y2="138" stroke="var(--sp-info)" stroke-width="2" />
-  <polygon points="131,143 129,135 137,138" fill="var(--sp-info)" />
+  <!-- Dimmed: Sub -> M -->
+  <line x1="74" y1="338" x2="74" y2="312" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
+  <!-- Active: M -> P, P -> Q, Q -> X, X -> Top -->
+  <line x1="74" y1="284" x2="74" y2="258" stroke="var(--sp-info)" stroke-width="2" />
+  <polygon points="70,262 74,254 78,262" fill="var(--sp-info)" />
+  <line x1="74" y1="230" x2="74" y2="204" stroke="var(--sp-info)" stroke-width="2" />
+  <polygon points="70,208 74,200 78,208" fill="var(--sp-info)" />
+  <line x1="94" y1="188" x2="144" y2="188" stroke="var(--sp-info)" stroke-width="2" />
+  <polygon points="140,184 148,188 140,192" fill="var(--sp-info)" />
+  <line x1="168" y1="176" x2="168" y2="154" stroke="var(--sp-info)" stroke-width="2" />
+  <polygon points="164,158 168,150 172,158" fill="var(--sp-info)" />
 
   <!-- Nodes (Panel 1) -->
-  <rect x="98" y="114" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.4" />
-  <text x="122" y="130" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">Top</text>
+  <rect x="144" y="126" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.4" />
+  <text x="168" y="142" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">Top</text>
 
-  <rect x="54" y="168" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.4" />
-  <text x="74" y="184" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">P</text>
+  <rect x="54" y="176" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.4" />
+  <text x="74" y="192" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">Q</text>
 
-  <rect x="148" y="168" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <text x="168" y="184" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">X</text>
+  <rect x="148" y="176" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <text x="168" y="192" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">X</text>
 
-  <rect x="54" y="234" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <text x="74" y="250" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">M</text>
+  <rect x="54" y="230" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.4" />
+  <text x="74" y="246" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">P</text>
 
-  <rect x="52" y="294" width="44" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
-  <text x="74" y="310" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Sub</text>
+  <rect x="54" y="284" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <text x="74" y="300" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">M</text>
 
-  <rect x="142" y="294" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
-  <text x="166" y="310" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Sub2</text>
+  <rect x="52" y="338" width="44" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
+  <text x="74" y="354" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Sub</text>
 
-  <text x="122" y="346" text-anchor="middle" fill="var(--sp-info)" font-size="12" font-weight="600">4 axioms kept</text>
-  <text x="122" y="362" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Drops Sub, Sub2</text>
+  <text x="122" y="390" text-anchor="middle" fill="var(--sp-info)" font-size="12" font-weight="600">4 axioms kept</text>
+  <text x="122" y="407" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Drops Sub ⊑ M</text>
 
   <!-- ================= PANEL 2: TOP (x=238..442) ================= -->
-  <rect x="238" y="52" width="204" height="320" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="250" y="74" fill="var(--sp-ok)" font-size="13.5" font-weight="700">2. TOP (⊤-locality)</text>
-  <text x="250" y="92" fill="var(--sp-muted-fg)" font-size="12">Downward cone under Σ</text>
+  <rect x="238" y="68" width="204" height="354" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="250" y="90" fill="var(--sp-ok)" font-size="13.5" font-weight="700">2. TOP (⊤-locality)</text>
+  <text x="250" y="108" fill="var(--sp-muted-fg)" font-size="12">Downward cone under Σ</text>
 
-  <!-- TOP kept region -->
-  <path d="M 256 158 H 424 V 206 H 334 V 284 H 424 V 326 H 256 Z" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.3" />
+  <!-- TOP kept region: Sub, M, P, Q, X -->
+  <path d="M 260 166 H 422 V 210 H 324 V 370 H 260 Z" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.3" />
 
   <!-- Edges (Panel 2) -->
-  <!-- Dimmed: P -> Top, X -> Top -->
-  <line x1="304" y1="166" x2="330" y2="138" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
-  <line x1="376" y1="166" x2="350" y2="138" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
-  <!-- Active: Sub2 -> Sub, Sub -> M, M -> P, P -> X -->
-  <line x1="360" y1="306" x2="318" y2="306" stroke="var(--sp-ok)" stroke-width="2" />
-  <polygon points="322,302 314,306 322,310" fill="var(--sp-ok)" />
-  <line x1="292" y1="294" x2="292" y2="262" stroke="var(--sp-ok)" stroke-width="2" />
-  <polygon points="288,266 292,258 296,266" fill="var(--sp-ok)" />
-  <line x1="292" y1="234" x2="292" y2="198" stroke="var(--sp-ok)" stroke-width="2" />
-  <polygon points="288,202 292,194 296,202" fill="var(--sp-ok)" />
-  <line x1="312" y1="180" x2="362" y2="180" stroke="var(--sp-ok)" stroke-width="2" />
-  <polygon points="358,176 366,180 358,184" fill="var(--sp-ok)" />
+  <!-- Dimmed: X -> Top -->
+  <line x1="386" y1="176" x2="386" y2="154" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
+  <!-- Active: Sub -> M, M -> P, P -> Q, Q -> X -->
+  <line x1="292" y1="338" x2="292" y2="312" stroke="var(--sp-ok)" stroke-width="2" />
+  <polygon points="288,316 292,308 296,316" fill="var(--sp-ok)" />
+  <line x1="292" y1="284" x2="292" y2="258" stroke="var(--sp-ok)" stroke-width="2" />
+  <polygon points="288,262 292,254 296,262" fill="var(--sp-ok)" />
+  <line x1="292" y1="230" x2="292" y2="204" stroke="var(--sp-ok)" stroke-width="2" />
+  <polygon points="288,208 292,200 296,208" fill="var(--sp-ok)" />
+  <line x1="312" y1="188" x2="362" y2="188" stroke="var(--sp-ok)" stroke-width="2" />
+  <polygon points="358,184 366,188 358,192" fill="var(--sp-ok)" />
 
   <!-- Nodes (Panel 2) -->
-  <rect x="316" y="114" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
-  <text x="340" y="130" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Top</text>
+  <rect x="362" y="126" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
+  <text x="386" y="142" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Top</text>
 
-  <rect x="272" y="168" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.4" />
-  <text x="292" y="184" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">P</text>
+  <rect x="272" y="176" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.4" />
+  <text x="292" y="192" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">Q</text>
 
-  <rect x="366" y="168" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <text x="386" y="184" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">X</text>
+  <rect x="366" y="176" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <text x="386" y="192" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">X</text>
 
-  <rect x="272" y="234" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <text x="292" y="250" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">M</text>
+  <rect x="272" y="230" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.4" />
+  <text x="292" y="246" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">P</text>
 
-  <rect x="270" y="294" width="44" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.4" />
-  <text x="292" y="310" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">Sub</text>
+  <rect x="272" y="284" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <text x="292" y="300" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">M</text>
 
-  <rect x="360" y="294" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.4" />
-  <text x="384" y="310" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">Sub2</text>
+  <rect x="270" y="338" width="44" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.4" />
+  <text x="292" y="354" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">Sub</text>
 
-  <text x="340" y="346" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="600">4 axioms kept</text>
-  <text x="340" y="362" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Drops Top axioms</text>
+  <text x="340" y="390" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="600">4 axioms kept</text>
+  <text x="340" y="407" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Drops X ⊑ Top</text>
 
-  <!-- ================= PANEL 3: STAR vs 1-hop (x=456..660) ================= -->
-  <rect x="456" y="52" width="204" height="320" rx="10" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.4" />
-  <text x="468" y="74" fill="var(--sp-brand)" font-size="13.5" font-weight="700">3. STAR vs. 1-hop</text>
-  <text x="468" y="92" fill="var(--sp-muted-fg)" font-size="12">⊤⊥* core in BOT ∩ TOP</text>
+  <!-- ================= PANEL 3: STAR vs 1-hop(Σ) (x=456..660) ================= -->
+  <rect x="456" y="68" width="204" height="354" rx="10" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.4" />
+  <text x="468" y="90" fill="var(--sp-brand)" font-size="13.5" font-weight="700">3. STAR vs. 1-hop(Σ)</text>
+  <text x="468" y="108" fill="var(--sp-muted-fg)" font-size="12">⊤⊥* core in BOT ∩ TOP</text>
 
-  <!-- STAR kept region -->
-  <path d="M 476 158 H 642 V 206 H 550 V 268 H 476 Z" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <!-- STAR kept region: M, P, Q, X -->
+  <path d="M 478 166 H 640 V 210 H 542 V 316 H 478 Z" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.6" />
 
-  <!-- Unsound 1-hop box around M (includes P, M, Sub; misses P -> X!) -->
-  <rect x="470" y="162" width="76" height="162" rx="8" fill="none" stroke="var(--sp-danger)" stroke-width="1.6" stroke-dasharray="5 3" />
+  <!-- Unsound 1-hop(Σ) around identical seed Σ = {M, X}: two disconnected islands! -->
+  <!-- Island 1: 1-hop around M ({P, M, Sub}) -->
+  <rect x="470" y="222" width="80" height="148" rx="8" fill="none" stroke="var(--sp-danger)" stroke-width="1.6" stroke-dasharray="5 3" />
+  <!-- Island 2: 1-hop around X ({Q, X, Top}) -->
+  <path d="M 470 170 H 566 V 120 H 648 V 208 H 470 Z" fill="none" stroke="var(--sp-danger)" stroke-width="1.6" stroke-dasharray="5 3" />
 
   <!-- Edges (Panel 3) -->
-  <line x1="522" y1="166" x2="548" y2="138" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
-  <line x1="594" y1="166" x2="568" y2="138" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
-  <line x1="510" y1="294" x2="510" y2="262" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
-  <line x1="578" y1="306" x2="536" y2="306" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
-  <!-- Active STAR edges: M -> P, P -> X -->
-  <line x1="510" y1="234" x2="510" y2="198" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <polygon points="506,202 510,194 514,202" fill="var(--sp-brand)" />
-  <line x1="530" y1="180" x2="580" y2="180" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <polygon points="576,176 584,180 576,184" fill="var(--sp-brand)" />
+  <!-- Dimmed (excluded by STAR, included in 1-hop): Sub -> M, X -> Top -->
+  <line x1="510" y1="338" x2="510" y2="312" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
+  <line x1="604" y1="176" x2="604" y2="154" stroke="var(--sp-border-strong)" stroke-width="1.4" stroke-dasharray="4 3" />
+  <!-- Active STAR edges: M -> P, P -> Q (missed by 1-hop!), Q -> X -->
+  <line x1="510" y1="284" x2="510" y2="258" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <polygon points="506,262 510,254 514,262" fill="var(--sp-brand)" />
+  <line x1="510" y1="230" x2="510" y2="204" stroke="var(--sp-brand)" stroke-width="2.4" />
+  <polygon points="506,208 510,200 514,208" fill="var(--sp-brand)" />
+  <line x1="530" y1="188" x2="580" y2="188" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <polygon points="576,184 584,188 576,192" fill="var(--sp-brand)" />
 
   <!-- Nodes (Panel 3) -->
-  <rect x="534" y="114" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
-  <text x="558" y="130" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Top</text>
+  <rect x="580" y="126" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
+  <text x="604" y="142" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Top</text>
 
-  <rect x="490" y="168" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <text x="510" y="184" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">P</text>
+  <rect x="490" y="176" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <text x="510" y="192" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">Q</text>
 
-  <rect x="584" y="168" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <text x="604" y="184" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">X</text>
+  <rect x="584" y="176" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <text x="604" y="192" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">X</text>
 
-  <rect x="490" y="234" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <text x="510" y="250" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">M</text>
+  <rect x="490" y="230" width="40" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <text x="510" y="246" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600" class="mono">P</text>
 
-  <rect x="488" y="294" width="44" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
-  <text x="510" y="310" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Sub</text>
+  <rect x="490" y="284" width="40" height="24" rx="6" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <text x="510" y="300" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">M</text>
 
-  <rect x="578" y="294" width="48" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
-  <text x="602" y="310" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Sub2</text>
+  <rect x="488" y="338" width="44" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" stroke-dasharray="3 2" />
+  <text x="510" y="354" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Sub</text>
 
-  <!-- Unsound 1-hop warning badge -->
-  <rect x="554" y="218" width="98" height="58" rx="6" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.2" />
-  <text x="603" y="236" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700">✗ 1-hop(M)</text>
-  <text x="603" y="252" text-anchor="middle" fill="var(--sp-danger)" font-size="12">drops P ⊑ X</text>
-  <text x="603" y="268" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">(unsound)</text>
+  <!-- Unsound 1-hop(Σ) warning badge -->
+  <rect x="554" y="236" width="100" height="72" rx="6" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.2" />
+  <text x="604" y="256" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700">✗ 1-hop(Σ)</text>
+  <text x="604" y="274" text-anchor="middle" fill="var(--sp-danger)" font-size="12">drops P ⊑ Q</text>
+  <text x="604" y="292" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="11.5">breaks M ⊑ X</text>
 
-  <text x="558" y="346" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="700">2 axioms (STAR)</text>
-  <text x="558" y="362" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Preserves M ⊑ X</text>
+  <text x="558" y="390" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="700">3 axioms (STAR)</text>
+  <text x="558" y="407" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Preserves M ⊑ X</text>
 
   <!-- Global footer note (explicitly avoids claiming global minimality) -->
-  <rect x="20" y="384" width="640" height="44" rx="8" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="340" y="402" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600">Bold ring = seed Σ  ·  STAR ⊆ BOT ∩ TOP preserves every Σ-entailment</text>
-  <text x="340" y="420" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">STAR is a compact syntactic fixed point (not always globally minimal).</text>
+  <rect x="20" y="432" width="640" height="44" rx="8" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="340" y="450" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="600">Bold ring = seed Σ = {M, X}  ·  STAR ⊆ BOT ∩ TOP preserves every Σ-entailment</text>
+  <text x="340" y="468" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">1-hop(Σ) keeps 4 axioms yet drops P ⊑ Q; STAR is compact (not always globally minimal).</text>
 </svg>

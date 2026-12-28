@@ -192,8 +192,8 @@ Dataset clauses shape what the query sees before `WHERE` runs: `FROM <iri>` merg
 
 ```mermaid
 flowchart TD
-    dg["Stored default graph<br/>(catalog)"] -->|"FROM merges"| adg["Active Default Graph"]
-    tf["Named graph:<br/>ops:telemetry-feed"] -->|"FROM merges"| adg
+    dg["Stored default graph<br/>(catalog)"] -->|"FROM &lt;urn:x-arq:DefaultGraph&gt;<br/>(merges)"| adg["Active Default Graph"]
+    tf["Named graph:<br/>ops:telemetry-feed"] -->|"FROM ops:telemetry-feed<br/>(merges)"| adg
     tf -->|"FROM NAMED"| slots["Named Graph Slots"]
     ar["Named graph:<br/>ops:archive"] -->|"FROM NAMED"| slots
     adg --> bgp["Plain BGP<br/>{ ?s ?p ?o }"]

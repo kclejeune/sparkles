@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 460" width="680" height="460" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 484" width="680" height="484" role="img" aria-labelledby="title desc">
   <title id="title">OWL 2 expressivity and computational complexity lattice</title>
   <desc id="desc">Two-dimensional expressivity lattice starting at RDFS Core (PTIME data) at the bottom, branching upward into three parallel, incomparable tractable OWL 2 profiles: OWL 2 QL (AC0 data, query rewriting), OWL 2 RL (PTIME data, Datalog rules), and OWL 2 EL (PTIME combined, TBox classification). All three converge into OWL 2 DL (SROIQ(D), N2ExpTime combined for core tasks), below a dashed decidability ceiling separating undecidable OWL 2 Full.</desc>
   <style>
@@ -9,6 +9,7 @@
       --sp-muted-fg: #595959;
       --sp-border: #e2e2e2;
       --sp-border-strong: #c4c4c4;
+      --sp-connector: #6e6e6e;
       --sp-brand: #985c00;
       --sp-brand-wash: #fdf6ea;
       --sp-ok: #146c43;
@@ -28,6 +29,7 @@
         --sp-muted-fg: #a8a8a8;
         --sp-border: #2b2b2b;
         --sp-border-strong: #474747;
+        --sp-connector: #8a8a8a;
         --sp-brand: #f5c761;
         --sp-brand-wash: #292112;
         --sp-ok: #4ade80;
@@ -43,93 +45,93 @@
   </style>
 
   <!-- Outer frame -->
-  <rect x="6" y="6" width="668" height="448" rx="14" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+  <rect x="6" y="6" width="668" height="472" rx="14" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
 
-  <!-- Header -->
-  <text x="24" y="34" fill="var(--sp-fg)" font-size="15.5" font-weight="700">OWL 2 Expressivity-vs-Complexity Lattice</text>
-  <text x="656" y="34" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">Three incomparable tractable siblings</text>
+  <!-- Stacked header for generous fallback-font clearance -->
+  <text x="24" y="32" fill="var(--sp-fg)" font-size="15" font-weight="700">OWL 2 Expressivity-vs-Complexity Lattice</text>
+  <text x="24" y="51" fill="var(--sp-muted-fg)" font-size="12" class="mono">Three incomparable tractable siblings</text>
 
   <!-- Left vertical expressivity axis -->
-  <line x1="44" y1="414" x2="44" y2="68" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="39,72 44,60 49,72" fill="var(--sp-border-strong)" />
-  <text x="26" y="242" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12.5" font-weight="600" transform="rotate(-90 26 242)">Expressivity &amp; Worst-Case Cost →</text>
+  <line x1="44" y1="438" x2="44" y2="86" stroke="var(--sp-connector)" stroke-width="1.8" />
+  <polygon points="39,90 44,78 49,90" fill="var(--sp-connector)" />
+  <text x="26" y="262" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12.5" font-weight="600" transform="rotate(-90 26 262)">Expressivity &amp; Worst-Case Cost →</text>
 
   <!-- Tier 4: OWL 2 Full (above decidability ceiling) -->
-  <rect x="136" y="52" width="460" height="52" rx="10" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="6 3" />
-  <text x="152" y="74" fill="var(--sp-fg)" font-size="14.5" font-weight="700">OWL 2 Full</text>
-  <text x="152" y="94" fill="var(--sp-muted-fg)" font-size="12">RDF-Based Semantics · unrestricted RDF graphs</text>
-  <rect x="486" y="65" width="96" height="24" rx="12" fill="var(--sp-card)" stroke="var(--sp-danger)" stroke-width="1.2" />
-  <text x="534" y="81" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700" class="mono">Undecidable</text>
+  <rect x="136" y="70" width="460" height="52" rx="10" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="6 3" />
+  <text x="152" y="92" fill="var(--sp-fg)" font-size="14.5" font-weight="700">OWL 2 Full</text>
+  <text x="152" y="112" fill="var(--sp-muted-fg)" font-size="12">RDF-Based Semantics · unrestricted RDF graphs</text>
+  <rect x="486" y="83" width="96" height="24" rx="12" fill="var(--sp-card)" stroke="var(--sp-danger)" stroke-width="1.2" />
+  <text x="534" y="99" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700" class="mono">Undecidable</text>
 
   <!-- Decidability ceiling -->
-  <line x1="72" y1="120" x2="656" y2="120" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="6 4" />
-  <rect x="278" y="110" width="176" height="20" rx="10" fill="var(--sp-card)" stroke="var(--sp-danger)" stroke-width="1" />
-  <text x="366" y="124" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700" class="mono">Decidability ceiling</text>
+  <line x1="72" y1="138" x2="656" y2="138" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="6 4" />
+  <rect x="278" y="128" width="176" height="20" rx="10" fill="var(--sp-card)" stroke="var(--sp-danger)" stroke-width="1" />
+  <text x="366" y="142" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700" class="mono">Decidability ceiling</text>
 
   <!-- Tier 3: OWL 2 DL -->
-  <rect x="136" y="138" width="460" height="64" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.8" />
-  <text x="152" y="160" fill="var(--sp-fg)" font-size="14.5" font-weight="700">OWL 2 DL (SROIQ(D))</text>
-  <rect x="434" y="146" width="148" height="22" rx="11" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.2" />
-  <text x="508" y="161" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="700" class="mono">N2ExpTime comb.</text>
-  <text x="152" y="179" fill="var(--sp-fg)" font-size="12">Full DL: ⊔, ¬, ∀, ≥n/≤n, nominals, regular chains</text>
-  <text x="152" y="195" fill="var(--sp-muted-fg)" font-size="12">Core tasks (consistency, satisfiability, subsumption)</text>
+  <rect x="136" y="156" width="460" height="64" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.8" />
+  <text x="152" y="178" fill="var(--sp-fg)" font-size="14.5" font-weight="700">OWL 2 DL (SROIQ(D))</text>
+  <rect x="434" y="164" width="148" height="22" rx="11" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.2" />
+  <text x="508" y="179" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="700" class="mono">N2ExpTime comb.</text>
+  <text x="152" y="197" fill="var(--sp-fg)" font-size="12">Full DL: ⊔, ¬, ∀, ≥n/≤n, nominals, regular chains</text>
+  <text x="152" y="213" fill="var(--sp-muted-fg)" font-size="12">Core tasks (consistency, satisfiability, subsumption)</text>
 
   <!-- Connectors: 3 Siblings -> OWL 2 DL -->
-  <line x1="166" y1="232" x2="250" y2="206" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="246,202 256,204 250,212" fill="var(--sp-border-strong)" />
-  <line x1="366" y1="232" x2="366" y2="208" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="361,210 366,202 371,210" fill="var(--sp-border-strong)" />
-  <line x1="566" y1="232" x2="482" y2="206" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="482,212 476,204 486,202" fill="var(--sp-border-strong)" />
+  <line x1="166" y1="250" x2="250" y2="224" stroke="var(--sp-connector)" stroke-width="1.8" />
+  <polygon points="246,220 256,222 250,230" fill="var(--sp-connector)" />
+  <line x1="366" y1="250" x2="366" y2="226" stroke="var(--sp-connector)" stroke-width="1.8" />
+  <polygon points="361,228 366,220 371,228" fill="var(--sp-connector)" />
+  <line x1="566" y1="250" x2="482" y2="224" stroke="var(--sp-connector)" stroke-width="1.8" />
+  <polygon points="482,230 476,222 486,220" fill="var(--sp-connector)" />
 
   <!-- Tier 2: OWL 2 QL (left) -->
-  <rect x="72" y="232" width="188" height="108" rx="10" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.6" />
-  <text x="84" y="254" fill="var(--sp-fg)" font-size="14" font-weight="700">OWL 2 QL</text>
-  <rect x="174" y="239" width="76" height="21" rx="10" fill="var(--sp-info-wash)" stroke="var(--sp-info)" stroke-width="1" />
-  <text x="212" y="253" text-anchor="middle" fill="var(--sp-info)" font-size="12" font-weight="700" class="mono">AC⁰ data</text>
-  <text x="84" y="275" fill="var(--sp-fg)" font-size="12">DL-Lite_R · query rewrite</text>
-  <text x="84" y="292" fill="var(--sp-muted-fg)" font-size="12">Zero materialization</text>
-  <rect x="82" y="302" width="168" height="30" rx="6" fill="var(--sp-muted)" />
-  <text x="90" y="315" fill="var(--sp-muted-fg)" font-size="12" class="mono">No transitivity, chains,</text>
-  <text x="90" y="328" fill="var(--sp-muted-fg)" font-size="12" class="mono">sameAs, or LHS ⊓</text>
+  <rect x="72" y="250" width="188" height="114" rx="10" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.6" />
+  <text x="84" y="272" fill="var(--sp-fg)" font-size="14" font-weight="700">OWL 2 QL</text>
+  <rect x="174" y="257" width="76" height="21" rx="10" fill="var(--sp-info-wash)" stroke="var(--sp-info)" stroke-width="1" />
+  <text x="212" y="271" text-anchor="middle" fill="var(--sp-info)" font-size="12" font-weight="700" class="mono">AC⁰ data</text>
+  <text x="84" y="293" fill="var(--sp-fg)" font-size="12">DL-Lite_R · query rewrite</text>
+  <text x="84" y="310" fill="var(--sp-muted-fg)" font-size="12">Zero materialization</text>
+  <rect x="82" y="320" width="168" height="36" rx="6" fill="var(--sp-muted)" />
+  <text x="90" y="334" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">No chains, sameAs,</text>
+  <text x="90" y="350" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">transitivity, or LHS ⊓</text>
 
   <!-- Tier 2: OWL 2 RL (center) -->
-  <rect x="272" y="232" width="188" height="108" rx="10" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <text x="284" y="254" fill="var(--sp-fg)" font-size="14" font-weight="700">OWL 2 RL</text>
-  <rect x="364" y="239" width="86" height="21" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
-  <text x="407" y="253" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="700" class="mono">PTIME data</text>
-  <text x="284" y="275" fill="var(--sp-fg)" font-size="12">Datalog rules · ABox</text>
-  <text x="284" y="292" fill="var(--sp-muted-fg)" font-size="12">sameAs, transitivity</text>
-  <rect x="282" y="302" width="168" height="30" rx="6" fill="var(--sp-muted)" />
-  <text x="290" y="315" fill="var(--sp-muted-fg)" font-size="12" class="mono">No RHS ∃, no RHS ⊔</text>
-  <text x="290" y="328" fill="var(--sp-muted-fg)" font-size="12" class="mono">(finite fixpoint)</text>
+  <rect x="272" y="250" width="188" height="114" rx="10" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <text x="284" y="272" fill="var(--sp-fg)" font-size="14" font-weight="700">OWL 2 RL</text>
+  <rect x="364" y="257" width="86" height="21" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
+  <text x="407" y="271" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="700" class="mono">PTIME data</text>
+  <text x="284" y="293" fill="var(--sp-fg)" font-size="12">Datalog rules · ABox</text>
+  <text x="284" y="310" fill="var(--sp-muted-fg)" font-size="12">sameAs, transitivity</text>
+  <rect x="282" y="320" width="168" height="36" rx="6" fill="var(--sp-muted)" />
+  <text x="290" y="334" fill="var(--sp-muted-fg)" font-size="12" class="mono">No RHS ∃, no RHS ⊔</text>
+  <text x="290" y="350" fill="var(--sp-muted-fg)" font-size="12" class="mono">(finite fixpoint)</text>
 
   <!-- Tier 2: OWL 2 EL (right) -->
-  <rect x="472" y="232" width="188" height="108" rx="10" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.6" />
-  <text x="484" y="254" fill="var(--sp-fg)" font-size="14" font-weight="700">OWL 2 EL</text>
-  <rect x="560" y="239" width="90" height="21" rx="10" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1" />
-  <text x="605" y="253" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="700" class="mono">PTIME comb.</text>
-  <text x="484" y="275" fill="var(--sp-fg)" font-size="12">EL++ · TBox classify</text>
-  <text x="484" y="292" fill="var(--sp-muted-fg)" font-size="12">Huge ∃ hierarchies</text>
-  <rect x="482" y="302" width="168" height="30" rx="6" fill="var(--sp-muted)" />
-  <text x="490" y="315" fill="var(--sp-muted-fg)" font-size="12" class="mono">No ⊔, ¬, ∀, P⁻,</text>
-  <text x="490" y="328" fill="var(--sp-muted-fg)" font-size="12" class="mono">or max cardinality</text>
+  <rect x="472" y="250" width="188" height="114" rx="10" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.6" />
+  <text x="484" y="272" fill="var(--sp-fg)" font-size="14" font-weight="700">OWL 2 EL</text>
+  <rect x="562" y="257" width="92" height="21" rx="10" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1" />
+  <text x="608" y="271" text-anchor="middle" fill="var(--sp-ok)" font-size="11.5" font-weight="700" class="mono">PTIME comb.</text>
+  <text x="484" y="293" fill="var(--sp-fg)" font-size="12">EL++ · TBox classify</text>
+  <text x="484" y="310" fill="var(--sp-muted-fg)" font-size="12">Huge ∃ hierarchies</text>
+  <rect x="482" y="320" width="168" height="36" rx="6" fill="var(--sp-muted)" />
+  <text x="490" y="334" fill="var(--sp-muted-fg)" font-size="12" class="mono">No ⊔, ¬, ∀, P⁻,</text>
+  <text x="490" y="350" fill="var(--sp-muted-fg)" font-size="12" class="mono">or max cardinality</text>
 
   <!-- Connectors: RDFS -> 3 Siblings -->
-  <line x1="250" y1="370" x2="174" y2="345" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="174,351 168,343 178,341" fill="var(--sp-border-strong)" />
-  <line x1="366" y1="370" x2="366" y2="346" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="361,348 366,340 371,348" fill="var(--sp-border-strong)" />
-  <line x1="482" y1="370" x2="558" y2="345" stroke="var(--sp-border-strong)" stroke-width="1.8" />
-  <polygon points="554,341 564,343 558,351" fill="var(--sp-border-strong)" />
+  <line x1="250" y1="394" x2="174" y2="369" stroke="var(--sp-connector)" stroke-width="1.8" />
+  <polygon points="174,375 168,367 178,365" fill="var(--sp-connector)" />
+  <line x1="366" y1="394" x2="366" y2="370" stroke="var(--sp-connector)" stroke-width="1.8" />
+  <polygon points="361,372 366,364 371,372" fill="var(--sp-connector)" />
+  <line x1="482" y1="394" x2="558" y2="369" stroke="var(--sp-connector)" stroke-width="1.8" />
+  <polygon points="554,365 564,367 558,375" fill="var(--sp-connector)" />
 
   <!-- Tier 1: RDFS Core -->
-  <rect x="136" y="370" width="460" height="52" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
-  <text x="152" y="392" fill="var(--sp-fg)" font-size="14.5" font-weight="700">RDFS Core</text>
-  <rect x="496" y="378" width="86" height="22" rx="11" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" />
-  <text x="539" y="393" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="700" class="mono">PTIME data</text>
-  <text x="152" y="411" fill="var(--sp-muted-fg)" font-size="12" class="mono">subClassOf · subPropertyOf · domain · range</text>
+  <rect x="136" y="394" width="460" height="52" rx="10" fill="var(--sp-muted)" stroke="var(--sp-connector)" stroke-width="1.5" />
+  <text x="152" y="416" fill="var(--sp-fg)" font-size="14.5" font-weight="700">RDFS Core</text>
+  <rect x="496" y="402" width="86" height="22" rx="11" fill="var(--sp-card)" stroke="var(--sp-connector)" stroke-width="1" />
+  <text x="539" y="417" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="700" class="mono">PTIME data</text>
+  <text x="152" y="435" fill="var(--sp-muted-fg)" font-size="12" class="mono">subClassOf · subPropertyOf · domain · range</text>
 
   <!-- Footer note -->
-  <text x="366" y="442" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Data complexity fixes the TBox; combined complexity grows TBox and ABox together.</text>
+  <text x="366" y="466" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Data complexity fixes the TBox; combined complexity grows TBox and ABox together.</text>
 </svg>

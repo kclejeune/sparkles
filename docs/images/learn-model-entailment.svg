@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 420" width="680" height="420" role="img" aria-labelledby="title desc">
   <title id="title">Interpretations, models, entailment, monotonicity, and inconsistency</title>
-  <desc id="desc">Two-panel logic diagram for K = {PiiStore subclass of SensitiveStore, ledger-db type PiiStore}. The left panel shows three concrete interpretations: I1 and I2 satisfy K and both make ledger-db a SensitiveStore, while I3 violates the subclass axiom because SensitiveStore is empty. The right panel shows concentric sets in interpretation space: All Interpretations contains Models(K), which shrinks monotonically to Models(K') when axioms are added (preserving K entails alpha), down to the empty model set for an inconsistent ontology where everything follows vacuously.</desc>
+  <desc id="desc">Two-panel logic diagram for K = {PiiStore subclass of SensitiveStore, ledger-db type PiiStore}. The left panel shows three concrete interpretations: I1 and I2 satisfy K and both make ledger-db a SensitiveStore, while I3 violates the subclass axiom because SensitiveStore is empty. The right panel shows concentric sets in interpretation space: All Interpretations contains Models(K) where every model I satisfies alpha (so K entails alpha), shrinking monotonically to Models(K') when axioms are added (so K entails alpha implies K' entails alpha), down to the empty model set for an inconsistent extension K'' where everything follows vacuously.</desc>
   <style>
     :root {
       --sp-card: #ffffff;
@@ -58,14 +58,14 @@
   <text x="46" y="111" fill="var(--sp-fg)" font-size="13.5" font-weight="700" class="mono">I₁</text>
   <text x="308" y="111" text-anchor="end" fill="var(--sp-ok)" font-size="12" font-weight="700">✓ Model (I₁ ⊨ K)</text>
   <text x="46" y="132" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁} · Pii = {d₁} ⊆ Sens = {d₁}</text>
-  <text x="46" y="151" fill="var(--sp-muted-fg)" font-size="12">ledger-db ↦ d₁ ∈ Sens (satisfies α)</text>
+  <text x="46" y="151" fill="var(--sp-muted-fg)" font-size="12">ledger-db ↦ d₁ ∈ Sens (I₁ satisfies α)</text>
 
   <!-- I2 -->
   <rect x="34" y="172" width="286" height="72" rx="8" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.5" />
   <text x="46" y="193" fill="var(--sp-fg)" font-size="13.5" font-weight="700" class="mono">I₂</text>
   <text x="308" y="193" text-anchor="end" fill="var(--sp-ok)" font-size="12" font-weight="700">✓ Model (I₂ ⊨ K)</text>
-  <text x="46" y="214" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁,d₂} · Pii={d₁} ⊆ Sens={d₁,d₂}</text>
-  <text x="46" y="233" fill="var(--sp-muted-fg)" font-size="12">ledger-db ↦ d₁ ∈ Sens (satisfies α)</text>
+  <text x="46" y="214" fill="var(--sp-fg)" font-size="11.5" class="mono">Δ={d₁,d₂} · Pii={d₁} ⊆ Sens={d₁,d₂}</text>
+  <text x="46" y="233" fill="var(--sp-muted-fg)" font-size="12">ledger-db ↦ d₁ ∈ Sens (I₂ satisfies α)</text>
 
   <!-- I3 -->
   <rect x="34" y="254" width="286" height="72" rx="8" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="5 3" />
@@ -81,29 +81,29 @@
   <text x="360" y="76" fill="var(--sp-fg)" font-size="13.5" font-weight="700">2. Interpretation space &amp; monotonicity</text>
 
   <!-- All interpretations -->
-  <rect x="360" y="90" width="286" height="236" rx="14" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
+  <rect x="360" y="90" width="286" height="238" rx="14" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
   <text x="374" y="111" fill="var(--sp-muted-fg)" font-size="12" font-weight="600">All Interpretations (I)</text>
   <circle cx="592" cy="107" r="4" fill="var(--sp-danger)" />
   <text x="602" y="111" fill="var(--sp-danger)" font-size="12" font-weight="700" class="mono">I₃ ✗</text>
 
   <!-- Models(K) -->
-  <rect x="374" y="122" width="258" height="192" rx="20" fill="var(--sp-info-wash)" stroke="var(--sp-info)" stroke-width="1.6" />
-  <text x="388" y="144" fill="var(--sp-info)" font-size="12.5" font-weight="700">Models(K)</text>
-  <text x="536" y="144" fill="var(--sp-ok)" font-size="12" font-weight="700" class="mono">I₁ ✓  I₂ ✓</text>
-  <text x="388" y="162" fill="var(--sp-muted-fg)" font-size="12">Every point satisfies K ⊨ α</text>
+  <rect x="374" y="122" width="258" height="196" rx="20" fill="var(--sp-info-wash)" stroke="var(--sp-info)" stroke-width="1.6" />
+  <text x="388" y="143" fill="var(--sp-info)" font-size="12.5" font-weight="700">Models(K)</text>
+  <text x="618" y="143" text-anchor="end" fill="var(--sp-ok)" font-size="12" font-weight="700" class="mono">I₁ ✓  I₂ ✓</text>
+  <text x="388" y="161" fill="var(--sp-muted-fg)" font-size="12">Every I here satisfies α ⇒ K ⊨ α</text>
 
   <!-- Models(K') where K' supseteq K -->
-  <rect x="390" y="174" width="226" height="128" rx="18" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <text x="404" y="196" fill="var(--sp-brand)" font-size="12.5" font-weight="700">Models(K′)  (K′ ⊇ K)</text>
-  <text x="404" y="214" fill="var(--sp-fg)" font-size="12">More axioms shrink model set;</text>
-  <text x="404" y="231" fill="var(--sp-muted-fg)" font-size="12">prior K′ ⊨ α stays true.</text>
+  <rect x="388" y="173" width="230" height="134" rx="18" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <text x="402" y="194" fill="var(--sp-brand)" font-size="12.5" font-weight="700">Models(K′)  (K′ ⊇ K)</text>
+  <text x="402" y="212" fill="var(--sp-fg)" font-size="12">More axioms shrink models:</text>
+  <text x="402" y="229" fill="var(--sp-fg)" font-size="12">K ⊨ α implies K′ ⊨ α</text>
 
   <!-- Empty set: Inconsistency / explosion -->
-  <rect x="399" y="244" width="208" height="46" rx="14" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="5 3" />
-  <text x="503" y="264" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700">∅ Inconsistent (0 models)</text>
-  <text x="503" y="281" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">K ⊨ anything (explosion)</text>
+  <rect x="396" y="242" width="214" height="52" rx="14" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="5 3" />
+  <text x="503" y="263" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700">∅ Inconsistent K″ (0 models)</text>
+  <text x="503" y="282" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">K″ ⊨ anything (explosion)</text>
 
-  <text x="503" y="352" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">OWA: unasserted facts split Models(K)</text>
+  <text x="503" y="352" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">OWA: unasserted facts may split Models(K)</text>
 
   <!-- Footer -->
   <text x="340" y="396" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Adding axioms never creates a counter-model; reaching zero models triggers logical explosion.</text>

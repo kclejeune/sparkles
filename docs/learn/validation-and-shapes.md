@@ -143,7 +143,8 @@ flowchart TD
         xs["Reusable ShEx<br/>schema"] --> xv1
         xm1["Ingest shape map"] --> xv1
         xv1 --> xr1["Strict report"]
-        xs --> xv2["ShEx run 2"]
+        xd --> xv2["ShEx run 2"]
+        xs --> xv2
         xm2["Export shape map"] --> xv2
         xv2 --> xr2["Subset report"]
     end
