@@ -6,10 +6,12 @@
   import { errorMessage } from '$lib/api';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import {
+    allows,
     BUILTIN_REGISTRY,
     candidateDefaultKind,
     candidateOptionalMeta,
     emptyVersion,
+    findVersion,
     mayCreate,
     registryOptions,
     RESOURCE_ID,
@@ -17,6 +19,7 @@
     resourceDraft,
     sourceError,
     versionDraft,
+    versionInput,
     versionProblem,
   } from '$lib/sources';
   import * as api from '$lib/sources-api';
@@ -84,11 +87,21 @@
   let previewError = $state<string | null>(null);
 
   const scopes = $derived(sourceCatalog.access?.create ?? []);
+  const existing = $derived(initialSeed && id.trim() ? sourceCatalog.find(id.trim()) : undefined);
+  const addVersionMode = $derived(existing !== undefined);
   const problem = $derived.by(() => {
-    if (!id) return null;
-    if (!RESOURCE_ID.test(id))
+    const trimmedId = id.trim();
+    if (!trimmedId) return null;
+    if (!RESOURCE_ID.test(trimmedId))
       return 'An ID has 1 to 64 letters, digits, dots, hyphens or underscores and starts with a letter or digit.';
-    if (!mayCreate(scopes, id)) return `Your grants let you register ${scopes.join(', ')}.`;
+    if (addVersionMode && existing) {
+      if (!allows(existing, 'add-version'))
+        return `Your access does not allow adding a version to ${existing.id}.`;
+      if (version.version && findVersion(existing, version.version))
+        return `Resource ${existing.id} already has version ${version.version}. Enter a new version identifier.`;
+      return null;
+    }
+    if (!mayCreate(scopes, trimmedId)) return `Your grants let you register ${scopes.join(', ')}.`;
     return null;
   });
 
@@ -156,9 +169,13 @@
     const file = input.files?.[0];
     if (!file) return;
     cancelPreview();
+    const owns = runs.claim('preview');
     try {
-      document = await file.text();
+      const text = await file.text();
+      if (!owns()) return;
+      document = text;
     } catch (e) {
+      if (!owns()) return;
       previewError = errorMessage(e);
     }
   }
@@ -172,21 +189,33 @@
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
-    error = problem ?? (withVersion ? versionProblem(version, sourceCatalog.admin) : null);
+    const key = id.trim();
+    const addingVersion = Boolean(initialSeed && key && sourceCatalog.find(key));
+    error =
+      problem ??
+      (addingVersion || withVersion ? versionProblem(version, sourceCatalog.admin) : null);
     if (error) return;
-    if (busy || !id) return;
-    const key = id;
-    const access = lease(() => mayCreate(scopes, key));
+    if (busy || !key) return;
+    const access = lease(() =>
+      addingVersion ? sourceCatalog.permits([key], 'add-version') : mayCreate(scopes, key),
+    );
     if (!access) return;
     busy = true;
     try {
-      const made = await api.createResource(
-        resourceCreate(key, kind, draft, withVersion ? version : null),
-        access.beforeSend,
-      );
-      if (!access.stands()) return;
-      await sourceCatalog.changed();
-      if (access.stands()) ondone(made.id);
+      if (addingVersion) {
+        await api.addVersion(key, versionInput(version), access.beforeSend);
+        if (!access.stands()) return;
+        await sourceCatalog.changed();
+        if (access.stands()) ondone(key);
+      } else {
+        const made = await api.createResource(
+          resourceCreate(key, kind, draft, withVersion ? version : null),
+          access.beforeSend,
+        );
+        if (!access.stands()) return;
+        await sourceCatalog.changed();
+        if (access.stands()) ondone(made.id);
+      }
     } catch (e) {
       if (!access.stands()) return;
       sourceCatalog.noteFailure(e);
@@ -197,153 +226,181 @@
   }
 </script>
 
-<Modal open title="Register a source" width={640} {onclose} closeDisabled={busy}>
-  <details>
-    <summary>Fill in from registry metadata</summary>
-    <div class="stack">
-      <div class="row">
-        <label class="form-row">
-          Source
-          <select
-            class="select"
-            bind:value={harvestSource}
-            onchange={() => {
-              cancelPreview();
-              if (harvestSource === 'registry') void ensureRegistries();
-            }}
-          >
-            <option value="document">Paste or upload document</option>
-            <option value="registry">External registry</option>
-          </select>
-        </label>
-      </div>
-      {#if harvestSource === 'registry'}
-        <div class="two">
+<Modal
+  open
+  title={addVersionMode && existing ? `Add a version of ${existing.id}` : 'Register a source'}
+  width={640}
+  {onclose}
+  closeDisabled={busy}
+>
+  {#if !addVersionMode}
+    <details>
+      <summary>Fill in from registry metadata</summary>
+      <div class="stack">
+        <div class="row">
+          <label class="form-row">
+            Source
+            <select
+              class="select"
+              bind:value={harvestSource}
+              onchange={() => {
+                cancelPreview();
+                if (harvestSource === 'registry') void ensureRegistries();
+              }}
+            >
+              <option value="document">Paste or upload document</option>
+              <option value="registry">External registry</option>
+            </select>
+          </label>
+        </div>
+        {#if harvestSource === 'registry'}
+          <div class="two">
+            <label class="field"
+              >Registry
+              <select class="select" bind:value={harvestRegistry} onchange={cancelPreview}>
+                {#each registryChoices as opt (opt.name)}
+                  <option value={opt.name}>
+                    {opt.name}{opt.configured ? '' : ' (built-in)'}
+                  </option>
+                {/each}
+              </select></label
+            >
+            <label class="field"
+              >Search query
+              <input
+                class="input"
+                type="search"
+                bind:value={harvestQuery}
+                oninput={cancelPreview}
+                placeholder="Optional keywords"
+              /></label
+            >
+          </div>
+          <div class="row">
+            <button
+              type="button"
+              class="btn sm"
+              disabled={!harvestRegistry || previewing}
+              onclick={preview}>{previewing ? 'Reading…' : 'Preview registry'}</button
+            >
+          </div>
+        {:else}
           <label class="field"
-            >Registry
-            <select class="select" bind:value={harvestRegistry} onchange={cancelPreview}>
-              {#each registryChoices as opt (opt.name)}
-                <option value={opt.name}>
-                  {opt.name}{opt.configured ? '' : ' (built-in)'}
-                </option>
-              {/each}
+            >Document format
+            <select class="select" bind:value={harvestKind} onchange={cancelPreview}>
+              <option value="dcat">DCAT</option>
+              <option value="obo-foundry">OBO Foundry registry</option>
+              <option value="bioregistry">Bioregistry</option>
+              <option value="lov">Linked Open Vocabularies</option>
+              <option value="ckan">CKAN</option>
+              <option value="databus">Databus</option>
             </select></label
           >
           <label class="field"
-            >Search query
-            <input
-              class="input"
-              type="search"
-              bind:value={harvestQuery}
-              oninput={cancelPreview}
-              placeholder="Optional keywords"
-            /></label
+            >Document <textarea
+              class="textarea mono"
+              rows="4"
+              bind:value={document}
+              oninput={cancelPreview}></textarea></label
           >
-        </div>
-        <div class="row">
-          <button
-            type="button"
-            class="btn sm"
-            disabled={!harvestRegistry || previewing}
-            onclick={preview}>{previewing ? 'Reading…' : 'Preview registry'}</button
-          >
-        </div>
-      {:else}
-        <label class="field"
-          >Document format
-          <select class="select" bind:value={harvestKind} onchange={cancelPreview}>
-            <option value="dcat">DCAT</option>
-            <option value="obo-foundry">OBO Foundry registry</option>
-            <option value="bioregistry">Bioregistry</option>
-            <option value="lov">Linked Open Vocabularies</option>
-            <option value="ckan">CKAN</option>
-            <option value="databus">Databus</option>
-          </select></label
-        >
-        <label class="field"
-          >Document <textarea
-            class="textarea mono"
-            rows="4"
-            bind:value={document}
-            oninput={cancelPreview}></textarea></label
-        >
-        <div class="row">
-          <label class="btn sm file-btn"
-            >Choose a file<input
-              type="file"
-              onchange={(e) => void readFile(e.currentTarget)}
-            /></label
-          >
-          <button
-            type="button"
-            class="btn sm"
-            disabled={!document.trim() || previewing}
-            onclick={preview}>{previewing ? 'Reading…' : 'Preview metadata'}</button
-          >
-        </div>
-      {/if}
-      {#if previewError}<div class="error-box" role="alert">{previewError}</div>{/if}
-      {#if candidates}
-        <ul aria-label="Sources in the document">
-          {#each candidates.slice(0, 50) as c, i (i)}
-            <li>
-              <span>{c.title} <span class="mono faint">{c.id} {c.version ?? ''}</span></span>
-              <button type="button" class="btn sm" aria-label="Use {c.id}" onclick={() => use(c)}
-                >Use</button
-              >
-            </li>
-          {:else}
-            <li class="faint">
-              {harvestSource === 'registry'
-                ? 'No matching entries found in the registry.'
-                : 'The document names no source.'}
-            </li>
-          {/each}
-        </ul>
-        {#if candidates.length > 50}
-          <p class="faint">Showing 50 of {candidates.length} sources.</p>
+          <div class="row">
+            <label class="btn sm file-btn"
+              >Choose a file<input
+                type="file"
+                onchange={(e) => void readFile(e.currentTarget)}
+              /></label
+            >
+            <button
+              type="button"
+              class="btn sm"
+              disabled={!document.trim() || previewing}
+              onclick={preview}>{previewing ? 'Reading…' : 'Preview metadata'}</button
+            >
+          </div>
         {/if}
-      {/if}
-    </div>
-  </details>
+        {#if previewError}<div class="error-box" role="alert">{previewError}</div>{/if}
+        {#if candidates}
+          <ul aria-label="Sources in the document">
+            {#each candidates.slice(0, 50) as c, i (i)}
+              <li>
+                <span>{c.title} <span class="mono faint">{c.id} {c.version ?? ''}</span></span>
+                <button type="button" class="btn sm" aria-label="Use {c.id}" onclick={() => use(c)}
+                  >Use</button
+                >
+              </li>
+            {:else}
+              <li class="faint">
+                {harvestSource === 'registry'
+                  ? 'No matching entries found in the registry.'
+                  : 'The document names no source.'}
+              </li>
+            {/each}
+          </ul>
+          {#if candidates.length > 50}
+            <p class="faint">Showing 50 of {candidates.length} sources.</p>
+          {/if}
+        {/if}
+      </div>
+    </details>
+  {/if}
   <form id="register-source" class="stack" onsubmit={submit}>
-    <div class="two">
+    {#if addVersionMode && existing}
+      <p class="faint">
+        Resource <span class="mono">{existing.id}</span> is already registered. Add a new version with
+        verified SHA-256 checksums.
+      </p>
       <label class="field"
         >ID <input
           class="input mono"
           bind:value={id}
           required
+          readonly={scopes.length === 0}
           aria-invalid={problem ? 'true' : undefined}
           aria-describedby={problem ? 'register-id-problem' : undefined}
         /></label
       >
-      <label class="field"
-        >Kind
-        <select class="select" bind:value={kind}>
-          <option value="source">Source</option>
-          <option value="vocabulary">Vocabulary</option>
-          <option value="dataset">Dataset</option>
-        </select></label
-      >
-    </div>
-    {#if problem}<p id="register-id-problem" class="bad">{problem}</p>{/if}
-    <ResourceFields bind:draft />
-    <label class="form-row"
-      ><input type="checkbox" bind:checked={withVersion} /> Add a first version</label
-    >
-    {#if withVersion}
+      {#if problem}<p id="register-id-problem" class="bad">{problem}</p>{/if}
       <VersionFields bind:draft={version} admin={sourceCatalog.admin} />
     {:else}
-      <p class="faint">
-        A check schedule that watches a file or a registry entry can propose the first version.
-      </p>
+      <div class="two">
+        <label class="field"
+          >ID <input
+            class="input mono"
+            bind:value={id}
+            required
+            aria-invalid={problem ? 'true' : undefined}
+            aria-describedby={problem ? 'register-id-problem' : undefined}
+          /></label
+        >
+        <label class="field"
+          >Kind
+          <select class="select" bind:value={kind}>
+            <option value="source">Source</option>
+            <option value="vocabulary">Vocabulary</option>
+            <option value="dataset">Dataset</option>
+          </select></label
+        >
+      </div>
+      {#if problem}<p id="register-id-problem" class="bad">{problem}</p>{/if}
+      <ResourceFields bind:draft />
+      <label class="form-row"
+        ><input type="checkbox" bind:checked={withVersion} /> Add a first version</label
+      >
+      {#if withVersion}
+        <VersionFields bind:draft={version} admin={sourceCatalog.admin} />
+      {:else}
+        <p class="faint">
+          A check schedule that watches a file or a registry entry can propose the first version.
+        </p>
+      {/if}
     {/if}
   </form>
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
   {#snippet actions()}
     <button class="btn" onclick={onclose} disabled={busy}>Cancel</button>
     <button class="btn primary" form="register-source" disabled={busy}>
-      {#if busy}<span class="spinner"></span>{/if} Register
+      {#if busy}<span class="spinner"></span>{/if}
+      {addVersionMode ? 'Add version' : 'Register'}
     </button>
   {/snippet}
 </Modal>

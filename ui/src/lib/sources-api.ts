@@ -135,8 +135,18 @@ export function listCatalogSources(params: CatalogSourcesParams = {}, init?: Sou
 }
 
 /** One resource with the entity tag that an edit names. */
-export async function readResource(id: string): Promise<{ resource: Resource; etag: string }> {
-  const res = await request(resource(id), options({ headers: { Accept: 'application/json' } }));
+export async function readResource(
+  id: string,
+  init?: SourceOptions,
+): Promise<{ resource: Resource; etag: string }> {
+  const initHeaders =
+    init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)
+      ? init.headers
+      : {};
+  const res = await request(
+    resource(id),
+    options({ ...init, headers: { Accept: 'application/json', ...initHeaders } }),
+  );
   return { resource: (await res.json()) as Resource, etag: res.headers.get('ETag') ?? '' };
 }
 

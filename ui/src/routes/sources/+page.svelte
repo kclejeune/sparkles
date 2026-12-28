@@ -57,8 +57,13 @@
   );
   const hasAnyFilter = $derived(serverQueryActive || kind !== '');
 
+  const currentSearchKey = $derived(
+    JSON.stringify([q.trim(), registryFilter.trim(), licenseFilter.trim(), kind, pageSize, offset]),
+  );
+
   let serverRows = $state.raw<Resource[] | null>(null);
   let serverRowsGrants = $state<string | null>(null);
+  let serverResultKey = $state<string | null>(null);
   let serverHasNext = $state(false);
   let serverTotal = $state<number | null>(null);
   let searching = $state(false);
@@ -79,6 +84,7 @@
     searching = false;
     serverRows = null;
     serverRowsGrants = null;
+    serverResultKey = null;
     serverHasNext = false;
     serverTotal = null;
     searchError = null;
@@ -95,15 +101,19 @@
     const reqGrants = sourceCatalog.grants;
     searching = true;
     searchError = null;
+    const reqQ = q.trim();
+    const reqRegistry = registryFilter.trim();
+    const reqLicense = licenseFilter.trim();
     const reqOffset = Math.max(0, nextOffset);
     const reqLimit = pageSize;
     const reqKind = kind;
+    const reqKey = JSON.stringify([reqQ, reqRegistry, reqLicense, reqKind, reqLimit, reqOffset]);
     try {
       const list = await searchCatalogResources(
         {
-          q: q.trim() || undefined,
-          registry: registryFilter.trim() || undefined,
-          license: licenseFilter.trim() || undefined,
+          q: reqQ || undefined,
+          registry: reqRegistry || undefined,
+          license: reqLicense || undefined,
           limit: reqKind ? undefined : reqLimit + 1,
           offset: reqKind ? 0 : reqOffset,
         },
@@ -111,6 +121,7 @@
       );
       if (!owns() || sourceCatalog.grants !== reqGrants) return;
       serverRowsGrants = reqGrants;
+      serverResultKey = reqKey;
       if (reqKind) {
         const filtered = list.resources.filter((r) => r.kind === reqKind);
         serverTotal = filtered.length;
@@ -124,6 +135,11 @@
     } catch (e) {
       if (!owns() || sourceCatalog.grants !== reqGrants) return;
       sourceCatalog.noteFailure(e);
+      serverRows = null;
+      serverRowsGrants = null;
+      serverResultKey = null;
+      serverHasNext = false;
+      serverTotal = null;
       searchError = sourceError(e);
     } finally {
       if (owns()) searching = false;
@@ -163,6 +179,7 @@
 
   function goToOffset(nextOffset: number) {
     if (searching || searchPending) return;
+    if (serverQueryActive && !serverResultsCurrent && nextOffset > 0) return;
     offset = Math.max(0, nextOffset);
     if (serverQueryActive) void runServerSearch(offset);
   }
@@ -184,6 +201,9 @@
   const authorizedServerRows = $derived(
     serverRows !== null && serverRowsGrants === sourceCatalog.grants ? serverRows : null,
   );
+  const serverResultsCurrent = $derived(
+    authorizedServerRows !== null && serverResultKey === currentSearchKey,
+  );
   const localMatching = $derived.by(() =>
     kind ? sourceCatalog.resources.filter((r) => r.kind === kind) : sourceCatalog.resources,
   );
@@ -193,14 +213,14 @@
       : localMatching.slice(offset, offset + pageSize),
   );
   const pagerBusy = $derived(searching || searchPending);
-  const hasPrev = $derived(offset > 0);
+  const hasPrev = $derived(serverQueryActive ? serverResultsCurrent && offset > 0 : offset > 0);
   const hasNext = $derived(
     serverQueryActive
-      ? authorizedServerRows !== null && serverHasNext
+      ? serverResultsCurrent && serverHasNext
       : offset + pageSize < localMatching.length,
   );
   const knownTotal = $derived(
-    serverQueryActive ? (authorizedServerRows !== null ? serverTotal : null) : localMatching.length,
+    serverQueryActive ? (serverResultsCurrent ? serverTotal : null) : localMatching.length,
   );
   const pageNumber = $derived(Math.floor(offset / pageSize) + 1);
   const rangeStart = $derived(rows.length ? offset + 1 : 0);
@@ -222,13 +242,20 @@
 
   const active = $derived(taskFeed.tasks.filter(isSourceTask).filter(taskActive).length);
   const canRegister = $derived((sourceCatalog.access?.create ?? []).length > 0);
+  const canAddAnyVersion = $derived(sourceCatalog.resources.some((r) => allows(r, 'add-version')));
   const canLoad = $derived(sourceCatalog.resources.some((r) => allows(r, 'load')));
   let registering = $state(false);
   let registerCandidate = $state.raw<HarvestCandidate | null>(null);
   let loading = $state(false);
+  const canOpenRegisterDialog = $derived.by(() => {
+    if (!registering) return false;
+    if (!registerCandidate) return canRegister;
+    const existing = sourceCatalog.find(registerCandidate.id);
+    return existing ? allows(existing, 'add-version') : canRegister;
+  });
   // a lost grant closes the dialog for good, so that a later grant does not bring it back
   $effect(() => {
-    if (!canRegister) {
+    if (registering && !canOpenRegisterDialog) {
       registering = false;
       registerCandidate = null;
     }
@@ -344,7 +371,7 @@
     {:else if view === 'registries'}
       <RegistryBrowser
         onregistries={(names) => (knownRegistries = names)}
-        onregister={canRegister
+        onregister={canRegister || canAddAnyVersion
           ? (candidate) => {
               registerCandidate = candidate;
               registering = true;
@@ -531,7 +558,7 @@
                 </tbody>
               </table>
             </div>
-            {#if hasPrev || hasNext || (knownTotal !== null && knownTotal > pageSize)}
+            {#if hasPrev || hasNext || (knownTotal !== null && knownTotal > pageSize) || (serverQueryActive && pagerBusy && authorizedServerRows !== null && serverHasNext)}
               <nav class="pager" aria-label="Catalog pagination">
                 <span class="muted" role="status">
                   Showing {fmtInt(rangeStart)}–{fmtInt(rangeEnd)}{#if knownTotal !== null}
@@ -573,7 +600,7 @@
   </div>
 </div>
 
-{#if registering && canRegister}
+{#if canOpenRegisterDialog}
   <RegisterDialog
     initial={registerCandidate}
     onclose={() => {

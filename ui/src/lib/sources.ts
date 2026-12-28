@@ -137,6 +137,87 @@ const FORMAT_EXTS: Record<string, string> = {
 };
 const COMPRESSION_EXTS = new Set(['gz', 'bz2', 'xz', 'zst', 'zip']);
 
+const RDF_SYNTAX_BY_MEDIA_TYPE: Record<string, string> = {
+  'text/turtle': 'text/turtle',
+  'application/x-turtle': 'text/turtle',
+  'text/rdf+n3': 'text/turtle',
+  'text/n3': 'text/turtle',
+  'application/n3': 'text/turtle',
+  turtle: 'text/turtle',
+  ttl: 'text/turtle',
+  'application/n-triples': 'application/n-triples',
+  'text/plain': 'application/n-triples',
+  'n-triples': 'application/n-triples',
+  ntriples: 'application/n-triples',
+  'n-triple': 'application/n-triples',
+  nt: 'application/n-triples',
+  'application/n-quads': 'application/n-quads',
+  'text/x-nquads': 'application/n-quads',
+  'n-quads': 'application/n-quads',
+  nquads: 'application/n-quads',
+  'n-quad': 'application/n-quads',
+  nq: 'application/n-quads',
+  'application/trig': 'application/trig',
+  trig: 'application/trig',
+  'application/rdf+xml': 'application/rdf+xml',
+  'application/xml': 'application/rdf+xml',
+  'text/xml': 'application/rdf+xml',
+  'rdf/xml': 'application/rdf+xml',
+  rdfxml: 'application/rdf+xml',
+  'rdf-xml': 'application/rdf+xml',
+  rdf: 'application/rdf+xml',
+  xml: 'application/rdf+xml',
+  owl: 'application/rdf+xml',
+  'application/ld+json': 'application/ld+json',
+  'application/json': 'application/ld+json',
+  'json-ld': 'application/ld+json',
+  jsonld: 'application/ld+json',
+};
+
+const RDF_SYNTAX_BY_EXT: Record<string, string> = {
+  ttl: 'text/turtle',
+  turtle: 'text/turtle',
+  n3: 'text/turtle',
+  nt: 'application/n-triples',
+  ntriples: 'application/n-triples',
+  nq: 'application/n-quads',
+  nquads: 'application/n-quads',
+  trig: 'application/trig',
+  rdf: 'application/rdf+xml',
+  owl: 'application/rdf+xml',
+  xml: 'application/rdf+xml',
+  rdfxml: 'application/rdf+xml',
+  jsonld: 'application/ld+json',
+  json: 'application/ld+json',
+};
+
+/**
+ * Normalize an RDF syntax name or media type (or infer it from a distribution URL) to the
+ * canonical media type reported by the server's load planner in `rdfFormat`.
+ */
+export function normalizeRdfFormat(format?: string | null, url?: string): string {
+  const raw = format?.trim();
+  if (raw) {
+    const base = raw.split(';')[0].trim().toLowerCase();
+    return RDF_SYNTAX_BY_MEDIA_TYPE[base] ?? base;
+  }
+  if (!url) return '';
+  let path = url;
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    // keep raw path fallback
+  }
+  const baseName = path.split('/').pop()?.toLowerCase() ?? '';
+  const parts = baseName.split('.').filter(Boolean);
+  if (parts.length < 2) return '';
+  let ext = parts[parts.length - 1];
+  if (COMPRESSION_EXTS.has(ext) && parts.length >= 3) {
+    ext = parts[parts.length - 2];
+  }
+  return RDF_SYNTAX_BY_EXT[ext] ?? ext;
+}
+
 /** Concise media type or inferred RDF/file format label for a distribution. */
 export function distributionFormatLabel(d: Pick<HarvestDistribution, 'url' | 'mediaType'>): string {
   if (d.mediaType?.trim()) return d.mediaType.trim();

@@ -104,16 +104,27 @@ class CatalogBrowserServer extends SimServer {
   planCalls = 0;
   onWrite: ((r: Request) => void) | null = null;
   existingGraphQuads = 0;
+  datasetIds: Record<string, string> = {};
+  datasetHeads: Record<string, number> = { wiki: 7, notes: 7 };
   tasks: SourceTask[] = [];
   writes: Request[] = [];
+  writeHeaders: Headers[] = [];
+  resourceReads: string[] = [];
+  private currentHeaders = new Headers();
 
   constructor() {
     super(['wiki', 'notes']);
     this.honorsAbort = true;
   }
 
+  handleFetch(path: string, init?: RequestInit): Promise<Response> {
+    this.currentHeaders = new Headers(init?.headers);
+    return this.fetch(path, init);
+  }
+
   protected answer(r: Request): Response {
     const { path, url, body, method } = r;
+    const headers = new Headers(this.currentHeaders);
     const resources = this.catalogResources.map((item) => (this.writable ? item : readOnly(item)));
     const scopes = this.writable ? ['*'] : [];
 
@@ -169,6 +180,15 @@ class CatalogBrowserServer extends SimServer {
         });
       }
 
+      if (/^\/api\/v1\/server\/catalog\/resources\/[^/]+$/.test(path)) {
+        const id = path.split('/')[6];
+        this.resourceReads.push(id);
+        const found = resources.find((item) => item.id === id);
+        if (!found)
+          return reply({ code: 'no-such-resource', error: `no such resource ${id}` }, 404);
+        return reply(found, 200, { ETag: `"${found.id}-${found.versions.length}"` });
+      }
+
       if (path === '/api/v1/server/tasks') return reply({ tasks: this.tasks });
       if (path === '/api/v1/datasets') return reply({ datasets: app.datasets });
       if (path.endsWith('/usage')) {
@@ -178,8 +198,9 @@ class CatalogBrowserServer extends SimServer {
       }
       if (path.endsWith('/branches')) {
         const ds = path.split('/')[4];
-        const dsId = app.datasets.find((d) => d.name === ds)?.id ?? ds;
-        return reply({ datasetId: dsId, branches: [{ name: 'main', id: dsId, head: 7 }] });
+        const dsId = this.datasetIds[ds] ?? app.datasets.find((d) => d.name === ds)?.id ?? ds;
+        const head = this.datasetHeads[ds] ?? 7;
+        return reply({ datasetId: dsId, branches: [{ name: 'main', id: dsId, head }] });
       }
       if (path.endsWith('/stats')) {
         return reply({
@@ -193,6 +214,7 @@ class CatalogBrowserServer extends SimServer {
     }
 
     this.writes.push(r);
+    this.writeHeaders.push(headers);
     this.onWrite?.(r);
 
     if (path === '/api/v1/server/catalog/sources/harvest') {
@@ -379,6 +401,13 @@ class CatalogBrowserServer extends SimServer {
     if (path.endsWith('/catalog/load')) {
       const ds = path.split('/')[4];
       const recipe = body as SourceRecipe;
+      const expectedDsId = this.datasetIds[ds] ?? app.datasets.find((d) => d.name === ds)?.id ?? ds;
+      const expectedHead = this.datasetHeads[ds] ?? 7;
+      const expectedTag = `W/"${expectedDsId}:${expectedHead}:ttl"`;
+      const ifMatch = headers.get('If-Match');
+      if (ifMatch && ifMatch !== expectedTag) {
+        return reply({ error: 'precondition failed: dataset revision changed' }, 412);
+      }
       const resolved = resolveRecipePlan(recipe);
       if (resolved instanceof Response) return resolved;
       if (this.loadStatus !== 202) {
@@ -418,7 +447,7 @@ beforeAll(async () => {
   vi.useFakeTimers({
     toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
   });
-  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => server.fetch(path, init));
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => server.handleFetch(path, init));
   const first = auth.ensure();
   await settle(server);
   server.answerRead();
@@ -1206,6 +1235,480 @@ test('registry switch and query edit cancel in-flight harvests, reset offset and
     button('Preview registry', regDlg).click();
     await settle(server);
     expect(regDlg.textContent).toContain('obo-ont-05');
+  } finally {
+    await close();
+  }
+});
+
+test('install against an existing dataset always sends If-Match even for empty target graphs and rejects replaced datasets with 412', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.existingGraphQuads = 0;
+  });
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    const queryInput = form.querySelector<HTMLInputElement>('input[type="search"]')!;
+    type(queryInput, 'obo-ont-01');
+    submitForm(form);
+    await settle(server);
+
+    button('Install…').click();
+    flushSync();
+    let dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    choose([...dlg.querySelectorAll<HTMLSelectElement>('select')].at(-1), 1); // wiki
+    flushSync();
+
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+    expect(dlg.textContent).toContain('new graph');
+
+    button('Register & install', dlg).click();
+    await settle(server);
+    expect(document.querySelector('dialog[open]')).toBeNull();
+
+    const loadIdx = server.writes.findIndex(
+      (w) => w.method === 'POST' && w.path === '/api/v1/datasets/wiki/catalog/load',
+    );
+    expect(loadIdx).toBeGreaterThanOrEqual(0);
+    expect(server.writeHeaders[loadIdx].get('If-Match')).toBe('W/"wiki:7:ttl"');
+
+    // Now preview a second install into an empty graph, then recreate the dataset on the server
+    // without refreshing app.datasets: If-Match must cause the server to reject with 412.
+    type(queryInput, 'obo-ont-02');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    choose([...dlg.querySelectorAll<HTMLSelectElement>('select')].at(-1), 1); // wiki
+    flushSync();
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+
+    server.datasetIds.wiki = 'wiki-recreated-on-server';
+    const tasksBefore = server.tasks.length;
+    button('Register & install', dlg).click();
+    await settle(server);
+
+    expect(server.tasks.length).toBe(tasksBefore);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).toBeNull();
+    expect(dlg.textContent).toContain('It changed since you opened it');
+  } finally {
+    await close();
+  }
+});
+
+test('filesMatch detects normalized rdfFormat drift and source pin drift before dispatching loadRecipe', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.harvestCandidates = [
+      makeCandidate(1, {
+        distributions: [
+          {
+            url: 'https://purl.obolibrary.org/obo/obo-ont-01.owl',
+            mediaType: 'Application/RDF+XML; charset=utf-8',
+            byteSize: 1024,
+            sha256: digest('1'),
+          },
+        ],
+      }),
+      makeCandidate(2),
+      makeCandidate(3),
+    ];
+  });
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    const queryInput = form.querySelector<HTMLInputElement>('input[type="search"]')!;
+
+    // 1) Normalized rdfFormat alias (with charset parameter) matches server's canonical application/rdf+xml
+    type(queryInput, 'obo-ont-01');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    let dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    choose([...dlg.querySelectorAll<HTMLSelectElement>('select')].at(-1), 1); // wiki
+    flushSync();
+    button('Preview plan', dlg).click();
+    await settle(server);
+    server.planOverride = (recipe) => ({
+      files: recipe.inputs.map((i) => ({
+        source: i.source,
+        graph: i.graph,
+        url: 'https://purl.obolibrary.org/obo/obo-ont-01.owl',
+        rdfFormat: 'application/rdf+xml',
+        sha256: digest('1'),
+        byteSize: 1024,
+      })),
+    });
+    button('Register & install', dlg).click();
+    await settle(server);
+    expect(document.querySelector('dialog[open]')).toBeNull();
+    expect(server.writes.map((w) => `${w.method} ${w.path}`)).toContain(
+      'POST /api/v1/datasets/wiki/catalog/load',
+    );
+
+    // 2) Drift in rdfFormat alone (application/rdf+xml -> text/turtle) blocks loadRecipe
+    server.planOverride = null;
+    type(queryInput, 'obo-ont-02');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    choose([...dlg.querySelectorAll<HTMLSelectElement>('select')].at(-1), 1); // wiki
+    flushSync();
+    button('Preview plan', dlg).click();
+    await settle(server);
+
+    const loadsBeforeFormatDrift = server.writes.filter((w) =>
+      w.path.endsWith('/catalog/load'),
+    ).length;
+    server.planOverride = (recipe) => ({
+      files: recipe.inputs.map((i) => ({
+        source: i.source,
+        graph: i.graph,
+        url: 'https://purl.obolibrary.org/obo/obo-ont-02.owl',
+        rdfFormat: 'text/turtle',
+        sha256: digest('2'),
+        byteSize: 2048,
+      })),
+    });
+    button('Register & install', dlg).click();
+    await settle(server);
+    expect(server.writes.filter((w) => w.path.endsWith('/catalog/load')).length).toBe(
+      loadsBeforeFormatDrift,
+    );
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).toBeNull();
+    expect(dlg.textContent).toContain('no longer match the reviewed preview');
+    button('Cancel', dlg).click();
+    flushSync();
+
+    // 3) Drift in source resource/version pin alone blocks loadRecipe
+    server.planOverride = null;
+    type(queryInput, 'obo-ont-03');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    choose([...dlg.querySelectorAll<HTMLSelectElement>('select')].at(-1), 1); // wiki
+    flushSync();
+    button('Preview plan', dlg).click();
+    await settle(server);
+
+    const loadsBeforePinDrift = server.writes.filter((w) =>
+      w.path.endsWith('/catalog/load'),
+    ).length;
+    server.planOverride = (recipe) => ({
+      files: recipe.inputs.map((i) => ({
+        source: { resource: i.source.resource, version: '2026-99-99' },
+        graph: i.graph,
+        url: 'https://purl.obolibrary.org/obo/obo-ont-03.owl',
+        rdfFormat: 'application/rdf+xml',
+        sha256: digest('3'),
+        byteSize: 3072,
+      })),
+    });
+    button('Register & install', dlg).click();
+    await settle(server);
+    expect(server.writes.filter((w) => w.path.endsWith('/catalog/load')).length).toBe(
+      loadsBeforePinDrift,
+    );
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).toBeNull();
+    expect(dlg.textContent).toContain('no longer match the reviewed preview');
+  } finally {
+    await close();
+  }
+});
+
+test('reused fetch revalidates registered resource from server before dispatching and invalidates on distribution drift or deletion', async () => {
+  const registeredUrl = 'https://mirror.example.org/obo-ont-01.owl';
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.catalogResources = [
+      ...s.catalogResources,
+      resource('obo-ont-01', {
+        title: 'Ontology 1',
+        kind: 'vocabulary',
+        versions: [
+          {
+            version: '2026-01-02',
+            added: { at: '2026-12-28T00:00:00Z', by: 'user:alice' },
+            distributions: [
+              {
+                url: registeredUrl,
+                mediaType: 'application/rdf+xml',
+                sha256: digest('a'),
+                byteSize: 4096,
+              },
+            ],
+          },
+        ],
+      }),
+    ];
+  });
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    const queryInput = form.querySelector<HTMLInputElement>('input[type="search"]')!;
+    type(queryInput, 'obo-ont-01');
+    submitForm(form);
+    await settle(server);
+
+    button('Fetch…').click();
+    flushSync();
+    const dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+    expect(server.resourceReads).toContain('obo-ont-01');
+
+    // Mutate registered distribution on the server (format changed) WITHOUT refreshing client catalog
+    server.catalogResources = server.catalogResources.map((r) =>
+      r.id === 'obo-ont-01'
+        ? {
+            ...r,
+            versions: [
+              {
+                ...r.versions[0],
+                distributions: [
+                  {
+                    url: registeredUrl,
+                    mediaType: 'text/turtle',
+                    sha256: digest('a'),
+                    byteSize: 4096,
+                  },
+                ],
+              },
+            ],
+          }
+        : r,
+    );
+
+    const readsBeforeExec = server.resourceReads.length;
+    button('Start fetch', dlg).click();
+    await settle(server);
+
+    expect(server.resourceReads.length).toBeGreaterThan(readsBeforeExec);
+    expect(server.writes.filter((w) => w.path.endsWith('/fetch'))).toHaveLength(0);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).toBeNull();
+    expect(dlg.textContent).toContain('no longer matches the reviewed preview');
+
+    // Preview again against the updated catalog, then delete the resource on the server before Start fetch
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+
+    server.catalogResources = server.catalogResources.filter((r) => r.id !== 'obo-ont-01');
+    button('Start fetch', dlg).click();
+    await settle(server);
+    expect(server.writes.filter((w) => w.path.endsWith('/fetch'))).toHaveLength(0);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).toBeNull();
+    expect(dlg.textContent).toContain('no longer exists on the server');
+  } finally {
+    await close();
+  }
+});
+
+test('failed replacement catalog search clears stale rows and pagination so Next cannot paginate a new query with old state', async () => {
+  const close = await mountSources('http://localhost/ui/sources', (s) => {
+    s.catalogResources = Array.from({ length: 24 }, (_, i) =>
+      resource(`obo-res-${String(i + 1).padStart(2, '0')}`, {
+        title: i < 22 ? `Alpha Entry ${i + 1}` : `Beta Entry ${i + 1}`,
+      }),
+    );
+  });
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search catalog resources"]',
+    )!;
+    const searchInput = form.querySelector<HTMLInputElement>('input[type="search"]')!;
+
+    // Populate page 1 of Alpha (22 matches -> Next enabled)
+    type(searchInput, 'Alpha');
+    submitForm(form);
+    await settle(server);
+    expect(document.body.textContent).toContain('Alpha Entry 1');
+    expect(button('Next').disabled).toBe(false);
+
+    // Replacement search for Beta fails with 503
+    server.searchStatus = 503;
+    type(searchInput, 'Beta');
+    submitForm(form);
+    await settle(server);
+
+    // Stale Alpha rows and pagination must be gone so Next cannot paginate Beta using Alpha's state
+    expect(document.body.textContent).not.toContain('Alpha Entry 1');
+    expect(document.body.textContent).toContain('Catalog search failed.');
+    expect(document.querySelector('nav[aria-label="Catalog pagination"]')).toBeNull();
+
+    // Retry recovers at offset=0 for Beta (only 2 results, no Next button)
+    server.searchStatus = 200;
+    button('Retry').click();
+    await settle(server);
+    expect(server.searchQueries.at(-1)?.get('q')).toBe('Beta');
+    expect(server.searchQueries.at(-1)?.get('offset')).toBe('0');
+    expect(document.body.textContent).toContain('Beta Entry 23');
+    expect(document.body.textContent).not.toContain('Alpha Entry');
+    expect(document.querySelector('nav[aria-label="Catalog pagination"]')).toBeNull();
+  } finally {
+    await close();
+  }
+});
+
+test('Register with checksums routes an already-registered resource ID to addVersion with editable checksums', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.catalogResources = [
+      ...s.catalogResources,
+      resource('obo-ont-01', {
+        title: 'Ontology 1',
+        kind: 'vocabulary',
+        versions: [
+          {
+            version: '2026-01-01',
+            added: { at: '2026-12-27T00:00:00Z', by: 'user:alice' },
+            distributions: [
+              {
+                url: 'https://purl.obolibrary.org/obo/obo-ont-01-old.owl',
+                mediaType: 'application/rdf+xml',
+                sha256: digest('9'),
+                byteSize: 512,
+              },
+            ],
+          },
+        ],
+      }),
+    ];
+    s.harvestCandidates = [makeCandidate(1, { version: '2026-01-02' }, false)];
+  });
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    submitForm(form);
+    await settle(server);
+
+    button('Fetch…').click();
+    flushSync();
+    const dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    expect(button('Preview plan', dlg).disabled).toBe(true);
+    button('Register with checksums…', dlg).click();
+    flushSync();
+
+    const regDlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    expect(regDlg.textContent).toContain('Add a version of obo-ont-01');
+    expect(regDlg.textContent).toContain('already registered');
+
+    const shaInput = [...regDlg.querySelectorAll<HTMLLabelElement>('label')]
+      .find((l) => l.textContent?.includes('SHA-256'))
+      ?.querySelector<HTMLInputElement>('input');
+    expect(shaInput).toBeTruthy();
+    const checksum = digest('c');
+    type(shaInput!, checksum);
+    flushSync();
+
+    button('Add version', regDlg).click();
+    await settle(server);
+
+    expect(server.writes.map((w) => `${w.method} ${w.path}`)).toContain(
+      'POST /api/v1/server/catalog/resources/obo-ont-01/versions',
+    );
+    expect(server.writes.map((w) => `${w.method} ${w.path}`)).not.toContain(
+      'POST /api/v1/server/catalog/resources',
+    );
+    const added = server.catalogResources
+      .find((r) => r.id === 'obo-ont-01')
+      ?.versions.find((v) => v.version === '2026-01-02');
+    expect(added?.distributions?.[0]?.sha256).toBe(checksum);
+  } finally {
+    await close();
+  }
+});
+
+test('RegisterDialog guards slow uploaded file.text() reads against newer user edits and newer file selections', async () => {
+  const close = await mountSources('http://localhost/ui/sources');
+  try {
+    button('Register source').click();
+    flushSync();
+    const regDlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    regDlg.querySelector('summary')!.click();
+    flushSync();
+
+    const textarea = regDlg.querySelector<HTMLTextAreaElement>('details textarea')!;
+    const fileInput = regDlg.querySelector<HTMLInputElement>('details input[type="file"]')!;
+
+    const selectFile = (file: { text: () => Promise<string> }) => {
+      Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    const typeTextarea = (el: HTMLTextAreaElement, value: string) => {
+      el.value = value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    // 1) Slow file 1 superseded by direct user typing in the Document textarea
+    let resolveSlow1!: (text: string) => void;
+    selectFile({
+      text: () =>
+        new Promise<string>((resolve) => {
+          resolveSlow1 = resolve;
+        }),
+    });
+
+    typeTextarea(textarea, '@prefix ex: <https://example.org/> .');
+    flushSync();
+
+    resolveSlow1('STALE FILE 1 CONTENT');
+    await Promise.resolve();
+    await Promise.resolve();
+    flushSync();
+    expect(textarea.value).toBe('@prefix ex: <https://example.org/> .');
+
+    // 2) Slow file 2 superseded by fast file 3 (and a late rejection of file 2 must not show an error)
+    let resolveSlow2!: (text: string) => void;
+    selectFile({
+      text: () =>
+        new Promise<string>((resolve) => {
+          resolveSlow2 = resolve;
+        }),
+    });
+
+    selectFile({
+      text: () => Promise.resolve('FAST FILE 3 CONTENT'),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    flushSync();
+    expect(textarea.value).toBe('FAST FILE 3 CONTENT');
+
+    resolveSlow2('STALE FILE 2 CONTENT');
+    await Promise.resolve();
+    await Promise.resolve();
+    flushSync();
+    expect(textarea.value).toBe('FAST FILE 3 CONTENT');
+
+    // 3) Superseded file read that rejects late must not set previewError
+    let rejectSlow4!: (err: Error) => void;
+    selectFile({
+      text: () =>
+        new Promise<string>((_resolve, reject) => {
+          rejectSlow4 = reject;
+        }),
+    });
+    typeTextarea(textarea, 'NEWER USER TEXT');
+    flushSync();
+    rejectSlow4(new Error('late read failure'));
+    await Promise.resolve();
+    await Promise.resolve();
+    flushSync();
+    expect(textarea.value).toBe('NEWER USER TEXT');
+    expect(regDlg.textContent).not.toContain('late read failure');
   } finally {
     await close();
   }

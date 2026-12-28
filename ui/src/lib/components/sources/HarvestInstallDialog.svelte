@@ -23,6 +23,7 @@
     isValidSha256,
     loadRecipeOf,
     mayCreate,
+    normalizeRdfFormat,
     RESOURCE_ID,
     resourceCreate,
     resourceDraft,
@@ -38,6 +39,7 @@
     fetchVersion,
     loadRecipe,
     planLoad,
+    readResource,
     sourceUnauthorized,
     type HarvestCandidate,
     type Resource,
@@ -163,8 +165,10 @@
   });
 
   type PlannedFile = {
+    source: { resource: string; version: string };
     url: string;
     format: string;
+    rdfFormat: string;
     byteSize?: number | null;
     sha256?: string;
     graph?: string;
@@ -194,25 +198,36 @@
 
   class PreviewDriftError extends Error {}
 
-  function fileSignatures(
-    files: readonly Pick<PlannedFile, 'url' | 'sha256' | 'byteSize' | 'graph'>[],
-  ): string[] {
+  type FileParityItem = {
+    source?: { resource: string; version: string };
+    graph?: string;
+    url: string;
+    rdfFormat?: string | null;
+    sha256?: string | null;
+    byteSize?: number | null;
+  };
+
+  function fileSignatures(files: readonly FileParityItem[]): string[] {
     return files
-      .map((f) =>
-        JSON.stringify([
+      .map((f) => {
+        const syntax =
+          f.rdfFormat !== undefined
+            ? normalizeRdfFormat(f.rdfFormat)
+            : normalizeRdfFormat(undefined, f.url);
+        return JSON.stringify([
+          f.source?.resource ?? '',
+          f.source?.version ?? '',
           f.graph ?? '',
           f.url,
+          syntax,
           (f.sha256 ?? '').trim().toLowerCase(),
           f.byteSize ?? null,
-        ]),
-      )
+        ]);
+      })
       .sort();
   }
 
-  function filesMatch(
-    a: readonly Pick<PlannedFile, 'url' | 'sha256' | 'byteSize' | 'graph'>[],
-    b: readonly Pick<PlannedFile, 'url' | 'sha256' | 'byteSize' | 'graph'>[],
-  ): boolean {
+  function filesMatch(a: readonly FileParityItem[], b: readonly FileParityItem[]): boolean {
     if (a.length !== b.length) return false;
     const left = fileSignatures(a);
     const right = fileSignatures(b);
@@ -220,13 +235,16 @@
   }
 
   function registeredFilesFor(
+    resourceId: string,
     v: ResourceVersion,
     opMode: 'fetch' | 'install',
     graph: string,
   ): PlannedFile[] {
     return (v.distributions ?? []).map((d) => ({
+      source: { resource: resourceId, version: v.version },
       url: d.url,
       format: distributionFormatLabel(d),
+      rdfFormat: normalizeRdfFormat(d.mediaType, d.url),
       byteSize: d.byteSize ?? null,
       sha256: d.sha256?.trim().toLowerCase(),
       graph: opMode === 'install' ? graph : undefined,
@@ -260,7 +278,7 @@
     if (p.mode === 'install' && current.kind === 'dataset') return false;
     if (!allowsVersion(current, currentVer, p.mode === 'fetch' ? 'fetch' : 'load')) return false;
     if (!distributionsPinned(currentVer.distributions ?? [])) return false;
-    return filesMatch(p.files, registeredFilesFor(currentVer, p.mode, p.targetGraph));
+    return filesMatch(p.files, registeredFilesFor(current.id, currentVer, p.mode, p.targetGraph));
   }
 
   function datasetTargetMatches(
@@ -303,15 +321,19 @@
         : undefined;
     const step = registrationStep;
     const resolvedKind = effectiveKind;
+    const trimmedId = id.trim();
+    const trimmedVersion = version.trim();
     const trimmedGraph = targetGraph.trim();
     const vDraft = $state.snapshot(builtVersion);
     const vBody = versionInput(vDraft);
     const previewFiles: PlannedFile[] =
       step === 'reuse-version' && existingVersion
-        ? registeredFilesFor(existingVersion, actionMode, trimmedGraph)
+        ? registeredFilesFor(trimmedId, existingVersion, actionMode, trimmedGraph)
         : candidate.distributions.map((d) => ({
+            source: { resource: trimmedId, version: trimmedVersion },
             url: d.url,
             format: distributionFormatLabel(d),
+            rdfFormat: normalizeRdfFormat(d.mediaType, d.url),
             byteSize: d.byteSize ?? null,
             sha256: d.sha256?.trim().toLowerCase(),
             graph: actionMode === 'install' ? trimmedGraph : undefined,
@@ -320,12 +342,12 @@
     const candidatePreview: DryRunPreview = {
       mode: actionMode,
       registrationStep: step,
-      resourceId: id.trim(),
+      resourceId: trimmedId,
       kind: resolvedKind,
       title: title.trim(),
       license: license.trim(),
       description: description.trim(),
-      version: version.trim(),
+      version: trimmedVersion,
       versionDraft: vDraft,
       versionBody: vBody,
       files: previewFiles,
@@ -361,8 +383,10 @@
           const serverPlan = await planLoad(recipe, access.beforeSend);
           if (!access.stands()) return;
           const serverFiles: PlannedFile[] = serverPlan.files.map((f) => ({
+            source: { resource: f.source.resource, version: f.source.version },
             url: f.url,
             format: f.rdfFormat || distributionFormatLabel({ url: f.url }),
+            rdfFormat: normalizeRdfFormat(f.rdfFormat),
             byteSize: f.byteSize ?? null,
             sha256: f.sha256?.trim().toLowerCase(),
             graph: f.graph,
@@ -399,6 +423,10 @@
             candidatePreview.datasetId = branches.datasetId;
           }
           const main = branches.branches.find((b) => b.name === 'main');
+          if (!main) {
+            error = `Could not determine the reviewed revision of dataset ${candidatePreview.dataset}.`;
+            return;
+          }
           const stats = await api.datasetStats(
             candidatePreview.dataset,
             undefined,
@@ -418,14 +446,32 @@
               : [],
           );
           candidatePreview.replaced = replaced;
-          candidatePreview.ifMatch =
-            replaced.length && main
-              ? revisionTag({
-                  datasetId: branches.datasetId,
-                  branchId: main.id,
-                  commit: main.head,
-                })
-              : undefined;
+          candidatePreview.ifMatch = revisionTag({
+            datasetId: branches.datasetId,
+            branchId: main.id,
+            commit: main.head,
+          });
+        }
+      } else if (step === 'reuse-version') {
+        const { resource: liveResource } = await readResource(candidatePreview.resourceId, {
+          beforeSend: access.beforeSend,
+        });
+        if (!access.stands()) return;
+        const liveVer = findVersion(liveResource, candidatePreview.version);
+        if (
+          !liveVer ||
+          liveVer.retired ||
+          !allowsVersion(liveResource, liveVer, 'fetch') ||
+          !distributionsPinned(liveVer.distributions ?? []) ||
+          !filesMatch(
+            candidatePreview.files,
+            registeredFilesFor(liveResource.id, liveVer, 'fetch', ''),
+          )
+        ) {
+          void sourceCatalog.changed();
+          error =
+            'The registered version changed on the server. Review the updated catalog and preview again.';
+          return;
         }
       }
 
@@ -434,6 +480,7 @@
       confirmed = false;
     } catch (e) {
       if (!access.stands()) return;
+      if (e instanceof api.ApiError && e.status === 404) void sourceCatalog.changed();
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
     } finally {
@@ -464,7 +511,10 @@
         return false;
       return (
         distributionsPinned(currentVer.distributions ?? []) &&
-        filesMatch(plan.files, registeredFilesFor(currentVer, plan.mode, plan.targetGraph))
+        filesMatch(
+          plan.files,
+          registeredFilesFor(current.id, currentVer, plan.mode, plan.targetGraph),
+        )
       );
     };
 
@@ -520,6 +570,37 @@
       }
 
       if (plan.mode === 'fetch') {
+        if (plan.registrationStep === 'reuse-version') {
+          let liveResource: Resource;
+          try {
+            ({ resource: liveResource } = await readResource(plan.resourceId, {
+              beforeSend: execAccess.beforeSend,
+            }));
+          } catch (e) {
+            if (!viewAccess.stands()) return;
+            if (e instanceof api.ApiError && e.status === 404) {
+              void sourceCatalog.changed();
+              throw new PreviewDriftError(
+                'The registered resource no longer exists on the server, so nothing was fetched.',
+              );
+            }
+            throw e;
+          }
+          if (!viewAccess.stands()) return;
+          const liveVer = findVersion(liveResource, plan.version);
+          if (
+            !liveVer ||
+            liveVer.retired ||
+            !allowsVersion(liveResource, liveVer, 'fetch') ||
+            !distributionsPinned(liveVer.distributions ?? []) ||
+            !filesMatch(plan.files, registeredFilesFor(liveResource.id, liveVer, 'fetch', ''))
+          ) {
+            void sourceCatalog.changed();
+            throw new PreviewDriftError(
+              'The registered version changed on the server and no longer matches the reviewed preview, so nothing was fetched.',
+            );
+          }
+        }
         const task = await startSourceTask(
           [plan.resourceId],
           'fetch',
@@ -586,6 +667,11 @@
       if (!datasetStillValid()) {
         throw new PreviewDriftError(
           'The target dataset changed while planning the load, so nothing was loaded.',
+        );
+      }
+      if (!plan.createDataset && !plan.ifMatch) {
+        throw new PreviewDriftError(
+          'The reviewed dataset revision could not be verified, so nothing was loaded.',
         );
       }
       if (!filesMatch(plan.files, livePlan.files)) {
@@ -885,12 +971,18 @@
   {#if !previewData && formProblem}
     <div id="harvest-form-problem" class="validation-box" role="alert">
       <span>{formProblem}</span>
-      {#if missingDigests && onregister && scopes.length > 0}
+      {#if missingDigests && onregister && (existing ? allows(existing, 'add-version') : scopes.length > 0)}
         <button
           type="button"
           class="btn sm"
           onclick={() => {
-            const target = candidate;
+            const target: HarvestCandidate = {
+              ...candidate,
+              id: id.trim() || candidate.id,
+              title: title.trim() || candidate.title,
+              version: version.trim() || candidate.version,
+              distributions: effectiveDistributions.map((d) => ({ ...d })),
+            };
             onclose();
             onregister(target);
           }}

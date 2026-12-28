@@ -21,6 +21,7 @@ import {
   loadRecipeOf,
   lockResources,
   mayCreate,
+  normalizeRdfFormat,
   pinnedBy,
   registryOptions,
   resourceCreate,
@@ -376,6 +377,15 @@ describe('external registries and catalog search helpers', () => {
       'N-Triples (.zst)',
     );
     expect(distributionFormatLabel({ url: 'https://example.org/noext' })).toBe('Unknown format');
+    expect(normalizeRdfFormat('Application/RDF+XML; charset=utf-8')).toBe('application/rdf+xml');
+    expect(normalizeRdfFormat('text/rdf+n3')).toBe('text/turtle');
+    expect(normalizeRdfFormat(undefined, 'https://purl.obolibrary.org/obo/go.owl.gz')).toBe(
+      'application/rdf+xml',
+    );
+    expect(normalizeRdfFormat(undefined, 'https://example.org/data.ttl.zst')).toBe('text/turtle');
+    expect(normalizeRdfFormat('text/turtle', 'https://purl.obolibrary.org/obo/go.owl')).toBe(
+      'text/turtle',
+    );
 
     const onto = {
       id: 'go',
