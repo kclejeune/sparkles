@@ -121,18 +121,34 @@ check its root for the previous catalog. A fresh child can otherwise look like
 an empty server. Copy the old catalog, including hidden files and any generated
 `secrets.key`, into `catalog` on a fresh volume. Preserve ownership and file
 modes, update absolute paths in declarations and verify the datasets before
-retiring the old volume. Compose refuses a volume with an old root registry,
-database directory or generated key. Check the PVC before a Helm rollout.
+retiring the old volume. Compose and the Kubernetes init container refuse a
+volume with an old root registry, database directory or generated key. The
+check leaves the old files in place.
 
 The Compose initializer grants UID and GID 10001 ownership of the volume root.
 The server runs with a read-only root filesystem and a writable `/tmp`.
 `SPARKLES_CONFIG_DIR` selects a directory mounted read-only at
 `/etc/sparkles/config`. `SPARKLES_CONFIG_NAME` selects its JSONC or YAML entry
 point. The [default document](config/sparkles.json) declares only a version.
-For private inputs, mount a separate directory such as
-`./keys:/run/secrets/sparkles:ro` and pass
-`--secrets-key file:/run/secrets/sparkles/key`. Provision the host key for UID
-10001 with mode `0400`. Directory mounts preserve atomic file replacements.
+Both Compose servers reserve the container listener at `0.0.0.0:3030` and the
+catalog path. Keep those values consistent in the document. The document
+controls the watch setting and shutdown grace. Set `SPARKLES_STOP_GRACE_PERIOD`
+above the shutdown grace with at least five extra seconds for cancellation.
+The default is 30 seconds.
+
+The [locked override](compose.locked.yaml) removes open network access and
+mounts the directory named by `SPARKLES_SECRET_DIR` read-only for either
+server. The default directory is `/run/secrets/sparkles`.
+
+Provision `auth.toml` and `ring.json` there with mode `0440` and group
+10001. The service user needs search access on the directory. Directory
+mounts preserve atomic file replacements. Keep the directory outside the
+build context. Use an image with configuration locking and key ring support.
+
+```sh
+export SPARKLES_SECRET_DIR=/run/secrets/sparkles
+docker compose -f compose.yaml -f deploy/compose.locked.yaml up -d sparkles
+```
 
 ## Kustomize
 
@@ -155,6 +171,6 @@ the `sparkles-ring` Secret. It requires a server image with configuration
 locking and `ring-file:` support. Provision both Secrets before deployment.
 
 `deploy/kustomize/generate.sh` regenerates the base from Helm with authentication
-enabled and an empty version 1 document. Run `python3 deploy/test-packaging.py`
+enabled and an empty version 1 document. Run `mise run test:packaging`
 with Helm, yq, kubectl and Docker Compose to check drift, overlays, key delivery,
 the catalog mount and rejection of invalid values.

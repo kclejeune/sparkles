@@ -198,10 +198,10 @@ and hardened pod security (`runAsNonRoot: true`, uid/gid `10001`,
 | Value key | Default | Purpose |
 |---|---|---|
 | `image.repository`, `image.tag`, `image.pullPolicy` | `sparkles`, `appVersion`, `IfNotPresent` | Container image reference. |
-| `server.port`, `server.logFormat`, `server.logLevel` | `3030`, `json`, `""` | Listener port, stderr log format, and `RUST_LOG`. |
-| `server.shutdownGrace`, `terminationGracePeriodSeconds` | `20`, `40` | Requires `terminationGracePeriodSeconds > server.shutdownGrace`. |
+| `server.port`, `server.logFormat`, `server.logLevel` | unset, `json`, `""` | The listener uses the inline port or 3030. The other values set the log format and filter. |
+| `server.shutdownGrace`, `terminationGracePeriodSeconds` | unset, `40` | Allow at least five seconds beyond the shutdown grace for cancellation. |
 | `server.allowOpenNetwork`, `server.publicHosts`, `server.clusterDomain` | `false`, `[]`, `cluster.local` | Requires either `auth.enabled: true` or `allowOpenNetwork: true`. |
-| `server.watchConfig`, `restartOnConfigChange` | `true`, `false` | Live reload via `--watch-config` or checksum pod rollout. |
+| `server.watchConfig`, `restartOnConfigChange` | unset, `false` | The unified document controls live reload unless the chart selects a watch setting. A checksum change can trigger a pod rollout. |
 | `auth.*`, `backup.*` | disabled | Configures `--auth-config` and `--backup-config` via inline Secret or existing Secret/ConfigMap. |
 | `settings`, `rateLimits`, `models.*`, `ocr.*` | empty / disabled | Renders ConfigMaps/Secrets for `--settings`, `--rate-limit-config`, model delivery, and OCR image switching. |
 | `config`, `existingConfigMap`, `configKeys` | unset | The chart renders public JSON or selects external files for the unified document, settings, models and rate limits. |

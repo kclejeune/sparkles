@@ -13,6 +13,7 @@
 #                `sparkles-models`, which the servers mount read-only at /models:
 #                  docker compose --profile models-pull run --rm models-pull
 #
+# For locked operation, also pass -f deploy/compose.locked.yaml after -f compose.yaml.
 # Variables, from the environment or an .env file next to this file:
 #   SPARKLES_PORT        host port, on 127.0.0.1 only (default 3030)
 #   RUST_LOG             log filter (default: the server's own, as below)
@@ -49,7 +50,7 @@ x-server: &server
     - "127.0.0.1:${SPARKLES_PORT:-3030}:3030"
   restart: unless-stopped
   # more than the server's --shutdown-grace (20 s), so requests in flight can finish
-  stop_grace_period: 30s
+  stop_grace_period: ${SPARKLES_STOP_GRACE_PERIOD:-30s}
   # the image's health check, spelled out: GET /$/ready inside the container
   healthcheck:
     test: ["CMD", "sparkles-healthcheck"]
@@ -100,7 +101,6 @@ services:
       - /var/lib/sparkles/catalog
       - --config
       - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
-      - --watch-config
       - --host
       - 0.0.0.0
       - --port
@@ -142,7 +142,6 @@ services:
       - /var/lib/sparkles/catalog
       - --config
       - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
-      - --watch-config
       - --host
       - 0.0.0.0
       - --port

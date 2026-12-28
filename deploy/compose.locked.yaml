@@ -1,0 +1,54 @@
+# Merge with compose.yaml to require mounted credentials on either server.
+# Provision auth.toml and ring.json on the host, mode 0440 and group 10001.
+x-locked: &locked
+  environment:
+    SPARKLES_ALLOW_OPEN_NETWORK: !reset null
+  volumes:
+    - type: bind
+      source: ${SPARKLES_SECRET_DIR:-/run/secrets/sparkles}
+      target: /run/secrets/sparkles
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  sparkles:
+    <<: *locked
+    command:
+      - serve
+      - --data
+      - /var/lib/sparkles/catalog
+      - --config
+      - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "3030"
+      - --log-format
+      - ${SPARKLES_LOG_FORMAT:-text}
+      - --auth-config
+      - /run/secrets/sparkles/auth.toml
+      - --secrets-key
+      - ring-file:/run/secrets/sparkles/ring.json
+      - --lock-config
+  sparkles-ocr:
+    <<: *locked
+    command:
+      - serve
+      - --data
+      - /var/lib/sparkles/catalog
+      - --config
+      - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "3030"
+      - --log-format
+      - ${SPARKLES_LOG_FORMAT:-text}
+      - --auth-config
+      - /run/secrets/sparkles/auth.toml
+      - --secrets-key
+      - ring-file:/run/secrets/sparkles/ring.json
+      - --lock-config
+      - --pdf-ocr-models
+      - /ocr-models

@@ -10647,10 +10647,12 @@ minutes. The chart mounts each ConfigMap and Secret as a directory, because Kube
 never updates a file mounted with `subPath`.
 
 The watch works outside Kubernetes too. `--watch-config=false` or
-`SPARKLES_WATCH_CONFIG=0` turns it off. The chart passes
-`--watch-config=false` whenever `server.watchConfig=false`, including when the only
-reloadable file comes through `server.extraArgs`. `restartOnConfigChange=true` adds a checksum
-of the rendered ConfigMap and inline Secrets to the pod's annotations instead, so that a
+`SPARKLES_WATCH_CONFIG=0` turns it off. The chart leaves the watch setting to a unified
+document by default. Set `server.watchConfig=false` to disable watching even
+when the only reloadable file comes through `server.extraArgs`.
+
+The `restartOnConfigChange=true` setting adds a checksum of the rendered
+ConfigMap and inline Secrets to the pod's annotations instead, so that a
 changed value restarts the pod. It does not cover existing Secrets and ConfigMaps.
 
 ### Local models
@@ -10841,6 +10843,14 @@ appends disjoint documents in order. `lockConfig` passes `--lock-config`.
 `secretsKey` accepts `file:/run/secrets/key` or `ring-file:/run/secrets/ring`
 instead of the activation-time systemd credential `secretsKeyFile`. Only
 references belong in Nix expressions.
+
+The module derives the listener, data directory and shutdown budget from
+inline server settings. Explicit listener and storage options must agree
+with the document. With external files, match the listener and data directory
+to the module options so systemd and the firewall use the correct paths and
+ports. A unified document controls the query timeout and shutdown grace unless
+the module sets either explicitly. For a long grace in an external file, set
+`shutdownGrace` to the same value to extend the systemd stop timeout.
 
 `backup.settings` and `replication.settings` generate TOML in the Nix store.
 Each accepts `configFile` instead of inline settings. Use credential references
