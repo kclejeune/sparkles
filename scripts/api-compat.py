@@ -874,11 +874,11 @@ def git_run(root, *args, **kwargs):
 
 
 # The immutable source for Rust, default features and language bindings.
-CORE_SOURCE = '6f9855d7c2bd73848c2d8490aa0ce98c4f093358'
+CORE_SOURCE = '215a97fb0a143640a817f75993b98f3a40dc2106'
 CORE_ID = '0.1.0'
 CORE_BASELINE = {'id': CORE_ID, 'kind': 'bootstrap', 'version': '0.1.0'}
 CORE_CLI = 'crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz'
-CORE_SHA = '48279a1be3779e2b051c9ebb24a9db61179abe7998fac42f60ef767804dc8e37'
+CORE_SHA = 'f2cd3830b30d24396a3b391e12a324fce4291cd559e12547e34e0e40102983bc'
 CORE_CAPTURE = {'source': CORE_SOURCE, 'cli_path': CORE_CLI, 'cli_sha256': CORE_SHA}
 CORE_HTTP = {'path': 'crates/sparkles-server/tests/cli_docs/baseline-0.1.0/openapi.json.gz',
              'sha256': '3f1b14eb57e50d4ea7cc7647a06aebd9bd092bd747d1bf160caf99fb5e202e18'}

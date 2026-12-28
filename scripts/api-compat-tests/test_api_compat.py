@@ -824,10 +824,12 @@ class MapAndExtensionContracts(unittest.TestCase):
     def test_actual_settings_kind_map_member_deletion_has_real_operation_context(self):
         root = Path(__file__).resolve().parents[2]
         old = api.load_json(root / 'docs/openapi.json')
+        # Exercise map traversal as if this experimental operation were promoted.
+        old['paths']['/api/v1/datasets/{ds}/settings']['get'].pop('x-sparkles-experimental', None)
         new = copy.deepcopy(old)
         del new['components']['schemas']['SettingsKind']['properties']['etag']
         ds = api.compare_http(old, new)
-        self.assertTrue(any(d.rule == 'member-removed' and d.pointer.endswith('/properties/kinds/additionalProperties/properties/etag') and d.identity == 'GET /$/settings/{ds}' for d in ds), ds)
+        self.assertTrue(any(d.rule == 'member-removed' and d.pointer.endswith('/properties/kinds/additionalProperties/properties/etag') and d.identity == 'GET /api/v1/datasets/{ds}/settings' for d in ds), ds)
 
     def callback_document(self, extension=None, referenced=False):
         old = document()
@@ -1643,85 +1645,45 @@ class CliBaselineSeparation(unittest.TestCase):
             code = api.main(argv)
         return code, out.getvalue(), err.getvalue()
 
-    def test_check_manifest_enforces_pinned_cli_comparison(self):
-        # Removing a historical bootstrap-7c533eaa9042 CLI entry must fail --check-manifest.
-        import re
-        blocks = re.split(r'(?=^\[\[entry\]\]\n)', self.real_breaks, flags=re.M)
-        pruned = []
-        removed = False
-        for b in blocks:
-            if not removed and 'baseline = "bootstrap-7c533eaa9042"' in b and 'identity = "sparkles vector create"' in b:
-                removed = True
-                continue
-            pruned.append(b)
-        self.assertTrue(removed)
-        breaks = self.dir / 'missing-cli.toml'
-        breaks.write_text(''.join(pruned))
-        code, out, _ = self.run_main(['--check-manifest', '--breaks', str(breaks)])
-        self.assertEqual(code, 1)
-        self.assertIn('sparkles vector create', out)
-        self.assertIn('/flags/--dim', out)
+    def test_check_manifest_rejects_replaced_cli_digest(self):
+        path = self.dir / 'inventory.toml'
+        original = (api.ROOT / 'docs/api-compatibility.toml').read_text()
+        path.write_text(original.replace(api.CORE_SHA, '0' * 64, 1))
+        code, _, err = self.run_main(['--check-manifest', '--manifest', str(path)])
+        self.assertEqual(code, 2)
+        self.assertIn('unapproved 0.1.0 baseline', err)
 
-    def test_live_cli_separates_historical_7c533_from_post_513dc_removals(self):
-        import re
-        # Keep only the 15 historical 7c533 CLI entries and add a single post-513dc removal
-        # for `sparkles vector` against a synthetic live tree derived from core_cli().
+    def test_live_cli_detects_removal_and_rejects_stale_exception(self):
         live = copy.deepcopy(api.core_cli())
-        del live['command']['commands']['vector']
-        del live['command']['commands']['help']['commands']['vector']
+        flags = live['command']['commands']['index']['commands']['vector']['commands']['create']['flags']
+        del flags['--store']
         live_path = self.dir / 'live.json'
         live_path.write_text(json.dumps(live))
+        args = ['--surface', 'cli', '--current', str(live_path)]
+        code, out, err = self.run_main(args)
+        self.assertEqual(code, 1, err)
+        self.assertIn('sparkles index vector create', out)
+        self.assertIn('/flags/--store', out)
 
-        blocks = re.split(r'(?=^\[\[entry\]\]\n)', self.real_breaks, flags=re.M)
-        preamble, entries = blocks[0], blocks[1:]
-        historical_cli = [
-            b for b in entries
-            if 'baseline = "bootstrap-7c533eaa9042"' in b and 'surface = "cli"' in b
-        ]
-        self.assertEqual(len(historical_cli), 15)
-        removal_513 = '''
+        breaks = self.dir / 'reviewed.toml'
+        breaks.write_text(self.real_breaks + """
 [[entry]]
-baseline = "bootstrap-513dc1c37706"
+baseline = "0.1.0"
 target = "0.1.0"
 surface = "cli"
-identity = "sparkles"
-pointer = "/commands/vector"
-rule = "command-removed"
+identity = "sparkles index vector create"
+pointer = "/flags/--store"
+rule = "flag-removed"
 severity = "break"
-reason = "Removed legacy top-level vector command in favor of index vector."
+reason = "Synthetic removal of the local store selector."
 changelog = "unreleased-compatibility"
 disposition = "development"
-
-[[entry]]
-baseline = "bootstrap-513dc1c37706"
-target = "0.1.0"
-surface = "cli"
-identity = "sparkles help"
-pointer = "/commands/vector"
-rule = "command-removed"
-severity = "break"
-reason = "Removed legacy top-level vector help subcommand."
-changelog = "unreleased-compatibility"
-disposition = "development"
-'''
-        # Without the 513dc entries, live CLI fails even though historical 7c533 entries are intact.
-        breaks_missing = self.dir / 'missing-513.toml'
-        breaks_missing.write_text(preamble + ''.join(historical_cli))
-        code, out, _ = self.run_main(['--surface', 'cli', '--current', str(live_path), '--breaks', str(breaks_missing)])
-        self.assertEqual(code, 1)
-        self.assertIn('/commands/vector', out)
-
-        # With the 513dc entries alongside the 15 historical 7c533 entries, live CLI passes cleanly.
-        breaks_ok = self.dir / 'ok.toml'
-        breaks_ok.write_text(preamble + ''.join(historical_cli) + removal_513)
-        code, out, err = self.run_main(['--surface', 'cli', '--current', str(live_path), '--breaks', str(breaks_ok)])
+""")
+        args.extend(['--breaks', str(breaks)])
+        code, out, err = self.run_main(args)
         self.assertEqual(code, 0, out + err)
-
-        # Recording a post-513dc removal under bootstrap-7c533eaa9042 instead is rejected as stale.
-        bad_7c5 = removal_513.replace('bootstrap-513dc1c37706', 'bootstrap-7c533eaa9042')
-        breaks_bad = self.dir / 'bad-7c5.toml'
-        breaks_bad.write_text(preamble + ''.join(historical_cli) + removal_513 + bad_7c5)
-        code, _, err = self.run_main(['--surface', 'cli', '--current', str(live_path), '--breaks', str(breaks_bad)])
+        live_path.write_text(json.dumps(api.core_cli()))
+        code, _, err = self.run_main(args)
         self.assertEqual(code, 2)
         self.assertIn('stale or unmatched compatibility entry', err)
 
