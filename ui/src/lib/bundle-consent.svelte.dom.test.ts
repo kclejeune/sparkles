@@ -145,8 +145,11 @@ class World {
     return !this.checking && !this.failed && has(this.who, ds, need);
   }
 
+  #generation = 0;
+
   /** The caller is read again, by a read that starts now. */
   startRead() {
+    this.#generation++;
     for (const r of this.reads) r.outdated = true;
     this.checking = true;
   }
@@ -166,6 +169,7 @@ class World {
     after?: (how: 'ok' | 'refused' | 'failed') => void,
   ): Promise<Response> {
     const { promise, resolve, reject } = Promise.withResolvers<Response>();
+    const generation = this.#generation;
     const entry: Waiting = {
       name,
       answer: (how) => {
@@ -178,7 +182,13 @@ class World {
                 { status: how === 'refused' ? 401 : 500 },
               );
         if (after) after(how);
-        else if (how === 'refused') this.refuse();
+        // Only a current source request can invalidate this caller. Ping is
+        // independent of the catalog and always checks again on refusal.
+        else if (
+          how === 'refused' &&
+          (name === 'ping' || (generation === this.#generation && !signal?.aborted))
+        )
+          this.refuse();
         resolve(response);
       },
     };

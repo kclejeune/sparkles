@@ -695,3 +695,29 @@ propTest(
     .cover('sent', 5)
     .cover('stopped', 10),
 );
+
+test.each(['probe', 'save'])(
+  'a late 401 from a previous %s leaves the new editor open',
+  async (kind) => {
+    const close = await open();
+    try {
+      const send = kind === 'probe' ? () => void sourceCatalog.refresh() : await prepare('edit');
+      server.holding = true;
+      send();
+      await settle(server);
+      expect(server.waiting).toHaveLength(1);
+      server.holding = false;
+      server.caller = { name: 'bob', grant: 'server-admin' };
+      await signIn(server);
+      await prepare('edit');
+      const editor = dialog();
+      server.release(0, 401);
+      await settle(server);
+      expect(server.heldReads).toHaveLength(0);
+      expect(dialog()).toBe(editor);
+      expect(document.body.textContent).toContain('bob-private');
+    } finally {
+      await close();
+    }
+  },
+);

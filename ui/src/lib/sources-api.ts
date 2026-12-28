@@ -4,6 +4,7 @@
 
 import type { components } from '../../../js/client/src/openapi';
 import { json, request, type Task } from './api';
+import { auth } from './auth.svelte';
 
 type Schemas = components['schemas'];
 
@@ -41,34 +42,47 @@ function versionOf(id: string, version: string): string {
 }
 
 type BeforeSend = () => void;
+type SourceOptions = Parameters<typeof json>[1];
+
+/** A late refusal must not close the new caller's view of the catalog. */
+function options(init?: SourceOptions) {
+  const { tenure } = auth;
+  return {
+    onUnauthorized: () => {
+      if (!tenure.aborted && !init?.signal?.aborted) return auth.unauthorized();
+    },
+    ...init,
+  };
+}
 
 function send(
   beforeSend: BeforeSend | undefined,
   method: string,
   body?: unknown,
   headers: Record<string, string> = {},
-): ReadOptions {
-  return body === undefined
-    ? { method, headers, beforeSend }
-    : {
-        method,
-        beforeSend,
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify(body),
-      };
+): SourceOptions {
+  return options(
+    body === undefined
+      ? { method, headers, beforeSend }
+      : {
+          method,
+          beforeSend,
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify(body),
+        },
+  );
 }
-
-type ReadOptions = Parameters<typeof json>[1];
 
 /**
  * Every resource that the caller may see. This is also the capability probe: a caller without
  * a catalog grant gets `404`.
  */
-export const listResources = (init?: ReadOptions) => json<ResourceList>('/$/resources', init);
+export const listResources = (init?: SourceOptions) =>
+  json<ResourceList>('/$/resources', options(init));
 
 /** One resource with the entity tag that an edit names. */
 export async function readResource(id: string): Promise<{ resource: Resource; etag: string }> {
-  const res = await request(resource(id), { headers: { Accept: 'application/json' } });
+  const res = await request(resource(id), options({ headers: { Accept: 'application/json' } }));
   return { resource: (await res.json()) as Resource, etag: res.headers.get('ETag') ?? '' };
 }
 
@@ -95,14 +109,14 @@ export const acceptTerms = (id: string, beforeSend?: BeforeSend) =>
 export const withdrawTerms = (id: string, beforeSend?: BeforeSend) =>
   json<Resource>(`${resource(id)}/acceptance`, send(beforeSend, 'DELETE'));
 
-export const resourceUsage = (id: string, init?: ReadOptions) =>
-  json<ResourceUsage>(`${resource(id)}/usage`, init);
-export const readSchedule = (id: string, init?: ReadOptions) =>
-  json<SourceSchedule>(`${resource(id)}/schedule`, init);
+export const resourceUsage = (id: string, init?: SourceOptions) =>
+  json<ResourceUsage>(`${resource(id)}/usage`, options(init));
+export const readSchedule = (id: string, init?: SourceOptions) =>
+  json<SourceSchedule>(`${resource(id)}/schedule`, options(init));
 export const writeSchedule = (id: string, body: SourceScheduleInput, beforeSend?: BeforeSend) =>
   json<SourceSchedule>(`${resource(id)}/schedule`, send(beforeSend, 'PUT', body));
-export const licenseReport = (id: string, version: string, init?: ReadOptions) =>
-  json<LicenseReport>(`${resource(id)}/license?version=${enc(version)}`, init);
+export const licenseReport = (id: string, version: string, init?: SourceOptions) =>
+  json<LicenseReport>(`${resource(id)}/license?version=${enc(version)}`, options(init));
 export const noticePath = (id: string, version: string) =>
   `${resource(id)}/notice?version=${enc(version)}`;
 
@@ -123,8 +137,8 @@ export const promoteVersion = (
  * A version with every import that it pins, directly or not. A record leaves out the imports
  * that are hidden from the caller, while this read is refused when there are any.
  */
-export const importLock = (id: string, version: string, init?: ReadOptions) =>
-  json<SourceImportLock>(`${versionOf(id, version)}/lock`, init);
+export const importLock = (id: string, version: string, init?: SourceOptions) =>
+  json<SourceImportLock>(`${versionOf(id, version)}/lock`, options(init));
 export const installBundle = (id: string, version: string, ds: string, beforeSend?: BeforeSend) =>
   json<SourceTask>(
     `${versionOf(id, version)}/bundle/${enc(ds)}?async=true`,
@@ -144,8 +158,8 @@ export const loadRecipe = (
     `/$/sources/${enc(ds)}/load?async=true`,
     send(beforeSend, 'POST', recipe, ifMatch ? { 'If-Match': ifMatch } : {}),
   );
-export const readManifest = (ds: string, commit: number, init?: ReadOptions) =>
-  json<SourceProvenance>(`/$/sources/${enc(ds)}/manifests/${commit}`, init);
+export const readManifest = (ds: string, commit: number, init?: SourceOptions) =>
+  json<SourceProvenance>(`/$/sources/${enc(ds)}/manifests/${commit}`, options(init));
 export const reloadManifest = (ds: string, commit: number, beforeSend?: BeforeSend) =>
   json<SourceTask>(
     `/$/sources/${enc(ds)}/manifests/${commit}/reload?async=true`,
@@ -156,5 +170,5 @@ export const harvest = (kind: HarvestKind, document: string, beforeSend?: Before
   json<HarvestPreview>('/$/sources/harvest', send(beforeSend, 'POST', { kind, document }));
 
 /** The totals of the source store, for server administrators. */
-export const sourceStorage = (init?: ReadOptions) =>
-  json<SourceStorage>('/$/sources/storage', init);
+export const sourceStorage = (init?: SourceOptions) =>
+  json<SourceStorage>('/$/sources/storage', options(init));
