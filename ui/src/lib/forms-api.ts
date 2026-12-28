@@ -1,7 +1,7 @@
 // The routes of editing forms (docs/specs/U02-shape-driven-forms.md §3): the form model
 // of a resource, the check of a form's changes and their save.
 
-import { ApiError, json, request } from './api';
+import { ApiError, json, request, workspaceRead } from './api';
 import { onBranch } from './branches';
 import type { FieldChange, FieldResult, FormModel, NodeChange } from './forms';
 import type { Term, Receipt } from './api';
@@ -43,7 +43,7 @@ export async function getForm(
   if (opts.shapes) p.set('shapes', opts.shapes);
   if (opts.nested) p.set('nested', 'true');
   const response = await request(`/$/forms/${enc(onBranch(ds, opts.branch))}?${p}`, {
-    signal: opts.signal,
+    ...workspaceRead(opts.signal),
     cache: 'no-store',
   });
   const model = (await response.json()) as FormModel;

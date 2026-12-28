@@ -145,7 +145,7 @@
     const ctl = new AbortController();
     assistantSettings(name, ctl.signal)
       .then((s) => {
-        if (ds === name) canAsk = !!s?.status?.ask;
+        if (!ctl.signal.aborted && ds === name) canAsk = !!s?.status?.ask;
       })
       .catch(() => {});
     return () => ctl.abort();
@@ -715,7 +715,10 @@
     if (untrack(() => editable[`${name}|${iri}`]) !== undefined) return;
     const c = new AbortController();
     getForm(onBranch(name, overviewBranch), iri, { signal: c.signal }).then(
-      (m) => (editable[`${name}|${iri}`] = m.editable && m.fields.some((f) => f.editable)),
+      (m) => {
+        if (!c.signal.aborted)
+          editable[`${name}|${iri}`] = m.editable && m.fields.some((f) => f.editable);
+      },
       () => {},
     );
     return () => c.abort();
@@ -730,7 +733,10 @@
     if (untrack(() => creatable[`${name}|${c}`]) !== undefined) return;
     const ctl = new AbortController();
     getForm(name, '', { class: c, signal: ctl.signal }).then(
-      (m) => (creatable[`${name}|${c}`] = m.editable && m.fields.some((f) => f.editable)),
+      (m) => {
+        if (!ctl.signal.aborted)
+          creatable[`${name}|${c}`] = m.editable && m.fields.some((f) => f.editable);
+      },
       () => {},
     );
     return () => ctl.abort();
@@ -2770,16 +2776,14 @@
     const name = resourceTarget;
     mapIndex = null;
     if (!name) return;
-    let live = true;
+    const ctl = new AbortController();
     api
-      .vectorProjections(name)
+      .vectorProjections(name, ctl.signal)
       .then((s) => {
-        if (live && name === resourceTarget) mapIndex = s.indexes[0]?.name ?? null;
+        if (!ctl.signal.aborted && name === resourceTarget) mapIndex = s.indexes[0]?.name ?? null;
       })
       .catch(() => {});
-    return () => {
-      live = false;
-    };
+    return () => ctl.abort();
   });
 
   // `?selection=1` (Open as graph on another page, such as the embedding map) draws the

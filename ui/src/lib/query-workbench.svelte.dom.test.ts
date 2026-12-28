@@ -1,5 +1,6 @@
 import { gen, property } from '@anomaly/tear/pbt';
 import { propTest } from '@anomaly/tear/pbt/vitest';
+import { afterNavigate } from '$app/navigation';
 import { EditorView } from '@codemirror/view';
 import { expect, test, vi } from 'vitest';
 import { normalizeResult, storedQuery, type SparklesResult } from './api';
@@ -21,7 +22,7 @@ vi.mock('$app/navigation', () => ({
     history.replaceState({}, '', url);
   },
 }));
-const route = { url: new URL('http://localhost/ui/query') };
+const route = $state({ url: new URL('http://localhost/ui/query') });
 vi.mock('$app/state', () => ({
   page: {
     get url() {
@@ -343,29 +344,70 @@ test('a saved link is consumed once across a same-caller recheck', async () => {
   }
 });
 
-test('a cancelled live plan cannot recheck the caller when its progress stream answers 401', async () => {
-  const { server, close } = await open('', new QueryServer(), () =>
-    localStorage.setItem('sparkles.lint', 'false'),
-  );
+test.each(['stream', 'poll'])(
+  'a cancelled live plan cannot recheck the caller when its %s answers 401',
+  async (source) => {
+    const { server, close } = await open('', new QueryServer(), () =>
+      localStorage.setItem('sparkles.lint', 'false'),
+    );
+    try {
+      const poll = server.holdNext('/$/running?dataset=wiki');
+      runButton()!.click();
+      await server.settle();
+      vi.advanceTimersByTime(LIVE_AFTER_MS);
+      await server.settle();
+      const signal = source === 'poll' ? poll.signal : server.progressSignal;
+      expect(signal?.aborted).toBe(false);
+      button('Cancel')!.click();
+      await server.settle();
+      expect(signal?.aborted).toBe(true);
+      runButton()!.click();
+      await server.settle();
+      poll.response.resolve(source === 'poll' ? reply({ error: 'refused' }, 401) : reply([]));
+      server.progress.resolve(reply({ error: 'refused' }, source === 'stream' ? 401 : 404));
+      await server.settle();
+      expect(server.heldReads).toHaveLength(0);
+      expect(server.runs[1].signal.aborted).toBe(false);
+      server.runs[1].finish();
+      server.runs[0].finish();
+      await server.settle();
+      expect(results()).toContain(server.runs[1].marker);
+    } finally {
+      await close();
+    }
+  },
+);
+
+test.each([
+  ['assistant', '/$/assistant/wiki'],
+  ['definition', '/$/queries/wiki/private-alice'],
+  ['Ask history', '/$/asks/wiki?limit=50'],
+])('a retired %s 401 cannot interrupt a run on the next dataset', async (kind, path) => {
+  const server = new QueryServer();
+  if (kind === 'Ask history')
+    server.holdNext('/$/assistant/wiki').response.resolve(reply({ status: { historyDays: 7 } }));
+  const old = server.holdNext(path);
+  const { close } = await open(kind === 'definition' ? '?saved=private-alice' : '', server);
   try {
+    if (kind === 'Ask history') {
+      button('Library')!.click();
+      await server.settle();
+    }
+    expect(old.signal?.aborted).toBe(false);
+    app.setDataset('notes');
+    await server.settle();
     runButton()!.click();
     await server.settle();
-    vi.advanceTimersByTime(LIVE_AFTER_MS);
+    const [next] = server.runs;
+    expect(next.path).toBe('/notes/sparql');
+    old.response.resolve(reply({ error: 'refused' }, 401));
     await server.settle();
-    expect(server.progressSignal?.aborted).toBe(false);
-    button('Cancel')!.click();
-    await server.settle();
-    expect(server.progressSignal?.aborted).toBe(true);
-    runButton()!.click();
-    await server.settle();
-    server.progress.resolve(reply({ error: 'refused' }, 401));
-    await server.settle();
+    expect(old.signal?.aborted).toBe(true);
     expect(server.heldReads).toHaveLength(0);
-    expect(server.runs[1].signal.aborted).toBe(false);
-    server.runs[1].finish();
-    server.runs[0].finish();
+    expect(next.signal.aborted).toBe(false);
+    next.finish();
     await server.settle();
-    expect(results()).toContain(server.runs[1].marker);
+    expect(results()).toContain(next.marker);
   } finally {
     await close();
   }
@@ -439,6 +481,83 @@ test('a fragment handoff checks its branch before sending its query for validati
     expect(document.querySelector('.cm-content')?.textContent).toContain('fromLink');
     expect(location.hash).toBe('');
     expect(server.runs).toHaveLength(0);
+  } finally {
+    await close();
+  }
+});
+
+test('checking the same caller never runs a fragment handoff with a historical selector', async () => {
+  const link = encodeHandoff({ dataset: 'wiki', query: 'SELECT ?fromLink {}', atCommit: 2 });
+  const { server, close } = await open('?ds=wiki&at=commit:2#ask=' + link);
+  try {
+    expect(server.checks).toEqual(['/wiki/check']);
+    expect(location.hash).toBe('');
+    expect(server.runs).toHaveLength(0);
+    await server.recheck();
+    await server.confirm();
+    expect(document.querySelector('.cm-content')?.textContent).toContain('fromLink');
+    expect(server.runs).toHaveLength(0);
+  } finally {
+    await close();
+  }
+});
+
+test('checking the same caller never resubmits a pinned Ask result', async () => {
+  const { server, close } = await open('?ds=wiki&branch=dev&at=commit:2', new QueryServer(), () => {
+    app.queryAt = 'commit:2';
+    queueTurn();
+  });
+  try {
+    expect(results()).toContain('private Alice row');
+    expect(server.runs).toHaveLength(0);
+    await server.recheck();
+    await server.confirm();
+    expect(document.querySelector('.cm-content')?.textContent).toContain('privateAlice');
+    expect(app.queryAt).toBe('commit:2');
+    expect(server.runs).toHaveLength(0);
+  } finally {
+    await close();
+  }
+});
+
+test('a history link runs once per navigation and a recheck leaves an edited draft unsubmitted', async () => {
+  const { server, close } = await open('?ds=wiki&at=commit:2');
+  try {
+    expect(server.runs).toHaveLength(1);
+    server.runs[0].finish();
+    await server.settle();
+    document.querySelector<HTMLButtonElement>('.options-toggle')!.click();
+    await server.settle();
+    document.querySelector<HTMLButtonElement>('[aria-label="Read the head"]')!.click();
+    edit('SELECT ?unsent {}');
+    await server.settle();
+    expect(route.url.searchParams.has('at')).toBe(true);
+    expect(new URL(location.href).searchParams.has('at')).toBe(false);
+    await server.recheck();
+    await server.confirm();
+    expect(document.querySelector('.cm-content')?.textContent).toContain('unsent');
+    expect(app.queryAt).toBe('');
+    expect(server.runs).toHaveLength(1);
+
+    // A real same-route navigation can request the same historical selector again.
+    const from = route.url;
+    history.replaceState({}, '', from);
+    route.url = new URL(location.href);
+    await server.settle();
+    const onNavigation = vi.mocked(afterNavigate).mock.calls.at(-1)![0];
+    const id = '/query';
+    onNavigation({
+      from: { route: { id }, url: from },
+      to: { route: { id }, url: route.url },
+    } as Parameters<typeof onNavigation>[0]);
+    await server.settle();
+    expect(app.queryAt).toBe('commit:2');
+    expect(server.runs).toHaveLength(2);
+    server.runs[1].finish();
+    await server.settle();
+    await server.recheck();
+    await server.confirm();
+    expect(server.runs).toHaveLength(2);
   } finally {
     await close();
   }

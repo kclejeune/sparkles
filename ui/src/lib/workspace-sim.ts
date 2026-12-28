@@ -7,7 +7,21 @@ import { app, toasts } from './app.svelte';
 import { auth } from './auth.svelte';
 import { may, reply, settle, signIn, SimServer, type Request } from './auth-sim';
 
+type HeldRead = {
+  response: PromiseWithResolvers<Response>;
+  signal?: AbortSignal | null;
+};
+
 export class WorkspaceServer extends SimServer {
+  #pending = new Map<string, HeldRead>();
+
+  /** Hold one response even if the browser cancels it after dispatch. */
+  holdNext(path: string) {
+    const read: HeldRead = { response: Promise.withResolvers<Response>() };
+    this.#pending.set(path, read);
+    return read;
+  }
+
   constructor() {
     super(['wiki', 'notes']);
     this.caller = { name: 'alice', grant: 'read' };
@@ -30,7 +44,12 @@ export class WorkspaceServer extends SimServer {
     )
       this.faults.push(`${method} ${path}`);
     if (init.signal?.aborted) return Promise.reject(init.signal.reason);
-    const result = this.read(url, text, init.signal ?? null);
+    const held = this.#pending.get(path);
+    if (held) {
+      this.#pending.delete(path);
+      held.signal = init.signal ?? null;
+    }
+    const result = held?.response.promise ?? this.read(url, text, init.signal ?? null);
     if (result) {
       if (!may(this.confirmed, 'read') || !auth.reader)
         this.faults.push(`unconfirmed read ${path}`);

@@ -25,7 +25,7 @@
 
   setQueryScope(() => {
     if (!incoming) return null;
-    const opening = link;
+    const opening = { link };
     if (name && name !== app.current) app.setDataset(name);
     app.queryBranch = branch ?? '';
     app.queryAt =

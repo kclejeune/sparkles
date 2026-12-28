@@ -265,10 +265,12 @@
 
   const DEFAULT_QUERY = EXAMPLES[0].query;
   const previousDataset = app.current;
-  const urlParams = page.url.searchParams;
-  const fromUrl = urlParams.has('at') || urlParams.has('from') || urlParams.has('against');
   const readScope = getQueryScope();
-  const initialLink = readScope();
+  const navigation = readScope();
+  // An access remount restores the controls from the shallow address. Only a
+  // new navigation can request an automatic history read.
+  const urlParams = navigation ? page.url.searchParams : address().searchParams;
+  const fromUrl = urlParams.has('at') || urlParams.has('from') || urlParams.has('against');
 
   // The layout mounts only for a confirmed reader. Never restore an unowned
   // browser draft (which may contain a private saved query) into a signed-in session.
@@ -925,7 +927,10 @@
   });
 
   const savedReads = new LatestRun();
-  onDestroy(() => savedReads.abortAll());
+  $effect.pre(() => {
+    void target;
+    return () => savedReads.abortAll();
+  });
   async function openSaved(item: api.StoredQuery) {
     savedOpen = false;
     if (!ds) return;
@@ -1304,7 +1309,7 @@
     askApi
       .assistantSettings(name, ctl.signal)
       .then((s) => {
-        if (ds === name) assistant = s?.status ?? null;
+        if (!ctl.signal.aborted && ds === name) assistant = s?.status ?? null;
       })
       .catch(() => {});
     return () => ctl.abort();
@@ -1755,9 +1760,11 @@
     askApi
       .askHistory(name, ctl.signal)
       .then((list) => {
-        if (ds === name) serverAsked = askedFromRecords(list);
+        if (!ctl.signal.aborted && ds === name) serverAsked = askedFromRecords(list);
       })
-      .catch(() => (serverAsked = null));
+      .catch(() => {
+        if (!ctl.signal.aborted) serverAsked = null;
+      });
     return () => ctl.abort();
   });
 
@@ -3110,8 +3117,9 @@
     // the dataset that was opened next. `page.url` is the address the page was opened with.
     const params = page.url.searchParams;
     const reused = from?.route.id === to.route.id;
-    if (reused) {
-      const link = readScope();
+    const incoming = reused && readScope();
+    if (incoming) {
+      const { link } = incoming;
       timeFrom = params.get('from') ?? '';
       timeAgainst = params.get('against') ?? '';
       compare = !!(timeFrom || timeAgainst);
@@ -3124,7 +3132,7 @@
     // `saved` is used once. The address no longer has it after that, but `page.url` does.
     const savedName = to.url.searchParams.get('saved');
     if (!savedName) {
-      if (reused && timeOpen) void tick().then(readHistoryLink);
+      if (incoming && timeOpen) void tick().then(readHistoryLink);
       return;
     }
     // Let the scope effect restore the destination tabs before capturing the draft.
@@ -3765,7 +3773,7 @@
         }
       }
     }
-    if (initialLink) openLink(initialLink);
+    if (navigation?.link) openLink(navigation.link);
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
       if (e.defaultPrevented || el?.closest?.('dialog')) return;
@@ -3801,7 +3809,8 @@
     window.addEventListener('keydown', onKey);
     document.addEventListener('mousedown', onDoc);
     // a link with a commit reads it
-    if (fromUrl && !initialLink && !askHandoff && !urlParams.has('saved')) readHistoryLink();
+    if (navigation && fromUrl && !navigation.link && !askHandoff && !urlParams.has('saved'))
+      readHistoryLink();
     return () => {
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onDoc);

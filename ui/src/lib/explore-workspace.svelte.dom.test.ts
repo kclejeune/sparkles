@@ -141,8 +141,7 @@ function navigate(name = 'wiki', branch = '', iri = 'urn:root', tab = '') {
   route.url = url;
 }
 
-async function open(tab = '', refusal?: number) {
-  const server = new ExploreServer();
+async function open(tab = '', refusal?: number, server = new ExploreServer()) {
   server.caller = { name: 'alice', grant: 'server-admin' };
   server.refusal = refusal;
   navigate('wiki', '', tab ? '' : 'urn:root', tab);
@@ -178,6 +177,31 @@ test('a replaced focus cancels both reads and cannot restart details when its ed
     await close();
   }
 });
+
+test.each(['/$/vector-projections/wiki', '/$/forms/wiki?focus=urn%3Aroot'])(
+  'a retired %s lookup cannot interrupt a new branch with a late 401',
+  async (path) => {
+    const server = new ExploreServer();
+    const old = server.holdNext(path);
+    const { close } = await open('', undefined, server);
+    try {
+      expect(old.signal?.aborted).toBe(false);
+      navigate('wiki', 'dev');
+      await server.settle();
+      const next = server.find('detail');
+      expect(next.target).toBe('wiki@dev');
+      old.response.resolve(reply({ error: 'refused' }, 401));
+      await server.settle();
+      expect(old.signal?.aborted).toBe(true);
+      expect(server.heldReads).toHaveLength(0);
+      expect(next.signal?.aborted).toBe(false);
+      await server.answerOne(next);
+      expect(body()).toContain(next.marker);
+    } finally {
+      await close();
+    }
+  },
+);
 
 test('a superseded schema 401 cannot interrupt the new dataset', async () => {
   const { server, close } = await open('schema');

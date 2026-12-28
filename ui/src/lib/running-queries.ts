@@ -1,7 +1,7 @@
 // The queries a server is running now (`GET /$/running`), with their live progress.
 // The server never reports their text.
 
-import { json } from './api';
+import { json, workspaceRead } from './api';
 import { MAIN, splitTarget } from './branches';
 import { fmtBytes, fmtMs } from './format';
 
@@ -26,7 +26,7 @@ export type RunningQuery = {
 
 export function listRunning(dataset: string, signal?: AbortSignal) {
   return json<RunningQuery[]>('/$/running?dataset=' + enc(dataset), {
-    signal,
+    ...workspaceRead(signal),
     cache: 'no-store',
   });
 }

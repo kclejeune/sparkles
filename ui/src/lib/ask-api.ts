@@ -299,7 +299,10 @@ export type AssistantSettings = {
 };
 
 export const assistantSettings = (ds: string, signal?: AbortSignal) =>
-  json<AssistantSettings>(`/$/assistant/${enc(ds)}`, { signal, cache: 'no-store' });
+  json<AssistantSettings>(`/$/assistant/${enc(ds)}`, {
+    ...workspaceRead(signal),
+    cache: 'no-store',
+  });
 
 /** The body of `POST /{ds}/ask`. */
 export type AskRequest = {
@@ -712,7 +715,7 @@ export async function askHistory(
   const q = new URLSearchParams({ limit: String(o.limit ?? 50) });
   if (o.thread) q.set('thread', o.thread);
   const body = await json<{ asks: AskRecord[] }>(`/$/asks/${enc(ds)}?${q}`, {
-    signal,
+    ...workspaceRead(signal),
     cache: 'no-store',
   });
   return body?.asks ?? [];

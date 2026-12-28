@@ -3487,7 +3487,7 @@ export type ProjectableIndex = {
  */
 export const vectorProjections = (ds: string, signal?: AbortSignal) =>
   json<{ limited: boolean; indexes: ProjectableIndex[] }>(`/$/vector-projections/${enc(ds)}`, {
-    signal,
+    ...workspaceRead(signal),
     cache: 'no-store',
   });
 
