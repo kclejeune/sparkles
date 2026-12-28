@@ -40,10 +40,6 @@ fn not_found(ds: &str, name: &str) -> ApiError {
     )
 }
 
-fn etag(v: u64) -> HeaderValue {
-    HeaderValue::from_str(&format!("\"v{v}\"")).unwrap_or(HeaderValue::from_static("\"v0\""))
-}
-
 /// The owner a management request names with `?owner=`.
 fn owner_param(params: &Params) -> Option<String> {
     params
@@ -153,7 +149,7 @@ pub(super) async fn get_query(
         .ok_or_else(|| not_found(&ds.name, &name))?;
     let mut r = Json(stored_json(&ds, &name, &s)).into_response();
     r.headers_mut()
-        .insert(header::ETAG, etag(s.version.version));
+        .insert(header::ETAG, super::version::etag(s.version.version));
     Ok(r)
 }
 
@@ -181,44 +177,8 @@ pub(super) async fn versions(
     ))
 }
 
-/// The version an `If-Match` or `If-None-Match: *` header requires (`Some(0)`: none).
 fn precondition(headers: &HeaderMap, exists: bool) -> ApiResult<Option<u64>> {
-    let text = |h| headers.get(h).and_then(|v: &HeaderValue| v.to_str().ok());
-    if let Some(m) = text(header::IF_NONE_MATCH) {
-        return if m.trim() == "*" {
-            Ok(Some(0))
-        } else {
-            Err(err(
-                StatusCode::BAD_REQUEST,
-                "If-None-Match takes * only here",
-            ))
-        };
-    }
-    let Some(m) = text(header::IF_MATCH) else {
-        return Ok(None);
-    };
-    let m = m.trim();
-    if m == "*" {
-        return if exists {
-            Ok(None)
-        } else {
-            Err(err(
-                StatusCode::PRECONDITION_FAILED,
-                "the stored query does not exist",
-            ))
-        };
-    }
-    m.trim_start_matches("W/")
-        .trim_matches('"')
-        .strip_prefix('v')
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Some)
-        .ok_or_else(|| {
-            err(
-                StatusCode::BAD_REQUEST,
-                "If-Match must be a version tag such as \"v3\"",
-            )
-        })
+    super::version::precondition(headers, exists, "the stored query does not exist")
 }
 
 /// `PUT /$/queries/{ds}/{name}`: the JSON definition, with an optional `message`.
@@ -318,8 +278,10 @@ pub(super) async fn put_query(
         let mut body = stored_json(&ds, &name, &saved.stored);
         body["changed"] = saved.changed.into();
         let mut r = (status, Json(body)).into_response();
-        r.headers_mut()
-            .insert(header::ETAG, etag(saved.stored.version.version));
+        r.headers_mut().insert(
+            header::ETAG,
+            super::version::etag(saved.stored.version.version),
+        );
         Ok(r)
     })
     .await

@@ -817,10 +817,6 @@ pub(super) async fn api_schema(st: St, Path(ds_name): Path<String>) -> ApiResult
     Ok((content_type, c.api_sdl.clone()).into_response())
 }
 
-fn etag(v: u64) -> HeaderValue {
-    HeaderValue::from_str(&format!("\"v{v}\"")).unwrap_or(HeaderValue::from_static("\"v0\""))
-}
-
 fn stored_json(ds: &Dataset, s: &sparkles_graphql::Stored) -> J {
     let mut j = serde_json::to_value(s).unwrap_or_default();
     if let Some(o) = j.as_object_mut() {
@@ -850,7 +846,7 @@ pub(super) async fn get_config(st: St, Path(ds_name): Path<String>, uri: Uri) ->
     })?;
     let mut r = Json(stored_json(&ds, &s)).into_response();
     r.headers_mut()
-        .insert(header::ETAG, etag(s.version.version));
+        .insert(header::ETAG, super::version::etag(s.version.version));
     Ok(r)
 }
 
@@ -862,44 +858,8 @@ pub(super) async fn versions(st: St, Path(ds_name): Path<String>) -> ApiResult<J
     ))
 }
 
-/// The version an `If-Match` or `If-None-Match: *` header requires (`Some(0)`: none).
 fn precondition(headers: &HeaderMap, exists: bool) -> ApiResult<Option<u64>> {
-    let text = |h| headers.get(h).and_then(|v: &HeaderValue| v.to_str().ok());
-    if let Some(m) = text(header::IF_NONE_MATCH) {
-        return if m.trim() == "*" {
-            Ok(Some(0))
-        } else {
-            Err(err(
-                StatusCode::BAD_REQUEST,
-                "If-None-Match takes * only here",
-            ))
-        };
-    }
-    let Some(m) = text(header::IF_MATCH) else {
-        return Ok(None);
-    };
-    let m = m.trim();
-    if m == "*" {
-        return if exists {
-            Ok(None)
-        } else {
-            Err(err(
-                StatusCode::PRECONDITION_FAILED,
-                "no GraphQL configuration is installed",
-            ))
-        };
-    }
-    m.trim_start_matches("W/")
-        .trim_matches('"')
-        .strip_prefix('v')
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Some)
-        .ok_or_else(|| {
-            err(
-                StatusCode::BAD_REQUEST,
-                "If-Match must be a version tag such as \"v3\"",
-            )
-        })
+    super::version::precondition(headers, exists, "no GraphQL configuration is installed")
 }
 
 /// `?force=true`: change the schema although stored GraphQL queries do not fit it.
@@ -1007,7 +967,7 @@ pub(super) async fn put_config(
                 body["warnings"] = warnings.into();
                 let mut r = (status, Json(body)).into_response();
                 r.headers_mut()
-                    .insert(header::ETAG, etag(saved.stored.version.version));
+                    .insert(header::ETAG, super::version::etag(saved.stored.version.version));
                 Ok(r)
             }
             Err(e) => match sdl_errors(&e) {

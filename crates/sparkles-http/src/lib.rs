@@ -157,6 +157,7 @@ mod timeline;
 mod validation;
 #[cfg(not(any(feature = "shacl", feature = "shex")))]
 use self::validation as quality;
+mod version;
 pub mod warm;
 
 pub use sparkles::reasoning::INFERRED_GRAPH;

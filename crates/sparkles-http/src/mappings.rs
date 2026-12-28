@@ -15,7 +15,7 @@ use super::{
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Multipart, Path};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use serde_json::{Value as J, json};
 use sparkles::Error;
@@ -38,10 +38,6 @@ fn not_found(ds: &str, name: &str) -> ApiError {
         StatusCode::NOT_FOUND,
         format!("no stored mapping '{name}' in /{ds}"),
     )
-}
-
-fn etag(v: u64) -> HeaderValue {
-    HeaderValue::from_str(&format!("\"v{v}\"")).unwrap_or(HeaderValue::from_static("\"v0\""))
 }
 
 /// The connections a mapping names that the server does not declare.
@@ -166,7 +162,7 @@ pub(super) async fn get_mapping(
         _ => Json(stored_json(&st, &ds, &name, &s, true)).into_response(),
     };
     r.headers_mut()
-        .insert(header::ETAG, etag(s.version.version));
+        .insert(header::ETAG, super::version::etag(s.version.version));
     Ok(r)
 }
 
@@ -186,44 +182,8 @@ pub(super) async fn versions(
     ))
 }
 
-/// The version an `If-Match` or `If-None-Match: *` header requires (`Some(0)`: none).
 fn precondition(headers: &HeaderMap, exists: bool) -> ApiResult<Option<u64>> {
-    let text = |h| headers.get(h).and_then(|v: &HeaderValue| v.to_str().ok());
-    if let Some(m) = text(header::IF_NONE_MATCH) {
-        return if m.trim() == "*" {
-            Ok(Some(0))
-        } else {
-            Err(err(
-                StatusCode::BAD_REQUEST,
-                "If-None-Match takes * only here",
-            ))
-        };
-    }
-    let Some(m) = text(header::IF_MATCH) else {
-        return Ok(None);
-    };
-    let m = m.trim();
-    if m == "*" {
-        return if exists {
-            Ok(None)
-        } else {
-            Err(err(
-                StatusCode::PRECONDITION_FAILED,
-                "the stored mapping does not exist",
-            ))
-        };
-    }
-    m.trim_start_matches("W/")
-        .trim_matches('"')
-        .strip_prefix('v')
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Some)
-        .ok_or_else(|| {
-            err(
-                StatusCode::BAD_REQUEST,
-                "If-Match must be a version tag such as \"v3\"",
-            )
-        })
+    super::version::precondition(headers, exists, "the stored mapping does not exist")
 }
 
 /// `PUT /$/mappings/{ds}/{name}`: the mapping text, with `Content-Type` naming its kind
@@ -297,8 +257,10 @@ pub(super) async fn put_mapping(
         let mut body = stored_json(&st, &ds, &name, &saved.stored, false);
         body["changed"] = saved.changed.into();
         let mut r = (status, Json(body)).into_response();
-        r.headers_mut()
-            .insert(header::ETAG, etag(saved.stored.version.version));
+        r.headers_mut().insert(
+            header::ETAG,
+            super::version::etag(saved.stored.version.version),
+        );
         Ok(r)
     })
     .await
