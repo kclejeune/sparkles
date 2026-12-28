@@ -11,15 +11,20 @@ verify effective grants before exposing a server beyond loopback.
 
 ```mermaid
 flowchart TD
-    req["Caller request"] --> net{"Host and CORS check"}
-    net -->|"Bad Host or origin"| r421["421 or 403 Refused"]
-    net -->|"Allowed"| auth{"Auth: Basic, Bearer, OIDC, mTLS"}
-    auth -->|"Invalid or anonymous"| r401["401 Unauthorized"]
-    auth -->|"Verified"| ds{"Unioned dataset grant"}
-    ds -->|"No dataset grant"| r404["404 Not Found"]
-    ds -->|"Granted"| perm{"Endpoint and write level"}
-    perm -->|"Denied"| r403["403 Forbidden"]
-    perm -->|"Allowed"| guard["Graph, triple, and outbound guards"]
+    req["Caller request"] --> mode{"Auth configured?"}
+    mode -->|"No (open server)"| open{"Host and Origin gate"}
+    open -->|"Refused"| r421["421 or 403 Refused"]
+    open -->|"Allowed"| local["Local principal"]
+    local --> guard["Graph, triple, and outbound guards"]
+    mode -->|"Yes"| auth{"Authenticate caller"}
+    auth -->|"Invalid credentials"| r401["401 Unauthorized"]
+    auth -->|"Anonymous or verified"| csrf{"Applicable Origin and CSRF check"}
+    csrf -->|"Refused"| r403c["403 Forbidden"]
+    csrf -->|"Allowed"| grant{"Unioned dataset and route grant"}
+    grant -->|"Anonymous, auth required or insufficient grant"| r401
+    grant -->|"Signed in, no dataset visibility"| r404["404 Not Found"]
+    grant -->|"Signed in, missing action grant"| r403["403 Forbidden"]
+    grant -->|"Granted"| guard
     guard --> eng["Query and write engine"]
 ```
 

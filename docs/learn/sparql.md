@@ -271,7 +271,7 @@ SELECT ?s ?p ?o {
 }
 ```
 
-The same structure extracts complete subgraphs from large ontologies, such as every triple describing every subclass of cellular component (`GO:0005575`) in the Gene Ontology:
+The same structure fetches the direct outgoing triples of every subclass of cellular component (`GO:0005575`) in the Gene Ontology without recursively extracting blank-node restrictions or full ontology subgraphs:
 
 ```sparql
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -283,22 +283,22 @@ SELECT ?s ?p ?o {
 }
 ```
 
-Three syntactic features make this pattern concise, and one planner rule makes it fast:
+Three syntactic features make this pattern valid and concise for retrieving outgoing triples of matching subjects, while its physical plan depends on how an engine schedules property paths against triple patterns:
 
 - **Variable predicate (`?p`):** matches every outgoing predicate of `?s` without listing property IRIs individually.
-- **Shared-subject semicolon (`;`):** joins both triple patterns on `?s` without repeating the subject variable.
+- **Shared-subject semicolon (`;`):** joins both patterns on `?s` without repeating the subject variable.
 - **Optional `WHERE`:** SPARQL grammar allows omitting the `WHERE` keyword immediately before the outer `{ ... }` block.
-- **Selective-first evaluation:** writing `?s ?p ?o` first does not trigger a full-graph scan. A cost-based planner evaluates the selective path first to produce a small set of matching subjects, then looks up each subject's outgoing triples via a prefix scan in the `SPO` index instead of scanning every triple in the store.
+- **Path scheduling and wide scans:** planners that reorder property paths ahead of wide triple patterns evaluate the selective path first and probe outgoing triples by subject. When an engine plans triple-pattern leaves before attaching property paths (as Sparkles does in a single basic graph pattern), an unrestricted `?s ?p ?o` leaf can drive a full scan unless the selective path is isolated in a subquery (such as `SELECT DISTINCT ?s { ?s rdfs:subClassOf+ GO:0005575 }`) or constrained by another selective triple pattern.
 
 ### Automatic query optimization
 
-Modern SPARQL engines perform five classes of optimization without manual query hints:
+Modern SPARQL engines apply five classes of eligible optimization without manual query hints:
 
-- **Join reordering:** statistics on predicate cardinality and distinct values let the planner evaluate the most selective triple patterns first regardless of written order.
-- **Filter pushdown and range scans:** selective `FILTER` conditions push down toward base scans, turning anchored string prefixes and numeric or calendar bounds into sorted index range lookups.
-- **Directed paths and early stopping:** property paths traverse from the more selective endpoint (or meet from both ends when both are constrained), while `ASK` and bounded `LIMIT` pipelines stop as soon as enough answers arrive.
+- **Join reordering:** statistics on predicate cardinality and distinct values let the planner evaluate selective triple patterns first regardless of written order.
+- **Filter pushdown, range scans, and ID masks:** eligible `FILTER` conditions push down toward base scans. Numeric range pushdown turns bounds on a scan's leading sorted column into index range scans, anchored string prefixes narrow vocabulary lookups, and numeric or calendar (`xsd:date` and `xsd:dateTime`) comparisons can evaluate via encoded ID masks and column filters without decoding every term.
+- **Directed paths and early stopping:** eligible property paths traverse from the more selective endpoint (or meet from both ends when both are constrained), while `ASK` and bounded `LIMIT` pipelines stop as soon as enough answers arrive.
 - **Correlated `EXISTS` and subquery decorrelation:** eligible `FILTER [NOT] EXISTS` blocks and subqueries rewrite into semi-joins, anti-joins, or batched probes instead of nested per-row loops.
-- **Top-k heaps:** `ORDER BY ... LIMIT k` maintains a bounded heap of `k` rows instead of sorting the entire intermediate multiset.
+- **Top-k execution:** eligible `ORDER BY ... LIMIT k` queries can read an ordered index or maintain a bounded heap instead of sorting the full intermediate multiset; `OFFSET` increases the required prefix (`OFFSET + LIMIT`), and Sparkles falls back to external sort under spill pressure or spilling `DISTINCT`.
 
 ### Optimizer limits
 
@@ -315,9 +315,9 @@ Five habits keep queries readable and predictable across engines:
 
 - **Anchor with constants or classes:** supply concrete IRIs, literals, or `rdf:type` constraints so the planner starts from tight cardinality estimates.
 - **Bind at least one path endpoint:** constrain either the subject or object of `+` and `*` paths whenever the question targets a specific subtree or neighborhood.
-- **Prefer explicit negation:** use `FILTER NOT EXISTS` or `MINUS` for exclusion instead of an `OPTIONAL` block paired with `!BOUND`, which obscures anti-join intent and risks extra outer-join rows.
-- **Use `VALUES` for finite lists:** replace long disjunction chains inside `FILTER` with an inline `VALUES` table that engines probe directly against indexes.
-- **Inspect the executed plan:** read the engine's `EXPLAIN` output before rewriting syntax by intuition, verifying actual join order, index selection, and intermediate row counts.
+- **Prefer explicit negation:** use `FILTER NOT EXISTS` or `MINUS` for exclusion instead of an `OPTIONAL` block paired with `!BOUND`, which obscures anti-join intent and risks extra outer-join rows. They are not interchangeable when variables are disjoint or when inner filters reference outer bindings.
+- **Use `VALUES` for finite lists:** replace long equality disjunctions inside `FILTER` with an inline values table when exact term matching fits the query. Inline values join on RDF term identity and preserve duplicate rows, whereas `=` compares numerically equal literals even across distinct lexical forms or datatypes.
+- **Inspect planned and observed execution:** read `EXPLAIN` output before rewriting syntax by intuition to check join order, index selection, and planner estimates. Sparkles `EXPLAIN` returns estimated cardinalities without running the query; observing actual row counts requires executing the query or reading progress reporting.
 
 ## Atomic mutations with SPARQL Update
 

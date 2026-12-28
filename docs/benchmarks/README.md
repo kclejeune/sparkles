@@ -43,7 +43,7 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 | [Loading and index builds](loading/README.md) | Bulk loads across suites, compressed inputs, and compaction. |
 | [Writes and updates](writes/README.md) | Durable commits, group commit, mixed load, and incremental views. |
 | [Language bindings](bindings/README.md) | Embedded JVM (Jena), Python, and Node.js API comparisons. |
-| [Natural-language questions](natural-language/README.md) | Offline and model-assisted SPARQL generation accuracy and latency. |
+| [Natural-language questions](natural-language/README.md) | Offline schema grounding, model-assisted SPARQL generation, and GraphRAG answer quality. |
 | [Memory and disk](memory/README.md) | Server RSS, index sizes, block-cache tradeoffs, and spill records. |
 
 [Recovery and startup checks](recovery/README.md) cover an installed catalog,

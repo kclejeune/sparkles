@@ -28,7 +28,7 @@ details and [Limits and tradeoffs](reference/limits.md) for subsystem caps.
 | JSON-LD 1.1 | Partial | In-scope 1.1 algorithm tests pass with inline contexts; CLI and server remote loading requires registered contexts, and RDF 1.2 triple terms and 1.0 mode are excluded ([limits](reference/limits.md#querying-and-execution)). |
 | GeoSPARQL 1.1 | Partial | 37 of 44 Oxigraph tests pass (axis order and unclosed rings); omits GML solids, 3D constructions, exact curves, and splitting line unions ([limits](reference/limits.md#search-spatial-and-graph-algorithms)). |
 | GraphQL | Partial | Schema-mapped reads, stored documents, and single-graph HTTP `POST` writes; omits subscriptions, multi-graph writes, and automatic persisted-query registration ([limits](reference/limits.md#querying-and-execution)). |
-| openCypher and Bolt | Partial | Read-only openCypher subset and Bolt listener; omits writes, list functions, comprehensions, shortest-path lowering, temporal constructors, and PROXY protocol ([limits](reference/limits.md#querying-and-execution)). |
+| openCypher and Bolt | Partial | Read-only openCypher subset and Bolt listener; omits writes, selected list functions (such as `head`, `last`, and `tail`), comprehensions, shortest-path lowering, temporal constructors, and PROXY protocol ([limits](reference/limits.md#querying-and-execution)). |
 | OpenAPI 3.1 and MCP | Complete | Advertised OpenAPI 3.1 spec generation and serving, plus stdio and Streamable HTTP MCP with OAuth 2.1 discovery ([limits](reference/limits.md#ai-agents-and-ingestion)). |
 
 ## Capability status
