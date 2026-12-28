@@ -747,16 +747,9 @@ def inventory(path, root=ROOT):
     if (data.get('enforced') != enforced or not isinstance(data.get('pending'), list)
             or set(data['pending']) != expected_pending):
         raise InputError('expected explicit v1 enforced and pending surfaces')
-    core = data['core']
-    if core != CORE_CAPTURE:
+    if data['core'] != CORE_CAPTURE:
         raise InputError('v1 core must name the approved source and CLI capture')
-    path = safe_path(root, core['cli_path'])
-    if hashlib.sha256(path.read_bytes()).hexdigest() != core['cli_sha256']:
-        raise InputError('v1 CLI baseline digest mismatch')
-    tree = load_json(path)
-    validate_cli(tree)
-    if tree.get('profile') != 'standard':
-        raise InputError('v1 CLI baseline must use the standard profile')
+    core_cli(root)
     b = data.get('baseline', {})
     if b.get('kind') not in {'bootstrap', 'release'} or not re.fullmatch(r'[0-9a-f]{40}', b.get('source', '')):
         raise InputError('baseline needs a kind and exact source commit')
@@ -765,6 +758,10 @@ def inventory(path, root=ROOT):
     if set(b) != {'id', 'kind', 'source', 'version', 'released', 'profile', 'features'}:
         raise InputError('unknown or missing baseline fields')
     version(b.get('version'))
+    if b['id'] == CORE_ID and (b['source'] != CORE_SOURCE or b['version'] != CORE_ID
+                              or data['http'] != CORE_HTTP
+                              or data['cli'] != {'path': CORE_CLI, 'sha256': CORE_SHA}):
+        raise InputError('unapproved 0.1.0 baseline source or capture')
     if b.get('profile') != 'standard' or not isinstance(b.get('features'), list) or not b['features'] or len(set(b['features'])) != len(b['features']):
         raise InputError('baseline needs an explicit standard feature profile')
     if b['kind'] == 'bootstrap' and b.get('released', True) is not False:
@@ -785,8 +782,21 @@ def inventory(path, root=ROOT):
             if value.get('info', {}).get('version') != expected:
                 raise InputError('OpenAPI baseline version differs from its declared kind/version')
             normalize_baseline_http(value, data)
+            if b['id'] == '0.1.0':
+                stable = [path for path, item in value['paths'].items()
+                          for method, operation in item.items()
+                          if method in METHODS and not experimental(operation)]
+                core = sum(path.startswith('/api/v1/') for path in stable)
+                if (core, len(stable) - core) != (60, 62):
+                    raise InputError('expected 60 native and 62 compatibility operations')
         else:
             validate_cli(value)
+            if b['id'] == '0.1.0':
+                roots = set(value['command']['commands']) - {'help'}
+                expected = set('serve query update load dump patch log diff branch dataset index '
+                               'config server auth backup graph ai tools'.split())
+                if roots != expected:
+                    raise InputError('unexpected 0.1.0 command roots')
             if value.get('profile') != b['profile']:
                 raise InputError('CLI baseline metadata differs from inventory')
     return data
@@ -863,34 +873,25 @@ def git_run(root, *args, **kwargs):
                           env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'}, **kwargs)
 
 
-# The v1 floor is an unpublished source commit. Use its own files, independently
-# of the earlier HTTP/CLI bootstrap and its reviewed development exceptions.
-CORE_SOURCE = '513dc1c377067b6dead335db34b4037f1c0ae22a'
-CORE_ID = 'bootstrap-' + CORE_SOURCE[:12]
+# The immutable source for Rust, default features and language bindings.
+CORE_SOURCE = '6f9855d7c2bd73848c2d8490aa0ce98c4f093358'
+CORE_ID = '0.1.0'
 CORE_BASELINE = {'id': CORE_ID, 'kind': 'bootstrap', 'version': '0.1.0'}
-CORE_CLI = f'testsuite/api/{CORE_ID}/cli-standard.json.gz'
-CORE_SHA = '3fc1e3293ec551b973811d96442659a520cebf7e462862350c6c9413da8dd309'
+CORE_CLI = 'crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz'
+CORE_SHA = '2e8ef4feb388a12167b86ad1ff5207709e00d937911d6e6e37a23486b9a703ad'
 CORE_CAPTURE = {'source': CORE_SOURCE, 'cli_path': CORE_CLI, 'cli_sha256': CORE_SHA}
+CORE_HTTP = {'path': 'crates/sparkles-server/tests/cli_docs/baseline-0.1.0/openapi.json.gz',
+             'sha256': '3f1b14eb57e50d4ea7cc7647a06aebd9bd092bd747d1bf160caf99fb5e202e18'}
 
 
 def core_cli(root=ROOT):
-    """Enrich the immutable CLI capture with parser constraints observed on its arguments."""
-    tree = load_json(root / CORE_CLI)
-    path = (root / CORE_CLI).with_name('cli-parsers.json')
-    if hashlib.sha256(path.read_bytes()).hexdigest() != '1ccb99f93ceeb03110ba39e68ed7dafa288104c9827e4ccef2b0724b906339a8':
-        raise InputError('v1 CLI parser supplement digest mismatch')
-    parsers = load_json(path)
-
-    def visit(command, prefix):
-        args = dict(command['flags'])
-        args.update(('@' + arg['id'], arg) for arg in command['positionals'])
-        for name, arg in args.items():
-            default = parsers['arguments'].get(name, {})
-            values = parsers['overrides'].get(prefix + ' ' + name, default)
-            arg['parser'] = parsers['default'] | values
-        for name, child in command['commands'].items():
-            visit(child, prefix + ' ' + name)
-    visit(tree['command'], tree['command']['name'])
+    path = safe_path(root, CORE_CLI)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != CORE_SHA:
+        raise InputError('v1 CLI baseline digest mismatch')
+    tree = load_json(path)
+    validate_cli(tree)
+    if tree.get('profile') != 'standard':
+        raise InputError('v1 CLI baseline must use the standard profile')
     return tree
 
 
@@ -1154,7 +1155,12 @@ def check_pinned_source(data, root=ROOT):
         expected = canonical(value).encode()
         actual = canonical(load_json(safe_path(root, data['http']['path']))).encode()
     else:
-        actual = safe_path(root, data['http']['path']).read_bytes()
+        path = safe_path(root, data['http']['path'])
+        if path.suffix == '.gz':
+            actual = canonical(load_json(path)).encode()
+            expected = canonical(json.loads(expected)).encode()
+        else:
+            actual = path.read_bytes()
     if expected != actual:
         raise InputError('HTTP bootstrap bytes do not match baseline source')
     source = git_run(root, 'show', b['source'] + ':Cargo.toml')
@@ -1166,7 +1172,6 @@ def check_pinned_source(data, root=ROOT):
 
 
 def check_base_inventory(data, base_ref, root=ROOT):
-    # A base predating [core] cannot vouch for the new path or its checksum.
     if data.get('core') != CORE_CAPTURE:
         raise InputError('v1 core enrollment requires the approved source, path and digest')
     if not base_ref or not re.fullmatch(r'[0-9a-f]{40}', base_ref):
@@ -1182,9 +1187,15 @@ def check_base_inventory(data, base_ref, root=ROOT):
         if previous.returncode:
             raise InputError('trusted base inventory unavailable; initial trust cannot replace missing proof')
         prior = tomllib.loads(previous.stdout.decode())
-        # The first v1 comparison adds a second floor without replacing the bootstrap.
-        if prior.get('core', CORE_CAPTURE) != data['core']:
-            raise InputError('v1 core inventory changed from trusted base')
+        # The one pre-release cutover replaces both unpublished floors. Check the
+        # exact captures, source and ancestry before enrolling them together.
+        if (prior['baseline']['source'] == LEGACY_RENAME_SOURCE
+                and prior.get('core', {}).get('source') == '513dc1c377067b6dead335db34b4037f1c0ae22a'
+                and data['baseline']['id'] == CORE_ID and data['baseline']['source'] == CORE_SOURCE
+                and data['http'] == CORE_HTTP and data['cli'] == {'path': CORE_CLI, 'sha256': CORE_SHA}
+                and git_run(root, 'merge-base', '--is-ancestor', CORE_SOURCE, 'HEAD').returncode == 0):
+            check_pinned_source(data, root)
+            return
         for key in ('baseline', 'http', 'cli'):
             if prior.get(key) != data.get(key):
                 raise InputError('baseline inventory changed from trusted base; release baseline updates require the release workflow')
@@ -1233,66 +1244,39 @@ def main(argv=None):
         if args.base_ref:
             check_base_inventory(data, args.base_ref)
         for entry in breaks.get('entry', []):
-            if entry.get('baseline') not in {data['baseline']['id'], CORE_ID}:
+            if entry.get('baseline') != data['baseline']['id']:
                 raise InputError('unknown compatibility entry baseline')
-            allowed = {'http', 'cli', 'rust', 'bindings'} if entry['baseline'] == CORE_ID else {'http', 'cli'}
-            if entry.get('surface') not in allowed:
+            if entry.get('surface') not in {'http', 'cli', 'rust', 'bindings'}:
                 raise InputError('unknown compatibility entry surface')
         if args.check_manifest and (args.current or args.baseline or args.surface):
             raise InputError('--check-manifest checks all surfaces and does not take comparison overrides')
         surfaces = ['http', 'cli'] if args.check_manifest else [args.surface or 'http']
         diagnostics = []
-        core_diagnostics = []
-        core_surfaces = {'http', 'rust', 'bindings', 'features'} if args.check_manifest else set(surfaces)
-        live_cli_extra = []
         for surface in surfaces:
             baseline = args.baseline or safe_path(ROOT, data[surface]['path'])
             if baseline.resolve() != safe_path(ROOT, data[surface]['path']):
                 raise InputError('explicit baseline differs from inventory')
             current = args.current or (ROOT / 'docs/openapi.json' if surface == 'http' else None)
             if surface == 'cli':
-                captured = core_cli()
-                pinned_baseline = load_json(baseline)
-                pinned_diagnostics = compare_cli(pinned_baseline, captured)
-                diagnostics.extend(pinned_diagnostics)
                 if not args.check_manifest:
                     if current is None:
                         raise InputError('CLI comparison requires generated --current tree')
-                    tree = load_json(current)
-                    core_diagnostics.extend(compare_cli(captured, tree))
-                    pinned_set = set(pinned_diagnostics)
-                    live_cli_extra.extend(
-                        d for d in compare_cli(pinned_baseline, tree)
-                        if d not in pinned_set
-                    )
+                    diagnostics.extend(compare_cli(load_json(baseline), load_json(current)))
             else:
                 doc = load_json(current)
                 previous = normalize_baseline_http(load_json(baseline), data)
                 diagnostics.extend(compare_http(previous, doc))
                 if args.check_manifest:
-                    core_diagnostics.extend(compare_core(doc))
-                if args.current and git_run(ROOT, 'cat-file', '-e', CORE_SOURCE + '^{commit}').returncode:
-                    # Shallow Rust jobs rely on freshness. Only the manifest
-                    # job with the pinned history can accept historical waivers.
-                    core_doc = load_json(ROOT / 'docs/openapi.json')
-                    core_surfaces.remove('http')
-                else:
-                    core_doc = json.loads(core_source('docs/openapi.json'))
-                core_diagnostics.extend(compare_http(core_doc, doc))
+                    diagnostics.extend(compare_core(doc))
         log = (ROOT / 'CHANGELOG.md').read_text()
+        if args.check_manifest:
+            surfaces = ['http', 'rust', 'bindings', 'features']
         diagnostics = review_entries(diagnostics, data['baseline'], breaks, target, log, surfaces)
-        core_raw_set = set(core_diagnostics)
-        core_diagnostics = review_entries(core_diagnostics, CORE_BASELINE, breaks, target, log, core_surfaces)
-        reviewed_core = core_raw_set - set(core_diagnostics)
-        if live_cli_extra:
-            diagnostics = sorted(set(diagnostics) | {d for d in live_cli_extra if d not in reviewed_core})
-        for diagnostic in sorted(set(core_diagnostics)):
-            print(f'v1 core: {diagnostic}')
         for diagnostic in diagnostics:
             print(diagnostic)
-        if diagnostics or core_diagnostics:
+        if diagnostics:
             return 1
-        print(f"API compatibility passed against {data['baseline']['id']} and v1 core {CORE_SOURCE[:12]}")
+        print(f"API compatibility passed against {data['baseline']['id']} ({CORE_SOURCE[:12]})")
         return 0
     except (InputError, OSError, ValueError, KeyError, TypeError, SyntaxError, EOFError) as error:
         print('API compatibility input error: ' + str(error), file=sys.stderr)

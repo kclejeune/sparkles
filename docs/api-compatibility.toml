@@ -1,78 +1,26 @@
-# X12 Phase 4. This commit baseline is not a published release.
+# Sparkles 0.1.0 uses a single pre-release compatibility baseline.
 schema_version = 1
-# The v1 source below already includes the following reviewed Rust changes.
-# Reviewed Rust additions that a release comparison must accept:
-# - sparkles::io::SourceData::Reader, a new variant of an exhaustive public enum, with
-#   sparkles::io::ReaderSource and Source::from_reader (roadmap item 438, CHANGELOG).
-# - sparkles::guard::WriteOptions::before_publish, a new public field of a struct that
-#   callers may build with a literal, with sparkles::guard::PublishHook (item 438).
-# - sparkles::sparql::QueryOptions::service_cache_mgmt, StoreOptions::service_cache_ttl
-#   and service_cache_disk_bytes, and OutboundPolicy::service_parallel_max, new public
-#   fields of structs that callers may build with a literal, and the slice and key parts
-#   that sparql::svccache::ServiceCache::get and put now take (item 38, CHANGELOG).
-#   StoreOptions::service_cache_files is a new public field. ServiceCache::remove_in_scope
-#   now returns Result<u64>, ServiceCache::clear, svcdisk::DiskTier::remove and clear
-#   return io::Result<()>, DiskTier::remove_in_scope is crate-private, DiskTier::resize
-#   and retire are new, and svccache exports CACHE_LS, CACHE_RM and UNLISTED_ENDPOINT.
-# - Item 1430 removed the unpublished classifier mode fields in
-#   sparkles_owl::classify::Limits, including the hidden tierd_data field from item 768.
-# - sparkles::store::StoreOptions::replay_progress is a new public field. Callers
-#   using struct literals can set it to None or use ..Default::default().
-#   DegradedIndex::index and the index argument of Snapshot::check_index_config
-#   now use sparkles::store::AuxiliaryIndex. Its as_str method preserves the
-#   existing lower-case names (CHANGELOG).
-# - sparkles::guard::WriteOptions::load_progress is a new public field. Callers using
-#   struct literals can set it to None or use ..Default::default() (CHANGELOG).
-# - sparkles_shacl::guard::ValidationConfig::record and
-#   sparkles_shex::guard::ShexValidationConfig::record are new public fields of structs
-#   that callers may build with a literal (item 31, CHANGELOG).
-# - sparkles::embed::TxnWorker::try_here now requires its closure and result to be
-#   Send + 'static, as run and submit do, since it runs on the worker (CHANGELOG).
-# - sparkles::store::CloneOptions::control, sparkles::store::CloneReport::jobs and
-#   sparkles::cloning::Spec::jobs are new public fields of structs that callers may build
-#   with a literal (CHANGELOG).
-# - sparkles::backup::config::RepositoryEncryption::write_only and
-#   sparkles_backup::crypto::EncryptionOptions::write_only are new public fields, and
-#   sparkles_backup::Code::ReadCapabilityRequired is a new variant of a public enum
-#   (item 65, CHANGELOG).
-# - sparkles::sparql::QueryOptions::seed, stored::Definition::language and operation_name,
-#   sparkles_graphql::Config::persisted_only and Options::stored are new public fields of
-#   structs that callers may build with a literal. stored::Kind::Graphql and
-#   sparkles_graphql::Code::StoredQueryInvalid are new variants of exhaustive public
-#   enums (item 37, CHANGELOG).
-# Rust and binding checks cover source declarations. Item 60 also owns binding
-# build reports and the release comparisons that depend on items 58 and 59.
 enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]
 pending = ["mcp", "metrics", "deprecation", "release-install", "rust-semver", "published-pyi", "published-dts", "jvm-binary"]
 
-# Compare the newer source as well. The original bootstrap exceptions do not
-# waive changes to this contract. The checker also pins cli-parsers.json.
-# The exception identity for this source is bootstrap-513dc1c37706.
-[core]
-source = "513dc1c377067b6dead335db34b4037f1c0ae22a"
-cli_path = "testsuite/api/bootstrap-513dc1c37706/cli-standard.json.gz"
-cli_sha256 = "3fc1e3293ec551b973811d96442659a520cebf7e462862350c6c9413da8dd309"
-
 [baseline]
-id = "bootstrap-7c533eaa9042"
+id = "0.1.0"
 kind = "bootstrap"
-source = "7c533eaa9042a456cbb6352bbe3983a4558e7bf7"
+source = "6f9855d7c2bd73848c2d8490aa0ce98c4f093358"
 version = "0.1.0"
 released = false
 profile = "standard"
-features = ["reasoning", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "graphql", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]
+features = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "pkcs11", "graphql", "cypher", "bolt", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]
 
 [http]
-path = "docs/openapi-bootstrap-7c533eaa9042.json"
-sha256 = "6b6d4a8e05a59c9ddd812403c21b5a850a208307dec86c212ff9ef23090a4f3a"
-
-# Exact old-only normalization of one malformed bootstrap description.
-[http.legacy_rename_content]
-source = "7c533eaa9042a456cbb6352bbe3983a4558e7bf7"
-baseline_sha256 = "6b6d4a8e05a59c9ddd812403c21b5a850a208307dec86c212ff9ef23090a4f3a"
-pointer = "/paths/~1$~1datasets~1{ds}~1rename/post/responses/200/content"
-expected_shape_sha256 = "99778077da26cc4442473fe8016017bc83e69eca9911fbcec529bf5db46e8448"
+path = "crates/sparkles-server/tests/cli_docs/baseline-0.1.0/openapi.json.gz"
+sha256 = "3f1b14eb57e50d4ea7cc7647a06aebd9bd092bd747d1bf160caf99fb5e202e18"
 
 [cli]
-path = "testsuite/api/bootstrap-7c533eaa9042/cli-standard.json"
-sha256 = "5819c79c78215147d3a580ea59dc8f9b64ab0187475a747ee85c5e103c09dcd0"
+path = "crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz"
+sha256 = "2e8ef4feb388a12167b86ad1ff5207709e00d937911d6e6e37a23486b9a703ad"
+
+[core]
+source = "6f9855d7c2bd73848c2d8490aa0ce98c4f093358"
+cli_path = "crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz"
+cli_sha256 = "2e8ef4feb388a12167b86ad1ff5207709e00d937911d6e6e37a23486b9a703ad"
