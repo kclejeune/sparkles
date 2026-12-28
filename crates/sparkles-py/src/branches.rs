@@ -44,6 +44,55 @@ impl<'a, 'py> FromPyObject<'a, 'py> for BranchNoteArg {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn merge_options<'py>(
+    py: Python<'py>,
+    ff_only: bool,
+    squash: bool,
+    replay: bool,
+    scope: &str,
+    on_conflict: Option<&str>,
+    resolutions: Option<&Bound<'py, PyAny>>,
+    exempt: Option<&Bound<'py, PyAny>>,
+    expect_source: Option<u64>,
+    expect_target: Option<u64>,
+    include_inferences: bool,
+    max_quads: u64,
+    limit: usize,
+    message: Option<String>,
+) -> PyResult<MergeOptions> {
+    let mut o = MergeOptions {
+        ff_only,
+        squash,
+        replay,
+        scope: ConflictScope::parse(scope)
+            .ok_or_else(|| invalid(py, "scope must be cell, subject or quad"))?,
+        on_conflict: on_conflict
+            .map(|t| {
+                Take::parse(t)
+                    .ok_or_else(|| invalid(py, "on_conflict must be ours, theirs, base or union"))
+            })
+            .transpose()?,
+        expect_source,
+        expect_target,
+        include_inferences,
+        max_quads,
+        limit,
+        ..Default::default()
+    };
+    o.resolutions = parse_resolutions(py, resolutions)?;
+    o.exempt = exempt
+        .map(|v| {
+            v.try_iter()?
+                .map(|p| named_node_from_py(&p?))
+                .collect::<PyResult<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    o.write.message = message.map(Into::into);
+    Ok(o)
+}
+
 impl PyBranches {
     fn locking(&self, py: Python<'_>, branches: &[&str]) -> PyResult<sparkles::Dataset> {
         let ds = self.write(py)?;
@@ -241,36 +290,22 @@ impl PyBranches {
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.locking(py, &[&source, &target])?;
-        let mut o = MergeOptions {
+        let o = merge_options(
+            py,
             ff_only,
             squash,
             replay,
-            scope: ConflictScope::parse(scope)
-                .ok_or_else(|| invalid(py, "scope must be cell, subject or quad"))?,
-            on_conflict: on_conflict
-                .map(|t| {
-                    Take::parse(t).ok_or_else(|| {
-                        invalid(py, "on_conflict must be ours, theirs, base or union")
-                    })
-                })
-                .transpose()?,
+            scope,
+            on_conflict,
+            resolutions,
+            exempt,
             expect_source,
             expect_target,
             include_inferences,
             max_quads,
             limit,
-            ..Default::default()
-        };
-        o.resolutions = parse_resolutions(py, resolutions)?;
-        o.exempt = exempt
-            .map(|v| {
-                v.try_iter()?
-                    .map(|p| named_node_from_py(&p?))
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        o.write.message = message.map(Into::into);
+            message,
+        )?;
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             let o = o.with_control(&ctl);
             let r = ds.merge(&source, &target, &o)?;
@@ -308,36 +343,22 @@ impl PyBranches {
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.locking(py, &[&source, &target])?;
-        let mut o = MergeOptions {
+        let o = merge_options(
+            py,
             ff_only,
             squash,
             replay,
-            scope: ConflictScope::parse(scope)
-                .ok_or_else(|| invalid(py, "scope must be cell, subject or quad"))?,
-            on_conflict: on_conflict
-                .map(|t| {
-                    Take::parse(t).ok_or_else(|| {
-                        invalid(py, "on_conflict must be ours, theirs, base or union")
-                    })
-                })
-                .transpose()?,
+            scope,
+            on_conflict,
+            resolutions,
+            exempt,
             expect_source,
             expect_target,
             include_inferences,
             max_quads,
             limit,
-            ..Default::default()
-        };
-        o.resolutions = parse_resolutions(py, resolutions)?;
-        o.exempt = exempt
-            .map(|v| {
-                v.try_iter()?
-                    .map(|p| named_node_from_py(&p?))
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        o.write.message = message.map(Into::into);
+            message,
+        )?;
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             let o = o.with_control(&ctl);
             let r = ds.preview_merge(&source, &target, &o)?;
@@ -371,36 +392,22 @@ impl PyBranches {
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.locking(py, &[&branch])?;
-        let mut o = MergeOptions {
+        let o = merge_options(
+            py,
             ff_only,
             squash,
             replay,
-            scope: ConflictScope::parse(scope)
-                .ok_or_else(|| invalid(py, "scope must be cell, subject or quad"))?,
-            on_conflict: on_conflict
-                .map(|t| {
-                    Take::parse(t).ok_or_else(|| {
-                        invalid(py, "on_conflict must be ours, theirs, base or union")
-                    })
-                })
-                .transpose()?,
+            scope,
+            on_conflict,
+            resolutions,
+            exempt,
             expect_source,
             expect_target,
             include_inferences,
             max_quads,
             limit,
-            ..Default::default()
-        };
-        o.resolutions = parse_resolutions(py, resolutions)?;
-        o.exempt = exempt
-            .map(|v| {
-                v.try_iter()?
-                    .map(|p| named_node_from_py(&p?))
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        o.write.message = message.map(Into::into);
+            message,
+        )?;
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             let o = o.with_control(&ctl);
             let r = ds.revert(&branch, commit, &o)?;
@@ -438,36 +445,22 @@ impl PyBranches {
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.locking(py, &[&branch])?;
-        let mut o = MergeOptions {
+        let o = merge_options(
+            py,
             ff_only,
             squash,
             replay,
-            scope: ConflictScope::parse(scope)
-                .ok_or_else(|| invalid(py, "scope must be cell, subject or quad"))?,
-            on_conflict: on_conflict
-                .map(|t| {
-                    Take::parse(t).ok_or_else(|| {
-                        invalid(py, "on_conflict must be ours, theirs, base or union")
-                    })
-                })
-                .transpose()?,
+            scope,
+            on_conflict,
+            resolutions,
+            exempt,
             expect_source,
             expect_target,
             include_inferences,
             max_quads,
             limit,
-            ..Default::default()
-        };
-        o.resolutions = parse_resolutions(py, resolutions)?;
-        o.exempt = exempt
-            .map(|v| {
-                v.try_iter()?
-                    .map(|p| named_node_from_py(&p?))
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        o.write.message = message.map(Into::into);
+            message,
+        )?;
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             let o = o.with_control(&ctl);
             let r = ds.preview_revert(&branch, commit, &o)?;
@@ -502,36 +495,22 @@ impl PyBranches {
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.locking(py, &[&source, &target])?;
-        let mut o = MergeOptions {
+        let o = merge_options(
+            py,
             ff_only,
             squash,
             replay,
-            scope: ConflictScope::parse(scope)
-                .ok_or_else(|| invalid(py, "scope must be cell, subject or quad"))?,
-            on_conflict: on_conflict
-                .map(|t| {
-                    Take::parse(t).ok_or_else(|| {
-                        invalid(py, "on_conflict must be ours, theirs, base or union")
-                    })
-                })
-                .transpose()?,
+            scope,
+            on_conflict,
+            resolutions,
+            exempt,
             expect_source,
             expect_target,
             include_inferences,
             max_quads,
             limit,
-            ..Default::default()
-        };
-        o.resolutions = parse_resolutions(py, resolutions)?;
-        o.exempt = exempt
-            .map(|v| {
-                v.try_iter()?
-                    .map(|p| named_node_from_py(&p?))
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        o.write.message = message.map(Into::into);
+            message,
+        )?;
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             let o = o.with_control(&ctl);
             let r = ds.cherry_pick(&source, commit, &target, &o)?;
@@ -570,36 +549,22 @@ impl PyBranches {
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.locking(py, &[&source, &target])?;
-        let mut o = MergeOptions {
+        let o = merge_options(
+            py,
             ff_only,
             squash,
             replay,
-            scope: ConflictScope::parse(scope)
-                .ok_or_else(|| invalid(py, "scope must be cell, subject or quad"))?,
-            on_conflict: on_conflict
-                .map(|t| {
-                    Take::parse(t).ok_or_else(|| {
-                        invalid(py, "on_conflict must be ours, theirs, base or union")
-                    })
-                })
-                .transpose()?,
+            scope,
+            on_conflict,
+            resolutions,
+            exempt,
             expect_source,
             expect_target,
             include_inferences,
             max_quads,
             limit,
-            ..Default::default()
-        };
-        o.resolutions = parse_resolutions(py, resolutions)?;
-        o.exempt = exempt
-            .map(|v| {
-                v.try_iter()?
-                    .map(|p| named_node_from_py(&p?))
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        o.write.message = message.map(Into::into);
+            message,
+        )?;
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             let o = o.with_control(&ctl);
             let r = ds.preview_cherry_pick(&source, commit, &target, &o)?;

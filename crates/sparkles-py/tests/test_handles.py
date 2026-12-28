@@ -278,6 +278,24 @@ def test_wait_for_commit_releases_gil_and_cancels() -> None:
             ds.schema.report(cancel=token)
 
 
+def test_merge_operations_validate_options_in_order(tmp_path: Path) -> None:
+    with Dataset(tmp_path / "db") as ds:
+        ds.load(DATA, "turtle")
+        ds.branches.create("work")
+        commit = ds.head_commit.seq
+        for name, args in [
+            ("merge", ("work",)),
+            ("revert", (commit,)),
+            ("cherry_pick", ("work", commit)),
+        ]:
+            for prefix in ("", "preview_"):
+                call = getattr(ds.branches, prefix + name)
+                with pytest.raises(InvalidInputError, match="scope must be cell, subject or quad"):
+                    call(*args, scope="bad", on_conflict="bad")
+                with pytest.raises(InvalidInputError, match="on_conflict must be ours, theirs, base or union"):
+                    call(*args, on_conflict="bad", resolutions=[{}])
+
+
 def test_branches_preview_merge_and_close(tmp_path: Path) -> None:
     with Dataset(tmp_path / "db") as ds:
         ds.load(DATA, "turtle")
