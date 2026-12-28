@@ -364,7 +364,7 @@ mod sealer {
 struct SealingState {
     mode: KeySource,
     keys: RwLock<Ring>,
-    accepted_file: RwLock<Option<u64>>,
+    handled_file: RwLock<Option<u64>>,
     inventory_incomplete: std::sync::atomic::AtomicBool,
     rejected: std::sync::atomic::AtomicBool,
 }
@@ -446,7 +446,7 @@ impl Sealing {
             state: Arc::new(SealingState {
                 mode,
                 keys: RwLock::new(keys),
-                accepted_file: Default::default(),
+                handled_file: Default::default(),
                 inventory_incomplete: Default::default(),
                 rejected: Default::default(),
             }),

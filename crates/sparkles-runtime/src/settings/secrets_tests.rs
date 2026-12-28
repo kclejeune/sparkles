@@ -988,3 +988,65 @@ async fn rejected_inventory_sync_keeps_cli_and_http_on_the_accepted_ring() {
     assert_eq!(identical.calls(), 2);
     assert_eq!(kit("identical")["activeKeyId"], accepted);
 }
+
+#[cfg(all(feature = "backup", unix))]
+#[tokio::test]
+async fn interrupted_inventory_stays_private_until_generation_publication() {
+    let (root, data, source) = offline_fixture();
+    let mut state =
+        AppState::new(&data, Default::default(), std::time::Duration::from_secs(1)).unwrap();
+    state.settings.server.sealing = Sealing::start(Some(&source), &data).unwrap();
+    crate::settings::server::start(&mut state, None, &Default::default()).unwrap();
+    record_inventory(&state).unwrap();
+    let st = Arc::new(state);
+    let live = &st.settings.server.sealing;
+    let old = live.ids();
+    let initial = st.generation.load_full();
+    std::fs::write(root.path().join("new.key"), "ab".repeat(32)).unwrap();
+    let next = live.stage_reload(&data).unwrap();
+    let out = root.path().join("kit");
+    let marker = data.join("secrets-recovery.lock");
+    // Dropping the exclusive lock models process exit after durable rename
+    // and before ring publication. Retry the exact same candidate as well.
+    for _ in 0..2 {
+        let pending = recovery::stage_inventory(&st, &next, None).unwrap();
+        assert_eq!(std::fs::metadata(&marker).unwrap().len(), 1);
+        drop(pending);
+        assert_eq!(live.ids(), old);
+        assert!(Arc::ptr_eq(&initial, &st.generation.load()));
+        assert!(
+            recovery_kit(&data, &out)
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete")
+        );
+        assert!(!out.exists());
+    }
+    let src = crate::reload::Sources::default();
+    assert_eq!(src.publish(&st).unwrap(), 1);
+    assert_eq!(live.ids(), next.ids());
+    assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+    recovery_kit(&data, &out).unwrap();
+    let kit: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    assert_eq!(kit["activeKeyId"], next.ids()[0]);
+}
+
+#[cfg(all(feature = "backup", unix))]
+#[tokio::test]
+async fn failed_completion_sync_blocks_exports_until_retry() {
+    let (root, data, source) = offline_fixture();
+    let mut state =
+        AppState::new(&data, Default::default(), std::time::Duration::from_secs(1)).unwrap();
+    state.settings.server.sealing = Sealing::start(Some(&source), &data).unwrap();
+    let pending = recovery::stage_inventory(&state, &state.settings.server.sealing, None).unwrap();
+    let probe = SyncProbe::new(&data, true);
+    assert!(pending.complete(&state).is_err());
+    assert!(state.settings.server.sealing.inventory_incomplete());
+    let out = root.path().join("kit");
+    assert!(recovery_kit(&data, &out).is_err());
+    assert!(!out.exists());
+    probe.allow();
+    record_inventory(&state).unwrap();
+    assert!(!state.settings.server.sealing.inventory_incomplete());
+    recovery_kit(&data, &out).unwrap();
+}

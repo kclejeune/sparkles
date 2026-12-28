@@ -52,24 +52,61 @@ fn repository_uris(repo: &RepoConfig) -> impl Iterator<Item = String> {
         .chain(repo.endpoint.as_deref().and_then(clean_uri))
 }
 
-/// Called under the server settings writer guard or before serving requests.
-pub fn record_inventory(st: &AppState) -> Result<()> {
-    let sealing = &st.settings.server.sealing;
-    let result = record_next(st, sealing, None);
-    sealing
-        .state
-        .inventory_incomplete
-        .store(result.is_err(), Ordering::Release);
-    result.map(drop)
+/// The lock stays exclusive until the matching in-memory generation is live.
+/// Dropping this guard without completing it leaves a staged inventory unreadable.
+#[must_use]
+pub(crate) struct PendingInventory(Option<File>);
+
+impl PendingInventory {
+    pub(crate) fn complete(self, st: &AppState) -> Result<()> {
+        let result = self.finish(&st.data_dir);
+        st.settings
+            .server
+            .sealing
+            .state
+            .inventory_incomplete
+            .store(result.is_err(), Ordering::Release);
+        result
+    }
+
+    fn finish(self, data: &FsPath) -> Result<()> {
+        let Some(gate) = self.0 else {
+            return Ok(());
+        };
+        if gate.metadata()?.len() == 0 {
+            return Ok(());
+        }
+        // The candidate and its directory entry are durable. Only now can
+        // the CLI see a clean marker, even if the server exits abruptly.
+        gate.set_len(0)?;
+        if let Err(error) = gate.sync_all().and_then(|()| sync_dir(data)) {
+            gate.set_len(1)?;
+            gate.sync_all()?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
 }
 
-pub(crate) fn record_next(
+/// Startup and runtime edits have already installed their keys.
+pub fn record_inventory(st: &AppState) -> Result<()> {
+    let sealing = &st.settings.server.sealing;
+    let pending = stage_inventory(st, sealing, None).inspect_err(|_| {
+        sealing
+            .state
+            .inventory_incomplete
+            .store(true, Ordering::Release);
+    })?;
+    pending.complete(st)
+}
+
+pub(crate) fn stage_inventory(
     st: &AppState,
     sealing: &super::Sealing,
     backup: Option<&sparkles::backup::config::ConfigFile>,
-) -> Result<Option<File>> {
+) -> Result<PendingInventory> {
     if st.data_dir.as_os_str().is_empty() {
-        return Ok(None);
+        return Ok(PendingInventory(None));
     }
 
     let file = st.data_dir.join(INVENTORY);
@@ -98,7 +135,7 @@ pub(crate) fn record_next(
     let previous = file.try_exists()?.then(|| load(&file)).transpose()?;
     if previous.is_none() && inventory.ring_key_ids.is_empty() && inventory.repositories.is_empty()
     {
-        return Ok(None);
+        return Ok(PendingInventory(None));
     }
 
     // Keep the CLI out from rename through directory sync and the in-memory
@@ -130,8 +167,9 @@ pub(crate) fn record_next(
     if previous.as_ref() == Some(&inventory) {
         // The bytes may already match after an interrupted directory flush.
         sync_dir(&st.data_dir)?;
-        gate.set_len(0)?;
-        return Ok(Some(gate));
+        // A previous crash can leave matching bytes with an incomplete
+        // marker. Only the caller that publishes this generation may clear it.
+        return Ok(PendingInventory(Some(gate)));
     }
 
     // Allocate the rollback file before changing the name so recovery needs
@@ -149,24 +187,27 @@ pub(crate) fn record_next(
     gate.set_len(1)?;
     if let Err(error) = gate
         .sync_all()
+        // A newly created gate must survive a crash before the rename.
+        .and_then(|()| sync_dir(&st.data_dir))
         .and_then(|()| candidate.persist(&file).map(drop).map_err(|e| e.error))
     {
         gate.set_len(metadata.len())?;
+        gate.sync_all()?;
         return Err(error.into());
     }
-    if let Err(error) = sync_dir(&st.data_dir).and_then(|()| gate.set_len(0)) {
+    if let Err(error) = sync_dir(&st.data_dir) {
         if let Some(old) = rollback {
             old.persist(&file)?;
         } else {
             std::fs::remove_file(&file)?;
         }
+        // If restoring the old name also fails to sync, stay incomplete.
+        sync_dir(&st.data_dir)?;
         gate.set_len(metadata.len())?;
-        // A failed flush still leaves the old generation visible. Every
-        // retry, even one with identical bytes, repeats the directory sync.
-        let _ = sync_dir(&st.data_dir);
+        gate.sync_all()?;
         return Err(error.into());
     }
-    Ok(Some(gate))
+    Ok(PendingInventory(Some(gate)))
 }
 
 fn load(path: &FsPath) -> Result<Inventory> {

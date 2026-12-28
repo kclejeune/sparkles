@@ -342,10 +342,10 @@ impl Sources {
                 .map(|(registry, file)| registry.stage_configured(file))
                 .transpose()
                 .map_err(|e| rejected("invalid backup registry", e))?;
-            // This is the last fallible step. A rejected generation never
-            // advertises candidate keys to the local recovery command.
+            // Staging is the last step that can reject a generation. Keep
+            // its recovery inventory marked incomplete through publication.
             #[cfg(feature = "backup")]
-            let _inventory_guard = settings::secrets::recovery::record_next(
+            let inventory = settings::secrets::recovery::stage_inventory(
                 st,
                 &next_keys,
                 backup.as_ref().map(|(_, file)| file),
@@ -390,6 +390,12 @@ impl Sources {
             #[cfg(feature = "auth")]
             drop(update);
             drop(declarations);
+            // The generation is live. A failed marker sync is a recovery
+            // failure, not a reason to roll back replication or the ring.
+            #[cfg(feature = "backup")]
+            if let Err(error) = inventory.complete(st) {
+                tracing::error!("recovery inventory incomplete after reload: {error}");
+            }
             Ok(())
         })?;
         // Before another reload can publish, so that each one's policies are seen.

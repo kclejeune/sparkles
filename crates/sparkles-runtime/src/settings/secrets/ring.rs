@@ -32,7 +32,7 @@ impl KeySource {
                         .map_err(|_| anyhow::anyhow!("sealing file path is not UTF-8"))?,
                     ring: kind == "ring-file",
                 };
-                return file.load(data);
+                return file.load(data, |_| {});
             }
             Some(("env", _)) => "env",
             Some(("credential", _)) => "credential",
@@ -65,12 +65,16 @@ impl KeySource {
     }
 
     #[cfg(feature = "backup")]
-    pub(super) fn load(&self, data: &FsPath) -> anyhow::Result<Sealing> {
+    pub(super) fn load(&self, data: &FsPath, observe: impl FnOnce(u64)) -> anyhow::Result<Sealing> {
         use sparkles::backup::keys::decode_key;
         let bytes = self.bytes(data)?;
+        // Include malformed inputs. The mount may be swapped back before
+        // the caller sees the error, so a second read would lose this event.
+        let hash = observation(&bytes);
+        observe(hash);
         let loaded = |keys: Ring| {
             let next = Sealing::with(self.clone(), keys);
-            *next.state.accepted_file.write() = Some(observation(&bytes));
+            *next.state.handled_file.write() = Some(hash);
             Ok(next)
         };
         if matches!(self, Self::File { ring: false, .. }) {
@@ -115,7 +119,7 @@ impl KeySource {
     }
 
     #[cfg(not(feature = "backup"))]
-    pub(super) fn load(&self, _: &FsPath) -> anyhow::Result<Sealing> {
+    pub(super) fn load(&self, _: &FsPath, _: impl FnOnce(u64)) -> anyhow::Result<Sealing> {
         anyhow::bail!("--secrets-key needs a build with the backup feature")
     }
 }
@@ -146,19 +150,18 @@ impl Sealing {
 
     /// Observe only a bounded, permission-checked key input, including after
     /// a mount replacement. An unreadable file is itself a change.
-    pub(crate) fn watch_fingerprint(&self, data: &FsPath, accepted: bool) -> Option<u64> {
+    pub(crate) fn watch_fingerprint(&self, data: &FsPath, handled: bool) -> Option<u64> {
         #[cfg(feature = "backup")]
         {
-            // The mount may change between reading the keys and starting
-            // the watcher. Compare against the bytes actually accepted.
-            if accepted {
-                return *self.state.accepted_file.read();
+            // This is the last file actually published or rejected.
+            if handled {
+                return *self.state.handled_file.read();
             }
             Some(observation(&self.state.mode.bytes(data).ok()?))
         }
         #[cfg(not(feature = "backup"))]
         {
-            let _ = (data, accepted);
+            let _ = (data, handled);
             None
         }
     }
@@ -168,8 +171,9 @@ impl Sealing {
         if !matches!(self.state.mode, KeySource::File { .. }) {
             return Ok(self.clone());
         }
-        let load = || -> anyhow::Result<Self> {
-            let next = self.state.mode.load(data)?;
+        let mut observed = None;
+        let mut load = || -> anyhow::Result<Self> {
+            let next = self.state.mode.load(data, |hash| observed = Some(hash))?;
             let dir = data.join(super::SECRETS_DIR);
             Self::scan(&next.state.keys.read(), &dir)?;
             // A previous rotation may have stopped after rename but before
@@ -180,6 +184,7 @@ impl Sealing {
             Ok(next)
         };
         load().inspect_err(|_| {
+            *self.state.handled_file.write() = observed;
             self.state
                 .rejected
                 .store(true, std::sync::atomic::Ordering::Release)
@@ -187,19 +192,16 @@ impl Sealing {
     }
 
     pub(crate) fn publish(&self, next: Self) {
-        self.state
-            .inventory_incomplete
-            .store(false, std::sync::atomic::Ordering::Release);
         if !Arc::ptr_eq(&self.state, &next.state) {
             *self.state.keys.write() = next.state.keys.read().clone();
-            *self.state.accepted_file.write() = *next.state.accepted_file.read();
+            *self.state.handled_file.write() = *next.state.handled_file.read();
             self.state
                 .rejected
                 .store(false, std::sync::atomic::Ordering::Release);
         }
     }
 
-    pub(super) fn rejected(&self) -> bool {
+    pub(crate) fn rejected(&self) -> bool {
         self.state
             .rejected
             .load(std::sync::atomic::Ordering::Acquire)

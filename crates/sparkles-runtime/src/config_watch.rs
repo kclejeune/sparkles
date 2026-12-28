@@ -201,20 +201,20 @@ struct Snapshot {
 }
 
 /// Synchronize the polling baseline with reloads initiated outside the watcher.
-/// Only a successful publication advances it. A later file swap stays pending.
+/// Remember a rejected sealing file too, so restoring the old one triggers a retry.
 pub struct ReloadObserver {
     paths: Paths,
     key: Option<(PathBuf, crate::settings::secrets::Sealing, PathBuf)>,
-    accepted: parking_lot::Mutex<Option<Snapshot>>,
+    handled: parking_lot::Mutex<Option<Snapshot>>,
 }
 
 impl ReloadObserver {
-    fn fingerprints(&self, paths: &[PathBuf], accepted: bool) -> Vec<Option<u64>> {
+    fn fingerprints(&self, paths: &[PathBuf], handled: bool) -> Vec<Option<u64>> {
         paths
             .iter()
             .map(|p| match &self.key {
                 Some((path, sealing, data)) if path == p => {
-                    sealing.watch_fingerprint(data, accepted)
+                    sealing.watch_fingerprint(data, handled)
                 }
                 _ => fingerprint(p),
             })
@@ -227,20 +227,26 @@ impl ReloadObserver {
     ) -> anyhow::Result<u64> {
         let paths = self.paths.current();
         let mut snapshot = self.fingerprints(&paths, true);
-        let generation = publish()?;
-        // Use the exact bytes loaded, even if a mount rolled back during publication.
+        let result = publish();
+        let mut key_changed = false;
+        // A rejected SIGHUP has no watcher reply. Record the actual attempted
+        // bytes even if the file reverted while validation was running.
         if let Some((path, sealing, data)) = &self.key {
             for (p, observed) in paths.iter().zip(&mut snapshot) {
                 if p == path {
-                    *observed = sealing.watch_fingerprint(data, true);
+                    let latest = sealing.watch_fingerprint(data, true);
+                    key_changed |= *observed != latest;
+                    *observed = latest;
                 }
             }
         }
-        *self.accepted.lock() = Some(Snapshot {
-            paths,
-            hashes: snapshot,
-        });
-        Ok(generation)
+        if result.is_ok() || key_changed {
+            *self.handled.lock() = Some(Snapshot {
+                paths,
+                hashes: snapshot,
+            });
+        }
+        result
     }
 
     fn observe(
@@ -250,11 +256,10 @@ impl ReloadObserver {
         now: Instant,
         settle: Duration,
     ) -> Option<Vec<usize>> {
-        // Apply this after any queued watcher reply. Success supersedes its
-        // older observation, including when a SIGHUP was coalesced with it.
-        if let Some(accepted) = self.accepted.lock().take() {
-            *paths = accepted.paths;
-            *pending = Debounce::new(accepted.hashes, now);
+        // Apply this after a queued watcher reply so the latest attempt wins.
+        if let Some(handled) = self.handled.lock().take() {
+            *paths = handled.paths;
+            *pending = Debounce::new(handled.hashes, now);
         }
         let current = self.paths.current();
         if current != *paths {
@@ -284,7 +289,7 @@ pub fn spawn_with_key(
     let observer = Arc::new(ReloadObserver {
         paths: paths.into(),
         key,
-        accepted: Default::default(),
+        handled: Default::default(),
     });
     let watched = observer.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -378,6 +383,41 @@ pub fn start(paths: Vec<PathBuf>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reload_remaps_observations_when_includes_change() {
+        let root = tempfile::tempdir().unwrap();
+        let keep = root.path().join("keep");
+        let old = root.path().join("old");
+        let new = root.path().join("new");
+        for path in [&keep, &old, &new] {
+            std::fs::write(path, "before").unwrap();
+        }
+        let observer = ReloadObserver {
+            paths: Paths::new(vec![keep.clone(), old]),
+            key: None,
+            handled: Default::default(),
+        };
+        let now = Instant::now();
+        let mut paths = observer.paths.current();
+        let mut pending = Debounce::new(observer.fingerprints(&paths, true), now);
+        std::fs::write(&keep, "after").unwrap();
+        observer
+            .reload(|| {
+                observer.paths.replace(vec![new.clone(), keep.clone()]);
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(
+            observer.observe(&mut paths, &mut pending, now, SETTLE),
+            None
+        );
+        assert_eq!(paths, [new, keep]);
+        assert_eq!(
+            observer.observe(&mut paths, &mut pending, now + SETTLE, SETTLE),
+            Some(vec![0])
+        );
+    }
+
     #[cfg(all(feature = "backup", unix))]
     #[test]
     fn signal_reload_then_rollback_before_the_next_poll() {
@@ -394,7 +434,7 @@ mod tests {
         let observer = ReloadObserver {
             paths: Paths::new(vec![key.clone(), config.clone()]),
             key: Some((key.clone(), sealing.clone(), data.clone())),
-            accepted: Default::default(),
+            handled: Default::default(),
         };
         let now = Instant::now();
         let mut paths = observer.paths.current();
@@ -417,6 +457,64 @@ mod tests {
             observer.observe(&mut paths, &mut pending, now + SETTLE, SETTLE),
             Some(vec![0, 1])
         );
+    }
+
+    #[cfg(all(feature = "backup", unix))]
+    #[test]
+    fn rejected_signal_reload_then_rollback_before_the_next_poll() {
+        use crate::settings::secrets::Sealing;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let key = root.path().join("key");
+        let original = "01".repeat(32);
+        std::fs::write(&key, &original).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sealing = Sealing::start(Some(&format!("file:{}", key.display())), &data).unwrap();
+        let observer = ReloadObserver {
+            paths: Paths::new(vec![key.clone()]),
+            key: Some((key.clone(), sealing.clone(), data.clone())),
+            handled: Default::default(),
+        };
+        for replacement in [Some("malformed"), None] {
+            let now = Instant::now();
+            let mut paths = observer.paths.current();
+            let mut pending = Debounce::new(observer.fingerprints(&paths, true), now);
+            let result = observer.reload(|| {
+                if let Some(value) = replacement {
+                    std::fs::write(&key, value)?;
+                } else {
+                    std::fs::remove_file(&key)?;
+                }
+                let attempt = sealing.stage_reload(&data);
+                // Even a rollback before the reload returns must be detected.
+                std::fs::write(&key, &original)?;
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+                sealing.publish(attempt?);
+                Ok(1)
+            });
+            assert!(result.is_err());
+            assert!(sealing.rejected());
+            assert_eq!(
+                observer.observe(&mut paths, &mut pending, now, SETTLE),
+                None
+            );
+            assert_eq!(
+                observer.observe(&mut paths, &mut pending, now + SETTLE, SETTLE),
+                Some(vec![0])
+            );
+            observer
+                .reload(|| {
+                    sealing.publish(sealing.stage_reload(&data)?);
+                    Ok(1)
+                })
+                .unwrap();
+            assert!(!sealing.rejected());
+            assert_eq!(
+                observer.observe(&mut paths, &mut pending, now + SETTLE * 2, SETTLE),
+                None
+            );
+        }
     }
 
     fn fingerprints(paths: &[PathBuf]) -> Vec<Option<u64>> {
