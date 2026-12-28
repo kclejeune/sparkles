@@ -17,19 +17,43 @@ pub struct Guard {
     approved: AtomicBool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Now,
+    Cancel,
+    Later,
+}
+
 impl Guard {
     pub fn approved(&self) -> bool {
         self.approved.load(Ordering::Acquire)
     }
 
-    pub fn finish_shutdown(
+    pub fn begin(&self) -> Decision {
+        if self.approved() {
+            Decision::Now
+        } else if self.checking.swap(true, Ordering::AcqRel) {
+            Decision::Cancel
+        } else {
+            Decision::Later
+        }
+    }
+
+    pub fn resolve_quit(
         &self,
-        shutdown: Shutdown,
+        shutdown: Option<Shutdown>,
         overdue: impl FnOnce(),
+        reply: impl FnOnce(bool),
     ) -> anyhow::Result<()> {
+        let Some(shutdown) = shutdown else {
+            self.checking.store(false, Ordering::Release);
+            reply(false);
+            return Ok(());
+        };
         // Errors are reported only after *all* catalog locks have been released.
         let result = shutdown.wait(overdue);
         self.approved.store(true, Ordering::Release);
+        reply(true);
         result
     }
 }
@@ -89,9 +113,24 @@ fn confirm<T>(
 }
 
 pub fn request(app: &AppHandle, label: Option<&str>, code: i32) {
-    let guard = app.state::<Guard>();
-    if guard.approved() || guard.checking.swap(true, Ordering::AcqRel) {
-        return;
+    let handle = app.clone();
+    request_with_reply(app, label, move |approved| {
+        if approved {
+            handle.exit(code);
+        }
+    });
+}
+
+/// Only Later promises an asynchronous quit reply. A concurrent request
+/// cannot consume the reply owed to the original AppKit termination request.
+pub fn request_with_reply(
+    app: &AppHandle,
+    label: Option<&str>,
+    reply: impl FnOnce(bool) + Send + 'static,
+) -> Decision {
+    let decision = app.state::<Guard>().begin();
+    if decision != Decision::Later {
+        return decision;
     }
     let windows = app
         .webview_windows()
@@ -104,7 +143,7 @@ pub fn request(app: &AppHandle, label: Option<&str>, code: i32) {
     tauri::async_runtime::spawn_blocking(move || {
         let guard = app.state::<Guard>();
         let states = windows.iter().map(|window| (window, inspect(window)));
-        if !confirm(states, quit, |window, message| {
+        let confirmed = confirm(states, quit, |window, message| {
             let _ = window.set_focus();
             app.dialog()
                 .message(message)
@@ -112,40 +151,54 @@ pub fn request(app: &AppHandle, label: Option<&str>, code: i32) {
                 .parent(window)
                 .buttons(MessageDialogButtons::OkCancel)
                 .blocking_show()
-        }) {
-            guard.checking.store(false, Ordering::Release);
-            return;
-        }
+        });
         if !quit {
             // Destroying the last window can immediately trigger ExitRequested.
             // Allow that event to start the final drain even with no windows.
             guard.checking.store(false, Ordering::Release);
-            if let Some(window) = windows.first() {
+            if confirmed && let Some(window) = windows.first() {
                 report(&app, window.destroy().map_err(Into::into));
             }
             return;
         }
 
-        let shutdown = workspaces(&app).begin_shutdown();
-        for window in windows {
-            let _ = window.set_enabled(false);
-            let _ = window.set_title("Sparkles — Closing workspaces…");
-        }
-        if let Err(e) = guard.finish_shutdown(shutdown, || {
+        let shutdown = confirmed.then(|| {
+            let shutdown = workspaces(&app).begin_shutdown();
+            for window in windows {
+                let _ = window.set_enabled(false);
+                let _ = window.set_title("Sparkles — Closing workspaces…");
+            }
+            shutdown
+        });
+        if let Err(e) = guard.resolve_quit(shutdown, || {
             app.dialog()
                 .message("Sparkles is still closing workspaces and will quit automatically when they finish.")
                 .title("Closing Sparkles")
                 .show(|_| {});
-        }) {
+        }, reply) {
             eprintln!("Sparkles shutdown: {e:#}");
         }
-        app.exit(code);
     });
+    Decision::Later
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GuardState::*, confirm};
+    use super::{Decision, Guard, GuardState::*, confirm};
+
+    #[test]
+    fn deferred_quit_cancellation_replies_once_and_allows_a_retry() {
+        let guard = Guard::default();
+        let mut replies = vec![];
+        assert_eq!(guard.begin(), Decision::Later);
+        assert_eq!(guard.begin(), Decision::Cancel);
+        guard
+            .resolve_quit(None, || panic!(), |answer| replies.push(answer))
+            .unwrap();
+        assert_eq!(replies, [false]);
+        assert!(!guard.approved());
+        assert_eq!(guard.begin(), Decision::Later);
+    }
 
     #[test]
     fn close_obeys_confirmation_and_only_skips_it_for_clean_editors() {

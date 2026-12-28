@@ -3,6 +3,8 @@
 
 mod closing;
 mod download;
+#[cfg(target_os = "macos")]
+mod macos;
 mod menu;
 mod server;
 mod workspace;
@@ -196,6 +198,13 @@ fn close(app: &AppHandle, label: &str) {
     workspaces(app).close(label);
 }
 
+// Exit cannot be prevented and the event loop cannot service more dialogs.
+// Join an existing drain or start it here if the OS skipped ExitRequested.
+fn drain_on_exit(work: &Mutex<Workspaces>) -> Result<()> {
+    let shutdown = work.lock().unwrap().begin_shutdown();
+    shutdown.wait(|| eprintln!("Sparkles is still waiting for workspace shutdown"))
+}
+
 fn open_window(app: &AppHandle, path: &Path) -> Result<()> {
     let (label, session) = workspaces(app)
         .open(path, assets(app), bridge(app.clone()))
@@ -306,6 +315,8 @@ fn main() -> Result<()> {
             let data = app.path().app_data_dir()?.join("workspace");
             std::fs::create_dir_all(&data)?;
             app.manage(Mutex::new(Workspaces::new(history)?));
+            #[cfg(target_os = "macos")]
+            macos::install(app.handle())?;
             open_window(app.handle(), &data)?;
             let paths = app.state::<Mutex<LaunchFiles>>().lock().unwrap().ready();
             open_files(app.handle(), paths);
@@ -341,6 +352,13 @@ fn main() -> Result<()> {
             {
                 api.prevent_exit();
                 closing::request(app, None, code.unwrap_or(0));
+            }
+            RunEvent::Exit => {
+                if let Some(work) = app.try_state::<Mutex<Workspaces>>()
+                    && let Err(e) = drain_on_exit(&work)
+                {
+                    eprintln!("Sparkles shutdown: {e:#}");
+                }
             }
             RunEvent::WindowEvent {
                 label,

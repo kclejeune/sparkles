@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -68,7 +69,7 @@ pub struct Workspaces {
     recent: Recent,
     servers: HashMap<PathBuf, Server>,
     draining: HashMap<PathBuf, Server>,
-    quitting: bool,
+    shutdown: Option<Shutdown>,
     pub views: HashMap<String, View>,
     pub last_focused: Option<String>,
     next: u64,
@@ -81,7 +82,7 @@ impl Workspaces {
             history,
             servers: HashMap::new(),
             draining: HashMap::new(),
-            quitting: false,
+            shutdown: None,
             views: HashMap::new(),
             last_focused: None,
             next: 0,
@@ -98,7 +99,7 @@ impl Workspaces {
         assets: Router,
         bridge: Router,
     ) -> Result<(String, Session)> {
-        ensure!(!self.quitting, "Sparkles is shutting down");
+        ensure!(self.shutdown.is_none(), "Sparkles is shutting down");
         let path = path.canonicalize()?;
         ensure!(path.is_dir(), "Expected a Sparkles data directory");
         self.finish_close(&path, SHUTDOWN_WAIT)?;
@@ -157,13 +158,17 @@ impl Workspaces {
     /// Stop admission and transfer every server, including those whose last
     /// window already closed. The caller waits outside the application mutex.
     pub fn begin_shutdown(&mut self) -> Shutdown {
-        self.quitting = true;
+        if let Some(shutdown) = &self.shutdown {
+            return shutdown.clone();
+        }
         self.views.clear();
         for (path, mut server) in self.servers.drain() {
             server.stop();
             self.draining.insert(path, server);
         }
-        Shutdown(std::mem::take(&mut self.draining))
+        let shutdown = Shutdown(Arc::new(Mutex::new(std::mem::take(&mut self.draining))));
+        self.shutdown = Some(shutdown.clone());
+        shutdown
     }
 
     pub fn reap(&mut self, timeout: Duration) -> Result<()> {
@@ -185,16 +190,21 @@ impl Workspaces {
     }
 }
 
-/// Own all completion handles until the desktop can safely exit.
+/// An irrevocable Exit may race the ordinary quit worker. Both callers must
+/// wait for the same catalogs, even after one takes the completion handles.
+#[derive(Clone)]
 #[must_use]
-pub struct Shutdown(HashMap<PathBuf, Server>);
+pub struct Shutdown(Arc<Mutex<HashMap<PathBuf, Server>>>);
 
 impl Shutdown {
     pub fn wait(self, overdue: impl FnOnce()) -> Result<()> {
+        // Hold only the drain lock while waiting. The event loop still needs
+        // the workspace registry for window events during an ordinary quit.
+        let mut servers = self.0.lock().unwrap();
         let deadline = Instant::now() + SHUTDOWN_WAIT;
         let mut notify = Some(overdue);
         let mut errors = Vec::new();
-        for (path, server) in self.0 {
+        for (path, server) in servers.drain() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let result = match server.completion(remaining) {
                 Some(result) => result,
@@ -340,8 +350,41 @@ mod tests {
     }
 
     #[test]
+    fn exit_without_a_quit_request_drains_an_overdue_worker() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?;
+        let mut work = Workspaces::new(path.join("recent.json"))?;
+        work.open(&path, Router::new(), Router::new())?;
+        let server = &work.servers[&path];
+        let release = hold_maintenance(server)?;
+        let lock = server
+            .state
+            .upgrade()
+            .unwrap()
+            .catalog
+            .release_notification();
+        let work = Mutex::new(work);
+        std::thread::scope(|scope| -> Result<()> {
+            let exit = scope.spawn(|| crate::drain_on_exit(&work));
+            assert_eq!(
+                lock.recv_timeout(SHUTDOWN_WAIT + Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            assert!(!exit.is_finished());
+            release.send(())?;
+            let error = exit.join().unwrap().unwrap_err().to_string();
+            assert!(error.contains("shutdown deadline elapsed"), "{error}");
+            assert_eq!(
+                lock.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+            crate::drain_on_exit(&work)
+        })
+    }
+
+    #[test]
     fn quit_waits_past_the_application_deadline_for_every_catalog() -> Result<()> {
-        use crate::closing::Guard;
+        use crate::closing::{Decision, Guard};
         use std::sync::mpsc;
 
         let root = tempfile::tempdir()?;
@@ -368,18 +411,36 @@ mod tests {
         }
 
         let guard = Guard::default();
+        assert_eq!(guard.begin(), Decision::Later);
         let shutdown = work.begin_shutdown();
+        let work = Mutex::new(work);
         let (notify, overdue) = mpsc::channel();
+        let (reply, answer) = mpsc::channel();
+        let (exited, exit_result) = mpsc::channel();
         let start = Instant::now();
         std::thread::scope(|scope| -> Result<()> {
-            let quit = scope.spawn(|| guard.finish_shutdown(shutdown, || notify.send(()).unwrap()));
+            let quit = scope.spawn(|| {
+                guard.resolve_quit(
+                    Some(shutdown),
+                    || notify.send(()).unwrap(),
+                    |approved| reply.send(approved).unwrap(),
+                )
+            });
             overdue.recv_timeout(SHUTDOWN_WAIT * 2)?;
             assert!(start.elapsed() >= SHUTDOWN_WAIT);
             assert!(!guard.approved());
             assert!(
-                work.open(root.path(), Router::new(), Router::new())
+                work.lock()
+                    .unwrap()
+                    .open(root.path(), Router::new(), Router::new())
                     .is_err()
             );
+            // Exit must join the worker even though the registry is empty.
+            scope.spawn(|| exited.send(crate::drain_on_exit(&work)).unwrap());
+            assert!(matches!(
+                exit_result.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
             for lock in &locks {
                 assert_eq!(lock.try_recv(), Err(mpsc::TryRecvError::Empty));
             }
@@ -392,6 +453,7 @@ mod tests {
                 Err(mpsc::RecvTimeoutError::Disconnected)
             );
             assert!(!guard.approved());
+            assert_eq!(answer.try_recv(), Err(mpsc::TryRecvError::Empty));
             releases[1].send(())?;
             let error = quit.join().unwrap().unwrap_err().to_string();
             assert_eq!(
@@ -401,6 +463,9 @@ mod tests {
             );
             assert_eq!(locks[1].try_recv(), Err(mpsc::TryRecvError::Disconnected));
             assert!(guard.approved());
+            assert!(answer.recv_timeout(SHUTDOWN_WAIT)?);
+            assert_eq!(guard.begin(), Decision::Now);
+            exit_result.recv_timeout(SHUTDOWN_WAIT)??;
             Ok(())
         })
     }

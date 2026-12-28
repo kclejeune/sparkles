@@ -5222,8 +5222,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "dispatch2",
  "getrandom 0.4.3",
  "http-body-util",
+ "objc2",
+ "objc2-app-kit",
  "reqwest",
  "serde",
  "serde_json",
