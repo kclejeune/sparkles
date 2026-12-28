@@ -6920,13 +6920,13 @@ one file after another, and prints each result:
 ```bash
 sparkles ai ingest --store /data/org org notes/standup.md report.pdf \
   --model-config models.json --pair anthropic/claude-haiku-4-5 --confirm
-sparkles ai ingest --store /data/org org people.csv --format json > draft.json
+sparkles ai ingest --store /data/org org people.csv --mode preview
 ```
 
 `--pair` replaces the dataset's `extract` list and can repeat, in escalation order.
-`--mode`, `--branch`, `--profile`, `--graph`, `--title`, `--allow-partial`,
-`--no-extract` and `--base` are the options of the HTTP request, and `--format json` prints one
-JSON object per file.
+`--mode`, `--branch`, `--profile`, `--graph`, `--title`, `--format` (the input media
+type), `--allow-partial`, `--no-extract` and `--base` are the options of the HTTP
+request.
 
 `scripts/eval-text2kg` runs Text2KGBench through the server. It takes the directory of
 one of the benchmark's parts, a model configuration and the pairs to measure, loads each
