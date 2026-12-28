@@ -4,9 +4,9 @@ description: Learn closed-world RDF validation from first principles, covering w
 
 # 6. Validation with SHACL and ShEx
 
-In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL reasoning derived that `ops:refund-worker` belongs to `ops:RequiresHumanApproval` and flagged a contradiction when a stale script tagged it for auto-deployment. Yet `ops:refund-worker` still has no `ops:runbook` triple, and OWL raised zero complaints.
+Production systems need hard data contracts: every published record must carry required fields, valid datatypes, and bounded cardinalities, and malformed writes must fail before they enter the store. RDFS and OWL 2 do not enforce those contracts, because the **Open-World Assumption (OWA)** treats a missing triple as unknown information and **No Unique-Name Assumption (No-UNA)** leaves distinct IRIs open to merging. Validating a concrete graph snapshot against structural rules (the role SQL `NOT NULL` constraints and JSON Schema fill in application systems) requires a separate **closed-world validation** layer.
 
-That silence is not a flaw in OWL; it is the direct consequence of the **Open-World Assumption (OWA)** and **No Unique-Name Assumption (No-UNA)**. Checking whether a concrete snapshot carries every required field, datatype, and cardinality (the role SQL `NOT NULL` constraints and JSON Schema fill in application systems) requires a separate **closed-world validation** layer. By the end of this chapter, SHACL and ShEx contracts validate both asserted service records and OWL-inferred `ops:RequiresHumanApproval` classes before non-conforming commits can land.
+In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL reasoning over `ops-catalog.trig` and `ops:telemetry-feed` derived that `ops:refund-worker` belongs to `ops:RequiresHumanApproval` and flagged a contradiction when a stale script tagged it for auto-deployment, yet raised zero complaints about its missing runbook (`ops:runbook`). By the end of this chapter, SHACL and ShEx contracts validate both asserted service records and OWL-inferred approval-gated classes before non-conforming commits can land.
 
 ## Open-world inference versus closed-world validation
 
@@ -52,7 +52,7 @@ SHACL organizes constraints into two kinds of shapes:
 
 By default, SHACL shapes are **open** with respect to unlisted predicates (a resource may carry extra properties not mentioned in the shape). Setting `sh:closed true` closes a shape so any unexpected predicate produces a violation.
 
-Save the following shapes graph as `ops-shapes.ttl` to enforce labels, ownership, and a mandatory runbook on every service, plus an approval group on every approval-gated service:
+Save the following shapes graph as `ops-shapes.ttl` to enforce labels, ownership, and a mandatory runbook on every service (`ops:ServiceShape`), plus at least one approver group (`ops:approverGroup`) on every approval-gated service (`ops:ApprovalGatedShape`):
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -127,7 +127,7 @@ This separation fits data-exchange boundaries where one RDF graph serves multipl
 
 ### ShEx Compact Syntax
 
-Here is the operations service and approval contract written in **ShEx Compact Syntax** (`ops-schema.shex`):
+Here is the operations service, dependency component, and approval contract (`ops:ServiceShape`, `ops:ComponentShape`, and `ops:ApprovalGatedShape`) written in **ShEx Compact Syntax** (`ops-schema.shex`):
 
 ```text
 PREFIX ops:  <https://ops.example/>

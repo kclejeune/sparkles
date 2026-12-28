@@ -4,7 +4,7 @@ description: Learn RDF 1.2 statement metadata from first principles, covering ed
 
 # 2. RDF 1.2, provenance, and time
 
-Plain triples record what a graph asserts right now, with no place to say who stated a fact, which document backed it, or when it held in the world. Unlike relational audit tables or property-graph edge maps that separate metadata from the core model, RDF 1.2 embeds provenance directly inside the graph. By the end of this chapter, the `ops:billing-api` dependency carries an auditable architecture review and ownership changes retain full bitemporal history without breaking live queries.
+Plain triples record what a graph asserts right now, with no place to say who stated a fact, which document backed it, or when it held in the world. Unlike relational audit tables or property-graph edge maps that separate metadata from the core model, RDF 1.2 embeds provenance directly inside the graph. By the end of this chapter, the `ops:billing-api` dependency from [Chapter 1](rdf-graphs.md)'s operations catalog (`ops-catalog.trig`) carries an auditable architecture review, and service ownership changes retain full bitemporal history without breaking live queries.
 
 ## The edge-metadata problem
 
@@ -17,7 +17,7 @@ An RDF graph therefore needs a first-class mechanism for making **statements abo
 
 ## Classic RDF reification and its limits
 
-RDF 1.0 introduced **standard reification**, which represents a statement as an intermediate resource of type `rdf:Statement` with three structural edges pointing to its subject, predicate, and object:
+RDF 1.0 introduced **standard reification**, which represents a statement as an intermediate resource of type `rdf:Statement` with three structural edges pointing to its subject, predicate, and object. Recording that an architecture review (`ops:review-42`) verified the billing API's dependency on the ledger database from a design document (using `prov:wasDerivedFrom` from W3C PROV-O) takes seven triples:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -115,7 +115,7 @@ The W3C **PROV-O** ontology (`http://www.w3.org/ns/prov#`) defines a standard vo
 - **Invalidation time (`prov:invalidatedAtTime`):** timestamps when the claim ceased to be active.
 - **Revision lineage (`prov:wasRevisionOf`):** chains a replacement claim back to the earlier claim it superseded.
 
-When ownership of `ops:billing-api` transfers from `ops:team-core` to `ops:team-payments`, the graph withdraws the old asserted triple. It then stamps the old claim as invalidated and asserts a new claim pointing back to its predecessor:
+When ownership of `ops:billing-api` transfers from its previous owner (`ops:team-core`) to `ops:team-payments`, the graph withdraws the old asserted triple. It then stamps the retired claim (backed by an earlier runbook) as invalidated and asserts the replacement claim (backed by a change ticket) linked back via `prov:wasRevisionOf`:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>

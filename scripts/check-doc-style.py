@@ -83,6 +83,7 @@ NOT_PUBLIC = (
 )
 
 LANDING_WORDS = 300
+LEARN_OVERVIEW_WORDS = 600
 TASK_WORDS = 1200
 CHAPTER_WORDS = 4500
 BUDGETS = {
@@ -90,7 +91,7 @@ BUDGETS = {
     "docs/get-started/README.md": LANDING_WORDS,
     "docs/learn/use-cases/README.md": LANDING_WORDS,
     "docs/features/README.md": LANDING_WORDS,
-    "docs/learn/README.md": LANDING_WORDS,
+    "docs/learn/README.md": LEARN_OVERVIEW_WORDS,
     "docs/deploy/README.md": LANDING_WORDS,
     "docs/reference/README.md": LANDING_WORDS,
 }

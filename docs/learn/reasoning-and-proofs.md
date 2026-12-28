@@ -4,7 +4,9 @@ description: Learn semantic reasoning from first principles, covering core reaso
 
 # 5. Inference, profiles, and proofs
 
-An ontology written in [Chapter 4](vocabularies-and-ontologies.md) sits inert as passive triples until a **reasoner** computes its logical consequences. Much as a static type checker deduces implicit types and catches impossible definitions before deployment, a deterministic reasoner derives every entailed fact under the chosen profile, flags contradictions, and outputs inspectable proof trees. By the end of this chapter, the operations TBox and `ops-catalog.trig` produce a five-rule proof that `ops:refund-worker` requires human approval while explaining why each OWL 2 profile exists.
+An ontology written in [Chapter 4](vocabularies-and-ontologies.md) sits inert as passive triples until a **reasoner** computes its logical consequences. Much as a static type checker deduces implicit types and catches impossible definitions before deployment, a deterministic reasoner derives every entailed fact under the chosen profile, flags contradictions, and outputs inspectable proof trees.
+
+Choosing a reasoner also involves an algorithmic tradeoff between expressive power and computational cost, which is why W3C standardized three tractable OWL 2 profiles (EL, QL, and RL) beside RDFS and full OWL 2 DL. By the end of this chapter, each profile runs on a concrete modeling problem, and combining the operations TBox from [Chapter 4](vocabularies-and-ontologies.md) with `ops-catalog.trig` and `ops:telemetry-feed` from [Chapter 1](rdf-graphs.md) produces a five-rule proof that `ops:refund-worker` requires human approval.
 
 ## Core reasoning tasks
 
@@ -50,7 +52,7 @@ RDFS deliberately excludes transitivity, inverse properties, property chains, `o
 
 **OWL 2 EL** (Existential Logic, grounded in the DL `EL++`) is engineered for **polynomial-time TBox classification** of massive class hierarchies, such as clinical ontologies (SNOMED CT, Gene Ontology) or deep systems-engineering taxonomies containing hundreds of thousands of classes.
 
-Consider a TBox with **zero instance triples** describing component containment and compliance zones:
+Consider a standalone TBox with **zero instance triples** modeling how a payment module contained in a billing cluster (`ops:partOf`) inherits that cluster's PCI compliance zone (`ops:locatedIn`) to become a regulated component:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -169,7 +171,7 @@ Choose OWL 2 RL for operational knowledge graphs, entity resolution with `owl:sa
 
 **OWL 2 DL** provides the full decidable expressivity of the Description Logic `SROIQ(D)`. It supports arbitrary combinations of disjunctions (*A* ⊔ *B*), complements (¬*A*), universal restrictions (∀*P*.*C*), qualified cardinality restrictions (≥ *n P*.*C*, ≤ *n P*.*C*), nominals, inverses, and property chains, subject to global regularity constraints and the **simple-role restriction** (cardinality axioms, self-restrictions, and certain property characteristics may reference only simple object properties, never transitive properties or properties implied by chains).
 
-Consider a high-assurance deployment policy that none of the three tractable profiles can express completely, using a separate simple property `ops:hasReplicaIn` for cardinality because `ops:dependsOn` is transitive:
+Consider a high-assurance deployment policy that none of the three tractable profiles can express completely. Every component is either an approved or a legacy component (both tracked), and a hardened service must depend only on approved components while running at least two replicas in distinct regions via a separate simple property `ops:hasReplicaIn` (because `ops:dependsOn` is transitive):
 
 ```turtle
 PREFIX ops:  <https://ops.example/>

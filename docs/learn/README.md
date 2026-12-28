@@ -4,37 +4,36 @@ description: A first-principles textbook covering RDF 1.2, provenance, SPARQL, R
 
 # The Semantic Web book
 
-A refund worker depends on a payments gateway. Separate telemetry identifies that gateway as the billing API, which reads a customer ledger. Connecting those records reveals sensitive data exposure and changes deployment policy.
+Organizations scatter facts about the same entities across relational databases, JSON APIs, spreadsheets, taxonomies, and compliance rules buried in documents or service code. Glue scripts and ETL pipelines work until two systems name the same entity differently, schemas drift, someone asks where a fact came from and when it held, or a domain rule has to be re-implemented across five services.
 
-Relational tables and JSON tie keys to one schema. The W3C Semantic Web stack uses global identifiers so datasets merge by union, attaches statement provenance, encodes formal logic, and validates snapshots with shapes.
+The W3C Semantic Web stack answers those failure modes with one shared graph model and five layered standards, keeping data, provenance, shared meaning, and write contracts together in one open format.
 
-## Bottom-up progression
+## The Semantic Web stack
 
-Each chapter builds bottom-up on standard W3C specifications, closing with a short Sparkles note and feature-guide links.
+Each layer of the stack addresses one of those problems:
 
-```mermaid
-flowchart TD
-    ch1["1. RDF Graphs and IRIs"] --> ch2["2. RDF 1.2 Provenance and Time"]
-    ch2 --> ch3["3. SPARQL Queries and Updates"]
-    ch1 --> ch4["4. Vocabularies, RDFS, and OWL 2"]
-    ch4 --> ch5["5. Reasoning, Profiles, and Proofs"]
-    ch5 --> ch3
-    ch5 --> ch6["6. SHACL and ShEx Validation"]
-    ch2 --> ch6
-```
+- **Global identifiers and RDF graphs:** every entity and relationship carries an Internationalized Resource Identifier (IRI) and every fact is a triple `(subject, predicate, object)`, so independent datasets merge by set union without central key registries or schema migrations.
+- **Provenance and time with named graphs and RDF 1.2:** named graphs separate ingestion feeds and trust boundaries, while RDF 1.2 triple terms and reifiers attach sources, citations, and validity intervals directly to individual statements.
+- **Graph queries and updates with SPARQL:** pattern matching traverses variable-depth paths, joins across named graphs, handles incomplete records without outer-join boilerplate, and applies updates atomically.
+- **Machine-readable meaning and inference with RDFS and OWL 2:** class hierarchies, transitive properties, aliases, and logical restrictions live as triples beside the data, letting a deterministic reasoner compute entailed facts and checkable proofs instead of duplicating policy logic across services.
+- **Write-time data contracts with SHACL and ShEx:** closed-world shape languages verify that concrete records carry required fields, datatypes, and cardinalities before bad writes enter the store.
 
-## Shared running example
+## Scope and running example
 
-Chapters 1 through 6 build one operations graph of services, stores, runbooks, incidents, and telemetry. Snippets use standard W3C syntax; fragments assume chapter prefixes, OWL declarations, loaded graphs, and explicit reasoning graph selection (Sparkles defaults reasoning to the default graph). See [Install](../get-started/install.md).
+The six chapters below form a vendor-neutral, first-principles guide to these W3C standards, starting from a single triple and building up to OWL 2 profiles, computational complexity, and SHACL or ShEx validation. Each chapter closes with a short **In Sparkles** section noting how Sparkles implements the specification and linking to the corresponding feature guide.
 
-## Chapter guide
+Chapters 1 through 6 share one small operations scenario of services, data stores, runbooks, incidents, and a telemetry feed linking an external gateway alias to an internal billing API backed by a customer ledger. Snippets use standard W3C syntax; short fragments assume the chapter's prefixes, OWL declarations, loaded graphs, and explicit reasoning graph selection (Sparkles defaults reasoning to the default graph). See [Install](../get-started/install.md) to run examples locally.
 
-| Chapter | Concepts covered |
+## Chapters
+
+| Chapter | Question answered |
 |---|---|
-| 1. [Graphs, IRIs, and triples](rdf-graphs.md) | Global IRIs, triples as sets, typed literals, existential blank nodes, Turtle, and named graphs. |
-| 2. [RDF 1.2, provenance, and time](statements-and-provenance.md) | Edge metadata limits, classic reification, RDF 1.2 triple terms, reifiers, PROV-O, and bitemporal modeling. |
-| 3. [Querying and updating with SPARQL](sparql.md) | Graph homomorphisms, joins, three-valued filters, optional and minus semantics, paths, aggregates, and updates. |
-| 4. [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) | Ontologies versus schemas, open-world semantics, TBox and ABox, RDFS limits, SKOS, and OWL 2 logic. |
-| 5. [Inference, profiles, and proofs](reasoning-and-proofs.md) | Classification, satisfiability, DL complexity, worked RDFS, EL, QL, RL, and DL profiles, and proofs. |
-| 6. [Validation with SHACL and ShEx](validation-and-shapes.md) | Closed-world contracts, composing inference with validation, SHACL shapes, ShEx grammars, and guards. |
-| 7. [Applied use cases](use-cases/README.md) | Five end-to-end architectures combining Chapters 1 through 6 across distinct engineering domains. |
+| 1. [Graphs, IRIs, and triples](rdf-graphs.md) | How do global identifiers and triple sets merge independent datasets without central schemas? |
+| 2. [RDF 1.2, provenance, and time](statements-and-provenance.md) | How do named graphs, triple terms, and reifiers track sources and validity over time? |
+| 3. [Querying and updating with SPARQL](sparql.md) | How do graph patterns, property paths, and updates query and modify linked data? |
+| 4. [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) | How do open-world ontologies encode shared domain meaning inside the graph itself? |
+| 5. [Inference, profiles, and proofs](reasoning-and-proofs.md) | How do reasoners derive facts, trade expressiveness for speed, and justify answers? |
+| 6. [Validation with SHACL and ShEx](validation-and-shapes.md) | How do closed-world shape languages enforce structural contracts over asserted and inferred graphs? |
+| 7. [Applied use cases](use-cases/README.md) | How do all six layers combine across five end-to-end engineering domains? |
+
+[Use cases](use-cases/README.md) applies the full stack to cited agent memory, document QA with GraphRAG, software operations, biomedical ontologies, and geospatial networks.

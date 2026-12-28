@@ -6,7 +6,7 @@ description: Learn RDF from first principles, covering global IRIs, triples as d
 
 Software systems accumulate facts about the same real-world entities in separate places. A service catalog records which team owns each service, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in relational tables or JSON documents forces engineers to reconcile local numeric keys (`service_id = 42` in one database means something unrelated in another) and migrate schemas whenever a new attribute arrives.
 
-The **Resource Description Framework (RDF)** is the W3C data model designed to merge facts across organizational boundaries without a shared central schema or key registry. By the end of this chapter, those separate service, database, and telemetry records combine into one connected graph where `ops:checkout`, `ops:billing-api`, and `ops:ledger-db` join directly through shared global identifiers while keeping live telemetry isolated in its own named graph.
+The **Resource Description Framework (RDF)** is the W3C data model designed to merge facts across organizational boundaries without a shared central schema or key registry. By the end of this chapter, those separate service, database, and telemetry records combine into one connected graph where a checkout service, a billing API, and a customer ledger database join directly through shared global identifiers while keeping live telemetry isolated in its own named graph.
 
 ## Global identity and IRIs
 
@@ -50,7 +50,7 @@ RDF defines four disjoint kinds of terms that can occupy triple positions, with 
 
 ### IRIs
 
-An IRI names a persistent resource that other graphs, queries, or external systems reference. Entities (`ops:checkout`), classes (`ops:Service`), predicates (`ops:dependsOn`), and datatypes all use IRIs.
+An IRI names a persistent resource that other graphs, queries, or external systems reference. Entities (`<https://ops.example/checkout>`, abbreviated `ops:checkout` once a namespace prefix is declared in Turtle below), classes (`ops:Service`), predicates (`ops:dependsOn`), and datatypes all use IRIs.
 
 ### Typed and language-tagged literals
 
@@ -163,7 +163,7 @@ flowchart LR
 
 **TriG** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
 
-The following operations dataset serves as the shared running example across Chapters 1 through 6. In the default graph, `ops:refund-worker` depends on `ops:payments-gateway` and omits a runbook; inside `ops:telemetry-feed`, telemetry identifies that gateway as the same service as `ops:billing-api`:
+The following operations dataset (`ops-catalog.trig`) serves as the shared running example across Chapters 1 through 6. The default graph records four services (checkout, billing API, refund worker, and status page) with their owning teams, SLO targets, and runbooks, alongside two data stores (a customer ledger PII store and a session cache). The refund worker (`ops:refund-worker`) depends on a payments gateway and intentionally omits a runbook; inside the `ops:telemetry-feed` named graph, telemetry equates that gateway to the billing API via OWL's `owl:sameAs` predicate (developed in [Chapter 4](vocabularies-and-ontologies.md)) and logs an incident affecting the billing API:
 
 ```trig
 PREFIX ops:  <https://ops.example/>

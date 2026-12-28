@@ -4,7 +4,7 @@ description: Learn SPARQL 1.2 from first principles, covering graph homomorphism
 
 # 3. Querying and updating with SPARQL
 
-An RDF dataset stores facts as sets of directed edges across a default graph and named graphs. Instead of writing rigid SQL table scans and explicit foreign-key joins, **SPARQL** (SPARQL Protocol and RDF Query Language) matches graph patterns directly across nodes, paths, named graphs, and RDF 1.2 annotations. By the end of this chapter, queries traverse multi-hop dependencies across `ops-catalog.trig` and `ops:telemetry-feed`, read attached provenance reviews, aggregate exposure counts, and migrate edges inside one atomic transaction.
+Once facts from multiple sources live in one RDF dataset, answering real questions means traversing multi-hop relationships, handling optional attributes on incomplete records, scoping reads to specific named graphs, and inspecting statement annotations. **SPARQL** (SPARQL Protocol and RDF Query Language) is the W3C query and update language built for that graph model: instead of hand-coding table joins and recursive SQL queries over fixed schemas, a query declares a graph pattern and lets the engine find every matching subgraph. By the end of this chapter, queries traverse multi-hop dependencies across `ops-catalog.trig` and `ops:telemetry-feed`, read attached provenance reviews, aggregate exposure counts, and migrate edges inside one atomic transaction.
 
 Examples across Chapters 3 through 6 query the `ops-catalog.trig` dataset from [Chapter 1](rdf-graphs.md) together with the dependency annotation on `ops:billing-api` from [Chapter 2](statements-and-provenance.md).
 
@@ -327,7 +327,7 @@ Reading a graph and writing back changes in two separate steps creates race cond
 - **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the pre-update graph state, apply all matched deletions, and apply all insertions as one atomic operation.
 - **Graph management (`LOAD`, `CLEAR`, `DROP`, and graph copy/move operations):** manage whole named graphs in bulk.
 
-Replacing a retired database edge with a new dependency executes as one atomic operation, and under snapshot isolation in transactional stores such as Sparkles no concurrent reader observes zero database dependencies:
+Replacing a retired database edge (`ops:ledger-db`) with a new dependency (`ops:token-vault`) executes as one atomic operation, and under snapshot isolation in transactional stores such as Sparkles no concurrent reader observes zero database dependencies:
 
 ```sparql
 PREFIX ops: <https://ops.example/>

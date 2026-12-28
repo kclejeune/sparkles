@@ -209,7 +209,8 @@ class PageRules(unittest.TestCase):
     def test_budgets(self):
         body = page("word " * 300)
         self.assertEqual(found(body, "docs/features/README.md"), [(1, "budget")])
-        self.assertEqual(found(body, "docs/learn/README.md"), [(1, "budget")])
+        self.assertEqual(found(body, "docs/learn/README.md"), [])
+        self.assertEqual(found(page("word " * 600), "docs/learn/README.md"), [(1, "budget")])
         self.assertEqual(found(body, "docs/features/load.md"), [])
         self.assertEqual(found(page("word " * 1200), "docs/features/load.md"), [(1, "budget")])
         self.assertEqual(found(page("word " * 1200), "docs/learn/use-cases/ops.md"), [(1, "budget")])
