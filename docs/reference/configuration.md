@@ -1,0 +1,219 @@
+---
+description: Lookup reference for sparkles serve flags, configuration files, environment variables, and Docker, Kubernetes Helm, NixOS, and Home Manager options.
+---
+
+# Config, flags, and environment
+
+Sparkles resolves configuration in strict precedence order: explicit CLI flags override
+environment variables, environment variables override `--deployment` and `--settings` files,
+and locked settings override per-dataset HTTP API mutations. Operational walkthroughs and
+sizing advice live in [Configuration and sizing](../deploy/configure.md) and
+[Choose a deployment](../deploy/choose-a-deployment.md).
+
+## `sparkles serve` flags
+
+The server binds `127.0.0.1:3030` by default and refuses non-loopback addresses without
+`--auth-config` unless `--allow-open-network` (`SPARKLES_ALLOW_OPEN_NETWORK=1`) is set.
+Reloadability indicates whether a change applies live via SIGHUP or `--watch-config` (2 s
+polling on Unix) or requires a process restart.
+
+### Network, TLS, authentication, and proxies
+
+| Flag | Default | Reload | Behaviour |
+|---|---|---|---|
+| `--data DIR` | `./data` | `restart` | Directory holding dataset registry, persistent stores, and sealed state. |
+| `--deployment FILE`, `--dry-run` | unset, off | `restart` | Versioned JSON deployment manifest (`SPARKLES_DEPLOYMENT`); `--dry-run` validates and prints plan without binding. |
+| `--host ADDR`, `--port N` | `127.0.0.1`, `3030` | `restart` | TCP listener (`SPARKLES_HOST`, `SPARKLES_PORT`; `--port 0` picks an ephemeral port). |
+| `--unix-socket PATH` | unset | `restart` | Unix domain socket listener for local reverse proxies. |
+| `--auth-config FILE` | unset (open) | `live` | TOML authentication and RBAC policy; reloads on SIGHUP or `--watch-config`. |
+| `--allow-open-network` | off | `restart` | Permits non-loopback bind without `--auth-config` (logs a startup warning). |
+| `--public-host NAME` | none | `restart` | Repeatable `Host` allowlist for open servers (`421` on mismatch). |
+| `--tls-cert FILE`, `--tls-key FILE` | unset | `live` | PEM HTTPS certificate and private key; hot-reloaded on change. |
+| `--tls-profile PROFILE` | `hybrid` | `restart` | TLS 1.3 with post-quantum hybrids (`hybrid`, `hybrid-only`, `post-quantum`, `cnsa2`, `classical`, `legacy`). |
+| `--tls-client-ca FILE`, `--tls-client-auth MODE` | unset, `optional` | `restart` | Mutual TLS client certificate verification (`optional` or `required`). |
+| `--tls-client-crl PATH`, `--tls-client-crl-mode MODE` | none, `require` | `live` | Repeatable CRL file or directory (`require` fails closed on missing or expired CRL; `best-effort` allows). |
+| `--tls-client-min-rsa-bits N` | `3072` | `restart` | Minimum RSA key size in client certificate chains (floor `2048`). |
+| `--hsts-max-age SECS` | off | `restart` | Emits `Strict-Transport-Security` on HTTPS responses. |
+| `--max-connections N`, `--max-connections-per-peer N` | `4096`, `256` | `restart` | Global and per-peer connection caps (loopback and trusted proxies exempt from per-peer cap). |
+| `--http-header-timeout S`, `--http-idle-timeout S` | `75`, `75` | `restart` | Deadlines for unfinished headers and idle keep-alive connections. |
+| `--http-max-headers N`, `--http-max-header-kb N` | `100`, `408` | `restart` | Per-request header count and size limits (`431` on HTTP/1). |
+| `--http2-max-streams N`, `--http2-ping-interval S` | `200`, `30` | `restart` | Concurrent HTTP/2 streams per connection and dead-peer keep-alive ping interval. |
+| `--cors-origin ORIGIN` | none | `restart` | Repeatable allowed browser origin; open servers reject cross-origin writes (`403`). |
+| `--rate-limit SPEC`, `--rate-limit-config FILE` | off (`preauth=30/min,burst=60` with auth) | `live` (file) | Per-client rate and concurrency limits (`query=100/s,burst=200,concurrency=64`). |
+| `--rate-limit-trusted-proxy CIDR`, `--rate-limit-trusted-proxy-header H` | none, `x-forwarded-for` | `restart` | Trusts forwarded client IP and `X-Forwarded-Proto` only from listed CIDRs or `unix`. |
+| `--watch-config[=BOOL]` | on (Unix with reloadable files) | `restart` | Polls reloadable config files every 2 s (`SPARKLES_WATCH_CONFIG=0` disables). |
+| `--shutdown-grace S` | `20` | `restart` | Drain period on SIGTERM or SIGINT before cancelling active requests. |
+
+### Deadlines, memory, spill, and request limits
+
+Several defaults are `0` (unlimited) for local workflows; set explicit caps before serving
+untrusted callers.
+
+| Flag | Default | Reload | Behaviour |
+|---|---|---|---|
+| `--timeout S`, `--update-timeout S`, `--max-timeout S` | `60`, `0`, `1800` | `restart` | Default query, update (`0` unlimited), and maximum caller-requested timeouts in seconds. |
+| `--stream-idle-timeout S`, `--stream-transfer-timeout S` | `60`, unset | `restart` | Idle and total deadlines for streamed request and response bodies. |
+| `--query-memory-mb N`, `--total-query-memory-mb N` | host-scaled (max `8192`, `small`: `1024`), 50% remaining RAM (`small`: `2048`) | `restart` | Per-query budget and shared admission pool (`--query-admission-wait 2` s). |
+| `--spill on\|encrypted\|off`, `--spill-dir DIR` | `on`, `<data>/.spill` | `restart` | Disk spill mode and directory (`--spill-max-mb` 25% free up to `65536`; `--query-spill-mb 16384`). |
+| `--max-result-mb N`, `--max-export-mb N` | `1024`, `0` | `restart` | Maximum serialized query response and Graph Store or projection export size in MiB. |
+| `--max-rows N`, `--max-rows-produced N` | `200000000`, `0` | `restart` | Intermediate row cap and optional total produced operator row cap. |
+| `--max-query-body-mb`, `--max-update-body-mb`, `--max-admin-body-mb`, `--max-upload-mb` | `16`, `256`, `16`, `4096` | `restart` | HTTP body limits in MiB (`/$/auth/*` 64 KiB; `--max-decompressed-mb 65536`). |
+| `--min-free-disk-mb N`, `--max-mem-dataset-mb N`, `--max-dataset-mb N` | `1024`, 25% RAM (`64..=4096`), `0` | `restart` | Free-disk reserve, in-memory dataset cap, and default persistent dataset quota (`507`). |
+| `--max-tasks N`, `--max-clones N`, `--backup-max-tasks N` | CPU-scaled (`2..=8`), `1..=4`, `1..=4` | `restart` | Background maintenance, dataset clone, and backup concurrency caps. |
+| `--outbound-timeout S`, `--outbound-max-mb N`, `--no-service`, `--outbound-allow HOST` | `60`, `32`, off, none | `restart` | Outbound `SERVICE` and `LOAD` policy (`--outbound-allow-private` permits private IPs; aggregate `128` MiB). |
+
+HTTP ingress and response queues track queued requests, decoder output, body buffers, and
+encoded responses separately in `/$/server/memory`, each bounded to one-sixteenth of
+available memory (`4 MiB` to `256 MiB`). Single buffers past the cap return `413`;
+pre-response contention returns `503`. The Bolt listener reserves a separate input pool
+with the same bounds.
+
+### Datasets, optional services, and observability
+
+| Flag | Default | Reload | Behaviour |
+|---|---|---|---|
+| `--mem NAME`, `--loc NAME=PATH`, `--fuseki-config PATH` | none | `restart` | Mount in-memory datasets, existing local databases, or a Fuseki `config.ttl` directory. |
+| `--settings FILE`, `--model-config FILE` | unset | `live` | Layered JSON dataset settings and model provider configuration; reloaded on SIGHUP or poll. |
+| `--secrets-key SOURCE` | `credential:sparkles-secrets-key`, else `<data>/secrets.key` | `restart` | 32-byte key sealing `/$/server/secrets` (`file:`, `env:`, `credential:`, `command:`, or `none`). |
+| `--read-only`, `--allow-dry-runs` | off, off | `restart` | Rejects all commits; `--allow-dry-runs` permits dry-run previews on a read-only server. |
+| `--backup-config FILE`, `--segment-tier-config FILE` | unset | `live` (backup) | Backup repository and policy TOML; S3 segment tier configuration TOML (`restart`). |
+| `--replica-of URL`, `--replicate DS`, `--replication-config FILE` | unset | `live` (file) | Async `main`-branch replication follower configuration and peer settings. |
+| `--mcp`, `--bolt-bind ADDR` | off, unset | `restart` | Enables Streamable HTTP MCP (`/$/mcp`) and optional read-only Bolt listener. |
+| `--metrics-addr ADDR`, `--metrics-fuseki-names`, `--otel`, `--otel-logs` | unset, off, off, off | `restart` | Dedicated Prometheus listener, Fuseki metric names, and OpenTelemetry OTLP export. |
+| `--load-dir DIR`, `--git-sync-root DIR`, `--prewarm` | unset, unset, off | `restart` | `LOAD <file:...>` root, Git sync repository root, and background startup page prewarming (up to 4 GiB). |
+
+## Configuration file schemas
+
+| File or setting | Format | Reload | Scope and key sections |
+|---|---|---|---|
+| `settings.json` (`--settings`) | JSON | `live` | `defaults`, per-dataset `datasets.<name>`, and `server.locked` arrays locking assistant, memory, ingest, or model fields against runtime HTTP writes (`409 locked-by-config`). |
+| `auth.toml` (`--auth-config`) | TOML | `live` | `[users]`, `[[tokens]]`, `[oidc]`, `[cloudflare_access]`, `[proxy]`, and `[[grants]]` (union semantics across dataset, graph, and triple rules). |
+| `models.json` (`--model-config`) | JSON | `live` | Named LLM and embedding providers (`ollama`, `openai`, `anthropic`, local Candle snapshots), model IDs, endpoints, and secret references. |
+| `assistant.json` (per-dataset setting) | JSON | `live` (API) | Ask grounding options (`groundAbout`), `sparqlUpdates` policy (`deny`, `review`, `allow`), token budgets, and history retention days. |
+| `memory.json` / `memory.toml` | JSON / TOML | `live` | Agent memory review inbox rules, valid-time profile, project filters (`skip-projects`, `transcripts`, `redact`), and default dataset. |
+| `geo.json` (`--geo NAME=FILE`) | JSON | `restart` | Spatial index predicates, default CRS, haversine versus geodesic distance mode, and GeoSPARQL topological rewrite toggle. |
+| `.sparklesfmt.toml` | TOML | per-run | Formatter line width, indentation, prefix sorting, canonicalization, and `[lint]` rule severities for `sparkles fmt`, `sparkles lint`, and `sparkles lsp`. |
+
+## Environment variables
+
+Command-line flags override environment variables unless stated otherwise. User-defined
+secret references (`--secrets-key env:VAR`, `--embedding-secret NAME=env:VAR`, S3
+credentials, model API keys, and webhook secrets) also read the named variable.
+
+### Server, CLI, and HTTP runtime
+
+| Variable | Default | Valid values | Purpose |
+|---|---|---|---|
+| `SPARKLES_SERVER` | `default_server` in `credentials.toml` | HTTP or HTTPS URL | Default remote server URL for CLI commands and `Client::from_env`. |
+| `SPARKLES_TOKEN` | Saved token in `credentials.toml` | Non-empty bearer token | Overrides stored bearer token for CLI requests, clients, and `sparkles lsp`. |
+| `SPARKLES_HOST`, `SPARKLES_PORT` | `127.0.0.1`, `3030` | Bind address, TCP port | Default listener address and port for `sparkles serve`. |
+| `SPARKLES_DEPLOYMENT` | Unset | Filesystem path | Default deployment manifest for `sparkles serve --deployment`. |
+| `SPARKLES_IRI_MODE` | `strict` | `strict` or `lenient` | IRI validation mode for OWL functional-style and OWL/XML files (`--iri-mode` overrides). |
+| `SPARKLES_TLS_PROFILE` | `hybrid` | `hybrid`, `hybrid-only`, `post-quantum`, `cnsa2`, `classical`, `legacy` | TLS profile for listeners, client connections, and replication. |
+| `SPARKLES_TLS_IDENTITY` | Unset | Path to PEM cert and key | Client certificate presented for mutual TLS connections. |
+| `SPARKLES_TLS_PKCS11_MODULE`, `SPARKLES_TLS_PKCS11_URI`, `SPARKLES_TLS_PKCS11_PIN` | Unset | Absolute path, `pkcs11:` URI, PIN | Hardware or software PKCS#11 client certificate key configuration. |
+| `SPARKLES_ALLOW_OPEN_NETWORK` | `false` | Boolean (`1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`) | Allows `serve` to bind off loopback without `--auth-config`. |
+| `SPARKLES_WATCH_CONFIG` | Auto on Unix | Boolean | Controls 2-second config file polling and live reload on `serve`. |
+| `SPARKLES_SECRETS_KEY` | `credential:sparkles-secrets-key`, else `<data>/secrets.key` | `file:`, `env:`, `credential:`, `command:`, or `none` | 32-byte key source sealing `/$/server/secrets` (requires `backup` feature except `none`). |
+| `SPARKLES_BACKUP_CONFIG` | `$XDG_CONFIG_HOME/sparkles/backup.toml` (CLI), unset (`serve`) | Filesystem path | Backup repository and policy TOML path. |
+| `SPARKLES_SEGMENT_TIER_CONFIG` | Unset | Filesystem path | S3 segment tier bucket and local cache TOML path for `serve`. |
+| `SPARKLES_STREAM_IDLE_TIMEOUT` | `60` | Positive seconds | Maximum idle wait for unread streamed HTTP response bytes or EOF. |
+| `SPARKLES_STREAM_TRANSFER_TIMEOUT` | Unset | Positive seconds | Optional absolute transfer deadline for streamed HTTP responses. |
+| `SPARKLES_UI_DIR` | Embedded bundle | Directory path | Serves web UI static assets from disk instead of the compiled bundle. |
+| `SPARKLES_HEALTHCHECK_PORT`, `SPARKLES_HEALTHCHECK_URL` | `3030`, `127.0.0.1:$SPARKLES_HEALTHCHECK_PORT` | Port or URL | Target address probed by `scripts/docker-healthcheck.sh` against `/$/ready`. |
+
+### Storage, query execution, models, and memory
+
+| Variable | Default | Valid values | Purpose |
+|---|---|---|---|
+| `SPARKLES_INDEX_FORMAT` | `partitioned` | `flat` (`5`), `partitioned` (`6`), `lsm` (`7`, Unix only) | Index format for the first build of a new persistent dataset; existing datasets keep their format. |
+| `SPARKLES_DISABLE_OPTIMIZATIONS` | Unset | `all` or comma-separated `Optimizations::NAMES` | Disables named SPARQL planner or executor fast paths process-wide. |
+| `SPARKLES_GEO_CRS` | Built-in CRSs | Path to JSON CRS file | Custom projected GeoSPARQL CRS definitions mapping IRIs to proj4 strings. |
+| `SPARKLES_TEXT_DICTS` | `<data>/text-dicts` | Directory path | Directory holding installed `.sdict` dictionaries for `ja-dict`, `zh-dict`, and `ko-dict`. |
+| `RAYON_NUM_THREADS` | Host parallelism (P-core reserve on hybrid Linux) | Positive integer | Sizes the global Rayon query thread pool. |
+| `SPARKLES_MODELS_DIR` | `<data>/models` | Directory path | Local model store directory for pinned snapshots and manifests. |
+| `SPARKLES_MODELS_DOWNLOAD` | `off` | `off` or `on` | Permits `serve` to download missing pinned snapshots named by local embedding providers. |
+| `SPARKLES_HUB_ENDPOINT`, `HF_TOKEN` | `https://huggingface.co`, unset | URL, token string | Hugging Face Hub mirror URL and authentication token for gated model pulls. |
+| `CANDLE_NUM_THREADS`, `CANDLE_CPU_MASK` | `1`, Linux affinity list | Positive integer, CPU index list | Controls local Candle embedding thread count and CPU affinity. |
+| `SPARKLES_MEMORY_DATASET` | `dataset` in `memory.toml` | Dataset name | Default dataset for `sparkles memory` commands. |
+| `SPARKLES_MEMORY_WATCH_EVENTS` | Unset (unlimited) | Non-negative integer | Stops `sparkles memory sync --watch` after N completed sync cycles (initial sync counts). |
+
+### Logging, OpenTelemetry, bindings, and system variables
+
+| Variable | Default | Valid values | Purpose |
+|---|---|---|---|
+| `RUST_LOG` | `sparkles=info,sparkles_server=info,tower_http=warn` on `serve` | `tracing_subscriber` directives | Log filter written to standard error (`warn` on most CLI commands). |
+| `OTEL_SDK_DISABLED` | `false` | `true` disables | Disables OpenTelemetry export regardless of other OTLP flags. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Unset | Collector URL | Shared OTLP endpoint (per-signal overrides: `*_TRACES_*`, `*_METRICS_*`, `*_LOGS_*`). |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | `http/protobuf` or `grpc` | Default OTLP transport protocol (per-signal overrides supported). |
+| `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` | `otlp`, `otlp`, `--otel-logs` | `otlp` or `none` | Per-signal OpenTelemetry exporter activation. |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | `sparkles`, unset | String, `k=v,...` | OpenTelemetry service name and resource attributes. |
+| `SPARKLES_NODE_NATIVE` | Bundled addon | Path to `.node` binary | Overrides the native N-API addon loaded by `@sparkles-rdf/engine`. |
+| `SPARKLES_API`, `VITE_FMT_WASM`, `VITE_PATTERN_WASM` | `http://localhost:3030`, enabled, enabled | URL, `off` | Vite dev proxy target and browser WASM module switches for the web UI. |
+| `SPARKLES_CLAUDE_MANAGED_DIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `COPILOT_HOME`, `AIDER_CHAT_HISTORY_FILE` | OS defaults | Directory or file path | Coding-assistant roots scanned by `sparkles memory import`. |
+| `CREDENTIALS_DIRECTORY`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME` | Systemd or XDG defaults | Directory paths | Credential files (`credential:NAME`), `credentials.toml`, `backup.toml`, caches, and sync state. |
+| `HOME`, `USER`, `LOGNAME`, `HOSTNAME`, `COMPUTERNAME`, `VISUAL`, `EDITOR`, `BROWSER`, `DISPLAY`, `WAYLAND_DISPLAY`, `SSH_CONNECTION`, `SSH_TTY` | OS defaults | Strings | Local actor attribution, interactive editor, and browser versus device login detection. |
+| `AWS_REGION`, `AWS_DEFAULT_REGION` | Unset | AWS region | Fallback S3 region for backup repositories and segment tiering. |
+
+### Diagnostics, fault injection, and conformance harnesses
+
+| Variable | Default | Valid values | Purpose |
+|---|---|---|---|
+| `SPARKLES_NO_IN_PLACE` | Enabled on multi-threaded runtimes | Any value disables | Forces all blocking HTTP handlers onto the blocking thread pool. |
+| `SPARKLES_IO_HINTS` | `on` | `off`, `0`, `false` disables | Controls kernel `madvise` random-access and read-ahead hints on mmap files. |
+| `SPARKLES_GROUP_COMMIT` | `on` | Boolean | Enables or disables shared WAL fsync across concurrent commits. |
+| `DLTRACE`, `SPARKLES_ROOTED_MARKER_DIAG`, `SPARKLES_TIERD_DATA_DIAG` | Off | Any value, `1` or `2`, `1` | Diagnostic traces for OWL DL classification, rooted nominals, and Tier-D datatypes. |
+| `SPARKLES_FMT_FAULT`, `SPARKLES_TEST_ALGO_STATS_DIR`, `SPARKLES_TEST_JVM_ALGORITHM_DIR` | Off | `drop-token`, directory path | Feature-gated fault injection and binding probe test hooks. |
+| `SPARKLES_W3C_DIR`, `SPARKLES_W3C_FILTER`, `SPARKLES_W3C_VERBOSE`, `SPARKLES_W3C_SPILL`, `SPARKLES_W3C_AGGREGATE_ERRORS` | Unset | Path, substring, flag, `plain\|encrypted`, mode | W3C SPARQL conformance suite location, filtering, and spill or aggregate-error test modes. |
+| `SPARKLES_RDF_TESTS_DIR`, `SPARKLES_OWL2_TESTS`, `SPARKLES_JSONLD_SUITES`, `SPARKLES_JSONLD_FILTER`, `SPARKLES_JSONLD_VERBOSE` | Unset or `.artifacts/test-suites/w3c` | Path, substring, flag | W3C RDF syntax, OWL 2, and JSON-LD 1.1 conformance test suite controls. |
+| `SPARKLES_SHACL_TESTS`, `SPARKLES_SHEX_TESTS`, `SPARKLES_TCK_DIR`, `SPARKLES_TCK_REQUIRED`, `SPARKLES_TCK_SUGGEST`, `SPARKLES_TEST_SOFTHSM` | Unset or sibling checkout | Paths and flags | W3C SHACL, ShEx, openCypher TCK, and SoftHSM PKCS#11 test suite controls. |
+
+## Packaging options
+
+### Docker and Compose
+
+The root `Dockerfile` packages Debian 13 (`trixie-slim`) running as unprivileged uid/gid
+`10001` (`sparkles`). Build arguments are `FEATURES`, `NO_DEFAULT_FEATURES=1`,
+`KEEP_DEBUGINFO=1`, `BUILD_JOBS`, and `DEBIAN_RELEASE` (`trixie` or `bookworm`).
+
+| Target or service | Command or profile | Contents and defaults |
+|---|---|---|
+| Standard Docker image | `docker build -t sparkles .` | Release `sparkles-server` with embedded UI (~430 MB). |
+| OCR Docker image | `docker build --target ocr -t sparkles:ocr .` | Adds `pdf-ocr`, PDFium (`PDFIUM_LIB_PATH`), and ONNX Runtime (`ORT_DYLIB_PATH`). |
+| Nix OCI images | `nix build .#image` / `nix build .#image-ocr` | Streamable OCI tarballs with `sparkles ping` health checks. |
+| Compose `sparkles` | default profile | Binds `127.0.0.1:${SPARKLES_PORT:-3030}:3030`, `stop_grace_period: 30s`, `/$/ready` check every 30 s. |
+| Compose `sparkles-ocr` | `ocr` profile | Mounts `./ocr-models:/ocr-models:ro` on the shared data volume (stop `sparkles` first). |
+| Compose `models-pull` | `models-pull` profile | One-shot `sparkles models pull` into `sparkles-models`. |
+
+### Kubernetes (Helm)
+
+`deploy/helm/sparkles` deploys a single-replica `StatefulSet` with a `ReadWriteOnce` PVC
+and hardened pod security (`runAsNonRoot: true`, uid/gid `10001`,
+`readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`).
+
+| Value key | Default | Purpose |
+|---|---|---|
+| `image.repository`, `image.tag`, `image.pullPolicy` | `sparkles`, `appVersion`, `IfNotPresent` | Container image reference. |
+| `server.port`, `server.logFormat`, `server.logLevel` | `3030`, `json`, `""` | Listener port, stderr log format, and `RUST_LOG`. |
+| `server.shutdownGrace`, `terminationGracePeriodSeconds` | `20`, `40` | Requires `terminationGracePeriodSeconds > server.shutdownGrace`. |
+| `server.allowOpenNetwork`, `server.publicHosts`, `server.clusterDomain` | `false`, `[]`, `cluster.local` | Requires either `auth.enabled: true` or `allowOpenNetwork: true`. |
+| `server.watchConfig`, `restartOnConfigChange` | `true`, `false` | Live reload via `--watch-config` or checksum pod rollout. |
+| `auth.*`, `backup.*` | disabled | Configures `--auth-config` and `--backup-config` via inline Secret or existing Secret/ConfigMap. |
+| `settings`, `rateLimits`, `models.*`, `ocr.*` | empty / disabled | Renders ConfigMaps/Secrets for `--settings`, `--rate-limit-config`, model delivery, and OCR image switching. |
+| `persistence.*`, `resources`, `tmp` | `20Gi` RWO `Retain`, `500m`/`1Gi` req, `4Gi` limit | Persistent `/data` PVC, compute limits, and `/tmp` emptyDir spool. |
+| `probes.startup`, `probes.readiness`, `probes.liveness` | `/$/ping` (5 s), `/$/ready` (10 s), `/$/ping` (30 s) | Health probes; set `probes.scheme: HTTPS` when `--tls-cert` is enabled. |
+
+### NixOS and Home Manager
+
+`nixosModules.default` defines `services.sparkles` with state in `/var/lib/sparkles`.
+`homeModules.default` defines `programs.sparkles` for CLI binaries and user configs.
+
+| Module option | Default | Behaviour |
+|---|---|---|
+| `services.sparkles.enable`, `installCli` | `false`, `true` | Runs the hardened systemd unit and installs `sparkles` on PATH. |
+| `services.sparkles.listenAddress`, `port`, `openFirewall`, `unixSocket` | `127.0.0.1`, `3030`, `false`, `null` | Non-loopback bind asserts `auth.configFile` or `allowOpenNetwork = true`. |
+| `services.sparkles.datasets.<name>` | `{}` | Declares persistent, `mem`, or `path` datasets (`409 declared-dataset` on HTTP delete). |
+| `services.sparkles.auth.configFile`, `tls.certFile`, `tls.keyFile`, `secretsKeyFile` | `null` | Secret paths reloaded on SIGHUP; sealing key passed via systemd `LoadCredential`. |
+| `services.sparkles.nginx.*` | disabled | Streaming nginx virtual host (`clientMaxBodySize = "4g"`) with trusted `X-Forwarded-For`. |
+| `services.sparkles.settings.*`, `models.*`, `backup.*`, `mcp.*`, `metrics.*`, `compaction.*` | defaults | Declarative `/etc/sparkles/settings.json`, models, backups, MCP, metrics, and auto-compaction. |
+| `programs.sparkles.enable`, `server`, `memory.*`, `backup.settings`, `fmt.settings` | disabled | Installs CLI, completions, man pages, `memory.toml`, `backup.toml`, and `~/.sparklesfmt.toml`. |

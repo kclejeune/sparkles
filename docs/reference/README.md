@@ -1,69 +1,38 @@
 ---
-description: Look up commands, HTTP endpoints, settings, environment variables, libraries, vocabulary, conformance, limits, architecture and status.
+description: Lookup reference for the Sparkles CLI, HTTP API, configuration, environment variables, language libraries, architecture, standards, and limits.
 ---
 
 # Reference
 
-Reference pages specify options, defaults, routes and limits for the current source build.
-Task workflows live in the [guides](../guides/README.md).
+Reference pages specify options, defaults, endpoints, bindings, internal architecture, and
+system limits for the current source build. Task guides live in [Features](../features/README.md)
+and operational procedures live in [Deployment and configuration](../deploy/README.md).
 
-## Interfaces
+## CLI, HTTP, and configuration
 
-### CLI
+- **[CLI reference](cli.md):** subcommands, standalone versus server targeting, global store flags, progress output, and exit codes.
+- **[HTTP and protocol API](http-api.md):** route groups, permissions, headers, media types, OpenAPI 3.1, and error status codes.
+- **[Config, flags, and environment](configuration.md):** `sparkles serve` options, configuration schemas, environment variables, and packaging options for Docker, Helm, NixOS, and Home Manager.
 
-The [command index](cli.md) lists subcommands, locks and exit codes. The
-[usage manual](../USAGE.md) adds full flags and examples.
+## Libraries and bindings
 
-### HTTP API
+- **[Libraries overview](libraries/README.md):** runtime ownership, embedded versus HTTP feature parity, and concurrency rules across languages.
+- **[Rust](libraries/rust.md):** embedded `sparkles` crate, feature flags, and the `sparkles-client` HTTP crate.
+- **[Python](libraries/python.md):** native PyO3 bindings and `sparkles.aio` async interface.
+- **[Node.js and TypeScript](libraries/node.md):** `@sparkles-rdf/engine` N-API addon, RDF/JS compatibility, and `@sparkles-rdf/client`.
+- **[JVM and Apache Jena](libraries/jvm.md):** JNI `DatasetGraph` bridge and ARQ integration.
 
-The [endpoint index](http-api.md) groups routes and permissions by task. The
-[API specification](../API.md) defines payloads and [errors](../API.md#errors), matching
-the server's [OpenAPI document](../API.md#openapi-description).
+## Architecture and internals
 
-### Libraries
+- **[System architecture](architecture/overview.md):** workspace crate layering, single-writer MVCC concurrency, and access views.
+- **[Storage engine](architecture/storage-engine.md):** 64-bit term IDs, Format 5, 6, and 7 layouts, WAL v3, compaction, and branches.
+- **[Query planner and executor](architecture/query-engine.md):** characteristic sets, DPccp join ordering, Leapfrog, streaming cursors, and disk spill.
+- **[Reasoning and validation engine](architecture/reasoning-engine.md):** parallel semi-naive evaluation, OWL 2 EL and DL classification, and SHACL or ShEx compilation.
+- **[Correctness and verification](architecture/correctness.md):** conformance suites, differential testing, crash testing, and formal verification.
 
-[Bindings and clients](bindings.md) cover Rust, Python, JVM and JavaScript APIs. The
-[integrations guide](../integrations/README.md) compares runtime ownership and limits.
+## Standards, limits, and full specifications
 
-### Vocabulary
-
-Sparkles terms use IRIs under `urn:x-sparkles:`. The API specification defines terms for
-[search](../API.md#vector-similarity), [paths](../API.md#path-search) and
-[graph algorithms](../API.md#graph-algorithms).
-
-## Settings
-
-### Configuration
-
-The [server and deployment reference](deployment.md) covers `sparkles serve`, Docker, Helm,
-NixOS and Home Manager options.
-
-### Environment
-
-[Environment variables](../ENVIRONMENT.md) configure and override runtime defaults.
-
-## Guarantees and limits
-
-### Conformance
-
-- [SPARQL](../querying/README.md#standards-conformance)
-- [SHACL and ShEx](../reasoning/validation.md)
-- [OWL 2](../reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
-
-### Limits
-
-- [Queries, reasoning, search, server and workbench](../guides-limitations.md)
-- [Storage, history and execution](../architecture-limitations.md)
-
-## Project
-
-### Architecture
-
-[System design](../ARCHITECTURE.md) covers crates, storage and execution. Optimization
-notes cover [queries](../internals/OPTIMIZATIONS.md) and
-[reasoning](../reasoning/optimizations.md).
-
-### Status and roadmap
-
-- [Features](../FEATURES.md) by area, with guide links
-- [Roadmap](../ROADMAP.md)
+- **[Feature index](../FEATURES.md):** capability matrix linking every feature area to its guide.
+- **[Standards and compatibility](../CAPABILITIES.md):** W3C conformance status and Apache Jena parity boundaries.
+- **[Limits and tradeoffs](limits.md):** hard caps, unsupported modes, and subsystem boundaries.
+- **[Complete CLI and usage manual](../USAGE.md)** and **[Complete HTTP API specification](../API.md):** exhaustive option and payload manuals.
