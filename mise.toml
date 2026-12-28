@@ -276,6 +276,23 @@ dir = "ui"
 run = "pnpm build"
 cache = { enabled = false }
 
+[tasks."desktop:install"]
+description = "Install the Tauri CLI and workbench dependencies"
+depends = ["ui:install"]
+run = "pnpm -C desktop install --frozen-lockfile"
+
+[tasks."desktop:dev"]
+description = "Run the Sparkles desktop workbench"
+depends = ["desktop:install"]
+dir = "desktop/src-tauri"
+run = "mbx sparkles-task -- pnpm -C .. dev --runner mbx"
+
+[tasks."desktop:build"]
+description = "Bundle the Sparkles desktop workbench for this platform"
+depends = ["desktop:install"]
+dir = "desktop/src-tauri"
+run = "mbx sparkles-task -- pnpm -C .. build --runner mbx -- --locked"
+
 [tasks."ui:dev"]
 description = "UI dev server (proxies the API to $SPARKLES_API, default http://localhost:3030)"
 depends = ["ui:install"]
