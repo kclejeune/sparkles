@@ -135,7 +135,7 @@ export interface OntologyEntityPage extends OntologyState {
   offset: number;
   next: bigint | null;
 }
-/** One entity an ontology search found, as `GET /$/ontology/{ds}/search` lists it. */
+/** One entity an ontology search found, as `GET /api/v1/datasets/{ds}/ontology/search` lists it. */
 export interface OntologySearchHit {
   type: 'entity';
   iri: string;
@@ -192,7 +192,7 @@ export interface OntologyHierarchyNode extends OntologyName {
   children: number;
   parents: number;
 }
-/** One level of a hierarchy, as `GET /$/ontology/{ds}/hierarchy` answers it. */
+/** One level of a hierarchy, as `GET /api/v1/datasets/{ds}/ontology/hierarchy` answers it. */
 export interface OntologyHierarchy extends OntologyFetchReport {
   inferenceSource?: OntologyMaterializationSource;
   nextAfter?: string | null;
@@ -242,7 +242,7 @@ export interface OntologyIncoming {
   more: boolean;
   subjects: string[];
 }
-/** What the graphs say about one entity, as `GET /$/ontology/{ds}/term` answers it. */
+/** What the graphs say about one entity, as `GET /api/v1/datasets/{ds}/ontology/term` answers it. */
 export interface OntologyTerm extends OntologyName, OntologyFetchReport {
   inferenceSource?: OntologyMaterializationSource;
   dataset: string;

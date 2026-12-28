@@ -206,7 +206,7 @@ public final class SparklesHttpClient {
         }
     }
 
-    /** Re-fetch `/$/openapi.json` and replace the cached capabilities for this client. */
+    /** Re-fetch `/api/v1/openapi.json` and replace the cached capabilities for this client. */
     public Capabilities refreshCapabilities() throws IOException, InterruptedException {
         synchronized (capabilitiesLock) {
             return fetchCapabilitiesLocked();
@@ -214,7 +214,7 @@ public final class SparklesHttpClient {
     }
 
     private Capabilities fetchCapabilitiesLocked() throws IOException, InterruptedException {
-        var response = send(HttpRequest.newBuilder(URI.create(root + "/$/openapi.json"))
+        var response = send(request(Routes.openapiJson, "", BodyPublishers.noBody())
                 .header("Cache-Control", "no-store"), JSON);
         Capabilities discovered;
         if (response.statusCode() == 404 || response.statusCode() == 405) {
@@ -476,24 +476,24 @@ public final class SparklesHttpClient {
     }
 
     public List<Dataset> datasets() throws IOException, InterruptedException {
-        var body = json(request(Routes.listDatasets, "", BodyPublishers.noBody()));
+        var body = json(request(Routes.nativeListDatasets, "", BodyPublishers.noBody()));
         List<Dataset> datasets = new ArrayList<>();
         for (JsonElement item : array(body, "datasets")) datasets.add(info(row(item)));
         return List.copyOf(datasets);
     }
 
     public Dataset dataset() throws IOException, InterruptedException {
-        return info(json(request(Routes.getDataset, "", BodyPublishers.noBody())));
+        return info(json(request(Routes.nativeGetDataset, "", BodyPublishers.noBody())));
     }
 
     public Dataset create(Storage storage) throws IOException, InterruptedException {
         String type = storage == Storage.MEMORY ? "mem" : "persistent";
-        return info(json(request(Routes.createDataset, "dbName=" + encode(dataset) + "&dbType=" + type,
+        return info(json(request(Routes.nativeCreateDataset, "dbName=" + encode(dataset) + "&dbType=" + type,
                 BodyPublishers.noBody())));
     }
 
     public void delete() throws IOException, InterruptedException {
-        checkedWithoutBody(send(request(Routes.deleteDataset, "", BodyPublishers.noBody()), JSON));
+        checkedWithoutBody(send(request(Routes.nativeDeleteDataset, "", BodyPublishers.noBody()), JSON));
     }
 
     private static void checkedWithoutBody(HttpResponse<InputStream> response) throws IOException {

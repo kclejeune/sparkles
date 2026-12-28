@@ -75,7 +75,7 @@ test('only an advertised preview representation on the update POST admits a prev
     });
     await assert.rejects(ds.previewUpdate(insert), UnsupportedError);
     assert.deepEqual(requests, [
-      ['GET', 'https://example.test/service/$/openapi.json', 'error', null],
+      ['GET', 'https://example.test/service/api/v1/openapi.json', 'error', null],
     ]);
   }
 });
@@ -530,7 +530,7 @@ test('write redirects never resubmit updates, graph writes or generated API call
         () => ds.graphs.put(undefined, '<urn:s> <urn:p> 1 .'),
         () => ds.graphs.post(undefined, '<urn:s> <urn:p> 1 .'),
         () => ds.graphs.delete(undefined),
-        () => client.api.DELETE('/$/datasets/{name}', { params: { path: { name: 'wiki' } } }),
+        () => client.api.DELETE('/api/v1/datasets/{ds}', { params: { path: { ds: 'wiki' } } }),
       ]) {
         calls.length = 0;
         const failure = await send().catch((error) => error);

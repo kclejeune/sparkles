@@ -393,7 +393,7 @@ public class SparklesOntology internal constructor(private val owner: DatasetGra
 
     /**
      * Search the entities by label, synonym, short form and definition, with typos
-     * tolerated, ranked as `GET /$/ontology/{ds}/search` ranks them: one page of `limit`
+     * tolerated, ranked as `GET /api/v1/datasets/{ds}/ontology/search` ranks them: one page of `limit`
      * hits from `offset`. `kinds` keeps some kinds, such as `class` or `concept`, and
      * `languages` lists the preferred languages, most preferred first. The search reads
      * the head, so `read` names neither `at` nor `inferences`.

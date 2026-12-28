@@ -39,30 +39,30 @@ type ExpectedEmptyParams = {
 };
 
 export const exactPathEmptyParams: AssertExact<
-  paths['/$/ping']['parameters'],
+  paths['/api/v1/server/live']['parameters'],
   ExpectedEmptyParams
 > = true;
 export const exactOpEmptyParams: AssertExact<
-  operations['ping']['parameters'],
+  operations['nativePing']['parameters'],
   ExpectedEmptyParams
 > = true;
 
 export function parameterContracts() {
-  const validEmptyOp: operations['ping']['parameters'] = {};
-  const validEmptyPath: paths['/$/ping']['parameters'] = {};
+  const validEmptyOp: operations['nativePing']['parameters'] = {};
+  const validEmptyPath: paths['/api/v1/server/live']['parameters'] = {};
   // @ts-expect-error query parameters are forbidden on parameterless operations
-  const forbiddenQuery: operations['ping']['parameters'] = { query: { extra: 'x' } };
+  const forbiddenQuery: operations['nativePing']['parameters'] = { query: { extra: 'x' } };
   // @ts-expect-error path parameters are forbidden on parameterless path items
-  const forbiddenPath: paths['/$/ping']['parameters'] = { path: { ds: 'x' } };
+  const forbiddenPath: paths['/api/v1/server/live']['parameters'] = { path: { ds: 'x' } };
 
-  const validRequired: operations['getAggregateErrors']['parameters'] = {
+  const validRequired: operations['nativeGetDataset']['parameters'] = {
     path: { ds: 'default' },
   };
-  // @ts-expect-error path.ds is required on getAggregateErrors
-  const missingRequired: operations['getAggregateErrors']['parameters'] = {};
-  const forbiddenExtra: operations['getAggregateErrors']['parameters'] = {
+  // @ts-expect-error path.ds is required on nativeGetDataset
+  const missingRequired: operations['nativeGetDataset']['parameters'] = {};
+  const forbiddenExtra: operations['nativeGetDataset']['parameters'] = {
     path: { ds: 'default' },
-    // @ts-expect-error query parameters are forbidden on getAggregateErrors
+    // @ts-expect-error query parameters are forbidden on nativeGetDataset
     query: { extra: 'x' },
   };
 

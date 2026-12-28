@@ -1,6 +1,6 @@
 import type { paths } from '../client/src/openapi.js';
 
-type Runs = paths['/{ds}/queries/{name}'];
+type Runs = paths['/api/v1/datasets/{ds}/stored-queries/{name}/run'];
 type Refusal<M extends 'get' | 'post'> = Runs[M]['responses'][409]['content'];
 
 // The server's answer to a stored GraphQL query after its schema was removed.

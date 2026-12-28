@@ -29,7 +29,7 @@ test(
         explain: (o) => ds.explain('ASK {}', o),
         commits: (o) => ds.commits(o),
         ask: (o) => ds.ask('ASK {}', o),
-        api: ({ signal }) => client.api.GET('/$/ping', { signal, parseAs: 'text' }),
+        api: ({ signal }) => client.api.GET('/api/v1/server/live', { signal, parseAs: 'text' }),
       };
       for (const [name, call] of Object.entries(calls)) {
         const controller = new AbortController();
@@ -78,7 +78,7 @@ test('the transfer idle clock bounds the read of the CSRF token', { timeout: 5_0
     assert.equal(error.details.writeOutcome, undefined);
     return true;
   });
-  assert.deepEqual(paths, ['/$/whoami']);
+  assert.deepEqual(paths, ['/api/v1/auth/me']);
 });
 
 test('a retry sends the request that was made, not what became of its options', async () => {
@@ -92,7 +92,7 @@ test('a retry sends the request that was made, not what became of its options', 
   };
   const client = new SparklesClient('http://example.test', { fetch });
   const init = { method: 'POST', headers: { 'x-test': 'a' }, body: 'a' };
-  const pending = client.request('/$/ping', init, true);
+  const pending = client.request('/api/v1/server/live', init, true);
   init.headers['x-test'] = 'b';
   Object.assign(init, { body: 'b', method: 'PUT', signal: AbortSignal.abort() });
   assert.equal(await (await pending).text(), 'pong');
@@ -134,7 +134,7 @@ test('a retry sends the bytes of the call when the caller reuses its body', asyn
       });
     };
     const client = new SparklesClient('http://example.test', { fetch });
-    const pending = client.request('/$/ping', { method: 'POST', body }, true);
+    const pending = client.request('/api/v1/server/live', { method: 'POST', body }, true);
     change(body);
     await pending;
     assert.equal(sent.length, 2, name);
@@ -163,13 +163,17 @@ test('a request keeps the fields that its init inherits or hides', async () => {
       sent.push([method, redirect, cache, headers.get('x-test'), await request.text()]);
       return new Response('');
     };
-    await new SparklesClient('http://example.test', { fetch }).request('/$/ping', init, true);
+    await new SparklesClient('http://example.test', { fetch }).request(
+      '/api/v1/server/live',
+      init,
+      true,
+    );
     assert.deepEqual(sent, [['POST', 'error', 'no-store', 'a', 'a']]);
   }
   const init = Object.create({ signal: AbortSignal.abort() });
   const fetch = async () => assert.fail('an aborted request was sent');
   const client = new SparklesClient('http://example.test', { fetch });
-  await assert.rejects(client.request('/$/ping', init), CancelledError);
+  await assert.rejects(client.request('/api/v1/server/live', init), CancelledError);
 });
 
 test('a request reads each field of its init once', async () => {
@@ -198,7 +202,11 @@ test('a request reads each field of its init once', async () => {
         headers: { 'retry-after': '0' },
       });
     };
-    await new SparklesClient('http://example.test', { fetch }).request('/$/ping', init, true);
+    await new SparklesClient('http://example.test', { fetch }).request(
+      '/api/v1/server/live',
+      init,
+      true,
+    );
     assert.deepEqual(reads, { method: 1, headers: 1, body: 1, signal: 1 });
     assert.deepEqual(sent, [
       ['POST', 'a', 'a'],

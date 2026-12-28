@@ -203,7 +203,7 @@ test('graph writes forward message, media type, ETag and receipt while branch co
     fetch: async (input) => {
       const r = new Request(input);
       requests.push(r);
-      return r.url.includes('/$/commits')
+      return r.url.includes('/commits')
         ? Response.json({ commits: [], next: null })
         : Response.json({
             datasetId: 'id',
@@ -231,7 +231,7 @@ test('graph writes forward message, media type, ETag and receipt while branch co
   assert.equal(requests[1].headers.get('sparkles-commit-message'), "UTF-8''delete");
   await ds.commits({ limit: 2, before: 7n });
   const history = new URL(requests[2].url);
-  assert.equal(history.pathname, '/$/commits/wiki');
+  assert.equal(history.pathname, '/api/v1/datasets/wiki/commits');
   assert.equal(history.searchParams.get('branch'), 'dev /+');
   assert.equal(history.searchParams.get('before'), '7');
   assert.equal(history.searchParams.get('limit'), '2');
@@ -624,12 +624,13 @@ test('CSRF follows session changes and typed admin shares basic authorization an
     fetch: async (input) => {
       const r = new Request(input);
       requests.push(r);
-      if (r.url.endsWith('/$/whoami')) return Response.json({ csrfToken: 'session' + ++sessions });
+      if (r.url.endsWith('/api/v1/auth/me'))
+        return Response.json({ csrfToken: 'session' + ++sessions });
       return Response.json({ inserted: 0, deleted: 0 });
     },
   });
   await client.dataset('wiki').update('INSERT DATA {}');
-  await client.api.DELETE('/$/datasets/{name}', { params: { path: { name: 'wiki' } } });
+  await client.api.DELETE('/api/v1/datasets/{ds}', { params: { path: { ds: 'wiki' } } });
   const writes = requests.filter((r) => r.method !== 'GET');
   assert.equal(writes[0].headers.get('x-sparkles-csrf'), 'session1');
   assert.equal(writes[1].headers.get('x-sparkles-csrf'), 'session2');
@@ -682,7 +683,7 @@ test('history counts convert safely to bigint and branch identity survives next-
           mergedFrom: { branchId: 'a', seq: 3 },
         },
       ],
-      next: '/$/commits/wiki?before=5&limit=1',
+      next: '/api/v1/datasets/wiki/commits?before=5&limit=1',
     }),
   );
   const page = await ds.commits({ limit: 1 });
@@ -823,7 +824,9 @@ test('queries and Explain share sparse inference overrides on historical reads',
   const ds = dataset(async (request) => {
     const url = new URL(request.url);
     requests.push(url.searchParams);
-    return url.pathname.endsWith('/explain') ? Response.json({ algebra: 'ask', plan: {} }) : ask();
+    return url.pathname.endsWith('/sparql/plan')
+      ? Response.json({ algebra: 'ask', plan: {} })
+      : ask();
   });
   for (const run of [ds.ask.bind(ds), ds.explain.bind(ds)]) {
     await run('ASK {}', { at: 5, inference: { profile: 'owl-ql', maxDerived: 17 } });
@@ -1011,7 +1014,7 @@ test('typed administrative failures stop at the same byte limit', { timeout: 200
         headers: { 'x-request-id': 'admin-id' },
       }),
   });
-  const { response, error } = await client.api.GET('/$/datasets');
+  const { response, error } = await client.api.GET('/api/v1/datasets');
   assert.equal(response.headers.get('x-request-id'), 'admin-id');
   assert.deepEqual(error, { truncated: true });
   assert.equal(source.cancels, 1);
@@ -1195,7 +1198,7 @@ test('portable query settings validate scope, method, body and unsupported contr
     fetch: async (request) => {
       calls.push([request.method, new URL(request.url).pathname, await request.text()]);
       return Response.json(
-        request.url.includes('/describe/')
+        request.url.endsWith('/settings/describe')
           ? {
               mode: 'scbd',
               labels: true,
@@ -1228,10 +1231,14 @@ test('portable query settings validate scope, method, body and unsupported contr
     UnsupportedError,
   );
   assert.deepEqual(calls, [
-    ['GET', '/$/describe/wiki%20books', ''],
-    ['PUT', '/$/describe/wiki%20books', '{"mode":"outgoing","labels":false}'],
-    ['PUT', '/$/aggregate-errors/wiki%20books', '{"mode":"spec"}'],
-    ['DELETE', '/$/describe/wiki%20books', ''],
+    ['GET', '/api/v1/datasets/wiki%20books/settings/describe', ''],
+    [
+      'PUT',
+      '/api/v1/datasets/wiki%20books/settings/describe',
+      '{"mode":"outgoing","labels":false}',
+    ],
+    ['PUT', '/api/v1/datasets/wiki%20books/settings/aggregate-errors', '{"mode":"spec"}'],
+    ['DELETE', '/api/v1/datasets/wiki%20books/settings/describe', ''],
   ]);
 });
 

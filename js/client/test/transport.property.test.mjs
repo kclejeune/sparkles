@@ -136,9 +136,9 @@ class Server {
     const url = new URL(request.url);
     const text = await request.clone().text();
     const kind =
-      url.pathname === '/$/whoami'
+      url.pathname === '/api/v1/auth/me'
         ? 'whoami'
-        : url.pathname === '/$/openapi.json'
+        : url.pathname === '/api/v1/openapi.json'
           ? 'discovery'
           : request.headers.get('content-type') === previewMediaType
             ? 'preview'

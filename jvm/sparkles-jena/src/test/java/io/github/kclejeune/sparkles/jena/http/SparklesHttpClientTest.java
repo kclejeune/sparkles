@@ -61,7 +61,7 @@ class SparklesHttpClientTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/prefix/", exchange -> {
             try (exchange) {
-                if (exchange.getRequestURI().getPath().equals("/prefix/$/openapi.json")) {
+                if (exchange.getRequestURI().getPath().equals("/prefix/api/v1/openapi.json")) {
                     discoveryCalls.incrementAndGet();
                     send(exchange, 200, JSON, discovery);
                     return;
@@ -199,14 +199,14 @@ class SparklesHttpClientTest {
         assertEquals(201, uploaded.metadata().status());
         reply = ex -> send(ex, 201, JSON, INFO);
         var info = client.create(SparklesHttpClient.Storage.MEMORY);
-        assertEquals("/prefix/$/datasets?dbName=demo&dbType=mem", path);
+        assertEquals("/prefix/api/v1/datasets?dbName=demo&dbType=mem", path);
         assertEquals(info, client.dataset());
         reply = ex -> send(ex, 200, JSON, "{\"datasets\":[" + INFO + "]}");
         assertEquals(List.of(info), client.datasets());
         reply = ex -> ex.sendResponseHeaders(204, -1);
         client.delete();
         assertEquals("DELETE", method);
-        assertEquals("/prefix/$/datasets/demo", path);
+        assertEquals("/prefix/api/v1/datasets/demo", path);
     }
 
     @Test void contradictory_write_confirmations_are_unknown_and_never_replayed() {
@@ -341,7 +341,7 @@ class SparklesHttpClientTest {
         var releaseFirst = new CountDownLatch(1);
         var hits = new AtomicInteger();
         var body = new java.util.concurrent.atomic.AtomicReference<>(DOC);
-        srv.createContext("/$/openapi.json", ex -> {
+        srv.createContext("/api/v1/openapi.json", ex -> {
             try (ex) {
                 int n = hits.incrementAndGet();
                 if (n == 1) {

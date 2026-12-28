@@ -82,8 +82,8 @@ await remote.batch((batch): void => batch.update('INSERT DATA {}'));
 await remote.batch(async (batch) => batch.update('INSERT DATA {}'));
 // @ts-expect-error A collector that returns a promise on any path is asynchronous.
 await remote.batch(() => (Math.random() > 0.5 ? Promise.resolve() : undefined));
-await client.api.GET('/$/datasets');
-await client.api.POST('/$/datasets', { body: { dbName: 'typed', dbType: 'mem' } });
+await client.api.GET('/api/v1/datasets');
+await client.api.POST('/api/v1/datasets', { body: { dbName: 'typed', dbType: 'mem' } });
 await local.close();
 const parsedQuery: string = await parseQuery('ASK {}', { prefixes: { ex: 'urn:' } });
 const parsedUpdate: string = await parseUpdate('INSERT DATA {}');

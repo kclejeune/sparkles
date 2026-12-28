@@ -548,7 +548,7 @@ export class SparklesClient {
         if (token === undefined && new URL(request.url).origin === new URL(this.baseUrl).origin) {
           const who = await fetchControlled(
             fetcher,
-            new Request(this.baseUrl + '/$/whoami', {
+            new Request(this.baseUrl + '/api/v1/auth/me', {
               credentials: 'include',
               headers: auth(options),
               signal,
@@ -788,7 +788,7 @@ export class RemoteDataset implements SparqlDataset, QueryAdministration {
       supportedOptions(kind, options, ['timeout', 'signal']);
       const body = method === 'PUT' ? JSON.stringify(encode(value!)) : undefined;
       const response = await this.client.request(
-        `/$/${kind}/${encodeURIComponent(this.name)}`,
+        `/api/v1/datasets/${encodeURIComponent(this.name)}/settings/${kind}`,
         {
           method,
           signal: operationSignal(options),
@@ -849,7 +849,12 @@ export class RemoteDataset implements SparqlDataset, QueryAdministration {
       if (!url) throw new UnsupportedError(`Plain endpoint has no ${endpoint} URL`);
       return url;
     }
-    return `/${encodeURIComponent(this.name)}/${endpoint}${this.branch ? '?branch=' + encodeURIComponent(this.branch) : ''}`;
+    const dataset = encodeURIComponent(this.name);
+    const path =
+      endpoint === 'explain'
+        ? `/api/v1/datasets/${dataset}/sparql/plan`
+        : `/${dataset}/${endpoint}`;
+    return `${path}${this.branch ? '?branch=' + encodeURIComponent(this.branch) : ''}`;
   }
   /** Explain the query with the same sparse overrides as a read. */
   async explain(
@@ -1081,7 +1086,7 @@ export class RemoteDataset implements SparqlDataset, QueryAdministration {
       p.set('changes', String(options.changes));
     }
     const discovery = await this.client.request(
-      '/$/openapi.json',
+      '/api/v1/openapi.json',
       { signal, headers: { accept: 'application/json' }, redirect: 'error', cache: 'no-store' },
       false,
       (reply) => reply.status === 404 || reply.status === 405,
@@ -1244,7 +1249,7 @@ export class RemoteDataset implements SparqlDataset, QueryAdministration {
     if (options.after !== undefined) p.set('after', unsigned(options.after));
     const body = (await (
       await this.client.request(
-        withParams(`/\$/commits/${encodeURIComponent(this.name)}`, p),
+        withParams(`/api/v1/datasets/${encodeURIComponent(this.name)}/commits`, p),
         { signal: operationSignal(options) },
         true,
       )

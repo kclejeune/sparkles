@@ -75,7 +75,7 @@ test('ASK, write receipts and typed admin fetch share authentication', async () 
   assert(await client.dataset('wiki').ask('ASK {}'));
   const r = await client.dataset('wiki').update('INSERT DATA {}');
   assert.equal(r.receipt.commit.seq, 1n);
-  await client.api.GET('/$/datasets/{name}', { params: { path: { name: 'wiki' } } });
+  await client.api.GET('/api/v1/datasets/{ds}', { params: { path: { ds: 'wiki' } } });
   assert(requests.every((r) => r.headers.get('authorization') === 'Bearer secret'));
 });
 test('credentials go only to configured origins and dot dataset names are rejected', async () => {
@@ -87,7 +87,7 @@ test('credentials go only to configured origins and dot dataset names are reject
   };
   const client = new SparklesClient('http://example.test', { token: 'secret', fetch });
   await client.request('http://evil.test/steal');
-  await client.request('/$/ping');
+  await client.request('/api/v1/server/live');
   assert.equal(requests[0].headers.get('authorization'), null);
   assert.equal(requests[1].headers.get('authorization'), 'Bearer secret');
   for (const name of ['.', '..']) assert.throws(() => client.dataset(name), InvalidInputError);

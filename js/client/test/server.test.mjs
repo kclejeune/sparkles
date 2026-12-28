@@ -53,7 +53,7 @@ test(
           '0',
         ],
         join(directory, 'server.log'),
-        { timeout: 15_000 },
+        { timeout: 15_000, readyPath: '/api/v1/server/ready' },
       );
       server = child;
       const client = new SparklesClient(base, { fetch: fetchLocal }),
@@ -92,7 +92,7 @@ test(
       assert.equal((await main.settings.describe.reset()).mode, 'cbd');
       assert.equal((await main.settings.aggregateErrors.set({ mode: 'spec' })).mode, 'spec');
       await main.settings.aggregateErrors.reset();
-      const create = await client.api.POST('/$/branches/{ds}', {
+      const create = await client.api.POST('/api/v1/datasets/{ds}/branches', {
         params: { path: { ds: 'wiki' } },
         body: { name: 'work' },
       });
@@ -168,11 +168,11 @@ test(
       ]);
       assert.equal(batch.inserted, 2n);
       assert.equal(batch.receipt.commit.seq, (await branch.commits({ limit: 1 })).head);
-      const administrative = await client.api.GET('/$/datasets/{name}', {
-        params: { path: { name: 'wiki' } },
+      const administrative = await client.api.GET('/api/v1/datasets/{ds}', {
+        params: { path: { ds: 'wiki' } },
       });
       assert.equal(administrative.data.name, 'wiki');
-      const renamed = await client.api.PATCH('/$/branches/{ds}/{name}', {
+      const renamed = await client.api.PATCH('/api/v1/datasets/{ds}/branches/{name}', {
         params: { path: { ds: 'wiki', name: 'work' } },
         body: { name: 'renamed' },
       });
@@ -181,13 +181,13 @@ test(
 
       await t.test('preview preserves combined WAL guard and quota refusals', async () => {
         const ds = 'guarded';
-        const created = await client.api.POST('/$/datasets', {
+        const created = await client.api.POST('/api/v1/datasets', {
           body: { dbName: ds, dbType: 'persistent' },
         });
         assert.equal(created.response.status, 201, JSON.stringify(created.error));
-        const params = { path: { ds } };
-        const guard = await client.api.PUT('/$/validation/{ds}', {
-          params,
+        const params = (kind) => ({ path: { ds, kind } });
+        const guard = await client.api.PUT('/api/v1/datasets/{ds}/settings/{kind}', {
+          params: params('validation'),
           body: {
             mode: 'reject',
             shapes: {
@@ -199,11 +199,13 @@ test(
           },
         });
         assert.equal(guard.response.status, 200, JSON.stringify(guard.error));
-        const quota = await client.api.GET('/$/quota/{ds}', { params });
+        const quota = await client.api.GET('/api/v1/datasets/{ds}/settings/{kind}', {
+          params: params('quota'),
+        });
         assert.equal(quota.response.status, 200, JSON.stringify(quota.error));
         const limit = quota.data.usedBytes + 10;
-        const limited = await client.api.PUT('/$/quota/{ds}', {
-          params,
+        const limited = await client.api.PUT('/api/v1/datasets/{ds}/settings/{kind}', {
+          params: params('quota'),
           body: { maxBytes: limit },
         });
         assert.equal(limited.response.status, 200, JSON.stringify(limited.error));

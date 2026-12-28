@@ -2,14 +2,15 @@
 package io.github.kclejeune.sparkles.jena.http;
 
 enum Routes {
+    openapiJson("GET", "/api/v1/openapi.json"),
     queryPost("POST", "/{ds}/query"),
     update("POST", "/{ds}/update"),
     gspPost("POST", "/{ds}/data"),
     gspPut("PUT", "/{ds}/data"),
-    listDatasets("GET", "/$/datasets"),
-    getDataset("GET", "/$/datasets/{ds}"),
-    createDataset("POST", "/$/datasets"),
-    deleteDataset("DELETE", "/$/datasets/{ds}");
+    nativeListDatasets("GET", "/api/v1/datasets"),
+    nativeGetDataset("GET", "/api/v1/datasets/{ds}"),
+    nativeCreateDataset("POST", "/api/v1/datasets"),
+    nativeDeleteDataset("DELETE", "/api/v1/datasets/{ds}");
 
     final String method;
     final String path;

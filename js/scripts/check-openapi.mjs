@@ -22,7 +22,7 @@ function verifyInternEmptyParameters() {
     'declare module "EmptyParameters" {}',
     'export type EmptyParameters$ = Record<string, never>;',
     'export interface paths {',
-    '    "/$/ping": {',
+    '    "/api/v1/server/live": {',
     '        parameters: {',
     '            query?: never;',
     '            header?: never;',

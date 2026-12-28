@@ -36,11 +36,11 @@ test('the startup probe uses a complete Sparkles record', async () => {
       process.execPath,
       ['-e', `console.error(${JSON.stringify(output)}); setInterval(() => {}, 1000);`],
       join(dir, 'server.log'),
-      { timeout: 2000 },
+      { timeout: 2000, readyPath: '/api/v1/server/ready' },
     );
     child = running.child;
     assert.equal(running.url, `http://127.0.0.1:${port}`);
-    assert.deepEqual(requests, ['/$/ready']);
+    assert.deepEqual(requests, ['/api/v1/server/ready']);
   } finally {
     if (child) await stopServer(child);
     server.close();
@@ -58,7 +58,7 @@ test('successful readiness received after the child exits is rejected', async ()
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     await assert.rejects(
-      waitForReady(child, `http://127.0.0.1:${server.address().port}/$/ready`, 2000),
+      waitForReady(child, `http://127.0.0.1:${server.address().port}/api/v1/server/ready`, 2000),
       /exited with/,
     );
   } finally {

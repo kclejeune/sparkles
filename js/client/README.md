@@ -11,7 +11,7 @@ The packages are unpublished. Run `mise run node:build` from the repository
 root to build the workspace. The HTTP client itself needs no native addon.
 For this exercise, start a loopback server in an empty directory with
 `sparkles serve --data ./data --mem books`. Wait for
-[`/$/ready/books`](../../docs/operations/README.md#startup-and-shutdown) to return
+[`/api/v1/datasets/books/ready`](../../docs/operations/README.md#startup-and-shutdown) to return
 `200`. The dataset is temporary and disappears when the server stops.
 
 Save the following as `js/client/example.mjs` and run `node js/client/example.mjs`
@@ -75,7 +75,7 @@ the [same defaults and DESCRIBE options](../common/README.md#share-a-query).
 
 ## Preview a change
 
-On a named Sparkles dataset, `previewUpdate(text, { changes: 10 })` returns a typed report with the head, candidate commit, outcome and per-graph changes. The client checks `/$/openapi.json` before each preview. It sends a preview-only POST only when the update route advertises the representation and requires a marked preview response. Marked validation and storage refusals return the preview report, with the refusal in `outcome`. Generic SPARQL endpoints reject `previewUpdate()`. The report exposes exact `bigint` values in `quotaBytes.storage` and, for a refusal, `quotaBytes.limit` and `quotaBytes.requested`. The original numeric fields can round large values.
+On a named Sparkles dataset, `previewUpdate(text, { changes: 10 })` returns a typed report with the head, candidate commit, outcome and per-graph changes. The client checks `/api/v1/openapi.json` before each preview. It sends a preview-only POST only when the update route advertises the representation and requires a marked preview response. Marked validation and storage refusals return the preview report, with the refusal in `outcome`. Generic SPARQL endpoints reject `previewUpdate()`. The report exposes exact `bigint` values in `quotaBytes.storage` and, for a refusal, `quotaBytes.limit` and `quotaBytes.requested`. The original numeric fields can round large values.
 
 The client refuses redirects on previews, updates, batches, Graph Store writes and generated administration writes.
 
@@ -131,10 +131,10 @@ the current aggregate error policy. Both settings accept a timeout and abort
 signal. A branch handle or plain endpoint rejects these dataset-wide calls
 with `UnsupportedError`.
 
-Use the typed `client.api` handle to call `/$/` administration endpoints directly.
+Use the typed `client.api` handle to call `/api/v1/` administration endpoints directly.
 
 ```js
-const { data, error, response } = await client.api.GET('/$/datasets/{ds}', {
+const { data, error, response } = await client.api.GET('/api/v1/datasets/{ds}', {
   params: { path: { ds: 'books' } },
 });
 if (error) throw new Error(`Dataset lookup failed: ${response.status}`);
@@ -144,7 +144,7 @@ console.log(data);
 The generated `api` keeps the wire JSON types. It shares the client's authentication,
 credentials and cancellation handling. Configure Basic credentials or a bearer
 `token` on the client. For browser cookie sessions set `credentials: 'include'`.
-Unsafe requests can obtain a CSRF token from `/$/whoami` or use a supplied
+Unsafe requests can obtain a CSRF token from `/api/v1/auth/me` or use a supplied
 `csrfToken` string or function. An injected `fetch` is also supported.
 
 ## Other SPARQL servers

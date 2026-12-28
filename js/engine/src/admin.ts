@@ -365,7 +365,7 @@ export class Administration {
       /** The header, the counts of entities and axioms, the graphs read and the diagnostics. */
       summary: (o: OntologyRead & OperationOptions = {}) =>
         readOntology<OntologySummary>('ontology.summary', ontologyArgs(o), o),
-      /** One page of the axioms (`limit` and `offset`), as `GET /$/ontology/{ds}/axioms` lists them. */
+      /** One page of the axioms (`limit` and `offset`), as `GET /api/v1/datasets/{ds}/ontology/axioms` lists them. */
       axiomPage: <
         T extends OntologyAxiomQuery & OperationOptions & { limit?: number; offset?: number } = {},
       >(
@@ -462,7 +462,7 @@ export class Administration {
         ),
       /**
        * Search the entities by label, synonym, short form and definition, with typos
-       * tolerated, ranked as `GET /$/ontology/{ds}/search` ranks them. `lang` lists the
+       * tolerated, ranked as `GET /api/v1/datasets/{ds}/ontology/search` ranks them. `lang` lists the
        * preferred languages, most preferred first.
        */
       search: (

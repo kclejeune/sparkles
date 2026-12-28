@@ -83,7 +83,7 @@ const CALLS = {
   commits: [(ds, o) => ds.commits(o), { timeout: 60_000, limit: 5, after: 3 }],
   setting: [(ds, o) => ds.settings.aggregateErrors.get(o), { timeout: 60_000 }],
   request: [
-    async (_ds, o, client) => (await client.request('/$/ping', o, true)).text(),
+    async (_ds, o, client) => (await client.request('/api/v1/server/live', o, true)).text(),
     { method: 'POST', headers: { accept: 'text/plain' }, body: 'body' },
   ],
 };
@@ -100,12 +100,12 @@ function recorder() {
       [...request.headers],
       await request.clone().text(),
     ]);
-    const safe = !/update|data/.test(url.pathname) || request.method === 'GET';
-    if (safe && url.pathname !== '/$/openapi.json' && !seen.has(url.pathname)) {
+    const safe = !/\/(update|data)$/.test(url.pathname) || request.method === 'GET';
+    if (safe && url.pathname !== '/api/v1/openapi.json' && !seen.has(url.pathname)) {
       seen.add(url.pathname);
       return new Response(null, { status: 503, headers: { 'retry-after': '0' } });
     }
-    if (url.pathname === '/$/openapi.json') return Response.json(DISCOVERY);
+    if (url.pathname === '/api/v1/openapi.json') return Response.json(DISCOVERY);
     if (request.headers.get('content-type') === previewMediaType)
       return Response.json(REPORT, { headers: PREVIEW_HEADERS });
     if (url.pathname.endsWith('/sparql'))
@@ -113,11 +113,11 @@ function recorder() {
         { head: {}, boolean: true },
         { headers: { 'content-type': 'application/sparql-results+json' } },
       );
-    if (url.pathname.endsWith('/explain')) return Response.json({ algebra: '', plan: {} });
-    if (url.pathname.startsWith('/$/commits'))
+    if (url.pathname.endsWith('/sparql/plan')) return Response.json({ algebra: '', plan: {} });
+    if (url.pathname.endsWith('/commits'))
       return Response.json({ head: 1, firstRetained: 0, commits: [], next: null });
-    if (url.pathname.startsWith('/$/aggregate-errors')) return Response.json({ mode: 'jena' });
-    if (url.pathname.startsWith('/$/')) return new Response('pong');
+    if (url.pathname.endsWith('/settings/aggregate-errors')) return Response.json({ mode: 'jena' });
+    if (url.pathname.startsWith('/api/v1/server/')) return new Response('pong');
     if (request.method === 'GET') return new Response('');
     return Response.json({
       datasetId: 'id',
