@@ -346,12 +346,9 @@ authentication, replication, backup, settings and observability), `sparkles-http
 executable at `src/main.rs` with `test = false`). Locally, `mise run test` runs
 `mbx test --workspace --no-run --lib` before invoking nextest so ordinary upstream
 libraries and library `cfg(test)` unit-test harnesses build ahead of integration tests and
-binary targets. In CI, the `Build tests` archive job invokes
-`mbx nextest archive --locked --workspace` directly without that `--lib` pre-pass so Cargo
-can overlap small integration-test compiles with the long `sparkles-core` unit-test tail;
-the archive job's memory sampler (`scripts/ci-memory.sh`) records runner RSS across the
-split graph (and the optional Linux arm64 and macOS CI jobs likewise invoke nextest
-directly).
+binary targets. The Linux CI job invokes nextest directly so Cargo can overlap small
+integration test builds with the long unit test builds. The optional Linux arm64
+and macOS jobs also invoke nextest directly.
 
 No single test should dominate a run, since nextest ends only when its slowest test does.
 A test that loops over independent configurations, such as the crash images of each
@@ -484,8 +481,8 @@ the normal starting point for overflow builds and tests. Check aggregate memory,
 disk and competing work before admitting a heavy job, and cap it where systemd is
 available. Boxington schedules builds but does not isolate other memory consumers.
 Start with one heavy job per worker, and use measurements to justify more concurrency or
-a larger machine. Namespace is not used, and a workflow that only Namespace supported
-waits for a Boat or local equivalent.
+a larger machine. These workers run development and gate tasks. The
+[Namespace profile](#larger-runners) applies only to GitHub Actions.
 
 Keep ordinary implementation and test iterations on a warm worker within its assigned
 lifetime. Record its explicit sandbox ID, environment version, source and branch,
@@ -502,8 +499,8 @@ Reuse workers and prepared snapshots to reduce setup work and sandbox starts, wi
 the account's shared daily and rate limits.
 
 Development environments and CI runners have separate setup and authentication. Inject
-development credentials into owned development sandboxes. The CI workflows build with
-GitHub's own caches and hold no cache credentials. Reusable dev and CI seeds are separate
+development credentials into owned development sandboxes. Rust CI uses GitHub's caches or the
+attached Namespace volume and needs no cache credentials. Reusable dev and CI seeds are separate
 and contain no credentials or live leases.
 Verify snapshot and credential behavior before treating a seed as reusable. Tool setup
 alone does not qualify a compiler workload or snapshot lifecycle.
@@ -1484,7 +1481,7 @@ step, and a run where the check could not start counts as a failure while the fu
 ran. The batch gate does not run the check.
 
 The other GitHub workflows run on GitHub and not in either gate. Among them are the wheel
-tests on several CPython versions and the CI test shards.
+tests on several CPython versions and the Linux Rust job.
 `scripts/gate/github-runs.py` prints the newest finished run of each workflow on `main`
 with the failed jobs of a failed run. A workflow with scheduled runs gets a second line for
 those, so a push or manual run that covers less than a scheduled run does not hide a daily
@@ -1511,76 +1508,54 @@ prints a line, and `--no-streaks` turns them off.
 
 ## Continuous integration
 
-The workflows in `.github/workflows` run on standard GitHub-hosted runners, which are free
-for public repositories: `ubuntu-24.04` for Linux x86_64 with 4 vCPUs and 16 GB,
-`ubuntu-24.04-arm` for Linux arm64 and `macos-15` for macOS arm64. Since runner time is
-free, the workflows split their work into parallel jobs to shorten the wait for a push,
-rather than to save runner minutes. Two repository variables can move the Linux x86_64
-jobs of same-repository events to larger paid runners, as
-[Larger runners](#larger-runners) describes. `actionlint` checks the workflow files.
+The workflows in `.github/workflows` use GitHub's standard runners by default.
+The [larger runner configuration](#larger-runners) moves selected Linux x86_64
+builds to Namespace. Both configurations run the same Rust checks in one job.
 
-`ci.yml` runs on pushes to `main`, tags matching `v*`, merge groups, pull requests
-and manual dispatches. Only pull requests can skip ordinary Rust jobs. Linux is the production
-server platform. Ordinary runs validate the default server and keep binding feature
-contracts unchanged. The stripped-server compatibility matrix is opt-in through the
-manual **compatibility-features** input.
+The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, tags matching
+`v*`, merge groups, pull requests and manual dispatches. Only pull requests can narrow the Rust checks.
 
 | Job | What it runs |
 |---|---|
-| Checks | Formatting of the Rust, UI, JavaScript and shell sources, shellcheck, the cited doc paths, the benchmark scripts' tests, the license notices, the generated TypeScript client against `docs/openapi.json`, the API compatibility inventory and checker fixtures, and the UI's build, type check and unit tests. It compiles small tooling fixtures and leaves the workspace crates unbuilt. |
-| Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
-| Build tests | Three jobs build disjoint parts of the workspace with `scripts/ci-test-archive.sh`. The `rest` job also packages the debug server. |
-| Doctests | The workspace's doctests, which nextest does not run. They run in parallel with the three test builds. |
-| Test | Standard runners use archive shards and a separate timing job. Large runners run tests in place. |
-| PKCS#11 mutual TLS | SoftHSM signs client handshakes for `sparkles-tls` and the debug CLI. The job checks the peer certificate and requires the CLI handshake to complete. |
-| Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
-| CI result | Fails the run when an ordinary job that had to run was skipped, failed or was cancelled, since GitHub counts a skipped job as a success. When a change cannot affect the Rust jobs, it expects them to be skipped. The jobs that only a manual run can add, which are Features and the other platforms, report their own results. |
-| Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, compiling and testing the split server crates (`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-server` and, when MCP features are selected, `sparkles-mcp` and `sparkles-assist`) with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
+| Changes | The selector finds affected Rust checks and the trusted base for the API inventory. |
+| Checks | The job checks formatting, scripts, documentation paths, licenses, API compatibility and generated clients. It builds and tests the UI. |
+| Rust | The job runs nextest, doctests, Clippy, WebAssembly tests, PKCS#11 handshakes and Jena clients. |
+| CI result | The job rejects missing decisions, unexpected skips, cancellations and failures. |
+| Features | The **compatibility-features** input selects six server configurations. |
+| Other platforms | The **all-platforms** input adds Clippy, nextest and doctests on Linux arm64 and macOS arm64. |
 
-The unit tests of `sparkles-core` and of `sparkles-owl` each compile as one crate for minutes
-and use most of a runner's memory, so in one job they compile one after the other. The three
-parts compile them at the same time on separate runners. `rest` excludes exactly the packages
-of the other two parts, so a new package joins it without a change to the workflow. Built
-alone, `sparkles-core` would lose the features that other packages enable on it, so the script
-reads its workspace feature set from `mbx tree` and passes it to the build. Each part keeps its
-own caches, and the doctests and the feature jobs restore those of `rest`. Each build job
-adds only 2 GiB of swap, where the Doctests job adds 16 GiB, because a large swap lets overlapping compiles thrash for the whole job limit
-instead of ending in an out-of-memory kill with a log. GitHub's image may enable swap of
-its own, so the step prints the runner's memory and swap to record the total, and
-`scripts/ci-memory.sh` tracks RSS across the split graph to guide job-limit or staging
-adjustments.
+On pull requests, `scripts/ci-select.py` compares the base and merge trees with
+rename detection disabled. It uses reverse dependencies from `scripts/changed-crates.py`
+to identify changes that reach libraries with doctests. Workspace sources select
+workspace tests and Clippy. Binding source changes alone select Clippy. The UI JSON
+fixtures and binding sources read by Rust tests also select the workspace tests.
+Ordinary documentation, website, deployment or Nix changes alone skip the Rust job.
+Shared inputs, manifests, workflows, unknown paths and selection errors select
+every check.
 
-`scripts/ci-swap.sh` adds the swap as a file in the root file system. Some of GitHub's
-Linux VMs mount the root on a device-mapper snapshot, so wherever the root is on device
-mapper the job's swap is a zram device instead. Under memory pressure the kernel's reclaim wrote swapped pages to a file
-on that snapshot, and each write waited on the snapshot's copy pool, which apparently
-needs memory to finish its copies. Every task that touched the root then waited in the
-same place, and the VM stopped until the job's limit ended it without a log. `scripts/ci-memory.sh` prints the runner's memory, swap,
-load and largest compilers every 30 seconds while the commands run, and they stop at 52
-minutes for archive builds or 82 minutes for in-place tests and list the processes left. A run that stalls the runner therefore fails inside
-its build step and keeps its log, instead of reaching the job's time limit with no
-log.
+The Linux job runs `scripts/ci-rust.sh` under one Boxington target lease. Cargo
+resolves features across the workspace. The first nextest invocation excludes the
+timing group. The second runs only that group with one test thread. The transcript
+import integration test reserves all test slots while it sends 5 MiB through the
+server with its usual 30 second query deadline.
 
-The transcript import integration test reserves all test slots while it runs in its
-shard. It sends a 5 MiB transcript through the real server, whose query deadline stays
-at 30 seconds. Other tests resume after it finishes.
+Each invocation moves its JUnit report outside the target before the next one
+starts. The job uploads both reports as `junit-linux-amd64` for seven days and
+lists retries in the summary. A failure leaves the remaining checks enabled and
+the first failing status determines the script's exit code. Clippy checks the
+workspace, the formatter for wasm32 and each binding with and without default
+features. SoftHSM and Apache Jena exercise the local `target/debug/sparkles` binary.
 
-Each test shard lists tests that passed on retry in its job summary. A failed test build
-reports disk and memory use.
+The job fetches the W3C SPARQL and RDF suites, Jena's SHACL and ShEx suites
+and Oxigraph's JSON-LD documents through `scripts/fetch-test-suites.sh`. Raising
+the pinned commits may require updates to the known-failure lists.
 
-The test jobs fetch the W3C SPARQL and RDF suites, the SHACL and ShEx suites that Jena
-vendors and Oxigraph's JSON-LD documents with `scripts/fetch-test-suites.sh`, so the
-conformance tests run in CI as they do on a machine with the sibling checkouts. Raising
-the pinned commits in that script may need updates to the known-failure lists.
-
-On pull requests the Changes job compares the base and merge trees with rename
-detection disabled. For workspace sources, `scripts/ci-select.py` uses the reverse dependencies from
-`scripts/changed-crates.py` to select the affected test builds, Clippy and doctests.
-The timing tests, PKCS#11 and Jena client jobs follow the `rest` selection. Rust tests also read
-UI JSON fixtures and the JVM and Node sources named by the binding parity check.
-Pull requests confined to ordinary documentation, website, deployment or Nix files run
-Checks and CI result alone. Shared inputs, manifests, workflows, unknown paths and
-selection errors run all ordinary jobs.
+The memory sampler in `scripts/ci-memory.sh` reports memory, swap, load and the
+largest compilers every 30 seconds. The Rust commands have a 160 minute limit
+within the 180 minute job so failures leave time for diagnostics and uploads.
+On runners with less than 24 GiB of RAM, `scripts/ci-swap.sh` requests 2 GiB
+of swap. It uses zram when the root filesystem is on device mapper and a swap
+file elsewhere. The job removes its own swap on exit.
 
 On `main` a running CI check finishes and a newer push replaces the one queued
 behind it. The binding workflows do the same for matching pushes. Each runs its
@@ -1607,7 +1582,7 @@ run on pushes to `main` and pull requests that touch the binding or a crate it b
 leaving out those crates' tests, benches and examples. Such a run builds the binding in
 the dev profile and tests it on Linux x86_64 only, in one job. The Node workflow also
 tracks the default-feature server and its dependencies for the remote client test, which
-runs in a second job beside the addon's. On ordinary pushes and pull requests, that job
+runs in a second job beside the addon's. On GitHub's runners, that job
 can reuse a tested standalone binary from `main` when only `js/` changes and the compiler
 and platform match. This fixture reports an unknown commit. A cache miss builds the
 server with its default features. The workspace test binary enables extra features. Shared
@@ -1636,9 +1611,9 @@ and on changes to the files it reads. The [Dependency advisories](#dependency-ad
 
 `nix.yml` warms the Linux binary cache daily and on pushes to `main` that touch
 build inputs. Manual dispatch runs the broader matrix. Pull requests do not start
-the workflow. On packaging changes, `server-artifacts.yml`
-evaluates the Nix packages and images for both Linux architectures, and its daily schedule
-and manual dispatch build and test them. The [Nix](#nix) section describes the build set.
+the workflow. The separate [server candidate workflow](#server-artifact-candidates)
+builds Nix packages and images only on request. The [Nix](#nix) section describes
+the build set.
 
 ### Dependency advisories
 
@@ -1731,152 +1706,82 @@ fail the scan at any severity, so the owner reads them in the report before a re
 
 ### Larger runners
 
-The compile-heavy Linux x86_64 jobs take their runner label from the repository variable
-`SPARKLES_RUNNER_LARGE`. These jobs are Build tests, Doctests, Clippy, the server candidate build and
-the branch builds of the JVM natives, the Node addon, the Node client's test server and the
-Python wheels. Checks, the archive shards and the other Linux x86_64 binding jobs
-take theirs from `SPARKLES_RUNNER`. Doctests also use that label when the large runner is unset. A job uses `ubuntu-24.04` when its variable is unset, for a fork pull
-request, for a binding release tag and for a manual run with **github-hosted** checked.
-Short jobs such as Changes, Jena clients and the installed server smoke tests always run on
-GitHub's runners, as do arm64, macOS and every publishing job. The workflows treat each
-value as an opaque label, so any provider that registers runners for the repository works.
+The repository variable `SPARKLES_RUNNER_LARGE` selects the Linux x86_64
+runner for Rust CI, server candidates, JVM natives, the Node addon, the Node
+client's test server and Python wheels. The following steps configure
+[Namespace for GitHub Actions](https://namespace.so/docs/solutions/github-actions).
 
-The test binaries find the server binary, the UI and their fixtures by paths fixed when
-they compile. When the build and a test shard run on runners with different checkout
-paths, the shard links the build's path to its own checkout, which needs `sudo` and
-assumes one job at a time on a machine, as on ephemeral runners. A job on a runner with
-at least 24 GiB of memory adds no swap, and a job that adds swap removes it at the end. On a runner that
-refuses a swap file or a zram device, the job warns and continues. The server candidate
-uses a 32 GiB large runner for parallel builds. Its container allows 30 GiB of RAM and
-up to 4 GiB of swap when the host has swap. Cargo runs one compiler job for each CPU on
-the large runner. The GitHub-hosted fallback uses four CPUs and 14 GiB of RAM. It runs
-one Cargo job to keep the ThinLTO build within that memory limit. The candidate build
-logs the cgroup memory limit, peak and event counters before and after the build step.
+1. In the [repository settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository) under **Actions** and **General**, find
+   **Approval for running fork pull request workflows from contributors**.
+   Choose **Require approval for all external contributors** and save the change.
+   Review workflow changes before approving a fork run.
+2. Connect the repository to the Namespace GitHub App. In
+   [Runner Profiles](https://cloud.namespace.so/workspace/actions/profiles),
+   create a profile named `sparkles-ci`. Choose Ubuntu 24.04 on AMD64 with
+   16 vCPUs and 32 GB of memory.
+3. Enable a 50 GB NVMe [Cache Volume](https://namespace.so/docs/solutions/github-actions/caching)
+   on that profile. Keep the default repository isolation. In **Show Advanced features**,
+   restrict cache updates to `main`. Other branches can read a warm volume and
+   change their local copy without saving those changes.
+4. In GitHub **Settings**, open **Secrets and variables**, **Actions**, then
+   **Variables**. Set the repository variable `SPARKLES_RUNNER_LARGE` to
+   `namespace-profile-sparkles-ci`. The profile supplies both the machine
+   size and the volume. Leave `SPARKLES_RUNNER` unset to keep the smaller
+   binding jobs on GitHub.
+5. Dispatch **CI** on `main` and check that **Configure Namespace Rust cache**
+   reports a mounted volume. A second run can reuse the toolchain and nextest.
+   Check **github-hosted** on a manual run to exercise the fallback.
 
-No workflow uses a remote build cache, so a build job needs no OIDC token. Every job keeps
-its caches in GitHub Actions, which serves self-hosted runners as it serves its own. Boat
-bills per second of runner time, while GitHub's standard runners are free for this public
-repository.
+Removing the large runner variable restores `ubuntu-24.04`. Fork pull requests
+use GitHub runners even after approval. Binding release tags and release workflow
+calls also stay on GitHub. Changes, Checks, the optional feature and platform
+jobs, CI result, cache pruning and publishing all use GitHub runners.
 
-Boat runs each job in a fresh Ubuntu 24.04 virtual machine with Docker, passwordless
-`sudo` and 4 GB of swap. Its machines are in Germany, Finland and France, so a job may wait longer for
-GitHub's cache to restore and save. Its CI needs
-the $20 plan, and the `boat-xlarge` size needs the $100 plan. The $20 plan starts 12 jobs
-a minute, 60 an hour and 200 a day. A job over the minute limit waits, and a job over the
-day limit fails. To set it up, the owner of the repository runs these steps.
-
-1. Start a Boat plan, then run `boat ci connect` and choose the repository in GitHub.
-2. Allow this public repository's runs with `boat ci public kclejeune on --users kclejeune`.
-   Boat refuses public-repository jobs by default, which also keeps other people's pull
-   requests off it.
-3. Set `SPARKLES_RUNNER_LARGE` to `boat-xlarge` for server artifact candidates. It has
-   16 vCPU and 32 GiB. Other jobs that use this variable can also use `boat-large`,
-   with 8 vCPU and 16 GiB. Set these values under Settings, Secrets and variables,
-   Actions, Variables. `SPARKLES_RUNNER` can also be set to `boat` or `boat-large`.
-
-Fork pull requests never reach Boat, because every label expression falls back
-to `ubuntu-24.04` unless the pull request's head repository is this one.
+The large GNU server builder allows 30 GiB of RAM and up to 4 GiB of swap in
+its container. Cargo uses the available CPUs. The GitHub fallback limits the
+container to four CPUs and 14 GiB of RAM and runs one Cargo job for ThinLTO.
+The job logs its cgroup limits, memory peak and events around the build.
 
 ### Caches
 
-GitHub Actions installs the pinned `jdx/mr-boxington-action` after the toolchain from
-`rust-toolchain.toml`. CI uses Boxington 2.5.1, including the compiler shims and the
-checksum-verified container downloads. Intel macOS builds that version from source.
-The local `mise.toml` default stays at 1.29.1 to match the qualified Boat worker profile.
+The profile mounts its volume at `/cache`. Before Rust setup,
+`scripts/ci-rust-volume.sh` places Cargo downloads, Rustup toolchains and
+Boxington objects in separate directories for each build. The Linux CI job
+uses the following paths.
 
-Every workflow runs Boxington in the action's local mode, with no remote cache and no OIDC
-token. In `ci.yml`, `MBX_TARGET_VIEWS` is 0, so the target is a plain directory in the checkout. Two
-caches carry the build between runs, and each covers what the other cannot.
+| Setting | Volume path |
+|---|---|
+| `CARGO_HOME` | `/cache/sparkles-ci/cargo` |
+| `RUSTUP_HOME` | `/cache/sparkles-ci/rustup` |
+| `MBX_CACHE_DIR` | `/cache/sparkles-ci/mbx` |
+| Checkout `target/` | `/cache/sparkles-ci/target` |
+| Pinned nextest | `/cache/sparkles-ci/nextest/` followed by the version |
 
-`Swatinem/rust-cache` saves the Cargo registry and the target directory without the
-workspace crates' own outputs. Cargo's fingerprints then find every dependency fresh, but
-a fresh checkout makes every workspace source newer than its fingerprint, so Cargo
-compiles every workspace crate again. The rust-cache key holds the job kind, the compiler
-version, the root workspace's lock file and manifests and the Cargo, Rust and Boxington
-environment variables. The cleanup before a save keeps the root workspace's dependencies,
-so the binding crates' own dependencies come from the object store below instead. Clippy
-keeps one cache for each platform. Each Build tests part keeps another, and the doctests and
-the manual feature jobs restore that of `rest` without saving. The manual arm64 and macOS test jobs keep a
-cache for their own platform. A run saves only on `main` and only when no entry has its
-exact key, so a new entry appears when the lock file, the manifests or the toolchain
-change. `MBX_BUILD_SCRIPT_EXECUTION` is 0, because Boxington's build-script launchers
-name a binary in the target's profile directory that the cleanup removes.
+After checkout the job mounts the cached target at its usual path with a
+bind mount. The server builder passes the volume into the manylinux
+container. Release containers use separate directories by builder image
+and toolchain. The wheel container sees its cache through the checkout.
+The clean runtime containers receive only the candidate binary.
 
-`actions/cache` saves Boxington's object store, which finds a compiled crate by the hash
-of its inputs, so a workspace crate whose sources and dependencies did not change is
-restored instead of compiled. Clippy and Build tests each save their store under the
-commit on `main`, and every run restores the latest store saved for its job kind, its
-platform, the Boxington version and the toolchain. The doctests and the feature jobs
-restore the test build's store. In the test builds a stored workspace crate also carries
-rustc's incremental state, so a changed crate compiles from the state that the last run on
-`main` saved instead of from nothing. Boxington does not store test harnesses, so a change to a
-crate's unit tests compiles that harness from nothing. Rust 1.99 keeps that state for the crates at `opt-level = 1`
-only when their link-time optimization is off, so these jobs set `CARGO_PROFILE_DEV_LTO` to
-`off`. This turns off the thin LTO between the parts of one crate and makes the stores larger.
-Before a save, `mbx gc` trims the store's compiled
-outputs to `MBX_GC_MAX_SIZE`, which is 6 GiB for `rest`, 1 GiB for `owl` and 3 GiB for `core`
-and Clippy. The outputs and state of `rest` take 5.1 GiB, and with a limit of 3 GiB most of its
-crates lost their state. The link cache is off, since it would add every test binary to the
-store.
+Namespace runs skip both Rust cache transfers to GitHub. An empty volume
+starts a cold build. GitHub-hosted Rust CI uses `Swatinem/rust-cache` for
+the registry and dependency outputs and `actions/cache` for the Boxington
+store. Only runs on `main` save these entries. The feature matrix restores
+the Linux cache without saving. Manual platform builds use their own keys.
 
-Pull requests, fork pull requests and runs on other branches restore both caches from
-`main` and save neither. The test build's three target entries take about
-1.2 GB together, including the Cargo registry, and Clippy's about 0.6 GB. Each commit adds about 4 GB of test stores, of which
-`rest` is 2.9 GB, and a Clippy store of 0.2 to 1.0 GB. All the workflows' caches together do
-not fit in GitHub's default limit of 10 GB, so the repository's cache limit must be 20 GB. The extra
-room holds the old and the new stores until the older ones are pruned. Each
-workflow that saves these caches ends with a `prune-caches` job on `main`, which runs
-`scripts/gha-cache-prune.py` after the saving jobs. The script keeps the newest store and
-the newest rust-cache entry of each job kind and platform and deletes the older ones.
-Without it every push would add a full set next to the previous one, and the
-repository cache would evict entries that the next runs restore, including the test
-build's.
+The CI jobs use Boxington 2.5.1 in local mode with the link cache off.
+The Linux Rust job keeps a plain target directory and runs build scripts
+directly so GitHub's cache cleanup can remove workspace binaries safely.
+It disables development LTO and trims the object store to 6 GiB on
+successful runs on `main`. Each workflow's pruning job uses
+`scripts/gha-cache-prune.py` to keep the newest GitHub entry in each family.
 
-The binding workflows use the same caches, with keys that
-also name the platform and the build profile. The development builds of the JVM natives and the Node addon run on
-the runner and use both caches. Their rust-cache entry is kept for each platform and
-profile, and its cleanup keeps the binding workspace's dependencies. In the development profile the JVM build compiles
-the library and UniFFI generator together. JAR assembly and compatibility tests download
-the Kotlin sources generated from the Linux x86_64 library in the same run. The Linux wheels build in a
-container and cache only the object store. Pushes to `main` save development
-stores on Linux x86_64 with a 2 GiB limit. Release tags and manual runs build the
-release profile on every platform.
-
-Linux release containers reuse Cargo downloads. JVM and Node containers also keep
-up to 512 MiB of Boxington objects each. The Alpine addon keeps Rustup and pnpm
-downloads. A manual release build on `main` seeds the binding caches for tags.
-The key separates each package, architecture, libc, builder digest and toolchain,
-and changes with the dependency locks. Only runs on `main` save these caches.
-Targets and unpacked incremental state stay out of the cache. The server builders
-cache only crate downloads and the clean runtime containers mount no build caches.
-
-Each main push adds a store of about 0.6 GB for the wheel, 0.55 GB for the addon and 0.5 GB
-for the natives, and the addon's and the natives' target entries are about 0.9 and 0.6 GB.
-With `ci.yml`'s entries and the workflows' small tool caches, the newest set takes 11 to 13 GB.
-A push that saves every store keeps the old and the new stores together until its
-`prune-caches` jobs run. If the total passes the repository's limit, GitHub evicts the entries that
-were used longest ago.
-
-Native build commands and shell build scripts call `mbx` directly. Maturin and napi builds
-use the supported Cargo shim because those tools invoke Cargo themselves. CI keeps its
-tested Boxington version pinned, including checksum-verified container downloads. Other
-client versions may miss cache entries or lack features used by these build scripts.
-
-With `SPARKLES_RUNNER_LARGE` set, each selected build runs nextest in place under
-its target lease. The `rest` job runs the timing group separately with one test
-thread. If a test fails, the job still uploads both JUnit reports and the debug
-server. The PKCS#11 and Jena checks run when the server upload succeeds.
-Doctests run directly in a parallel job on the same class of runner.
-
-Fork pull requests, runs with **github-hosted** checked and runs without a large
-runner use archives. Each build holds its target lease until nextest writes its archives
-under `RUNNER_TEMP`. The `sparkles-core` and `sparkles-owl` shards split their respective
-archives by test count. For every other package, `rest` lists the tests once and
-assigns whole binaries to three archives by test count weighted with the slow-test
-priorities in `.config/nextest.toml`. Each shard downloads only its own archive.
-The timing archive contains the binaries with timing tests. Complementary group
-filters keep the other tests in those binaries on their regular shards.
-The build also packages the debug `sparkles` binary for the client tests.
+On GitHub, JVM and Node development builds cache binding dependencies
+and Boxington objects by platform and profile. Linux wheels cache the
+object store. Linux release containers reuse Cargo downloads, and JVM
+and Node builders retain up to 512 MiB of Boxington objects each. The
+Alpine addon also retains Rustup and pnpm downloads. Maturin and napi
+use the Boxington shim for child Cargo commands.
 
 The Linux wheel, JVM and Node build containers install the pinned Boxington
 version from checksum-verified portable binaries. They use a separate compiler
@@ -1903,9 +1808,7 @@ before temporary build data is collected.
 
 Gradle and pnpm retain their existing caches. Hermetic Nix builds retain their
 Crane dependency artifacts and Nix binary caches. The dev profile keeps line tables for
-workspace crates and disables dependency debug information. The doctests add 16 GiB
-of swap and the test build 2 GiB to a runner with less than 24 GiB of memory, as a zram
-device where the root is on device mapper.
+workspace crates and disables dependency debug information.
 
 ## Releases
 
@@ -1979,7 +1882,7 @@ musl builds. Hosted publication and installation evidence remains outstanding.
 
 ### Server artifact candidates
 
-The read-only `server-artifacts.yml` workflow runs on demand, daily and for
+The `server-artifacts.yml` workflow builds unpublished candidates on demand, daily and for
 changes to the packaging files. Changes to the engine, the UI and the Cargo and pnpm lock
 files wait for the daily run. New pushes to `main` cancel superseded candidate builds of earlier pushes. Tag and
 manual runs each have a separate concurrency group. The six archives cover GNU
@@ -2000,16 +1903,38 @@ The Docker jobs exercise health checks and queries in both variants on both Linu
 architectures. The OCR image also ingests a one-page PDF without model inference.
 They repeat these checks on a Debian 12 base and upload only the Debian 13 images.
 
-The `nix-image` job evaluates `sparkles`, `sparkles-cli`, `image` and `image-ocr` for both
-Linux systems on every run. Daily and manual runs also build them, check the version of the
-two binaries and apply `scripts/server_image.py` to both images. They keep the images as the
-`nix-images-amd64` and `nix-images-arm64` artifacts for seven days. The job is not part of
-publication, which uses the audited GNU binary in the Debian images.
+The [Namespace profile](#larger-runners) also selects remote Docker builds
+for same-repository candidate runs. In the Namespace dashboard, open
+[Federation](https://cloud.namespace.so/workspace/settings/federation).
+Under **Associated GitHub organizations**, choose **Connect Organization**,
+select the GitHub owner and grant the app access to this repository.
+If the app is already connected, verify that the repository is included.
+[GitHub OIDC federation](https://namespace.so/docs/federation/github-actions)
+supplies short-lived credentials without a repository secret.
 
-The candidate build runs Boxington in local mode and saves no store. A saved store took
-about 3.4 GB of the 10 GB repository cache and pushed the CI test build's caches out. It
-shortened the build step to about 22 min from the 35 min of an empty store on GitHub's
-runner ([ROADMAP.md](ROADMAP.md), item 1078).
+The image jobs run on GitHub's standard Ubuntu runners, one per native
+architecture. Only the remote builder jobs request `id-token: write` in
+the candidate workflow. The pinned `namespacelabs/nscloud-setup` action
+authenticates the job. The pinned
+[`namespacelabs/nscloud-setup-buildx-action`](https://namespace.so/docs/reference/github-actions/nscloud-setup-buildx-action)
+connects Buildx to the Namespace Remote Builders. Each build selects its
+Linux platform explicitly. Skopeo imports the Debian 13 OCI archive into
+the local Docker daemon before `scripts/server_image.py` tests it.
+Buildx loads the Debian 12 image directly for the same checks.
+
+Fork pull requests, manual runs with **github-hosted** checked and runs
+without a Namespace profile use local Buildx. The release workflow also
+selects the local jobs. They have read access to repository contents and
+use no Namespace credentials.
+
+On a manual dispatch, **nix-image** adds the Nix binaries and both Nix
+image variants for each Linux architecture. The job verifies versions and
+runs the same image checks. Its artifacts stay separate from the Docker
+archives used for publication.
+
+The candidate build runs Boxington in local mode. GitHub-hosted Linux builds
+cache only crate downloads. The [Namespace volume](#caches) also holds the
+compiler toolchain and Boxington store.
 
 The outer `server:artifact` task activates the same pinned wasm-bindgen CLI as
 `ui:wasm`, so the packer can record its version after the formatter task exits. A
