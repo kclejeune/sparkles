@@ -1,0 +1,131 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildBaseline,
+  compareBaseline,
+  lintKeymapFile,
+  lintScriptFile,
+  lintSvelteFile,
+} from './design-lint.mjs';
+
+describe('design-lint rules', () => {
+  it('flags raw controls outside ui primitive directories and allows primitives', () => {
+    const src = `
+      <select><option>A</option></select>
+      <select class="select sm"><option>B</option></select>
+      <input type="file" />
+      <dialog open></dialog>
+      <div role="menu"></div>
+    `;
+    const violations = lintSvelteFile('src/routes/demo/+page.svelte', src);
+    expect(violations.filter((v) => v.rule === 'no-raw-control')).toHaveLength(4);
+
+    // Primitives under lib/ui and lib/components/ui are exempt
+    expect(lintSvelteFile('src/lib/ui/Select.svelte', src)).toEqual([]);
+    expect(lintSvelteFile('src/lib/components/ui/Dialog.svelte', src)).toEqual([]);
+  });
+
+  it('flags literal font-size, radius, z-index and spacing px in scoped CSS', () => {
+    const src = `
+      <div class="box">hi</div>
+      <style>
+        .box {
+          font-size: 11px;
+          border-radius: 6px;
+          z-index: 50;
+          padding: 8px 12px;
+        }
+        .ok {
+          font-size: var(--fs-sm);
+          border-radius: var(--r);
+          padding: var(--sp-2) var(--sp-3);
+          margin: 0;
+        }
+      </style>
+    `;
+    const violations = lintSvelteFile('src/routes/demo/+page.svelte', src);
+    expect(violations.filter((v) => v.rule === 'no-literal-style')).toHaveLength(4);
+  });
+
+  it('enforces known media query breakpoints', () => {
+    const src = `
+      <style>
+        @media (max-width: 760px) { .a { color: inherit; } }
+        @media (min-width: 1200px) { .a { color: inherit; } }
+        @media (max-width: 900px) { .a { color: inherit; } }
+      </style>
+    `;
+    const violations = lintSvelteFile('src/routes/demo/+page.svelte', src);
+    expect(violations.map((v) => v.rule)).toEqual(['known-breakpoint']);
+  });
+
+  it('flags class:primary misuse', () => {
+    const src = `<button class="btn" class:primary={selected}>Tab</button>`;
+    const violations = lintSvelteFile('src/routes/demo/+page.svelte', src);
+    expect(violations.map((v) => v.rule)).toEqual(['primary-is-action']);
+  });
+
+  it('flags platform shortcut hints outside primitives', () => {
+    const src = `<button title={err ?? 'Ctrl+Enter'}>Run <span>⌘K</span></button>`;
+    const violations = lintSvelteFile('src/routes/demo/+page.svelte', src);
+    expect(violations.filter((v) => v.rule === 'platform-hint')).toHaveLength(2);
+    expect(lintSvelteFile('src/lib/ui/Kbd.svelte', src)).toEqual([]);
+  });
+
+  it('flags unregistered shortcut listeners in scripts and conflicts in keymap.ts', () => {
+    const ts = `
+      window.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'k') e.preventDefault();
+      });
+    `;
+    expect(lintScriptFile('src/routes/demo/keys.ts', ts).map((v) => v.rule)).toEqual([
+      'shortcut-registry',
+    ]);
+    expect(lintScriptFile('src/lib/keymap.ts', ts)).toEqual([]);
+
+    const keymapSrc = `
+      export const keymap = {
+        'query.history': 'H',
+        'explore.history': 'H',
+        'explore.map': 'Shift+M',
+        'embedding.leiden': 'Shift+M',
+      } as const;
+    `;
+    const conflicts = lintKeymapFile('src/lib/keymap.ts', keymapSrc);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0].rule).toBe('shortcut-conflict');
+    expect(conflicts[0].message).toContain('explore.map');
+    expect(conflicts[0].message).toContain('embedding.leiden');
+  });
+
+  it('enforces shrink-only baseline comparisons', () => {
+    const base = buildBaseline([
+      { file: 'src/a.svelte', line: 1, rule: 'no-raw-control', message: 'a' },
+      { file: 'src/a.svelte', line: 2, rule: 'no-raw-control', message: 'b' },
+    ]);
+
+    // Fewer violations pass and record an improvement
+    const shrunk = compareBaseline(
+      [{ file: 'src/a.svelte', line: 1, rule: 'no-raw-control', message: 'a' }],
+      base,
+    );
+    expect(shrunk.regressions).toEqual([]);
+    expect(shrunk.improvements).toHaveLength(1);
+
+    // A new violation in an existing or new file fails as a regression
+    const regressed = compareBaseline(
+      [
+        { file: 'src/a.svelte', line: 1, rule: 'no-raw-control', message: 'a' },
+        { file: 'src/a.svelte', line: 2, rule: 'no-raw-control', message: 'b' },
+        { file: 'src/b.svelte', line: 5, rule: 'primary-is-action', message: 'c' },
+      ],
+      base,
+    );
+    expect(regressed.regressions).toHaveLength(1);
+    expect(regressed.regressions[0]).toMatchObject({
+      file: 'src/b.svelte',
+      rule: 'primary-is-action',
+      allowed: 0,
+      actual: 1,
+    });
+  });
+});

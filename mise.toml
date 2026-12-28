@@ -310,11 +310,11 @@ run = "pnpm mock"
 [tasks."ui:check"]
 sources = ["@group:ui"]
 outputs = []
-description = "Type-check the UI (svelte-check)"
+description = "Type-check the UI (svelte-check) and run static design-system lint"
 # after ui:build: both regenerate ui/.svelte-kit, and running them at once races
 depends = ["ui:install", "ui:build"]
 dir = "ui"
-run = "pnpm check"
+run = ["pnpm check", "pnpm design:lint"]
 
 [tasks."ui:test"]
 sources = [

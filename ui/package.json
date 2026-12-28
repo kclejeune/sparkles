@@ -22,7 +22,8 @@
     "screenshots:mock": "playwright test --config playwright.screenshots-mock.config.ts",
     "design:seed": "node scripts/seed-design.mjs",
     "design:capture": "playwright test --config playwright.design.config.ts capture",
-    "design:check": "playwright test --config playwright.design.config.ts go-labels"
+    "design:check": "playwright test --config playwright.design.config.ts go-labels",
+    "design:lint": "node scripts/design-lint.mjs"
   },
   "devDependencies": {
     "@anomaly/tear": "0.4.0",

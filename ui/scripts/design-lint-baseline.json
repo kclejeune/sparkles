@@ -1,0 +1,808 @@
+{
+  "version": 1,
+  "totals": {
+    "known-breakpoint": 33,
+    "no-literal-style": 1923,
+    "no-raw-control": 45,
+    "platform-hint": 4,
+    "primary-is-action": 5,
+    "shortcut-conflict": 1,
+    "shortcut-registry": 12
+  },
+  "files": {
+    "src/lib/browse/EntitySearchList.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/ActivityTab.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/AnnotationRows.svelte": {
+      "no-literal-style": 11
+    },
+    "src/lib/components/AnswerSummary.svelte": {
+      "no-literal-style": 7
+    },
+    "src/lib/components/ArcMap.svelte": {
+      "no-literal-style": 14,
+      "no-raw-control": 1
+    },
+    "src/lib/components/ask/AskComposer.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ask/AskDrawer.svelte": {
+      "no-literal-style": 6,
+      "no-raw-control": 2
+    },
+    "src/lib/components/ask/AskSources.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/ask/AskThread.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ask/AskTurn.svelte": {
+      "no-literal-style": 12,
+      "no-raw-control": 1
+    },
+    "src/lib/components/AuthCard.svelte": {
+      "no-literal-style": 8
+    },
+    "src/lib/components/BackupDrawer.svelte": {
+      "no-literal-style": 2,
+      "no-raw-control": 1
+    },
+    "src/lib/components/BackupNowDialog.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/BackupsPanel.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/BackupsTable.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/BranchesPanel.svelte": {
+      "no-literal-style": 8
+    },
+    "src/lib/components/BranchGate.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/browse/AxiomEditor.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/browse/DefinitionField.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/browse/DownloadButtons.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/browse/EditBar.svelte": {
+      "no-literal-style": 18,
+      "no-raw-control": 1,
+      "primary-is-action": 1
+    },
+    "src/lib/components/browse/LeadBlock.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/browse/LineageTree.svelte": {
+      "no-literal-style": 14
+    },
+    "src/lib/components/browse/ParentEditor.svelte": {
+      "no-literal-style": 7
+    },
+    "src/lib/components/browse/PredicateName.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/browse/SimilarTerms.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/browse/SourceChips.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/browse/SourcedValue.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/browse/SynonymEditor.svelte": {
+      "no-literal-style": 10
+    },
+    "src/lib/components/browse/TermAxioms.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/browse/TermGraph.svelte": {
+      "no-literal-style": 9
+    },
+    "src/lib/components/browse/TermHeader.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 4
+    },
+    "src/lib/components/browse/TermIdentifiers.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/browse/TermInfobox.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/browse/TermLabels.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/browse/TermUsage.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/browse/TopTerms.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/BulkEdit.svelte": {
+      "known-breakpoint": 2,
+      "no-literal-style": 11,
+      "no-raw-control": 5
+    },
+    "src/lib/components/CandidateProof.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/ChangeSet.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/CitationDrillDown.svelte": {
+      "no-literal-style": 7
+    },
+    "src/lib/components/ClassificationFrame.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/ClassJustificationProbe.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/ClassTree.svelte": {
+      "no-literal-style": 9
+    },
+    "src/lib/components/CloneDialog.svelte": {
+      "no-literal-style": 7
+    },
+    "src/lib/components/CommitGraph.svelte": {
+      "no-literal-style": 12
+    },
+    "src/lib/components/CommitHistoryList.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/CommunitiesPanel.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 13,
+      "no-raw-control": 1
+    },
+    "src/lib/components/CommunityControls.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/CommunityReport.svelte": {
+      "no-literal-style": 14
+    },
+    "src/lib/components/CommunityTreemap.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/ConsequenceDrawer.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/ConsequenceFacts.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/ConsequenceImpact.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ConsequenceShapes.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ConsequenceStatus.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/DatasetDialogs.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/DatasetMenu.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/DatasetOperations.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/DatasetSettingsTab.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/DemoDatasetDialog.svelte": {
+      "no-literal-style": 5,
+      "no-raw-control": 1
+    },
+    "src/lib/components/DependencyUpgrade.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/DescribePanel.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 5
+    },
+    "src/lib/components/DiagnosticsPanel.svelte": {
+      "no-literal-style": 12
+    },
+    "src/lib/components/DiffGraph.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 12
+    },
+    "src/lib/components/DiffLines.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/Discussions.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/EntailmentComparison.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/EntailmentDiffView.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/EntityHistory.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/EntityPicker.svelte": {
+      "no-literal-style": 8
+    },
+    "src/lib/components/EntryField.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/ExplainedPlan.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 1
+    },
+    "src/lib/components/ExplainPanel.svelte": {
+      "no-literal-style": 7
+    },
+    "src/lib/components/ExploreFilters.svelte": {
+      "no-literal-style": 9
+    },
+    "src/lib/components/ExploreGroup.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 13
+    },
+    "src/lib/components/FacetPanel.svelte": {
+      "no-literal-style": 28,
+      "no-raw-control": 1
+    },
+    "src/lib/components/FieldSource.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/FilterGroup.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/FormField.svelte": {
+      "no-literal-style": 10
+    },
+    "src/lib/components/FullTextPanel.svelte": {
+      "no-literal-style": 15
+    },
+    "src/lib/components/GcDialog.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/GeoMapCard.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/GlobalAnswer.svelte": {
+      "no-literal-style": 16
+    },
+    "src/lib/components/GraphListView.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 4
+    },
+    "src/lib/components/GraphMap.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 2
+    },
+    "src/lib/components/GraphView.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/GuardReportView.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/HistoryPanel.svelte": {
+      "no-literal-style": 18
+    },
+    "src/lib/components/HitAttribution.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/InboxPanel.svelte": {
+      "no-literal-style": 17
+    },
+    "src/lib/components/IndexFacts.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/IndexPanelCard.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/InferenceSettings.svelte": {
+      "no-literal-style": 3,
+      "no-raw-control": 2
+    },
+    "src/lib/components/InferredTree.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/IngestPanel.svelte": {
+      "no-literal-style": 11,
+      "no-raw-control": 1
+    },
+    "src/lib/components/IngestSettings.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/JustificationPanel.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/KeptCoverageNotice.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/LargeGraphView.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/LensLegend.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 12
+    },
+    "src/lib/components/LensMenu.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 17
+    },
+    "src/lib/components/ListControls.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ListEditor.svelte": {
+      "no-literal-style": 9
+    },
+    "src/lib/components/LivePlan.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/LiveQuery.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/LoadFiles.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/MaintenanceJob.svelte": {
+      "no-literal-style": 8
+    },
+    "src/lib/components/MapEditor.svelte": {
+      "no-literal-style": 9
+    },
+    "src/lib/components/MappingRunPanel.svelte": {
+      "no-raw-control": 2,
+      "primary-is-action": 2
+    },
+    "src/lib/components/MapView.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/MaterializedFrame.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/MemberList.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/MemoryTab.svelte": {
+      "no-literal-style": 8
+    },
+    "src/lib/components/MergeDialog.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/Modal.svelte": {
+      "no-literal-style": 1,
+      "no-raw-control": 1
+    },
+    "src/lib/components/ModelsSettings.svelte": {
+      "no-literal-style": 11
+    },
+    "src/lib/components/NavLinks.svelte": {
+      "no-literal-style": 13
+    },
+    "src/lib/components/NearbyPanel.svelte": {
+      "no-literal-style": 8
+    },
+    "src/lib/components/NodeFields.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/NotificationsSettings.svelte": {
+      "no-literal-style": 11
+    },
+    "src/lib/components/OntoFrame.svelte": {
+      "no-literal-style": 22
+    },
+    "src/lib/components/OntoHeader.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 11
+    },
+    "src/lib/components/OntoImports.svelte": {
+      "no-literal-style": 2,
+      "no-raw-control": 3
+    },
+    "src/lib/components/OntoPatterns.svelte": {
+      "no-raw-control": 5,
+      "primary-is-action": 1
+    },
+    "src/lib/components/OntoPreview.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/OntoTree.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/OverviewView.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 15,
+      "shortcut-registry": 2
+    },
+    "src/lib/components/PageActions.svelte": {
+      "no-literal-style": 1,
+      "no-raw-control": 1
+    },
+    "src/lib/components/PageSearch.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/PairsEditor.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/PathPanel.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 38,
+      "shortcut-registry": 1
+    },
+    "src/lib/components/PatternCanvas.svelte": {
+      "shortcut-registry": 1
+    },
+    "src/lib/components/PatternPane.svelte": {
+      "no-literal-style": 54,
+      "primary-is-action": 1,
+      "shortcut-registry": 3
+    },
+    "src/lib/components/PatternPanel.svelte": {
+      "no-literal-style": 18,
+      "no-raw-control": 1
+    },
+    "src/lib/components/PatternPicker.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/PlanProfile.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/PlanView.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 27
+    },
+    "src/lib/components/PoliciesTab.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/PolicyEditor.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 9
+    },
+    "src/lib/components/PrefixesSettings.svelte": {
+      "no-literal-style": 12
+    },
+    "src/lib/components/QlRewriteInspector.svelte": {
+      "no-literal-style": 12
+    },
+    "src/lib/components/QualityCard.svelte": {
+      "no-literal-style": 15
+    },
+    "src/lib/components/QuestionHeader.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 11
+    },
+    "src/lib/components/ReasoningPanel.svelte": {
+      "no-literal-style": 8
+    },
+    "src/lib/components/ReasoningTelemetry.svelte": {
+      "no-literal-style": 12
+    },
+    "src/lib/components/RecallView.svelte": {
+      "no-literal-style": 15
+    },
+    "src/lib/components/RecordsEditor.svelte": {
+      "no-literal-style": 10
+    },
+    "src/lib/components/ReleaseEvidence.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/ReleaseGrid.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/RemovedSettingsEntries.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/RenameIriModal.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ReportHistory.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/RepositoriesTab.svelte": {
+      "no-literal-style": 14
+    },
+    "src/lib/components/RepositoryDialog.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 11
+    },
+    "src/lib/components/RestoreDialog.svelte": {
+      "no-literal-style": 9
+    },
+    "src/lib/components/ResultArcs.svelte": {
+      "no-literal-style": 7,
+      "no-raw-control": 3
+    },
+    "src/lib/components/ResultMap.svelte": {
+      "no-literal-style": 15
+    },
+    "src/lib/components/ResultTable.svelte": {
+      "no-literal-style": 10,
+      "shortcut-registry": 1
+    },
+    "src/lib/components/ReviewPage.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/RunningQueries.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/RunningQueryProgress.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/SchedulePreview.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/SchemaDiffDialog.svelte": {
+      "no-literal-style": 10
+    },
+    "src/lib/components/ScopeSearch.svelte": {
+      "no-literal-style": 10
+    },
+    "src/lib/components/SecretField.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/SelectionBar.svelte": {
+      "no-literal-style": 3,
+      "no-raw-control": 1
+    },
+    "src/lib/components/ServerIngestStatus.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/SettingRow.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/SettingsAddForm.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/SettingsKindPanel.svelte": {
+      "no-literal-style": 18
+    },
+    "src/lib/components/ShapeDefinition.svelte": {
+      "no-literal-style": 16
+    },
+    "src/lib/components/ShapeForm.svelte": {
+      "no-literal-style": 30
+    },
+    "src/lib/components/ShapePath.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/ShapePathField.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ShapesDraftDialog.svelte": {
+      "no-literal-style": 14
+    },
+    "src/lib/components/ShapeValue.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ShexPanel.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/ShexResults.svelte": {
+      "no-literal-style": 11
+    },
+    "src/lib/components/SimilarPanel.svelte": {
+      "no-literal-style": 13
+    },
+    "src/lib/components/SkosLabels.svelte": {
+      "no-literal-style": 11
+    },
+    "src/lib/components/SkosLinks.svelte": {
+      "no-literal-style": 8
+    },
+    "src/lib/components/SkosPicker.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/SnapshotsPanel.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/components/sources/HarvestInstallDialog.svelte": {
+      "no-literal-style": 1
+    },
+    "src/lib/components/sources/RegisterDialog.svelte": {
+      "no-raw-control": 1
+    },
+    "src/lib/components/sources/RegistryBrowser.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/sources/SourceTaskCard.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/SpatialIndexPanel.svelte": {
+      "no-literal-style": 20
+    },
+    "src/lib/components/TaskList.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/TaskProgress.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/TermView.svelte": {
+      "no-literal-style": 4
+    },
+    "src/lib/components/TestReportView.svelte": {
+      "no-literal-style": 3
+    },
+    "src/lib/components/TextSearchView.svelte": {
+      "no-literal-style": 18
+    },
+    "src/lib/components/TimeSlider.svelte": {
+      "no-literal-style": 12
+    },
+    "src/lib/components/Toasts.svelte": {
+      "no-literal-style": 7
+    },
+    "src/lib/components/TokenScopeForm.svelte": {
+      "no-literal-style": 9
+    },
+    "src/lib/components/TopBar.svelte": {
+      "no-raw-control": 1
+    },
+    "src/lib/components/TreeCrumbs.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/TreeSticky.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/UnsatDebugger.svelte": {
+      "no-literal-style": 20
+    },
+    "src/lib/components/UserMenu.svelte": {
+      "no-literal-style": 2,
+      "no-raw-control": 1
+    },
+    "src/lib/components/ValidationConfigForm.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/ValidationOverlay.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 12
+    },
+    "src/lib/components/ValidationQueue.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/ValidTime.svelte": {
+      "no-literal-style": 5
+    },
+    "src/lib/components/VectorIndexPanel.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 23
+    },
+    "src/lib/components/VerifyDialog.svelte": {
+      "no-literal-style": 9
+    },
+    "src/lib/components/ViewsPanel.svelte": {
+      "no-literal-style": 2
+    },
+    "src/lib/components/WhyDrawer.svelte": {
+      "no-literal-style": 13,
+      "no-raw-control": 1
+    },
+    "src/lib/components/WhyNotPanel.svelte": {
+      "no-literal-style": 7
+    },
+    "src/lib/components/WhyPanel.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 15
+    },
+    "src/lib/components/WriteValidationPanel.svelte": {
+      "no-literal-style": 6
+    },
+    "src/lib/edit-session.svelte.ts": {
+      "shortcut-registry": 1
+    },
+    "src/lib/keymap.ts": {
+      "shortcut-conflict": 1
+    },
+    "src/lib/workbench/ConceptPicker.svelte": {
+      "no-literal-style": 5
+    },
+    "src/routes/+layout.svelte": {
+      "no-literal-style": 1
+    },
+    "src/routes/admin/backups/+page.svelte": {
+      "no-literal-style": 1
+    },
+    "src/routes/admin/replication/+page.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 1
+    },
+    "src/routes/admin/server/+page.svelte": {
+      "no-literal-style": 8
+    },
+    "src/routes/admin/storage/+page.svelte": {
+      "no-literal-style": 1
+    },
+    "src/routes/admin/tokens/+page.svelte": {
+      "no-literal-style": 2
+    },
+    "src/routes/ask/+page.svelte": {
+      "no-literal-style": 5,
+      "no-raw-control": 1
+    },
+    "src/routes/browse/+page.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 20,
+      "shortcut-registry": 1
+    },
+    "src/routes/cli/authorize/+page.svelte": {
+      "no-literal-style": 3
+    },
+    "src/routes/cli/device/+page.svelte": {
+      "no-literal-style": 5
+    },
+    "src/routes/datasets/[name]/+page.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 33,
+      "no-raw-control": 2
+    },
+    "src/routes/datasets/[name]/merge/+page.svelte": {
+      "no-literal-style": 29
+    },
+    "src/routes/datasets/[name]/releases/+page.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 4
+    },
+    "src/routes/datasets/[name]/review/[branch]/+page.svelte": {
+      "no-literal-style": 9
+    },
+    "src/routes/datasets/+page.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 1
+    },
+    "src/routes/explore/+page.svelte": {
+      "known-breakpoint": 2,
+      "no-literal-style": 83,
+      "no-raw-control": 1,
+      "shortcut-registry": 1
+    },
+    "src/routes/graphql/+page.svelte": {
+      "known-breakpoint": 1,
+      "platform-hint": 1
+    },
+    "src/routes/login/+page.svelte": {
+      "no-literal-style": 2
+    },
+    "src/routes/memory/+page.svelte": {
+      "no-literal-style": 5
+    },
+    "src/routes/query/+page.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 67,
+      "no-raw-control": 2,
+      "platform-hint": 2,
+      "shortcut-registry": 1
+    },
+    "src/routes/similar/+page.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 16
+    },
+    "src/routes/similar/map/+page.svelte": {
+      "known-breakpoint": 1,
+      "no-literal-style": 18
+    },
+    "src/routes/sources/+page.svelte": {
+      "no-literal-style": 3
+    },
+    "src/routes/workbench/ontology/+page.svelte": {
+      "no-literal-style": 51,
+      "no-raw-control": 1
+    },
+    "src/routes/workbench/shapes/+page.svelte": {
+      "no-literal-style": 16
+    },
+    "src/routes/workbench/thesaurus/+page.svelte": {
+      "no-literal-style": 24,
+      "platform-hint": 1
+    }
+  }
+}

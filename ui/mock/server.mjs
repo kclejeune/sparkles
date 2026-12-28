@@ -3298,7 +3298,59 @@ const server = http.createServer(async (req, res) => {
           return fail(res, 405, 'method not allowed');
         }
         if (sub === 'settings' && extra === 'prefixes') {
-          return send(res, 200, { prefixes: ds.prefixes });
+          ds.prefixRuntime ??= {};
+          ds.prefixRev = ds.prefixRev ?? 1;
+          const buildPrefixesKind = () => {
+            const effective = { ...ds.prefixes };
+            const runtime = { ...ds.prefixRuntime };
+            for (const [k, v] of Object.entries(runtime)) {
+              if (v === null) delete effective[k];
+              else effective[k] = v;
+            }
+            const sources = {};
+            for (const k of Object.keys(effective)) {
+              sources[k] = k in runtime ? 'runtime' : 'default';
+            }
+            return {
+              dataset: ds.name,
+              kind: 'prefixes',
+              prefixes: effective,
+              effective,
+              declared: {},
+              runtime,
+              sources,
+              locked: [],
+              overridden: [],
+              overrides: [],
+              warnings: [],
+              status: { valid: true },
+              etag: `"mock-prefixes-${ds.name}-${ds.prefixRev}"`,
+            };
+          };
+          if (req.method === 'GET') return send(res, 200, buildPrefixesKind());
+          if (!isAdmin(req)) return fail(res, 403, `admin access to /${name} needed`);
+          if (req.method === 'PATCH') {
+            const patch = JSON.parse((await readBody(req)).toString() || '{}');
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) {
+                delete ds.prefixes[k];
+                delete ds.prefixRuntime[k];
+              } else if (typeof v === 'string') {
+                ds.prefixes[k] = v;
+                ds.prefixRuntime[k] = v;
+              }
+            }
+            ds.prefixRev++;
+            return send(res, 200, buildPrefixesKind());
+          }
+          if (req.method === 'DELETE') {
+            const field = url.searchParams.get('field');
+            if (field !== null) delete ds.prefixRuntime[field];
+            else ds.prefixRuntime = {};
+            ds.prefixRev++;
+            return send(res, 200, buildPrefixesKind());
+          }
+          return fail(res, 405, 'method not allowed');
         }
         if (sub === 'cache' && extra === 'evictions' && req.method === 'POST') {
           const cleared = ds.cache.entries;
