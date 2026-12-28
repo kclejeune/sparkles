@@ -1630,7 +1630,16 @@ fn r2_finding6_thrift_decimal_scale_and_triple_nesting_bounds() {
     }
 
     // Valid scales including exact boundaries ±1000 succeed.
-    for (val, scale, expected_lex) in [(12345, 2, "123.45"), (-5, 3, "-0.005"), (42, -2, "4200")] {
+    for (val, scale, expected_lex) in [
+        (12345, 2, "123.45"),
+        (-5, 3, "-0.005"),
+        (42, -2, "4200"),
+        (42, 0, "42"),
+        (0, 0, "0"),
+        (0, 2, "0.00"),
+        (0, -1000, "0"),
+        (i64::MIN, 0, "-9223372036854775808"),
+    ] {
         let bytes = make_thrift_decimal_row(val, scale);
         let mut rows = Vec::new();
         parse_sparql_thrift_owned::<Error>(&bytes, |r| {
@@ -1676,6 +1685,19 @@ fn r2_finding6_thrift_decimal_scale_and_triple_nesting_bounds() {
         );
         let e = parse_sparql_thrift_borrowed::<Error>(&bytes, |_| Ok(())).unwrap_err();
         assert!(e.to_string().contains("decimal scale"), "{e}");
+    }
+
+    // The tenth byte of a varint holds one bit, and its other bits are refused.
+    let valid = make_thrift_decimal_row(i64::MIN, 0);
+    let at = valid.windows(2).position(|w| w == [0xff, 1]).unwrap() + 1;
+    for last in [2, 0x7f, 0x80, 0x81, 0xff] {
+        let mut bytes = valid.clone();
+        bytes[at] = last;
+        let owned = parse_sparql_thrift_owned::<Error>(&bytes, |_| Ok(())).unwrap_err();
+        let borrowed = parse_sparql_thrift_borrowed::<Error>(&bytes, |_| Ok(())).unwrap_err();
+        for e in [owned, borrowed] {
+            assert!(e.to_string().contains("malformed varint"), "{last:#x}: {e}");
+        }
     }
 
     // Deeply nested triple terms beyond MAX_TRIPLE_DEPTH (64) rejected cleanly in XML & Thrift.

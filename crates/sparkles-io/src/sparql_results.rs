@@ -14,6 +14,7 @@ use crate::fast_validate::{
     BNODE_CONT_ASCII, BNODE_FIRST_ASCII, BorrowedLiteral, BorrowedTerm, fast_valid_lang_tag,
     fast_valid_strict_iri, parse_hex4, parse_hex8, unescape_iri_uchar, valid_iri, valid_lang_tag,
 };
+use crate::jena_formats::{MAX_DECIMAL_SCALE, plain_decimal};
 use crate::{Error, FromIoError};
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
@@ -3039,14 +3040,18 @@ impl<'a> ThriftResultsSlice<'a> {
             return Ok(u64::from(first));
         }
         let mut v = u64::from(first & 0x7f);
-        for shift in (7..64).step_by(7) {
+        for shift in (7..63).step_by(7) {
             let b = self.byte()?;
             v |= u64::from(b & 0x7f) << shift;
             if b & 0x80 == 0 {
                 return Ok(v);
             }
         }
-        Err(self.err("malformed varint"))
+        // the tenth byte holds the last bit
+        match self.byte()? {
+            b @ 0..=1 => Ok(v | u64::from(b) << 63),
+            _ => Err(self.err("malformed varint")),
+        }
     }
 
     #[inline]
@@ -3416,32 +3421,11 @@ impl<'a> ThriftResultsSlice<'a> {
     }
 }
 
-/// Format an `RDF_Decimal` (`value × 10^-scale`) with the same ±1000 scale bound as
-/// `jena_formats.rs`, validating directly on `i64` before narrowing so out-of-range
-/// varints such as `4294967296` cannot wrap to `0`.
+/// The lexical form of an `RDF_Decimal`, within the bounds of `jena_formats.rs`.
 fn format_thrift_decimal<E: FromIoError>(value: i64, scale: i64) -> Result<String, E> {
-    const MAX_DECIMAL_SCALE: i64 = 1000;
-    if !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&scale) {
-        return Err(E::from(Error::RdfParse(format!(
+    plain_decimal(value, scale).ok_or_else(|| {
+        E::from(Error::RdfParse(format!(
             "SPARQL Thrift results: decimal scale {scale} outside ±{MAX_DECIMAL_SCALE}"
-        ))));
-    }
-    let neg = value < 0;
-    let digits = value.unsigned_abs().to_string();
-    let mut s = if scale <= 0 {
-        format!("{digits}{}", "0".repeat(scale.unsigned_abs() as usize))
-    } else {
-        let scale = scale as usize;
-        let padded = if digits.len() <= scale {
-            format!("{}{digits}", "0".repeat(scale + 1 - digits.len()))
-        } else {
-            digits
-        };
-        let (int, frac) = padded.split_at(padded.len() - scale);
-        format!("{int}.{frac}")
-    };
-    if neg {
-        s.insert(0, '-');
-    }
-    Ok(s)
+        )))
+    })
 }

@@ -589,14 +589,17 @@ fn double_lexical(d: f64) -> String {
 
 /// The largest scale of a decimal, in either direction. The plain lexical form has a digit
 /// for each unit of the scale, so the scale alone would size an allocation of up to 2 GiB.
-const MAX_DECIMAL_SCALE: u32 = 1000;
+pub(crate) const MAX_DECIMAL_SCALE: i64 = 1000;
 
-/// The plain decimal `value × 10^-scale` (Java's `BigDecimal.toPlainString`).
-fn decimal_lexical(value: i64, scale: i32) -> Res<String> {
-    if scale.unsigned_abs() > MAX_DECIMAL_SCALE {
-        return bad(format!(
-            "a decimal scale of {scale} is outside ±{MAX_DECIMAL_SCALE}"
-        ));
+/// The plain decimal `value × 10^-scale` (Java's `BigDecimal.toPlainString`), or `None` for
+/// a scale outside ±[`MAX_DECIMAL_SCALE`]. The scale is an `i64`, as the readers decode it,
+/// so that one past 32 bits is refused and does not wrap.
+pub(crate) fn plain_decimal(value: i64, scale: i64) -> Option<String> {
+    if !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&scale) {
+        return None;
+    }
+    if value == 0 && scale < 0 {
+        return Some("0".into());
     }
     let neg = value < 0;
     let digits = value.unsigned_abs().to_string();
@@ -615,7 +618,15 @@ fn decimal_lexical(value: i64, scale: i32) -> Res<String> {
     if neg {
         s.insert(0, '-');
     }
-    Ok(s)
+    Some(s)
+}
+
+fn decimal_lexical(value: i64, scale: i64) -> Res<String> {
+    plain_decimal(value, scale).ok_or_else(|| {
+        DecodeError(format!(
+            "a decimal scale of {scale} is outside ±{MAX_DECIMAL_SCALE}"
+        ))
+    })
 }
 
 // --------------------------------------------------- Thrift compact protocol ------
@@ -715,14 +726,18 @@ impl<'a> ThriftSliceReader<'a> {
             return Ok(u64::from(first));
         }
         let mut v = u64::from(first & 0x7f);
-        for shift in (7..64).step_by(7) {
+        for shift in (7..63).step_by(7) {
             let b = self.byte()?;
             v |= u64::from(b & 0x7f) << shift;
             if b & 0x80 == 0 {
                 return Ok(v);
             }
         }
-        bad("malformed varint in RDF Thrift body")
+        // the tenth byte holds the last bit
+        match self.byte()? {
+            b @ 0..=1 => Ok(v | u64::from(b) << 63),
+            _ => bad("malformed varint in RDF Thrift body"),
+        }
     }
 
     #[inline]
@@ -928,12 +943,12 @@ impl<'a> ThriftSliceReader<'a> {
                     Term::Literal(Literal::new_typed_literal(double_lexical(d), xsd::DOUBLE))
                 }
                 (12, ttype::STRUCT) => {
-                    let (mut value, mut scale) = (0i64, 0i32);
+                    let (mut value, mut scale) = (0i64, 0i64);
                     let mut l = 0;
                     while let Some((fid, fty)) = self.field(&mut l)? {
                         match (fid, fty) {
                             (1, ttype::I64) => value = self.zigzag()?,
-                            (2, ttype::I32) => scale = self.zigzag()? as i32,
+                            (2, ttype::I32) => scale = self.zigzag()?,
                             _ => self.skip(fty, depth + 1)?,
                         }
                     }
@@ -1147,12 +1162,12 @@ impl<'a> ThriftSliceReader<'a> {
                     DecodedSlot::LitValBuf(xsd::DOUBLE.as_str())
                 }
                 (12, ttype::STRUCT) => {
-                    let (mut value, mut scale) = (0i64, 0i32);
+                    let (mut value, mut scale) = (0i64, 0i64);
                     let mut l = 0;
                     while let Some((fid, fty)) = self.field(&mut l)? {
                         match (fid, fty) {
                             (1, ttype::I64) => value = self.zigzag()?,
-                            (2, ttype::I32) => scale = self.zigzag()? as i32,
+                            (2, ttype::I32) => scale = self.zigzag()?,
                             _ => self.skip(fty, 1)?,
                         }
                     }
@@ -1371,14 +1386,18 @@ impl<R: Read> ThriftReader<R> {
             return Ok(u64::from(first));
         }
         let mut v = u64::from(first & 0x7f);
-        for shift in (7..64).step_by(7) {
+        for shift in (7..63).step_by(7) {
             let b = self.byte()?;
             v |= u64::from(b & 0x7f) << shift;
             if b & 0x80 == 0 {
                 return Ok(v);
             }
         }
-        bad("malformed varint in RDF Thrift body")
+        // the tenth byte holds the last bit
+        match self.byte()? {
+            b @ 0..=1 => Ok(v | u64::from(b) << 63),
+            _ => bad("malformed varint in RDF Thrift body"),
+        }
     }
 
     #[inline]
@@ -1604,12 +1623,12 @@ impl<R: Read> ThriftReader<R> {
                     Term::Literal(Literal::new_typed_literal(double_lexical(d), xsd::DOUBLE))
                 }
                 (12, ttype::STRUCT) => {
-                    let (mut value, mut scale) = (0i64, 0i32);
+                    let (mut value, mut scale) = (0i64, 0i64);
                     let mut l = 0;
                     while let Some((fid, fty)) = self.field(&mut l)? {
                         match (fid, fty) {
                             (1, ttype::I64) => value = self.zigzag()?,
-                            (2, ttype::I32) => scale = self.zigzag()? as i32,
+                            (2, ttype::I32) => scale = self.zigzag()?,
                             _ => self.skip(fty, depth + 1)?,
                         }
                     }
@@ -1742,6 +1761,10 @@ fn proto_varint(b: &mut &[u8]) -> Res<u64> {
             return bad("truncated RDF Protobuf message");
         };
         *b = rest;
+        // the tenth byte holds the last bit
+        if shift == 63 && x > 1 {
+            break;
+        }
         v |= u64::from(x & 0x7f) << shift;
         if x & 0x80 == 0 {
             return Ok(v);
@@ -1861,11 +1884,11 @@ fn proto_term(terms: &mut Terms, b: &[u8], depth: usize) -> Res<Term> {
             )),
             (22, Field::Bytes(x)) => {
                 let mut d = Msg { b: x };
-                let (mut value, mut scale) = (0i64, 0i32);
+                let (mut value, mut scale) = (0i64, 0i64);
                 while let Some((dn, df)) = d.next()? {
                     match (dn, df) {
                         (1, Field::Varint(v)) => value = unzigzag(v),
-                        (2, Field::Varint(v)) => scale = unzigzag(v) as i32,
+                        (2, Field::Varint(v)) => scale = unzigzag(v),
                         _ => {}
                     }
                 }
@@ -1959,14 +1982,19 @@ impl<R: Read> ProtoReader<R> {
             u64::from(first)
         } else {
             let mut v = u64::from(first & 0x7f);
-            for shift in (7..64).step_by(7) {
+            let mut shift = 7;
+            loop {
                 let b = self.byte()?;
+                // the tenth byte holds the last bit
+                if shift == 63 && b > 1 {
+                    return bad("malformed varint in RDF Protobuf body");
+                }
                 v |= u64::from(b & 0x7f) << shift;
                 if b & 0x80 == 0 {
-                    break;
+                    break v;
                 }
+                shift += 7;
             }
-            v
         };
         if n > MAX_STRING {
             return bad("message too long in RDF Protobuf body");
@@ -3198,9 +3226,29 @@ mod tests {
         Ok(String::from_utf8(out).unwrap())
     }
 
+    /// What each reader of the format makes of `bytes`, as N-Quads.
+    fn readings(fmt: JenaFormat, bytes: &[u8]) -> Vec<Result<String, String>> {
+        let mut all = vec![decode(fmt, bytes)];
+        if fmt == JenaFormat::Thrift {
+            let mut owned = String::new();
+            let answer = read_thrift_slice(bytes, &mut |q| {
+                owned.push_str(&format!("{q} .\n"));
+                Ok(())
+            });
+            all.push(answer.map(|()| owned).map_err(|e| e.0));
+            let mut borrowed = String::new();
+            let answer = read_thrift_slice_borrowed(bytes, &mut |q| {
+                borrowed.push_str(&format!("{} .\n", q.into_owned()));
+                Ok(())
+            });
+            all.push(answer.map(|()| borrowed).map_err(|e| e.0));
+        }
+        all
+    }
+
     /// `<urn:s> <urn:p>` and the decimal `value × 10^-scale`, as Jena's value formats
     /// write it.
-    fn decimal_row(fmt: JenaFormat, value: i64, scale: i32) -> Vec<u8> {
+    fn decimal_row(fmt: JenaFormat, value: i64, scale: i64) -> Vec<u8> {
         let zigzag = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
         if fmt == JenaFormat::Protobuf {
             let iri = |s: &str| {
@@ -3217,7 +3265,7 @@ mod tests {
                         d.varint(1 << 3);
                         d.varint(zigzag(value));
                         d.varint(2 << 3);
-                        d.varint(zigzag(scale.into()));
+                        d.varint(zigzag(scale));
                     });
                 });
             });
@@ -3242,7 +3290,7 @@ mod tests {
         o.field(1, ttype::I64).unwrap();
         o.zigzag(value).unwrap();
         o.field(2, ttype::I32).unwrap();
-        o.zigzag(scale.into()).unwrap();
+        o.zigzag(scale).unwrap();
         for _ in 0..3 {
             o.end().unwrap();
         }
@@ -3257,16 +3305,77 @@ mod tests {
     fn a_decimal_scale_does_not_size_an_allocation() {
         for fmt in [JenaFormat::Thrift, JenaFormat::Protobuf] {
             for (scale, lexical) in [(2, "1.50"), (0, "150"), (-2, "15000")] {
-                let text = decode(fmt, &decimal_row(fmt, 150, scale)).unwrap();
-                assert!(text.contains(&format!("\"{lexical}\"")), "{text}");
+                for text in readings(fmt, &decimal_row(fmt, 150, scale)) {
+                    let text = text.unwrap();
+                    assert!(text.contains(&format!("\"{lexical}\"")), "{text}");
+                }
             }
             for scale in [1000, -1000] {
-                assert!(decode(fmt, &decimal_row(fmt, 1, scale)).is_ok());
+                for text in readings(fmt, &decimal_row(fmt, 1, scale)) {
+                    assert!(text.is_ok());
+                }
+                for text in readings(fmt, &decimal_row(fmt, 0, scale)) {
+                    assert_eq!(text.unwrap().contains("\"0\""), scale < 0);
+                }
             }
-            for scale in [100_000, -100_000, i32::MAX, i32::MIN] {
-                let e = decode(fmt, &decimal_row(fmt, 1, scale)).unwrap_err();
-                assert!(e.contains("decimal scale"), "{scale}: {e}");
+            // the last three are 0, 2 and -2 when they are cut to 32 bits
+            for scale in [
+                1001,
+                -1001,
+                i32::MAX.into(),
+                i32::MIN.into(),
+                i64::MAX,
+                i64::MIN,
+                1 << 32,
+                (1 << 32) + 2,
+                -(1 << 32) - 2,
+            ] {
+                for text in readings(fmt, &decimal_row(fmt, 1, scale)) {
+                    let e = text.unwrap_err();
+                    assert!(e.contains("decimal scale"), "{scale}: {e}");
+                }
             }
+        }
+    }
+
+    /// A varint has 64 bits, so its tenth byte is 0 or 1. The other bits of that byte are
+    /// refused and not dropped.
+    #[test]
+    fn a_varint_past_64_bits_is_an_error() {
+        for fmt in [JenaFormat::Thrift, JenaFormat::Protobuf] {
+            // the zigzag form of i64::MIN is ten bytes, of which the last is 1
+            let valid = decimal_row(fmt, i64::MIN, 0);
+            let at = valid.windows(2).position(|w| w == [0xff, 1]).unwrap() + 1;
+            for text in readings(fmt, &valid) {
+                assert!(text.unwrap().contains("\"-9223372036854775808\""));
+            }
+            for last in [2, 3, 0x7e, 0x7f, 0x80, 0x81, 0xff] {
+                let mut bytes = valid.clone();
+                bytes[at] = last;
+                for text in readings(fmt, &bytes) {
+                    let e = text.unwrap_err();
+                    assert!(e.contains("malformed varint"), "{last:#x}: {e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_protobuf_message_length_past_64_bits_is_an_error() {
+        let row = decimal_row(JenaFormat::Protobuf, 1, 0);
+        // the length of the row in ten bytes, the last of them 0
+        let long = |last: u8| {
+            let mut bytes = vec![row[0] | 0x80];
+            bytes.extend([0x80; 8]);
+            bytes.push(last);
+            bytes.extend(&row[1..]);
+            bytes
+        };
+        assert!(row[0] < 0x80);
+        assert!(decode(JenaFormat::Protobuf, &long(0)).is_ok());
+        for last in [2, 0x7e, 0x80, 0x81, 0xff] {
+            let e = decode(JenaFormat::Protobuf, &long(last)).unwrap_err();
+            assert!(e.contains("malformed varint"), "{last:#x}: {e}");
         }
     }
 
@@ -3317,6 +3426,22 @@ mod tests {
         assert_eq!(decimal_lexical(-5, 3).unwrap(), "-0.005");
         assert_eq!(decimal_lexical(42, 0).unwrap(), "42");
         assert_eq!(decimal_lexical(42, -2).unwrap(), "4200");
+        assert_eq!(decimal_lexical(0, 0).unwrap(), "0");
+        assert_eq!(decimal_lexical(0, -1000).unwrap(), "0");
+        assert_eq!(decimal_lexical(0, 2).unwrap(), "0.00");
+        assert_eq!(
+            decimal_lexical(i64::MIN, 0).unwrap(),
+            "-9223372036854775808"
+        );
+        assert_eq!(
+            decimal_lexical(i64::MIN, 19).unwrap(),
+            "-0.9223372036854775808"
+        );
+        assert_eq!(decimal_lexical(1, 1000).unwrap().len(), 1002);
+        assert_eq!(decimal_lexical(1, -1000).unwrap().len(), 1001);
+        for scale in [1001, -1001, 1 << 32, i64::MIN] {
+            assert!(decimal_lexical(0, scale).is_err());
+        }
         assert_eq!(double_lexical(3.5), "3.5E0");
         assert_eq!(double_lexical(100.0), "1.0E2");
         assert_eq!(double_lexical(-0.001), "-1.0E-3");

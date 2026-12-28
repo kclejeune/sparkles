@@ -2489,8 +2489,12 @@ fn thrift_values(values: &[Value]) -> Vec<u8> {
     out
 }
 
-/// `value` times ten to the power of `-scale`, digit by digit.
+/// `value` times ten to the power of `-scale`, digit by digit. A zero stays one digit under
+/// a negative scale.
 fn decimal(value: i64, scale: i64) -> String {
+    if value == 0 && scale < 0 {
+        return "0".to_owned();
+    }
     let mut digits = value.unsigned_abs().to_string();
     for _ in scale..0 {
         digits.push('0');

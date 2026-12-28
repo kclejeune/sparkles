@@ -1364,6 +1364,9 @@
 - **Decimals in Thrift results.** `parse_sparql_thrift_borrowed` reads a cell that holds a
   decimal in Jena's value encoding, as `parse_sparql_thrift_owned` does. It refused such a
   cell, or left the decimal out when the cell held another field too.
+- **Numbers in RDF Thrift, RDF Protobuf and Thrift results.** A variable-length integer with
+  more than 64 bits is refused instead of losing its high bits, and so is a decimal scale
+  that does not fit 32 bits. A decimal zero with a negative scale reads as `0`.
 - **Delta vocabulary.** A `delta.vocab` file cut inside the reserved bytes of its header
   reads as empty, as any other torn header does, instead of stopping `sparkles check` with
   a panic.
