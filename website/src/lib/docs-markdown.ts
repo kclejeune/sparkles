@@ -23,6 +23,7 @@ const TABLE_HEADING = "sparkles:table-heading";
 const TITLE_REMOVED = "sparkles:docs-title-removed";
 const INTRO_CHECKED = "sparkles:docs-intro-checked";
 const NON_RESULT_BENCHMARK_PAGES = new Set([
+  "benchmarks/comparison",
   "benchmarks/methodology",
   "benchmarks/workloads",
   "benchmarks/reference",

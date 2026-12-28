@@ -105,21 +105,21 @@ const personaPaths = [
     icon: "ph:terminal-window",
     title: "Application and data engineers",
     body: "Load graphs, run SPARQL over HTTP or embedded bindings, and deploy a Fuseki-compatible server.",
-    href: "/getting-started/",
+    href: "/get-started/quick-start/",
     linkLabel: "Quick start",
   },
   {
     icon: "ph:sparkle",
     title: "AI and agent builders",
     body: "Store cited agent memory, answer questions with checked SPARQL, and serve scoped MCP tools.",
-    href: "/ai/",
+    href: "/features/mcp-and-ask/",
     linkLabel: "AI and agents",
   },
   {
     icon: "ph:tree-structure",
     title: "Ontologists and curators",
     body: "Classify OWL 2 hierarchies, validate SHACL and ShEx shapes, and review changes on branches.",
-    href: "/visualization/ontology-workbench/",
+    href: "/features/ui-ontology-workbench/",
     linkLabel: "Ontology workbench",
   },
 ];
@@ -173,7 +173,7 @@ const showcaseTabs: readonly ShowcaseTab[] = [
       "Asserted and OWL 2 EL/DL inferred trees",
       "Live DL Query, imports, discussions, and bulk edits",
     ],
-    links: [{ href: "/visualization/ontology-workbench/#ontology-editor", label: "Ontology editor guide" }],
+    links: [{ href: "/features/ui-ontology-workbench/#owl-2-ontology-editor-and-review", label: "Ontology editor guide" }],
     shots: [
       {
         image: ontologyEditorImg,
@@ -200,7 +200,7 @@ const showcaseTabs: readonly ShowcaseTab[] = [
       "Cycle-checked concept moves and SKOS-XL labels",
       "Term reference pages with definitions, axioms, and downloads",
     ],
-    links: [{ href: "/visualization/ontology-workbench/#thesaurus-editor", label: "Thesaurus and Browse guide" }],
+    links: [{ href: "/features/ui-ontology-workbench/#skos-thesaurus-editor", label: "Thesaurus and Browse guide" }],
     shots: [
       {
         image: thesaurusEditorImg,
@@ -226,7 +226,7 @@ const showcaseTabs: readonly ShowcaseTab[] = [
       "Live sample validation and commit-pinned patch previews",
       "Schema-driven forms with inline write guards",
     ],
-    links: [{ href: "/visualization/ontology-workbench/#visual-shacl-shape-editor", label: "Shapes and editing forms guide" }],
+    links: [{ href: "/features/ui-ontology-workbench/#visual-shacl-shape-editor", label: "Shapes and editing forms guide" }],
     shots: [
       {
         image: shapeEditorImg,
@@ -254,8 +254,8 @@ const showcaseTabs: readonly ShowcaseTab[] = [
       "Visual pattern canvas synced live with SPARQL, plans, BM25, HNSW, and GeoSPARQL",
     ],
     links: [
-      { href: "/ai/", label: "AI and GraphRAG guide" },
-      { href: "/search/", label: "Search and graph guide" },
+      { href: "/features/mcp-and-ask/", label: "AI and GraphRAG guide" },
+      { href: "/features/search-and-spatial/", label: "Search and graph guide" },
     ],
     shots: [
       {
@@ -284,9 +284,9 @@ const showcaseTabs: readonly ShowcaseTab[] = [
       "Merge gates backed by SHACL, ShEx, and SPARQL checks",
     ],
     links: [
-      { href: "/storage/versioning/", label: "Versioning and branches guide" },
-      { href: "/reasoning/#explanations-entailment-diffs-and-justifications", label: "Entailment diffs and proofs" },
-      { href: "/visualization/explore-and-query/#history-and-time-travel", label: "History and time travel" },
+      { href: "/features/versions-and-branches/", label: "Versioning and branches guide" },
+      { href: "/features/reasoning-and-rules/#explanations-diagnostics-and-entailment-diffs", label: "Entailment diffs and proofs" },
+      { href: "/features/ui-query-and-explore/#time-travel-and-ai-inspection", label: "History and time travel" },
     ],
     shots: [
       {
@@ -385,7 +385,7 @@ const designPrinciples = [
     icon: "ph:stack",
     title: "Shared core across CLI, server, and bindings",
     body: "Storage, querying, reasoning, validation, search, and versioning run in one Rust core, giving the CLI, Fuseki-compatible HTTP server, MCP server, and language bindings identical semantics.",
-    href: "/integrations/",
+    href: "/reference/libraries/",
     linkLabel: "Libraries and bindings",
   },
   {
@@ -399,14 +399,14 @@ const designPrinciples = [
     icon: "ph:git-branch",
     title: "Versioned schemas and data",
     body: "Named branches, pinned commits, and graph diffs treat class axioms, validation shapes, and RDF data as one unit so teams inspect inferred effects and test queries before merging.",
-    href: "/storage/versioning/",
+    href: "/features/versions-and-branches/",
     linkLabel: "Versions and branches",
   },
   {
     icon: "ph:wrench",
     title: "Unified developer and curator tools",
     body: "The formatter, linter, language server, and browser workbench ship in the same binary as the database, keeping ontology authors and application engineers on the same live graph.",
-    href: "/visualization/ui-tour/",
+    href: "/features/ui-tour/",
     linkLabel: "Workbench and UI tour",
   },
 ];
@@ -452,7 +452,7 @@ const conformance = [
             </p>
             <div class="mt-8 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
               <LinkButton
-                href={href("/getting-started/")}
+                href={href("/get-started/quick-start/")}
                 variant="primary"
                 size="lg"
                 icon
@@ -490,14 +490,14 @@ const conformance = [
             </div>
             <div class="sp-snippets p-3 sm:p-4">
               <Tabs syncKey="sparkles-quickstart">
-                <TabItem label="Docker"><a class="sp-link text-xs" href={href("/reference/deployment/#docker-and-compose")}>Docker and Compose →</a><Code code={quickstart.docker} lang="sh" /></TabItem>
-                <TabItem label="Nix"><a class="sp-link text-xs" href={href("/reference/deployment/#nixos-servicessparkles")}>NixOS and Home Manager →</a><Code code={quickstart.nix} lang="sh" /></TabItem>
+                <TabItem label="Docker"><a class="sp-link text-xs" href={href("/reference/configuration/#docker-and-compose")}>Docker and Compose →</a><Code code={quickstart.docker} lang="sh" /></TabItem>
+                <TabItem label="Nix"><a class="sp-link text-xs" href={href("/reference/configuration/#nixos-and-home-manager")}>NixOS and Home Manager →</a><Code code={quickstart.nix} lang="sh" /></TabItem>
                 <TabItem label="HTTP"><a class="sp-link text-xs" href={href("/reference/http-api/")}>HTTP API reference →</a><Code code={quickstart.http} lang="sh" /></TabItem>
-                <TabItem label="Rust"><a class="sp-link text-xs" href={href("/reference/bindings/#rust-sparkles-and-sparkles-client")}>Rust binding →</a><Code code={quickstart.rust} lang="rust" /></TabItem>
-                <TabItem label="Python"><a class="sp-link text-xs" href={href("/reference/bindings/#python-sparkles-sparklesaio-and-rdflib")}>Python binding →</a><Code code={quickstart.python} lang="python" /></TabItem>
-                <TabItem label="Node.js"><a class="sp-link text-xs" href={href("/reference/bindings/#javascript-and-typescript-sparkles-rdfengine-and-sparkles-rdfclient")}>Node.js binding →</a><Code code={quickstart.node} lang="ts" /></TabItem>
-                <TabItem label="Java"><a class="sp-link text-xs" href={href("/reference/bindings/#jvm-sparkles-jena")}>Java / Jena binding →</a><Code code={quickstart.java} lang="java" /></TabItem>
-                <TabItem label="MCP"><a class="sp-link text-xs" href={href("/ai/#mcp-server")}>MCP server at <code>/$/mcp</code> →</a><Code code={quickstart.mcp} lang="sh" /></TabItem>
+                <TabItem label="Rust"><a class="sp-link text-xs" href={href("/reference/libraries/rust/")}>Rust binding →</a><Code code={quickstart.rust} lang="rust" /></TabItem>
+                <TabItem label="Python"><a class="sp-link text-xs" href={href("/reference/libraries/python/")}>Python binding →</a><Code code={quickstart.python} lang="python" /></TabItem>
+                <TabItem label="Node.js"><a class="sp-link text-xs" href={href("/reference/libraries/node/")}>Node.js binding →</a><Code code={quickstart.node} lang="ts" /></TabItem>
+                <TabItem label="Java"><a class="sp-link text-xs" href={href("/reference/libraries/jvm/")}>Java / Jena binding →</a><Code code={quickstart.java} lang="java" /></TabItem>
+                <TabItem label="MCP"><a class="sp-link text-xs" href={href("/features/mcp-and-ask/#mcp-server")}>MCP server at <code>/$/mcp</code> →</a><Code code={quickstart.mcp} lang="sh" /></TabItem>
               </Tabs>
             </div>
           </div>
@@ -544,8 +544,8 @@ const conformance = [
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
-              <a href={href("/use-cases/")} class="sp-link">Use cases →</a>
-              <a href={href("/learn/")} class="sp-link">Introduction to the Semantic Web →</a>
+              <a href={href("/learn/use-cases/")} class="sp-link">Use cases →</a>
+              <a href={href("/learn/")} class="sp-link">The Semantic Web book →</a>
             </div>
           </div>
 
@@ -573,10 +573,10 @@ const conformance = [
               Workbench and platform
             </h2>
             <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
-              <a href={href("/visualization/ui-tour/")} class="sp-link">
-                Browse all 83 screenshots →
+              <a href={href("/features/ui-tour/")} class="sp-link">
+                Browse the UI tour →
               </a>
-              <a href={href("/visualization/ontology-workbench/")} class="sp-link">
+              <a href={href("/features/ui-ontology-workbench/")} class="sp-link">
                 Ontology workbench →
               </a>
             </div>
@@ -770,8 +770,8 @@ const conformance = [
               Design principles
             </h2>
             <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
-              <a href={href("/features/#design-principles")} class="sp-link">Feature guide →</a>
-              <a href={href("/architecture/")} class="sp-link">Architecture guide →</a>
+              <a href={href("/features/")} class="sp-link">Features overview →</a>
+              <a href={href("/reference/architecture/overview/")} class="sp-link">Architecture guide →</a>
             </div>
           </div>
           <div class="mt-6 grid gap-4 sm:grid-cols-2">
@@ -805,7 +805,7 @@ const conformance = [
               <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
                 Sparkles passes the listed W3C test cases. ShEx 2.2 and OGC GeoSPARQL 1.1
                 have separate test suites and documented exceptions.{" "}
-                <a href={href("/querying/#standards-conformance")} class="sp-link">Conformance details →</a>
+                <a href={href("/reference/standards/#standards-conformance")} class="sp-link">Conformance details →</a>
               </p>
             </div>
             <ul class="flex flex-wrap gap-2 lg:max-w-md lg:justify-end">
@@ -827,8 +827,8 @@ const conformance = [
               </div>
             </div>
             <div class="flex shrink-0 flex-wrap gap-3">
-              <LinkButton href={href("/getting-started/")} variant="primary" size="lg" icon>Get started</LinkButton>
-              <LinkButton href={href("/guides/")} variant="secondary" size="lg">Browse the guides</LinkButton>
+              <LinkButton href={href("/get-started/quick-start/")} variant="primary" size="lg" icon>Get started</LinkButton>
+              <LinkButton href={href("/features/")} variant="secondary" size="lg">Browse features</LinkButton>
             </div>
           </div>
         </div>
@@ -843,12 +843,13 @@ const conformance = [
           <span>· Apache License 2.0</span>
         </div>
         <nav aria-label="Footer" class="flex flex-wrap gap-x-5 gap-y-2">
-          <a class="sp-footer-link" href={href("/get-started/")}>Docs</a>
-          <a class="sp-footer-link" href={href("/guides/")}>Guides</a>
+          <a class="sp-footer-link" href={href("/get-started/")}>Get started</a>
+          <a class="sp-footer-link" href={href("/features/")}>Features</a>
+          <a class="sp-footer-link" href={href("/deploy/")}>Deploy</a>
+          <a class="sp-footer-link" href={href("/reference/")}>Reference</a>
           <a class="sp-footer-link" href={href("/benchmarks/")}>Benchmarks</a>
-          <a class="sp-footer-link" href={href("/comparison/")}>Compare</a>
-          <a class="sp-footer-link" href={href("/architecture/")}>Architecture</a>
-          <a class="sp-footer-link" href={href("/internals/reasoning/")}>Reasoning optimizations</a>
+          <a class="sp-footer-link" href={href("/benchmarks/comparison/")}>Compare</a>
+          <a class="sp-footer-link" href={href("/reference/architecture/overview/")}>Architecture</a>
           <a class="sp-footer-link" href={href("/llms.txt")}>llms.txt</a>
           <a class="sp-footer-link" href={repo} target="_blank" rel="noopener">GitHub</a>
         </nav>

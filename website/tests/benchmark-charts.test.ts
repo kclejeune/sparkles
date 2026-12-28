@@ -56,6 +56,7 @@ describe("benchmark-charts extraction", () => {
 
   test("covers /benchmarks/ and all published workload pages in docs-manifest", () => {
     const nonResultPages = new Set([
+      "benchmarks/comparison",
       "benchmarks/methodology",
       "benchmarks/workloads",
       "benchmarks/reference",
@@ -833,7 +834,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       const owlHornHerRel = "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json";
       const loadingRel = "benchmarks/loading/RESULTS.md";
       const benchmarksRel = "BENCHMARKS.md";
-      const reasoningOptRel = "reasoning/optimizations.md";
+      const reasoningOptRel = "reference/architecture/reasoning-engine.md";
       const reasoningResRel = "benchmarks/reasoning/RESULTS.md";
       for (const rel of [
         nlRel,
@@ -1186,7 +1187,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
     assert.equal(chart.maxValue, 100);
     assert.equal(chart.headline, "46.4–92.9%");
     assert.equal(chart.badge, "5 same-host pairs");
-    assert.equal(chart.href, "/internals/reasoning/#execution-time-reductions");
+    assert.equal(chart.href, "/reference/architecture/reasoning-engine/#core-execution-time-reductions");
     assert.equal(chart.methodHref, "/benchmarks/methodology/");
 
     assert.deepEqual(
@@ -1210,10 +1211,10 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
     assert.ok(md.includes("92.9% (117.4 → 8.39 s)"));
     assert.ok(md.includes("OWL2Bench U1, query 7 · Forge"));
     assert.ok(md.includes("46.4% (25.2 → 13.5 s)"));
-    assert.ok(md.includes("(/internals/reasoning/#execution-time-reductions)"));
+    assert.ok(md.includes("(/reference/architecture/reasoning-engine/#core-execution-time-reductions)"));
 
     const mdNoLinks = inlineChartMarkdown("owl-reasoning-impact", undefined, { includeLinks: false });
-    assert.doesNotMatch(mdNoLinks, /\/internals\/reasoning\//);
+    assert.doesNotMatch(mdNoLinks, /\/reference\/architecture\/reasoning-engine\//);
   });
 
   test("DotPlotChart.astro uses Nimbus tokens, dark mode, keyboard accessibility, tooltips, and distinct markers", () => {
@@ -1299,7 +1300,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       };
       for (const rel of [
         "BENCHMARKS.md",
-        "reasoning/optimizations.md",
+        "reference/architecture/reasoning-engine.md",
         "benchmarks/synthetic/RESULTS.md",
         "benchmarks/synthetic/RECORDS.md",
         "benchmarks/reasoning/RESULTS.md",
@@ -1454,7 +1455,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       };
       for (const rel of [
         "BENCHMARKS.md",
-        "reasoning/optimizations.md",
+        "reference/architecture/reasoning-engine.md",
         "benchmarks/synthetic/README.md",
         "benchmarks/synthetic/RESULTS.md",
         "benchmarks/synthetic/RECORDS.md",
@@ -1469,7 +1470,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
 
       const pages: DocPage[] = [
         { id: "benchmarks/synthetic", label: "Synthetic", sources: ["benchmarks/synthetic/README.md", "benchmarks/synthetic/RESULTS.md"] },
-        { id: "internals/reasoning", label: "Reasoning optimizations", sources: ["reasoning/optimizations.md"] },
+        { id: "reference/architecture/reasoning-engine", label: "Reasoning and validation engine", sources: ["reference/architecture/reasoning-engine.md"] },
       ];
       const site = createDocsSite({ repoRoot: tmpRoot, docsDir: tmpDocs, pages });
       const entries = new Map<string, { id: string; body?: string; digest?: string; filePath?: string; data: Record<string, unknown> }>();
@@ -1525,7 +1526,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
         "benchmarks/reasoning/RESULTS.md",
         "benchmarks/el-classification/RESULTS.md",
         "BENCHMARKS.md",
-        "reasoning/optimizations.md",
+        "reference/architecture/reasoning-engine.md",
       ]) {
         assert.ok(CHART_DATA_SOURCES.includes(rel), `CHART_DATA_SOURCES should list ${rel}`);
         assert.ok(watched.has(path.resolve(tmpDocs, rel)), `watcher should watch ${rel}`);
@@ -1541,9 +1542,9 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       for (const fn of listeners) await fn(recordsFile);
       assert.ok(entries.get("benchmarks/synthetic")!.body!.includes("4.777 ms"));
 
-      // Updating el-classification/RESULTS.md refreshes the inline OWL reasoning impact chart on internals/reasoning.
+      // Updating el-classification/RESULTS.md refreshes the inline OWL reasoning impact chart on reference/architecture/reasoning-engine.
       const elFile = path.join(tmpDocs, "benchmarks/el-classification/RESULTS.md");
-      assert.ok(entries.get("internals/reasoning")!.body!.includes("75.3% (3,088 → 762 ms)"));
+      assert.ok(entries.get("reference/architecture/reasoning-engine")!.body!.includes("75.3% (3,088 → 762 ms)"));
       const originalEl = fs.readFileSync(elFile, "utf8");
       const updatedEl = originalEl.replace(
         /(?<pre>\| 9654 \| 3,088 → )(?:\*\*)?762 ms(?:\*\*)?(?<post> \|)/,
@@ -1552,7 +1553,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       assert.notEqual(updatedEl, originalEl, "expected to mutate ORE 9654 cell");
       fs.writeFileSync(elFile, updatedEl);
       for (const fn of listeners) await fn(elFile);
-      assert.ok(entries.get("internals/reasoning")!.body!.includes("80.0% (3,088 → 618 ms)"));
+      assert.ok(entries.get("reference/architecture/reasoning-engine")!.body!.includes("80.0% (3,088 → 618 ms)"));
     } finally {
       invalidateBenchmarkCharts();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1561,7 +1562,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
 
   test("static plot SVGs are replaced by inline Nimbus charts on the website without breaking GitHub docs", () => {
     const benchmarksPage = DOC_PAGES.find((p) => p.id === "benchmarks/index")!;
-    const reasoningPage = DOC_PAGES.find((p) => p.id === "internals/reasoning")!;
+    const reasoningPage = DOC_PAGES.find((p) => p.id === "reference/architecture/reasoning-engine")!;
 
     const benchPrep = docsSite.preparePage(benchmarksPage);
     assert.ok(benchPrep.render.includes(inlineChartMarker("synthetic-10.5m-warm")));

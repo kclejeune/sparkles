@@ -258,7 +258,7 @@ describe("themedScreenshots HAST plugin", () => {
         /!\[Paired shot\]\(https:\/\/sparkles\.kclj\.io\/docs-assets\/images\/paired\.png\)/,
       );
 
-      const tourPage = docsSite.pages.find((p) => p.id === "visualization/ui-tour")!;
+      const tourPage = docsSite.pages.find((p) => p.id === "features/ui-tour")!;
       const tourPrepared = docsSite.preparePage(tourPage);
       assert.doesNotMatch(tourPrepared.export, /sp-themed-shot|sp-shot-light|sp-shot-dark|<span/);
       assert.doesNotMatch(tourPrepared.export, /images\/light\//);
@@ -313,8 +313,8 @@ describe("themedScreenshots HAST plugin", () => {
     }
   });
 
-  test("pairs real docs/visualization/ui-tour.md screenshots when light counterparts exist", () => {
-    const tourPath = path.join(DOCS_DIR, "visualization", "ui-tour.md");
+  test("pairs real docs/features/ui-tour.md screenshots when light counterparts exist", () => {
+    const tourPath = path.join(DOCS_DIR, "features", "ui-tour.md");
     const html = render("![Ontology editor](../images/ontology-editor.png)", tourPath, docsSite);
     const hasLight = fs.existsSync(path.join(DOCS_DIR, "images", "light", "ontology-editor.png"));
     if (hasLight) {

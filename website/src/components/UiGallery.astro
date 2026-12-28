@@ -1,6 +1,6 @@
 ---
 /**
- * UiGallery — progressive enhancement for `/visualization/ui-tour/`.
+ * UiGallery — progressive enhancement for `/features/ui-tour/`.
  *
  * Transforms the rendered Markdown screenshot sections in place (with zero
  * duplicate image markup) into a filterable responsive thumbnail gallery and
@@ -115,7 +115,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
 
   mount("[data-ui-gallery]", (filterBar) => {
     const article = document.querySelector<HTMLElement>(
-      'article.docs-content[data-doc-id="visualization/ui-tour"]',
+      'article.docs-content[data-doc-id="features/ui-tour"]',
     );
     const dialog = document.querySelector<HTMLDialogElement>("[data-ui-gallery-dialog]");
     if (!article || !dialog) return () => {};

@@ -6,7 +6,7 @@ export const { GET } = llmsRoute({
     return [
       index.trimEnd(),
       "",
-      `WebMCP searches this documentation. [Sparkles MCP](${new URL("/ai/#mcp-server", config.site)}) connects to a dataset.`,
+      `WebMCP searches this documentation. [Sparkles MCP](${new URL("/features/mcp-and-ask/#mcp-server", config.site)}) connects to a dataset.`,
       "",
     ].join("\n");
   },

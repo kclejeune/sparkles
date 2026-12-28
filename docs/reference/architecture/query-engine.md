@@ -1,5 +1,5 @@
 ---
-description: Internals of the Sparkles SPARQL query planner and columnar executor: characteristic sets, DPccp join ordering, Leapfrog, StarJoin, batched LATERAL, cursors, and disk spill.
+description: "Internals of the Sparkles SPARQL query planner and columnar executor: characteristic sets, DPccp join ordering, Leapfrog, StarJoin, batched LATERAL, cursors, and disk spill."
 ---
 
 # Query planner and executor

@@ -5036,7 +5036,7 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
   const gcLat = requireTable(tables, (t) => /Request latency \(ms\)/i.test(t.headers[0] ?? ""), "group commit latency");
   const idx4w = requireTable(tables, (t) => /^Four writers$/i.test(t.heading) && t.headers.includes("Grouped tx/s"), "indexed 4 writers");
   const httpSnap = requireTable(tables, (t) => /HTTP write snapshot/i.test(t.heading) && t.headers.includes("Effective changes/s"), "HTTP write snapshot");
-  const pcolTable = requireTable(tables, (t) => /Persistent collections/i.test(t.heading) && t.headers.includes("imbl"), "persistent collections");
+  const pcolTable = requireTable(tables, (t) => /Persistent collections/i.test(t.heading) && /imbl/i.test(t.headers[0] ?? ""), "persistent collections");
   const incrViews = requireTable(tables, (t) => /^Incremental views$/i.test(t.heading) && t.headers.includes("Pass median ms"), "incremental views");
   const provTable = requireTable(tables, (t) => /Provenance annotations/i.test(t.heading) && t.headers.includes("Provenance"), "provenance annotations");
   const pathViews = requireTable(tables, (t) => /Property path views/i.test(t.heading) && t.headers.includes("Maintained pass median ms"), "property path views");
@@ -5240,18 +5240,23 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
     "lower",
   ).map((b, i) => ({ ...b, highlight: i === 0 }));
 
-  // Persistent collections (PMap/AppendVec vs imbl, 6 rows)
-  const pcImblCol = colIndex(pcolTable, /^imbl$/i);
-  const pcPmapCol = colIndex(pcolTable, /PMap/i);
+  // Persistent collections (PMap/AppendVec ratio over imbl at 1M entries, 7 rows)
+  const pc10kCol = colIndex(pcolTable, /^10,000 entries$/i);
+  const pc1mCol = colIndex(pcolTable, /^1,000,000 entries$/i);
+  const parseRatioPair = (raw: string, ctx: string): number => {
+    const parts = raw.split(",").map((s) => parsePositivePlainDecimal(s.trim(), ctx));
+    if (parts.length === 0) throw new Error(`benchmark-charts: empty ratio cell for ${ctx}`);
+    return parts.reduce((sum, v) => sum + v, 0) / parts.length;
+  };
   const pcolBars: BenchmarkBar[] = sortBars(
     pcolTable.rows.map((r) => {
       const label = cell(r, 0);
-      const imblUs = parseTimeUs(cell(r, pcImblCol));
-      const pmapUs = parseTimeUs(cell(r, pcPmapCol));
-      const ratio = pmapUs / imblUs;
+      const pair1m = cell(r, pc1mCol);
+      const pair10k = cell(r, pc10kCol);
+      const ratio = parseRatioPair(pair1m, `persistent collections ${label}`);
       return {
         label,
-        detail: `PMap ${fmtUs(pmapUs)} vs imbl ${fmtUs(imblUs)}`,
+        detail: `1M: ${pair1m} · 10k: ${pair10k}`,
         value: ratio,
         display: `${ratio.toFixed(2)}×`,
       };
@@ -5453,12 +5458,12 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "writes-persistent-collections",
-            title: "Persistent collections · PMap/AppendVec vs imbl 7.0.2 (Boat)",
-            subtitle: "Lower is better · PMap / imbl latency ratio (pre-fix baseline)",
+            title: "Persistent collections · PMap/AppendVec over imbl 7.0.2 (1M entries)",
+            subtitle: "Lower is better · PMap / imbl latency ratio (< 1.00× is faster)",
             direction: "lower",
             headline: pcolBars[0]!.display,
-            badge: "control-key set leads",
-            badgeTone: "neutral",
+            badge: "2-run mean on wally",
+            badgeTone: "brand",
             bars: pcolBars,
           },
         ],
@@ -7617,7 +7622,7 @@ export const BENCHMARK_CHART_PAGE_IDS: readonly string[] = Object.keys(BUILDERS)
 /** Every docs page id whose HTML or Markdown export embeds chart data (deck or inline). */
 export const CHART_DEPENDENT_PAGE_IDS: readonly string[] = [
   ...BENCHMARK_CHART_PAGE_IDS,
-  "internals/reasoning",
+  "reference/architecture/reasoning-engine",
 ];
 
 /**
@@ -7627,7 +7632,7 @@ export const CHART_DEPENDENT_PAGE_IDS: readonly string[] = [
  */
 export const CHART_DATA_SOURCES: readonly string[] = [
   "BENCHMARKS.md",
-  "reasoning/optimizations.md",
+  "reference/architecture/reasoning-engine.md",
   "benchmarks/synthetic/RECORDS.md",
   "benchmarks/reasoning/RESULTS.md",
   "benchmarks/el-classification/RESULTS.md",
@@ -7886,7 +7891,7 @@ function parseBeforeAfterPair(
 
 /**
  * Build the OWL reasoning optimization impact chart (linear 0–100% scale)
- * directly from `docs/BENCHMARKS.md`, `docs/reasoning/optimizations.md`,
+ * directly from `docs/BENCHMARKS.md`, `docs/reference/architecture/reasoning-engine.md`,
  * `docs/benchmarks/reasoning/RESULTS.md`, and `docs/benchmarks/el-classification/RESULTS.md`.
  */
 export function buildOwlReasoningImpactChart(
@@ -7896,7 +7901,7 @@ export function buildOwlReasoningImpactChart(
   const resolvedDir = docsDir ?? resolveDefaultDocsDir();
   const includeLinks = options.includeLinks ?? true;
   const benchmarksMd = readChartText(path.join(resolvedDir, "BENCHMARKS.md"));
-  const optimizationsMd = readChartText(path.join(resolvedDir, "reasoning/optimizations.md"));
+  const optimizationsMd = readChartText(path.join(resolvedDir, "reference/architecture/reasoning-engine.md"));
   const reasoningTables = readDocTables(resolvedDir, "benchmarks/reasoning/RESULTS.md");
   const elTables = readDocTables(resolvedDir, "benchmarks/el-classification/RESULTS.md");
 
@@ -7920,8 +7925,8 @@ export function buildOwlReasoningImpactChart(
   // 2. EL classifier redesign: ORE 1559, 8 threads (Atlas)
   const elRedesignOpt = parseBeforeAfterPair(
     optimizationsMd,
-    /ORE 1559[\s\S]{0,200}?cut classification from ([^\s]+) to ([^\s]+) ms/i,
-    "ORE 1559 pair in reasoning/optimizations.md",
+    /ORE 1559[\s\S]{0,200}?cut classification from\s+([^\s]+)(?:\s*ms)?\s+to\s+([^\s]+)\s*ms/i,
+    "ORE 1559 pair in reference/architecture/reasoning-engine.md",
   );
   const elRedesignBench = parseBeforeAfterPair(
     benchmarksMd,
@@ -8046,8 +8051,8 @@ export function buildOwlReasoningImpactChart(
       "Each bar compares two Sparkles builds on one workload and host; percentages measure different stages and are not additive.",
     ...(includeLinks
       ? {
-          href: "/internals/reasoning/#execution-time-reductions",
-          hrefLabel: "Reasoning optimizations",
+          href: "/reference/architecture/reasoning-engine/#core-execution-time-reductions",
+          hrefLabel: "Reasoning engine",
           methodHref: "/benchmarks/methodology/",
           methodLabel: "Methods",
         }

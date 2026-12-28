@@ -12,12 +12,11 @@ test("primary destinations match the sidebar and identify nested pages without p
   const links = primaryNavigation("/");
   assert.deepEqual(links.map((link) => [link.label, link.href]), [
     ["Get started", "/get-started/"],
-    ["Learn", "/learn/"],
-    ["Guides", "/guides/"],
+    ["Features", "/features/"],
     ["Deploy", "/deploy/"],
     ["Reference", "/reference/"],
     ["Benchmarks", "/benchmarks/"],
-    ["Compare", "/comparison/"],
+    ["Learn", "/learn/"],
   ]);
   assert.ok(!links.some((link) => link.active));
   const flattenRoutes = (items: ReturnType<typeof sidebarItems>): string[] =>
@@ -34,18 +33,19 @@ test("primary destinations match the sidebar and identify nested pages without p
     assert.equal(active[0]!.current, route === active[0]!.href);
     assert.deepEqual(primaryNavigation(route.slice(0, -1)), primaryNavigation(route));
   }
-  assert.equal(primaryNavigation("/getting-started/").find((link) => link.active)?.label, "Get started");
-  assert.equal(primaryNavigation("/use-cases/agent-memory/").find((link) => link.active)?.label, "Learn");
-  assert.equal(primaryNavigation("/querying/incremental-views/").find((link) => link.active)?.label, "Guides");
+  assert.equal(primaryNavigation("/get-started/quick-start/").find((link) => link.active)?.label, "Get started");
+  assert.equal(primaryNavigation("/get-started/migration/").find((link) => link.active)?.label, "Get started");
+  assert.equal(primaryNavigation("/features/incremental-views/").find((link) => link.active)?.label, "Features");
   assert.equal(primaryNavigation("/deploy/configure/").find((link) => link.active)?.label, "Deploy");
   assert.equal(primaryNavigation("/reference/cli/").find((link) => link.active)?.label, "Reference");
   assert.equal(primaryNavigation("/benchmarks/watdiv/").find((link) => link.active)?.label, "Benchmarks");
-  assert.equal(primaryNavigation("/compare/migration/").find((link) => link.active)?.label, "Compare");
+  assert.equal(primaryNavigation("/benchmarks/comparison/").find((link) => link.active)?.label, "Benchmarks");
+  assert.equal(primaryNavigation("/learn/use-cases/agent-memory/").find((link) => link.active)?.label, "Learn");
   assert.ok(!primaryNavigation("/benchmarks/unknown/").some((link) => link.active));
 });
 
-test("the sidebar includes all seven top-level sections including Benchmarks and Compare", () => {
-  const allSections = ["Get started", "Learn", "Guides", "Deploy", "Reference", "Benchmarks", "Compare"];
+test("the sidebar includes all six top-level sections", () => {
+  const allSections = ["Get Started", "Features", "Deployment & Configuration", "Reference", "Benchmarks", "Learn"];
   assert.deepEqual(DOC_SECTIONS.map(({ label }) => label), allSections);
   assert.deepEqual(
     sidebarItems().map((item) => (typeof item === "string" ? item : item.label)),
@@ -54,7 +54,7 @@ test("the sidebar includes all seven top-level sections including Benchmarks and
 });
 
 test("each docs section opens with a landing page that links to its focused pages", () => {
-  for (const section of DOC_SECTIONS.slice(0, 5)) {
+  for (const section of DOC_SECTIONS.filter((s) => s.label !== "Benchmarks")) {
     const landing = section.overview;
     assert.ok(landing.sources[0].endsWith("/README.md"), section.label);
     const text = docsSite.preparePage(landing).render;
@@ -67,37 +67,35 @@ test("each docs section opens with a landing page that links to its focused page
   }
 });
 
-test("the Learn map and chapter overviews link to every section in sidebar order", () => {
+test("the Learn chapter guide links to every chapter and use cases in sidebar order", () => {
   const learn = DOC_SECTIONS.find((section) => section.label === "Learn")!;
-  const groups = learn.groups ?? [];
-  assert.deepEqual(groups.map((group) => group.overview?.id), [
-    "learn/rdf-graphs", "learn/sparql", "learn/ontologies-and-reasoning",
-    "learn/validation/index", "learn/analytics/index", "learn/internals/index", "use-cases/index",
+  assert.deepEqual(learn.pages.map((p) => p.id), [
+    "learn/rdf-graphs",
+    "learn/statements-and-provenance",
+    "learn/sparql",
+    "learn/vocabularies-and-ontologies",
+    "learn/reasoning-and-proofs",
+    "learn/validation-and-shapes",
   ]);
-  const map = docsSite.preparePage(learn.overview).render.split("## Chapter map")[1]!;
+  const groups = learn.groups ?? [];
+  assert.deepEqual(groups.map((group) => group.overview?.id), ["learn/use-cases/index"]);
+  const guide = docsSite.preparePage(learn.overview).render.split("## Chapter guide")[1]!;
   let previous = -1;
-  for (const chapter of groups.slice(0, -1)) {
-    const overview = chapter.overview!;
-    const intro = docsSite.preparePage(overview).render;
-    assert.ok(chapter.pages.length >= 3, chapter.label);
-    for (const doc of [overview, ...chapter.pages]) {
-      const link = `](${routeOf(doc.id)})`;
-      const position = map.indexOf(link);
-      assert.ok(position > previous, `Missing or misplaced chapter map link ${link}`);
-      previous = position;
-      if (doc !== overview) assert.ok(intro.includes(link), `${chapter.label} should link to ${doc.id}`);
-    }
+  for (const doc of [...learn.pages, groups[0]!.overview!]) {
+    const link = `](${routeOf(doc.id)})`;
+    const position = guide.indexOf(link);
+    assert.ok(position > previous, `Missing or misplaced chapter guide link ${link}`);
+    previous = position;
   }
 });
 
-test("the quick start links to learn and use cases and the workbench sits in the docs", () => {
+test("the quick start and workbench sit in the new 6-section docs", () => {
   assert.equal(DOC_PAGES.find(({ id }) => id === "learn"), undefined);
   assert.equal(DOC_PAGES.find(({ id }) => id.startsWith("examples/museum")), undefined);
-  const start = docsSite.preparePage(DOC_PAGES.find(({ id }) => id === "getting-started")!);
-  assert.ok(start.render.includes("](/learn/)"));
-  assert.ok(start.render.includes("](/use-cases/)"));
-  assert.equal(primaryNavigation("/visualization/ontology-workbench/").find((link) => link.active)?.label, "Guides");
-  assert.equal(primaryNavigation("/visualization/explore-and-query/").find((link) => link.active)?.label, "Guides");
+  const start = docsSite.preparePage(DOC_PAGES.find(({ id }) => id === "get-started/quick-start")!);
+  assert.ok(start.render.includes("](/learn/sparql/)") || start.render.includes("](/learn/)"));
+  assert.equal(primaryNavigation("/features/ui-ontology-workbench/").find((link) => link.active)?.label, "Features");
+  assert.equal(primaryNavigation("/features/ui-query-and-explore/").find((link) => link.active)?.label, "Features");
 });
 
 test("homepage and benchmark overview select one published WatDiv measurement", () => {
@@ -154,7 +152,7 @@ test("homepage keeps the hero, lists the fast-path entries and includes the work
 
   const llmsSource = fs.readFileSync(path.join(pagesDir, "llms.txt.ts"), "utf8");
   assert.match(llmsSource, /WebMCP searches this documentation/);
-  assert.match(llmsSource, /Sparkles MCP.*\/ai\/#mcp-server/);
+  assert.match(llmsSource, /Sparkles MCP.*\/features\/mcp-and-ask\/#mcp-server/);
 
   const overview = getBenchmarkCharts("benchmarks/index")!.tabs!.flatMap((tab) => tab.charts);
   for (const chart of overview) {

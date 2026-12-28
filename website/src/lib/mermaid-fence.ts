@@ -94,6 +94,21 @@ const summaries = new Map([
   ["Reifier _:r", "An RDF 1.2 annotation expands to an asserted triple plus a reifier node linked via rdf:reifies to the triple term, allowing independent provenance records without re-asserting retired facts."],
   ["Snapshot: before-migration", "A named snapshot preserves the pre-migration graph so audits still see the old dependency, while an atomic DELETE and INSERT commit updates live state and retains the old reifier as history."],
   ["Missing: ops:refund-worker ops:runbook", "Under open-world reasoning, a missing runbook triple means unknown and raises no error. Under closed-world SHACL or ShEx validation, it fails the contract with a focus node and path."],
+  ["Affected pattern filter", "Commits pass through an affected pattern filter that skips unrelated views and updates matching Z-set circuits before serving reads."],
+  ["Fork branch (zero-copy base)", "Branches fork zero-copy from main, accumulate isolated commits, preview three-way merges when target heads diverge, and pass protected-branch gates before publishing."],
+  ["Shared settings file (defaults + locks)", "Flags and environment variables require a restart, shared settings files supply locked defaults with live reloads, and per-dataset settings update through the HTTP API."],
+  ["Unioned grants (dataset, graph, triple)", "Requests pass authentication, unioned dataset, graph, and triple grants, and Host, CORS, and outbound guards before reaching the query and write engine."],
+  ["sparkles migrate --keep-old", "Upgrades verify a restore, check on-disk formats, migrate with a preserved copy or reload from a dump, verify readiness, and roll back on failure."],
+  ["Dataset directory and sparkles.lock", "HTTP clients talk to sparkles serve while embedded Rust, Python, Node.js, and JVM libraries open the same Rust engine directly under an exclusive sparkles.lock."],
+  ["Multi-operation or open write transaction?", "Bulk loads stage in the delta overlay when transactional or restricted, or build a fresh base generation when above the rebuild threshold."],
+  ["Evaluate guards and quota on candidate", "A dry-run preview evaluates write guards and quotas on the candidate state and rolls back, while normal writes sync to the WAL before advancing the head."],
+  ["participant Comp as Compactor", "Compaction pins a snapshot and catch-up log while readers continue unblocked, builds a replacement generation, catches up new writes, and switches generations atomically."],
+  ["1. RDF 1.2 Graphs and Provenance", "Four Semantic Web layers connect RDF 1.2 graphs and RDFS or OWL vocabularies through deterministic reasoning into SPARQL queries and SHACL or ShEx shape validation."],
+  ["Subject (Node)", "An RDF triple connects a subject node through a directed predicate IRI to an object node or literal value."],
+  ["eq-rep-o: refund-worker dependsOn billing-api", "A proof tree combines asserted dependencies, an owl:sameAs alias, transitivity, and a subclass axiom to derive that refund-worker depends on a sensitive store."],
+  ["Reifier (ops:review-42)", "An RDF 1.2 reifier node links through rdf:reifies to a quoted triple term and carries provenance source and verification date properties."],
+  ["1. Open-world reasoner (OWL)", "Open-world OWL reasoning derives new types from the asserted graph before closed-world SHACL or ShEx validation accepts or rejects the commit."],
+  ["Open-World Assumption (OWL)", "OWL treats a missing triple as unknown under the Open-World Assumption and allows two IRIs to denote the same entity unless separated with owl:differentFrom."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.

@@ -1,5 +1,5 @@
 ---
-description: Internals of the Sparkles storage engine: 64-bit tagged term IDs, Format 5/6/7 layouts, WAL v3, group commit, load planning, cold-read prefetching, compaction, and branches.
+description: "Internals of the Sparkles storage engine: 64-bit tagged term IDs, Format 5/6/7 layouts, WAL v3, group commit, load planning, cold-read prefetching, compaction, and branches."
 ---
 
 # Storage engine

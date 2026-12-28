@@ -387,15 +387,15 @@ describe("link rewriting", () => {
     );
     assert.equal(docsSite.resolveLink("ROADMAP.md", path.join(DOCS_DIR, "BENCHMARKS.md")), "https://github.com/kclejeune/sparkles/blob/main/docs/ROADMAP.md");
     assert.equal(
-      docsSite.resolveLink("../../README.md#getting-started", path.join(DOCS_DIR, "ai/README.md")),
+      docsSite.resolveLink("../../README.md#getting-started", path.join(DOCS_DIR, "features/mcp-and-ask.md")),
       "https://github.com/kclejeune/sparkles/blob/main/README.md#getting-started",
     );
     assert.equal(
-      docsSite.resolveLink("../../README.md#http-query", path.join(DOCS_DIR, "server/README.md")),
+      docsSite.resolveLink("../../README.md#http-query", path.join(DOCS_DIR, "deploy/access-control.md")),
       "https://github.com/kclejeune/sparkles/blob/main/README.md#http-query",
     );
     assert.equal(
-      docsSite.resolveLink("../plans/notes.md", path.join(DOCS_DIR, "ai/README.md")),
+      docsSite.resolveLink("../plans/notes.md", path.join(DOCS_DIR, "features/mcp-and-ask.md")),
       null,
     );
     assert.equal(
@@ -408,8 +408,8 @@ describe("link rewriting", () => {
     );
 
     const overview = docsSite.preparePage(DOC_PAGES.find((p) => p.id === "benchmarks/index") as DocPage);
-    assert.match(overview.render, /\[Run the benchmarks\]\(\/benchmarks\/methodology\/\)/);
-    assert.ok(overview.render.includes("](/comparison/)"));
+    assert.match(overview.render, /\[Running benchmarks\]\(\/benchmarks\/methodology\/\)/);
+    assert.ok(overview.render.includes("](/benchmarks/comparison/)"));
   });
 });
 

@@ -113,7 +113,7 @@ const hasInlineCharts = (entry.rendered?.html ?? "").includes("data-sp-inline-ch
       </nav>
     )}
     {benchmarkCharts && <BenchmarkSection section={benchmarkCharts} pageId={entry.id} />}
-    {entry.id === "visualization/ui-tour" && <UiGallery />}
+    {entry.id === "features/ui-tour" && <UiGallery />}
   </Fragment>
   {hasInlineCharts ? (
     <InlineChartContent entryId={entry.id}>
