@@ -1555,21 +1555,18 @@ class SurfaceCutover(unittest.TestCase):
     tip = 'cc955dc25032e0e1a6c32f9202e62730678f7dbf'
 
     def setUp(self):
-        import tomllib
-        self.data = tomllib.loads(api.git_run(
-            api.ROOT, 'show', self.tip + ':docs/api-compatibility.toml', text=True).stdout)
+        self.data = api.read_toml(api.ROOT / 'docs/api-compatibility.toml')
 
-    def test_approved_transition_needs_only_main_history(self):
-        from unittest.mock import patch
-        git = api.git_run
+    def test_inventory_names_the_landed_source(self):
+        source = '5c3e749f4c315c7899eaa9e8024982f66bae2bf8'
+        self.assertEqual(self.data['baseline']['source'], source)
+        self.assertEqual(self.data['core']['source'], source)
+        self.assertEqual(api.CORE_SOURCE, source)
 
-        def main_history(root, *args, **kwargs):
-            self.assertFalse(any(api.CORE_SOURCE in arg for arg in args), args)
-            return git(root, *args, **kwargs)
-
-        with patch.object(api, 'git_run', main_history):
-            api.check_base_inventory(self.data, self.base)
-            api.compare_core(api.load_json(api.ROOT / 'docs/openapi.json'))
+    def test_approved_transition_from_either_trusted_inventory(self):
+        for base in (self.base, self.tip):
+            with self.subTest(base=base):
+                api.check_base_inventory(self.data, base)
 
     def test_rejects_modified_inventory(self):
         for section, key, value in [
@@ -1579,8 +1576,9 @@ class SurfaceCutover(unittest.TestCase):
         ]:
             changed = copy.deepcopy(self.data)
             changed[section][key] = value
-            with self.subTest(section=section, key=key), self.assertRaises(api.InputError):
-                api.check_base_inventory(changed, self.base)
+            for base in (self.base, self.tip):
+                with self.subTest(base=base, section=section, key=key), self.assertRaises(api.InputError):
+                    api.check_base_inventory(changed, base)
 
     def test_rejects_changed_prior_capture(self):
         from unittest.mock import patch
@@ -1588,12 +1586,15 @@ class SurfaceCutover(unittest.TestCase):
 
         def untrusted(root, *args, **kwargs):
             result = git(root, *args, **kwargs)
-            if args[0] == 'show' and args[1].startswith(self.base + ':'):
-                result.stdout = result.stdout.replace(api.LEGACY_RENAME_SHA.encode(), b'0' * 64)
+            if args[0] == 'show' and args[1].endswith(':docs/api-compatibility.toml'):
+                digest = api.LEGACY_RENAME_SHA if args[1].startswith(self.base + ':') else api.CORE_SHA
+                result.stdout = result.stdout.replace(digest.encode(), b'0' * 64)
             return result
 
-        with patch.object(api, 'git_run', untrusted), self.assertRaises(api.InputError):
-            api.check_base_inventory(self.data, self.base)
+        with patch.object(api, 'git_run', untrusted):
+            for base in (self.base, self.tip):
+                with self.subTest(base=base), self.assertRaises(api.InputError):
+                    api.check_base_inventory(self.data, base)
 
     def test_rejects_head_without_cutover(self):
         from unittest.mock import patch
@@ -1604,8 +1605,10 @@ class SurfaceCutover(unittest.TestCase):
                 args = (*args[:-1], self.base)
             return git(root, *args, **kwargs)
 
-        with patch.object(api, 'git_run', before_cutover), self.assertRaises(api.InputError):
-            api.check_base_inventory(self.data, self.base)
+        with patch.object(api, 'git_run', before_cutover):
+            for base in (self.base, self.tip):
+                with self.subTest(base=base), self.assertRaises(api.InputError):
+                    api.check_base_inventory(self.data, base)
 
 
 class BootstrapTrust(unittest.TestCase):

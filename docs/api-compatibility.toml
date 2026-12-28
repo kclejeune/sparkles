@@ -6,7 +6,7 @@ pending = ["mcp", "metrics", "deprecation", "release-install", "rust-semver", "p
 [baseline]
 id = "0.1.0"
 kind = "bootstrap"
-source = "2383d2d1404dbf5ace7daa4336a818fadf257fe5"
+source = "5c3e749f4c315c7899eaa9e8024982f66bae2bf8"
 version = "0.1.0"
 released = false
 profile = "standard"
@@ -21,6 +21,6 @@ path = "crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.g
 sha256 = "23e32f4fd4f077bb9bf066a1f5e6b1502242e0acac025b3bb31b3805b40668e8"
 
 [core]
-source = "2383d2d1404dbf5ace7daa4336a818fadf257fe5"
+source = "5c3e749f4c315c7899eaa9e8024982f66bae2bf8"
 cli_path = "crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz"
 cli_sha256 = "23e32f4fd4f077bb9bf066a1f5e6b1502242e0acac025b3bb31b3805b40668e8"

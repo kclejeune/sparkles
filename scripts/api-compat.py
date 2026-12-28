@@ -13,6 +13,7 @@ import copy
 from dataclasses import dataclass
 import gzip
 import hashlib
+from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -873,14 +874,13 @@ def git_run(root, *args, **kwargs):
                           env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'}, **kwargs)
 
 
-# The inventory records the capture before the rebase. Read source files from
-# the corresponding commit on main, even in clones that retain the old object.
-CORE_SOURCE = '2383d2d1404dbf5ace7daa4336a818fadf257fe5'
-CORE_COMMIT = '5c3e749f4c315c7899eaa9e8024982f66bae2bf8'
+CORE_SOURCE = '5c3e749f4c315c7899eaa9e8024982f66bae2bf8'
 CUTOVER_TIP = 'cc955dc25032e0e1a6c32f9202e62730678f7dbf'
-# SHA-256 of the canonical inventories at 25049b59af4d and CUTOVER_TIP.
+# SHA-256 of the canonical inventories at 25049b59af4d, at CUTOVER_TIP,
+# and after correcting both source records to the landed commit.
 CUTOVER_BEFORE = 'b99beec9c5170a616d91580157bd8bb2b2e5ce8dd315ebfe3cbf1dc1f6b34397'
 CUTOVER_AFTER = 'a1ac69db62f838bed552904d47a4d167ab3a4aef9ab91fff84d204368417fbad'
+CUTOVER_CORRECTED = 'c1f9fdb170500c80ab09de9d2d734ad88af96413e13924c64f2d65971ac2c169'
 CORE_ID = '0.1.0'
 CORE_BASELINE = {'id': CORE_ID, 'kind': 'bootstrap', 'version': '0.1.0'}
 CORE_CLI = 'crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz'
@@ -902,9 +902,9 @@ def core_cli(root=ROOT):
 
 
 def core_source(path, root=ROOT):
-    result = git_run(root, 'show', CORE_COMMIT + ':' + path)
+    result = git_run(root, 'show', CORE_SOURCE + ':' + path)
     if result.returncode:
-        raise InputError(f'v1 source unavailable: {CORE_COMMIT}:{path}; fetch its history explicitly')
+        raise InputError(f'v1 source unavailable: {CORE_SOURCE}:{path}; fetch its history explicitly')
     return result.stdout.decode()
 
 
@@ -1190,9 +1190,9 @@ def compare_core(doc, root=ROOT):
     after = python_signatures((root / stub).read_text(), shipped(new))
     diagnostics.extend(python_changes(before, after))
     for language, (directory, suffix) in binding_sources.SOURCES.items():
-        listing = git_run(root, 'ls-tree', '-r', '--name-only', CORE_COMMIT, '--', directory)
+        listing = git_run(root, 'ls-tree', '-r', '--name-only', CORE_SOURCE, '--', directory)
         if listing.returncode:
-            raise InputError(f'cannot read {language} source tree at {CORE_COMMIT}')
+            raise InputError(f'cannot read {language} source tree at {CORE_SOURCE}')
         sources = [core_source(path, root) for path in listing.stdout.decode().splitlines()
                    if path.endswith(suffix)]
         previous = binding_sources.contract(language, sources, old)
@@ -1208,8 +1208,6 @@ def compare_core(doc, root=ROOT):
 def check_pinned_source(data, root=ROOT):
     b = data['baseline']
     commit = b['source']
-    if b['id'] == CORE_ID and b['kind'] == 'bootstrap' and commit == CORE_SOURCE:
-        commit = CORE_COMMIT
     # Verify HTTP bytes against the claimed commit, not just a PR-editable digest.
     result = git_run(root, 'show', commit + ':docs/openapi.json')
     if result.returncode:
@@ -1237,6 +1235,22 @@ def check_pinned_source(data, root=ROOT):
         raise InputError('baseline feature inventory does not match its source')
 
 
+def approved_cutover(prior, data, base_ref, root):
+    # Push checks can still start before the cutover. PR checks can start
+    # after it, with the pre-rebase source recorded in both inventory sections.
+    if hashlib.sha256(canonical(data).encode()).hexdigest() != CUTOVER_CORRECTED:
+        return False
+    digest = hashlib.sha256(canonical(prior).encode()).hexdigest()
+    if digest == CUTOVER_BEFORE:
+        history = (base_ref, CORE_SOURCE, CUTOVER_TIP, 'HEAD')
+    elif digest == CUTOVER_AFTER:
+        history = (CORE_SOURCE, CUTOVER_TIP, base_ref, 'HEAD')
+    else:
+        return False
+    return all(git_run(root, 'merge-base', '--is-ancestor', older, newer).returncode == 0
+               for older, newer in pairwise(history))
+
+
 def check_base_inventory(data, base_ref, root=ROOT):
     if data.get('core') != CORE_CAPTURE:
         raise InputError('v1 core enrollment requires the approved source, path and digest')
@@ -1253,18 +1267,10 @@ def check_base_inventory(data, base_ref, root=ROOT):
         if previous.returncode:
             raise InputError('trusted base inventory unavailable; initial trust cannot replace missing proof')
         prior = tomllib.loads(previous.stdout.decode())
-        # Only the two complete inventories on either side of the unpublished
-        # cutover qualify. A branch with the same files must prove ancestry too.
-        if (hashlib.sha256(canonical(prior).encode()).hexdigest() == CUTOVER_BEFORE
-                and hashlib.sha256(canonical(data).encode()).hexdigest() == CUTOVER_AFTER
-                and git_run(root, 'merge-base', '--is-ancestor', base_ref, CORE_COMMIT).returncode == 0
-                and git_run(root, 'merge-base', '--is-ancestor', CORE_COMMIT, CUTOVER_TIP).returncode == 0
-                and git_run(root, 'merge-base', '--is-ancestor', CUTOVER_TIP, 'HEAD').returncode == 0):
-            check_pinned_source(data, root)
-            return
-        for key in ('baseline', 'http', 'cli'):
-            if prior.get(key) != data.get(key):
+        if any(prior.get(key) != data.get(key) for key in ('baseline', 'http', 'cli', 'core')):
+            if not approved_cutover(prior, data, base_ref, root):
                 raise InputError('baseline inventory changed from trusted base; release baseline updates require the release workflow')
+            check_pinned_source(data, root)
     else:
         if data['baseline']['kind'] != 'bootstrap' or data['baseline']['source'] != BOOTSTRAP_SOURCE or data['http']['sha256'] != LEGACY_RENAME_SHA:
             raise InputError('initial bootstrap must name the exact approved source and digest')
@@ -1342,7 +1348,7 @@ def main(argv=None):
             print(diagnostic)
         if diagnostics:
             return 1
-        print(f"API compatibility passed against {data['baseline']['id']} ({CORE_COMMIT[:12]})")
+        print(f"API compatibility passed against {data['baseline']['id']} ({CORE_SOURCE[:12]})")
         return 0
     except (InputError, OSError, ValueError, KeyError, TypeError, SyntaxError, EOFError) as error:
         print('API compatibility input error: ' + str(error), file=sys.stderr)
