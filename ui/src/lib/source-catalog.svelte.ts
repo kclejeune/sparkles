@@ -7,6 +7,7 @@
 
 import { untrack } from 'svelte';
 import { ApiError, errorMessage } from './api';
+import { app } from './app.svelte';
 import { auth } from './auth.svelte';
 import type { PollRetry } from './poll';
 import { DatasetRead } from './read-state.svelte';
@@ -28,11 +29,22 @@ export type CatalogPhase =
 const MAX_READS = 4;
 const USAGE_STALE_MS = 10 * 60_000;
 
+export type MirrorTarget = Pick<sources.SourceBinding, 'dataset' | 'graph' | 'version'> & {
+  stay: number | null;
+};
+type Usage = ResourceUsage & { mirrors: MirrorTarget[] };
+
 const usageRead = () =>
-  new DatasetRead<ResourceUsage>(
-    (key, signal, retry) => sources.resourceUsage(key, { signal, retry }),
-    USAGE_STALE_MS,
-  );
+  new DatasetRead<Usage>(async (key, signal, retry) => {
+    // Usage identifies a mirror by name. Never bind an old answer to a new
+    // dataset that took that name while the request was in flight.
+    const stay = app.datasetStaySnapshot();
+    const usage = await sources.resourceUsage(key, { signal, retry });
+    const mirrors = usage.bindings
+      .filter((b) => b.mirror)
+      .map(({ dataset, graph, version }) => ({ dataset, graph, version, stay: stay(dataset) }));
+    return { ...usage, mirrors };
+  }, USAGE_STALE_MS);
 /** What {@link SourceCatalog.usage} answers for a resource that the caller does not see. */
 const NO_USAGE = usageRead();
 
@@ -61,7 +73,7 @@ class SourceCatalog {
   #session: string | null = null;
   #json = '';
   #runs = new LatestRun();
-  #usage = new Map<string, DatasetRead<ResourceUsage>>();
+  #usage = new Map<string, DatasetRead<Usage>>();
   /** Bumped when `#usage` gains or loses entries, so that views take the new ones. */
   #entries = $state(0);
   #queue = $state<string[]>([]);
@@ -158,7 +170,7 @@ class SourceCatalog {
   }
 
   /** The usage of `id`, empty until {@link readUsage} fills it. */
-  usage(id: string): DatasetRead<ResourceUsage> {
+  usage(id: string): DatasetRead<Usage> {
     void this.#entries;
     return this.#usage.get(id) ?? NO_USAGE;
   }

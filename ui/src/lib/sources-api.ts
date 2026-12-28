@@ -45,14 +45,15 @@ type BeforeSend = () => void;
 type SourceOptions = Parameters<typeof json>[1];
 
 /** A late refusal must not close the new caller's view of the catalog. */
-function options(init?: SourceOptions) {
+export function sourceUnauthorized(signal?: AbortSignal | null) {
   const { tenure } = auth;
-  return {
-    onUnauthorized: () => {
-      if (!tenure.aborted && !init?.signal?.aborted) return auth.unauthorized();
-    },
-    ...init,
+  return () => {
+    if (!tenure.aborted && !signal?.aborted) return auth.unauthorized();
   };
+}
+
+function options(init?: SourceOptions) {
+  return { onUnauthorized: sourceUnauthorized(init?.signal), ...init };
 }
 
 function send(

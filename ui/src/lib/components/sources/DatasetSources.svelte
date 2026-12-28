@@ -56,21 +56,25 @@
     Number.POSITIVE_INFINITY,
   );
   onMount(() => () => manifest.stop());
-  // The server leaves out of a manifest what the caller's grants hide, so an answer or a
-  // read from before a change of the grants says too much. Read it again under the new ones.
-  $effect(() => {
+  const stay = $derived.by(() => {
     void app.datasets;
-    if (manifestStay !== null && manifestStay !== app.datasetStay(ds)) {
-      manifestStay = null;
-      manifest.clear();
-    }
+    return app.datasetStay(ds);
   });
+  // A manifest can arrive before dataset discovery. Read it again under
+  // the confirmed identity, but never follow a known dataset to a replacement.
+  // A grant change also requires a fresh read since it can hide files.
   $effect(() => {
     void sourceCatalog.grants;
+    const current = stay;
     untrack(() => {
       const read = manifest.ds;
       if (read === null) return;
       manifest.clear();
+      if (manifestStay !== null && manifestStay !== current) {
+        manifestStay = null;
+        return;
+      }
+      manifestStay = current;
       void manifest.load(read);
     });
   });
@@ -84,6 +88,8 @@
   /** A reload needs a grant on every source of the manifest. */
   const mayReload = $derived(
     !!shown &&
+      manifestStay !== null &&
+      manifestStay === stay &&
       !graphRestricted(auth.who, ds) &&
       auth.can(ds, 'write') &&
       shown.plan.files.every((f) => allows(sourceCatalog.find(f.source.resource), 'load')),
@@ -134,7 +140,7 @@
         resources,
         'load',
         (send) => reloadManifest(name, n, send),
-        sourceTarget(name, 'write'),
+        sourceTarget(name, 'reload'),
         access.beforeSend,
       );
       if (access.stands()) asking = false;

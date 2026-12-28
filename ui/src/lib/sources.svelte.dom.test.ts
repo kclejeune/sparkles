@@ -55,6 +55,9 @@ class Server extends SimServer {
   writable = true;
   refused = 0;
   probes = 0;
+  manifestReads = 0;
+  mirror = false;
+  branchDatasetId?: string;
   created = false;
   writes: Request[] = [];
   tasks: SourceTask[] = [running, failed];
@@ -82,9 +85,13 @@ class Server extends SimServer {
           datasets: this.created ? [...app.datasets, { name: 'fresh', id: 'fresh' }] : app.datasets,
         });
       if (kind === 'branches')
-        return reply({ datasetId: id, branches: [{ name: 'main', id, head: 7 }] });
+        return reply({
+          datasetId: this.branchDatasetId ?? app.datasets.find((d) => d.name === id)?.id,
+          branches: [{ name: 'main', id, head: 7 }],
+        });
       if (kind === 'stats') return reply({ graphs: [] });
-      if (kind === 'sources')
+      if (kind === 'sources') {
+        this.manifestReads++;
         return reply({
           by: `${by}-private-${id}`,
           plan: {
@@ -93,7 +100,11 @@ class Server extends SimServer {
             ],
           },
         });
-      if (path.endsWith('/usage')) return reply(usage(record(id)));
+      }
+      if (path.endsWith('/usage'))
+        return reply(
+          usage(record(id), this.mirror ? [{ dataset: 'wiki', graph, mirror: true }] : []),
+        );
       if (path.endsWith('/schedule')) return reply(schedule(id));
       if (kind === 'resources') return reply(record(id), 200, { ETag: '"rev"' });
       return reply({});
@@ -456,23 +467,27 @@ for (const branch of ['main', 'draft']) {
   });
 }
 
+async function prepareCreation() {
+  button('Load…').click();
+  flushSync();
+  const form = dialog()!.querySelector('form')!;
+  type(form.querySelector('input[placeholder$=graph]'), graph);
+  form.querySelector<HTMLInputElement>('input[type=checkbox]')!.click();
+  flushSync();
+  type(
+    [...form.querySelectorAll('input')].find((i) => i.required && !i.placeholder),
+    'fresh',
+  );
+  submit(form);
+  await settle(server);
+}
+
 test.each(['same', 'other', 'revoked'])(
   'a create and load checks the caller after creation (%s)',
   async (who) => {
     const close = await open();
     try {
-      button('Load…').click();
-      flushSync();
-      const form = dialog()!.querySelector('form')!;
-      type(form.querySelector('input[placeholder$=graph]'), graph);
-      form.querySelector<HTMLInputElement>('input[type=checkbox]')!.click();
-      flushSync();
-      type(
-        [...form.querySelectorAll('input')].find((i) => i.required && !i.placeholder),
-        'fresh',
-      );
-      submit(form);
-      await settle(server);
+      await prepareCreation();
       server.holding = true;
       button('Create and load').click();
       button('Create and load').click();
@@ -696,26 +711,185 @@ propTest(
     .cover('stopped', 10),
 );
 
-test.each(['probe', 'save'])(
-  'a late 401 from a previous %s leaves the new editor open',
+test.each(['probe', 'save', 'branch', 'stats', 'create', 'cancel'])(
+  'a late 401 after a caller switch leaves the new editor open (%s)',
   async (kind) => {
     const close = await open();
     try {
-      const send = kind === 'probe' ? () => void sourceCatalog.refresh() : await prepare('edit');
+      if (kind === 'create') await prepareCreation();
+      const send =
+        kind === 'probe'
+          ? () => void sourceCatalog.refresh()
+          : kind === 'create'
+            ? () => button('Create and load').click()
+            : await prepare(kind === 'save' ? 'edit' : kind === 'cancel' ? 'cancel' : 'plan');
       server.holding = true;
       send();
       await settle(server);
+      if (kind === 'branch' || kind === 'stats') {
+        server.release(); // load plan
+        await settle(server);
+        if (kind === 'stats') {
+          server.release(); // branch list
+          await settle(server);
+        }
+        expect(server.waiting[0].path).toBe(
+          kind === 'stats' ? '/$/stats/wiki' : '/$/branches/wiki',
+        );
+      }
       expect(server.waiting).toHaveLength(1);
       server.holding = false;
       server.caller = { name: 'bob', grant: 'server-admin' };
       await signIn(server);
       await prepare('edit');
       const editor = dialog();
+      expect(editor).not.toBeNull();
       server.release(0, 401);
       await settle(server);
       expect(server.heldReads).toHaveLength(0);
       expect(dialog()).toBe(editor);
       expect(document.body.textContent).toContain('bob-private');
+    } finally {
+      await close();
+    }
+  },
+);
+
+test('a mirror read for the previous dataset cannot promote to its replacement', async () => {
+  const close = await open();
+  try {
+    server.mirror = true;
+    sourceCatalog.readUsage([view.id], true);
+    await settle(server);
+    const promote = button('Promote…');
+    expect(promote).toBeDefined();
+    // The previous button is still on screen when the dataset list changes.
+    server.holding = true;
+    server.mirror = false;
+    replace();
+    promote.click();
+    await settle(server);
+    const form = dialog()?.querySelector('form');
+    if (form) submit(form);
+    await settle(server);
+    expect(server.writes).toEqual([]);
+    expect(button('Promote…')).toBeUndefined();
+    server.releaseAll();
+    await settle(server);
+    expect(button('Promote…')).toBeUndefined();
+  } finally {
+    await close();
+  }
+});
+
+test('a mirror read that spans a replacement needs fresh usage before promotion', async () => {
+  const close = await open();
+  try {
+    server.mirror = true;
+    server.holding = true;
+    sourceCatalog.readUsage([view.id], true);
+    await settle(server);
+    expect(server.waiting.map((r) => r.path)).toEqual(['/$/resources/obo-go/usage']);
+    replace();
+    server.release();
+    await settle(server);
+    expect(button('Promote…')).toBeUndefined();
+    expect(server.waiting.map((r) => r.path)).toEqual(['/$/resources/obo-go/usage']);
+    server.releaseAll();
+    await settle(server);
+    button('Promote…').click();
+    flushSync();
+    submit(dialog()!.querySelector('form')!);
+    await settle(server);
+    expect(server.writes.map((r) => r.body)).toEqual([{ dataset: 'wiki', graph }]);
+  } finally {
+    await close();
+  }
+});
+
+test('a load rejects branch metadata for another dataset with the selected name', async () => {
+  const close = await open();
+  try {
+    const preview = await prepare('plan');
+    server.branchDatasetId = 'other-wiki';
+    preview();
+    await settle(server);
+    expect(button('Start load')).toBeUndefined();
+    expect(dialog()?.querySelector('[role=alert]')?.textContent).toMatch(/dataset/i);
+    expect(server.writes.map((r) => r.path)).toEqual(['/$/sources/plan']);
+    app.datasets = app.datasets.map((d) => (d.name === 'wiki' ? { ...d, id: 'other-wiki' } : d));
+    await settle(server);
+    expect(button('Start load')).toBeUndefined();
+    choose([...dialog()!.querySelectorAll('select')].at(-1), 1);
+    preview();
+    await settle(server);
+    expect(button('Start load')).toBeDefined();
+  } finally {
+    await close();
+  }
+});
+
+test('a manifest read before discovery waits for a new read before offering reload', async () => {
+  const close = await open('dataset');
+  try {
+    const listed = app.datasets;
+    app.datasets = [];
+    type(document.querySelector('input[type=number]'), '7');
+    flushSync();
+    submit(document.querySelector('form')!);
+    await settle(server);
+    expect(server.manifestReads).toBe(1);
+    expect(button('Reload graphs…')).toBeUndefined();
+    server.holding = true;
+    app.datasets = listed;
+    await settle(server);
+    expect(server.manifestReads).toBe(2);
+    expect(button('Reload graphs…')).toBeUndefined();
+    server.releaseAll();
+    await settle(server);
+    button('Reload graphs…').click();
+    flushSync();
+    button('Reload graphs').click();
+    await settle(server);
+    expect(server.writes.map((r) => r.path)).toEqual(['/$/sources/wiki/manifests/7/reload']);
+  } finally {
+    await close();
+  }
+});
+
+test.each(['reload', 'load'] as const)(
+  'a %s retry checks its own graph access requirements',
+  async (op) => {
+    const close = await open(pageOf(op));
+    try {
+      const send = await prepare(op);
+      send();
+      await settle(server);
+      const count = server.writes.length;
+      const started = server.writes.at(-1);
+      // Keep the session token and the recipe, but reduce the grant in whoami.
+      auth.who = {
+        ...auth.who!,
+        server: [],
+        datasets: { wiki: 'write' },
+        restricted: { wiki: { graphs: true } },
+      };
+      server.tasks = [sourceTask({ id: String(count), dataset: 'wiki', state: 'failed' })];
+      await settle(server);
+      await taskFeed.refresh();
+      await settle(server);
+      button('Retry').click();
+      await settle(server);
+      expect(server.writes.slice(count)).toEqual(op === 'reload' ? [] : [started]);
+      if (op === 'reload') {
+        auth.who = { ...auth.who!, restricted: {} };
+        await settle(server);
+        await taskFeed.refresh();
+        await settle(server);
+        button('Retry').click();
+        await settle(server);
+        expect(server.writes.slice(count)).toEqual([started]);
+      }
     } finally {
       await close();
     }

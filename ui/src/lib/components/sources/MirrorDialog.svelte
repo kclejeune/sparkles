@@ -5,7 +5,7 @@
   import { app } from '$lib/app.svelte';
   import { graphRestricted } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
-  import { sourceCatalog } from '$lib/source-catalog.svelte';
+  import { sourceCatalog, type MirrorTarget } from '$lib/source-catalog.svelte';
   import { startSourceTask } from '$lib/source-tasks.svelte';
   import { allowsVersion, graphProblem, sourceError } from '$lib/sources';
   import { promoteVersion, type Resource } from '$lib/sources-api';
@@ -21,7 +21,7 @@
     resource: Resource;
     version?: string;
     /** An existing mirror to refresh. Its dataset and graph cannot change. */
-    target?: { dataset: string; graph: string; version: string } | null;
+    target?: MirrorTarget | null;
     onclose: () => void;
   } = $props();
 
@@ -30,7 +30,7 @@
   let chosen = $state(untrack(() => version || versions.at(-1)?.version || ''));
   const valid = $derived(versions.some((v) => v.version === chosen));
   let dataset = $state(untrack(() => target?.dataset ?? ''));
-  let stay = $state(untrack(() => app.datasetStay(dataset)));
+  let stay = $state(untrack(() => target?.stay ?? null));
   let graph = $state(untrack(() => target?.graph ?? ''));
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -64,7 +64,7 @@
         [id],
         'mirror',
         (send) => promoteVersion(id, v, to, send),
-        sourceTarget(to.dataset, 'admin'),
+        sourceTarget(to.dataset, 'mirror'),
         access.beforeSend,
       );
       if (access.stands()) onclose();

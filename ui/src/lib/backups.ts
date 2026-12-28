@@ -521,8 +521,12 @@ export const previewSchedule = (req: PreviewRequest, signal?: AbortSignal) =>
 // --- tasks -------------------------------------------------------------------------
 
 /** Asks a task to stop (`202`); `409` when it cannot be cancelled or has finished. */
-export async function cancelTask(id: string, beforeSend?: Guard): Promise<void> {
-  await request(`/$/tasks/${enc(id)}`, send('DELETE', undefined, beforeSend));
+export async function cancelTask(
+  id: string,
+  beforeSend?: Guard,
+  onUnauthorized?: () => void,
+): Promise<void> {
+  await request(`/$/tasks/${enc(id)}`, { method: 'DELETE', beforeSend, onUnauthorized });
 }
 
 /**

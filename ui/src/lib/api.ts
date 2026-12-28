@@ -1013,8 +1013,18 @@ export const deleteDataset = (ds: string) =>
   json<unknown>(`/$/datasets/${enc(ds)}`, { method: 'DELETE' });
 
 /** `GET /$/stats/{ds}`, of the state `at` selects when given. */
-export const datasetStats = (ds: string, at?: string, signal?: AbortSignal, retry?: PollRetry) =>
-  json<DatasetStats>(`/$/stats/${enc(ds)}${at ? `?at=${enc(at)}` : ''}`, { signal, retry });
+export const datasetStats = (
+  ds: string,
+  at?: string,
+  signal?: AbortSignal,
+  retry?: PollRetry,
+  onUnauthorized?: () => void,
+) =>
+  json<DatasetStats>(`/$/stats/${enc(ds)}${at ? `?at=${enc(at)}` : ''}`, {
+    signal,
+    retry,
+    onUnauthorized,
+  });
 
 export const compact = (ds: string, beforeSend?: () => void) =>
   json<Task>(`/$/compact/${enc(ds)}`, { method: 'POST', beforeSend });
@@ -2840,7 +2850,15 @@ export const branches = (
   signal?: AbortSignal,
   retry?: PollRetry,
   beforeSend?: () => void,
-) => json<BranchList>(`/$/branches/${enc(ds)}`, { signal, retry, beforeSend, cache: 'no-store' });
+  onUnauthorized?: () => void,
+) =>
+  json<BranchList>(`/$/branches/${enc(ds)}`, {
+    signal,
+    retry,
+    beforeSend,
+    onUnauthorized,
+    cache: 'no-store',
+  });
 
 /**
  * `POST /$/branches/{ds}`: a branch of `from` (default `main`) at `at` (default the head;

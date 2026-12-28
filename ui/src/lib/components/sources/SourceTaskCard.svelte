@@ -17,7 +17,7 @@
     transferPercent,
     transferText,
   } from '$lib/sources';
-  import type { SourceTask } from '$lib/sources-api';
+  import { sourceUnauthorized, type SourceTask } from '$lib/sources-api';
   import { cancelTask } from '$lib/backups';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
 
@@ -96,7 +96,8 @@
       <button
         class="btn sm"
         disabled={busy || auth.caller === null}
-        onclick={() => act((check) => cancelTask(task.id, check))}>Cancel</button
+        onclick={() => act((check) => cancelTask(task.id, check, sourceUnauthorized()))}
+        >Cancel</button
       >
     {:else if retry && !active}
       <button

@@ -20,7 +20,13 @@
     sourceError,
     type LoadInput,
   } from '$lib/sources';
-  import { loadRecipe, planLoad, type SourceLoadPlan, type SourceRecipe } from '$lib/sources-api';
+  import {
+    loadRecipe,
+    planLoad,
+    sourceUnauthorized,
+    type SourceLoadPlan,
+    type SourceRecipe,
+  } from '$lib/sources-api';
   import Modal from '$components/Modal.svelte';
 
   let {
@@ -61,6 +67,7 @@
     dataset: string;
     create: boolean;
     stay: number | null;
+    datasetId?: string;
   };
   type Review = {
     request: Request;
@@ -108,6 +115,7 @@
       dataset: create ? name : target,
       create,
       stay: create ? null : app.datasetStay(target),
+      datasetId: create ? undefined : app.datasets.find((d) => d.name === target)?.id,
     };
     const access = lease(() => allowed(request));
     if (!access) {
@@ -122,10 +130,28 @@
         review = { request, plan, replaced: [] };
       } else {
         // the head first: a write in between then fails the condition instead of being lost
-        const branches = await api.branches(request.dataset);
+        const onUnauthorized = sourceUnauthorized();
+        const branches = await api.branches(
+          request.dataset,
+          undefined,
+          undefined,
+          access.beforeSend,
+          onUnauthorized,
+        );
         if (!access.stands()) return;
+        if (request.datasetId !== undefined && request.datasetId !== branches.datasetId) {
+          target = '';
+          error = 'The dataset changed. Select it again and review the load.';
+          return;
+        }
         const main = branches.branches.find((b) => b.name === 'main');
-        const stats = await api.datasetStats(request.dataset);
+        const stats = await api.datasetStats(
+          request.dataset,
+          undefined,
+          undefined,
+          undefined,
+          onUnauthorized,
+        );
         if (!access.stands()) return;
         const graphs = new Set(plan.files.map((f) => f.graph));
         const replaced = stats.graphs.flatMap((g) =>
@@ -172,6 +198,7 @@
           'persistent',
           {},
           {
+            onUnauthorized: sourceUnauthorized(),
             beforeSend: () => {
               access.beforeSend();
               if (!review || !allowed(request)) throw new Error('The load must be reviewed again.');
@@ -199,7 +226,7 @@
         resources,
         'load',
         (send) => loadRecipe(ds, recipe, ifMatch, send),
-        sourceTarget(ds, 'write'),
+        sourceTarget(ds, 'load'),
         access.beforeSend,
       );
       if (access.stands()) onclose();

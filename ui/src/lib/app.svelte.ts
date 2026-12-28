@@ -42,6 +42,12 @@ class AppState {
     return this.#stays.get(name)?.stay ?? null;
   }
 
+  /** Capture the list before a request that only names its datasets in the answer. */
+  datasetStaySnapshot() {
+    const stays = this.#stays;
+    return (name: string) => stays.get(name)?.stay ?? null;
+  }
+
   datasetsError = $state<string | null>(null);
   libraryVersion = $state(0);
   datasetsLoaded = $state(false);

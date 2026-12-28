@@ -18,14 +18,15 @@ export function sourceLeases() {
 }
 
 /** A retry may outlive the dialog, but must still target the same dataset. */
-export function sourceTarget(ds: string, need: 'write' | 'admin') {
+export function sourceTarget(ds: string, operation: 'load' | 'reload' | 'mirror') {
+  const need = operation === 'mirror' ? 'admin' : 'write';
   const stay = app.datasetStay(ds);
   return () => () => {
     if (
       stay === null ||
       stay !== app.datasetStay(ds) ||
       auth.holder(ds, need) === null ||
-      (need === 'admin' && graphRestricted(auth.who, ds))
+      (operation !== 'load' && graphRestricted(auth.who, ds))
     )
       throw new Error('Your access to the dataset changed, so nothing was sent.');
   };

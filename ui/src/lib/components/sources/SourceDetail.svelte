@@ -7,7 +7,8 @@
   import { goto } from '$app/navigation';
   import { fmtBytes, fmtInt, fmtRelative, fmtTime } from '$lib/format';
   import { routes } from '$lib/routes';
-  import { sourceCatalog } from '$lib/source-catalog.svelte';
+  import { app } from '$lib/app.svelte';
+  import { sourceCatalog, type MirrorTarget } from '$lib/source-catalog.svelte';
   import { startSourceTask, taskConcerns } from '$lib/source-tasks.svelte';
   import {
     allows,
@@ -38,7 +39,23 @@
   const read = $derived(sourceCatalog.usage(id));
   const usage = $derived(read.data);
   const figures = $derived(usage ? storageFigures([usage]) : null);
-  const mirrors = $derived((usage?.bindings ?? []).filter((b) => b.mirror));
+  const mirrors = $derived(usage?.mirrors ?? []);
+  function currentMirror(m: MirrorTarget) {
+    void app.datasets;
+    return m.stay !== null && m.stay === app.datasetStay(m.dataset);
+  }
+  $effect(() => {
+    void app.datasets;
+    if (
+      !read.loading &&
+      !read.error &&
+      mirrors.some((m) => {
+        const stay = app.datasetStay(m.dataset);
+        return stay !== null && stay !== m.stay;
+      })
+    )
+      sourceCatalog.readUsage([id], true);
+  });
   const versions = $derived(resource.versions.toReversed());
   const now = $derived(currentVersion(resource));
 
@@ -57,7 +74,7 @@
     | {
         is: 'mirror';
         version?: string;
-        target?: { dataset: string; graph: string; version: string };
+        target?: MirrorTarget;
       }
     | { is: 'remove'; removal: Removal };
   let dialog = $state.raw<Dialog | null>(null);
@@ -408,15 +425,13 @@
                   >
                   <td class="actions">
                     <div class="cell-actions">
-                      {#if mayMirror}
+                      {#if mayMirror && currentMirror(m)}
                         <button
                           class="btn sm"
                           aria-label="Promote a version to {m.dataset}"
-                          onclick={() =>
-                            (dialog = {
-                              is: 'mirror',
-                              target: { dataset: m.dataset, graph: m.graph, version: m.version },
-                            })}>Promote…</button
+                          onclick={() => {
+                            if (currentMirror(m)) dialog = { is: 'mirror', target: m };
+                          }}>Promote…</button
                         >
                       {/if}
                     </div>
