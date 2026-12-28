@@ -198,6 +198,18 @@
 
   class PreviewDriftError extends Error {}
 
+  function assertFreshDatasetHead(ds: string, head: unknown) {
+    if (head === 0) return;
+    if (typeof head === 'number' && Number.isSafeInteger(head) && head > 0) {
+      throw new PreviewDriftError(
+        `Dataset ${ds} was modified concurrently after creation (head is already revision ${head}), so nothing was loaded.`,
+      );
+    }
+    throw new PreviewDriftError(
+      `Could not verify the initial revision of newly created dataset ${ds}, so nothing was loaded.`,
+    );
+  }
+
   type FileParityItem = {
     source?: { resource: string; version: string };
     graph?: string;
@@ -636,14 +648,15 @@
         if (!viewAccess.stands()) return;
         const listed = app.datasets.find((d) => d.name === ds);
         const createdStay = app.datasetStay(ds);
-        if (!listed || createdStay === null || (made.id && made.id !== listed.id)) {
+        const createdId = typeof made.id === 'string' && made.id.length > 0 ? made.id : null;
+        if (!listed || createdStay === null || !createdId || listed.id !== createdId) {
           creatingDatasetNow = false;
           throw new PreviewDriftError(
             `The identity of the newly created dataset ${ds} could not be confirmed.`,
           );
         }
         targetStay = createdStay;
-        targetDatasetId = listed.id ?? made.id;
+        targetDatasetId = createdId;
         datasetCreatedByRun = true;
         creatingDatasetNow = false;
         if (!catalogStillValid()) {
@@ -651,19 +664,16 @@
             `Your access or catalog state for ${plan.resourceId} changed, so nothing was loaded.`,
           );
         }
-        if (
-          typeof made.id === 'string' &&
-          made.id.length > 0 &&
-          typeof made.head === 'number' &&
-          Number.isSafeInteger(made.head) &&
-          made.head >= 0
-        ) {
+        if (made.head !== undefined) {
+          assertFreshDatasetHead(ds, made.head);
+          if (listed.head !== undefined) assertFreshDatasetHead(ds, listed.head);
           loadIfMatch = revisionTag({
-            datasetId: made.id,
-            branchId: made.id,
-            commit: made.head,
+            datasetId: createdId,
+            branchId: createdId,
+            commit: 0,
           });
         } else {
+          if (listed.head !== undefined) assertFreshDatasetHead(ds, listed.head);
           const branches = await api.branches(
             ds,
             undefined,
@@ -672,24 +682,27 @@
             sourceUnauthorized(),
           );
           if (!viewAccess.stands()) return;
-          if (targetDatasetId !== undefined && targetDatasetId !== branches.datasetId) {
+          if (branches.datasetId !== createdId) {
             throw new PreviewDriftError(
               `The identity of the newly created dataset ${ds} changed before loading, so nothing was loaded.`,
             );
           }
-          if (targetDatasetId === undefined && branches.datasetId) {
-            targetDatasetId = branches.datasetId;
-          }
-          const main = branches.branches.find((b) => b.name === 'main');
-          if (!main) {
+          const mains = branches.branches.filter((b) => b.name === 'main');
+          const main = mains.length === 1 ? mains[0] : undefined;
+          if (
+            !main ||
+            main.id !== createdId ||
+            (main.broken !== undefined && main.broken !== false)
+          ) {
             throw new PreviewDriftError(
               `Could not determine the initial revision of newly created dataset ${ds}, so nothing was loaded.`,
             );
           }
+          assertFreshDatasetHead(ds, main.head);
           loadIfMatch = revisionTag({
-            datasetId: branches.datasetId,
+            datasetId: createdId,
             branchId: main.id,
-            commit: main.head,
+            commit: 0,
           });
         }
       }

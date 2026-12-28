@@ -112,6 +112,7 @@ class CatalogBrowserServer extends SimServer {
   writes: Request[] = [];
   writeHeaders: Headers[] = [];
   resourceReads: string[] = [];
+  branchQueries: string[] = [];
   private currentHeaders = new Headers();
 
   constructor() {
@@ -206,6 +207,7 @@ class CatalogBrowserServer extends SimServer {
       }
       if (path.endsWith('/branches')) {
         const ds = path.split('/')[4];
+        this.branchQueries.push(ds);
         const dsId = this.datasetIds[ds] ?? app.datasets.find((d) => d.name === ds)?.id ?? ds;
         const head = this.datasetHeads[ds] ?? 7;
         return reply({ datasetId: dsId, branches: [{ name: 'main', id: dsId, head }] });
@@ -1988,6 +1990,104 @@ test('harvest install matches server rdfFormat when mediaType is application/oct
     expect(server.writes.map((w) => `${w.method} ${w.path}`)).toContain(
       'POST /api/v1/datasets/wiki/catalog/load',
     );
+  } finally {
+    await close();
+  }
+});
+
+test('install into a newly created dataset rejects an already-advanced head on both creation-response and branches-fallback paths before first dispatch', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries');
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    const queryInput = form.querySelector<HTMLInputElement>('input[type="search"]')!;
+
+    // 1) Creation-response path: createDataset returns { id, head: 1 } (already modified after publication)
+    server.omitCreatedDatasetHead = false;
+    server.datasetHeads['raced-create-ds'] = 1;
+    type(queryInput, 'obo-ont-01');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    let dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    [...dlg.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][0].click();
+    flushSync();
+    const firstNameInput = [...dlg.querySelectorAll<HTMLLabelElement>('label')]
+      .find((l) => l.textContent?.includes('New dataset name'))
+      ?.querySelector<HTMLInputElement>('input');
+    type(firstNameInput, 'raced-create-ds');
+    flushSync();
+
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+
+    const plansBeforeFirst = server.planCalls;
+    button('Create & install', dlg).click();
+    await settle(server);
+
+    // Dataset was created, but branches/planLoad/loadRecipe were NOT dispatched; partial success reported & fresh preview required
+    expect(document.querySelector('dialog[open]')).toBe(dlg);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).toBeNull();
+    expect(server.writes.map((w) => `${w.method} ${w.path}`)).toContain('POST /api/v1/datasets');
+    expect(server.branchQueries).not.toContain('raced-create-ds');
+    expect(server.planCalls).toBe(plansBeforeFirst);
+    expect(server.writes.map((w) => `${w.method} ${w.path}`)).not.toContain(
+      'POST /api/v1/datasets/raced-create-ds/catalog/load',
+    );
+    expect(server.tasks.some((t) => t.dataset === 'raced-create-ds')).toBe(false);
+    expect(dlg.textContent).toContain('Partially completed');
+    expect(dlg.textContent).toContain('created dataset raced-create-ds');
+    expect(dlg.textContent).toContain('modified concurrently after creation');
+    expect(dlg.textContent).toContain('revision 1');
+    expect(dlg.textContent).toContain('Run a fresh preview before retrying');
+    expect(button('Preview plan', dlg)).toBeTruthy();
+
+    button('Cancel', dlg).click();
+    flushSync();
+
+    // 2) Branches fallback path: createDataset omits head, and branches returns main.head === 1
+    server.omitCreatedDatasetHead = true;
+    server.datasetHeads['raced-branches-ds'] = 1;
+    type(queryInput, 'obo-ont-02');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    [...dlg.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][0].click();
+    flushSync();
+    const secondNameInput = [...dlg.querySelectorAll<HTMLLabelElement>('label')]
+      .find((l) => l.textContent?.includes('New dataset name'))
+      ?.querySelector<HTMLInputElement>('input');
+    type(secondNameInput, 'raced-branches-ds');
+    flushSync();
+
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+
+    const plansBeforeSecond = server.planCalls;
+    button('Create & install', dlg).click();
+    await settle(server);
+
+    // Branches fallback detected main.head === 1 and aborted before planLoad/loadRecipe
+    expect(document.querySelector('dialog[open]')).toBe(dlg);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).toBeNull();
+    expect(server.branchQueries).toContain('raced-branches-ds');
+    expect(server.planCalls).toBe(plansBeforeSecond);
+    expect(server.writes.map((w) => `${w.method} ${w.path}`)).not.toContain(
+      'POST /api/v1/datasets/raced-branches-ds/catalog/load',
+    );
+    expect(server.tasks.some((t) => t.dataset === 'raced-branches-ds')).toBe(false);
+    expect(dlg.textContent).toContain('Partially completed');
+    expect(dlg.textContent).toContain('created dataset raced-branches-ds');
+    expect(dlg.textContent).toContain('modified concurrently after creation');
+    expect(dlg.textContent).toContain('revision 1');
+    expect(dlg.textContent).toContain('Run a fresh preview before retrying');
+    expect(button('Preview plan', dlg)).toBeTruthy();
   } finally {
     await close();
   }
