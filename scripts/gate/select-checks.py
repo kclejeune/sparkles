@@ -244,6 +244,9 @@ WORKFLOW_UNMAPPED = {
     "advisories.yml",
     # Runs on a daily schedule and manual dispatch rather than push/PR CI.
     "windows-storage.yml",
+    # Builds Tauri v2 desktop bundles on version tags, desktop PRs and manual dispatch;
+    # the batch gate has no desktop check group.
+    "desktop.yml",
 }
 
 

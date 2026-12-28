@@ -37,15 +37,16 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXCEPTIONS = ".github/advisory-exceptions.toml"
 OUT = ".artifacts/advisories"
 
-# The lockfiles of what a release ships: the server and CLI, and the three bindings.
+# The lockfiles of what a release ships: the server and CLI, the three bindings, and the desktop app.
 CARGO = [
     "Cargo.lock",
     "crates/sparkles-ffi/Cargo.lock",
     "crates/sparkles-py/Cargo.lock",
     "crates/sparkles-node/Cargo.lock",
+    "desktop/src-tauri/Cargo.lock",
 ]
-# The web UI that the server embeds, and the npm packages.
-NPM = ["ui/pnpm-lock.yaml", "js/pnpm-lock.yaml"]
+# The web UI that the server embeds, the npm packages, and the desktop app.
+NPM = ["ui/pnpm-lock.yaml", "js/pnpm-lock.yaml", "desktop/pnpm-lock.yaml"]
 # The packages whose code the UI build puts in the bundle, which include development
 # dependencies such as Svelte. The build writes the file, and CI compares it with the bundle.
 BUNDLED = {"ui/pnpm-lock.yaml": "THIRD_PARTY_LICENSES-UI.md"}
