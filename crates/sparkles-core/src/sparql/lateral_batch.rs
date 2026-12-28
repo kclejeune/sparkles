@@ -26,15 +26,16 @@
 //!
 //! All key tables, grouping maps, per-key top-K heaps (including `SortKey` payloads),
 //! and output growth are charged against the query memory pool (`Ctx::charge` /
-//! `Ctx::check_output`).
+//! `Materialized::reserve_rows`).
 
 use super::ctx::{Charge, Ctx};
 use super::cursor::collect_plan;
 use super::expr::{ExistsSpec, Expr, Row, Val, ebv, eval, eval_charged};
-use super::lateral::LateralSpec;
+use super::lateral::{LateralSpec, reserve_output};
 use super::plan::{ActiveGraph, Node, Planner};
-use super::sortkey::{Entry, Screen, SortKey, TopK, cmp_keys, sort_positions};
+use super::sortkey::{Entry, Screen, SortKey, TopK, cmp_keys};
 use super::table::{Materialized, Table, VarId};
+use crate::algo::memory::bytes;
 use crate::error::{BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -61,6 +62,8 @@ pub(super) struct LateralRunStats {
 
 #[cfg(test)]
 thread_local! {
+    static FINALIZE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
     static FORCE_STREAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INNER_BATCH_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
@@ -233,16 +236,31 @@ fn expr_mentions_any_var(ctx: &Ctx, e: &Expression, target: &FxHashSet<VarId>) -
     found
 }
 
+fn mentions_key_checked(ctx: &Ctx, gp: &GraphPattern, target: &FxHashSet<VarId>) -> Result<bool> {
+    let mut found = false;
+    let mut visited = 0usize;
+    super::plan::try_visit_pattern_vars(gp, &mut |name| {
+        if visited.is_multiple_of(256) {
+            ctx.check()?;
+        }
+        visited += 1;
+        found |= ctx.find_var(name).is_some_and(|id| target.contains(&id));
+        Ok::<_, Error>(())
+    })?;
+    Ok(found)
+}
+
 fn pattern_mentions_any_var(ctx: &Ctx, gp: &GraphPattern, target: &FxHashSet<VarId>) -> bool {
-    let mut names = Vec::new();
-    super::plan::collect_pattern_vars(gp, &mut names);
-    names.iter().any(|n| target.contains(&ctx.var(n)))
+    // Shape checks may conservatively decline on cancellation. Execution
+    // checks the same context before it consumes a group.
+    mentions_key_checked(ctx, gp, target).unwrap_or(true)
 }
 
 fn pattern_mentions_name(gp: &GraphPattern, needle: &str) -> bool {
-    let mut names = Vec::new();
-    super::plan::collect_pattern_vars(gp, &mut names);
-    names.iter().any(|n| n == needle)
+    super::plan::try_visit_pattern_vars(gp, &mut |name| {
+        if name == needle { Err(()) } else { Ok(()) }
+    })
+    .is_err()
 }
 
 /// Checks whether `inner` of `GRAPH ?gv { inner }` qualifies for Sparkles's single-plan
@@ -758,7 +776,16 @@ impl KeyMap {
 /// batch. A selective filter may hide a large join just below it.
 fn stream_inner(ctx: &Ctx, node: &Node) -> Option<Arc<Ctx>> {
     fn large(node: &Node, rows: f64) -> bool {
-        node.est > rows || node.children.iter().any(|c| large(c, rows))
+        if node.est > rows {
+            return true;
+        }
+        // A selective equijoin can read a large index without returning a
+        // large batch. Keep looking below filters and Cartesian products.
+        let lookup = matches!(&node.kind, super::plan::Kind::Join { keys, .. } if !keys.is_empty());
+        node.children.iter().any(|c| {
+            !(lookup && c.est <= 2.0 * rows && matches!(c.kind, super::plan::Kind::Scan(_)))
+                && large(c, rows)
+        })
     }
     #[cfg(test)]
     if FORCE_STREAM.get() {
@@ -893,8 +920,8 @@ fn eval_sort_key<'a>(
 
 #[inline]
 fn topk_entry_bytes(keys: &[SortKey]) -> u64 {
-    // Cover Vec growth (including a live old buffer) and the temporary
-    // entries and positions used when the heap is drained in rank order.
+    // Cover Vec growth (including a live old buffer) and the positions
+    // copied from the in-place heap while its entries are still live.
     let fixed = (4 * size_of::<Entry<usize>>() as u64)
         .saturating_add((keys.len() as u64).saturating_mul(std::mem::size_of::<SortKey>() as u64));
     let payload: u64 = keys.iter().map(SortKey::payload_bytes).sum();
@@ -1097,6 +1124,15 @@ impl Chunk<'_> {
                 else {
                     continue;
                 };
+                // Most rows after a small integer window has filled lose
+                // on the first key. Compare inline IDs before decoding.
+                if let OrderSource::Var(Some(column)) = &sources[0]
+                    && column[row_idx].tag() == Tag::Int
+                    && heaps[local_g].rejects_integer(column[row_idx].as_i64())
+                {
+                    heaps[local_g].skip();
+                    continue;
+                }
                 let (first, mut first_credit) =
                     eval_sort_key(ctx, &sources[0], r, row_idx, var_map)?;
                 if heaps[local_g].screen(&first) == Screen::Reject {
@@ -1158,17 +1194,31 @@ impl Chunk<'_> {
         let mut per_group = Vec::with_capacity(self.groups);
         for heap in heaps {
             ctx.check()?;
-            let sorted = heap.into_sorted_with_ctx(ctx)?;
-            let kept: Vec<usize> = sorted
-                .into_iter()
-                .skip(window.start)
-                .map(|e| e.payload)
-                .collect();
+            let sorted = heap.into_sorted_in_place(|| check_finalize(ctx))?;
+            let mut kept = Vec::with_capacity(sorted.len().saturating_sub(window.start));
+            for (i, entry) in sorted.into_iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                if i >= window.start {
+                    kept.push(entry.payload);
+                }
+            }
             per_group.push(kept);
         }
         heap_charge.resize(per_group_index_bytes(&per_group))?;
         Ok((per_group, heap_charge))
     }
+}
+
+fn check_finalize(ctx: &Ctx) -> Result<()> {
+    #[cfg(test)]
+    FINALIZE_HOOK.with_borrow_mut(|hook| {
+        if let Some(f) = hook {
+            f();
+        }
+    });
+    ctx.check()
 }
 
 fn check_batch(ctx: &Ctx) -> Result<()> {
@@ -1238,6 +1288,10 @@ fn group_inner_rows<'a>(
 
     // Unbounded ORDER BY (with optional OFFSET, no LIMIT): sort each group's rows.
     if let Some(keys) = order_keys {
+        let _layout =
+            ctx.charge(
+                bytes::<bool>(keys.len())?.saturating_add(bytes::<OrderSource<'_>>(keys.len())?),
+            )?;
         let asc: Vec<bool> = keys.iter().map(|(_, a)| *a).collect();
         let sources: Vec<OrderSource<'_>> = keys
             .iter()
@@ -1246,50 +1300,67 @@ fn group_inner_rows<'a>(
                 other => OrderSource::Expr(other),
             })
             .collect();
-        let var_map = if sources.iter().any(|s| matches!(s, OrderSource::Expr(_))) {
-            r.var_map(ctx.nvars())
-        } else {
-            Vec::new()
-        };
+        let map = sources
+            .iter()
+            .any(|s| matches!(s, OrderSource::Expr(_)))
+            .then(|| r.charged_var_map(ctx))
+            .transpose()?;
+        let var_map = map.as_ref().map_or(&[][..], |(_, m)| m.as_slice());
         for bucket in &mut per_group {
             ctx.check()?;
             if bucket.len() > 1 {
-                let sort_charge = ctx.charge(
-                    (bucket.len() as u64)
-                        .saturating_mul(
-                            (sources.len() as u64)
-                                .saturating_mul(std::mem::size_of::<SortKey>() as u64)
-                                .saturating_add(32),
-                        )
-                        .saturating_add(128),
-                )?;
-                let mut key_rows: Vec<Vec<SortKey>> = Vec::with_capacity(bucket.len());
-                let mut payload_bytes = 0u64;
-                for &row_idx in bucket.iter() {
+                let cells = bucket
+                    .len()
+                    .checked_mul(keys.len())
+                    .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+                let sort_charge =
+                    ctx.charge(bytes::<Entry<usize>>(bucket.len())?.saturating_add(bytes::<
+                        SortKey,
+                    >(
+                        cells
+                    )?))?;
+                let mut entries = Vec::with_capacity(bucket.len());
+                for (seq, &row) in bucket.iter().enumerate() {
+                    if seq.is_multiple_of(256) {
+                        ctx.check()?;
+                    }
                     let mut row_keys = Vec::with_capacity(sources.len());
                     for src in &sources {
-                        let (sk, _credit) = eval_sort_key(ctx, src, r, row_idx, &var_map)?;
-                        payload_bytes = payload_bytes.saturating_add(sk.payload_bytes());
+                        let (sk, credit) = eval_sort_key(ctx, src, r, row, var_map)?;
+                        sort_charge.add(sk.payload_bytes())?;
                         row_keys.push(sk);
+                        drop(credit);
                     }
-                    key_rows.push(row_keys);
+                    entries.push(Entry {
+                        keys: row_keys,
+                        seq: seq as u64,
+                        payload: row,
+                    });
                 }
-                if payload_bytes > 0 {
-                    sort_charge.add(payload_bytes)?;
+                let mut steps = 0usize;
+                sparkles_budget::sort_checked_by(
+                    &mut entries,
+                    || {
+                        steps += 1;
+                        if steps.is_multiple_of(1024) {
+                            check_finalize(ctx)?;
+                        }
+                        Ok::<_, Error>(())
+                    },
+                    |a, b| Ok(cmp_keys(&a.keys, &b.keys, &asc).then(a.seq.cmp(&b.seq))),
+                )?;
+                for (i, entry) in entries.into_iter().enumerate() {
+                    if i.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    bucket[i] = entry.payload;
                 }
-                let order = sort_positions(key_rows.len(), |a, b| {
-                    cmp_keys(&key_rows[a], &key_rows[b], &asc)
-                });
-                let sorted_rows: Vec<usize> = order.into_iter().map(|p| bucket[p]).collect();
-                *bucket = sorted_rows;
-                drop(key_rows);
-                drop(sort_charge);
             }
-            apply_slice_in_place(bucket, offset, limit);
+            apply_slice_in_place(ctx, bucket, offset, limit)?;
         }
     } else if offset > 0 || limit.is_some() {
         for bucket in &mut per_group {
-            apply_slice_in_place(bucket, offset, limit);
+            apply_slice_in_place(ctx, bucket, offset, limit)?;
         }
     }
     let live_bytes = per_group_index_bytes(&per_group);
@@ -1297,11 +1368,22 @@ fn group_inner_rows<'a>(
     Ok((per_group, list_charge))
 }
 
-fn apply_slice_in_place(bucket: &mut Vec<usize>, offset: usize, limit: Option<usize>) {
+fn apply_slice_in_place(
+    ctx: &Ctx,
+    bucket: &mut Vec<usize>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<()> {
     let start = offset.min(bucket.len());
     let end = limit.map_or(bucket.len(), |l| start.saturating_add(l).min(bucket.len()));
-    bucket.copy_within(start..end, 0);
+    if start > 0 {
+        for from in (start..end).step_by(1024) {
+            ctx.check()?;
+            bucket.copy_within(from..(from + 1024).min(end), from - start);
+        }
+    }
     bucket.truncate(end - start);
+    Ok(())
 }
 
 // -------------------------------------------------------- Batched LATERAL kernel ------
@@ -1356,7 +1438,23 @@ pub(super) fn stream_outer(ctx: &Ctx, node: &Node) -> Result<bool> {
         return Ok(false);
     }
     let expr = match &node.kind {
-        Kind::Lateral(spec) => return Ok(analyze_lateral(ctx, spec).is_some()),
+        Kind::Lateral(spec) => {
+            let Some(shape) = analyze_lateral(ctx, spec) else {
+                return Ok(false);
+            };
+            // A small scan feeding a direct lookup benefits from grouping
+            // repeated keys once. Bound the exception by both the size of
+            // the scan and the room left for the join and its output.
+            if matches!(outer.kind, Kind::Scan(_))
+                && matches!(shape.body, GraphPattern::Bgp { patterns } if patterns.len() == 1)
+                && outer.est <= (2 * DEFAULT_LATERAL_CHUNK_KEYS) as f64
+                && super::ctx::table_bytes(outer.est.ceil() as usize, outer.vars.len())
+                    <= ctx.memory_room() / 8
+            {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
         Kind::Filter(exprs) if exprs.len() == 1 => &exprs[0],
         Kind::Extend(_, expr) => expr,
         _ => return Ok(false),
@@ -1375,20 +1473,197 @@ pub(super) fn stream_outer(ctx: &Ctx, node: &Node) -> Result<bool> {
     super::exists::always_risky(ctx, spec, &outer.certain)
 }
 
+pub(super) struct Group {
+    pub(super) key: Box<[Id]>,
+    pub(super) rows: Vec<usize>,
+}
+
+struct Bucket {
+    mask: u64,
+    special: bool,
+    groups: Vec<usize>,
+}
+
+impl Bucket {
+    fn batchable(&self, minimum: usize) -> bool {
+        !self.special && self.mask != 0 && self.groups.len() >= minimum
+    }
+}
+
+pub(super) struct Groups<'a> {
+    pub(super) entries: Vec<Group>,
+    buckets: Vec<Bucket>,
+    _storage: Charge<'a>,
+}
+
+/// The allocation being replaced stays in the account through try_reserve_exact.
+/// Singleton row lists are common, so start with just one slot.
+fn push_paid<T>(ctx: &Ctx, held: &Charge<'_>, list: &mut Vec<T>, value: T) -> Result<()> {
+    if list.len() == list.capacity() {
+        let old = list.capacity();
+        let next = old
+            .checked_mul(2)
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?
+            .max(1);
+        held.add(bytes::<T>(next)?)?;
+        list.try_reserve_exact(next - old)
+            .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+        held.resize(held.bytes() - bytes::<T>(old)?)?;
+    }
+    list.push(value);
+    Ok(())
+}
+
+/// Per-key substitution needs only first-seen order, with no mask index.
+/// Its correlation key can exceed the 64-bit mask used by the batch kernels.
+pub(super) fn substitution_groups<'a>(
+    ctx: &'a Ctx,
+    t: &Table,
+    vars: &[VarId],
+) -> Result<Groups<'a>> {
+    group_outer(ctx, t, vars, Some(&[]))
+}
+
+fn mask_bytes(mask: u64) -> Result<u64> {
+    let width = mask.count_ones() as usize;
+    let mut layout = super::checked_layout::Layout::unchecked(false);
+    layout.slots::<usize>(width)?;
+    layout.slots::<VarId>(width)?;
+    // The detached empty input table has its own copy of the variables.
+    layout.slots::<Table>(1)?;
+    layout.add(2 * size_of::<usize>())?;
+    layout.slots::<VarId>(width)?;
+    layout.slots::<Vec<Id>>(width)?;
+    Ok(layout.bytes())
+}
+
+/// Store each key once. Both hash indexes point into first-seen order vectors
+/// and release their own backing as soon as grouping finishes.
+fn group_outer<'a>(
+    ctx: &'a Ctx,
+    t: &Table,
+    vars: &[VarId],
+    active: Option<&[(VarId, usize)]>,
+) -> Result<Groups<'a>> {
+    use super::charged::{Charged, IdBuildHasher};
+    use hashbrown::HashTable;
+    use std::hash::BuildHasher;
+
+    let _cols =
+        ctx.charge(bytes::<Option<usize>>(vars.len())?.saturating_add(bytes::<Id>(vars.len())?))?;
+    let cols: Vec<_> = vars.iter().map(|&v| t.col_of(v)).collect();
+    let storage = ctx.charge(0)?;
+    // Every new group owns exactly one key and one initial row slot.
+    // Admit those small allocations together, falling back to the exact
+    // request when there is no room for speculative headroom.
+    let singleton = bytes::<Id>(vars.len())?.saturating_add(bytes::<usize>(1)?);
+    let mut prepaid = 0usize;
+    let mut entries: Vec<Group> = Vec::new();
+    let mut buckets: Vec<Bucket> = Vec::new();
+    let mut by_key = Charged::<HashTable<usize>, _>::empty(ctx.charge(0)?)?;
+    let mut by_mask = Charged::<HashTable<usize>, _>::empty(ctx.charge(0)?)?;
+    let hash = IdBuildHasher::default();
+    let mut scratch = vec![Id::UNDEF; vars.len()];
+    let key = scratch.as_mut_slice();
+    for row in 0..t.len() {
+        if row.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        for (value, col) in key.iter_mut().zip(&cols) {
+            *value = col.map_or(Id::UNDEF, |c| t.cols[c][row]);
+        }
+        let h = hash.hash_one(&*key);
+        if let Some(&gid) = by_key.find(h, |&g| entries[g].key.as_ref() == key) {
+            push_paid(ctx, &storage, &mut entries[gid].rows, row)?;
+            continue;
+        }
+        let mut mask = 0u64;
+        let mut special = false;
+        for bit in 0..active.map_or(key.len(), <[_]>::len) {
+            let id = key[active.map_or(bit, |keys| keys[bit].1)];
+            if !id.is_undef() {
+                mask |= 1 << bit;
+                special |= id.tag() == Tag::Special;
+            }
+        }
+        let gid = entries.len();
+        if prepaid == 0 {
+            let n = (t.len() - row).min((gid + 1).min(256));
+            let extra = singleton.saturating_mul(n as u64);
+            if n > 1
+                && extra <= ctx.memory_room() / 64
+                && storage.try_resize_optional(storage.bytes().saturating_add(extra))
+            {
+                prepaid = n - 1;
+            } else {
+                storage.add(singleton)?;
+            }
+        } else {
+            prepaid -= 1;
+        }
+        let rows = vec![row];
+        push_paid(
+            ctx,
+            &storage,
+            &mut entries,
+            Group {
+                key: Box::from(&*key),
+                rows,
+            },
+        )?;
+        let rehash = |&g: &usize| hash.hash_one(&entries[g].key);
+        by_key.reserve(1, rehash)?;
+        by_key.insert_reserved(h, gid, rehash);
+
+        if matches!(active, Some([])) {
+            continue;
+        }
+        let tag = (mask, special);
+        let h = hash.hash_one(tag);
+        let index = match by_mask.find(h, |&i| (buckets[i].mask, buckets[i].special) == tag) {
+            Some(&i) => i,
+            None => {
+                let i = buckets.len();
+                push_paid(
+                    ctx,
+                    &storage,
+                    &mut buckets,
+                    Bucket {
+                        mask,
+                        special,
+                        groups: Vec::new(),
+                    },
+                )?;
+                let rehash = |&i: &usize| hash.hash_one((buckets[i].mask, buckets[i].special));
+                by_mask.reserve(1, rehash)?;
+                by_mask.insert_reserved(h, i, rehash);
+                i
+            }
+        };
+        push_paid(ctx, &storage, &mut buckets[index].groups, gid)?;
+    }
+    storage.resize(storage.bytes() - singleton * prepaid as u64)?;
+    Ok(Groups {
+        entries,
+        buckets,
+        _storage: storage,
+    })
+}
+
 /// Attempt batched execution for a `LateralSpec`.
 ///
 /// Returns `Ok(Some((table, stats)))` when handled by the batched kernel, or `Ok(None)`
 /// to fall back cleanly to [`super::lateral::run`]'s per-key path.
-pub(super) fn run_lateral(
-    ctx: &Ctx,
+pub(super) fn run_lateral<'a>(
+    ctx: &'a Ctx,
     spec: &LateralSpec,
     l: &Table,
     vars: &[VarId],
     mut cache: Option<&mut Option<Box<Template>>>,
-) -> Result<Option<(Table, LateralRunStats)>> {
+) -> Result<Option<(Materialized<'a>, LateralRunStats)>> {
     if l.is_empty() {
         return Ok(Some((
-            Table::new(vars.to_vec()),
+            Materialized::empty_fast(ctx, vars, &[])?,
             LateralRunStats {
                 groups: 0,
                 solutions: 0,
@@ -1401,83 +1676,31 @@ pub(super) fn run_lateral(
         return Ok(None);
     };
 
-    let key_cols: Vec<Option<usize>> = spec.keys.iter().map(|k| l.col_of(*k)).collect();
-    let key_width = spec.keys.len();
-
-    // Group left rows by `spec.keys`, charging the group index to `QueryPool`.
-    let est_group_base = (l.len() as u64)
-        .saturating_mul(std::mem::size_of::<usize>() as u64)
-        .saturating_add(256);
-    let group_charge = ctx.charge(est_group_base)?;
-    let mut charged_group_bytes = est_group_base;
-
-    struct GroupEntry {
-        full_key: Vec<Id>,
-        rows: Vec<usize>,
-        active_mask: u64,
-        has_special: bool,
-    }
-
-    let mut group_map: FxHashMap<Vec<Id>, usize> = FxHashMap::default();
-    let mut groups: Vec<GroupEntry> = Vec::new();
-    let per_new_group_bytes = (key_width as u64)
-        .saturating_mul(16)
-        .saturating_add(std::mem::size_of::<GroupEntry>() as u64)
-        .saturating_add(64);
-
-    for row_idx in 0..l.len() {
-        if row_idx.is_multiple_of(4096) {
-            ctx.check()?;
-        }
-        let key: Vec<Id> = key_cols
-            .iter()
-            .map(|c| c.map_or(Id::UNDEF, |c| l.cols[c][row_idx]))
-            .collect();
-        if let Some(&gid) = group_map.get(&key) {
-            groups[gid].rows.push(row_idx);
-        } else {
-            let next = charged_group_bytes.saturating_add(per_new_group_bytes);
-            if next > group_charge.bytes() {
-                group_charge.resize(next.saturating_add((next / 4).min(64 << 10)))?;
-            }
-            charged_group_bytes = next;
-
-            let mut active_mask = 0u64;
-            let mut has_special = false;
-            for (bit, &(_, spec_idx)) in shape.active_keys.iter().enumerate() {
-                let id = key[spec_idx];
-                if !id.is_undef() {
-                    if id.tag() == Tag::Special {
-                        has_special = true;
-                    }
-                    active_mask |= 1u64 << bit;
-                }
-            }
-            let gid = groups.len();
-            group_map.insert(key.clone(), gid);
-            groups.push(GroupEntry {
-                full_key: key,
-                rows: vec![row_idx],
-                active_mask,
-                has_special,
-            });
-        }
-    }
-    drop(group_map);
-
+    let grouped_outer = group_outer(ctx, l, &spec.keys, Some(&shape.active_keys))?;
+    let groups = &grouped_outer.entries;
     let total_groups = groups.len();
 
     // Exact LIMIT 0 fast path: no inner rows are produced for any group.
     if matches!(shape.slice, Some((_, Some(0)))) {
         note_lateral_batch_run();
-        let out = if shape.inner_optional {
-            ctx.check_output(l.len(), vars.len())?;
-            l.clone().project(vars)
-        } else {
-            Table::new(vars.to_vec())
-        };
-        drop(groups);
-        drop(group_charge);
+        let mut out = Materialized::empty_fast(ctx, vars, &[])?;
+        if shape.inner_optional {
+            reserve_output(ctx, &mut out, l.len())?;
+            for (dst, &var) in out.table.cols.iter_mut().zip(vars) {
+                let src = l.col_of(var);
+                for start in (0..l.len()).step_by(1024) {
+                    ctx.check()?;
+                    let end = (start + 1024).min(l.len());
+                    if let Some(c) = src {
+                        dst.extend_from_slice(&l.cols[c][start..end]);
+                    } else {
+                        dst.resize(end, Id::UNDEF);
+                    }
+                }
+            }
+            out.table.len = l.len();
+        }
+
         return Ok(Some((
             out,
             LateralRunStats {
@@ -1496,47 +1719,27 @@ pub(super) fn run_lateral(
         return Ok(None);
     }
 
-    // Bucket groups by `(active_mask, has_special)` in deterministic first-seen order.
-    let mut bucket_order: Vec<(u64, bool)> = Vec::new();
-    let mut buckets: FxHashMap<(u64, bool), Vec<usize>> = FxHashMap::default();
-    for (gid, entry) in groups.iter().enumerate() {
-        if gid.is_multiple_of(1024) {
-            ctx.check()?;
-        }
-        let tag = (entry.active_mask, entry.has_special);
-        buckets
-            .entry(tag)
-            .or_insert_with(|| {
-                bucket_order.push(tag);
-                Vec::new()
-            })
-            .push(gid);
-    }
-
-    // Only ordinary, bound keys may share a template.
-    let has_batchable = bucket_order.iter().any(|&(mask, special)| {
-        !special && mask != 0 && buckets[&(mask, special)].len() >= minimum
-    });
-    if !has_batchable {
+    if !grouped_outer.buckets.iter().any(|b| b.batchable(minimum)) {
         return Ok(None);
     }
 
     note_lateral_batch_run();
-    let mut out = Table::new(vars.to_vec());
+    let mut out = Materialized::empty_fast(ctx, vars, &[])?;
     let mut total_solutions = 0usize;
     let mut total_plans = 0usize;
 
-    for tag @ (mask, has_special) in bucket_order {
-        let bucket = &buckets[&tag];
-        let can_batch = !has_special && mask != 0 && bucket.len() >= minimum;
-        if !can_batch {
+    for b in &grouped_outer.buckets {
+        ctx.check()?;
+        let mask = b.mask;
+        let bucket = &b.groups;
+        if !b.batchable(minimum) {
             for &gid in bucket {
                 let entry = &groups[gid];
                 total_solutions += super::lateral::run_group(
                     ctx,
                     spec,
                     l,
-                    &entry.full_key,
+                    &entry.key,
                     &entry.rows,
                     vars,
                     &mut out,
@@ -1547,8 +1750,10 @@ pub(super) fn run_lateral(
         }
 
         // Extract the bound keys for this mask.
-        let mut mask_vars: Vec<VarId> = Vec::new();
-        let mut mask_spec_indices: Vec<usize> = Vec::new();
+        let _mask = ctx.charge(mask_bytes(mask)?)?;
+        let width = mask.count_ones() as usize;
+        let mut mask_vars = Vec::with_capacity(width);
+        let mut mask_spec_indices = Vec::with_capacity(width);
         for (bit, &(var_id, spec_idx)) in shape.active_keys.iter().enumerate() {
             if (mask >> bit) & 1 == 1 {
                 mask_vars.push(var_id);
@@ -1571,18 +1776,17 @@ pub(super) fn run_lateral(
             g => g.clone(),
         };
         if let Some(pv) = &shape.proj_vars {
-            let hidden: Vec<VarId> = planner
-                .scoped
-                .iter()
-                .filter(|v| !pv.contains(v))
-                .copied()
-                .collect();
-            for v in hidden {
-                planner.subst.remove(&v);
+            for v in &planner.scoped {
+                if !pv.contains(v) {
+                    planner.subst.remove(v);
+                }
             }
         }
 
         // Compile `ORDER BY` expressions once for this mask.
+        let _order = ctx.charge(bytes::<(Expr, bool)>(
+            shape.order_exprs.map_or(0, |e| e.len()),
+        )?)?;
         let compiled_order: Option<Vec<(Expr, bool)>> = match shape.order_exprs {
             Some(exprs) => {
                 let mut compiled = Vec::with_capacity(exprs.len());
@@ -1617,7 +1821,7 @@ pub(super) fn run_lateral(
                     ctx,
                     &mask_vars,
                     chunk_gids.len(),
-                    |i, c| groups[chunk_gids[i]].full_key[mask_spec_indices[c]],
+                    |i, c| groups[chunk_gids[i]].key[mask_spec_indices[c]],
                     &chunk_charge,
                 )?;
 
@@ -1684,15 +1888,21 @@ pub(super) fn run_lateral(
                     }
                     r.col_of(v)
                 };
+                chunk_charge.add(bytes::<(Option<usize>, Option<usize>)>(vars.len())?)?;
+                chunk_charge.add(bytes::<(usize, usize)>(vars.len())?)?;
                 let out_sources: Vec<(Option<usize>, Option<usize>)> = vars
                     .iter()
                     .map(|&v| (l.col_of(v), visible_right(v)))
                     .collect();
-                let shared_checks: Vec<(usize, usize)> = out_sources
-                    .iter()
-                    .filter_map(|&(lc, rc)| Some((lc?, rc?)))
-                    .collect();
+                let mut shared_checks = Vec::with_capacity(vars.len());
+                shared_checks.extend(out_sources.iter().filter_map(|&(lc, rc)| Some((lc?, rc?))));
 
+                // KeyMap already proved equality for every bound key. If
+                // those are the only shared columns, a singleton lookup
+                // matches the entire duplicate group without per-row tests.
+                let only_keys = shared_checks
+                    .iter()
+                    .all(|&(lc, _)| mask_vars.contains(&l.vars[lc]));
                 let mut pair_steps = 0usize;
                 for (local_g, &gid) in chunk_gids.iter().enumerate() {
                     if local_g.is_multiple_of(1024) {
@@ -1702,28 +1912,33 @@ pub(super) fn run_lateral(
                     let right_rows = &per_group[local_g];
                     total_solutions += right_rows.len();
 
-                    if right_rows.is_empty() {
-                        if shape.inner_optional {
-                            ctx.check_output(out.len() + left_rows.len(), vars.len())?;
-                            for (idx, &lr) in left_rows.iter().enumerate() {
-                                if idx.is_multiple_of(4096) {
-                                    ctx.check()?;
-                                }
-                                for (c, &(lc, _)) in out_sources.iter().enumerate() {
-                                    out.cols[c].push(lc.map_or(Id::UNDEF, |lc| l.cols[lc][lr]));
-                                }
-                                out.len += 1;
-                            }
-                        }
+                    if right_rows.is_empty() && !shape.inner_optional {
                         continue;
                     }
-
-                    // Upper-bound check before pushing pairs for this group.
-                    let max_added = left_rows.len().saturating_mul(right_rows.len());
-                    if max_added <= 1024 {
-                        ctx.check_output(out.len().saturating_add(max_added), vars.len())?;
+                    if only_keys
+                        && left_rows.len() > 1
+                        && let [rr] = right_rows.as_slice()
+                    {
+                        reserve_output(ctx, &mut out, left_rows.len())?;
+                        for (dst, &(lc, rc)) in out.table.cols.iter_mut().zip(&out_sources) {
+                            for rows in left_rows.chunks(1024) {
+                                ctx.check()?;
+                                if let Some(c) = lc {
+                                    let src = &l.cols[c];
+                                    dst.extend(rows.iter().map(|&row| src[row]));
+                                } else {
+                                    let value = rc.map_or(Id::UNDEF, |c| r.cols[c][*rr]);
+                                    dst.resize(dst.len() + rows.len(), value);
+                                }
+                            }
+                        }
+                        out.table.len += left_rows.len();
+                        continue;
                     }
-                    for &lr in left_rows {
+                    for (i, &lr) in left_rows.iter().enumerate() {
+                        if i.is_multiple_of(4096) {
+                            ctx.check()?;
+                        }
                         let mut matched_any = false;
                         for &rr in right_rows {
                             if pair_steps.is_multiple_of(4096) {
@@ -1746,9 +1961,7 @@ pub(super) fn run_lateral(
                             if !compatible {
                                 continue;
                             }
-                            if max_added > 1024 && out.len().is_multiple_of(1024) {
-                                ctx.check_output(out.len() + 1, vars.len())?;
-                            }
+                            reserve_output(ctx, &mut out, 1)?;
                             matched_any = true;
                             for (c, &(lc, rc)) in out_sources.iter().enumerate() {
                                 let val = match (lc, rc) {
@@ -1760,24 +1973,23 @@ pub(super) fn run_lateral(
                                     (None, Some(rc)) => r.cols[rc][rr],
                                     (None, None) => Id::UNDEF,
                                 };
-                                out.cols[c].push(val);
+                                out.table.cols[c].push(val);
                             }
-                            out.len += 1;
+                            out.table.len += 1;
                         }
                         if !matched_any && shape.inner_optional {
-                            ctx.check_output(out.len() + 1, vars.len())?;
+                            reserve_output(ctx, &mut out, 1)?;
                             for (c, &(lc, _)) in out_sources.iter().enumerate() {
-                                out.cols[c].push(lc.map_or(Id::UNDEF, |lc| l.cols[lc][lr]));
+                                out.table.cols[c].push(lc.map_or(Id::UNDEF, |lc| l.cols[lc][lr]));
                             }
-                            out.len += 1;
+                            out.table.len += 1;
                         }
-                    }
-                    if max_added > 1024 {
-                        ctx.check_output(out.len(), vars.len())?;
                     }
                 }
 
                 // Drop allocations strictly before their charges.
+                drop(shared_checks);
+                drop(out_sources);
                 drop(grouped);
                 drop(_lease_guard);
                 drop(reset_input);
@@ -1793,7 +2005,7 @@ pub(super) fn run_lateral(
                         ctx,
                         spec,
                         l,
-                        &entry.full_key,
+                        &entry.key,
                         &entry.rows,
                         vars,
                         &mut out,
@@ -1810,8 +2022,6 @@ pub(super) fn run_lateral(
         }
     }
 
-    drop(groups);
-    drop(group_charge);
     Ok(Some((
         out,
         LateralRunStats {
@@ -2033,7 +2243,11 @@ fn eval_exists_batch<'a>(
     }
 
     // Collect correlated key variables from `t` (columns not already fixed in `spec.bound`).
-    let mut batch_keys: Vec<VarId> = Vec::new();
+    let capacity = spec.vars.len().saturating_add(1).min(65);
+    let Some(_keys) = ctx.try_charge_optional(bytes::<VarId>(capacity)?) else {
+        return Ok(None);
+    };
+    let mut batch_keys = Vec::with_capacity(capacity);
     for &v in &spec.vars {
         let in_table = t.col_of(v).is_some();
         let in_bound = spec.bound.iter().any(|(bv, _)| *bv == v);
@@ -2043,6 +2257,9 @@ fn eval_exists_batch<'a>(
         }
         if in_table {
             batch_keys.push(v);
+            if batch_keys.len() > 64 {
+                return Ok(None);
+            }
         }
     }
     if let ActiveGraph::Var(gv) = spec.graph
@@ -2056,6 +2273,12 @@ fn eval_exists_batch<'a>(
         return Ok(None);
     }
 
+    let mut layout = super::checked_layout::Layout::unchecked(false);
+    layout.map::<VarId, ()>(batch_keys.len())?;
+    layout.map::<VarId, ()>(spec.bound.len())?;
+    let Some(_sets) = ctx.try_charge_optional(layout.bytes()) else {
+        return Ok(None);
+    };
     let key_set: FxHashSet<VarId> = batch_keys.iter().copied().collect();
     let bound_set: FxHashSet<VarId> = spec.bound.iter().map(|&(v, _)| v).collect();
     let ambient_is_var = matches!(spec.graph, ActiveGraph::Var(_));
@@ -2076,95 +2299,17 @@ fn eval_exists_batch<'a>(
         return Ok(None);
     }
 
-    // Group rows of `t` by `(mask, has_special, key)` under memory budget.
-    let key_cols: Vec<usize> = batch_keys
-        .iter()
-        .map(|&v| t.col_of(v).expect("key verified in table"))
-        .collect();
-    let group_charge = match ctx.charge(
-        (t.len() as u64)
-            .saturating_mul(std::mem::size_of::<usize>() as u64)
-            .saturating_add(256),
-    ) {
-        Ok(c) => c,
+    let grouped_outer = match group_outer(ctx, t, &batch_keys, None) {
+        Ok(g) => g,
         Err(Error::BudgetExceeded(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let mut charged_bytes = group_charge.bytes();
-
-    struct ExistsGroup {
-        key: Vec<Id>,
-        rows: Vec<usize>,
-        mask: u64,
-        has_special: bool,
-    }
-    let mut group_map: FxHashMap<Vec<Id>, usize> = FxHashMap::default();
-    let mut groups: Vec<ExistsGroup> = Vec::new();
-    let per_group_bytes = (batch_keys.len() as u64)
-        .saturating_mul(16)
-        .saturating_add(std::mem::size_of::<ExistsGroup>() as u64)
-        .saturating_add(64);
-
-    for row_idx in 0..t.len() {
-        if row_idx.is_multiple_of(4096) {
-            ctx.check()?;
-        }
-        let key: Vec<Id> = key_cols.iter().map(|&c| t.cols[c][row_idx]).collect();
-        if let Some(&gid) = group_map.get(&key) {
-            groups[gid].rows.push(row_idx);
-        } else {
-            let next = charged_bytes.saturating_add(per_group_bytes);
-            if next > group_charge.bytes() {
-                match group_charge.resize(next.saturating_add((next / 4).min(64 << 10))) {
-                    Ok(()) => {}
-                    Err(Error::BudgetExceeded(_)) => return Ok(None),
-                    Err(err) => return Err(err),
-                }
-            }
-            charged_bytes = next;
-
-            let mut mask = 0u64;
-            let mut has_special = false;
-            for (bit, &id) in key.iter().enumerate() {
-                if !id.is_undef() {
-                    if id.tag() == Tag::Special {
-                        has_special = true;
-                    }
-                    mask |= 1u64 << bit;
-                }
-            }
-            let gid = groups.len();
-            group_map.insert(key.clone(), gid);
-            groups.push(ExistsGroup {
-                key,
-                rows: vec![row_idx],
-                mask,
-                has_special,
-            });
-        }
-    }
-    drop(group_map);
-
-    // Bucket by `(mask, has_special)` and check if any bucket meets the batching threshold.
-    let mut bucket_order: Vec<(u64, bool)> = Vec::new();
-    let mut buckets: FxHashMap<(u64, bool), Vec<usize>> = FxHashMap::default();
-    for (gid, g) in groups.iter().enumerate() {
-        if gid.is_multiple_of(1024) {
-            ctx.check()?;
-        }
-        let tag = (g.mask, g.has_special);
-        buckets
-            .entry(tag)
-            .or_insert_with(|| {
-                bucket_order.push(tag);
-                Vec::new()
-            })
-            .push(gid);
-    }
-    let has_batchable = bucket_order.iter().any(|&(mask, special)| {
-        !special && mask != 0 && buckets[&(mask, special)].len() >= BATCH_EXISTS_MIN_KEYS
-    });
-    if !has_batchable {
+    let groups = &grouped_outer.entries;
+    if !grouped_outer
+        .buckets
+        .iter()
+        .any(|b| b.batchable(BATCH_EXISTS_MIN_KEYS))
+    {
         return Ok(None);
     }
 
@@ -2183,18 +2328,26 @@ fn eval_exists_batch<'a>(
     let mut fallback_rows: Vec<usize> = Vec::with_capacity(t.len());
     let mut batched_any = false;
 
-    for tag @ (mask, has_special) in bucket_order {
-        let bucket = &buckets[&tag];
-        let can_batch = !has_special && mask != 0 && bucket.len() >= BATCH_EXISTS_MIN_KEYS;
-        if !can_batch {
+    for b in &grouped_outer.buckets {
+        ctx.check()?;
+        let mask = b.mask;
+        let bucket = &b.groups;
+        if !b.batchable(BATCH_EXISTS_MIN_KEYS) {
             for &gid in bucket {
-                fallback_rows.extend_from_slice(&groups[gid].rows);
+                for rows in groups[gid].rows.chunks(1024) {
+                    ctx.check()?;
+                    fallback_rows.extend_from_slice(rows);
+                }
             }
             continue;
         }
 
-        let mut mask_vars: Vec<VarId> = Vec::new();
-        let mut mask_indices: Vec<usize> = Vec::new();
+        let Some(_mask) = ctx.try_charge_optional(mask_bytes(mask)?) else {
+            return Ok(None);
+        };
+        let width = mask.count_ones() as usize;
+        let mut mask_vars = Vec::with_capacity(width);
+        let mut mask_indices = Vec::with_capacity(width);
         for (bit, &v) in batch_keys.iter().enumerate() {
             if (mask >> bit) & 1 == 1 {
                 mask_vars.push(v);
@@ -2267,7 +2420,7 @@ fn eval_exists_batch<'a>(
                     if planned.est > 250_000.0
                         && planned.est > (chunk_gids.len() as f64) * 512.0
                         && !(matches!(spec.pattern(), GraphPattern::Filter { inner, .. }
-                            if !ambient_is_var && !pattern_mentions_any_var(ctx, inner, &key_set))
+                            if !ambient_is_var && !mentions_key_checked(ctx, inner, &key_set)?)
                             && ctx.shared().is_some())
                     {
                         return Ok(None);
@@ -2317,8 +2470,6 @@ fn eval_exists_batch<'a>(
     }
     note_exists_batch_run();
 
-    drop(groups);
-    drop(group_charge);
     Ok(Some(ExistsBatchResult {
         _charge: answer_charge,
         answers,

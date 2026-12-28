@@ -265,3 +265,95 @@ fn lateral_large_local_groups_keep_left_order() {
     };
     assert_eq!(run(1), run(4));
 }
+
+/// Run in release mode with one Rayon thread and --ignored --nocapture.
+/// Load once, then report microseconds and query peak bytes for each
+/// execution. Sample zero warms each query before the seven timed samples.
+#[test]
+#[ignore = "a benchmark"]
+fn correlated_query_performance() {
+    let mut ttl = String::from("@prefix e: <http://e/> .\n");
+    for i in 0..128 {
+        ttl.push_str(&format!("e:k{i} e:threshold {i} .\n"));
+    }
+    for i in 0..1800 {
+        ttl.push_str(&format!("e:x{i} e:value {} .\n", i + 128));
+    }
+    for i in 0..8192 {
+        ttl.push_str(&format!(
+            "e:s{i} e:unique e:s{i} ; e:repeated e:s{} ; e:score {i} .\n",
+            i % 8
+        ));
+    }
+    let s = load_ttl(&ttl);
+    let opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    let thresholds = "?k e:threshold ?t .";
+    for (name, outer, body, n) in [
+        (
+            "selective",
+            "",
+            "?x e:unique ?k . LATERAL { SELECT ?k ?v { ?k e:score ?v } LIMIT 1 }",
+            8192,
+        ),
+        (
+            "repeated",
+            "",
+            "?x e:repeated ?k . LATERAL { SELECT ?k ?v { ?k e:score ?v } LIMIT 1 }",
+            8192,
+        ),
+        (
+            "selective_exists",
+            "",
+            "?x e:unique ?k . FILTER EXISTS { ?k e:score ?v FILTER(?v >= 0) }",
+            8192,
+        ),
+        (
+            "repeated_exists",
+            "",
+            "?x e:repeated ?k . FILTER EXISTS { ?k e:score ?v FILTER(?v >= 0) }",
+            8192,
+        ),
+        (
+            "small",
+            "",
+            "VALUES ?k { e:s0 e:s1 e:s2 e:s3 } LATERAL { SELECT ?k ?v { ?k e:score ?v } LIMIT 1 }",
+            4,
+        ),
+        (
+            "lateral",
+            thresholds,
+            "LATERAL { SELECT ?t ?v { ?x e:value ?v FILTER(?v > ?t) } LIMIT 3 }",
+            384,
+        ),
+        (
+            "ordered",
+            thresholds,
+            "LATERAL { SELECT ?t ?v { ?x e:value ?v FILTER(?v > ?t) } ORDER BY ?v LIMIT 3 OFFSET 1 }",
+            384,
+        ),
+        (
+            "exists",
+            thresholds,
+            "FILTER EXISTS { ?x e:value ?v FILTER(?v > ?t) }",
+            128,
+        ),
+        (
+            "notexists",
+            thresholds,
+            "FILTER NOT EXISTS { ?x e:value ?v FILTER(?v > ?t) }",
+            0,
+        ),
+    ] {
+        let q = format!("PREFIX e: <http://e/> SELECT * {{ {outer} {body} }}");
+        for i in 0..8 {
+            let start = std::time::Instant::now();
+            let r = query(s.snapshot(), &q, &opts).unwrap();
+            let us = start.elapsed().as_micros();
+            assert_eq!(r.len(), n);
+            println!("MEASURE {name} {i} {us} {}", r.mem_peak_bytes);
+        }
+    }
+}

@@ -38,7 +38,7 @@ use super::table::{Materialized, Table, VarId};
 use crate::error::Result;
 use crate::id::Id;
 use crate::store::tier::{LocalOnly, Policy};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use spargebra::algebra::GraphPattern;
 
 /// A `LATERAL` evaluated per group of the left side's rows.
@@ -295,15 +295,8 @@ pub(super) fn run(
     left_estimate: f64,
 ) -> Result<(Materialized<'static>, super::lateral_batch::LateralRunStats)> {
     if let Some((rows, stats)) = super::lateral_batch::run_lateral(ctx, spec, l, vars, cache)? {
-        return Ok((Materialized::plain(rows), stats));
+        return Ok((rows.into_lease_owned(ctx)?, stats));
     }
-    let mut layout = super::checked_layout::Layout::unchecked(false);
-    layout.slots::<Option<usize>>(spec.keys.len())?;
-    layout.slots::<Id>(spec.keys.len())?;
-    let scratch = ctx.charge(layout.bytes())?;
-    let cols: Vec<Option<usize>> = spec.keys.iter().map(|k| l.col_of(*k)).collect();
-    let mut groups: FxHashMap<Vec<Id>, Vec<usize>> = FxHashMap::default();
-    let mut order: Vec<Vec<Id>> = Vec::new();
     let calls_extensions = ctx
         .extensions
         .as_ref()
@@ -315,43 +308,31 @@ pub(super) fn run(
             .as_ref()
             .and_then(Option::as_ref)
             .is_some_and(|e| !super::exists::pure(e));
-    let mut out = Table::new(vars.to_vec());
+    let mut out = Materialized::empty_fast(ctx, vars, &[])?;
     let mut solutions = 0;
-    if !per_solution {
-        // The row numbers of the groups, whose lists grow by doubling.
-        scratch.add((l.len() as u64).saturating_mul(2 * size_of::<usize>() as u64))?;
-    }
-    let mut admitted = 0;
-    for i in 0..l.len() {
-        if i.is_multiple_of(1024) {
+    let grouped = if per_solution {
+        // A volatile call observes every solution, including duplicates.
+        let mut layout = super::checked_layout::Layout::unchecked(false);
+        layout.slots::<Option<usize>>(spec.keys.len())?;
+        layout.slots::<Id>(spec.keys.len())?;
+        let _scratch = ctx.charge(layout.bytes())?;
+        let cols: Vec<_> = spec.keys.iter().map(|k| l.col_of(*k)).collect();
+        let mut key = vec![Id::UNDEF; cols.len()];
+        for i in 0..l.len() {
             ctx.check()?;
-        }
-        let key: Vec<Id> = cols
-            .iter()
-            .map(|c| c.map_or(Id::UNDEF, |c| l.cols[c][i]))
-            .collect();
-        // A volatile call observes each solution, including duplicates. No
-        // grouping index is needed when every group is a singleton.
-        if per_solution {
+            for (value, col) in key.iter_mut().zip(&cols) {
+                *value = col.map_or(Id::UNDEF, |c| l.cols[c][i]);
+            }
             solutions +=
                 ctx.with_bnode_scope(|| run_group(ctx, spec, l, &key, &[i], vars, &mut out))?;
-            continue;
         }
-        if order.len() == admitted {
-            // Admit the next groups before their keys are stored. The number doubles, as
-            // the capacity of the index and of the key list does.
-            let next = (admitted * 2).clamp(1, l.len());
-            scratch.add(((next - admitted) as u64).saturating_mul(group_bytes(spec.keys.len())))?;
-            admitted = next;
-        }
-        groups
-            .entry(key)
-            .or_insert_with_key(|k| {
-                order.push(k.clone());
-                Vec::new()
-            })
-            .push(i);
-    }
+        None
+    } else {
+        Some(super::lateral_batch::substitution_groups(
+            ctx, l, &spec.keys,
+        )?)
+    };
+    let order = grouped.as_ref().map_or(&[][..], |g| g.entries.as_slice());
     let count = if per_solution { l.len() } else { order.len() };
     // The eager kernel has consumed the left input. A short cursor batch
     // (including a pushed-down limit) never starts speculative work.
@@ -365,23 +346,16 @@ pub(super) fn run(
         && rayon::current_num_threads() > 1
     {
         use rayon::prelude::*;
-        drop(out);
-        let mut merged = Materialized::empty_fast(ctx, vars, &[])?;
+        let mut merged = out;
         let slots = order.len().min(PARALLEL_GROUPS) * size_of::<GroupResult>();
-        scratch.add(slots as u64)?;
+        let _scratch = ctx.charge(slots as u64)?;
         // A worker has neither the stack nor the tier policy of the query's thread.
         let depth = super::depth::pattern_depth(&spec.pattern);
         let policy = Policy::capture();
-        let run = |key: &Vec<Id>| -> Result<GroupResult> {
+        let run = |group: &super::lateral_batch::Group| -> Result<GroupResult> {
             let _policy = policy.enter();
             super::depth::with_stack(depth, || {
-                ctx.with_group_plans(|| {
-                    // Without columns until the group has admitted its table.
-                    let mut rows = Table::empty(Vec::new());
-                    let (n, hold) =
-                        run_group_into(ctx, spec, l, key, &groups[key], vars, &mut rows, true)?;
-                    Ok((rows, n, hold))
-                })
+                ctx.with_group_plans(|| evaluate_group(ctx, spec, l, &group.key, &group.rows, vars))
             })
         };
         for batch in order.chunks(PARALLEL_GROUPS) {
@@ -398,10 +372,10 @@ pub(super) fn run(
         }
         merged.into_lease_owned(ctx)?
     } else {
-        for key in &order {
-            solutions += run_group(ctx, spec, l, key, &groups[key], vars, &mut out)?;
+        for group in order {
+            solutions += run_group(ctx, spec, l, &group.key, &group.rows, vars, &mut out)?;
         }
-        Materialized::plain(out)
+        out.into_lease_owned(ctx)?
     };
     Ok((
         output,
@@ -412,15 +386,6 @@ pub(super) fn run(
             batched: false,
         },
     ))
-}
-
-/// The bytes one group adds to the index by key and to the key list, with the spare
-/// capacity both have after they grow, and the first allocation of its list of rows.
-fn group_bytes(width: usize) -> u64 {
-    let key = size_of::<Vec<Id>>();
-    let entry = key + size_of::<Vec<usize>>() + 1;
-    let keys = width.saturating_mul(2 * size_of::<Id>());
-    (3 * entry + 2 * key + 4 * size_of::<usize>()).saturating_add(keys) as u64
 }
 
 /// The joined rows of one group, the number of its inner solutions and the memory of the
@@ -460,9 +425,47 @@ pub(super) fn run_group(
     key: &[Id],
     group_rows: &[usize],
     vars: &[VarId],
-    out: &mut Table,
+    out: &mut Materialized<'_>,
 ) -> Result<usize> {
-    run_group_into(ctx, spec, l, key, group_rows, vars, out, false).map(|(n, _)| n)
+    let (rows, n, _hold) = evaluate_group(ctx, spec, l, key, group_rows, vars)?;
+    if !rows.is_empty() {
+        reserve_output(ctx, out, rows.len())?;
+        out.table.append(rows);
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static REFUSE_GROWTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The destination grows under its own credit, including when a batch
+/// falls back to substitution for a single key or binding mask.
+#[inline]
+pub(super) fn reserve_output(ctx: &Ctx, out: &mut Materialized<'_>, more: usize) -> Result<()> {
+    let len = out
+        .table
+        .len
+        .checked_add(more)
+        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+    ctx.check_output_rows(len)?;
+    // All columns start empty and grow together through reserve_rows.
+    if out
+        .table
+        .cols
+        .first()
+        .is_none_or(|col| col.capacity() < len)
+    {
+        #[cfg(test)]
+        let _pressure = if out.table.len != 0 && REFUSE_GROWTH.replace(false) {
+            Some(ctx.charge(ctx.memory_remaining())?)
+        } else {
+            None
+        };
+        out.reserve_rows(ctx, len)?;
+    }
+    Ok(())
 }
 
 // Sibling workers retain their results until the ordered merge. Admit the
@@ -495,17 +498,14 @@ fn join_copies(left: usize, l: &Table, r: &Table, right: usize, width: usize) ->
     .fold(64, u64::saturating_add)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_group_into(
+fn evaluate_group(
     ctx: &Ctx,
     spec: &LateralSpec,
     l: &Table,
     key: &[Id],
     group_rows: &[usize],
     vars: &[VarId],
-    out: &mut Table,
-    parallel: bool,
-) -> Result<(usize, Option<QueryMemoryLease>)> {
+) -> Result<GroupResult> {
     ctx.check()?;
     let calls_extensions = ctx
         .extensions
@@ -543,19 +543,15 @@ fn run_group_into(
     let r = input.as_table();
     let solutions = r.len();
     if r.is_empty() && spec.optional.is_none() {
-        return Ok((0, None));
+        return Ok((Table::empty(Vec::new()), 0, None));
     }
     let right_rows = if spec.optional.is_some() {
         solutions.max(1)
     } else {
         solutions
     };
-    let hold = parallel
-        .then(|| reserve_group(ctx, group_rows.len(), right_rows, vars.len()))
-        .transpose()?;
-    let _copies = parallel
-        .then(|| ctx.memory_lease(join_copies(group_rows.len(), l, r, right_rows, vars.len())))
-        .transpose()?;
+    let hold = reserve_group(ctx, group_rows.len(), right_rows, vars.len())?;
+    let _copies = ctx.memory_lease(join_copies(group_rows.len(), l, r, right_rows, vars.len()))?;
     let rows = l.take_rows(group_rows);
     let joined = match &spec.optional {
         Some(expr) => {
@@ -565,13 +561,8 @@ fn run_group_into(
         }
         None => join_tables(ctx, &rows, r, &[], false)?,
     };
-    ctx.check_output(out.len() + joined.len(), vars.len())?;
-    if parallel {
-        *out = joined.project(vars);
-    } else {
-        out.append(joined.project(vars));
-    }
-    Ok((solutions, hold))
+    ctx.check_output_rows(joined.len())?;
+    Ok((joined.project(vars), solutions, Some(hold)))
 }
 
 struct LeaseGuard<'a>(&'a Ctx, usize);

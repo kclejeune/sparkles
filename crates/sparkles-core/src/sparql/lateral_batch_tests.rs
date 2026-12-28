@@ -1303,6 +1303,8 @@ impl Streaming {
 impl Drop for Streaming {
     fn drop(&mut self) {
         FORCE_STREAM.set(false);
+        FINALIZE_HOOK.with_borrow_mut(|hook| *hook = None);
+        super::super::lateral::REFUSE_GROWTH.set(false);
         INNER_BATCH_HOOK.with(|h| *h.borrow_mut() = None);
     }
 }
@@ -1476,4 +1478,218 @@ fn eager_result_pulls_large_correlated_outer_in_batches() {
             assert!(probes > 1, "{q}");
         }
     }
+}
+
+fn all_matching_store() -> Store {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..128 {
+        ttl.push_str(&format!("ex:k{i} ex:threshold {i} .\n"));
+    }
+    for i in 0..1800 {
+        ttl.push_str(&format!("ex:x{i} ex:value {} .\n", i + 128));
+    }
+    store_ttl(&ttl)
+}
+
+#[test]
+fn one_inner_pull_satisfies_every_key() {
+    let _stream = Streaming::force();
+    let store = all_matching_store();
+    for (body, rows) in [
+        (
+            "LATERAL { SELECT ?t ?v { ?s ex:value ?v FILTER(?v > ?t) } LIMIT 3 }",
+            384,
+        ),
+        ("FILTER EXISTS { ?s ex:value ?v FILTER(?v > ?t) }", 128),
+        ("FILTER NOT EXISTS { ?s ex:value ?v FILTER(?v > ?t) }", 0),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pulls = calls.clone();
+        INNER_BATCH_HOOK.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                assert_eq!(
+                    pulls.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "unexpected second pull for {body}"
+                );
+            }));
+        });
+        let q = format!("SELECT * {{ ?k ex:threshold ?t . {body} }}");
+        let (result, _, lateral, exists, _) =
+            run_with_mode(store.snapshot(), &q, &opts_default(), false);
+        assert_eq!(result.len(), rows, "{q}");
+        assert_eq!(lateral + exists, 1, "{q}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "{q}");
+    }
+}
+
+#[test]
+fn output_replacement_is_refused_after_streaming_begins() {
+    use super::super::lateral::REFUSE_GROWTH;
+    let _stream = Streaming::force();
+    let store = all_matching_store();
+    let pool = QueryPool::new(32 << 20);
+    let options = QueryOptions {
+        pool: Some(pool.clone()),
+        max_memory_bytes: Some(16 << 20),
+        ..opts_default()
+    };
+    let q = format!(
+        "{PREFIXES} SELECT * {{ ?k ex:threshold ?t .
+        LATERAL {{ SELECT ?t ?v {{ ?s ex:value ?v FILTER(?v > ?t) }} LIMIT 3 }} }}"
+    );
+    // Only after receiving a batch, consume the remaining budget at the
+    // first replacement of a nonempty output column.
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let seen = pulls.clone();
+    INNER_BATCH_HOOK.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            REFUSE_GROWTH.set(true);
+        }));
+    });
+    let result = query(store.snapshot(), &q, &options);
+    assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+    assert!(pulls.load(Ordering::Relaxed) > 0);
+    assert!(!REFUSE_GROWTH.get());
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn cancellation_during_single_large_group_finalization() {
+    let _stream = Streaming::force();
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\nex:b ex:p 1 .\n");
+    for i in 0..5000 {
+        ttl.push_str(&format!("ex:a ex:p {i} .\n"));
+    }
+    let store = store_ttl(&ttl);
+    let pool = QueryPool::new(64 << 20);
+    for window in ["LIMIT 1 OFFSET 6000", ""] {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
+        let mut calls = 0;
+        FINALIZE_HOOK.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                calls += 1;
+                if calls == 2 {
+                    flag.store(true, Ordering::Release);
+                }
+            }));
+        });
+        let opts = QueryOptions {
+            cancel: Some(cancel.clone()),
+            pool: Some(pool.clone()),
+            ..opts_default()
+        };
+        let q = format!(
+            "{PREFIXES} SELECT * {{ VALUES ?k {{ ex:a ex:b }}
+            LATERAL {{ SELECT ?k ?v {{ ?k ex:p ?v }} ORDER BY DESC(?v) {window} }} }}"
+        );
+        let result = query(store.snapshot(), &q, &opts);
+        assert!(cancel.load(Ordering::Acquire), "{window}");
+        assert!(matches!(result, Err(Error::Cancelled)), "{window}");
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
+#[test]
+fn multiple_batches_preserve_ties_fallbacks_and_filter_errors() {
+    let _stream = Streaming::force();
+    let store = all_matching_store();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pulls = calls.clone();
+    INNER_BATCH_HOOK.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            pulls.fetch_add(1, Ordering::Relaxed);
+        }));
+    });
+    // Equal keys on both sides of the window retain input order. Force
+    // several pulls for a single group even though the result is small.
+    let q = "SELECT ?t ?v { VALUES ?t { 1 2 3 4 5 6 7 8 }
+        LATERAL { SELECT ?t ?v { ?s ex:value ?v FILTER(?v > ?t) }
+            ORDER BY (FLOOR(?v / 100)) LIMIT 6 OFFSET 3 } } ORDER BY ?t ?v";
+    let (rows, ..) = assert_lateral_differential(&store, q, true, true);
+    assert_eq!(rows.len(), 48);
+    assert!(calls.load(Ordering::Relaxed) > 1);
+    for body in [
+        "SELECT DISTINCT ?t ?v { ?s ex:value ?v FILTER(?v > ?t) } ORDER BY ?v LIMIT 2",
+        "SELECT ?t ?v { ?s ex:value ?v MINUS { ?s ex:value 128 } FILTER(?v > ?t) } ORDER BY ?v LIMIT 2",
+        "SELECT ?t ?v { VALUES ?v { 128 129 130 } ?s ex:value ?v FILTER(?v > ?t) } ORDER BY ?v LIMIT 2",
+    ] {
+        let q = format!(
+            "SELECT ?t ?v {{ VALUES ?t {{ 1 2 3 4 5 6 7 8 }} LATERAL {{ {body} }} }} ORDER BY ?t ?v"
+        );
+        let (rows, ..) = assert_lateral_differential(&store, &q, true, false);
+        assert_eq!(rows.len(), 16);
+    }
+    let (empty, ..) = assert_lateral_differential(
+        &store,
+        "SELECT * { VALUES ?t {}
+        LATERAL { SELECT ?t ?v { ?s ex:value ?v FILTER(?v > ?t) } LIMIT 1 } }",
+        false,
+        false,
+    );
+    assert!(empty.is_empty());
+    let reference = QueryOptions {
+        optimizations: Some(Optimizations {
+            decorrelate_exists: false,
+            ..Optimizations::ALL
+        }),
+        ..opts_default()
+    };
+    for negation in ["", "NOT"] {
+        calls.store(0, Ordering::Relaxed);
+        let q = format!(
+            "SELECT ?t {{ VALUES ?t {{ 1 2 3 4 5000 6000 7000 8000 }}
+            FILTER {negation} EXISTS {{ ?s ex:value ?v FILTER(?v > ?t || (1 / 0 > ?t)) }} }}"
+        );
+        let (actual, _, _, runs, _) = run_with_mode(store.snapshot(), &q, &opts_default(), false);
+        assert!(runs > 0 && calls.load(Ordering::Relaxed) > 1, "{q}");
+        let (expected, ..) = run_with_mode(store.snapshot(), &q, &reference, true);
+        assert_eq!(
+            format_rows(&actual, false),
+            format_rows(&expected, false),
+            "{q}"
+        );
+        assert_eq!(actual.len(), 4);
+    }
+}
+
+#[test]
+fn integer_screen_keeps_mixed_types_and_secondary_ties() {
+    let _stream = Streaming::force();
+    let store = store_ttl(
+        "@prefix ex: <http://ex.org/> .
+        ex:a ex:p -7, -1, 0, 1, 1.0, 2.5, 4, 5, 6 .
+        ex:b ex:p 2, 3, 4.0, 5, 6, 7, 8 .",
+    );
+    for order in ["ASC(?v)", "DESC(?v)"] {
+        let q = format!(
+            "SELECT ?k ?v ?x {{ VALUES ?k {{ ex:a ex:b }}
+            LATERAL {{ SELECT ?k ?v ?x {{ ?k ex:p ?v . ?k ex:p ?x }}
+                ORDER BY {order} DESC(?x) LIMIT 3 OFFSET 1 }} }} ORDER BY ?k ?v ?x"
+        );
+        let (rows, ..) = assert_lateral_differential(&store, &q, true, true);
+        assert_eq!(rows.len(), 6);
+    }
+}
+
+#[test]
+fn duplicate_lookups_copy_each_outer_row_and_the_single_inner_match() {
+    let _stream = Streaming::force();
+    let store = store_ttl(
+        "@prefix ex: <http://ex.org/> .
+         ex:a ex:p 5, 9 . ex:b ex:p 6, 7 .",
+    );
+    let mut values = String::new();
+    for i in 0..2500 {
+        let key = if i % 2 == 0 { "ex:a" } else { "ex:b" };
+        values.push_str(&format!("({key} {i}) "));
+    }
+    let query = format!(
+        "SELECT ?k ?i ?v {{ VALUES (?k ?i) {{ {values} }}
+        LATERAL {{ SELECT ?k ?v {{ ?k ex:p ?v }} ORDER BY DESC(?v) LIMIT 1 }} }} ORDER BY ?i"
+    );
+    let (rows, ..) = assert_lateral_differential(&store, &query, true, true);
+    assert_eq!(rows.len(), 2500);
 }

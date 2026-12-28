@@ -2592,6 +2592,23 @@ impl<P> TopK<P> {
         }
     }
 
+    /// Short-circuit only a strictly worse pair of integer first keys.
+    /// Ties and mixed numeric types still go through the full comparator.
+    #[inline]
+    pub(super) fn rejects_integer(&self, value: i64) -> bool {
+        if self.heap.len() < self.k || self.k == 0 {
+            return false;
+        }
+        let Some(Value::Integer(worst)) = &self.heap[0].keys[0].value else {
+            return false;
+        };
+        if self.asc[0] {
+            value > i64::from(*worst)
+        } else {
+            value < i64::from(*worst)
+        }
+    }
+
     /// Count a row that [`TopK::screen`] rejected.
     pub fn skip(&mut self) {
         self.seen += 1;
@@ -2651,8 +2668,11 @@ impl<P> TopK<P> {
         }
     }
 
-    fn sift_down(&mut self, mut i: usize) {
-        let n = self.heap.len();
+    fn sift_down(&mut self, i: usize) {
+        self.sift_down_to(i, self.heap.len());
+    }
+
+    fn sift_down_to(&mut self, mut i: usize, n: usize) {
         loop {
             let (l, r) = (2 * i + 1, 2 * i + 2);
             let mut top = i;
@@ -2668,6 +2688,23 @@ impl<P> TopK<P> {
             self.heap.swap(i, top);
             i = top;
         }
+    }
+
+    /// Drain the already admitted heap in place, even when every row fit.
+    /// Each extraction fixes the worst remaining entry at the end. The
+    /// sequence number in `worse` keeps equal keys in arrival order.
+    pub(super) fn into_sorted_in_place(
+        mut self,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Entry<P>>> {
+        for end in (1..self.heap.len()).rev() {
+            if end.is_multiple_of(256) {
+                check()?;
+            }
+            self.heap.swap(0, end);
+            self.sift_down_to(0, end);
+        }
+        Ok(self.heap)
     }
 
     /// The kept rows, best first. When at most `k` rows were offered, every row is kept,
