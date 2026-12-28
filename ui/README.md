@@ -207,6 +207,9 @@ boundary, late, out of order or with an error.
 | `branches.svelte.dom.test.ts`             | The Branches panel and its merge dialog.                                 |
 | `change-requests-page.svelte.dom.test.ts` | The Change requests page.                                                |
 | `bulk-edit.svelte.dom.test.ts`            | The Bulk edits tab of the ontology editor.                               |
+| `cli-grants.svelte.dom.test.ts`           | The CLI and device approval pages with their token scopes.               |
+| `sources.svelte.dom.test.ts`              | The catalog, source edits, loads, mirrors, fetches, checks and retries.  |
+| `token-admin.svelte.dom.test.ts`          | Token scopes, personal and all-owner lists, and revocations.              |
 | `compaction.svelte.dom.test.ts`           | Compacting a dataset from the Storage page.                              |
 | `async-streams.svelte.dom.test.ts`        | The Ask thread, the change feed, a citation chain and a co-editing room. |
 
