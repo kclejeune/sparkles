@@ -4,12 +4,9 @@ description: Methodology for browser benchmarks of Workbench trees and the Explo
 
 # Web UI at scale
 
-These measurements cover the Workbench ontology and thesaurus trees and the Explore graph on
-large inputs, in a browser against a release server. They give the time from opening a page
-to its first usable row, the requests and bytes of the open, the frame times of scrolling a
-tree through 10,000 rows, the browser's JavaScript heap, and the time, frames and memory of
-Explore as the explored graph grows to 1,000, 5,000 and 20,000 nodes. The pages and their
-limits are described in the [visualization guide](../../visualization/explore-and-query.md#explore).
+These Sparkles-only browser benchmarks measure Workbench ontology and thesaurus trees and the Explore graph on large inputs against a release server. They record time to first usable row, API request counts and bytes, scroll frame times through 10,000 rows, JavaScript heap size, and Explore expansion to 1,000, 5,000, and 20,000 nodes; see [Query, explore, and analytics](../../features/ui-query-and-explore.md) for UI rendering thresholds.
+
+The retained runs track Sparkles UI and `?view=head` ontology summary regressions across commits on `stanley` and `wally` rather than ranking external workbenches. Because the Chromium runs on `stanley` used software WebGL on a shared laptop, frame times track relative regressions and do not predict hardware-GPU frame rates.
 
 Read the [results](RESULTS.md), a
 [manual report](../README.md#evidence-and-generated-reports) of the retained run record,

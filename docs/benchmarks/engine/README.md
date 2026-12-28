@@ -4,16 +4,9 @@ description: Methodology for engine feature and overhead benchmarks across query
 
 # Engine features and overheads
 
-Which queries depend on a particular optimization? The warm 10.5M-triple
-synthetic suite ran with defaults and then with one optimization disabled at
-a time. The harness checked answers for every configuration. The first table
-shows changes above 25% in HTTP latency or throughput. Its `filter_id_ranges`
-row predates the removal of that switch.
+This Sparkles-only suite isolates individual query-engine optimizations, result serialization, cardinality estimation, vocabulary codecs, and per-request instruction counts on the 10.5M synthetic workload. Each run checks answer parity and records changes above 25% in HTTP latency or throughput when a switch is disabled (its `filter_id_ranges` row predates removing that switch).
 
-For example, disabling `batched_join` changes both a single `star-lookup`
-request and throughput under load. The [serialization study](RESULTS.md#the-cost-of-result-serialization)
-separates server execution, client wall time and instructions per request.
-Instruction counts include parsing and writing the response.
+Disabling `decorrelate_exists` slows `exists-join` by 196x (2,835.7 vs 14.5 ms), and disabling `batched_join` drops 16-client throughput from 242 to 112 q/s. The [serialization study](RESULTS.md#the-cost-of-result-serialization) separates server execution, client wall time, and instructions per request without ranking external engines.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#engine-comparison)
 

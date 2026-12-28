@@ -4,11 +4,8 @@ description: Methodology for WatDiv query template and instance benchmarks over 
 
 # WatDiv
 
-WatDiv v0.6 (scale 100, 10,973,381 triples) tests 20 query templates across four shapes
-(linear, star, snowflake and complex) with 88 total instances under the
-[reference setup](../reference/README.md#setup). Each template score is the geometric mean
-of its instance means, and category and overall scores weight every template equally
-(including the three single-instance complex templates). All five engines agreed by RDF
-value multiset on all 88 instances, without an independent source oracle.
+WatDiv v0.6 (scale 100, 10,973,381 triples) measures SPARQL join planning across 20 e-commerce query templates in four shapes (linear, star, snowflake, and complex) with 88 total instances under the [reference setup](../reference/README.md#setup). Each template score is the geometric mean of its instance means, and all five engines agreed by RDF value multiset on all 88 instances without an independent source oracle.
+
+On Forge, Sparkles posts a 4.63 ms overall geometric mean compared to 6.97 ms for Fluree and 13.6 ms for Fuseki, leading 19 of 20 templates. Fluree ties Sparkles within 10% on template `S7`, and this suite measures single-client warm reads rather than multi-node scale or write throughput.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#watdiv)

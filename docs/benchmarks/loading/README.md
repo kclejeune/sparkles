@@ -4,14 +4,8 @@ description: Methodology for bulk index builds, compressed RDF input, validation
 
 # Loading and index builds
 
-Bulk comparisons time one full load per engine and input (including required post-steps
-such as `oxigraph optimize`) under the [reference setup](../reference/README.md#setup).
-Oxigraph reads N-Triples from standard input to preserve blank node labels, which is slower
-than its parallel `--file` loader. The 14 GiB limit for full DBpedia includes file-cache
-pages. GNU time reports peak process RSS separately. Jena and Oxigraph have no
-measurements at this scale.
-Additional sections measure compressed inputs, Jena binary/XML syntaxes (count-checked on
-5.26M quads), Python streaming loads, secondary indexes, validation, partial compaction,
-mappings and bulk SPARQL `LOAD`.
+Bulk comparisons time one full load per engine and input (including required post-steps such as `oxigraph optimize`) under the [reference setup](../reference/README.md#setup), alongside compressed inputs, Jena binary and XML syntaxes, Python streaming loads, secondary indexes, validation, partial compaction, mappings, and bulk SPARQL `LOAD`.
+
+On Forge, Sparkles loads 10.5M triples in 3.67 s versus 9.35 s for QLever and loads 1.24B-line DBpedia in 480 s at 6,059 MiB peak RSS versus 1,674 s for QLever (under a 14 GiB cap including file cache). Oxigraph read stdin to preserve blank-node labels rather than using its faster parallel `--file` loader, and Jena and Oxigraph have no full-DBpedia measurements here.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#engine-comparison)

@@ -4,13 +4,9 @@ description: Methodology for the 28-query synthetic SPARQL suite over generated 
 
 # Synthetic suite
 
-The [generator](../../../scripts/gen-data.py) creates a graph of people, organizations,
-documents, typed literals, `foaf:knows` edges, citations and a small OWL class hierarchy
-(about 10.5 triples per person, yielding 1.05M triples at 100,000 people and 10.5M triples
-at 1,000,000 people). The warm comparison runs 28 SPARQL queries covering scans, counts,
-joins, OPTIONAL, property paths, subqueries, grouping, sorting, expressions and lookups
-under the [reference setup](../reference/README.md#setup). Separate runs measure cold
-starts, changed stores and mixed reads and writes.
+The [generator](../../../scripts/gen-data.py) creates a graph of people, organizations, documents, typed literals, `foaf:knows` edges, citations, and a small OWL class hierarchy at 1.05M and 10.5M triples. The suite tests 28 warm HTTP SPARQL queries covering scans, counts, joins, OPTIONAL, property paths, subqueries, grouping, sorting, expressions, and lookups under the [reference setup](../reference/README.md#setup), alongside separate cold-start and mixed-load runs.
+
+On Forge at 10.5M triples, Sparkles holds the lowest plotted warm median on all 28 queries (median 3.8x ahead of QLever, 100x ahead of Oxigraph across 26 wins and 2 ties) and reaches 239 q/s under 16 concurrent `star-join` clients versus 90 q/s for QLever. Sparkles ties Fluree within 10% on recovered `count-all` and `distinct-obj`, ties Oxigraph on `path-plus` and `values-star`, and trails Fluree on cold `count-all` after a 1 s pause at 1.05M (10.1 vs 2.8 ms) due to NVMe wake latency.
 
 `export-500k` uses `LIMIT` without `ORDER BY`, so peer verification checks row counts only.
 The [generated tables](RECORDS.md) plot qualified medians from [report.json](report.json)

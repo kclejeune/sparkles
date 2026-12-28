@@ -4,13 +4,9 @@ description: Methodology for OWL 2 EL and DL classification benchmarks measuring
 
 # OWL 2 EL and native DL classification
 
-These benchmarks measure taxonomy agreement, axiom coverage, runtime and memory on
-biomedical and standard OWL ontologies: the Gene Ontology (GO), ChEBI lite, the ORE 2015
-EL sample (298 ontologies), the ORE 2015 DL splits (development, held-out and final) and
-generated differential suites. See the
-[classification spec](../../specs/F24-owl-classification/SPEC.md#outcome) and
-[OWL classification guide](../../reasoning/owl-classification.md#owl-2-classification) for
-supported fragments, and [results](RESULTS.md) plus [run catalog](RUNS.json) for evidence.
+These benchmarks measure taxonomy agreement, axiom coverage, runtime, and memory on biomedical and standard OWL ontologies: the Gene Ontology (GO), ChEBI lite, the ORE 2015 EL sample (298 ontologies), the ORE 2015 DL splits, and generated differential suites. See the [classification spec](../../specs/F24-owl-classification/SPEC.md#outcome) and [OWL 2 classification](../../features/owl-classification.md) for supported fragments, and [results](RESULTS.md) plus [run catalog](RUNS.json) for evidence.
+
+On Forge, Sparkles classifies GO in 77 ms and ChEBI lite in 393 ms at 8 threads (versus 579 ms and 2,591 ms for ELK), completes all 298 ORE EL ontologies in 73.84 s at 4 threads, and finishes all 591 ORE DL ontologies in 292.37 s at 4 threads (beating Konclude on 552 of 580 common strict files). ELK remains faster on large structural EL removals, and Konclude remains faster on select hard DL ontologies.
 
 ## Measured scope
 

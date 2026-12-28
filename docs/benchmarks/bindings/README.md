@@ -4,11 +4,8 @@ description: Methodology for benchmarking the Sparkles JVM, Python and Node.js l
 
 # Language bindings
 
-Embedded JVM (Jena), Python and Node.js bindings load 105,302 synthetic triples (10,000
-people) on Atlas and time 28 queries plus five graph operations through full consumption
-of every returned row and term (two processes per engine, 5 samples after 1 warm-up,
-value-verified except `export-500k` which checks row counts). Native Python export and
-small-lookup rows use a six-process Forge assessment ([Python results](RESULTS.md#python)).
-Geometric means summarize speedup ratios without letting tiny lookups outweigh large joins.
+Embedded JVM (Jena), Python, and Node.js bindings load 105,302 synthetic triples (10,000 people) on Atlas and time 28 queries plus five graph operations through full consumption of every returned row and term (two processes per engine, 5 samples after 1 warm-up, value-verified except `export-500k` which checks row counts). Native Python export and small-lookup rows use a six-process Forge assessment ([Python results](RESULTS.md#python)).
+
+Sparkles leads joins and aggregations over Jena TDB2, Jena TIM, `pyoxigraph`, `rdflib`, Oxigraph JS, and Comunica across all three languages. Direct in-runtime engines lead tiny single-call lookups because Sparkles crosses JNI or FFI boundaries (Jena TIM `Graph.contains` runs in 0.53 vs 1.68 µs on Atlas), and N3.js with Comunica exports 105,300 rows faster in Node.js (406.8 vs 586.8 ms).
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../../scripts/bench-bindings/bench.py)

@@ -4,11 +4,9 @@ description: Methodology for LUBM query benchmarks over materialized closures an
 
 # LUBM and reasoning
 
-LUBM(100) compares SPARQL query latency across five engines on the same precomputed
-OWL 2 RL closure (24,312,703 triples) under the [reference setup](../reference/README.md#setup),
-with all five engines agreeing on all 14 queries. Separate runs measure closure
-materialization, incremental maintenance and query-time reasoning (including the
-[rewrite gate](../../BENCHMARKING.md#rewrite-gates) baseline via `mise run bench:reasoning-latency`).
+LUBM(100) measures SPARQL query latency across five engines on the same precomputed OWL 2 RL closure (24,312,703 triples) under the [reference setup](../reference/README.md#setup), with all five engines agreeing on all 14 queries. Separate runs evaluate OWL 2 RL closure materialization against Nemo 0.10.1, OWL 2 QL rewriting against Ontop 5.5.0, incremental maintenance, and query-time reasoning ([rewrite gate](../../BENCHMARKING.md#rewrite-gates) via `mise run bench:reasoning-latency`).
+
+On Forge, Sparkles finishes LUBM(100) RL closure in 21.08 s at 20 threads versus 305.34 s total for single-threaded Nemo 0.10.1 (using 3,085 vs 4,235 MiB RAM) and beats Ontop 5.5.0 on verified LUBM (25.58x geomean) and NPD (71.35x geomean) QL queries. Nemo uses less peak RAM on smaller RL inputs and on OWL2Bench(5) on Atlas (2,933 vs 9,808 MiB), and OWL2Bench `q20` is excluded for extra reflexive rows.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#lubm)
 

@@ -4,12 +4,9 @@ description: Methodology for SP²Bench SPARQL benchmarks over generated bibliogr
 
 # SP²Bench
 
-SP²Bench v1.01 generates 10,000,091 DBLP-style bibliographic triples (1.49 GB N-Triples)
-and stresses complex joins, optional blocks and large result streams under a 600 s request
-budget and the [reference setup](../reference/README.md#setup). Sparkles raises its
-response cap from the 1 GiB default to 4 GiB (`--max-result-mb 4096`) to allow `q4`'s
-1.82 GiB TSV answer. Independent source reconstruction verifies Sparkles `q4`, `q5a` and
-`q6`.
+SP²Bench v1.01 generates 10,000,091 DBLP-style bibliographic triples (1.49 GB N-Triples) and stresses complex joins, optional blocks, negation, and large result streams under a 600 s request budget and the [reference setup](../reference/README.md#setup). Independent source reconstruction verifies Sparkles answers on `q4`, `q5a`, and `q6`.
+
+On Forge under a 12 GiB cap, Sparkles is the only tested engine to complete all 17 queries within 600 s, including `q5a` in 3.95 s where all peers time out. Sparkles raises its response cap from the 1 GiB default to 4 GiB (`--max-result-mb 4096`) to stream `q4`'s 1.82 GiB TSV answer, and ties Oxigraph within 10% on `q12b`.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#standard-suites)
 

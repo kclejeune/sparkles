@@ -4,7 +4,9 @@ description: Published OWL 2 DL classification results on the full 591-ontology 
 
 # OWL 2 DL classification
 
-OWL 2 DL classification computes complete class hierarchies across expressive ontologies with disjunction, inverses and cardinality restrictions from the standard 591-ontology ORE 2015 DL corpus. Sparkles classifies OWL 2 DL ontologies natively using Horn saturation, guarded upper bounds and module tableaux. All headline ORE 2015 DL comparisons below ran on the dedicated Intel `forge` benchmark host (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM) on Sparkles build `daed58f82` (Linux 7.3.3), compared against reused Konclude and HermiT measurements recorded on the same `forge` host (Linux 7.2.9).
+OWL 2 DL classification computes complete class hierarchies across expressive ontologies with disjunction, inverses, and cardinality restrictions from the standard 591-ontology ORE 2015 DL corpus. Sparkles classifies OWL 2 DL ontologies natively using Horn saturation, guarded upper bounds, and module tableaux; all headline comparisons below ran on the dedicated Intel `forge` host (Sparkles build `daed58f82`) against reused Konclude and HermiT measurements from the same host.
+
+At 4 threads under 120 s and 10 GiB caps, Sparkles completes all 591 of 591 ontologies in 292.37 s with zero timeouts or OOMs, beating Konclude 0.7.0-1138 across 580 common strict files (184.26 vs 904.27 s, 552 of 580 wins) and HermiT 1.4.5.519 across 458 common 1-thread files (84.92 vs 1,909.39 s). Konclude stays faster on 28 of the 580 common strict files, Sparkles times out on `ore_ont_1194.owl` at 1 thread, and 1 of the 580 common completions lacks a carried-over oracle entry.
 
 [Comparison methods](reference/README.md) · [Full EL and DL report](el-classification/RESULTS.md) · [Methodology](el-classification/README.md)
 

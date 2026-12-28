@@ -4,7 +4,9 @@ description: Published OWL 2 RL materialization results against Nemo and OWL 2 Q
 
 # OWL 2 RL and QL
 
-This benchmark measures rule-based forward chaining (OWL 2 RL and RDFS) on university benchmarks (LUBM, OWL2Bench) and query-time ontology rewriting (OWL 2 QL) on LUBM, NPD and OWL2Bench. Sparkles supports forward-chaining OWL 2 RL and RDFS materialization with incremental maintenance alongside query-time OWL 2 QL rewriting. All `forge` results below ran on the quiet Intel Core i5-13500 benchmark host (20 logical CPUs, 15.6 GiB RAM).
+This benchmark measures rule-based forward chaining (OWL 2 RL and RDFS) on university benchmarks (LUBM, OWL2Bench) and query-time ontology rewriting (OWL 2 QL) on LUBM, NPD, and OWL2Bench. All `forge` results below ran on the quiet Intel Core i5-13500 benchmark host (20 logical CPUs, 15.6 GiB RAM).
+
+On `forge`, Sparkles finishes LUBM(100) RL closure in 21.08 s at 20 threads versus 305.34 s total for single-threaded Nemo 0.10.1 (using 3,085 vs 4,235 MiB RAM) and beats Ontop 5.5.0 on verified LUBM (14/14, 25.58x geomean) and NPD (26/31 exact bags, 71.35x geomean) QL queries. Nemo uses less peak RAM on smaller RL inputs and on OWL2Bench(5) on Atlas (2,933 vs 9,808 MiB), and OWL2Bench `q20` is excluded from QL rankings for extra reflexive rows.
 
 [Comparison methods](reference/README.md) · [Full reasoning report](reasoning/RESULTS.md) · [Methodology](reasoning/README.md)
 
