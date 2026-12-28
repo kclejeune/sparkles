@@ -3,6 +3,7 @@
   // its outcome. The announcement for a screen reader changes with the step and not with
   // every byte count.
   import { onDestroy } from 'svelte';
+  import { principalKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import { fmtRelative } from '$lib/format';
   import { routes } from '$lib/routes';
@@ -44,22 +45,26 @@
   let destroyed = false;
   onDestroy(() => (destroyed = true));
   function cancel() {
-    const { id } = task;
+    const { id, startedAt } = task;
     const { tenure } = auth;
     return cancelTask(id, () => {
-      if (tenure.aborted || destroyed || task.id !== id || !cancellable)
+      const same = task.id === id && task.startedAt === startedAt;
+      if (tenure.aborted || destroyed || !same || !cancellable)
         throw new Error('The view or the account changed, so nothing was sent.');
     });
   }
 
+  /** Runs one action at a time, and only for a confirmed caller. */
   async function act(run: () => Promise<unknown>) {
+    if (busy || auth.caller === null) return;
+    const by = auth.caller;
     busy = true;
     error = null;
     try {
       await run();
       await taskFeed.refresh();
     } catch (e) {
-      error = sourceError(e);
+      if (principalKey(auth.who) === by) error = sourceError(e);
     } finally {
       busy = false;
     }
@@ -89,9 +94,14 @@
     <span class="spacer"></span>
     <span class="faint small">{fmtRelative(task.startedAt)}</span>
     {#if cancellable && active}
-      <button class="btn sm" disabled={busy} onclick={() => act(cancel)}>Cancel</button>
+      <button class="btn sm" disabled={busy || auth.caller === null} onclick={() => act(cancel)}
+        >Cancel</button
+      >
     {:else if retry && !active}
-      <button class="btn sm" disabled={busy || auth.rechecking} onclick={() => act(retry)}
+      <button
+        class="btn sm"
+        disabled={busy || auth.caller === null || auth.rechecking}
+        onclick={() => act(retry)}
         >Retry</button
       >
     {/if}

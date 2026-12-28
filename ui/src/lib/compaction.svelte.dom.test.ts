@@ -359,3 +359,28 @@ test.each([
   expect(document.body.textContent).not.toContain('task alice-wiki');
   await page.end();
 });
+
+test('a compaction answered after its caller lost every grant is not followed', async () => {
+  const page = await open();
+  ask();
+  await settle(server);
+  server.holding = true;
+  submit();
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  server.holding = false;
+  await takeOver('none', 'alice');
+  await settle(server);
+  server.releaseAll();
+  await settle(server);
+  expect(toasts.items.map((t) => t.text)).toEqual(['Compaction of wiki started']);
+  vi.advanceTimersByTime(5000);
+  await settle(server);
+  expect(server.polls).toBe(0);
+  expect(document.body.textContent).not.toContain('task alice-wiki');
+  // nor does it appear when the grant returns
+  await takeOver('server-admin', 'alice');
+  await settle(server);
+  expect(server.polls).toBe(0);
+  await page.end();
+});

@@ -75,7 +75,7 @@
       if (!lease.stands() || reviewed !== pinned) return;
       if (!sameReview(pinned, live) || live.to.commit.seq !== r.sourceHead) {
         invalidateReview();
-        await ctrl.show(r);
+        await ctrl.show(r, { keepReview: true });
         return;
       }
       await (action === 'approve'
@@ -101,8 +101,10 @@
 
   $effect(() => {
     // without read access the caller keeps nothing, and the server says what is refused
-    const reader = auth.reader !== null && ds && !auth.can(ds, 'read') ? '' : auth.reader;
-    const context = [ds, filter, reader] as const;
+    const lost = auth.caller !== null && ds && !auth.can(ds, 'read');
+    // it goes at once, also while the reads wait after refusals
+    const reads = auth.reader !== null;
+    const context = [ds, filter, lost ? '' : auth.reader, reads] as const;
     untrack(() => void ctrl.setContext(...context));
   });
   $effect(() => {

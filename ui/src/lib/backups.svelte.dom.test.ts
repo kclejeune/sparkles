@@ -13,6 +13,7 @@ import { setAuthHooks, type Task } from './api';
 import { app, toasts } from './app.svelte';
 import { auth } from './auth.svelte';
 import {
+  buttons,
   may,
   reply,
   settle,
@@ -34,8 +35,10 @@ import {
   type Repository,
 } from './backups';
 import BackupsPanel from './components/BackupsPanel.svelte';
+import SourceTaskCard from './components/sources/SourceTaskCard.svelte';
 import TaskList from './components/TaskList.svelte';
 import TaskProgress from './components/TaskProgress.svelte';
+import { sourceTask } from './sources-fixture';
 import { taskFeed } from './tasks.svelte';
 import BackupsPage from '../routes/admin/backups/+page.svelte';
 
@@ -847,7 +850,7 @@ test('a linked task is read for a confirmed caller only', async () => {
   }
 });
 
-test.each(['closing', 'another dataset', 'another filter', 'the task leaving'])(
+test.each(['closing', 'another dataset', 'another filter', 'the task leaving', 'the task ending'])(
   'a cancel in the task list is not sent after %s',
   async (change) => {
     const view = await open('page');
@@ -865,7 +868,11 @@ test.each(['closing', 'another dataset', 'another filter', 'the task leaving'])(
         async () => {
           if (change === 'another dataset') props.dataset = 'notes';
           else if (change === 'another filter') props.filter = () => false;
-          else if (change === 'the task leaving') {
+          else if (change === 'the task ending') {
+            // the row stays, with the state that the feed read since
+            server.listState = 'done';
+            await taskFeed.refresh();
+          } else if (change === 'the task leaving') {
             server.listState = 'done';
             taskFeed.tasks = [];
           } else {
@@ -965,5 +972,42 @@ test('a task is followed by the same caller only while they may read its dataset
   await takeOver('read', 'alice');
   await settle(server);
   expect(polls()).toBeGreaterThan(before);
+  await view.end();
+});
+
+test('a source task is cancelled once, and only for a confirmed caller', async () => {
+  const view = await open('page');
+  await view.close();
+  const task = sourceTask({ id: '1-alice', state: 'running', cancellable: true });
+  const props = $state({ task, cancellable: true });
+  const card = mount(SourceTaskCard, { target: document.body, props });
+  await settle(server);
+  const cancel = () => buttons('Cancel')[0];
+  void auth.recheck();
+  // before the button shows that the caller is read again, and after
+  cancel().click();
+  await settle(server);
+  cancel().click();
+  await settle(server);
+  expect(server.writes, 'while the caller is read').toEqual([]);
+  server.answerRead();
+  await settle(server);
+  expect(server.writes, 'once the caller is confirmed').toEqual([]);
+  await whileWaiting(
+    () => {
+      cancel().click();
+      cancel().click();
+    },
+    () => {},
+  );
+  expect(server.writes).toEqual(['DELETE /$/tasks/1-alice']);
+  // the task can end while the token is awaited
+  server.writes = [];
+  await whileWaiting(
+    () => cancel().click(),
+    () => (props.cancellable = false),
+  );
+  expect(server.writes).toEqual([]);
+  await unmount(card);
   await view.end();
 });

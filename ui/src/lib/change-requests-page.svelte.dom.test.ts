@@ -53,6 +53,10 @@ const stamp = { by: 'user:x', at: AT };
 
 class RequestServer extends SimServer {
   writes: string[] = [];
+  /** Whether every read of the lists answers 401, although the caller stays signed in. */
+  refuses = false;
+  /** Whether the target moves just before a merge arrives. */
+  moves = false;
   /** The text of each review that arrived. */
   reviews: (string | undefined)[] = [];
   log: string[] = [];
@@ -122,6 +126,7 @@ class RequestServer extends SimServer {
       });
     }
     const [, , kind, ds, id, verb] = path.split('/');
+    if (this.refuses && kind !== 'prefixes') return reply({ error: 'sign in' }, 401);
     if (kind === 'prefixes') return reply({ prefixes: {} });
     if (!confirmed) this.faults.push(`${line} for ${by}`);
     // the page asks, and the server decides
@@ -183,6 +188,7 @@ class RequestServer extends SimServer {
       if (text.verdict === 'approve' && Number(seen?.[1]) !== text.head)
         this.faults.push(`${line} at ${text.head}, with ${seen?.[1]} shown`);
     }
+    if (verb === 'merge' && this.moves) return reply({ error: 'moved', code: 'head-moved' }, 409);
     return id ? reply({}) : reply(this.#request(`new-${ds}`, ds, by));
   }
 }
@@ -618,5 +624,64 @@ test.each([
   expect(server.writes).toHaveLength(1);
   expect(server.reviews).toHaveLength(left ? 0 : 1);
   expect(field('Review')?.value).toBe(left);
+  await page.end();
+});
+
+test('a caller who loses access keeps nothing, also while the reads wait after refusals', async () => {
+  const page = await review();
+  // the first refusal finds the same caller, and the second one that the grants are gone
+  for (const grant of ['server-admin', 'none'] as const) {
+    server.caller = { name: 'alice', grant };
+    void auth.unauthorized();
+    await settle(server);
+    server.answerRead();
+    await settle(server);
+  }
+  expect(detail()).toBeNull();
+  expect(document.body.textContent).not.toContain('by-alice');
+  // and with refusals that go on, nothing is read in a loop
+  server.refuses = true;
+  void auth.recheck();
+  await settle(server);
+  const before = server.log.length;
+  for (let i = 0; i < 8; i++) {
+    server.answerRead();
+    await settle(server);
+  }
+  expect(server.log.length - before).toBeLessThanOrEqual(6);
+  expect(document.body.textContent).not.toContain('by-alice');
+  await page.end();
+});
+
+test.each([
+  ['Approve', 0, 'before the check'],
+  ['Merge', 1, 'before the check'],
+  ['Merge', 1, 'before the merge'],
+] as const)('“%s” on request %i keeps the review when a branch moved %s', async (text, nth, at) => {
+  const page = await review(nth);
+  const id = openId();
+  if (at === 'before the check') server.head++;
+  server.moves = at === 'before the merge';
+  server.holding = true;
+  press(text);
+  await settle(server);
+  if (at === 'before the merge') {
+    server.release();
+    await settle(server);
+    expect(server.writes).toHaveLength(1);
+  }
+  type(field('Review'), 'typed since the press');
+  await settle(server);
+  server.holding = false;
+  server.releaseAll();
+  await settle(server);
+  expect(openId()).toBe(id);
+  expect(detail()?.textContent).toContain('A branch moved.');
+  expect(field('Review')?.value).toBe('typed since the press');
+  expect(server.reviews).toEqual([]);
+  // another request starts with an empty one
+  pick(1 - nth);
+  await settle(server);
+  expect(field('Review')?.value).toBe('');
   await page.end();
 });

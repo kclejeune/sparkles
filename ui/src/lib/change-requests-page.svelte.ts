@@ -108,7 +108,7 @@ export class ChangeRequestsPageState {
   #reviewGen = 0;
   /** Whose requests of which dataset the page holds. */
   #owner: string | null = null;
-  /** No caller is confirmed, so the page reads and sends nothing. */
+  /** No caller is confirmed, or the reads wait after refusals, so the page reads nothing. */
   #suspended = false;
 
   constructor(deps: Partial<ChangeRequestsDeps> = {}) {
@@ -123,17 +123,19 @@ export class ChangeRequestsPageState {
    * Apply a change of the dataset, the filter or the caller, which retires every request in
    * flight. `caller` is null while nobody is confirmed: the page then keeps what it shows and
    * reads nothing until a caller is. The same caller goes on with the open request, and
-   * another one starts over.
+   * another one starts over. Without `reads` a caller who lost access keeps nothing either, and
+   * the page reads for them later.
    */
   async setContext(
     currentDs: string | null,
     currentFilter: StateFilter,
     caller: string | null = 'local',
+    reads = true,
   ): Promise<void> {
     const sameView = this.ds === currentDs && this.filter === currentFilter;
     const owner = JSON.stringify([currentDs, caller]);
     const resumes = this.#suspended && sameView && owner === this.#owner;
-    this.#suspended = caller === null;
+    this.#suspended = caller === null || !reads;
     this.ds = currentDs;
     this.filter = currentFilter;
     this.#viewGen++;
@@ -238,15 +240,20 @@ export class ChangeRequestsPageState {
     }
   }
 
-  async show(r: ChangeRequest): Promise<void> {
+  /**
+   * Open `r`. With `keepReview` it is read again because a branch moved, and the review that
+   * is being typed on it stays.
+   */
+  async show(r: ChangeRequest, { keepReview = false } = {}): Promise<void> {
     if (!this.ds || this.#suspended) return;
     const currentDs = this.ds;
     const gen = ++this.#detailGen;
     try {
       const loaded = await this.#deps.getRequest(currentDs, r.id);
       if (gen !== this.#detailGen || this.ds !== currentDs) return;
+      const keeps = keepReview && this.open?.id === r.id;
       this.open = loaded;
-      this.#clearReview();
+      if (!keeps) this.#clearReview();
     } catch (e) {
       if (gen !== this.#detailGen || this.ds !== currentDs) return;
       this.#deps.toastError('Could not open the change request', e);
@@ -298,7 +305,7 @@ export class ChangeRequestsPageState {
       if (onMoved && e instanceof ApiError && e.code === 'head-moved') {
         if (gen === this.#detailGen && lease.stands() && this.open === target) {
           onMoved();
-          await this.show(target);
+          await this.show(target, { keepReview: true });
         }
         return;
       }

@@ -27,9 +27,8 @@ export const taskScope = () =>
 const readableScope = () => (auth.rechecking || auth.error !== null ? null : taskScope());
 
 /**
- * Who may go on seeing `task`, which the present caller was just shown: the same caller, while
- * they can read its dataset. The server also shows some tasks for other grants, such as those
- * on a branch, and they stay only while no grant changes.
+ * Who may see `task`, which the present caller started: the same caller, while they can read
+ * its dataset. A task can arrive after its caller lost that grant, and then nobody sees it.
  */
 export function taskAudience(task: api.Task): () => boolean {
   const sees = () => {
@@ -38,10 +37,8 @@ export function taskAudience(task: api.Task): () => boolean {
     const makes = task.kind === 'clone' || task.kind === 'backup-restore';
     return auth.can(task.dataset, 'read') || (makes && auth.can(task.target, 'read'));
   };
-  return untrack(() => {
-    const [by, scope, seen] = [principalKey(auth.who), taskScope(), sees()];
-    return () => principalKey(auth.who) === by && (seen ? sees() : taskScope() === scope);
-  });
+  const by = untrack(() => principalKey(auth.who));
+  return () => principalKey(auth.who) === by && sees();
 }
 
 type Read = { by: string; tasks: api.Task[]; error: string | null; loaded: boolean };

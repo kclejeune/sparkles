@@ -22,7 +22,7 @@
   import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
-  import { principalKey } from '$lib/auth';
+  import { LEVELS, principalKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import {
     MAIN,
@@ -75,18 +75,33 @@
     return b === MAIN ? path : `${path}?branch=${encodeURIComponent(b)}`;
   };
 
+  /** The caller and what they may do with the dataset and with both branches. */
+  const grants = $derived(
+    JSON.stringify([
+      principalKey(auth.who),
+      auth.who?.restricted?.[name] ?? null,
+      ...[name, onBranch(name, source), onBranch(name, target)].map((ds) =>
+        LEVELS.filter((level) => auth.can(ds, level)),
+      ),
+    ]),
+  );
+
   // --- the branches, for the source and target menus ------------------------------
 
   let branchList = $state<api.Branch[] | null>(null);
   $effect(() => {
     const ds = name;
-    if (!ds) return;
+    void grants;
+    branchList = null;
+    if (!ds || !auth.loaded) return;
+    let current = true;
     api.branches(ds).then(
       (l) => {
-        if (ds === name) branchList = l.branches;
+        if (current) branchList = l.branches;
       },
       () => {},
     );
+    return () => (current = false);
   });
 
   function choose(which: 'source' | 'target', value: string) {
@@ -116,8 +131,8 @@
   let includeReasoning = $state(false);
   let analysisProfile = $state('');
   let comparisonKey = '';
-  // the same caller read again compares nothing anew
-  const comparer = $derived(principalKey(auth.who));
+  // the same caller read again compares nothing anew, unless they can no longer read
+  const comparer = $derived(JSON.stringify([principalKey(auth.who), auth.can(name, 'read')]));
   const comparing = () => `${name}\0${source}\0${target}\0${comparer}`;
   /** Why the page read the branches again. */
   let note = $state<string | null>(null);
@@ -167,11 +182,15 @@
     void target;
     void includeReasoning;
     void analysisProfile;
+    // what was read under other grants may be hidden now
+    void grants;
     if (!auth.loaded) return;
     // what one caller compared and chose is not the next one's
     const key = comparing();
     untrack(() => {
       preview = null;
+      previewError = null;
+      cause = null;
       dry = null;
       if (key !== comparisonKey) {
         runs.claim('merge');
@@ -185,6 +204,7 @@
         note = null;
         refused = null;
         error = null;
+        consequences = null;
       }
       comparisonKey = key;
       void load();

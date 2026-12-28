@@ -32,6 +32,10 @@ type CallerLoad = PromiseWithResolvers<Whoami | null> & {
 /** The failure of an action whose lease ended before its request went out. */
 const NOT_SENT = 'The view closed or changed, or the signed-in account did, so nothing was sent.';
 
+/** Who `who` is and what they may do, or null while the caller is unknown. */
+const accessKey = (who: Whoami | null) =>
+  who && JSON.stringify([principalKey(who), who.server, who.datasets, who.restricted ?? null]);
+
 /** How long views wait to read again after a second refusal in a row, doubling up to the cap. */
 const REST_MS = 1000;
 const MAX_REST_MS = 60_000;
@@ -115,7 +119,8 @@ class AuthStore {
   /**
    * The confirmed caller for whom views read. A view that reads anew for each confirmed caller
    * follows this and not `caller`: a read that is refused has the caller read again, and when
-   * that confirms the same one every time, the views wait longer after each refusal.
+   * that confirms the same one with the same grants every time, the views wait longer after
+   * each refusal.
    */
   get reader(): string | null {
     return this.#resting ? null : this.caller;
@@ -126,7 +131,7 @@ class AuthStore {
     return this.holder(ds, need) === null ? null : this.reader;
   }
 
-  /** The caller was read. `again` says that a refusal asked for it and it is the same one. */
+  /** The caller was read. `again` says that a refusal asked for it and that nothing changed. */
   #pace(again: boolean) {
     clearTimeout(this.#rest);
     this.#resting = false;
@@ -250,9 +255,9 @@ class AuthStore {
         return;
       }
       this.config = result.config;
-      const before = principalKey(this.who);
+      const before = accessKey(this.who);
       this.who = result.who;
-      this.#pace(load.refused && before !== null && before === principalKey(this.who));
+      this.#pace(load.refused && before !== null && before === accessKey(this.who));
       this.error = null;
       load.resolve(this.who);
       // Publish the refreshed caller first, so login cannot redirect an expired

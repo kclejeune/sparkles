@@ -23,6 +23,7 @@ vi.mock('$app/state', () => ({
 
 class MergeServer extends SimServer {
   merges: string[] = [];
+  previews = 0;
 
   constructor() {
     super(['wiki']);
@@ -41,7 +42,11 @@ class MergeServer extends SimServer {
     if (path === '/$/server') return reply({ readOnly: false });
     if (path.startsWith('/$/branches/')) return reply({ branches: [] });
     if (path !== '/$/merge/wiki') return reply({ error: 'not here' }, 404);
-    if (method === 'GET') return reply(outcome);
+    if (!may(this.confirmed, 'read')) return reply({ error: 'refused' }, 403);
+    if (method === 'GET') {
+      this.previews++;
+      return reply(outcome);
+    }
     if (sent?.dryRun) {
       const changes = { total: 0, limit: 500, truncated: false, quads: [] };
       return reply({ dryRun: true, wouldCommit: true, outcome: 'commit', head: 2, changes });
@@ -185,5 +190,45 @@ test('a merge pressed as the page changes the comparison sends nothing', async (
   mergeButton()?.click();
   await settle(server);
   expect(server.merges).toEqual([]);
+  await close();
+});
+
+test('a comparison goes with the access to read it, and its choices with it', async () => {
+  const close = await open();
+  const shown = () => document.body.textContent?.includes('dev@3') ?? false;
+  const message = () => document.querySelector<HTMLInputElement>('.message input');
+  type(message(), 'from alice');
+  expect(shown()).toBe(true);
+  // the answers wait, so that only the change of the grants can clear the page
+  server.holding = true;
+  await takeOver('none', 'alice');
+  await settle(server);
+  expect(shown()).toBe(false);
+  expect(mergeButton()).toBeUndefined();
+  server.releaseAll();
+  await settle(server);
+  expect(document.body.textContent).toContain('Could not compare dev with main.');
+  await takeOver('write', 'alice');
+  await reviewed();
+  expect(shown()).toBe(true);
+  expect(message()?.value).toBe('');
+  await close();
+});
+
+test('a comparison is read again for other grants, and not for the same ones', async () => {
+  const close = await open();
+  expect(server.previews).toBe(1);
+  await takeOver('write', 'alice');
+  await reviewed();
+  // the first caller administers the server
+  expect(server.previews).toBe(2);
+  type(document.querySelector<HTMLInputElement>('.message input'), 'from alice');
+  await takeOver('write', 'alice');
+  await reviewed();
+  expect(server.previews).toBe(2);
+  await takeOver('admin', 'alice');
+  await reviewed();
+  expect(server.previews).toBe(3);
+  expect(document.querySelector<HTMLInputElement>('.message input')?.value).toBe('from alice');
   await close();
 });

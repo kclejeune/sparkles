@@ -80,13 +80,14 @@
 
   async function cancel() {
     const { id } = t;
-    if (!follows || cancelling || id !== shownId) return;
+    const stoppable = () => follows && t.id === id && isActive(t) && t.cancellable;
+    if (cancelling || id !== shownId || !stoppable()) return;
     const { tenure, caller } = auth;
     cancelling = true;
     try {
       await cancelTask(id, () => {
-        if (tenure.aborted || destroyed || !follows || t.id !== id)
-          throw new Error('The view or the account changed, so nothing was sent.');
+        if (tenure.aborted || destroyed || !stoppable())
+          throw new Error('The task, the view or the account changed, so nothing was sent.');
       });
     } catch (e) {
       if (auth.caller === caller) toasts.error('Could not cancel the task', e);

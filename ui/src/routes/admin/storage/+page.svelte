@@ -185,7 +185,8 @@
     try {
       const started = await api.compact(name, lease.beforeSend);
       if (!lease.mine()) return;
-      if (!same()) {
+      // the caller can also lose the grant before the answer, and then only learns that it runs
+      if (!same() || auth.holder(null, 'admin') === null) {
         toasts.push('info', `Compaction of ${name} started`, `Task ${started.id}`);
         return;
       }

@@ -103,14 +103,17 @@
     const { tenure, caller } = auth;
     // the row was drawn for this list, which the page can replace before or after the press
     const scope = dataset;
-    const listed = () =>
-      dataset === scope && shown.some((x) => x.id === t.id && x.startedAt === t.startedAt);
-    if (caller === null || cancelling[t.id] || !listed() || !mayCancel(t)) return;
+    // and the feed can bring another state of the task, such as its end
+    const listed = () => {
+      const row = shown.find((x) => x.id === t.id && x.startedAt === t.startedAt);
+      return dataset === scope && row !== undefined && mayCancel(row);
+    };
+    if (caller === null || cancelling[t.id] || !listed()) return;
     cancelling[t.id] = true;
     try {
       await cancelTask(t.id, () => {
         if (tenure.aborted || destroyed || !listed())
-          throw new Error('The list or the account changed, so nothing was sent.');
+          throw new Error('The task, the list or the account changed, so nothing was sent.');
       });
       if (auth.caller === caller) toasts.push('info', `Cancelling ${t.kind}`, `Task ${t.id}`);
       if (!destroyed) await taskFeed.refresh();
