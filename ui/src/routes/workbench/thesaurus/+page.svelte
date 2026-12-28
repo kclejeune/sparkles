@@ -85,6 +85,9 @@
   import Icon from '$components/Icon.svelte';
   import Modal from '$components/Modal.svelte';
   import RenameIriModal from '$components/RenameIriModal.svelte';
+  import { Button } from '$components/ui/button';
+  import * as DropdownMenu from '$components/ui/dropdown-menu';
+  import * as Tabs from '$components/ui/tabs';
   import WorkbenchContextBar from '$components/WorkbenchContextBar.svelte';
   import WorkbenchSessionActions from '$components/WorkbenchSessionActions.svelte';
   import WorkbenchSideErrors from '$components/WorkbenchSideErrors.svelte';
@@ -1080,6 +1083,55 @@
             {#each languages as l (l)}<option value={l}>{l}</option>{/each}
           </select>
         </label>
+        {#if head}
+          <label class="form-row">
+            Concept scheme
+            <select
+              class="select"
+              value={scheme ?? '*'}
+              onchange={(e) => nav({ scheme: e.currentTarget.value, iri: null })}
+              aria-label="Concept scheme"
+            >
+              {#each schemes as s (s)}<option value={s}>{nameOf(s)}</option>{/each}
+              <option value="*">All concepts</option>
+            </select>
+          </label>
+          {#if scheme}
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="thesaurus-scheme-details-btn"
+              onclick={() => nav({ iri: scheme, view: null, tab: null, kind: null })}
+              title="The scheme's labels, top concepts and notes">Scheme details</Button
+            >
+          {/if}
+          {#if tab === 'tree'}
+            <label class="form-row">
+              List
+              <select
+                class="select"
+                aria-label="List"
+                value={list}
+                onchange={(e) =>
+                  nav({
+                    kind: e.currentTarget.value === 'collections' ? 'collections' : null,
+                  })}
+              >
+                <option value="concepts">Concepts</option>
+                <option value="collections"
+                  >Collections{collections.length ? ` · ${fmtInt(collections.length)}` : ''}</option
+                >
+              </select>
+            </label>
+          {/if}
+          <label class="form-row small"
+            ><input
+              type="checkbox"
+              checked={inferences}
+              onchange={(e) => nav({ inferences: e.currentTarget.checked ? 'true' : null })}
+            />Search inferences</label
+          >
+        {/if}
       {/snippet}
     </WorkbenchContextBar>
   {/if}
@@ -1101,16 +1153,19 @@
   />
 
   {#if name && head}
-    <div class="tabs" role="tablist" aria-label="Thesaurus views">
-      {#each TAB_LABEL as [t, l] (t)}
-        <button
-          class="tab"
-          role="tab"
-          aria-selected={tab === t}
-          onclick={() => nav({ tab: t === 'tree' ? null : t })}>{l}</button
-        >
-      {/each}
-    </div>
+    <Tabs.Root
+      value={tab}
+      onValueChange={(v) => {
+        if (v && v !== tab) void nav({ tab: v === 'tree' ? null : v });
+      }}
+      class="tw:gap-0"
+    >
+      <Tabs.List variant="underline" aria-label="Thesaurus views" class="tw:w-full">
+        {#each TAB_LABEL as [t, l] (t)}
+          <Tabs.Trigger value={t}>{l}</Tabs.Trigger>
+        {/each}
+      </Tabs.List>
+    </Tabs.Root>
     {#if tab === 'history'}
       <section class="panel" aria-label="History">
         <div class="panel-body">
@@ -1129,57 +1184,74 @@
     {:else}
       <div class="panes split-view">
         <section class="panel side" aria-label="Thesaurus">
-          <div class="scheme-bar">
-            <label class="pick grow">
-              <span class="faint">Concept scheme</span>
-              <select
-                class="select"
-                value={scheme ?? '*'}
-                onchange={(e) => nav({ scheme: e.currentTarget.value, iri: null })}
-                aria-label="Concept scheme"
-              >
-                {#each schemes as s (s)}<option value={s}>{nameOf(s)}</option>{/each}
-                <option value="*">All concepts</option>
-              </select>
-            </label>
-            {#if scheme}
-              <button
-                class="btn sm"
-                onclick={() => nav({ iri: scheme, view: null, tab: null, kind: null })}
-                title="The scheme's labels, top concepts and notes">Scheme</button
-              >
-            {/if}
-            {#if !readonly}
-              <button class="btn sm" onclick={() => openCreate('scheme')}
-                ><Icon name="plus" size={13} /> Scheme</button
-              >
-            {/if}
-          </div>
-          <div class="search-bar">
+          <div
+            class="thesaurus-toolbar tw:flex tw:items-center tw:gap-sp-1-5 tw:border-b tw:border-border tw:p-sp-2"
+            data-testid="thesaurus-toolbar"
+          >
             <input
-              class="input"
+              class="input tw:h-ctl-sm tw:min-w-0 tw:flex-1 tw:text-sm"
               type="search"
               placeholder="Search labels in any language"
               aria-label="Search labels"
               bind:this={searchInput}
               bind:value={search}
             />
-            <select class="select sm" bind:value={searchLang} aria-label="Search language">
+            <select
+              class="select sm tw:h-ctl-sm tw:shrink-0"
+              bind:value={searchLang}
+              aria-label="Search language"
+            >
               <option value="">any language</option>
               {#each languages as l (l)}<option value={l}>{l}</option>{/each}
             </select>
+            {#if !readonly}
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger>
+                  {#snippet child({ props })}
+                    <Button
+                      {...props}
+                      variant="secondary"
+                      size="sm"
+                      class="tw:shrink-0"
+                      data-testid="thesaurus-new-trigger"
+                    >
+                      <Icon name="plus" size={13} />
+                      New
+                      <Icon name="chevronDown" size={12} />
+                    </Button>
+                  {/snippet}
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Content align="end" data-testid="thesaurus-new-menu">
+                  <DropdownMenu.Item
+                    data-testid="thesaurus-new-concept"
+                    onSelect={() => openCreate('concept')}
+                  >
+                    <Icon name="plus" size={13} />
+                    Concept
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    data-testid="thesaurus-new-scheme"
+                    onSelect={() => openCreate('scheme')}
+                  >
+                    <Icon name="plus" size={13} />
+                    Scheme
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Separator />
+                  <DropdownMenu.Item
+                    data-testid="thesaurus-new-collection"
+                    onSelect={() => openCreate('collection')}
+                  >
+                    <Icon name="plus" size={13} />
+                    Collection
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Root>
+            {/if}
           </div>
-          <label class="small"
-            ><input
-              type="checkbox"
-              checked={inferences}
-              onchange={(e) => nav({ inferences: e.currentTarget.checked ? 'true' : null })}
-            />Search inferences</label
-          >
-          {#if at}<small
+          {#if at}<small class="tw:px-sp-2 tw:pt-sp-1"
               >Search at {at}. Results open in Browse. The tree shows the branch head.</small
             >{/if}
-          {#if notice}<small role="status">{notice}</small>{/if}
+          {#if notice}<small class="tw:px-sp-2 tw:pt-sp-1" role="status">{notice}</small>{/if}
           {#if search.trim()}
             <div class="results" role="region" aria-label="Search results">
               {#if searching && !hits.length}<p class="faint pad">
@@ -1205,37 +1277,8 @@
                 >{/if}
             </div>
           {:else}
-            {#if tab === 'tree'}
-              <div class="list-bar">
-                <select
-                  class="select sm"
-                  aria-label="List"
-                  value={list}
-                  onchange={(e) =>
-                    nav({
-                      kind: e.currentTarget.value === 'collections' ? 'collections' : null,
-                    })}
-                >
-                  <option value="concepts">Concepts</option>
-                  <option value="collections"
-                    >Collections{collections.length
-                      ? ` · ${fmtInt(collections.length)}`
-                      : ''}</option
-                  >
-                </select>
-              </div>
-            {/if}
             {#if tab === 'tree' && list === 'concepts'}
-              <div class="tree-bar">
-                {#if !readonly}
-                  <button
-                    class="btn sm"
-                    onclick={() => openCreate('concept')}
-                    title={selected && kind === 'concept'
-                      ? 'New concept under the selection'
-                      : 'New top concept'}><Icon name="plus" size={13} /> Concept</button
-                  >
-                {/if}
+              <div class="tw:px-sp-2 tw:pt-sp-1-5 tw:pb-sp-1">
                 <span class="faint small">
                   {fmtInt(visibleRoots.length)}
                   {scheme ? 'top concepts' : 'concepts without a broader one'}
@@ -1296,19 +1339,12 @@
               {/if}
               {#if !readonly && tree.roots.length}
                 <p class="faint small pad">
-                  Drag a concept onto another to move it there. Hold Ctrl or Alt to add a broader
-                  concept and keep the old one.
+                  Drag a concept onto another to move it there. Hold the copy modifier key while
+                  dropping to add a broader concept and keep the old one.
                 </p>
               {/if}
             {:else if tab === 'tree' && list === 'collections'}
-              <div class="tree-bar">
-                {#if !readonly}
-                  <button class="btn sm" onclick={() => openCreate('collection')}
-                    ><Icon name="plus" size={13} /> Collection</button
-                  >
-                {/if}
-              </div>
-              <ul class="plain-list" aria-label="Collections">
+              <ul class="plain-list tw:pt-sp-1-5" aria-label="Collections">
                 {#each collections as c (c.iri)}
                   <li>
                     <button
@@ -1769,17 +1805,11 @@
 />
 
 <style>
-  .pick {
-    display: grid;
-    gap: 2px;
-    font-size: var(--fs-xs);
-    min-width: 0;
-  }
   .notice {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
+    gap: var(--sp-2);
+    padding: var(--sp-1-5) var(--sp-2-5);
     border-radius: var(--r);
     background: var(--spark-soft);
     font-size: var(--fs-sm);
@@ -1806,33 +1836,13 @@
   .detail {
     overflow: auto;
   }
-  .scheme-bar,
-  .search-bar,
-  .tree-bar {
-    display: flex;
-    gap: 6px;
-    align-items: end;
-    padding: 8px;
-    flex-wrap: wrap;
-  }
-  .search-bar {
-    padding-top: 0;
-  }
-  .search-bar .input {
-    flex: 1 1 10em;
-    min-width: 0;
-  }
   .grow {
     flex: 1 1 12em;
-  }
-  .list-bar {
-    display: flex;
-    padding: 8px 8px 0;
   }
   .tree-scroll,
   .results {
     overflow: auto;
-    padding: 0 6px 10px;
+    padding: 0 var(--sp-1-5) var(--sp-2-5);
   }
   .top-drop {
     margin: 0 8px 6px;

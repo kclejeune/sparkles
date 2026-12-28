@@ -40,8 +40,13 @@
   import OntoPreview from '$components/OntoPreview.svelte';
   import ShapeDefinition from '$components/ShapeDefinition.svelte';
   import FollowState from '$components/FollowState.svelte';
+  import Icon from '$components/Icon.svelte';
   import PageActions from '$components/PageActions.svelte';
   import Modal from '$components/Modal.svelte';
+  import { Button } from '$components/ui/button';
+  import * as Sheet from '$components/ui/sheet';
+
+  let mobileSheetOpen = $state(false);
 
   const q = $derived(page.url.searchParams);
   const name = $derived(q.get('ds') ?? app.current ?? '');
@@ -683,14 +688,230 @@
   <header class="page-head">
     <div class="title">
       <h1>SHACL shapes</h1>
-      <p class="muted">Author a shapes graph, check sample data and preview one commit.</p>
+      <p class="muted tw:hidden tw:md:block">
+        Author a shapes graph, check sample data and preview one commit.
+      </p>
     </div>
-    <PageActions>
-      <FollowState live={session.live} onretry={() => void load()} />
-    </PageActions>
+    <div class="tw:hidden tw:md:flex tw:items-center">
+      <PageActions>
+        <FollowState live={session.live} onretry={() => void load()} />
+      </PageActions>
+    </div>
+    {#if name}
+      <div class="tw:flex tw:items-center tw:gap-sp-1-5 tw:md:hidden">
+        <Sheet.Root bind:open={mobileSheetOpen}>
+          <Sheet.Trigger>
+            {#snippet child({ props })}
+              <Button
+                {...props}
+                variant="secondary"
+                size="sm"
+                data-testid="shapes-mobile-sheet-trigger"
+              >
+                <Icon name="sliders" size={14} />
+                Author &amp; validate
+              </Button>
+            {/snippet}
+          </Sheet.Trigger>
+          <Sheet.Content side="bottom" data-testid="shapes-mobile-sheet">
+            <Sheet.Header>
+              <Sheet.Title>Author &amp; validate</Sheet.Title>
+              <Sheet.Description>
+                {target} · {graph ?? 'Stored default graph'}{#if source}
+                  · Commit {source.head}{/if}
+              </Sheet.Description>
+            </Sheet.Header>
+            <div class="tw:flex tw:flex-col tw:gap-sp-3 tw:overflow-y-auto tw:px-sp-4 tw:py-sp-3">
+              <div class="tw:flex tw:flex-wrap tw:items-center tw:gap-sp-2">
+                <FollowState live={session.live} onretry={() => void load()} />
+                <button class="btn sm" disabled={loading} onclick={() => void load()}
+                  >Refresh</button
+                >
+                <button
+                  class="btn sm"
+                  disabled={!access.can('write') ||
+                    serverReadOnly ||
+                    !!source?.draft.dirty ||
+                    pending.size > 0}
+                  onclick={() => {
+                    mobileSheetOpen = false;
+                    void startSession();
+                  }}>Start session</button
+                >
+                {#if branch}
+                  <a
+                    class="btn ghost sm"
+                    href={`/ui/datasets/${encodeURIComponent(name)}/branches?branch=${encodeURIComponent(branch)}`}
+                    >Branches and merge</a
+                  >
+                {/if}
+              </div>
+
+              <div class="tw:grid tw:gap-sp-2">
+                <label
+                  >Branch<select
+                    class="select"
+                    value={branch ?? MAIN}
+                    onchange={(e) => void navigate({ branch: branchParam(e.currentTarget.value) })}
+                    >{#each branchList as b (b.name)}<option value={b.name}
+                        >{b.name}{b.protected ? ' · protected' : ''}</option
+                      >{/each}</select
+                  ></label
+                >
+                <div class="tw:flex tw:items-end tw:gap-sp-2">
+                  <label class="tw:min-w-0 tw:flex-1"
+                    >Shapes graph<input
+                      class="input"
+                      bind:value={graphInput}
+                      placeholder="Default graph, or enter a graph IRI"
+                    /></label
+                  >
+                  <button
+                    class="btn sm"
+                    onclick={() => {
+                      mobileSheetOpen = false;
+                      void setGraph();
+                    }}>Open graph</button
+                  >
+                </div>
+              </div>
+
+              {#if source}
+                <div
+                  class="tw:flex tw:flex-col tw:gap-sp-2 tw:border-t tw:border-border tw:pt-sp-2-5"
+                >
+                  <span class="tw:text-xs tw:font-semibold tw:text-muted-foreground">Authoring</span
+                  >
+                  <div class="tw:flex tw:flex-wrap tw:gap-sp-1-5">
+                    <button
+                      class="btn sm"
+                      disabled={readonly || loading}
+                      onclick={() => {
+                        mobileSheetOpen = false;
+                        newShape('node');
+                      }}>New node shape</button
+                    >
+                    <button
+                      class="btn sm"
+                      disabled={readonly || loading}
+                      onclick={() => {
+                        mobileSheetOpen = false;
+                        newShape('property');
+                      }}>New property shape</button
+                    >
+                    <button
+                      class="btn ghost sm"
+                      disabled={readonly || pending.size > 0 || source.draft.cursor === 0}
+                      onclick={() => localUndo()}>Undo draft</button
+                    >
+                    <button
+                      class="btn ghost sm"
+                      disabled={readonly ||
+                        pending.size > 0 ||
+                        source.draft.cursor >= source.draft.states.length - 1}
+                      onclick={() => localUndo(true)}>Redo draft</button
+                    >
+                    <button
+                      class="btn ghost sm"
+                      disabled={!canSubmit ||
+                        source.draft.dirty ||
+                        !session.done.length ||
+                        access.restricted}
+                      onclick={() => revert()}>Undo commit</button
+                    >
+                    <button
+                      class="btn ghost sm"
+                      disabled={!canSubmit ||
+                        source.draft.dirty ||
+                        !session.undone.length ||
+                        access.restricted}
+                      onclick={() => revert(true)}>Redo commit</button
+                    >
+                    <button
+                      class="btn sm"
+                      aria-pressed={diagramOpen}
+                      onclick={() => {
+                        diagramOpen = !diagramOpen;
+                        mobileSheetOpen = false;
+                      }}>Diagram</button
+                    >
+                    <button
+                      class="btn sm"
+                      onclick={() => {
+                        textOpen = !textOpen;
+                        mobileSheetOpen = false;
+                      }}>View Turtle</button
+                    >
+                  </div>
+                </div>
+
+                <div
+                  class="tw:flex tw:flex-col tw:gap-sp-2 tw:border-t tw:border-border tw:pt-sp-2-5"
+                >
+                  <div class="tw:flex tw:items-center tw:justify-between tw:gap-sp-2">
+                    <span class="tw:text-xs tw:font-semibold tw:text-muted-foreground"
+                      >Sample validation</span
+                    >
+                    <label class="check"
+                      ><input type="checkbox" bind:checked={live} />Live check</label
+                    >
+                  </div>
+                  <label
+                    >Sample selection<select
+                      class="select"
+                      aria-label="Mobile sample selection"
+                      bind:value={sampleMode}
+                      ><option value="nodes">Explicit focus nodes</option><option value="targets"
+                        >All targets in the sample graph</option
+                      ></select
+                    ></label
+                  >
+                  {#if sampleMode === 'nodes'}
+                    <label
+                      >Sample nodes<textarea
+                        class="input"
+                        rows="2"
+                        bind:value={samples}
+                        placeholder="One IRI or blank-node label per line, up to 100"
+                      ></textarea></label
+                    >
+                  {/if}
+                  <div class="tw:flex tw:flex-wrap tw:items-end tw:gap-sp-2">
+                    <label class="tw:min-w-0 tw:flex-1"
+                      >Data graph<input
+                        class="input"
+                        bind:value={dataGraph}
+                        placeholder="default, union or graph IRI"
+                      /></label
+                    >
+                    <label class="check"
+                      ><input type="checkbox" bind:checked={reasoning} />Include inferences</label
+                    >
+                    <button
+                      class="btn sm"
+                      disabled={!ready ||
+                        pending.size > 0 ||
+                        (sampleMode === 'nodes' && !samples.trim())}
+                      onclick={() => validationTick++}>Validate samples</button
+                    >
+                  </div>
+                  <p
+                    class="tw:m-0 tw:text-xs"
+                    aria-live="polite"
+                    class:conforms={validation?.conforms}
+                  >
+                    {validationStatus}
+                  </p>
+                </div>
+              {/if}
+            </div>
+          </Sheet.Content>
+        </Sheet.Root>
+      </div>
+    {/if}
   </header>
   {#if !name}<p class="faint">Choose a dataset to author shapes.</p>{:else}
-    <div class="source-controls">
+    <div class="source-controls tw:hidden tw:md:flex">
       <label
         >Branch<select
           class="select"
@@ -723,7 +944,7 @@
           >Branches and merge</a
         >{/if}
     </div>
-    <p class="identity">
+    <p class="identity tw:truncate">
       {target} · {graph ?? 'Stored default graph'}{#if source}
         · Commit {source.head}{/if}
     </p>
@@ -748,7 +969,7 @@
         <span class="spinner"></span> Reading the complete shapes graph…
       </p>{/if}
     {#if source}
-      <div class="editor-actions">
+      <div class="editor-actions tw:hidden tw:md:flex">
         <button class="btn" disabled={readonly || loading} onclick={() => newShape('node')}
           >New node shape</button
         ><button class="btn" disabled={readonly || loading} onclick={() => newShape('property')}
@@ -1036,11 +1257,15 @@
 
 <style>
   .source-controls,
-  .editor-actions,
+  .editor-actions {
+    gap: var(--sp-2);
+    align-items: center;
+    flex-wrap: wrap;
+  }
   .sample-options,
   .draft-actions {
     display: flex;
-    gap: 8px;
+    gap: var(--sp-2);
     align-items: center;
     flex-wrap: wrap;
   }
