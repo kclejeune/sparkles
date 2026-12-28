@@ -1,0 +1,89 @@
+---
+description: Scoped MCP server over stdio and Streamable HTTP, grounded plain-language Ask queries, model provider routing, and write approval queues.
+---
+
+# MCP server and grounded Ask
+
+Language models guess predicates and fabricate facts when querying a knowledge graph without schema grounding or write controls. Sparkles exposes datasets to coding and research agents over the Model Context Protocol (MCP) and translates plain-language Ask questions into checked, cited SPARQL queries.
+
+To inspect grounded answers and cited steps in the browser, start a server and open `/ui/ask` (or press `Shift+A` from any dataset page).
+
+## MCP server
+
+Sparkles serves MCP over stdio for local clients and over Streamable HTTP at `/$/mcp` when running `sparkles serve --mcp`.
+
+```http
+POST /$/mcp
+GET  /$/mcp
+```
+
+Launch a read-only stdio MCP server against a local dataset, or expose MCP on a running HTTP server with OAuth 2.1 sign-in:
+
+```sh
+sparkles mcp --loc ./catalog --profile explore
+sparkles serve --loc ./catalog --mcp --mcp-profile explore --mcp-require-auth
+```
+
+MCP profiles scope which tools an agent sees: `all` (default), `explore` (read-only schema, SPARQL, paths, impact, and recommendations), `memory` (cited facts, recall, timelines, and shape templates), or admin subsets. HTTP MCP executes under the authenticated caller's dataset and graph grants, and publishes RFC 9728 OAuth metadata when `--mcp-require-auth` is enabled.
+
+### Guarded writes and scratch branches
+
+Writes over MCP are disabled by default and require explicit opt-in flags plus write grants. Enabled write tools refuse `LOAD`, enforce active SHACL and ShEx write guards, and accept dry-run previews and `ifHead` preconditions.
+
+Setting `sparqlUpdates` to `"review"` redirects `main` updates onto a per-agent proposal branch instead of committing directly. Stored updates publish as typed MCP tools with optional ASK or SHACL preconditions, and approved metrics publish as versioned tools that Ask can invoke directly without a model call. Scratch-branch tools create, preview-merge, hand off to reviewers, and expire idle branches automatically via TTL.
+
+## Grounded Ask
+
+Ask pins one dataset snapshot, gathers bounded schema context and entity links visible to the caller, drafts SPARQL through a configured model provider, executes the query, and repairs empty or failing queries before returning an answer with row citations.
+
+```http
+POST /{ds}/ask
+GET  /$/settings/{ds}/assistant
+PUT  /$/settings/{ds}/assistant
+```
+
+Ask a plain-language question against a running dataset over HTTP:
+
+```sh
+curl -X POST http://localhost:3030/catalog/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"Which services depend on the primary billing database?"}'
+```
+
+For quick terminal lookups against a local store, run `sparkles ask` directly:
+
+```sh
+sparkles ask --loc ./catalog "Which services depend on the primary billing database?"
+```
+
+![Ask answer view showing cited rows, generated SPARQL, and follow-up controls](../images/ask-answer.png)
+
+On the 74-question Text2SPARQL'25 `db25` benchmark over DBpedia (1.01B quads, exploration enabled, measured on a shared laptop), strict accuracy ranges from 50% on Haiku 5.5 ($0.0020 per question) to 62% on Opus 5.5 ($0.0613 per question; see [Natural-language results](../benchmarks/natural-language/RESULTS.md)).
+
+### Grounding, repair, and the browser thread
+
+Grounding follows visible redirects and alias links, supplies readable named-graph inventories, and declares familiar prefixes automatically. On an empty result or syntax error, Ask runs bounded exploration and repair turns before escalating to a stronger configured model role.
+
+In `/ui/ask`, active pages attach their current resource or query as context chips, stream step progress with a Stop button, and keep grant-checked history threads. Ask history re-checks Query and Info grants against the pinned snapshot before revealing saved answers.
+
+## Model providers and policies
+
+Ask, document extraction, and GraphRAG community summaries read ordered provider roles configured through `/$/models` or `--model-config`.
+
+```http
+GET /$/models
+PUT /$/models
+```
+
+Sparkles supports local Ollama instances alongside OpenAI-compatible and Anthropic endpoints using sealed named secrets. Per-dataset assistant settings at `/$/settings/{ds}/assistant` control whether query rows may leave the server, set per-request budgets and deadlines, and govern history retention.
+
+![Models settings screen configuring provider endpoints, roles, and API key status](../images/models-settings.png)
+
+## Tradeoffs and limits
+
+- **Model requirement:** Ask requires a configured model provider; [Agent memory](agent-memory-and-graphrag.md) works without any model or API key.
+- **Semantic ambiguity:** verified SPARQL guarantees valid execution against the graph, though ambiguous phrasing or homonyms can still produce a misread query.
+- **Restricted Ask history:** reading saved Ask answers backed by GraphRAG reports or restricted policy views requires unrestricted read access when the backing projection cannot be verified.
+- **CLI cold context:** standalone `sparkles ask` runs rebuild schema grounding context on each invocation; persistent servers reuse cached dataset statistics.
+
+For exact MCP tool profiles, request payloads, and model config schemas, see [HTTP and protocol API](../reference/http-api.md) and [Config, flags, and environment](../reference/configuration.md). For cited agent memory and document ingestion, see [Agent memory, GraphRAG, and ingestion](agent-memory-and-graphrag.md).
