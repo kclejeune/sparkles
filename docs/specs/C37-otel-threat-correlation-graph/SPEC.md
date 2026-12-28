@@ -3,7 +3,7 @@
 > **Status:** specified (post-0.1.0, Wave G).
 >
 > **Roadmap:** [item 1825](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks post-`0.1.0`
-> Wave G delivery so this work does not expand or delay `v0.1.0-rc.1`.
+> Wave G delivery.
 >
 > **Landing page:** [README.md](README.md) · **Related specs:**
 > [A01](../A01-shared-entity-representation/README.md),
@@ -50,25 +50,28 @@ without turning the RDF store into a raw debug log lake.
 ### Goals
 
 - **OTLP receiver and batched ingestion:** accept OTLP HTTP/protobuf and gRPC traffic
-  at `/v1/traces`, `/v1/logs` and `/v1/metrics`, sustaining 5,000 to 10,000 distilled
+  at `/v1/traces`, `/v1/logs` and `/v1/metrics`, targeting 5,000 to 10,000 distilled
   events per second in 1 to 5 s group-committed batches without stalling concurrent
   analytical readers.
 - **Two-tier telemetry retention:** retain all security, audit and eBPF events, all
-  `WARN`, `ERROR` and anomalous tail-sampled traces, and 1 to 5% head-sampled normal
+  `WARN`, `ERROR` and `FATAL` logs, all tail-sampled traces carrying an `ERROR` span,
+  correlated elevated log or anomaly, and 1 to 5% post-tail sampled normal `OK`/`UNSET`
   traces inside Sparkles with Tantivy full-text search, while linking optional Tier-2
   raw logs (VictoriaLogs or Quickwit on S3 or R2) by `trace_id`, service and time
   window.
 - **Correlated build and runtime graph:** map CycloneDX and SPDX SBOMs, OSV, NVD, CISA
   KEV, CrowdSec decisions, GitHub advisories and deployment inventories onto one RDF
-  1.2 ontology with quoted-triple provenance and [C25](../C25-evidence-and-assessments.md)
-  entity resolution.
+  1.2 ontology with asserted triple annotations and
+  [C25](../C25-evidence-and-assessments.md) entity resolution.
 - **Standing detection and graph analytics:** run standing [F13](../F13-incremental-views-and-provenance.md)
-  incremental views alongside OWL 2 RL/QL and SHACL-AF rules to emit witnessed alerts,
-  paired with [F14](../F14-graph-algorithms.md) attack-path, blast-radius, PageRank,
-  weakly connected component (WCC) and anomaly-scoring queries.
+  incremental views (with dedicated F13-owned output graphs) alongside OWL 2 RL/QL and
+  SHACL-AF rules to emit witnessed alerts, paired with [F14](../F14-graph-algorithms.md)
+  attack-path, blast-radius, PageRank, weakly connected component (WCC) and
+  anomaly-scoring queries.
 - **Temporal forensic replay and UI:** provide a Threat Dashboard view in the web UI
   with direct drill-down into optional Tier-2 raw logs and
-  [F06](../F06-snapshots-and-point-in-time.md) historical snapshot replay.
+  [F06](../F06-snapshots-and-point-in-time.md) historical snapshot replay within
+  retained history windows or named snapshots.
 
 ### Out of scope
 
@@ -83,8 +86,6 @@ without turning the RDF store into a raw debug log lake.
   collection and host enforcement.
 - **Full SIEM replacement for compliance log archiving:** long-term cold compliance log
   vaults and proprietary SIEM query languages remain outside Sparkles.
-- **Release `0.1.0` blocking scope:** all phases of C37 are scoped to post-`0.1.0` Wave
-  G and add zero prerequisites to `v0.1.0-rc.1`.
 
 ### Alternatives considered
 
@@ -120,54 +121,62 @@ flowchart LR
     Agents["eBPF, auditd, CrowdSec, App OTel SDKs"] --> OtelCol["OTel Collector (dual export)"]
     Feeds["CycloneDX/SPDX SBOMs, OSV, NVD, KEV, GitHub"] --> Connectors["Batch & Webhook Connectors"]
 
-    OtelCol -->|"Security, audit, eBPF (100%), WARN/ERROR traces (100%), normal traces (1-5%)"| OtlpRx["Sparkles OTLP Receiver + Sampler"]
+    OtelCol -->|"Security, audit, eBPF & WARN+ logs (100%); ERROR/correlated traces (100%); normal traces (1-5% post-tail)"| OtlpRx["Sparkles OTLP Receiver + Tail Sampler"]
     OtlpRx -->|"1-5 s group-committed batches"| RdfStore["Sparkles RDF 1.2 Store + Tantivy"]
     Connectors --> RdfStore
 
     OtelCol -.->|"Optional Tier-2: 100% INFO/DEBUG firehose"| RawLogs["VictoriaLogs / Quickwit (S3/R2)"]
 
-    RdfStore --> Ivm["F13 Standing Views + OWL/Rules"]
-    RdfStore --> GraphAlgo["F14 Graph Analytics (sparkles-graph)"]
-    Ivm --> Dash["Threat Dashboard UI + C21 Alerts"]
+    RdfStore --> Ivm["F13 Standing Views (urn:x-sparkles:sec:view:*)"]
+    RdfStore --> GraphAlgo["F14 Graph Analytics (urn:x-sparkles:sec:analytics)"]
+    Ivm --> Dash["Threat Dashboard UI + C21 Alerts + Triage Graph"]
     GraphAlgo --> Dash
     Dash -.->|"Drill-down by trace_id, service, time window"| RawLogs
 ```
 
-Tier 1 operates standalone with zero external log dependencies up to 5,000 to 10,000
-distilled events per second, using Tantivy full-text search over retained high-signal
-logs. Adding Tier 2 requires only a second exporter in the OTel Collector and a
-configured query template in Sparkles; no raw log bodies cross into Sparkles during
-normal operation, and Tier-2 outages never disrupt Tier-1 ingestion or detection.
+Tier 1 operates standalone with zero external log dependencies, using Tantivy full-text
+search over retained high-signal logs and targeting 5,000 to 10,000 distilled events
+per second as an unmeasured design target to be qualified on quiet Intel hardware
+during Phase 1 and Phase 3 acceptance. Adding Tier 2 requires only a second exporter in
+the OTel Collector and a configured query template in Sparkles; no raw log bodies cross
+into Sparkles during normal operation, and Tier-2 outages never disrupt Tier-1
+ingestion or detection.
 
 ### Security, telemetry and SBOM ontology
 
 The threat graph uses the `sec:` namespace (`urn:x-sparkles:security:`) with explicit
-named graphs separating volatile telemetry, build inventories, external threat feeds
-and derived detections so retention policies and [C12](../C12-graph-access-control.md)
-grants apply independently per domain.
+named graphs separating volatile telemetry, build inventories, external threat feeds,
+F13-owned standing view outputs, independently written analytics and editable analyst
+triage state so retention policies, F13 output-graph ownership and
+[C12](../C12-graph-access-control.md) grants apply cleanly per domain.
 
-| Named graph | Owned records | Retention policy |
+| Named graph | Owned records | Writer and retention policy |
 |---|---|---|
-| `urn:x-sparkles:sec:telemetry` | Distilled spans, service-call edges, eBPF process and socket events, `auditd` records, high-signal logs | Rolling window (configurable days) with aggregated topology summaries |
-| `urn:x-sparkles:sec:inventory` | Hosts, containers, deployments, running image digests, packages, CycloneDX/SPDX SBOM components | Valid-time intervals ([C27](../C27-valid-time-profiles.md)) updated per deploy |
-| `urn:x-sparkles:sec:intel` | OSV, NVD, CISA KEV advisories, GitHub security advisories, CrowdSec IP decisions | Versioned feed snapshots with withdrawal tracking |
-| `urn:x-sparkles:sec:alerts` | Standing F13 alert outputs, anomaly scores, attack-path witnesses, triage states | Retained until archived or resolved |
+| `urn:x-sparkles:sec:telemetry` | Distilled spans, service-call edges, eBPF process and socket events, `auditd` records, high-signal logs | Collector principals; rolling window (configurable days) with aggregated topology summaries |
+| `urn:x-sparkles:sec:inventory` | Hosts, containers, deployments, running image digests, packages, CycloneDX/SPDX SBOM components | Inventory/SBOM connectors; valid-time intervals ([C27](../C27-valid-time-profiles.md)) updated per deploy |
+| `urn:x-sparkles:sec:intel` | OSV, NVD, CISA KEV advisories, GitHub security advisories, CrowdSec IP decisions | Threat-feed connectors; versioned feed snapshots with withdrawal tracking |
+| `urn:x-sparkles:sec:view:<rule>` | Materialized F13 standing detection alert outputs for `<rule>` | Exclusively owned by [F13](../F13-incremental-views-and-provenance.md) (`urn:x-sparkles:principal:views`; external writes fail with `409 view-graph`) |
+| `urn:x-sparkles:sec:analytics` | Scheduled or on-demand F14 attack-path witnesses, blast-radius subgraphs, PageRank/WCC clusters and anomaly scores | Analytics job principal; retained per job run or until superseded |
+| `urn:x-sparkles:sec:triage` | Analyst-editable alert acknowledgments, assignments, suppressions and resolution notes referencing alert IRIs | Analyst/UI principals; retained until archived or resolved |
 
 Domain entities cover services, deployments, hosts, processes, network flows, trace
 spans, log events, artifacts, SBOM components, vulnerabilities, advisories, threat
-decisions and alerts. The TriG fragment below shows how RDF 1.2 quoted-triple
-annotations attach source and timing provenance to a runtime socket event linked to an
-SBOM component:
+decisions and alerts. The TriG fragment below shows how RDF 1.2 asserted triple
+annotations (`{| ... |}`) attach source and timing provenance to a runtime socket event
+whose process links directly to an inventoried deployment and SBOM component:
 
-```turtle
+```trig
 PREFIX sec: <urn:x-sparkles:security:>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 GRAPH <urn:x-sparkles:sec:telemetry> {
-  << <urn:sec:proc:9f2a> sec:connectedTo <urn:sec:ip:203.0.113.42> >>
-      sec:observedAt "2026-12-28T15:00:02Z"^^xsd:dateTime ;
-      sec:sourceAgent <urn:sec:agent:tetragon-node-04> ;
-      sec:traceId "4bf92f3577b34da6a3ce929d0e0e4736" .
+  <urn:sec:proc:9f2a> a sec:Process ;
+      sec:runsInDeployment <urn:sec:deploy:edge-api> ;
+      sec:connectedTo <urn:sec:ip:203.0.113.42> {|
+          sec:observedAt "2026-12-28T15:00:02Z"^^xsd:dateTime ;
+          sec:sourceAgent <urn:sec:agent:tetragon-node-04> ;
+          sec:traceId "4bf92f3577b34da6a3ce929d0e0e4736"
+      |} .
 }
 
 GRAPH <urn:x-sparkles:sec:inventory> {
@@ -177,11 +186,12 @@ GRAPH <urn:x-sparkles:sec:inventory> {
 }
 ```
 
-- **RDF 1.2 quoted triples for provenance:** edge and membership assertions carry
-  quoted-triple annotations linking each observation to its agent, timestamp, trace
-  identifier and [C25](../C25-evidence-and-assessments.md) source revision. When an
-  advisory is withdrawn or a service edge expires, provenance links trace which
-  observations supported each derived alert.
+- **RDF 1.2 asserted triple annotations for provenance:** edge and membership
+  assertions carry `{| ... |}` reifier annotations linking each observation to its
+  agent, timestamp, trace identifier and [C25](../C25-evidence-and-assessments.md)
+  source revision while keeping the base triple asserted for ordinary SPARQL pattern
+  matching. When an advisory is withdrawn or a service edge expires, provenance links
+  trace which observations supported each derived alert.
 - **Cross-source entity resolution:** deployments, container digests, PURLs
   (`pkg:nix/...`, `pkg:cargo/...`, `pkg:oci/...`), CPEs, hostnames and IP addresses
   resolve through [A01](../A01-shared-entity-representation/README.md) identifier
@@ -207,21 +217,29 @@ POST /v1/metrics (application/x-protobuf | application/json)
 An optional gRPC listener serves the standard `opentelemetry.proto.collector.*`
 services over the same ingestion pipeline and authentication middleware.
 
-- **Classification and sampling:** every incoming batch passes through a deterministic
-  in-memory classifier before RDF translation. Security, `auditd` and eBPF events pass
-  at 100%. Traces containing any `WARN` or `ERROR` status, security-tagged span, policy
-  violation or latency outlier pass at 100% via a bounded in-memory tail-sampling ring
-  (configurable span buffer and 10 to 30 s decision window). Normal traces and metric
-  topology edges pass at a configurable 1 to 5% head-sampling rate while aggregating
-  edge counts and latency histograms per `(src_service, dst_service, window)` pair.
+- **Signal classification, log-to-trace correlation and deferred tail sampling:** every
+  incoming batch passes through a deterministic in-memory classifier that distinguishes
+  OTel **span status** (`UNSET`, `OK`, `ERROR`) from OTel **log severity** (`WARN`,
+  `ERROR`, `FATAL`, severity number ≥ 13). Security, `auditd` and eBPF events, as well
+  as all `WARN`, `ERROR` and `FATAL` log records, pass at 100%. Incoming spans and
+  trace-linked logs buffer in a bounded in-memory tail-sampling ring for a configurable
+  10 to 30 s decision window before any irreversible drop decision is made. Any `ERROR`
+  span, security-tagged span, policy violation, latency outlier or correlated `WARN`,
+  `ERROR` or `FATAL` log (or security/eBPF event carrying the same `trace_id`) promotes
+  the entire trace to 100% retention even when all spans report `OK` or `UNSET` status.
+  Only after the tail window closes without an elevation trigger does deterministic
+  `trace_id`-hashed sampling retain the configured 1 to 5% normal trace sample while
+  preserving aggregated edge counts and latency histograms per
+  `(src_service, dst_service, window)` pair across all observed traffic.
 - **Group-committed micro-batching:** accepted records accumulate in a memory-bounded
   staging buffer flushed every 1 to 5 s (or when the quad count reaches a configurable
   ceiling such as 25,000 quads) as one durable [X09](../X09-group-commit-by-default.md)
   commit tagged with a per-collector `Sparkles-Write-Source` ordering key.
 - **Tantivy high-signal indexing:** log bodies, command lines, process paths and alert
-  summaries written to `urn:x-sparkles:sec:telemetry` and `urn:x-sparkles:sec:alerts`
-  index into [F03](../F03-full-text-search/README.md) Tantivy entity documents so
-  analysts combine BM25 keyword search with SPARQL graph patterns in one query.
+  summaries written to `urn:x-sparkles:sec:telemetry`, `urn:x-sparkles:sec:view:<rule>`,
+  `urn:x-sparkles:sec:analytics` and `urn:x-sparkles:sec:triage` index into
+  [F03](../F03-full-text-search/README.md) Tantivy entity documents so analysts combine
+  BM25 keyword search with SPARQL graph patterns in one query.
 - **Bounded telemetry retention:** a scheduled [C26](../C26-durable-jobs-and-delivery.md)
   compaction job retires telemetry quads older than the configured retention horizon
   while preserving topology summaries, deployments and alert witnesses. Until Wave G
@@ -231,7 +249,7 @@ services over the same ingestion pipeline and authentication middleware.
 ### Standing detection, graph analytics and UI
 
 Detection combines incremental views, ontological inference and graph algorithms over
-the same MVCC snapshot.
+the same MVCC snapshot while respecting strict graph ownership boundaries.
 
 - **OWL 2 RL/QL and rule evaluation:** ontology axioms map vulnerability classes
   (such as `sec:ActiveExploit` for KEV-listed CVEs or `sec:InternetExposedService` from
@@ -239,29 +257,42 @@ the same MVCC snapshot.
   (`sec:dependsOn`). Rules written in SHACL-AF or Datalog ([F17](../F17-query-time-reasoning.md),
   [F23](../F23-reasoner-core/README.md)) derive candidate exposure links and record
   [F18](../F18-explanations-and-entailment-diffs.md) derivation witnesses.
-- **Standing F13 incremental views:** high-priority detections run as asynchronous
-  [F13](../F13-incremental-views-and-provenance.md) views that incrementally update on
-  each committed telemetry or advisory batch. Examples include a process spawning an
-  outbound connection to a CrowdSec-banned IP inside a deployment carrying a KEV
-  package, or a privileged `auditd` credential access followed by lateral service calls.
-  Alert additions trigger [C21](../C21-outbound-notifications.md) webhooks, email or
-  ntfy notifications with deduplication keys.
+- **Standing F13 incremental views and output-graph ownership:** high-priority
+  detections run as asynchronous [F13](../F13-incremental-views-and-provenance.md)
+  `graph` views, each writing exclusively to its dedicated output graph
+  `urn:x-sparkles:sec:view:<rule>` (or as `table` views queried via `SERVICE view:read`).
+  Per F13 §2.2, `urn:x-sparkles:principal:views` owns each view graph exclusively and
+  direct writes from connectors, analytics jobs or analysts fail with `409 view-graph`.
+  Analyst triage updates therefore write strictly to `urn:x-sparkles:sec:triage`,
+  linking back to alert IRIs emitted by `urn:x-sparkles:sec:view:<rule>` or
+  `urn:x-sparkles:sec:analytics`. Examples include a process spawning an outbound
+  connection to a CrowdSec-banned IP inside a deployment carrying a KEV package, or a
+  privileged `auditd` credential access followed by lateral service calls. Alert
+  additions trigger [C21](../C21-outbound-notifications.md) webhooks, email or ntfy
+  notifications with deduplication keys.
 - **Graph analytics (`sparkles-graph`):** analysts and scheduled jobs invoke
   [F14](../F14-graph-algorithms.md) `SERVICE algo:...` and [F07](../F07-path-search.md)
-  `SERVICE path:search` over the correlated graph for shortest and k-shortest attack
-  paths from internet-exposed endpoints to sensitive assets, blast-radius reachability
-  from a compromised host or package, PageRank centrality over service dependencies,
-  weakly connected components (WCC) for isolated lateral-movement clusters, and
-  fraud-style structural anomaly scoring (triangle/community breaks and sudden degree
-  spikes).
+  `SERVICE path:search` over the correlated graph, writing persisted results into
+  `urn:x-sparkles:sec:analytics` (never into F13 view graphs) for shortest and
+  k-shortest attack paths from internet-exposed endpoints to sensitive assets,
+  blast-radius reachability from a compromised host or package, PageRank centrality
+  over service dependencies, weakly connected components (WCC) for isolated
+  lateral-movement clusters, and structural anomaly scoring (triangle/community breaks
+  and sudden degree spikes).
 - **Threat Dashboard UI, Tier-2 drill-down and temporal replay:** Phase 4 adds a Threat
-  Dashboard route in `ui/` showing active standing alerts, blast-radius subgraphs,
-  CVE-to-deployment matrices and high-signal Tantivy log search. Every alert and span
+  Dashboard route in `ui/` joining standing alerts from `urn:x-sparkles:sec:view:<rule>`,
+  analytics from `urn:x-sparkles:sec:analytics`, triage states from
+  `urn:x-sparkles:sec:triage` and high-signal Tantivy log search. Every alert and span
   panel constructs a parameterized deep link (and optional server-proxied query) to the
   configured Tier-2 VictoriaLogs or Quickwit endpoint scoped by `trace_id`, `service`
   and `[start - pad, end + pad]` time window. Using [F06](../F06-snapshots-and-point-in-time.md)
   `?at=` reads and the [U01](../U01-time-slider.md) time slider, responders replay the
-  exact topology, SBOM inventory and advisory state that existed during an incident.
+  topology, SBOM inventory and advisory state for any commit within the dataset's
+  retained F06 history window (`keepCommits`, `keepAge`, `maxBytes`) or pinned by an
+  explicit named incident snapshot (`snapshot:<name>`). Because asynchronous F13
+  `graph` views publish in a subsequent `view`-kind commit after the triggering
+  telemetry commit, alert-state replay reads the published `view` commit for that
+  incident window (or re-evaluates the read-only detection query at `?at=`).
 
 ## 3. Security, failure modes and rollout
 
@@ -270,21 +301,41 @@ the same MVCC snapshot.
 - **Ingestion authentication and least privilege:** OTLP and connector endpoints require
   authenticated collector principals ([C09](../C09-dataset-access-control.md)) granted
   write permission strictly on their target named graph (`urn:x-sparkles:sec:telemetry`,
-  `inventory` or `intel`). Collectors hold no read grant on `urn:x-sparkles:sec:alerts`
-  or unrelated datasets.
-- **Read isolation and redaction:** analyst roles receive graph grants ([C12](../C12-graph-access-control.md))
-  and optional [C12b](../C12b-triple-access-control.md) triple protections hiding
-  sensitive host command lines or user identifiers. A pre-ingest redaction filter strips
-  configured credential patterns (Bearer tokens, AWS keys, private key blocks) before
-  quads or Tantivy documents reach disk.
-- **Backpressure and bounded memory:** the OTLP staging buffer, tail-sampling ring and
-  Tantivy indexer enforce explicit byte caps charged under the server memory limits
-  ([C01](../C01-observability-and-budgets.md), [C29](../C29-bounded-view-preparation/README.md)).
-  When staging fills or WAL commit lags, the receiver sheds head-sampled normal traces
-  first, then returns `503 write-backpressure` with `Retry-After` to upstream OTel
-  Collectors while incrementing `sparkles_otlp_dropped_events_total{signal,reason}`.
-  Security, audit and eBPF events reserve a dedicated priority lane so normal trace
-  bursts cannot starve security telemetry.
+  `urn:x-sparkles:sec:inventory` or `urn:x-sparkles:sec:intel`). Collectors hold no
+  read or write grant on `urn:x-sparkles:sec:view:<rule>`,
+  `urn:x-sparkles:sec:analytics`, `urn:x-sparkles:sec:triage` or unrelated datasets.
+- **Read isolation, F13 declassification and redaction:** analyst roles receive graph
+  grants ([C12](../C12-graph-access-control.md)) and optional
+  [C12b](../C12b-triple-access-control.md) triple protections hiding sensitive host
+  command lines or user identifiers. Per F13 §6.1, whenever C12 or C12b read
+  restrictions are active on the dataset, every standing F13 `graph` view targeting
+  `urn:x-sparkles:sec:view:<rule>` must be registered by a dataset administrator with
+  explicit `declassify: true` (otherwise F13 refuses `PUT` with `403 declassify-required`
+  or suspends the view and restricts its marked output graph to administrators) and
+  recorded in the audit log; standing `graph` views must project only non-sensitive
+  alert summaries and redacted entity references so declassification never exposes
+  C12b-protected fields to lower-privilege readers, while `table` views enforce
+  grant-set dominance or explicit audited `view:{name}` grants. A pre-ingest redaction
+  filter strips configured credential patterns (Bearer tokens, AWS keys, private key
+  blocks) before quads or Tantivy documents reach disk.
+- **Backpressure, partial acceptance and retry:** the OTLP staging buffer,
+  tail-sampling ring and Tantivy indexer enforce explicit byte caps charged under the
+  server memory limits ([C01](../C01-observability-and-budgets.md),
+  [C29](../C29-bounded-view-preparation/README.md)). Security, audit and eBPF events
+  and `WARN`/`ERROR`/`FATAL` logs reserve a dedicated priority lane so normal trace
+  bursts cannot starve security telemetry. When staging fills or WAL commit lags, the
+  receiver first sheds non-elevated normal traces (lowering the post-tail normal sample
+  rate toward 0% while retaining aggregated topology counts). If a mixed batch admits
+  priority records while shedding normal telemetry under configured partial-acceptance
+  policy, the endpoint returns OTLP partial success (`200 OK` with
+  `partialSuccess.rejectedSpans` / `rejectedLogRecords` / `rejectedMetricDataPoints`
+  and `errorMessage`); whenever priority or security records cannot be durably
+  buffered, the endpoint rejects the batch with retryable HTTP `503 Service
+  Unavailable` (or `429 Too Many Requests` / gRPC `UNAVAILABLE` or
+  `RESOURCE_EXHAUSTED`) and `Retry-After` so upstream OTel Collector retry queues
+  re-send without silent loss. Metrics record
+  `sparkles_otlp_dropped_events_total{signal,reason}` and
+  `sparkles_otlp_rejected_events_total{signal,reason}`.
 - **Tier-2 outbound safety:** optional server-proxied Tier-2 raw log queries obey the
   server outbound allowlist ([C21](../C21-outbound-notifications.md#61-outbound-policy)),
   require TLS verification, inject credentials through secret references and enforce
@@ -293,13 +344,12 @@ the same MVCC snapshot.
 ### Phased rollout and scope commitment
 
 All four phases are post-`0.1.0` Wave G work under
-[roadmap item 1825](../../ROADMAP-DETAILS.md#tier-3-big-bets). None of these phases
-is required for `v0.1.0-rc.1` or `0.1.0`.
+[roadmap item 1825](../../ROADMAP-DETAILS.md#tier-3-big-bets).
 
 | Component | Target phase | Scope commitment |
 |---|---|---|
 | Security/telemetry/SBOM RDF ontology (`sec:`) and SHACL shapes | Phase 1 | Post-0.1.0 (Wave G) |
-| OTLP HTTP/protobuf and gRPC receiver, classifier, tail/head sampler and 1 to 5 s batcher | Phase 1 | Post-0.1.0 (Wave G) |
+| OTLP HTTP/protobuf and gRPC receiver, classifier, deferred tail sampler and 1 to 5 s batcher | Phase 1 | Post-0.1.0 (Wave G) |
 | CycloneDX, SPDX, OSV, NVD, KEV, CrowdSec and GitHub connectors + C25 entity resolution | Phase 2 | Post-0.1.0 (Wave G) |
 | F13 standing detection views, OWL 2 RL/QL rules and F14 attack-path/blast-radius/anomaly queries | Phase 3 | Post-0.1.0 (Wave G) |
 | Threat Dashboard UI, Tier-2 VictoriaLogs/Quickwit drill-down and F06/U01 temporal forensic replay | Phase 4 | Post-0.1.0 (Wave G) |
@@ -313,42 +363,58 @@ immediate rollback.
 
 ### Acceptance examples
 
-- **A1 (Sustained batched OTLP throughput without reader stalls):** Sending 5,000 to
-  10,000 distilled OTLP events per second across `/v1/traces`, `/v1/logs` and
-  `/v1/metrics` in 1 to 5 s group-committed batches on one quiet Intel host sustains
-  zero dropped security events while concurrent SPARQL analytical queries hold p99
-  latency within the recorded mixed-load baseline.
-- **A2 (Deterministic tail and head sampling):** A synthetic stream mixing 100%
-  security/eBPF events, `WARN`/`ERROR` traces and 10,000 normal `OK` traces retains
-  every security event and every error trace, retains normal traces within the
-  configured 1 to 5% band, and preserves aggregated service-topology edge counts.
+- **A1 (Target batched OTLP throughput without reader stalls):** On one quiet Intel
+  host, driving the design-target load of 5,000 to 10,000 distilled OTLP events per
+  second across `/v1/traces`, `/v1/logs` and `/v1/metrics` in 1 to 5 s group-committed
+  batches sustains zero dropped security events while concurrent SPARQL analytical
+  queries hold p99 latency within the recorded mixed-load baseline.
+- **A2 (Deferred tail classification and log-to-trace correlation):** A synthetic
+  stream mixing security/eBPF events, `WARN`/`ERROR`/`FATAL` logs (including `WARN`
+  logs correlated by `trace_id` to `OK`/`UNSET` traces), `ERROR`-status spans and
+  10,000 normal `OK`/`UNSET` traces retains 100% of security events, 100% of `WARN+`
+  logs, 100% of `ERROR` and log-elevated traces, retains non-elevated normal traces
+  within the configured 1 to 5% band only after the tail window closes, and preserves
+  aggregated service-topology edge counts.
 - **A3 (SBOM and advisory correlation with RDF 1.2 provenance):** Loading a CycloneDX
   1.5 SBOM, an OSV/KEV snapshot and a CrowdSec decision links an affected package to a
-  running deployment via quoted-triple provenance; withdrawing the advisory removes the
-  active exposure conclusion while preserving the historical commit state.
-- **A4 (Standing F13 alert latency and witness explanation):** Committing an eBPF
-  outbound socket event from a vulnerable deployment to a CrowdSec-listed IP updates
-  the standing F13 alert view within one batch interval (under 5 s), emits a C21
-  webhook and produces an F18 derivation witness citing the exact event, SBOM component
-  and advisory.
+  running deployment via asserted RDF 1.2 `{| ... |}` provenance annotations;
+  withdrawing the advisory removes the active exposure conclusion while preserving the
+  historical commit state.
+- **A4 (Standing F13 alert latency, ownership, declassification and witness explanation):**
+  Under an active C12/C12b policy, registering a standing F13 `graph` view without
+  `declassify: true` fails with `403 declassify-required`, and an external write into
+  `urn:x-sparkles:sec:view:<rule>` fails with `409 view-graph`. With an admin-approved
+  `declassify: true` view, committing an eBPF outbound socket event from a vulnerable
+  deployment to a CrowdSec-listed IP updates `urn:x-sparkles:sec:view:<rule>` within
+  one batch interval (under 5 s), emits a C21 webhook, accepts analyst triage writes in
+  `urn:x-sparkles:sec:triage` and produces an F18 derivation witness citing the exact
+  event, SBOM component and advisory.
 - **A5 (Graph analytics accuracy):** Running `SERVICE path:search` and
   `SERVICE algo:pageRank` / `wcc` on a seeded multi-tier deployment graph returns the
   exact shortest attack paths from ingress to target data store, accurate blast-radius
-  counts, and flags a seeded lateral-movement cluster under bounded C29 memory.
+  counts, persists results to `urn:x-sparkles:sec:analytics` and flags a seeded
+  lateral-movement cluster under bounded C29 memory.
 - **A6 (Tantivy search and Tier-2 raw log drill-down):** Searching high-signal `ERROR`
   logs via `text:query` returns matching alert-linked spans directly from Sparkles, and
   following the generated Tier-2 drill-down link resolves the complete surrounding info
   and debug logs in a test VictoriaLogs or Quickwit instance by `trace_id`, service and
   time window.
-- **A7 (Temporal forensic replay):** After a deployment upgrades a vulnerable package
-  and an attacker IP is unbanned, querying the threat graph at the earlier incident
-  commit via `?at=` reproduces the exact pre-remediation blast radius and alert set
-  identically.
-- **A8 (Backpressure, redaction and ACL isolation):** Flooding normal traces past the
-  staging buffer limit triggers head-sample shedding and HTTP 503 backpressure with
-  `Retry-After` while preserving the security-event priority lane; bearer tokens in log
-  attributes are redacted before disk write; and a collector principal receives HTTP 403
-  on read queries against `urn:x-sparkles:sec:alerts`.
+- **A7 (Temporal forensic replay within retained F06 windows):** After a deployment
+  upgrades a vulnerable package and an attacker IP is unbanned, querying the threat
+  graph at an incident commit retained within the dataset's F06 history window
+  (`keepCommits`/`keepAge`/`maxBytes`) or pinned by a named `snapshot:<name>` reproduces
+  the exact pre-remediation blast radius; reading the subsequent asynchronous F13
+  `view`-kind commit (or re-evaluating the detection query at `?at=`) reproduces the
+  exact pre-remediation alert set, while unpinned commits pruned outside the F06
+  retention window are cleanly reported unavailable.
+- **A8 (Backpressure, partial acceptance, redaction and ACL isolation):** Flooding
+  normal traces past the staging buffer limit triggers post-tail normal-trace shedding
+  with OTLP `partialSuccess` reporting for shed normal batches and retryable HTTP 503
+  (or gRPC `UNAVAILABLE`) with `Retry-After` when the security priority lane cannot be
+  buffered; bearer tokens in log attributes are redacted before disk write; and a
+  collector principal receives HTTP 403 on read queries against
+  `urn:x-sparkles:sec:view:<rule>`, `urn:x-sparkles:sec:analytics` and
+  `urn:x-sparkles:sec:triage`.
 
 ### Open questions
 

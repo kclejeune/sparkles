@@ -9,12 +9,11 @@ continues to store NAR and FastCDC chunk blobs, and Cloudflare D1 remains the da
 target for Cloudflare Workers deployments.
 
 [Roadmap item 1826](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks post-`0.1.0`
-Wave G delivery. This work adds no new native engine semantics to Sparkles and does not
-block `v0.1.0-rc.1`.
+Wave G delivery. This work adds no new native engine semantics to Sparkles.
 
 | Phase | Scope | Commitment | Status |
 |---|---|---|---|
-| 1 | Nix store, closure, cache and auth RDF schema (`urn:nimbus:*` named graphs) with SHACL integrity constraints | Post-0.1.0 (Wave G) | specified |
+| 1 | Nix store, closure, cache, auth and isolated secret RDF schema (`urn:nimbus:*` named graphs) with SHACL constraints | Post-0.1.0 (Wave G) | specified |
 | 2 | Sparkles storage adapter behind `nimbus`'s database interface over HTTP or embedded `sparkles-ffi`/`sparkles-node` | Post-0.1.0 (Wave G) | specified |
 | 3 | Graph-native `references*` closure GC, unified proxy resolution, reverse-dependency queries and shared byte accounting | Post-0.1.0 (Wave G) | specified |
 | 4 | Build-time SBOM and provenance bridge linking Nix derivations and store closures to [C37](../C37-otel-threat-correlation-graph/README.md) threat graphs | Post-0.1.0 (Wave G) | specified |

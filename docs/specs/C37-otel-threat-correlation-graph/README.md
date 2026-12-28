@@ -13,19 +13,20 @@ incremental views ([F13](../F13-incremental-views-and-provenance.md)), graph alg
 correlated build and runtime evidence.
 
 [Roadmap item 1825](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks post-`0.1.0`
-Wave G delivery. This work does not block `v0.1.0-rc.1`.
+Wave G delivery.
 
 | Phase | Scope | Commitment | Status |
 |---|---|---|---|
-| 1 | Security, telemetry and SBOM ontology, OTLP HTTP/gRPC receiver, tail/head sampler and 1 to 5 s group-commit batcher | Post-0.1.0 (Wave G) | specified |
+| 1 | Security, telemetry and SBOM ontology, OTLP HTTP/gRPC receiver, deferred tail sampler and 1 to 5 s group-commit batcher | Post-0.1.0 (Wave G) | specified |
 | 2 | CycloneDX, SPDX, OSV, NVD, KEV, CrowdSec and GitHub connectors with C25 entity resolution and RDF 1.2 provenance | Post-0.1.0 (Wave G) | specified |
 | 3 | F13 standing detection rules, OWL 2 RL/QL and rule evaluation, and F14 attack-path, blast-radius and anomaly analytics | Post-0.1.0 (Wave G) | specified |
 | 4 | Threat Dashboard UI, optional Tier-2 raw log drill-down (VictoriaLogs or Quickwit) and F06 temporal forensic replay | Post-0.1.0 (Wave G) | specified |
 
 High-volume info and debug log retention belongs to an optional Tier-2 raw log
 sidecar linked by `trace_id`, service and time window. Sparkles retains 100% of
-security, audit and eBPF events, 100% of `WARN`, `ERROR` and anomalous tail-sampled
-traces, and 1 to 5% head-sampled normal traces and service-topology edges.
+security, audit and eBPF events, 100% of `WARN`, `ERROR` and `FATAL` logs, 100% of
+tail-sampled traces carrying `ERROR` spans, correlated elevated logs or anomalies, and
+1 to 5% post-tail sampled normal `OK`/`UNSET` traces alongside aggregated topology edges.
 
 Read the [design specification](SPEC.md), the
 [two-tier ingestion model](SPEC.md#two-tier-ingestion-and-log-retention), the

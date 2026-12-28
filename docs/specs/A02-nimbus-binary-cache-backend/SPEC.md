@@ -3,7 +3,7 @@
 > **Status:** specified (post-0.1.0, Wave G).
 >
 > **Roadmap:** [item 1826](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks post-`0.1.0`
-> Wave G delivery so this work does not expand or delay `v0.1.0-rc.1`.
+> Wave G delivery.
 >
 > **Landing page:** [README.md](README.md) · **Related specs:**
 > [A01](../A01-shared-entity-representation/README.md),
@@ -32,12 +32,15 @@ limits inherited from D1 and SQLite:
 - **Relational closure maintenance overhead:** `nimbus` maintains a denormalized
   `object_ref` junction table plus a nightly `ref_sync` reconciliation pass so recursive
   SQLite CTEs can traverse closure reachability during garbage collection.
-- **Batched statement constraints:** D1 caps bound parameters at 99 (`PARAM_BATCH`) and
-  batch size at 100 statements (`STMT_BATCH`), forcing wide `get-missing-paths` checks,
-  chunk staging and GC sweeps into multi-roundtrip SQL loops.
-- **Siloed build provenance:** Nix store paths, reference closures, deriver links and
-  Ed25519 cache signatures already form a cryptographically verified build-time SBOM
-  graph, yet storing them in relational JSON columns prevents direct graph joins against
+- **Batched statement constraints:** D1 caps bound parameters at 100 per statement
+  (windowed by `nimbus` at `PARAM_BATCH = 99` to leave room for non-list binds, with
+  `json_each` 2,000-hash windows on `get-missing-paths`) and batch size at 100
+  statements (`STMT_BATCH`), forcing wide lookups, chunk staging and GC sweeps into
+  multi-roundtrip SQL loops.
+- **Siloed build provenance:** Nix store paths, reference closures and Ed25519 cache
+  signatures (covering path, NAR hash, NAR size and direct references), together with
+  optional deriver, system and principal metadata, already carry rich build provenance,
+  yet storing them in relational JSON columns prevents direct graph joins against
   runtime deployments and vulnerability feeds.
 
 Splitting metadata between SQLite for authentication and Sparkles for Nix store graphs
@@ -52,14 +55,16 @@ storage.
 ### Goals
 
 - **Single unified metadata database:** store every nimbus metadata entity (auth,
-  groups, grants, tokens, sessions, upload leases, upstreams, caches, store paths,
-  narinfos, FastCDC chunks, reference edges, named pins and purge receipts) in one
-  Sparkles dataset partitioned into named graphs (`urn:nimbus:auth`, `urn:nimbus:store`
-  and `urn:nimbus:cache:<name>`) with zero SQLite split.
-- **Sub-millisecond hot-path serving:** sustain sub-millisecond `narinfo` lookups and
-  batched `get-missing-paths` checks using parameterized stored queries
-  ([C16](../C16-stored-queries.md)) and `VALUES` probes over HTTP or embedded Node and
-  FFI bindings ([P05](../P05-node-bindings.md)).
+  groups, grants, tokens, sessions, upload leases, signing private keys, upstreams,
+  caches, store paths, narinfos, FastCDC chunks, reference edges, named pins and purge
+  receipts) in one Sparkles dataset partitioned into named graphs (`urn:nimbus:auth`,
+  `urn:nimbus:secrets`, `urn:nimbus:store` and `urn:nimbus:cache:<name>`) with zero
+  SQLite split.
+- **Hot-path serving targets:** target sub-millisecond `narinfo` lookups and
+  low-latency partitioned `get-missing-paths` checks (to be qualified on quiet Intel
+  hardware) using parameterized stored queries ([C16](../C16-stored-queries.md)) and
+  `VALUES` probes over HTTP or embedded Node and FFI bindings
+  ([P05](../P05-node-bindings.md)).
 - **Graph-native closure GC and inspection:** replace recursive SQLite CTEs and
   `object_ref` synchronization with direct SPARQL `nimbus:references*` reachability,
   reverse-dependency queries, per-cache unique and shared physical byte accounting, and
@@ -67,10 +72,10 @@ storage.
 - **Protocol and blob parity:** preserve stock Attic wire compatibility on `/_api/v1`,
   bit-identical FastCDC chunk boundaries, R2/S3 blob keys and the existing bounded
   authorization freshness and download-touch coalescing contracts.
-- **Build-time SBOM bridge:** expose stored Nix closures, derivers, content-addressed
-  hashes and Ed25519 cache signatures as build provenance directly joinable with
-  [C37](../C37-otel-threat-correlation-graph/README.md) runtime deployments and CVE
-  advisories.
+- **Build-time SBOM bridge:** project verified Nix store closures and signed narinfo
+  metadata (qualified for optional fields and canonical package identity) into build
+  provenance joinable with [C37](../C37-otel-threat-correlation-graph/README.md)
+  runtime deployments and CVE advisories.
 
 ### Out of scope
 
@@ -84,8 +89,6 @@ storage.
   SPARQL 1.2, MVCC and binding contracts.
 - **Changing Attic or Nix client wire protocols:** stock `attic`, `nix` and `nimbus`
   CLI clients work without modification.
-- **Release `0.1.0` blocking scope:** all phases of A02 are scoped to post-`0.1.0` Wave
-  G and add zero prerequisites to `v0.1.0-rc.1`.
 
 ### Alternatives considered
 
@@ -121,37 +124,41 @@ flowchart LR
     NimbusSrv --> Adapter["nimbus Storage Adapter"]
     NimbusSrv --> Blobs["S3 / R2 Chunk & NAR Blob Store"]
 
-    Adapter -->|"HTTP /api/v1 & SPARQL or embedded sparkles-ffi/node"| Sparkles["Sparkles Dataset (Single Writer MVCC)"]
+    Adapter -->|"/{ds}/sparql, /{ds}/update, /api/v1/datasets/{ds}/... or embedded sparkles-ffi/node"| Sparkles["Sparkles Dataset (Single Writer MVCC)"]
 
     Sparkles --> GAuth["urn:nimbus:auth (users, groups, grants, tokens, leases)"]
+    Sparkles --> GSecrets["urn:nimbus:secrets (Ed25519 cache private keys)"]
     Sparkles --> GStore["urn:nimbus:store (NARs, FastCDC chunks, upstreams)"]
-    Sparkles --> GCache["urn:nimbus:cache:<name> (objects, references, pins, roots)"]
+    Sparkles --> GCache["urn:nimbus:cache:<name> (objects, public keys, references, pins)"]
 
     GCache -.->|"Phase 4: Build-time SBOM join"| C37["C37 Threat Correlation Graph"]
 ```
 
-Keeping auth and cache graphs inside one Sparkles dataset allows a single SPARQL Update
-transaction to mutate `urn:nimbus:auth` and `urn:nimbus:cache:<name>` atomically, while
-[C12](../C12-graph-access-control.md) graph grants prevent cache-read service tokens or
-SBOM analysts from reading secrets or sessions in `urn:nimbus:auth`.
+Keeping auth, signing secrets and cache graphs inside one Sparkles dataset allows a
+single SPARQL Update transaction to mutate `urn:nimbus:auth`, `urn:nimbus:secrets` and
+`urn:nimbus:cache:<name>` atomically, while [C12](../C12-graph-access-control.md) graph
+grants keep `urn:nimbus:auth` and `urn:nimbus:secrets` strictly service-only and
+unreadable to cache-read tokens or SBOM and C37 analysts.
 
 ### Nix store, closure and auth RDF schema
 
 The profile uses the `nimbus:` namespace (`urn:nimbus:schema:`). Every table from the
 existing nimbus SQLite and Drizzle schemas (`web/schema/schema.sql` and
 `web/src/lib/server/db/schema.ts`) maps deterministically to typed RDF resources across
-three named-graph zones.
+four named-graph zones.
 
 | Named graph | Owned entities | Key invariants |
 |---|---|---|
-| `urn:nimbus:auth` | Users, sessions, OAuth accounts, verification records, bootstrap latch, groups, grants, API tokens, revoked tombstones, device auth, audit log, server config | Singleton bootstrap latch; revocation tombstones written atomically on user delete; hashed tokens only |
-| `urn:nimbus:store` | Content-addressed NARs, FastCDC chunks, ordered chunk references, chunk repair receipts, upstream registry, cached upstream verdicts, daily ingest rollups | Unique `(chunk_hash, compression)` identity; explicit upload leases and timestamps; unique upstream URL trust |
-| `urn:nimbus:cache:<name>` | Cache configuration, store-path objects, direct reference edges, named pins, GC roots, per-cache upstream overrides, broken-reference tracking, purge receipts | Direct `nimbus:references` edges; cache Ed25519 keypair, priority, visibility, retention and detached markers |
+| `urn:nimbus:auth` | Users, sessions, OAuth accounts, verification records, bootstrap latch, groups, grants, API tokens, revoked tombstones, device auth, audit log, server config | Singleton bootstrap latch; revocation tombstones written atomically on user delete; hashed tokens only; service-only C12 access |
+| `urn:nimbus:secrets` | Ed25519 cache signing private keys (envelope-encrypted when configured), keyed by cache IRI | Strict service-only C12 access; never granted to analysts or cache-read tokens; mutated atomically with cache lifecycle |
+| `urn:nimbus:store` | Content-addressed NARs, FastCDC chunks, ordered chunk references, chunk repair receipts, upstream registry, cached upstream verdicts, daily ingest rollups | Unique `(chunk_hash, compression)` identity; explicit upload leases, `D` deletion claims and `heldAt` timestamps; unique upstream URL trust |
+| `urn:nimbus:cache:<name>` | Cache configuration, Ed25519 public verification key, store-path objects, direct reference edges, named pins, GC roots, per-cache upstream overrides, broken-reference tracking, purge receipts | Direct `nimbus:references` edges; public verification key only (no private keys); priority, visibility, retention and detached markers |
 
 The TriG fragment below illustrates how a cache object, its content-addressed NAR,
-FastCDC chunk reference and auth grant align across the three zones:
+FastCDC chunk reference, isolated signing private key and auth grant align across the
+four zones:
 
-```turtle
+```trig
 PREFIX nimbus: <urn:nimbus:schema:>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
@@ -160,6 +167,10 @@ GRAPH <urn:nimbus:auth> {
       nimbus:subject <urn:nimbus:group:ci-builders> ;
       nimbus:cachePattern "main" ;
       nimbus:actions "r,w,d" .
+}
+
+GRAPH <urn:nimbus:secrets> {
+  <urn:nimbus:cache:main> nimbus:signingPrivateKey "enc:v1:..." .
 }
 
 GRAPH <urn:nimbus:store> {
@@ -175,6 +186,9 @@ GRAPH <urn:nimbus:store> {
 }
 
 GRAPH <urn:nimbus:cache:main> {
+  <urn:nimbus:cache:main> a nimbus:Cache ;
+      nimbus:publicKey "main:AbCdEf..." .
+
   <urn:nimbus:path:0abc1234...> a nimbus:StoreObject ;
       nimbus:storePath "/nix/store/0abc1234...-openssl-3.3.2" ;
       nimbus:nar <urn:nimbus:nar:sha256:aa12...> ;
@@ -190,17 +204,24 @@ GRAPH <urn:nimbus:cache:main> {
   absent paths require no separate `object_ref` sync pass or nullable child key because
   local presence is decided by whether the target path has an object node in that cache
   graph.
-- **Upload leases and chunk staging:** chunk staging writes a pending chunk node with
-  an explicit lease timestamp (`nimbus:heldAt`) and holder set in `urn:nimbus:store`
-  before the S3 or R2 upload. One SPARQL Update commit publishes the valid chunk, NAR,
-  ordered chunk references and cache object together, preserving the stale-hold
-  takeover rule (reclaiming unheld pending chunks or holds older than one hour) without
-  race-prone integer decrement retries.
+- **Upload leases, chunk staging and deletion claims:** chunk staging preserves
+  `nimbus`'s two-phase state machine (`P` pending, `V` valid, `D` claimed for deletion)
+  and explicit lease tracking (`nimbus:heldAt` and per-upload holder tokens) in
+  `urn:nimbus:store` before any S3 or R2 PUT. Identical valid (`V`) chunks or pending
+  (`P`) chunks with matching `(fileHash, fileSize)` share holds across concurrent
+  uploads, whereas a live `P` chunk with different compressed bytes (conflicting
+  encoder) or a freshly claimed `D` chunk (`heldAt` younger than one hour) is rejected
+  until published or aged out. Taking over an unheld or stale `P` chunk or an aged `D`
+  chunk (`heldAt` older than one hour) rewrites the chunk metadata to a fresh `P` lease
+  and journals the displaced `oldKey` in `nimbus:ChunkRepair` in the same SPARQL Update
+  commit for deferred blob retirement.
 - **SHACL write constraints:** Phase 1 delivers a versioned SHACL shapes graph enforced
   through [C10](../C10-write-time-validation.md) for admin and schema mutations and in
   adapter tests. Shapes enforce valid NAR and chunk state codes, non-negative byte
-  counts, broken-purge day bounds (1 to 3,650), non-empty signing keys, reserved cache
-  name exclusion (`nar`, `nix-cache-info`, `gc`) and the singleton bootstrap latch.
+  counts, broken-purge day bounds (1 to 3,650), non-empty public and private signing
+  key bindings across `urn:nimbus:cache:<name>` and `urn:nimbus:secrets`, reserved
+  cache name exclusion (`nar`, `nix-cache-info`, `gc`) and the singleton bootstrap
+  latch.
 
 ### Storage adapter and hot-path query contracts
 
@@ -212,19 +233,32 @@ Workers and the Sparkles adapter for self-hosted deployments.
 - **Transport modes:** the Sparkles adapter supports an in-process embedded transport
   via `sparkles-node` ([P05](../P05-node-bindings.md)) or `sparkles-ffi` for
   single-node servers with zero HTTP serialization overhead, plus an HTTP transport
-  over `/sparql`, `/update` and stored queries for stateless multi-frontend deployments
-  backed by one Sparkles primary and optional [F10](../F10-replication.md) read
-  replicas.
-- **Hot-path `get-missing-paths` and `narinfo` serving:** registered parameterized
-  queries ([C16](../C16-stored-queries.md)) accept a `VALUES` list of up to 4,096
-  store-path hashes in one roundtrip, joining cache membership and cached upstream
-  verdicts without D1's 99-parameter windowing. Single-path `narinfo` lookups fetch the
-  object, NAR metadata, signatures and direct references in one indexed query targeting
+  using dataset-qualified Sparkles routes (`/{ds}/sparql`, `/{ds}/update`,
+  `/api/v1/datasets/{ds}/stored-queries/{name}/run` and `/api/v1/datasets/{ds}/...`
+  admin routes) for stateless multi-frontend deployments backed by one Sparkles primary
+  and optional [F10](../F10-replication.md) read replicas.
+- **Hot-path `get-missing-paths`, upstream verdicts and `narinfo` serving:** the
+  external `POST /_api/v1/get-missing-paths` handler preserves `nimbus`'s
+  `MAX_MISSING_PATHS = 50,000` input limit (`413` above 50,000, deduplicating valid
+  32-character nixbase32 hashes) and internally partitions large requests into bounded
+  [C16](../C16-stored-queries.md) stored-query `VALUES` batches (up to 4,096 hashes per
+  call, well within C16's 10,000-value list parameter ceiling) without D1's
+  100-parameter statement cap (`PARAM_BATCH = 99`) or `json_each` workarounds.
+  Preflight filtering preserves `ignore_upstream_cache_filter`, per-cache upstream
+  modes (`off`, `redirect`, `persist`) and the three-state cached verdict model in
+  `urn:nimbus:store` (`PRESENT`, `ABSENT`, `UNPERSISTABLE`): `PRESENT` filters paths
+  for both `redirect` and `persist` upstreams within the upstream's TTL (default 7
+  days); `UNPERSISTABLE` filters paths for `redirect` upstreams only and reports them
+  missing for `persist` upstreams so pushes store them natively; `ABSENT` rechecks
+  after 24 hours; and probe failures, timeouts, rate-limit refusals or cooldowns never
+  cache false `ABSENT` verdicts. Single-path `narinfo` lookups fetch the object, NAR
+  metadata, signatures and direct references in one indexed query targeting
   sub-millisecond server execution time.
-- **Atomic cross-graph mutations:** cache creation, cache rename (rewriting exact-name
-  grant patterns alongside the cache graph), cache destruction and user deletion
-  (inserting `revoked_token` tombstones while removing API tokens and user nodes) each
-  execute in one SPARQL Update commit.
+- **Atomic cross-graph mutations:** cache creation (including private key insertion in
+  `urn:nimbus:secrets`), cache rename (rewriting exact-name grant patterns and secret
+  bindings alongside the cache graph), cache destruction and user deletion (inserting
+  `revoked_token` tombstones while removing API tokens and user nodes) each execute in
+  one SPARQL Update commit.
 - **Download-touch coalescing:** the existing `TOUCH_GRANULARITY_MS` coalescing window
   stays in force so repeated NAR downloads update `nimbus:lastAccessedAt` at most once
   per window under [X09](../X09-group-commit-by-default.md) group commit.
@@ -232,28 +266,58 @@ Workers and the Sparkles adapter for self-hosted deployments.
 ### Closure-aware GC, unified proxy and SBOM bridge
 
 Graph storage expresses nimbus closure maintenance and reverse-dependency inspection as
-declarative SPARQL queries without `ref_sync` watermarks or recursive SQLite CTEs:
+declarative SPARQL queries without `ref_sync` watermarks or recursive SQLite CTEs.
+The retention cutoff is computed identically to `nimbus` (`now - retentionDays * 86400s
+- 2 * TOUCH_GRANULARITY_MS`) and passed as a bound C16 parameter `?retentionCutoff`,
+or left unbound (`UNDEF`) when expiry is disabled (`retentionDays` is `0` or `null`):
 
 ```sparql
 PREFIX nimbus: <urn:nimbus:schema:>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
-# Reachable closure retained by pins and fresh non-detached objects in one cache
+# Reachable closure retained by pins and fresh non-detached objects in one cache.
+# C16 binds ?retentionCutoff, or leaves it UNDEF when retentionDays is 0 or null.
 SELECT DISTINCT ?reachable
 WHERE {
+  VALUES (?retentionCutoff) { ("2026-11-28T15:00:00Z"^^xsd:dateTime) }
   GRAPH <urn:nimbus:cache:main> {
-    { ?root a nimbus:GcRoot ; nimbus:pinsPath ?start . }
+    {
+      ?root a nimbus:GcRoot ;
+            nimbus:pinsPath ?start .
+    }
     UNION
-    { ?start a nimbus:StoreObject ; nimbus:createdAt ?ts .
+    {
+      ?start a nimbus:StoreObject ;
+             nimbus:createdAt ?createdAt .
+      OPTIONAL { ?start nimbus:lastAccessedAt ?lastAccessedAt . }
       FILTER NOT EXISTS { ?start nimbus:detachedAt ?d }
-      FILTER (?ts >= ?retentionCutoff) }
+      FILTER (
+        !BOUND(?retentionCutoff)
+        || ?createdAt >= ?retentionCutoff
+        || (BOUND(?lastAccessedAt) && ?lastAccessedAt >= ?retentionCutoff)
+      )
+    }
     ?start nimbus:references* ?reachable .
   }
 }
 ```
 
-- **Graph-native closure reachability GC:** detached or expired objects outside the
-  reachable set returned above are removed in bounded batches, followed by orphan NAR
-  reclamation, unheld orphan chunk reclamation and S3 or R2 object deletion.
+- **Graph-native closure reachability GC and concurrent protection rechecks:** when
+  `retentionDays` is `0` or `null`, `!BOUND(?retentionCutoff)` treats every
+  non-detached object as fresh so only unreachable detached objects (and optional
+  size-budget victims) are eligible. For large caches, the adapter restricts traversal
+  to the candidate subgraph of detached and expired-attached objects (mirroring
+  `gc.ts`'s `UNREACHABLE_SQL`) rather than scanning the entire live graph. Because
+  reachability scans run against an MVCC read snapshot while uploads, download touches,
+  re-pushes and pin creations continue, each bounded deletion commit rechecks every
+  candidate page against live graph state before deleting: verifying that `createdAt`,
+  `lastAccessedAt` and `detachedAt` still match the snapshot and that neither the
+  candidate nor any transitive ancestor acquired a `nimbus:GcRoot` pin, fresh access
+  timestamp, re-attachment or new live referrer (and for size eviction, rechecking the
+  full selected closure). Any concurrently protected object and its transitive
+  descendants are excluded, multi-page eviction stops to recompute on protection
+  changes, and a replay-safe `nimbus:PathPurge` receipt is journaled in the same commit
+  before orphan NAR reclamation, orphan chunk claims and S3 or R2 deletion.
 - **Named pin revision pruning and reverse dependencies:** named pins prune revisions
   past their revision-count and age limits before closure evaluation. Reverse-dependency
   inspection runs a single property-path query (`?dependent nimbus:references+ ?target`)
@@ -264,58 +328,110 @@ WHERE {
   caches across all cache graphs in one query filtered by public visibility or caller
   pull grants, ordered deterministically by ascending priority and cache name to match
   `pickReadableWinner`.
-- **Build-time SBOM and C37 threat-graph bridge (Phase 4):** every cached store path
-  already records its path, deriver, system, references, NAR hash, content-addressed
-  digest, pushing principal and Ed25519 signatures. Phase 4 adds an opt-in mapping
-  projecting Nix closures into `sec:Artifact`, `sec:Component` (`pkg:nix/...` PURLs)
-  and `sec:dependsOn` triples consumable by
-  [C37](../C37-otel-threat-correlation-graph/README.md). Standing F13 views can then
-  trace an OSV advisory through a signed Nix closure directly to running deployments.
+- **Build-time SBOM and C37 threat-graph bridge (Phase 4):** every valid cached store
+  object records `storePath`, `narHash`, `narSize` and direct `references`, whereas
+  `deriver`, `system`, `ca` (content-addressed digest) and `createdBy` (pushing
+  principal, absent on pull-through ingests) are optional nullable fields in `nimbus`'s
+  schema (`web/schema/schema.sql`) and `sigs` may be empty or outside the trusted key
+  set. Furthermore, Nix's Ed25519 signature fingerprint
+  (`1;<storePath>;<narHash-base32>;<narSize>;<references>`) authenticates only store
+  path, NAR hash, NAR size and direct references; it does not attest `deriver`,
+  `system`, `ca`, `createdBy` or backported package patches. Phase 4 therefore omits
+  absent optional fields without synthesizing placeholders, tags every projected
+  `sec:Artifact` with signature verification and attribution status (`verified-signature`,
+  `unverified-signature`, `unsigned`, `pullthrough-unattributed`) using RDF 1.2
+  annotations and [C25](../C25-evidence-and-assessments.md) evidence records, and
+  requires verified Ed25519 signatures against trusted cache keys plus explicit
+  CycloneDX/SPDX or verified derivation package identity bindings (`pkg:nix/...` PURL
+  and patch metadata) before emitting high-confidence OSV/NVD advisory matches in
+  [C37](../C37-otel-threat-correlation-graph/README.md). Heuristic matches derived only
+  from store-path basenames are segregated as unverified low-confidence C25 claims.
 
 ## 3. Operations, security and rollout
 
 ### Security, authorization and concurrency invariants
 
-- **Strict graph isolation:** in HTTP mode, nimbus uses a dedicated internal principal
-  for `urn:nimbus:auth` mutations while read-only SBOM and C37 consumers receive
-  [C12](../C12-graph-access-control.md) read grants restricted strictly to cache graphs
-  and non-secret store predicates. Cache signing private keys, user sessions, OAuth
-  tokens and password hashes remain unreadable to external SPARQL or C37 callers.
-- **Encryption at rest:** self-hosted deployments storing Ed25519 signing keys and
-  OAuth tokens in Sparkles can enable [F11](../F11-encryption-at-rest.md) encrypted
-  backups (and live-dataset encryption in `0.2.0`) alongside application-level envelope
-  encryption for secret literals.
+- **Strict graph isolation and verification:** in HTTP mode, `nimbus` uses a dedicated
+  internal service principal granted read/write access to `urn:nimbus:auth` and
+  `urn:nimbus:secrets`, while read-only SBOM and C37 consumers receive
+  [C12](../C12-graph-access-control.md) read grants restricted strictly to
+  `urn:nimbus:cache:<name>` graphs and non-secret `urn:nimbus:store` metadata. Ed25519
+  cache signing private keys live exclusively in `urn:nimbus:secrets` (never in
+  `urn:nimbus:cache:<name>`), and user sessions, OAuth tokens and password hashes stay
+  in `urn:nimbus:auth`. Automated integration tests and startup policy self-checks
+  verify isolation by confirming that analyst and C37 principals receive HTTP 403 or
+  zero triples on direct reads of `urn:nimbus:secrets` and `urn:nimbus:auth` as well as
+  on dataset-wide `SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }` queries.
+- **Encryption at rest:** self-hosted deployments storing Ed25519 signing private keys
+  in `urn:nimbus:secrets` and OAuth tokens in `urn:nimbus:auth` can enable
+  [F11](../F11-encryption-at-rest.md) encrypted backups (and live-dataset encryption in
+  `0.2.0`) alongside application-level envelope encryption for secret literals.
 - **Token revocation and bootstrap safety:** deleting a user writes revocation
   tombstones in the same Sparkles commit that deletes API tokens and the user node,
   preventing deleted users' stateless Attic JWTs from reverting to untracked valid
   tokens. The bootstrap singleton latch remains atomic and irreversible through normal
   API paths.
-- **Concurrent uploads and GC:** Sparkles MVCC snapshots let concurrent `narinfo` reads,
-  `get-missing-paths` probes and GC reachability scans run without blocking upload
-  commits. Racing uploads of identical chunks converge via idempotent conditional
-  updates (`FILTER NOT EXISTS`) keyed on canonical chunk IRI, preventing duplicate S3
-  or R2 deletes.
+- **Concurrent uploads, held NARs and external blob-deletion coordination:** Sparkles
+  MVCC snapshots let concurrent `narinfo` reads, `get-missing-paths` probes and GC
+  reachability scans run without blocking upload commits, but conditional RDF updates
+  (`FILTER NOT EXISTS`) alone cannot serialize external S3 or R2 object-store
+  operations. The adapter therefore preserves `nimbus`'s GC mutex and two-phase
+  deletion claim and takeover protocol (`web/src/lib/server/cache/db.ts`):
+  1. Orphan reaping skips any NAR or chunk with active upload holds (`nimbus:holder`)
+     or referencing objects/`chunkref`s, and skips orphan chunks younger than the
+     one-hour creation grace period so staged CDC chunks remain protected until NAR
+     completion.
+  2. Before issuing S3 or R2 `DELETE` calls, GC atomically claims eligible orphan
+     chunks in `urn:nimbus:store` by setting `nimbus:state "D"` and stamping
+     `nimbus:heldAt`, and deletes chunk metadata only after object-store deletion
+     succeeds.
+  3. Concurrent `stageChunk` calls refuse to share or overwrite a freshly claimed `"D"`
+     chunk (`heldAt` younger than one hour) or a live `"P"` chunk with conflicting
+     compressed bytes, while sharing `"V"` chunks and byte-identical `"P"` chunks via
+     per-upload lease tokens.
+  4. If an S3 or R2 delete fails or a reaper crashes, `"D"` chunks whose `heldAt` ages
+     past one hour (like unheld or stale `"P"` chunks) can be taken over atomically by
+     a subsequent upload, rewriting chunk metadata to `"P"` and journaling the
+     displaced `oldKey` in `nimbus:ChunkRepair` in the same transaction for deferred
+     blob retirement.
 
 ### Phased rollout and scope commitment
 
 All four phases are post-`0.1.0` Wave G work under
-[roadmap item 1826](../../ROADMAP-DETAILS.md#tier-3-big-bets). None of these phases
-is required for `v0.1.0-rc.1` or `0.1.0`.
+[roadmap item 1826](../../ROADMAP-DETAILS.md#tier-3-big-bets).
 
 | Component | Target phase | Scope commitment |
 |---|---|---|
-| `urn:nimbus:*` RDF vocabulary, named-graph schema and SHACL shapes | Phase 1 | Post-0.1.0 (Wave G) |
+| `urn:nimbus:*` RDF vocabulary, named-graph schema (`auth`, `secrets`, `store`, `cache`) and SHACL shapes | Phase 1 | Post-0.1.0 (Wave G) |
 | `nimbus` storage interface extraction and Sparkles adapter (HTTP + embedded `sparkles-node`/`sparkles-ffi`) | Phase 2 | Post-0.1.0 (Wave G) |
 | Graph-native `references*` closure GC, unified proxy queries, reverse-dependency and byte-accounting routes | Phase 3 | Post-0.1.0 (Wave G) |
 | Nix derivation to `sec:` SBOM projection and [C37](../C37-otel-threat-correlation-graph/README.md) threat-graph join | Phase 4 | Post-0.1.0 (Wave G) |
 | Optional one-way D1-to-Sparkles SBOM export for Cloudflare Workers deployments | Deferred | Wave G follow-up after Phase 4 |
 
 Rollout keeps `nimbus`'s D1 adapter untouched for Cloudflare Workers. Self-hosted
-deployments select the backend via configuration (`STORAGE_BACKEND=sparkles`), and
-migration tooling imports existing SQLite/D1 snapshots into `urn:nimbus:*` graphs
-offline with post-import parity verification before switching traffic. Rolling back a
-deployment reverts to the pre-migration SQLite snapshot without altering R2 or S3 chunk
-objects.
+deployments select the backend via `STORAGE_BACKEND=sparkles` under an explicit
+cutover and rollback contract:
+
+- **Pre-cutover import and read-only boundary:** quiesce SQLite writes during a brief
+  maintenance window, export a consistent SQLite snapshot, import it into
+  `urn:nimbus:*` graphs, and pass automated parity checks (object counts, store-path
+  hashes, grants, signing keys, pins and sampled closures) before enabling writes on
+  Sparkles. Reverting directly to the untouched pre-migration SQLite snapshot is valid
+  only while Sparkles has accepted zero live writes (read-only shadow or canary mode).
+- **Blob-retention grace window (deferred blob GC):** during a configured post-cutover
+  soak period (default 7 days), physical S3 or R2 blob deletion is suspended (GC runs
+  in dry-run or defers blob retirement into a hold queue without calling object-store
+  `DELETE`). Every blob referenced by the pre-migration SQLite snapshot therefore stays
+  intact throughout the rollback window.
+- **Post-cutover rollback reconciliation:** once Sparkles has accepted live writes,
+  reverting directly to the pre-migration SQLite snapshot is prohibited because it
+  would discard new store paths, pins, cache mutations and `revoked_token` tombstones.
+  Rolling back within the blob-retention grace window requires placing Sparkles-backed
+  `nimbus` in read-only mode, running the reverse Sparkles-to-SQLite export and
+  post-cutover metadata reconciliation tool (verifying parity on objects, NARs, chunks,
+  pins, grants and revocation tombstones), and switching traffic back to the reconciled
+  SQLite database. Unreferenced post-cutover blobs left in S3 or R2 are reclaimed
+  normally after physical blob GC resumes following stabilization.
 
 ### Acceptance examples
 
@@ -323,23 +439,28 @@ objects.
   code, a reserved cache name (`gc` or `nar`), a duplicate chunk key with conflicting
   size, or a broken-purge day count outside 1 to 3,650 is rejected before commit with a
   structured SHACL report.
-- **A2 (Sub-millisecond hot-path queries):** On a seeded 100,000-store-path cache with
-  500,000 `nimbus:references` edges on one quiet Intel host, embedded `sparkles-node`
-  serves p95 `narinfo` lookups under 1 ms and 500-hash `get-missing-paths` batches
-  under 5 ms without parameter-window splitting.
+- **A2 (Hot-path query latency and large `get-missing-paths` parity):** On a seeded
+  100,000-store-path cache with 500,000 `nimbus:references` edges on one quiet Intel
+  host, embedded `sparkles-node` meets the design target of p95 `narinfo` lookups under
+  1 ms and 500-hash `get-missing-paths` batches under 5 ms, while a 50,000-hash
+  `get-missing-paths` request succeeds via internal partitioning and 50,001 hashes
+  returns HTTP 413.
 - **A3 (Atomic cache rename and grant consistency):** Renaming a cache while concurrent
-  clients query and push updates the cache metadata graph and exact-name
-  `permission_grant` records in one commit, leaving zero orphaned grants or
-  intermediate split-brain states.
+  clients query and push updates the cache metadata graph, `urn:nimbus:secrets` key
+  binding and exact-name `permission_grant` records in one commit, leaving zero
+  orphaned grants or intermediate split-brain states.
 - **A4 (User deletion and token tombstoning):** Deleting a user with active Attic JWTs
   removes the `user`, `session` and `api_token` records and inserts `revoked_token`
   tombstones in one atomic commit; subsequent requests presenting those JWTs fail
   authorization immediately after the bounded memo window.
-- **A5 (Graph-native closure GC parity):** Marking a root object detached while a
-  pinned object reaches it through a 12-hop `nimbus:references*` chain preserves the
-  entire transitive closure during GC; removing the pin reaps the detached closure,
-  orphaned `nar` nodes and unheld orphaned `chunk` nodes on the next sweep while
-  leaving chunks shared with another cache intact.
+- **A5 (Graph-native closure GC, freshness, concurrent recheck and claim parity):**
+  Marking a root object detached while a pinned object or a recently downloaded
+  (`lastAccessedAt >= ?retentionCutoff`) ancestor reaches it through a 12-hop
+  `nimbus:references*` chain preserves the entire transitive closure during GC; setting
+  `retentionDays` to `0` or `null` expires no non-detached object; concurrently pinning,
+  touching or re-pushing a candidate during a GC sweep protects it and its descendants
+  in the deletion recheck commit; and orphan chunk deletion claims `state = "D"` before
+  S3/R2 deletion while respecting held NARs, active leases and one-hour stale takeover.
 - **A6 (Reverse-dependency and byte accounting):** Querying a shared library store path
   returns every transitive dependent and protecting `gc_root` across the cache, and
   per-cache storage accounting separates unique physical chunk bytes from bytes shared
@@ -348,11 +469,15 @@ objects.
   present in one private high-priority cache (priority 20) and one public lower-priority
   cache (priority 40) serves the public cache to an anonymous client and the private
   cache to a client whose token holds pull permission on it.
-- **A8 (Build-to-runtime SBOM correlation with C37):** Projecting a signed Nix closure
-  containing a vulnerable OpenSSL store path into the [C37](../C37-otel-threat-correlation-graph/README.md)
-  threat graph joins directly with an OSV advisory and a runtime deployment manifest,
-  reporting every affected host and trace within one SPARQL query while keeping
-  `urn:nimbus:auth` unreadable to the security analyst principal.
+- **A8 (Verified SBOM correlation and secret-graph isolation):** Projecting a signed
+  Nix closure whose Ed25519 signature verifies against a trusted cache key and whose
+  SBOM metadata maps an OpenSSL store path to a canonical `sec:Component` joins with an
+  OSV advisory and a runtime deployment in
+  [C37](../C37-otel-threat-correlation-graph/README.md) within one SPARQL query; an
+  unsigned or pull-through object with null `deriver`/`createdBy` omits missing fields
+  and emits only an unverified C25 claim; and the analyst principal receives HTTP 403
+  or zero triples from `urn:nimbus:auth` and `urn:nimbus:secrets` on both targeted and
+  dataset-wide `GRAPH ?g` queries.
 
 ### Open questions
 
