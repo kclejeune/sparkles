@@ -92,7 +92,12 @@ def preflight(spec):
 def compose(locked):
     cmd = ["docker", "compose", "-f", "compose.yaml"]
     if locked:
-        cmd += ["-f", "deploy/compose.locked.yaml"]
+        override = "deploy/compose.locked.yaml"
+        cmd += ["-f", override]
+        # Compose 2 omits false bind options from its JSON. Require the
+        # explicit declaration as well as checking both rendered mounts.
+        option = '.x-locked.volumes[] | select(.target == "/run/secrets/sparkles").bind.create_host_path'
+        assert json.loads(run("yq", "-o=json", option, override)) is False
     with tempfile.TemporaryDirectory() as directory:
         (Path(directory) / "custom.yaml").write_text(
             "version: 1\nserver:\n  watchConfig: false\npinned: [watchConfig]\n"
@@ -129,10 +134,8 @@ def compose(locked):
         assert ("SPARKLES_ALLOW_OPEN_NETWORK" in service["environment"]) != locked
         if locked:
             assert mounts[secrets]["source"] == directory + "/keys"
-            assert (
-                mounts[secrets]["read_only"]
-                and not mounts[secrets]["bind"]["create_host_path"]
-            )
+            assert mounts[secrets]["read_only"]
+            assert mounts[secrets]["bind"].get("create_host_path", False) is False
             assert args[args.index("--auth-config") + 1] == secrets + "/auth.toml"
             assert (
                 args[args.index("--secrets-key") + 1]

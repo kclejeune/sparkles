@@ -1,8 +1,6 @@
 # Merge with compose.yaml to require mounted credentials on either server.
 # Provision auth.toml and ring.json on the host, mode 0440 and group 10001.
 x-locked: &locked
-  environment:
-    SPARKLES_ALLOW_OPEN_NETWORK: !reset null
   volumes:
     - type: bind
       source: ${SPARKLES_SECRET_DIR:-/run/secrets/sparkles}
@@ -12,8 +10,12 @@ x-locked: &locked
         create_host_path: false
 
 services:
+  # Compose 2.38 ignores !reset inherited through a YAML merge. Apply it
+  # directly to each service so neither inherits open network access.
   sparkles:
     <<: *locked
+    environment:
+      SPARKLES_ALLOW_OPEN_NETWORK: !reset null
     command:
       - serve
       - --data-dir
@@ -33,6 +35,8 @@ services:
       - --lock-config
   sparkles-ocr:
     <<: *locked
+    environment:
+      SPARKLES_ALLOW_OPEN_NETWORK: !reset null
     command:
       - serve
       - --data-dir
