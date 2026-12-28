@@ -438,6 +438,7 @@
   onDestroy(() => {
     selection.clear();
     lenses.destroy();
+    graphGen.bump();
     expandCtl.abort();
     for (const r of [graphRuns, detailRuns, schemaRuns, profileRuns, histRuns]) r.abortAll();
   });
@@ -685,13 +686,16 @@
     resetTime();
   }
 
-  // the properties are read again when a slider moves
+  // Selection owns the detail read, independently of the neighbourhood. A reset
+  // can replace a node with the same id before this effect runs.
   $effect(() => {
+    void graphEpoch;
     void exAt;
     void timeActive;
     void graph;
     const id = selectedId;
     if (id) untrack(() => void loadDetails(id));
+    return () => detailRuns.abortAll();
   });
 
   // --- editing forms (U02) ---------------------------------------------------------
@@ -1476,7 +1480,7 @@
     if (!n || n.group || n.term.type !== 'uri' || !ds || expanding[id]) return;
     const gen = graphGen.current;
     const target = resourceTarget;
-    const stale = () => target !== resourceTarget || !graphGen.isCurrent(gen) || nodes[id] !== n;
+    const stale = () => !graphGen.isCurrent(gen) || target !== resourceTarget || nodes[id] !== n;
     if (nodeCount > HELD_LIMIT) {
       toasts.push(
         'error',
@@ -1951,7 +1955,6 @@
       syncUrl(iri);
     }
     await expand(n.id);
-    void loadDetails(n.id);
   }
 
   function syncUrl(iri: string | null) {
@@ -1997,7 +2000,6 @@
     if (id && selectedId && id !== selectedId) prevSelectedId = selectedId;
     selectedId = id;
     menu = null;
-    if (id) void loadDetails(id);
     // a click on the canvas is a selection the map shows too
     if (id) selection.set([id], 'the graph');
     else selection.clear();
@@ -2040,7 +2042,6 @@
         'Double-click a node to load its neighbours.',
       );
     await Promise.all(many ? [expand(made[0].id)] : made.map((n) => expand(n.id)));
-    void loadDetails(made[0].id);
   }
 
   async function loadDetails(id: string) {
@@ -2457,19 +2458,32 @@
     }
   }
 
+  const sampleRuns = new LatestRun();
+  $effect(() => {
+    void schemaScope;
+    void selectedClass;
+    void tab;
+    return () => sampleRuns.abortAll();
+  });
+
   async function sampleOf(cls: string) {
-    if (!ds) return;
+    const target = resourceTarget;
+    if (!target) return;
+    const current = sampleRuns.claim('sample');
+    const scope = schemaScope;
+    const owns = () =>
+      current() && scope === schemaScope && tab === 'schema' && selectedClass === cls;
     try {
-      const rows = await api.select(
-        resourceTarget!,
-        `SELECT ?s WHERE { ?s a ${sparqlIri(cls)} } LIMIT 1`,
-        readScope(graph, exAt),
-      );
+      const rows = await api.select(target, `SELECT ?s WHERE { ?s a ${sparqlIri(cls)} } LIMIT 1`, {
+        ...readScope(graph, exAt),
+        signal: sampleRuns.signal('sample'),
+      });
+      if (!owns()) return;
       const s = rows[0]?.s;
       if (s?.type === 'uri') void focusOn(s.value);
       else toasts.push('info', 'No IRI instances of that class');
     } catch (e) {
-      toasts.error('Could not load an instance', e);
+      if (owns() && !isAbort(e)) toasts.error('Could not load an instance', e);
     }
   }
 

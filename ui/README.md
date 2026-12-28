@@ -212,6 +212,8 @@ boundary, late, out of order or with an error.
 | `token-admin.svelte.dom.test.ts`          | Token scopes, personal and all-owner lists, and revocations.             |
 | `compaction.svelte.dom.test.ts`           | Compacting a dataset from the Storage page.                              |
 | `async-streams.svelte.dom.test.ts`        | The Ask thread, the change feed, a citation chain and a co-editing room. |
+| `query-workbench.svelte.dom.test.ts`      | Query tabs, saved drafts, history, streaming results and cancellation.   |
+| `explore-workspace.svelte.dom.test.ts`    | Graph expansion, resource details, schema classes and full-text search.  |
 
 `auth-sim.ts` holds what the tests of privileged pages share, which is a server that changes
 its caller and holds its answers, and the actions on both. An action that needs a grant takes

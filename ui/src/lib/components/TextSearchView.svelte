@@ -59,7 +59,7 @@
   async function loadStatus(name: string, retry?: PollRetry) {
     const owns = runs.claim('text-status');
     try {
-      const next = await api.textStatus(name, undefined, retry);
+      const next = await api.textStatus(name, runs.signal('text-status'), retry);
       if (!owns() || name !== ds) return;
       status = next;
       statusError = null;
@@ -121,7 +121,7 @@
         ...new Set(found.flatMap((h) => (h.subject.type === 'uri' ? [h.subject.value] : []))),
       ];
       const l = await ex
-        .labels(ds, iris, readScope(graph, at))
+        .labels(ds, iris, { ...readScope(graph, at), signal: c.signal })
         .catch(() => new Map<string, string>());
       if (owns()) labels = l;
     } catch (e) {
