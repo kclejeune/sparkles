@@ -90,7 +90,7 @@
     title: string;
     /** What the kind covers, in a line. */
     text?: string;
-    /** The kind's route, such as `/$/settings/{ds}/assistant`. */
+    /** The kind's route, such as `/api/v1/datasets/{ds}/settings/assistant`. */
     url: string;
     fields: readonly FieldDef[];
     /** The caller may change the settings. */

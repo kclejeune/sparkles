@@ -1,4 +1,4 @@
-// The signed-in state of the UI: `/$/auth/config` and `/$/whoami`, and the request
+// The signed-in state of the UI: `/api/v1/auth/config` and `/api/v1/auth/me`, and the request
 // hooks (CSRF header, sign-in on 401).
 
 import { goto } from '$app/navigation';

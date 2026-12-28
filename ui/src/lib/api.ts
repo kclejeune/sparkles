@@ -143,7 +143,7 @@ export type ServerInfo = {
   mapStyleUrl?: string | null;
 };
 
-/** `GET /$/ready` (the same document with status 503 when not ready). */
+/** `GET /api/v1/server/ready` (the same document with status 503 when not ready). */
 export type ReadyInfo = {
   status: 'starting' | 'ready' | 'draining' | 'degraded';
   ready: boolean;
@@ -197,7 +197,7 @@ type CacheStats = {
   misses: number;
 };
 
-/** `GET /$/quota/{ds}`: a dataset's storage quota and the bytes it uses. */
+/** `GET /api/v1/datasets/{ds}/settings/quota`: a dataset's storage quota and the bytes it uses. */
 export type DatasetQuota = {
   /** The quota in effect; null when unlimited. */
   maxBytes: number | null;
@@ -234,13 +234,13 @@ export type DescribeOptions = {
   maxDepth: number | null;
 };
 
-/** `GET /$/describe/{ds}`: the options in force, and whether the dataset sets them. */
+/** `GET /api/v1/datasets/{ds}/settings/describe`: the options in force, and whether the dataset sets them. */
 export type DescribeSetting = DescribeOptions & {
   source: 'default' | 'dataset';
   modes: DescribeMode[];
 };
 
-/** `GET /$/compaction/{ds}`: what automatic compaction sees of a dataset, and does. */
+/** `GET /api/v1/datasets/{ds}/settings/compaction`: what automatic compaction sees of a dataset, and does. */
 export type CompactionStatus = {
   dataset: string;
   /** Effective: the server's switch, the dataset's own and a writable server. */
@@ -291,7 +291,7 @@ export type CompactionStatus = {
   failures: number;
 };
 
-/** `GET /$/tiering/{ds}`: what the server has moved of a dataset's index to its bucket. */
+/** `GET /api/v1/datasets/{ds}/tiering`: what the server has moved of a dataset's index to its bucket. */
 export type TieringStatus = {
   dataset: string;
   /** False on a server without `--segment-tier-config`. */
@@ -335,7 +335,7 @@ export type TieringStatus = {
   };
 };
 
-/** `GET /$/metrics?format=json`: the metrics registry as JSON. */
+/** `GET /api/v1/server/metrics?format=json`: the metrics registry as JSON. */
 export type MetricsSnapshot = {
   formatVersion: 1;
   version: string;
@@ -450,7 +450,7 @@ export type TaskKind =
   | 'source-check'
   | 'source-fetch'
   | 'source-mirror';
-/** `queued`: waiting for a task slot; `cancelled`: stopped by `DELETE /$/tasks/{id}`. */
+/** `queued`: waiting for a task slot; `cancelled`: stopped by `POST /api/v1/server/tasks/{id}/cancel`. */
 export type TaskState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 export type Task = {
   id: string;
@@ -468,7 +468,7 @@ export type Task = {
   phase?: string;
   /** The predicted time to the end of a running task, absent while there is none. */
   estimatedRemainingMs?: number;
-  /** `DELETE /$/tasks/{id}` may stop it; absent on servers that predate cancellation. */
+  /** `POST /api/v1/server/tasks/{id}/cancel` may stop it; absent on servers that predate cancellation. */
   cancellable?: boolean;
   /** What a running load reads (`files`, `fileCount`, `filesDone`), or the typed result of a finished task (a backup summary, verify or GC report, policy run). */
   detail?: unknown;
@@ -738,7 +738,7 @@ async function toError(res: Response, maxBytes?: number): Promise<ApiError> {
 
 /**
  * How requests authenticate: the CSRF token of the session, what a 401 does, and the first
- * load of the caller (`/$/whoami`, which brings the CSRF token).
+ * load of the caller (`/api/v1/auth/me`, which brings the CSRF token).
  */
 const authHooks: {
   csrf: () => string | undefined;
@@ -901,7 +901,7 @@ export const serverInfo = (retry?: PollRetry) => json<ServerInfo>('/api/v1/serve
 let serverInfoCache: { at: number; info: Promise<ServerInfo> } | null = null;
 
 /**
- * `GET /$/server` for callers that need only its settled parts (read-only mode, the map
+ * `GET /api/v1/server` for callers that need only its settled parts (read-only mode, the map
  * style): one request serves every caller for `maxAgeMs`.
  */
 export function cachedServerInfo(maxAgeMs = 60_000): Promise<ServerInfo> {
@@ -940,7 +940,7 @@ export const metricsSnapshot = (signal?: AbortSignal, retry?: PollRetry) =>
 
 // --- formatting ---------------------------------------------------------------
 
-/** The languages `POST /$/format` knows. */
+/** The languages `POST /api/v1/tools/format` knows. */
 export type FormatLanguage =
   | 'sparql'
   | 'turtle'
@@ -1001,7 +1001,7 @@ export const format = (req: FormatRequest, signal?: AbortSignal) =>
 
 export type LintSeverity = 'error' | 'warning' | 'info' | 'hint';
 
-/** `POST /$/lint` (and the browser module's `lint`): SPARQL, Turtle or TriG. */
+/** `POST /api/v1/tools/lint` (and the browser module's `lint`): SPARQL, Turtle or TriG. */
 export type LintRequest = {
   text: string;
   language?: FormatLanguage;
@@ -1378,14 +1378,14 @@ function schemaParams(opts: SchemaOptions, cursor?: string): string {
   return s ? `?${s}` : '';
 }
 
-/** `GET /$/schema/{ds}`: the report with the first page of classes and predicates. */
+/** `GET /api/v1/datasets/{ds}/schema`: the report with the first page of classes and predicates. */
 export const schemaSummary = (ds: string, opts: SchemaOptions = {}) =>
   json<SchemaSummary>(
     `/api/v1/datasets/${enc(ds)}/schema${schemaParams(opts)}`,
     workspaceRead(opts.signal),
   );
 
-/** One page of `GET /$/schema/{ds}/classes|predicates` after `cursor`. */
+/** One page of `GET /api/v1/datasets/{ds}/schema/classes|predicates` after `cursor`. */
 export function schemaPage<K extends 'classes' | 'predicates'>(
   ds: string,
   list: K,
@@ -2390,7 +2390,7 @@ export function errorMessage(e: unknown): string {
 
 // --- reasoning status and diagnostics -------------------------------------------
 
-/** `GET /$/reason/{ds}`: a SHACL-AF rule group's execution rounds. */
+/** `GET /api/v1/datasets/{ds}/reasoning`: a SHACL-AF rule group's execution rounds. */
 export type ReasoningRuleGroupInfo = {
   shapeOrder: number;
   order: number;
@@ -2398,7 +2398,7 @@ export type ReasoningRuleGroupInfo = {
   rounds: number;
 };
 
-/** `GET /$/reason/{ds}`: incremental reasoning delta breakdown. */
+/** `GET /api/v1/datasets/{ds}/reasoning`: incremental reasoning delta breakdown. */
 export type ReasoningRunChanges = {
   explicitAdded: number;
   explicitRemoved: number;
@@ -2408,7 +2408,7 @@ export type ReasoningRunChanges = {
   source: string;
 };
 
-/** `GET /$/reason/{ds}`: telemetry from the last materialization run. */
+/** `GET /api/v1/datasets/{ds}/reasoning`: telemetry from the last materialization run. */
 export type ReasoningRunInfo = {
   method: string;
   fallback?: string;
@@ -2422,7 +2422,7 @@ export type ReasoningRunInfo = {
   ruleGroups?: ReasoningRuleGroupInfo[];
 };
 
-/** `GET /$/reason/{ds}/query`: OWL 2 QL profile compatibility summary. */
+/** `GET /api/v1/datasets/{ds}/settings/reason-query`: OWL 2 QL profile compatibility summary. */
 export type OwlQlStatus = {
   axioms?: number;
   outsideCount?: number;
@@ -2432,7 +2432,7 @@ export type OwlQlStatus = {
   error?: string;
 };
 
-/** `GET /$/reason/{ds}/query`: the dataset's query-time reasoning configuration and cache stats. */
+/** `GET /api/v1/datasets/{ds}/settings/reason-query`: the dataset's query-time reasoning configuration and cache stats. */
 export type QueryReasoningConfig = {
   default?: ReasoningMode | 'false' | 'off' | boolean;
   profile?: string;
@@ -2447,7 +2447,7 @@ export type QueryReasoningConfig = {
   tables?: Record<string, unknown>;
 };
 
-/** `GET /$/reason/{ds}`: the recorded reasoning and whether it is up to date. */
+/** `GET /api/v1/datasets/{ds}/reasoning`: the recorded reasoning and whether it is up to date. */
 export type ReasoningStatus = {
   profile: string;
   inferred: number;
@@ -2682,7 +2682,7 @@ export type DiagnosticsOptions = {
   signal?: AbortSignal;
 };
 
-/** `GET /$/reason/{ds}/diagnostics`: OWL 2 RL inconsistency checks. */
+/** `GET /api/v1/datasets/{ds}/reasoning/diagnostics`: OWL 2 RL inconsistency checks. */
 export function diagnostics(ds: string, opts: DiagnosticsOptions = {}): Promise<DiagnosticsReport> {
   const p = new URLSearchParams();
   if (opts.checks?.length) p.set('checks', opts.checks.join(','));
@@ -2808,7 +2808,7 @@ export function receiptOf(body: Record<string, unknown> | null | undefined): Rec
   };
 }
 
-/** `GET /$/commits/{ds}`: a page of the commit catalog, newest first. */
+/** `GET /api/v1/datasets/{ds}/commits`: a page of the commit catalog, newest first. */
 export type CommitPage = {
   dataset: string;
   datasetId: string;
@@ -2840,14 +2840,14 @@ export function commits(
   });
 }
 
-/** `GET /$/commits/{ds}/{ref}`: one commit, by `42`, `commit:42` or `head`. */
+/** `GET /api/v1/datasets/{ds}/commits/{ref}`: one commit, by `42`, `commit:42` or `head`. */
 export const commit = (ds: string, ref: string, signal?: AbortSignal) =>
   json<{ dataset: string; datasetId: string; commit: Commit }>(
     `/api/v1/datasets/${enc(ds)}/commits/${encodeURIComponent(ref)}`,
     { signal, cache: 'no-store' },
   ).then((r) => r.commit);
 
-/** One run of consecutive commits of `GET /$/commits/{ds}/timeline`. */
+/** One run of consecutive commits of `GET /api/v1/datasets/{ds}/commits/timeline`. */
 export type TimelineBucket = {
   firstSeq: number;
   lastSeq: number;
@@ -2896,7 +2896,7 @@ export function commitTimeline(
 
 // --- branches and merges (F09) -------------------------------------------------------
 
-/** A branch of a dataset (`GET /$/branches/{ds}`). */
+/** A branch of a dataset (`GET /api/v1/datasets/{ds}/branches`). */
 export type Branch = {
   name: string;
   id: string;
@@ -2929,7 +2929,7 @@ export type BranchList = {
 };
 
 /**
- * `GET /$/branches/{ds}`: `main` first, then by name.
+ * `GET /api/v1/datasets/{ds}/branches`: `main` first, then by name.
  */
 export const branches = (
   ds: string,
@@ -2947,7 +2947,7 @@ export const branches = (
   });
 
 /**
- * `POST /$/branches/{ds}`: a branch of `from` (default `main`) at `at` (default the head;
+ * `POST /api/v1/datasets/{ds}/branches`: a branch of `from` (default `main`) at `at` (default the head;
  * `commit:N`, `snapshot:NAME` or `time:…`). Errors: `409` `branch-exists` or
  * `branch-limit`, `400` `invalid-branch`.
  */
@@ -3085,7 +3085,7 @@ export type Resolution = {
   objects?: string[];
 };
 
-/** The body of `POST /$/merge/{ds}`. */
+/** The body of `POST /api/v1/datasets/{ds}/merge`. */
 export type MergeRequest = {
   gateOverride?: { checks: string[]; reason: string };
   source: string;
@@ -3220,7 +3220,7 @@ export type GeoStatus = {
 };
 
 /**
- * `GET /$/geo/{ds}`: the spatial index status, or null when the index is disabled for
+ * `GET /api/v1/datasets/{ds}/indexes/geo`: the spatial index status, or null when the index is disabled for
  * the dataset. Throws an ApiError with status 501 on servers built without GeoSPARQL.
  */
 export async function geoStatus(
@@ -3346,7 +3346,7 @@ export type TextStatus = {
 };
 
 /**
- * `GET /$/text/{ds}`: the index status, or null when full-text search is disabled for
+ * `GET /api/v1/datasets/{ds}/indexes/text`: the index status, or null when full-text search is disabled for
  * the dataset. Throws an ApiError with status 501 on servers built without it.
  */
 export async function textStatus(
@@ -3393,7 +3393,7 @@ export type HnswConfig = {
   efSearch?: number;
 };
 
-/** The body of `PUT /$/vector/{ds}/{name}`. */
+/** The body of `PUT /api/v1/datasets/{ds}/indexes/vector/{name}`. */
 export type VectorIndexConfig = {
   predicate: string;
   dimension: number;
@@ -3537,7 +3537,7 @@ export type VectorIndexStatus = {
   embedding?: EmbeddingStatus;
 };
 
-/** `GET /$/vector/{ds}`. */
+/** `GET /api/v1/datasets/{ds}/indexes/vector`. */
 export type VectorStatus = {
   budgetBytes: number;
   usedBytes: number;
@@ -3552,7 +3552,7 @@ export type VectorStatus = {
   }[];
 };
 
-/** `POST /$/vector/{ds}/{name}/recall`: recall@k of the graph against the exact search. */
+/** `POST /api/v1/datasets/{ds}/indexes/vector/{name}/recall`: recall@k of the graph against the exact search. */
 export type VectorRecall = {
   k: number;
   samples: number;
@@ -3719,7 +3719,7 @@ export type Retention = {
 
 export type PinSchedule = { prefix: string; every: string; keepLast: number };
 
-/** `GET /$/history/{ds}`: retained generations, readable commits and retention. */
+/** `GET /api/v1/datasets/{ds}/settings/retention`: retained generations, readable commits and retention. */
 export type HistoryStatus = {
   dataset: string;
   datasetId: string;
@@ -4225,7 +4225,7 @@ export type IntroducedResults = {
 
 type RecordLanguage = 'shacl' | 'shex' | undefined;
 
-/** `GET /$/validation/{ds}/timeline`: the latest `limit` recorded commits, oldest first. */
+/** `GET /api/v1/datasets/{ds}/validation/timeline`: the latest `limit` recorded commits, oldest first. */
 export function validationTimeline(
   ds: string,
   opts: { limit?: number; language?: RecordLanguage; signal?: AbortSignal; retry?: PollRetry } = {},
@@ -4244,7 +4244,7 @@ export function validationTimeline(
   );
 }
 
-/** `GET /$/validation/{ds}/results`: the recorded results by group, or one group's results. */
+/** `GET /api/v1/datasets/{ds}/validation/results`: the recorded results by group, or one group's results. */
 export function validationResults(
   ds: string,
   opts: {
@@ -4364,7 +4364,7 @@ export type DraftShape = {
   properties: DraftProperty[];
 };
 
-/** `GET /$/schema/{ds}/shapes` (JSON): shapes drafted from the data. */
+/** `GET /api/v1/datasets/{ds}/schema/shapes` (JSON): shapes drafted from the data. */
 export type ShapesDraft = {
   draftFormat: number;
   dataset: string;
@@ -4454,7 +4454,7 @@ export type ClassProfile = {
   incoming: { predicate: string; triples: number; instances: number }[];
 };
 
-/** `GET /$/schema/{ds}/profiles`. */
+/** `GET /api/v1/datasets/{ds}/schema/profiles`. */
 export type ClassProfiles = {
   profileFormat: number;
   snapshot: SchemaSnapshot;
@@ -4490,7 +4490,7 @@ export const schemaProfiles = (ds: string, opts: ProfileOptions = {}) =>
 
 // ------------------------------------------------------------ graph overview ------
 
-/** How `POST /$/graph/{ds}/groups` groups a set. */
+/** How `POST /api/v1/datasets/{ds}/graph/groups` groups a set. */
 export type GroupsBy =
   | 'auto'
   | 'members'
@@ -4528,7 +4528,7 @@ export type GraphGroup = {
 };
 
 /**
- * `POST /$/graph/{ds}/groups`. An edge's ends are `g:` and a group id, `c:` and a class
+ * `POST /api/v1/datasets/{ds}/graph/groups`. An edge's ends are `g:` and a group id, `c:` and a class
  * IRI, or `m:` and a member IRI.
  */
 export type GroupsAnswer = {
@@ -4576,7 +4576,7 @@ export const graphGroups = (ds: string, req: GroupsRequest, signal?: AbortSignal
 /** What a facet counts by: ranges of numbers, ranges of years, or the frequent values. */
 export type FacetKind = 'numeric' | 'date' | 'values';
 
-/** The set `POST /$/graph/{ds}/facets` counts. */
+/** The set `POST /api/v1/datasets/{ds}/graph/facets` counts. */
 export type FacetSetSpec =
   | { class: string }
   | { nodes: string[] }
@@ -4630,7 +4630,7 @@ export type FacetsAnswer = {
   truncated: boolean;
 };
 
-/** `POST /$/graph/{ds}/facets`, on the branch of a `ds@branch` target. */
+/** `POST /api/v1/datasets/{ds}/graph/facets`, on the branch of a `ds@branch` target. */
 export function graphFacets(
   target: string,
   req: FacetsRequest,
@@ -4662,7 +4662,7 @@ export type SchemaEntryChanges<T> = {
   changed: { iri: string; changes: SchemaChange[] }[];
 };
 
-/** `GET /$/schema/{ds}/diff`: what changed from the report of one state to another's. */
+/** `GET /api/v1/datasets/{ds}/schema/diff`: what changed from the report of one state to another's. */
 export type SchemaDiff = {
   diffFormat: number;
   from: SchemaSnapshot;
@@ -4732,7 +4732,7 @@ export type StoredParam = {
   enum?: (string | number | boolean)[];
 };
 
-/** The definition a client stores (`PUT /$/queries/{ds}/{name}`). */
+/** The definition a client stores (`PUT /api/v1/datasets/{ds}/stored-queries/{name}`). */
 export type StoredDefinition = {
   query: string;
   description?: string;
@@ -4753,7 +4753,7 @@ export type StoredVersion = {
   digest: string;
 };
 
-/** A stored query as `GET /$/queries/{ds}/{name}` answers (listings leave out `query`). */
+/** A stored query as `GET /api/v1/datasets/{ds}/stored-queries/{name}` answers (listings leave out `query`). */
 export type StoredQuery = Omit<StoredDefinition, 'query'> & {
   query?: string;
   name: string;
@@ -4828,7 +4828,7 @@ export async function runStoredQuery(
 
 // --- vector index projections (U11 Phase 3) ------------------------------------
 
-/** `POST /$/vector/{ds}/{name}/projection`: compute a projection, or start its task. */
+/** `POST /api/v1/datasets/{ds}/indexes/vector/{name}/projection`: compute a projection, or start its task. */
 export async function computeProjection(
   ds: string,
   index: string,
@@ -4850,7 +4850,7 @@ export async function computeProjection(
 }
 
 /**
- * `GET /$/vector/{ds}/{name}/projection` in the binary points format: the kept projection,
+ * `GET /api/v1/datasets/{ds}/indexes/vector/{name}/projection` in the binary points format: the kept projection,
  * in a region and coloured by a predicate when given.
  */
 export async function vectorProjection(

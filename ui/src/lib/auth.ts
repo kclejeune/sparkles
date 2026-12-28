@@ -8,7 +8,7 @@ export type Level = 'read' | 'write' | 'admin';
 export type ServerPerm = 'metrics' | 'federate' | 'server-admin';
 export type AuthMethod = 'oidc' | 'token' | 'password' | 'proxy';
 
-/** `GET /$/auth/config`: the login methods of the server. */
+/** `GET /api/v1/auth/config`: the login methods of the server. */
 export type AuthConfig = {
   enabled: boolean;
   methods?: AuthMethod[];
@@ -21,7 +21,7 @@ export type AuthConfig = {
   };
 };
 
-/** `GET /$/whoami`: the caller and what it may do. */
+/** `GET /api/v1/auth/me`: the caller and what it may do. */
 export type Whoami = {
   authEnabled: boolean;
   principal: {
@@ -98,7 +98,7 @@ export function can(who: Whoami | null | undefined, ds: string | null | undefine
 
 /**
  * Whether the caller's grants may hide some graphs or triples of a dataset's branch from
- * it. `/$/whoami` answers for the main branch, so another branch counts as hidden for a
+ * it. `/api/v1/auth/me` answers for the main branch, so another branch counts as hidden for a
  * caller that is neither local nor a server administrator, whose grants there it cannot
  * tell.
  */
