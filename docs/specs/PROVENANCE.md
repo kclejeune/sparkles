@@ -178,6 +178,10 @@ Read the [provenance record](C05-tabular-imports.md#provenance).
 
 Read the [provenance record](F10-replication.md#provenance).
 
+## Lease-based automatic primary failover
+
+Read the [design provenance](F30-lease-based-automatic-failover/SPEC.md#provenance).
+
 ## Cypher read subset over RDF
 
 Read the [provenance record](F01-cypher.md#provenance).
