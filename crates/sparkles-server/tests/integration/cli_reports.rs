@@ -1362,6 +1362,30 @@ fn breaking_a_repository_lock_requires_confirmation_in_both_spellings() {
 }
 
 #[test]
+fn load_checks_literal_dash_paths_before_opening_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog");
+    fs::create_dir(&catalog).unwrap();
+    fs::create_dir(dir.path().join("-")).unwrap();
+    fs::write(dir.path().join("books.csv"), "title\nSparkles\n").unwrap();
+    let load = &["load", "--data-dir", "catalog", "--dataset", "books"][..];
+    for flag in ["--mapping", "--template"] {
+        for inputs in [
+            &["books.csv"][..],
+            &["--input-format", "nt", "-", "books.csv"],
+        ] {
+            let out = run(dir.path(), None, &[load, &[flag, "-"], inputs].concat());
+            assert!(
+                expect(&out, 1).contains("-: expected a regular file"),
+                "{out:?}"
+            );
+            assert!(out.stdout.is_empty());
+            assert_eq!(fs::read_dir(&catalog).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
 fn missing_load_inputs_leave_catalog_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let load = &["load", "--data-dir", ".", "--dataset", "books"][..];

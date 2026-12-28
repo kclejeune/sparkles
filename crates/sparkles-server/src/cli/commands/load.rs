@@ -93,20 +93,19 @@ impl LoadArgs {
             !self.files.is_empty() || self.csv.mapping.is_some(),
             "no files given"
         );
-        let paths = self
-            .files
-            .iter()
-            .chain(&self.csv.mapping)
-            .chain(&self.csv.template);
-        crate::cli::common::single_stdin(paths.clone())?;
+        crate::cli::common::single_stdin(&self.files)?;
         // An explicit kind lets us reject incompatible options before probing paths.
         if self.csv.mapping_kind.is_some() {
             self.csv.validate_mapping()?;
         }
-        for path in paths {
-            if path.as_os_str() != "-" {
-                csv_cmd::check_input(path)?;
-            }
+        for path in self
+            .files
+            .iter()
+            .filter(|path| path.as_os_str() != "-")
+            .chain(&self.csv.mapping)
+            .chain(&self.csv.template)
+        {
+            csv_cmd::check_input(path)?;
         }
         Ok(())
     }
