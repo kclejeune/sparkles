@@ -656,6 +656,7 @@
       icon: 'branch',
       keywords: ['edit', 'branch'],
       subtitle: 'Edit on a branch of your own, then merge it',
+      writes: true,
       active: () => !!name && canWrite && !branch,
       run: startSession,
     },

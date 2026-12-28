@@ -18,6 +18,7 @@
   import { auth } from '$lib/auth.svelte';
   import { entityProvider } from '$lib/entity-search';
   import {
+    commandWrites,
     defaultActiveIndex,
     highlightParts,
     isLauncherKey,
@@ -54,7 +55,19 @@
   let groups = $state<LauncherGroup[]>([]);
   /** The dataset and query that `groups` answer. */
   let groupsFor = $state('');
+  /** Open-session id that `groups` answer; results from an earlier open session are never fresh. */
+  let groupsSession = $state(-1);
+  /** Non-reactive trackers for the search effect so writing outputs never re-triggers it. */
+  let lastKey = '';
+  let lastSession = -1;
+  let wasOpen = false;
   let active = $state(-1);
+  /** True only after explicit keyboard navigation (ArrowUp/ArrowDown/Home/End) in this open session. */
+  let explicitSelection = $state(false);
+  /** Identity (`provider\0id`) of the explicitly keyboard-selected row. */
+  let explicitKey = $state<string | null>(null);
+  /** Mouse hover row index, kept strictly separate from keyboard `active` selection. */
+  let hovered = $state(-1);
   let busy = $state(false);
   let recents = $state<RecentEntry[]>(loadRecent());
   /**
@@ -71,8 +84,10 @@
   const parsed = $derived(parseMode(launcher.query));
   const items = $derived(groups.flatMap((g) => g.items));
   const searchKey = $derived(`${ds ?? ''}\u0000${launcher.query.trim()}`);
-  /** Whether the rows shown answer what the field now says; Enter waits until they do. */
-  const fresh = $derived(groupsFor === searchKey);
+  /** Whether the rows shown answer what the field now says in the current open session. */
+  const fresh = $derived(
+    launcher.open && groupsFor === searchKey && groupsSession === launcher.session,
+  );
   const showResults = $derived(
     launcher.open && (!!launcher.query.trim() || items.length > 0 || busy),
   );
@@ -141,15 +156,46 @@
     };
   });
 
+  function resetResults() {
+    groups = [];
+    groupsFor = '';
+    groupsSession = -1;
+    lastKey = '';
+    lastSession = -1;
+    active = -1;
+    explicitSelection = false;
+    explicitKey = null;
+    hovered = -1;
+    busy = false;
+    pendingKey = null;
+  }
+
+  function dismiss() {
+    wasOpen = false;
+    resetResults();
+    launcher.close();
+  }
+
+  function openLauncher() {
+    if (!launcher.open) {
+      launcher.session++;
+      launcher.open = true;
+    }
+    if (!wasOpen || groupsSession !== launcher.session) {
+      wasOpen = true;
+      resetResults();
+    }
+  }
+
   async function focusField() {
-    launcher.open = true;
+    openLauncher();
     await tick();
     input?.focus();
     input?.select();
   }
 
   async function close(restore = true) {
-    launcher.close();
+    dismiss();
     if (!restore) return;
     const back = returnTo?.isConnected ? returnTo : null;
     returnTo = null;
@@ -193,23 +239,62 @@
     return out;
   }
 
+  /** Stable identity of group `g`'s item `j`, resolving recents to their originating provider. */
+  function itemKey(g: LauncherGroup, j: number): string | null {
+    const it = g.items[j];
+    if (!it) return null;
+    const pid = g.from?.[j] ?? g.provider;
+    return `${pid}\u0000${it.id}`;
+  }
+
+  function flatItemKey(i: number): string | null {
+    const { g, j } = locate(i);
+    return g >= 0 ? itemKey(groups[g], j) : null;
+  }
+
+  /** Revalidate whether group `g`'s item `j` currently writes/mutates data. */
+  function isLiveWrite(g: LauncherGroup, j: number): boolean {
+    const it = g.items[j];
+    if (!it) return false;
+    if (it.writes) return true;
+    const pid = g.from?.[j] ?? g.provider;
+    if (pid === 'page-commands' || pid === 'commands') {
+      const cmd = launcher.commands.find((c) => c.id === it.id);
+      if (cmd && commandWrites(cmd)) return true;
+    }
+    return false;
+  }
+
   // the search: debounced, the previous request aborted. Every provider answers, an empty
   // query included, since a provider may suggest items before anything is typed.
   $effect(() => {
+    const isOpen = launcher.open;
+    const session = launcher.session;
     const { mode, query: q } = parsed;
     const d = ds;
     const key = searchKey;
     const rec = recents;
+    if (!isOpen) {
+      wasOpen = false;
+      resetResults();
+      return;
+    }
+    if (!wasOpen) {
+      wasOpen = true;
+      resetResults();
+    }
     if (pendingKey !== key) pendingKey = null;
+    if (lastKey !== key || lastSession !== session) {
+      lastKey = key;
+      lastSession = session;
+      active = -1;
+      explicitSelection = false;
+      explicitKey = null;
+      hovered = -1;
+    }
     const providers = launcher.providers.filter(
       (p) => (!p.active || p.active({ ds: d })) && (!mode || !!p.modes?.includes(mode)),
     );
-    if (!launcher.open && !launcher.query.trim()) {
-      groups = [];
-      groupsFor = key;
-      busy = false;
-      return;
-    }
     // what the providers' items come from: the search runs again when it changes
     for (const p of providers) p.watch?.();
     const ctrl = new AbortController();
@@ -237,12 +322,19 @@
         if (partial) {
           groups = ready;
           groupsFor = key;
+          groupsSession = session;
           const partialItems = ready.flatMap((g) => g.items);
           active = defaultActiveIndex(partialItems);
+          explicitSelection = false;
+          explicitKey = null;
+          hovered = -1;
           if (pendingKey === key && launcher.open) {
             pendingKey = null;
-            if (active >= 0) void pickFlat(active);
-            return;
+            if (active >= 0) {
+              busy = false;
+              void pickFlat(active, 'pending');
+              return;
+            }
           }
         }
         const out = await Promise.all(pending);
@@ -267,16 +359,34 @@
             });
           }
         }
+        const prevExplicit = explicitSelection ? explicitKey : null;
         groups = partial ? [...ready, ...next.filter((g) => !local.has(g.provider))] : next;
         groupsFor = key;
+        groupsSession = session;
         const allItems = groups.flatMap((g) => g.items);
-        if (!partial) active = defaultActiveIndex(allItems);
-        else if (active >= 0 && allItems[active]?.writes) active = -1;
+        if (partial && prevExplicit) {
+          const preserved = allItems.findIndex((_, idx) => flatItemKey(idx) === prevExplicit);
+          if (preserved >= 0) {
+            active = preserved;
+            explicitSelection = true;
+            explicitKey = prevExplicit;
+          } else {
+            active = defaultActiveIndex(allItems);
+            explicitSelection = false;
+            explicitKey = null;
+          }
+        } else if (!partial) {
+          active = defaultActiveIndex(allItems);
+          explicitSelection = false;
+          explicitKey = null;
+        } else if (active >= 0 && allItems[active]?.writes) {
+          active = -1;
+        }
         busy = false;
         if (pendingKey === key && launcher.open) {
           pendingKey = null;
           const idx = defaultActiveIndex(allItems);
-          if (idx >= 0) void pickFlat(idx);
+          if (idx >= 0) void pickFlat(idx, 'pending');
         }
       },
       q ? 140 : 0,
@@ -292,7 +402,7 @@
     const it = g.items[j];
     const pid = g.from?.[j] ?? g.provider;
     const p = launcher.providers.find((x) => x.id === pid);
-    if (!p || p.recent === false || it.query !== undefined || it.writes) return;
+    if (!p || p.recent === false || it.query !== undefined || isLiveWrite(g, j)) return;
     recents = recordRecent(recents, {
       provider: pid,
       id: it.id,
@@ -307,9 +417,25 @@
     });
   }
 
-  async function pick(g: LauncherGroup | undefined, j: number) {
+  async function pick(
+    g: LauncherGroup | undefined,
+    j: number,
+    via: 'keyboard' | 'click' | 'pending' = 'click',
+  ) {
     const it = g?.items[j];
     if (!g || !it) return;
+    // Revalidate live write status at dispatch time; Enter requires explicit keyboard
+    // selection of the visible write item in the current open session.
+    if (via !== 'click' && isLiveWrite(g, j)) {
+      const authorized =
+        via === 'keyboard' && explicitSelection && explicitKey === itemKey(g, j) && !!it.writes;
+      if (!authorized) {
+        active = -1;
+        explicitSelection = false;
+        explicitKey = null;
+        return;
+      }
+    }
     remember(g, j);
     // an item that sets the field, such as "Switch dataset or branch…"
     if (it.query !== undefined) {
@@ -343,9 +469,9 @@
     return { g: -1, j: -1 };
   }
 
-  function pickFlat(i: number) {
+  function pickFlat(i: number, via: 'keyboard' | 'click' | 'pending' = 'keyboard') {
     const { g, j } = locate(i);
-    if (g >= 0) void pick(groups[g], j);
+    if (g >= 0) void pick(groups[g], j, via);
   }
 
   /** The flat index of the first row of the next (or previous) group with rows. */
@@ -358,7 +484,7 @@
 
   function setMode(m: LauncherMode | null) {
     launcher.query = (m ?? '') + parsed.query;
-    launcher.open = true;
+    openLauncher();
     input?.focus();
   }
 
@@ -380,24 +506,50 @@
   function onkeydown(e: KeyboardEvent) {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      launcher.open = true;
-      if (items.length) active = active < 0 ? 0 : (active + 1) % items.length;
+      openLauncher();
+      if (items.length) {
+        active = active < 0 ? 0 : (active + 1) % items.length;
+        explicitSelection = true;
+        explicitKey = flatItemKey(active);
+        hovered = -1;
+      }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (items.length)
+      if (items.length) {
         active = active < 0 ? items.length - 1 : (active - 1 + items.length) % items.length;
+        explicitSelection = true;
+        explicitKey = flatItemKey(active);
+        hovered = -1;
+      }
+    } else if (
+      (e.key === 'Home' || e.key === 'End') &&
+      showResults &&
+      items.length &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey
+    ) {
+      e.preventDefault();
+      active = e.key === 'Home' ? 0 : items.length - 1;
+      explicitSelection = true;
+      explicitKey = flatItemKey(active);
+      hovered = -1;
     } else if (e.key === 'Tab' && showResults && !e.altKey && !e.ctrlKey && !e.metaKey) {
       // Tab moves between groups; past the last (or first) one the focus leaves as usual
       const to = groupStep(e.shiftKey ? -1 : 1);
       if (to != null) {
         e.preventDefault();
         active = to;
+        explicitSelection = false;
+        explicitKey = null;
+        hovered = -1;
       }
     } else if (pickKey(e)) {
       e.preventDefault();
       // rows of an earlier query or dataset are not picked; a write row requires explicit selection
       if (fresh) {
-        if (active >= 0) pickFlat(active);
+        if (active >= 0) pickFlat(active, 'keyboard');
       } else if (launcher.query.trim()) pendingKey = searchKey;
     } else if (e.key === 'Escape') {
       e.preventDefault();
@@ -422,7 +574,7 @@
   $effect(() => {
     if (!launcher.open) return;
     const onDoc = (e: MouseEvent) => {
-      if (root && !root.contains(e.target as Node)) launcher.close();
+      if (root && !root.contains(e.target as Node)) dismiss();
     };
     document.addEventListener('mousedown', onDoc);
     return () => document.removeEventListener('mousedown', onDoc);
@@ -451,7 +603,7 @@
   bind:this={root}
   onfocusout={(e) => {
     const to = e.relatedTarget as Node | null;
-    if (to && !root?.contains(to)) launcher.close();
+    if (to && !root?.contains(to)) dismiss();
   }}
 >
   <button
@@ -487,7 +639,7 @@
         autocomplete="off"
         spellcheck="false"
         {placeholder}
-        onfocus={() => (launcher.open = true)}
+        onfocus={() => openLauncher()}
         {onkeydown}
       />
       {#if busy}<span class="spinner"></span>{/if}
@@ -496,7 +648,8 @@
   </div>
 
   {#if showResults}
-    <div class="results" class:stale={!fresh}>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="results" class:stale={!fresh} onmouseleave={() => (hovered = -1)}>
       <div class="modes" role="toolbar" aria-label="Show">
         {#each MODES as m (m.label)}
           <button
@@ -524,11 +677,15 @@
                 tabindex="-1"
                 aria-selected={i === active}
                 class="hit"
+                class:hovered={i === hovered && i !== active}
                 class:single={!it.subtitle}
                 onmousedown={(e) => e.preventDefault()}
-                onclick={() => void pick(g, j)}
-                onkeydown={(e) => pickKey(e) && void pick(g, j)}
-                onmousemove={() => (active = i)}
+                onclick={() => void pick(g, j, 'click')}
+                onkeydown={(e) => pickKey(e) && void pick(g, j, 'keyboard')}
+                onmouseenter={() => (hovered = i)}
+                onmouseleave={() => {
+                  if (hovered === i) hovered = -1;
+                }}
               >
                 <span class="ic" aria-hidden="true"
                   >{#if it.icon}<Icon name={it.icon} size={15} />{/if}</span
@@ -736,6 +893,9 @@
   .keys {
     display: inline-flex;
     gap: 3px;
+  }
+  .hit.hovered {
+    background: var(--hover);
   }
   .hit[aria-selected='true'] {
     background: var(--active);

@@ -1121,17 +1121,19 @@ ex:PersonShape a sh:NodeShape ;
       id="ds-panel-communities"
       aria-labelledby="ds-tab-communities"
     >
-      <PanelBoundary title="Communities">
-        <CommunitiesPanel
-          ds={name}
-          {branch}
-          initial={page.url.searchParams.get('community')}
-          {readOnly}
-          {prefixes}
-          canAdmin={auth.can(name, 'admin')}
-          canWrite={auth.can(name, 'write')}
-        />
-      </PanelBoundary>
+      {#key JSON.stringify([name, branch])}
+        <PanelBoundary title="Communities">
+          <CommunitiesPanel
+            ds={name}
+            {branch}
+            initial={page.url.searchParams.get('community')}
+            {readOnly}
+            {prefixes}
+            canAdmin={auth.can(name, 'admin')}
+            canWrite={auth.can(name, 'write')}
+          />
+        </PanelBoundary>
+      {/key}
     </div>
   {:else if stats}
     <!-- headline numbers, as the chips of the Browse pages -->

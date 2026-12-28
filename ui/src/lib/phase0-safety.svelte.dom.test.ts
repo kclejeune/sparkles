@@ -113,6 +113,16 @@ describe('P0-1: command launcher never preselects or commits a write on Ctrl+K -
       await settle(30);
       expect(dispatched).toEqual([]);
 
+      // Hovering the write row highlights it without authorizing Enter dispatch
+      filtered[0]!.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      flushSync();
+      expect(filtered[0]?.getAttribute('aria-selected')).toBe('false');
+      expect(filtered[0]?.classList.contains('hovered')).toBe(true);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await settle(30);
+      expect(dispatched).toEqual([]);
+      expect(launcher.open).toBe(true);
+
       // Explicit ArrowDown selects the write row, and then Enter runs it
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
       flushSync();
@@ -124,6 +134,148 @@ describe('P0-1: command launcher never preselects or commits a write on Ctrl+K -
     } finally {
       unmount(comp);
       off();
+    }
+  });
+
+  it('invalidates stale results across dismiss/reopen and revalidates live writes at dispatch', async () => {
+    let editorQuery = 'SELECT * WHERE { ?s ?p ?o }';
+    const dispatched: string[] = [];
+
+    const off = launcher.command([
+      {
+        id: 'query.run',
+        label: () => (queryKind(editorQuery) === 'UPDATE' ? 'Run update on scratch' : 'Run query'),
+        icon: 'play',
+        writes: () => queryKind(editorQuery) === 'UPDATE',
+        run: () => {
+          dispatched.push(editorQuery);
+        },
+      },
+    ]);
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const comp = mount(ScopeSearch, { target: host });
+    flushSync();
+
+    try {
+      // Open with SELECT, filter to >run so Run query is preselected, then dismiss via Escape
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }),
+      );
+      await settle(40);
+      const input = host.querySelector<HTMLInputElement>('input[role="combobox"]')!;
+      launcher.query = '>run';
+      flushSync();
+      await settle(200);
+      expect(host.querySelector('[role="option"]')?.getAttribute('aria-selected')).toBe('true');
+
+      // Dismiss without clearing query
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      flushSync();
+      expect(launcher.open).toBe(false);
+      expect(host.querySelectorAll('[role="option"]')).toHaveLength(0);
+
+      // Mutate editor text to an UPDATE before reopening
+      editorQuery = 'CLEAR ALL';
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }),
+      );
+      flushSync();
+      // Immediate Enter before refreshed search arrives must not execute the update
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await settle(220);
+      expect(dispatched).toEqual([]);
+      expect(launcher.open).toBe(true);
+      expect(host.querySelector('.spinner')).toBeNull();
+      expect(host.querySelector('[role="option"]')?.getAttribute('aria-selected')).toBe('false');
+
+      // Even if a live writes predicate flips while the launcher is open with a preselected row,
+      // Enter refuses dispatch without explicit selection of the write row.
+      editorQuery = 'SELECT * WHERE { ?s ?p ?o }';
+      launcher.query = '';
+      flushSync();
+      await settle(40);
+      expect(host.querySelector('[role="option"]')?.getAttribute('aria-selected')).toBe('true');
+
+      editorQuery = 'DROP ALL';
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await settle(40);
+      expect(dispatched).toEqual([]);
+    } finally {
+      unmount(comp);
+      off();
+    }
+  });
+
+  it('resets busy on debounced Enter for a write and preserves explicit selection when remote results arrive', async () => {
+    let resolveRemote!: (items: { id: string; title: string }[]) => void;
+    const remotePromise = new Promise<{ id: string; title: string }[]>((r) => {
+      resolveRemote = r;
+    });
+    const dispatched: string[] = [];
+
+    const offCmd = launcher.command([
+      {
+        id: 'query.run',
+        label: 'Run update on scratch',
+        writes: true,
+        run: () => {
+          dispatched.push('update');
+        },
+      },
+    ]);
+    const offProv = launcher.register({
+      id: 'slow-remote',
+      label: 'Slow remote',
+      order: 40,
+      search: async (q) => (q ? remotePromise : []),
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const comp = mount(ScopeSearch, { target: host });
+    flushSync();
+
+    try {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }),
+      );
+      await settle(30);
+      const input = host.querySelector<HTMLInputElement>('input[role="combobox"]')!;
+
+      // Type a query and press Enter before debounce resolves
+      launcher.query = 'update';
+      flushSync();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await settle(180);
+
+      // Partial local write result is shown and refused; explicitly select it with ArrowDown
+      const optBefore = host.querySelector<HTMLElement>('[role="option"]')!;
+      expect(optBefore.textContent).toContain('Run update on scratch');
+      expect(optBefore.getAttribute('aria-selected')).toBe('false');
+      expect(dispatched).toEqual([]);
+
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      flushSync();
+      expect(optBefore.getAttribute('aria-selected')).toBe('true');
+
+      // Remote results arrive: busy must clear AND explicit write selection must survive
+      resolveRemote([{ id: 'r1', title: 'Remote match' }]);
+      await settle(40);
+      expect(host.querySelector('.spinner')).toBeNull();
+      const optsAfter = [...host.querySelectorAll<HTMLElement>('[role="option"]')];
+      expect(optsAfter[0]?.textContent).toContain('Run update on scratch');
+      expect(optsAfter[0]?.getAttribute('aria-selected')).toBe('true');
+
+      // Pressing Enter now dispatches the explicitly selected write
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await settle(30);
+      expect(dispatched).toEqual(['update']);
+    } finally {
+      unmount(comp);
+      offProv();
+      offCmd();
     }
   });
 });
@@ -197,10 +349,34 @@ describe('P1-2: PanelBoundary isolates failing panels', () => {
 });
 
 describe('P0-2 & P1-4: Explore branch picker and Query tab strip contracts', () => {
-  it('styles Explore Branch with .select and wraps tabs cleanly on phones', () => {
+  it('styles Explore Branch with .select and constrains long branch names on phones', () => {
     const src = readFileSync(resolvePath(process.cwd(), 'src/routes/explore/+page.svelte'), 'utf8');
     expect(src).toMatch(/class="form-row branch-pick"[\s\S]*?<select\s+class="select sm"/);
     expect(src).toMatch(/\.bar\s*>\s*\.tabs\s*\{[\s\S]*?flex:\s*1 0 100%/);
+    expect(src).toMatch(
+      /\.branch-pick\s+\.select\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?max-width:\s*100%/,
+    );
+  });
+
+  it('keys Communities PanelBoundary by dataset and branch', () => {
+    const src = readFileSync(
+      resolvePath(process.cwd(), 'src/routes/datasets/[name]/+page.svelte'),
+      'utf8',
+    );
+    expect(src).toMatch(
+      /\{#key JSON\.stringify\(\[name, branch\]\)\}\s*<PanelBoundary title="Communities">/,
+    );
+  });
+
+  it('marks Start session commands as writes across Browse, Ontology, and Thesaurus', () => {
+    for (const rel of [
+      'src/routes/browse/+page.svelte',
+      'src/routes/workbench/ontology/+page.svelte',
+      'src/routes/workbench/thesaurus/+page.svelte',
+    ]) {
+      const src = readFileSync(resolvePath(process.cwd(), rel), 'utf8');
+      expect(src, rel).toMatch(/label:\s*'Start session'[\s\S]{0,220}writes:\s*true/);
+    }
   });
 
   it('pins the Query + new-tab button outside the scrollable tablist', () => {

@@ -1,17 +1,50 @@
-// Phase 1 visual and interaction contracts against the mock backend:
-// - P0-1: Ctrl+K followed by Enter with a SPARQL UPDATE never sends an update request.
-// - P0-2: Explore's Branch picker is styled and all Explore tabs are visible and tappable at 390px.
+// Phase 0 & 1 visual and interaction contracts against the mock backend:
+// - P0-1: Ctrl+K followed by Enter (fresh, stale, recent, or hover-then-Enter) with a SPARQL
+//   UPDATE never sends an update request; explicit ArrowDown/ArrowUp + Enter dispatches.
+// - P0-2: Explore's Branch picker is styled, handles 64-char branch names without overflow, and
+//   keeps all Explore tabs visible and tappable at 390px.
 // - P1-1: Server outage in ReadWorkspace renders a styled error card with a normal-width Retry button.
-// - P1-2: Dataset Settings renders with zero page errors against the complete mock response.
+// - P1-2: Dataset Settings renders with zero page errors and honors layered prefix resets & If-Match.
 // - P1-4: With 12 query tabs at 1024px, the active tab stays in view and '+' stays pinned.
-// - Cross-route layout contracts: zero page errors, zero horizontal overflow, zero unstyled
-//   <select> controls, and clean Memory header prose (P2-1).
+// - Cross-route layout contracts: zero page errors, zero unexpected PanelBoundary error fallbacks,
+//   zero horizontal overflow, zero unstyled <select> controls, and clean Memory header prose (P2-1).
 
 import { expect, test, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
-import { openPalette, paletteList, paletteOption, VIEWPORTS, visitPage } from '../helpers/shell';
+import {
+  openPalette,
+  paletteList,
+  paletteOption,
+  paletteSearch,
+  VIEWPORTS,
+  visitPage,
+  waitForSettled,
+} from '../helpers/shell';
 
 const visit = (page: Page, url: string) => visitPage(page, url, { timeout: 15_000 });
+
+async function setEditorText(page: Page, text: string) {
+  const editor = page.locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.press('Delete');
+  await page.keyboard.insertText(text);
+}
+
+/** Wait for the palette search results to settle (no stale class and no loading spinner). */
+async function waitPaletteFresh(page: Page) {
+  await expect(page.locator('.scope-search .results')).toBeVisible();
+  await expect(page.locator('.scope-search .results.stale')).toHaveCount(0);
+  await expect(page.locator('.scope-search .spinner')).toHaveCount(0);
+}
+
+/** Flush two animation frames and pending network activity so any unwanted request would fire. */
+async function flushDispatchWindow(page: Page) {
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+}
 
 async function unstyledSelects(page: Page): Promise<string[]> {
   return page.evaluate(() => {
@@ -75,7 +108,7 @@ async function clippedOrCoveredTabs(
 }
 
 test.describe('Phase 0 & 1 visual and interaction contracts', () => {
-  test('P0-1: Ctrl+K then Enter with an UPDATE in the editor never dispatches a write', async ({
+  test('P0-1: launcher write safety covers fresh, stale, recent, hover-then-Enter, ArrowUp, and explicit dispatch', async ({
     page,
   }) => {
     await page.setViewportSize(VIEWPORTS.LARGE);
@@ -87,41 +120,88 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
     });
 
     await visit(page, '/ui/query?ds=scratch');
-    const editor = page.locator('.cm-content');
-    await editor.click();
-    await page.keyboard.press('ControlOrMeta+a');
-    await page.keyboard.press('Delete');
-    await page.keyboard.insertText(
+    await waitForSettled(page);
+
+    // 1. Seed recents with `query.run` while editor holds a read-only SELECT query,
+    //    and also verify stale `>run` query across dismiss/reopen.
+    await setEditorText(page, 'SELECT * WHERE { ?s ?p ?o } LIMIT 1');
+    await openPalette(page, '>run', 'Control+k');
+    await waitPaletteFresh(page);
+    const runQueryOpt = paletteOption(page, /^Run query/);
+    await expect(runQueryOpt).toBeVisible();
+    await expect(runQueryOpt).toHaveAttribute('aria-selected', 'true');
+    const queryReq = page.waitForRequest(
+      (req) => req.method() === 'POST' && /\/sparql(?:\?|$)/.test(req.url()),
+    );
+    await page.keyboard.press('Enter');
+    await queryReq;
+    await expect(paletteList(page)).toBeHidden();
+
+    // Open again with `>run` cached in the field, then dismiss via Escape without clearing it.
+    await openPalette(page, '>run', 'Control+k');
+    await waitPaletteFresh(page);
+    await expect(paletteOption(page, /^Run query/)).toHaveAttribute('aria-selected', 'true');
+    await page.keyboard.press('Escape');
+    await expect(paletteList(page)).toBeHidden();
+
+    // 2. Replace editor text with a SPARQL UPDATE and reopen with stale `>run` still in field.
+    await setEditorText(
+      page,
       'INSERT DATA { <http://example.org/p0/s> <http://example.org/p0/p> "never" }',
     );
-
     await openPalette(page, '', 'Control+k');
+    await page.keyboard.press('Enter');
+    await waitPaletteFresh(page);
+    await flushDispatchWindow(page);
+    expect(updates).toEqual([]);
     const updateOpt = paletteOption(page, /Run update on scratch/);
     await expect(updateOpt).toBeVisible();
     await expect(updateOpt).toContainText('write');
     await expect(updateOpt).toHaveAttribute('aria-selected', 'false');
 
+    // 3. Clear field to inspect empty-query Recent revival of `query.run`: must NOT be preselected.
+    await paletteSearch(page).fill('');
+    await waitPaletteFresh(page);
+    await expect(updateOpt.first()).toBeVisible();
+    await expect(updateOpt.first()).toContainText('write');
+    await expect(updateOpt.first()).toHaveAttribute('aria-selected', 'false');
     await page.keyboard.press('Enter');
-    await page.waitForTimeout(300);
+    await flushDispatchWindow(page);
     expect(updates).toEqual([]);
     await expect(paletteList(page)).toBeVisible();
 
-    // Typing >run still does not preselect the write command.
-    await page.keyboard.type('>run');
+    // 4. Hover-then-Enter on the write row must NEVER authorize execution.
+    await paletteSearch(page).fill('>run');
+    await waitPaletteFresh(page);
     await expect(updateOpt).toBeVisible();
     await expect(updateOpt).toHaveAttribute('aria-selected', 'false');
+    await updateOpt.hover();
+    await expect(updateOpt).toHaveAttribute('aria-selected', 'false');
     await page.keyboard.press('Enter');
-    await page.waitForTimeout(300);
+    await flushDispatchWindow(page);
     expect(updates).toEqual([]);
+    await expect(paletteList(page)).toBeVisible();
 
-    // Explicit ArrowDown selects the row.
-    await page.keyboard.press('ArrowDown');
+    // 5. Explicit ArrowUp selects the write row (aria-selected="true"), and ArrowDown toggles cleanly.
+    await page.keyboard.press('ArrowUp');
     await expect(updateOpt).toHaveAttribute('aria-selected', 'true');
+
+    // 6. Explicit keyboard selection + Enter dispatches the POST /update request.
+    const updateReq = page.waitForRequest(
+      (req) => req.method() === 'POST' && /\/update(?:\?|$)/.test(req.url()),
+    );
+    await page.keyboard.press('Enter');
+    await updateReq;
+    await expect(paletteList(page)).toBeHidden();
+    expect(updates).toHaveLength(1);
   });
 
-  test('P0-2: Explore Branch control is styled and tabs are never clipped at 390px', async ({
+  test('P0-2: Explore Branch control is styled, handles 64-char branch names, and keeps tabs unclipped at 390px', async ({
     page,
   }) => {
+    const longBranch = 'feature/' + 'long-branch-segment-'.repeat(3).slice(0, 56);
+    expect(longBranch.length).toBe(64);
+
     // Desktop: Branch picker uses shared .select styling.
     await page.setViewportSize(VIEWPORTS.LARGE);
     await visit(page, '/ui/explore?ds=foaf');
@@ -129,15 +209,30 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
     await expect(branchSelect).toBeVisible();
     expect(await unstyledSelects(page)).toEqual([]);
 
-    // Phone 390px: Graph, Schema, and Text search tabs are all unclipped and tappable.
+    // Phone 390px: await async Branch picker (including a 64-char branch name) and verify no overflow.
+    await page.route('**/api/v1/datasets/org/branches', async (route) => {
+      const resp = await route.fetch();
+      const body = await resp.json();
+      const list = Array.isArray(body) ? body : (body.branches ?? []);
+      const withLong = [...list, { name: longBranch, head: 1 }];
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(Array.isArray(body) ? withLong : { ...body, branches: withLong }),
+      });
+    });
+
     await page.setViewportSize(VIEWPORTS.PHONE);
-    await visit(page, '/ui/explore?ds=org');
+    await visit(page, `/ui/explore?ds=org&branch=${encodeURIComponent(longBranch)}`);
+    const phoneBranchSelect = page.getByRole('combobox', { name: 'Branch', exact: true });
+    await expect(phoneBranchSelect).toBeVisible();
+    await expect(phoneBranchSelect).toHaveValue(longBranch);
     await expect(page.getByRole('tab', { name: 'Graph' })).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Schema' })).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Text search' })).toBeVisible();
     expect(await clippedOrCoveredTabs(page, '.bar [role="tablist"]')).toEqual([]);
     expect(await unstyledSelects(page)).toEqual([]);
-    await expectNoSidewaysScroll(page, 'Explore at 390px');
+    await expectNoSidewaysScroll(page, 'Explore with 64-char branch at 390px');
   });
 
   test('P1-1: server outage in ReadWorkspace renders a styled error card with normal Retry button', async ({
@@ -158,17 +253,80 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
     expect(box!.width).toBeLessThan(260);
   });
 
-  test('P1-2: dataset Settings loads with complete mock responses and zero page errors', async ({
+  test('P1-2: dataset Settings loads with complete mock responses, zero errors, and layered prefix reset/If-Match', async ({
     page,
+    request,
   }) => {
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.setViewportSize(VIEWPORTS.LARGE);
     await visit(page, '/ui/datasets/foaf?tab=settings');
+    await waitForSettled(page);
+    await expect(page.locator('.panel-boundary-error')).toHaveCount(0);
     await expect(page.getByTestId('settings-prefixes')).toBeVisible();
     await expect(page.getByTestId('settings-prefixes').locator('tbody tr').first()).toBeVisible();
     expect(pageErrors).toEqual([]);
+
+    // Verify mock settings/prefixes ETag, If-Match, layered default reset, and escaped dotted fields.
+    const baseUrl = new URL(page.url()).origin;
+    const endpoint = `${baseUrl}/api/v1/datasets/foaf/settings/prefixes`;
+    const initialResp = await request.get(endpoint);
+    expect(initialResp.status()).toBe(200);
+    const initialEtag = initialResp.headers()['etag'];
+    const initialBody = await initialResp.json();
+    expect(initialEtag).toBe(initialBody.etag);
+    const defaultFoaf = initialBody.effective.foaf;
+    expect(typeof defaultFoaf).toBe('string');
+
+    // Edit default prefix and verify stale If-Match fails with 412.
+    const editResp = await request.patch(endpoint, {
+      headers: { 'If-Match': initialEtag },
+      data: { foaf: 'http://example.org/override#', 'my.dot': 'http://example.org/dot#' },
+    });
+    expect(editResp.status()).toBe(200);
+    const editBody = await editResp.json();
+    expect(editBody.effective.foaf).toBe('http://example.org/override#');
+    expect(editBody.sources['my\\.dot']).toBe('runtime');
+
+    const staleResp = await request.patch(endpoint, {
+      headers: { 'If-Match': initialEtag },
+      data: { foaf: 'http://example.org/stale#' },
+    });
+    expect(staleResp.status()).toBe(412);
+
+    // Resetting the edited default restores its original default IRI.
+    const resetFoaf = await request.delete(`${endpoint}?field=foaf`, {
+      headers: { 'If-Match': editBody.etag },
+    });
+    expect(resetFoaf.status()).toBe(200);
+    const resetFoafBody = await resetFoaf.json();
+    expect(resetFoafBody.effective.foaf).toBe(defaultFoaf);
+
+    // Deleting a default stores null in runtime and stays recoverable via reset.
+    const delFoaf = await request.patch(endpoint, {
+      headers: { 'If-Match': resetFoafBody.etag },
+      data: { foaf: null },
+    });
+    expect(delFoaf.status()).toBe(200);
+    const delFoafBody = await delFoaf.json();
+    expect(delFoafBody.effective.foaf).toBeUndefined();
+    expect(delFoafBody.runtime.foaf).toBeNull();
+
+    const restoreFoaf = await request.delete(`${endpoint}?field=foaf`, {
+      headers: { 'If-Match': delFoafBody.etag },
+    });
+    expect(restoreFoaf.status()).toBe(200);
+    const restoreFoafBody = await restoreFoaf.json();
+    expect(restoreFoafBody.effective.foaf).toBe(defaultFoaf);
+
+    // Resetting an escaped dotted prefix field removes it cleanly.
+    const resetDot = await request.delete(`${endpoint}?field=${encodeURIComponent('my\\.dot')}`, {
+      headers: { 'If-Match': restoreFoafBody.etag },
+    });
+    expect(resetDot.status()).toBe(200);
+    const resetDotBody = await resetDot.json();
+    expect(resetDotBody.effective['my.dot']).toBeUndefined();
   });
 
   test('P1-4: with 12 query tabs at 1024px, active tab stays in view and + stays pinned', async ({
@@ -213,6 +371,11 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
       await page.setViewportSize(viewport);
       for (const url of routes) {
         await visit(page, url);
+        await waitForSettled(page);
+        await expect(
+          page.locator('.panel-boundary-error'),
+          `${label} ${url} unexpected PanelBoundary error`,
+        ).toHaveCount(0);
         await expectNoSidewaysScroll(page, `${label} ${url}`);
         expect(await unstyledSelects(page), `${label} ${url} unstyled selects`).toEqual([]);
         if (url.startsWith('/ui/memory')) {

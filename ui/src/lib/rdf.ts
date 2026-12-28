@@ -235,17 +235,26 @@ export function literalText(t: Extract<Term, { type: 'literal' }>): string {
 /** Strip comments, strings and IRIs so keyword detection is not fooled by their contents. */
 export function stripQueryNoise(q: string): string {
   return q.replace(
-    /("""(?:\\[\s\S]|[^\\])*?"""|'''(?:\\[\s\S]|[^\\])*?'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(<[^<>"{}|^`\\\s]*>)|(#[^\n]*)/g,
+    /("""(?:\\[\s\S]|[^\\])*?"""|'''(?:\\[\s\S]|[^\\])*?'''|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')|(<[^<>"{}|^`\\\s]*>)|(#[^\r\n]*)/g,
     (_m, str, iri) => (str ? '""' : iri ? '<>' : ''),
   );
 }
 
-const UPDATE_RE = /\b(INSERT|DELETE|LOAD|CLEAR|DROP|CREATE|COPY|MOVE|ADD|WITH)\b/i;
-const QUERY_RE = /\b(SELECT|ASK|CONSTRUCT|DESCRIBE)\b/i;
+const UPDATE_RE =
+  /(?<![\p{L}\p{N}_])(INSERT|DELETE|LOAD|CLEAR|DROP|CREATE|COPY|MOVE|ADD|WITH)(?![\p{L}\p{N}_])/iu;
+const QUERY_RE = /(?<![\p{L}\p{N}_])(SELECT|ASK|CONSTRUCT|DESCRIBE)(?![\p{L}\p{N}_])/iu;
+
+/** Strip leading SPARQL prologue declarations (PREFIX, BASE, VERSION) after noise stripping. */
+function stripPrologue(stripped: string): string {
+  const decl = /\s*(?:PREFIX\s+[^\s<>:{}();,]*:\s*<>|BASE\s+<>|VERSION\s+""|;)/giy;
+  let pos = 0;
+  while (decl.test(stripped)) pos = decl.lastIndex;
+  return stripped.slice(pos);
+}
 
 /** True when the text is a SPARQL Update request rather than a query. */
 export function isUpdate(q: string): boolean {
-  const body = stripQueryNoise(q).replace(/\b(PREFIX\s+[\w.-]*:\s*<>|BASE\s+<>)/gi, '');
+  const body = stripPrologue(stripQueryNoise(q));
   const u = UPDATE_RE.exec(body);
   if (!u) return false;
   const s = QUERY_RE.exec(body);
@@ -256,9 +265,11 @@ export function isUpdate(q: string): boolean {
 export function queryKind(
   q: string,
 ): 'SELECT' | 'ASK' | 'CONSTRUCT' | 'DESCRIBE' | 'UPDATE' | null {
-  if (isUpdate(q)) return 'UPDATE';
-  const m = QUERY_RE.exec(stripQueryNoise(q));
-  return m ? (m[1].toUpperCase() as 'SELECT') : null;
+  const body = stripPrologue(stripQueryNoise(q));
+  const u = UPDATE_RE.exec(body);
+  const s = QUERY_RE.exec(body);
+  if (u && (!s || u.index < s.index)) return 'UPDATE';
+  return s ? (s[1].toUpperCase() as 'SELECT' | 'ASK' | 'CONSTRUCT' | 'DESCRIBE') : null;
 }
 
 /**
@@ -267,7 +278,7 @@ export function queryKind(
  */
 function maskQueryNoise(q: string): string {
   return q.replace(
-    /("""(?:\\[\s\S]?|[^\\])*?(?:"""|$)|'''(?:\\[\s\S]?|[^\\])*?(?:'''|$)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|<[^<>"{}|^`\\\s]*>|(#[^\n]*)/g,
+    /("""(?:\\[\s\S]?|[^\\])*?(?:"""|$)|'''(?:\\[\s\S]?|[^\\])*?(?:'''|$)|"(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?)|<[^<>"{}|^`\\\s]*>|(#[^\r\n]*)/g,
     (m, str, comment) => (str ? '"'.repeat(m.length) : comment ? ' '.repeat(m.length) : m),
   );
 }

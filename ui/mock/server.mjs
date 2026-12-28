@@ -322,7 +322,7 @@ function send(res, status, body, type = 'application/json', headers = {}) {
     'Content-Type': type,
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Expose-Headers':
-      'X-Request-Id, Sparkles-Commit, Sparkles-Dataset-Id, Sparkles-Branch, Sparkles-Branch-Id, Sparkles-At, Sparkles-Head, Memento-Datetime, Sparkles-Read-Receipt',
+      'ETag, X-Request-Id, Sparkles-Commit, Sparkles-Dataset-Id, Sparkles-Branch, Sparkles-Branch-Id, Sparkles-At, Sparkles-Head, Memento-Datetime, Sparkles-Read-Receipt',
     'X-Request-Id': res.requestId ?? '',
     ...headers,
   });
@@ -3298,18 +3298,41 @@ const server = http.createServer(async (req, res) => {
           return fail(res, 405, 'method not allowed');
         }
         if (sub === 'settings' && extra === 'prefixes') {
+          ds.prefixDefaults ??= { ...ds.prefixes };
           ds.prefixRuntime ??= {};
           ds.prefixRev = ds.prefixRev ?? 1;
+          const escapeFieldPath = (k) => k.replace(/\\/g, '\\\\').replace(/\./g, '\\.');
+          const parseFieldPath = (s) => {
+            const out = [];
+            let cur = '';
+            for (let i = 0; i < s.length; i++) {
+              const c = s[i];
+              if (c === '\\' && i + 1 < s.length) cur += s[++i];
+              else if (c === '.') {
+                out.push(cur);
+                cur = '';
+              } else cur += c;
+            }
+            out.push(cur);
+            return out;
+          };
+          const etagMatches = (ifMatch, etag) =>
+            String(ifMatch)
+              .split(',')
+              .map((t) => t.trim())
+              .some((t) => t === '*' || t.replace(/^W\//, '') === etag);
+          const currentEtag = () => `"mock-prefixes-${ds.name}-${ds.prefixRev}"`;
           const buildPrefixesKind = () => {
-            const effective = { ...ds.prefixes };
+            const effective = { ...ds.prefixDefaults };
             const runtime = { ...ds.prefixRuntime };
             for (const [k, v] of Object.entries(runtime)) {
               if (v === null) delete effective[k];
               else effective[k] = v;
             }
+            ds.prefixes = { ...effective };
             const sources = {};
             for (const k of Object.keys(effective)) {
-              sources[k] = k in runtime ? 'runtime' : 'default';
+              sources[escapeFieldPath(k)] = k in runtime ? 'runtime' : 'default';
             }
             return {
               dataset: ds.name,
@@ -3324,31 +3347,49 @@ const server = http.createServer(async (req, res) => {
               overrides: [],
               warnings: [],
               status: { valid: true },
-              etag: `"mock-prefixes-${ds.name}-${ds.prefixRev}"`,
+              etag: currentEtag(),
             };
           };
-          if (req.method === 'GET') return send(res, 200, buildPrefixesKind());
+          const sendPrefixes = () => {
+            const payload = buildPrefixesKind();
+            return send(res, 200, payload, 'application/json', { ETag: payload.etag });
+          };
+          if (req.method === 'GET') return sendPrefixes();
           if (!isAdmin(req)) return fail(res, 403, `admin access to /${name} needed`);
+          const ifMatch = req.headers['if-match'];
+          if (ifMatch !== undefined && !etagMatches(ifMatch, currentEtag())) {
+            return send(res, 412, {
+              error: `the prefixes settings of ${ds.name} changed since ${ifMatch}; read them again`,
+              code: 'precondition-failed',
+            });
+          }
           if (req.method === 'PATCH') {
             const patch = JSON.parse((await readBody(req)).toString() || '{}');
+            if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+              return fail(res, 400, 'the body must be a JSON object');
+            }
             for (const [k, v] of Object.entries(patch)) {
               if (v === null) {
-                delete ds.prefixes[k];
-                delete ds.prefixRuntime[k];
+                if (k in ds.prefixDefaults) ds.prefixRuntime[k] = null;
+                else delete ds.prefixRuntime[k];
               } else if (typeof v === 'string') {
-                ds.prefixes[k] = v;
                 ds.prefixRuntime[k] = v;
               }
             }
             ds.prefixRev++;
-            return send(res, 200, buildPrefixesKind());
+            return sendPrefixes();
           }
           if (req.method === 'DELETE') {
             const field = url.searchParams.get('field');
-            if (field !== null) delete ds.prefixRuntime[field];
-            else ds.prefixRuntime = {};
+            if (field !== null) {
+              const parts = parseFieldPath(field);
+              if (parts.length !== 1) return fail(res, 400, `unknown prefix field '${field}'`);
+              delete ds.prefixRuntime[parts[0]];
+            } else {
+              ds.prefixRuntime = {};
+            }
             ds.prefixRev++;
-            return send(res, 200, buildPrefixesKind());
+            return sendPrefixes();
           }
           return fail(res, 405, 'method not allowed');
         }

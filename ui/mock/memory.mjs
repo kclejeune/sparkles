@@ -656,15 +656,38 @@ export async function handleAsk(req, res, url, seg, { datasets, send, fail, read
   if (sub === 'settings/memory') {
     const ds = datasets.get(name);
     if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
-    if (req.method === 'GET')
-      return (send(res, 200, ds.memory ?? { agentGraphs: [], agents: {} }), true);
+    const buildMemoryKind = () => {
+      const effective = ds.memory ?? { agentGraphs: [], agents: {} };
+      const sources = {};
+      for (const k of Object.keys(effective)) sources[k] = ds.memory ? 'runtime' : 'default';
+      return {
+        ...effective,
+        dataset: ds.name,
+        kind: 'memory',
+        effective,
+        declared: {},
+        runtime: ds.memory ? { ...ds.memory } : {},
+        sources,
+        locked: [],
+        overridden: [],
+        overrides: [],
+        status: { valid: true },
+        etag: `"mock-memory-${ds.name}-${ds.memoryRev ?? 1}"`,
+      };
+    };
+    if (req.method === 'GET') {
+      const payload = buildMemoryKind();
+      return (send(res, 200, payload, 'application/json', { ETag: payload.etag }), true);
+    }
     if (req.method === 'PUT') {
       if (!isAdmin(req)) return (fail(res, 403, 'admin access needed'), true);
       const body = await jsonBody(req, readBody);
       if (!body || !Array.isArray(body.agentGraphs))
         return (fail(res, 400, 'expected `agentGraphs`', { code: 'bad-request' }), true);
       ds.memory = { agentGraphs: body.agentGraphs, agents: body.agents ?? {}, ...body };
-      return (send(res, 200, ds.memory), true);
+      ds.memoryRev = (ds.memoryRev ?? 1) + 1;
+      const payload = buildMemoryKind();
+      return (send(res, 200, payload, 'application/json', { ETag: payload.etag }), true);
     }
     return (fail(res, 405, 'method not allowed'), true);
   }

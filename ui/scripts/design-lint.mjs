@@ -6,11 +6,13 @@
 // Any new violation (count above baseline for a file and rule) exits 1.
 //
 // Usage:
-//   node scripts/design-lint.mjs                  # check against baseline
-//   node scripts/design-lint.mjs --update-baseline # write baseline (shrink-only)
-//   node scripts/design-lint.mjs --init-baseline   # create/reset baseline
-//   node scripts/design-lint.mjs --json            # print violations as JSON
+//   node scripts/design-lint.mjs                     # strict check against baseline (+ git-base shrink check)
+//   node scripts/design-lint.mjs --check-shrink[=ref] # verify baseline did not grow vs git ref
+//   node scripts/design-lint.mjs --update-baseline   # tighten baseline (shrink-only)
+//   node scripts/design-lint.mjs --init-baseline     # create initial baseline (requires --force if present)
+//   node scripts/design-lint.mjs --json              # print violations as JSON
 
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -116,6 +118,18 @@ function attrTextParts(attr) {
     .map((chunk) => ({ text: chunk.data ?? chunk.raw ?? '', start: chunk.start ?? attr.start }));
 }
 
+/** @param {any} attr */
+function attrExpressionTags(attr) {
+  if (!attr || !attr.value || attr.value === true) return [];
+  if (Array.isArray(attr.value)) {
+    return attr.value.filter((chunk) => chunk.type === 'ExpressionTag' && chunk.expression);
+  }
+  if (attr.value.type === 'ExpressionTag' && attr.value.expression) {
+    return [attr.value];
+  }
+  return [];
+}
+
 /** @param {any} el */
 function elementHasClass(el, className) {
   const re = new RegExp(`(?:^|\\s)${className}(?:\\s|$)`);
@@ -125,64 +139,154 @@ function elementHasClass(el, className) {
       for (const part of attrTextParts(attr)) {
         if (re.test(part.text)) return true;
       }
-      if (Array.isArray(attr.value)) {
-        for (const chunk of attr.value) {
-          if (chunk.type === 'ExpressionTag' && chunk.expression) {
-            let found = false;
-            walkAst(chunk.expression, (n) => {
-              if (n.type === 'Literal' && typeof n.value === 'string' && re.test(n.value)) {
-                found = true;
-              }
-              if (
-                n.type === 'TemplateElement' &&
-                typeof n.value?.raw === 'string' &&
-                re.test(n.value.raw)
-              ) {
-                found = true;
-              }
-            });
-            if (found) return true;
+      for (const chunk of attrExpressionTags(attr)) {
+        let found = false;
+        walkAst(chunk.expression, (n) => {
+          if (n.type === 'Literal' && typeof n.value === 'string' && re.test(n.value)) {
+            found = true;
           }
-        }
+          if (
+            n.type === 'TemplateElement' &&
+            typeof n.value?.raw === 'string' &&
+            re.test(n.value.raw)
+          ) {
+            found = true;
+          }
+        });
+        if (found) return true;
       }
     }
   }
   return false;
 }
 
+const PRIMARY_WORD_RE = /(?:^|\s)primary(?:\s|$)/;
+
+/** @param {any} node */
+function exprAlwaysHasPrimary(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.type === 'Literal' && typeof node.value === 'string') {
+    return PRIMARY_WORD_RE.test(node.value);
+  }
+  if (node.type === 'TemplateLiteral') {
+    return (node.quasis ?? []).some(
+      (q) => typeof q.value?.raw === 'string' && PRIMARY_WORD_RE.test(q.value.raw),
+    );
+  }
+  if (node.type === 'BinaryExpression' && node.operator === '+') {
+    return exprAlwaysHasPrimary(node.left) || exprAlwaysHasPrimary(node.right);
+  }
+  return false;
+}
+
+/** @param {any} node */
+function exprMentionsPrimary(node) {
+  let found = false;
+  walkAst(node, (n) => {
+    if (n.type === 'Literal' && typeof n.value === 'string' && PRIMARY_WORD_RE.test(n.value)) {
+      found = true;
+    }
+    if (
+      n.type === 'TemplateElement' &&
+      typeof n.value?.raw === 'string' &&
+      PRIMARY_WORD_RE.test(n.value.raw)
+    ) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+/** Whether a dynamic `class` expression conditionally toggles the `primary` class. */
+/** @param {any} expr */
+function hasConditionalPrimaryClass(expr) {
+  let found = false;
+  walkAst(expr, (n) => {
+    if (found) return;
+    if (n.type === 'ConditionalExpression') {
+      const cHas = exprMentionsPrimary(n.consequent);
+      const aHas = exprMentionsPrimary(n.alternate);
+      const cAlways = exprAlwaysHasPrimary(n.consequent);
+      const aAlways = exprAlwaysHasPrimary(n.alternate);
+      if ((cHas && !aAlways) || (aHas && !cAlways)) {
+        found = true;
+      }
+    } else if (n.type === 'LogicalExpression') {
+      if (exprMentionsPrimary(n.right)) found = true;
+    } else if (n.type === 'Property') {
+      const keyName =
+        n.key?.type === 'Identifier' && !n.computed
+          ? n.key.name
+          : n.key?.type === 'Literal' && typeof n.key.value === 'string'
+            ? n.key.value
+            : null;
+      if (
+        keyName &&
+        PRIMARY_WORD_RE.test(keyName) &&
+        !(n.value?.type === 'Literal' && n.value.value === true)
+      ) {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
+
 /**
- * Scan a JS/TS script block (or standalone TS file) for unregistered shortcut listeners.
+ * Strip JS/TS comments while preserving string literals, newlines, and character offsets.
+ * @param {string} code
+ */
+function stripJsComments(code) {
+  return code.replace(
+    /('(?:\\[\s\S]|[^'\\\n])*'|"(?:\\[\s\S]|[^"\\\n])*"|`(?:\\[\s\S]|[^`\\])*`)|(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g,
+    (m, str) => (str ? m : m.replace(/[^\n]/g, ' ')),
+  );
+}
+
+/**
+ * Scan a JS/TS script block, standalone TS file, or inline template key handler for
+ * unregistered shortcut listeners (including multiline chords).
  * @param {string} rel
  * @param {string} code
  * @param {number} baseOffset
  * @param {string} fullSource
+ * @param {{ isKeyHandler?: boolean }} [opts]
  */
-function scanScriptShortcuts(rel, code, baseOffset, fullSource) {
+function scanScriptShortcuts(rel, code, baseOffset, fullSource, opts = {}) {
   /** @type {{ file: string, line: number, rule: string, message: string }[]} */
   const out = [];
   if (SHORTCUT_EXEMPT_FILES.has(rel) || isPrimitiveFile(rel)) return out;
 
-  const lines = code.split('\n');
-  let offset = baseOffset;
+  const cleaned = stripJsComments(code);
   const modKeyRe =
-    /(?:\b(?:ctrlKey|metaKey|altKey)\b[^;\n{}]*\b(?:key|code)\s*===|\b(?:key|code)\s*===\s*['"][A-Za-z0-9]['"][^;\n{}]*\b(?:ctrlKey|metaKey|altKey)\b)/;
-  const singleLetterKeyRe =
-    /\be\.key(?:\.toLowerCase\(\)|\.toUpperCase\(\))?\s*===\s*['"][a-zA-Z]['"]/;
+    /(?:\b(?:ctrlKey|metaKey|altKey)\b[^;{}]{0,240}?\b(?:key|code)(?:\.toLowerCase\(\)|\.toUpperCase\(\))?\s*===|\b(?:key|code)(?:\.toLowerCase\(\)|\.toUpperCase\(\))?\s*===\s*['"](?:[A-Za-z0-9]|Key[A-Z]|Digit\d|Enter|Escape|Space)['"][^;{}]{0,240}?\b(?:ctrlKey|metaKey|altKey)\b)/g;
+  const singleLetterKeyRe = opts.isKeyHandler
+    ? /\b[A-Za-z_$][\w$]*\.(?:key(?:\.toLowerCase\(\)|\.toUpperCase\(\))?\s*===\s*['"][a-zA-Z]['"]|code\s*===\s*['"]Key[A-Z]['"])/g
+    : /\b(?:e|ev|evt|event)\.key(?:\.toLowerCase\(\)|\.toUpperCase\(\))?\s*===\s*['"][a-zA-Z]['"]/g;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('//') && !trimmed.startsWith('*')) {
-      if (modKeyRe.test(line) || singleLetterKeyRe.test(line)) {
-        out.push({
-          file: rel,
-          line: lineAt(fullSource, offset),
-          rule: 'shortcut-registry',
-          message: `keyboard chord check outside keymap.ts: ${trimmed.slice(0, 90)}`,
-        });
-      }
+  /** @type {Set<number>} */
+  const seenLines = new Set();
+  /** @type {[number, number][]} */
+  const seenSpans = [];
+  for (const re of [modKeyRe, singleLetterKeyRe]) {
+    let m;
+    while ((m = re.exec(cleaned)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (seenSpans.some(([s, e]) => start < e && end > s)) continue;
+      const line = lineAt(fullSource, baseOffset + start);
+      const endLine = lineAt(fullSource, baseOffset + end);
+      if (seenLines.has(line)) continue;
+      for (let l = line; l <= endLine; l++) seenLines.add(l);
+      seenSpans.push([start, end]);
+      const snippet = m[0].replace(/\s+/g, ' ').trim().slice(0, 90);
+      out.push({
+        file: rel,
+        line,
+        rule: 'shortcut-registry',
+        message: `keyboard chord check outside keymap.ts: ${snippet}`,
+      });
     }
-    offset += line.length + 1;
   }
   return out;
 }
@@ -253,6 +357,52 @@ export function lintSvelteFile(rel, source) {
             message: 'class:primary used for conditional/selected state',
           });
         }
+        if (attr.type === 'Attribute' && attr.name === 'class') {
+          for (const tag of attrExpressionTags(attr)) {
+            if (hasConditionalPrimaryClass(tag.expression)) {
+              violations.push({
+                file: rel,
+                line: lineAt(source, tag.start ?? attr.start),
+                rule: 'primary-is-action',
+                message: 'conditional class expression toggles primary state',
+              });
+            }
+          }
+        }
+        if (attr.type === 'Attribute' && /^onkey(?:down|up|press)$/i.test(attr.name)) {
+          for (const tag of attrExpressionTags(attr)) {
+            const expr = tag.expression;
+            if (typeof expr?.start === 'number' && typeof expr?.end === 'number') {
+              violations.push(
+                ...scanScriptShortcuts(
+                  rel,
+                  source.slice(expr.start, expr.end),
+                  expr.start,
+                  source,
+                  {
+                    isKeyHandler: true,
+                  },
+                ),
+              );
+            }
+          }
+        }
+        if (
+          attr.type === 'OnDirective' &&
+          /^key(?:down|up|press)$/i.test(attr.name) &&
+          typeof attr.expression?.start === 'number' &&
+          typeof attr.expression?.end === 'number'
+        ) {
+          violations.push(
+            ...scanScriptShortcuts(
+              rel,
+              source.slice(attr.expression.start, attr.expression.end),
+              attr.expression.start,
+              source,
+              { isKeyHandler: true },
+            ),
+          );
+        }
         if (
           !primitive &&
           !PLATFORM_HINT_EXEMPT_FILES.has(rel) &&
@@ -271,7 +421,12 @@ export function lintSvelteFile(rel, source) {
           }
         }
       }
-    } else if (node.type === 'Component') {
+    } else if (
+      node.type === 'Component' ||
+      node.type === 'SvelteWindow' ||
+      node.type === 'SvelteDocument' ||
+      node.type === 'SvelteBody'
+    ) {
       for (const attr of node.attributes ?? []) {
         if (attr.type === 'ClassDirective' && attr.name === 'primary') {
           violations.push({
@@ -280,6 +435,52 @@ export function lintSvelteFile(rel, source) {
             rule: 'primary-is-action',
             message: 'class:primary used for conditional/selected state',
           });
+        }
+        if (attr.type === 'Attribute' && attr.name === 'class') {
+          for (const tag of attrExpressionTags(attr)) {
+            if (hasConditionalPrimaryClass(tag.expression)) {
+              violations.push({
+                file: rel,
+                line: lineAt(source, tag.start ?? attr.start),
+                rule: 'primary-is-action',
+                message: 'conditional class expression toggles primary state',
+              });
+            }
+          }
+        }
+        if (attr.type === 'Attribute' && /^onkey(?:down|up|press)$/i.test(attr.name)) {
+          for (const tag of attrExpressionTags(attr)) {
+            const expr = tag.expression;
+            if (typeof expr?.start === 'number' && typeof expr?.end === 'number') {
+              violations.push(
+                ...scanScriptShortcuts(
+                  rel,
+                  source.slice(expr.start, expr.end),
+                  expr.start,
+                  source,
+                  {
+                    isKeyHandler: true,
+                  },
+                ),
+              );
+            }
+          }
+        }
+        if (
+          attr.type === 'OnDirective' &&
+          /^key(?:down|up|press)$/i.test(attr.name) &&
+          typeof attr.expression?.start === 'number' &&
+          typeof attr.expression?.end === 'number'
+        ) {
+          violations.push(
+            ...scanScriptShortcuts(
+              rel,
+              source.slice(attr.expression.start, attr.expression.end),
+              attr.expression.start,
+              source,
+              { isKeyHandler: true },
+            ),
+          );
         }
       }
     } else if (node.type === 'Text' && !primitive && !PLATFORM_HINT_EXEMPT_FILES.has(rel)) {
@@ -314,17 +515,23 @@ export function lintSvelteFile(rel, source) {
   if (ast.css) {
     walkAst(ast.css, (node) => {
       if (node.type === 'Atrule' && node.name === 'media' && typeof node.prelude === 'string') {
-        const re = /(?:min|max)-width\s*:\s*(\d+(?:\.\d+)?)px/gi;
-        let m;
-        while ((m = re.exec(node.prelude)) !== null) {
-          const width = Number(m[1]);
-          if (!KNOWN_BREAKPOINTS.has(width)) {
-            violations.push({
-              file: rel,
-              line: lineAt(source, node.start),
-              rule: 'known-breakpoint',
-              message: `unknown media breakpoint ${m[1]}px in @media ${node.prelude}`,
-            });
+        const mediaWidthPatterns = [
+          /(?:min|max)-width\s*:\s*(\d+(?:\.\d+)?)px/gi,
+          /\bwidth\s*(?:<=|>=|<|>|=)\s*(\d+(?:\.\d+)?)px/gi,
+          /(\d+(?:\.\d+)?)px\s*(?:<=|>=|<|>|=)\s*width\b/gi,
+        ];
+        for (const re of mediaWidthPatterns) {
+          let m;
+          while ((m = re.exec(node.prelude)) !== null) {
+            const width = Number(m[1]);
+            if (!KNOWN_BREAKPOINTS.has(width)) {
+              violations.push({
+                file: rel,
+                line: lineAt(source, node.start),
+                rule: 'known-breakpoint',
+                message: `unknown media breakpoint ${m[1]}px in @media ${node.prelude}`,
+              });
+            }
           }
         }
       }
@@ -574,8 +781,127 @@ export function compareBaseline(violations, baseline) {
   return { current, regressions, improvements };
 }
 
+/**
+ * Validate baseline schema and ensure `totals` exactly equals the per-rule sums in `files`.
+ * @param {any} baseline
+ * @returns {string[]}
+ */
+export function validateBaseline(baseline) {
+  /** @type {string[]} */
+  const errors = [];
+  if (!baseline || typeof baseline !== 'object' || baseline.version !== 1) {
+    errors.push('baseline must be an object with version === 1');
+    return errors;
+  }
+  if (!baseline.totals || typeof baseline.totals !== 'object' || Array.isArray(baseline.totals)) {
+    errors.push('baseline.totals must be an object');
+  }
+  if (!baseline.files || typeof baseline.files !== 'object' || Array.isArray(baseline.files)) {
+    errors.push('baseline.files must be an object');
+  }
+  if (errors.length > 0) return errors;
+
+  /** @type {Record<string, number>} */
+  const computed = {};
+  for (const [file, rules] of Object.entries(baseline.files)) {
+    if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
+      errors.push(`baseline.files["${file}"] must be an object`);
+      continue;
+    }
+    for (const [rule, count] of Object.entries(rules)) {
+      if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
+        errors.push(`baseline.files["${file}"]["${rule}"] must be a non-negative integer`);
+        continue;
+      }
+      computed[rule] = (computed[rule] ?? 0) + count;
+    }
+  }
+  const allRules = new Set([...Object.keys(baseline.totals), ...Object.keys(computed)]);
+  for (const rule of [...allRules].sort()) {
+    const declared = baseline.totals[rule] ?? 0;
+    const actual = computed[rule] ?? 0;
+    if (declared !== actual) {
+      errors.push(
+        `baseline.totals["${rule}"] (${declared}) does not match sum of file counts (${actual})`,
+      );
+    }
+  }
+  return errors;
+}
+
+/**
+ * Verify that `nextBaseline` never grew relative to `previousBaseline` (shrink-only).
+ * @param {{ version: number, totals: Record<string, number>, files: Record<string, Record<string, number>> }} previousBaseline
+ * @param {{ version: number, totals: Record<string, number>, files: Record<string, Record<string, number>> }} nextBaseline
+ */
+export function compareBaselines(previousBaseline, nextBaseline) {
+  /** @type {{ file: string, rule: string, previous: number, next: number }[]} */
+  const regressions = [];
+  /** @type {{ rule: string, previous: number, next: number }[]} */
+  const totalRegressions = [];
+  /** @type {{ file: string, rule: string, previous: number, next: number }[]} */
+  const reductions = [];
+
+  const allFiles = new Set([
+    ...Object.keys(previousBaseline.files ?? {}),
+    ...Object.keys(nextBaseline.files ?? {}),
+  ]);
+  for (const file of [...allFiles].sort()) {
+    const prevRules = previousBaseline.files?.[file] ?? {};
+    const nextRules = nextBaseline.files?.[file] ?? {};
+    const rules = new Set([...Object.keys(prevRules), ...Object.keys(nextRules)]);
+    for (const rule of [...rules].sort()) {
+      const previous = prevRules[rule] ?? 0;
+      const next = nextRules[rule] ?? 0;
+      if (next > previous) regressions.push({ file, rule, previous, next });
+      else if (next < previous) reductions.push({ file, rule, previous, next });
+    }
+  }
+
+  const allRules = new Set([
+    ...Object.keys(previousBaseline.totals ?? {}),
+    ...Object.keys(nextBaseline.totals ?? {}),
+  ]);
+  for (const rule of [...allRules].sort()) {
+    const previous = previousBaseline.totals?.[rule] ?? 0;
+    const next = nextBaseline.totals?.[rule] ?? 0;
+    if (next > previous) totalRegressions.push({ rule, previous, next });
+  }
+
+  return { regressions, totalRegressions, reductions };
+}
+
+/**
+ * Load the baseline file from a git ref, or null if the file did not exist at that ref.
+ * @param {string} ref
+ * @param {string} repoRoot
+ */
+function readBaselineFromGit(ref, repoRoot) {
+  try {
+    const raw = execFileSync('git', ['show', `${ref}:ui/scripts/design-lint-baseline.json`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 function main() {
-  const args = new Set(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const args = new Set(argv);
+  const checkShrinkArg = argv.find(
+    (a) => a === '--check-shrink' || a.startsWith('--check-shrink='),
+  );
+  const baseArg = argv.find((a) => a.startsWith('--base='));
+  const explicitShrinkRef =
+    checkShrinkArg && checkShrinkArg.includes('=')
+      ? checkShrinkArg.slice('--check-shrink='.length)
+      : baseArg
+        ? baseArg.slice('--base='.length)
+        : null;
   const violations = lintProject(UI_ROOT);
 
   if (args.has('--json')) {
@@ -584,6 +910,12 @@ function main() {
   }
 
   if (args.has('--init-baseline')) {
+    if (existsSync(DEFAULT_BASELINE_PATH) && !args.has('--force')) {
+      console.error(
+        `Refusing to overwrite existing baseline at ${DEFAULT_BASELINE_PATH}. Use --update-baseline to tighten, or pass --force explicitly.`,
+      );
+      process.exit(1);
+    }
     const next = buildBaseline(violations);
     writeFileSync(DEFAULT_BASELINE_PATH, JSON.stringify(next, null, 2) + '\n');
     console.log(`Wrote baseline (${violations.length} total entries) to ${DEFAULT_BASELINE_PATH}`);
@@ -598,6 +930,13 @@ function main() {
   }
 
   const baseline = JSON.parse(readFileSync(DEFAULT_BASELINE_PATH, 'utf8'));
+  const schemaErrors = validateBaseline(baseline);
+  if (schemaErrors.length > 0) {
+    console.error('design-lint baseline is invalid:');
+    for (const err of schemaErrors) console.error(`  ${err}`);
+    process.exit(1);
+  }
+
   const { current, regressions, improvements } = compareBaseline(violations, baseline);
 
   if (args.has('--update-baseline')) {
@@ -611,6 +950,26 @@ function main() {
     writeFileSync(DEFAULT_BASELINE_PATH, JSON.stringify(current, null, 2) + '\n');
     console.log(`Tightened baseline (${violations.length} total entries).`);
     return;
+  }
+
+  const repoRoot = resolve(UI_ROOT, '..');
+  const shrinkRef = explicitShrinkRef ?? process.env.DESIGN_LINT_BASE ?? 'origin/main';
+  const baseBaseline = readBaselineFromGit(shrinkRef, repoRoot);
+  if (baseBaseline) {
+    const shrink = compareBaselines(baseBaseline, baseline);
+    if (shrink.regressions.length > 0 || shrink.totalRegressions.length > 0) {
+      console.error(`design-lint baseline grew relative to ${shrinkRef} (shrink-only violation):`);
+      for (const r of shrink.totalRegressions) {
+        console.error(`  total [${r.rule}]: ${r.next} > ${shrinkRef} ${r.previous}`);
+      }
+      for (const r of shrink.regressions) {
+        console.error(`  ${r.file} [${r.rule}]: ${r.next} > ${shrinkRef} ${r.previous}`);
+      }
+      process.exit(1);
+    }
+  } else if (checkShrinkArg && explicitShrinkRef) {
+    console.error(`Could not read baseline from git ref "${explicitShrinkRef}".`);
+    process.exit(1);
   }
 
   if (regressions.length > 0) {
@@ -629,13 +988,20 @@ function main() {
 
   const total = violations.length;
   const saved = improvements.reduce((sum, x) => sum + (x.allowed - x.actual), 0);
-  if (saved > 0) {
-    console.log(
-      `design-lint passed (${total} baselined violations; ${saved} fewer than baseline — run \`node scripts/design-lint.mjs --update-baseline\` to lock in the reduction).`,
+  if (saved > 0 && !args.has('--allow-slack')) {
+    console.error(
+      `design-lint failed: baseline has stale slack (${saved} fewer violation(s) than baselined). Run \`node scripts/design-lint.mjs --update-baseline\` to lock in the reduction:`,
     );
-  } else {
-    console.log(`design-lint passed (${total} baselined violations, 0 new regressions).`);
+    for (const imp of improvements.slice(0, 20)) {
+      console.error(`  ${imp.file} [${imp.rule}]: ${imp.actual} < baseline ${imp.allowed}`);
+    }
+    if (improvements.length > 20) {
+      console.error(`  ... and ${improvements.length - 20} more`);
+    }
+    process.exit(1);
   }
+
+  console.log(`design-lint passed (${total} baselined violations, 0 regressions, 0 stale slack).`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

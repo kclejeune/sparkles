@@ -4464,8 +4464,19 @@
     flex: 1 1 auto;
   }
   .branch-pick {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
     padding-bottom: var(--sp-1);
+  }
+  .branch-pick > span {
+    flex: none;
+  }
+  .branch-pick .select {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    text-overflow: ellipsis;
   }
   @media (max-width: 760px) {
     .bar {
@@ -4475,7 +4486,12 @@
       flex: 1 0 100%;
     }
     .branch-pick {
+      flex: 1 1 100%;
+      width: 100%;
       padding: var(--sp-1) 0;
+    }
+    .branch-pick .select {
+      flex: 1 1 auto;
     }
   }
   .diff-host {

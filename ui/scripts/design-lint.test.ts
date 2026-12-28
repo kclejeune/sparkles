@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   buildBaseline,
   compareBaseline,
+  compareBaselines,
   lintKeymapFile,
   lintScriptFile,
   lintSvelteFile,
+  validateBaseline,
 } from './design-lint.mjs';
 
 describe('design-lint rules', () => {
@@ -46,22 +48,49 @@ describe('design-lint rules', () => {
     expect(violations.filter((v) => v.rule === 'no-literal-style')).toHaveLength(4);
   });
 
-  it('enforces known media query breakpoints', () => {
+  it('enforces known media query breakpoints including range-style queries', () => {
     const src = `
       <style>
         @media (max-width: 760px) { .a { color: inherit; } }
         @media (min-width: 1200px) { .a { color: inherit; } }
+        @media (width <= 760px) { .a { color: inherit; } }
+        @media (761px <= width <= 1199px) { .a { color: inherit; } }
         @media (max-width: 900px) { .a { color: inherit; } }
+        @media (width < 900px) { .a { color: inherit; } }
+        @media (600px <= width <= 1024px) { .a { color: inherit; } }
       </style>
     `;
     const violations = lintSvelteFile('src/routes/demo/+page.svelte', src);
-    expect(violations.map((v) => v.rule)).toEqual(['known-breakpoint']);
+    expect(violations.map((v) => v.rule)).toEqual([
+      'known-breakpoint',
+      'known-breakpoint',
+      'known-breakpoint',
+      'known-breakpoint',
+    ]);
   });
 
-  it('flags class:primary misuse', () => {
-    const src = `<button class="btn" class:primary={selected}>Tab</button>`;
-    const violations = lintSvelteFile('src/routes/demo/+page.svelte', src);
-    expect(violations.map((v) => v.rule)).toEqual(['primary-is-action']);
+  it('flags class:primary and conditional class primary expressions without flagging static primary', () => {
+    const bad = `
+      <button class="btn" class:primary={selected}>A</button>
+      <button class={selected ? 'btn primary' : 'btn'}>B</button>
+      <button class="btn {selected ? 'primary' : ''}">C</button>
+      <button class={['btn', selected && 'primary']}>D</button>
+      <button class={{ btn: true, primary: selected }}>E</button>
+    `;
+    const violations = lintSvelteFile('src/routes/demo/+page.svelte', bad);
+    expect(violations.map((v) => v.rule)).toEqual([
+      'primary-is-action',
+      'primary-is-action',
+      'primary-is-action',
+      'primary-is-action',
+      'primary-is-action',
+    ]);
+
+    const good = `
+      <button class="btn primary">Save</button>
+      <button class={compact ? 'btn primary sm' : 'btn primary'}>Save</button>
+    `;
+    expect(lintSvelteFile('src/routes/demo/+page.svelte', good)).toEqual([]);
   });
 
   it('flags platform shortcut hints outside primitives', () => {
@@ -71,16 +100,42 @@ describe('design-lint rules', () => {
     expect(lintSvelteFile('src/lib/ui/Kbd.svelte', src)).toEqual([]);
   });
 
-  it('flags unregistered shortcut listeners in scripts and conflicts in keymap.ts', () => {
+  it('flags unregistered shortcut listeners in scripts, multiline chords, inline handlers, and conflicts in keymap.ts', () => {
     const ts = `
       window.addEventListener('keydown', (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'k') e.preventDefault();
+        if (
+          (e.ctrlKey || e.metaKey) &&
+          e.key === 'p'
+        ) {
+          e.preventDefault();
+        }
+        // (e.ctrlKey || e.metaKey) && e.key === 'x'
       });
     `;
     expect(lintScriptFile('src/routes/demo/keys.ts', ts).map((v) => v.rule)).toEqual([
       'shortcut-registry',
+      'shortcut-registry',
     ]);
     expect(lintScriptFile('src/lib/keymap.ts', ts)).toEqual([]);
+
+    const svelteInline = `
+      <svelte:window
+        onkeydown={(ev) => {
+          if (
+            (ev.ctrlKey || ev.metaKey) &&
+            ev.key === 'j'
+          ) {
+            ev.preventDefault();
+          }
+        }}
+      />
+      <div onkeydown={(k) => k.key === 'g' && open()}></div>
+    `;
+    expect(lintSvelteFile('src/routes/demo/+page.svelte', svelteInline).map((v) => v.rule)).toEqual(
+      ['shortcut-registry', 'shortcut-registry'],
+    );
+    expect(lintSvelteFile('src/lib/ui/Shortcut.svelte', svelteInline)).toEqual([]);
 
     const keymapSrc = `
       export const keymap = {
@@ -95,6 +150,39 @@ describe('design-lint rules', () => {
     expect(conflicts[0].rule).toBe('shortcut-conflict');
     expect(conflicts[0].message).toContain('explore.map');
     expect(conflicts[0].message).toContain('embedding.leiden');
+  });
+
+  it('validates baseline integrity and detects baseline growth across revisions', () => {
+    const base = buildBaseline([
+      { file: 'src/a.svelte', line: 1, rule: 'no-raw-control', message: 'a' },
+      { file: 'src/a.svelte', line: 2, rule: 'no-raw-control', message: 'b' },
+    ]);
+    expect(validateBaseline(base)).toEqual([]);
+    expect(
+      validateBaseline({
+        ...base,
+        totals: { 'no-raw-control': 99 },
+      }),
+    ).toHaveLength(1);
+
+    const smaller = buildBaseline([
+      { file: 'src/a.svelte', line: 1, rule: 'no-raw-control', message: 'a' },
+    ]);
+    expect(compareBaselines(base, smaller).regressions).toEqual([]);
+    expect(compareBaselines(base, smaller).totalRegressions).toEqual([]);
+    expect(compareBaselines(base, smaller).reductions).toHaveLength(1);
+
+    const grown = buildBaseline([
+      { file: 'src/a.svelte', line: 1, rule: 'no-raw-control', message: 'a' },
+      { file: 'src/a.svelte', line: 2, rule: 'no-raw-control', message: 'b' },
+      { file: 'src/b.svelte', line: 3, rule: 'no-raw-control', message: 'c' },
+    ]);
+    expect(compareBaselines(base, grown).regressions).toEqual([
+      { file: 'src/b.svelte', rule: 'no-raw-control', previous: 0, next: 1 },
+    ]);
+    expect(compareBaselines(base, grown).totalRegressions).toEqual([
+      { rule: 'no-raw-control', previous: 2, next: 3 },
+    ]);
   });
 
   it('enforces shrink-only baseline comparisons', () => {

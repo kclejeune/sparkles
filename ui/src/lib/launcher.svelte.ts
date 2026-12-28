@@ -140,9 +140,13 @@ export function commandLabel(c: Pick<LauncherCommand, 'label'>): string {
   return typeof c.label === 'function' ? c.label() : c.label;
 }
 
-/** Whether a command currently mutates or deletes data. */
+/** Whether a command currently mutates or deletes data (fails closed if predicate throws). */
 export function commandWrites(c: Pick<LauncherCommand, 'writes'>): boolean {
-  return typeof c.writes === 'function' ? c.writes() : !!c.writes;
+  try {
+    return typeof c.writes === 'function' ? !!c.writes() : !!c.writes;
+  } catch {
+    return true;
+  }
 }
 
 /** Resolve a command's optional tag. */
@@ -172,6 +176,8 @@ export interface LauncherGroup {
 class LauncherState {
   /** Whether the results are showing (and, on a phone, the field is expanded). */
   open = $state(false);
+  /** Incremented on every open/close transition so cached results never survive across sessions. */
+  session = $state(0);
   query = $state('');
   /** The field's placeholder while a page names what its search finds, such as Explore's. */
   hint = $state<string | null>(null);
@@ -252,11 +258,13 @@ class LauncherState {
 
   /** Opens the launcher and focuses its field. */
   show() {
+    if (!this.open) this.session++;
     this.open = true;
     this.#focus?.();
   }
 
   close() {
+    if (this.open) this.session++;
     this.open = false;
   }
 }

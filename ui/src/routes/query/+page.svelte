@@ -6037,6 +6037,7 @@
     display: flex;
     align-items: flex-end;
     gap: var(--sp-half);
+    margin-bottom: -1px;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
@@ -6055,9 +6056,8 @@
     flex: none;
     display: flex;
     align-items: center;
-    height: var(--ctl-h);
+    height: calc(var(--ctl-h) + 1px);
     border: 1px solid transparent;
-    border-bottom: 0;
     border-radius: var(--r) var(--r) 0 0;
     color: var(--text-2);
     max-width: 220px;
@@ -6068,9 +6068,8 @@
   .qtab.active {
     background: var(--surface);
     border-color: var(--border);
+    border-bottom-color: var(--surface);
     color: var(--text);
-    margin-bottom: -1px;
-    height: calc(var(--ctl-h) + 1px);
   }
   .qtab-btn {
     all: unset;
