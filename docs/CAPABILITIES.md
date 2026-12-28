@@ -5,28 +5,31 @@ description: Standards conformance matrix, capability maturity status, and Apach
 # Standards and compatibility
 
 Sparkles targets W3C Semantic Web standards and Apache Jena Fuseki protocol compatibility
-while running on a custom Rust columnar engine. Verification suites run in both collected
-and streaming cursor modes; see [Correctness and verification](reference/architecture/correctness.md)
-for test harness details and [Limits and tradeoffs](reference/limits.md) for subsystem caps.
+while running on a custom Rust columnar engine. Query evaluation suites run in both
+collected and streaming cursor modes; see
+[Correctness and verification](reference/architecture/correctness.md) for test harness
+details and [Limits and tradeoffs](reference/limits.md) for subsystem caps.
 
 ## Standards conformance
 
 | Standard or protocol | Support level | Verification evidence and scope |
 |---|---|---|
-| RDF 1.1 and RDF 1.2 | Core complete | Turtle, TriG, N-Triples, N-Quads, RDF/XML, RDF Thrift, JSON-LD, triple terms, reifiers, annotations, and directional literals. |
-| SPARQL 1.0, 1.1, and 1.2 | Complete | 482 SPARQL 1.0, 328 Query, 157 Update, and 269 SPARQL 1.2 W3C tests pass in collected, cursor, and spill modes. |
-| SPARQL Protocol and Graph Store | Complete | Fuseki-compatible query, update, Graph Store, conditional writes (`If-Match`), and optional direct graph naming. |
-| RDF Patch | Core complete | Text and RDF Thrift binary formats with atomic `prev` checks; multiple `TX ... TC` blocks commit together. |
-| Jena ARQ and CDTs | Core complete | 655 composite datatype tests and ARQ property functions pass; `LATERAL`, `LET`, `UNFOLD`, `FOLD`, path ranges, `shortest(...)`. |
-| SHACL and SHACLC | Core complete | 98 Core, 20 SPARQL, 8 list, 146 node-expression, and SHACLC tests pass; write guards and SHACL-AF rules included. |
-| ShEx 2.2 | Core complete | Syntax suite and 99.9% of ShEx validation tests pass; supports imports, shape maps, and combined write guards. |
-| OWL 2 RL, QL, EL, and DL | Partial to core complete | 97 of 102 OWL 2 RL verdicts per mode; factored QL rewriting; native EL/Horn classification; bounded SROIQ(D) DL modules. |
-| CSVW, R2RML, RML, YARRRML | Core complete | 270 of 270 W3C CSVW tests pass; R2RML, RML-Core, and YARRRML over CSV, JSON, Parquet, and SQLite. |
-| JSON-LD 1.1 | Core complete | W3C expansion, compaction, flattening, RDF conversion, and framing suites (`mise run test:jsonld`); registered contexts only. |
-| GeoSPARQL 1.1 | Core complete | 37 of 44 Oxigraph GeoSPARQL tests pass (7 documented exceptions); WGS 84 geodesics default, optional haversine and datum grids. |
-| GraphQL | Partial | Schema-mapped queries, nested connections, stored documents, and single-graph HTTP mutations; omits subscriptions. |
-| openCypher and Bolt | Partial | Read-only openCypher subset over RDF and read-only Bolt listener tested with Python, JS, Go, and Java Neo4j drivers. |
-| OpenAPI 3.1 and MCP | Core complete | Offline and served OpenAPI 3.1 specs; stdio and Streamable HTTP MCP with OAuth 2.1 protected-resource discovery. |
+| RDF 1.1 and RDF 1.2 | Complete | Turtle, TriG, N-Triples, and N-Quads syntax corpus, differential, and RDF 1.2 tests pass; RDF/XML, Thrift, and JSON-LD I/O are supported ([limits](reference/limits.md#storage-and-durability)). |
+| SPARQL 1.0, 1.1, and 1.2 | Complete | 482 SPARQL 1.0, 328 Query, 157 Update, and 269 SPARQL 1.2 W3C tests pass; query evaluation also runs in cursor and forced-spill modes ([limits](reference/limits.md#querying-and-execution)). |
+| SPARQL Protocol and Graph Store | Complete | Advertised HTTP query, update, Graph Store, conditional `If-Match` writes, and optional direct graph naming; omits Java Fuseki plugins ([limits](reference/limits.md#libraries-server-and-deployment)). |
+| RDF Patch | Complete | Text and RDF Thrift atomic apply with dataset-local blank labels and `prev` checks; multiple `TX ... TC` blocks commit together ([limits](reference/limits.md#versioning-and-branches)). |
+| Composite datatypes (CDTs) | Complete | All 655 reported CDT conformance cases and tested ARQ property functions pass ([limits](reference/limits.md#querying-and-execution)). |
+| Jena ARQ extensions | Partial | Supports `LATERAL`, `LET`, `UNFOLD`, `FOLD`, path ranges, and `shortest(...)`; omits `js:`, `afn:context`, selected `lfn:`, and ARQ JSON queries ([limits](reference/limits.md#querying-and-execution)). |
+| SHACL and SHACLC | Complete | 98 Core, 20 SPARQL, 8 list, 146 node-expression, and SHACLC tests pass; omits select SHACL 1.2 keywords and custom functions ([limits](reference/limits.md#reasoning-and-validation)). |
+| ShEx 2.2 | Partial | Syntax suite and 99.9% of validation tests pass; remaps stored blank-node labels and omits `RESTRICTS`, `EXACTLY`, and selected ShExR forms ([limits](reference/limits.md#reasoning-and-validation)). |
+| OWL 2 RL, QL, EL, and DL | Partial | 97 of 102 RL verdicts per mode (4 unchecked, 1 outside RL); factored QL with demand fallback; native EL/Horn; bounded DL modules ([limits](reference/limits.md#reasoning-and-validation)). |
+| CSVW | Complete | All 270 of 270 W3C CSVW RDF tests pass with zero exclusions ([limits](reference/limits.md#querying-and-execution)). |
+| R2RML, RML, and YARRRML | Partial | Batch mappings over CSV, JSON, Parquet, and SQLite; omits virtual PostgreSQL or DuckDB graphs and SQLite or invalid-IRI suite edge cases ([limits](reference/limits.md#querying-and-execution)). |
+| JSON-LD 1.1 | Partial | In-scope 1.1 algorithm tests pass with inline contexts; CLI and server remote loading requires registered contexts, and RDF 1.2 triple terms and 1.0 mode are excluded ([limits](reference/limits.md#querying-and-execution)). |
+| GeoSPARQL 1.1 | Partial | 37 of 44 Oxigraph tests pass (axis order and unclosed rings); omits GML solids, 3D constructions, exact curves, and splitting line unions ([limits](reference/limits.md#search-spatial-and-graph-algorithms)). |
+| GraphQL | Partial | Schema-mapped reads, stored documents, and single-graph HTTP `POST` writes; omits subscriptions, multi-graph writes, and automatic persisted-query registration ([limits](reference/limits.md#querying-and-execution)). |
+| openCypher and Bolt | Partial | Read-only openCypher subset and Bolt listener; omits writes, list functions, comprehensions, shortest-path lowering, temporal constructors, and PROXY protocol ([limits](reference/limits.md#querying-and-execution)). |
+| OpenAPI 3.1 and MCP | Complete | Advertised OpenAPI 3.1 spec generation and serving, plus stdio and Streamable HTTP MCP with OAuth 2.1 discovery ([limits](reference/limits.md#ai-agents-and-ingestion)). |
 
 ## Capability status
 
@@ -36,13 +39,13 @@ public APIs may change across commits; inspect any installed binary with
 
 | Subsystem | Maturity | Notes and canonical guide |
 |---|---|---|
-| Storage, WAL v3, compaction, history | Core complete | Durable commits, Format 6 default (`flat` and Unix `lsm` opt-in), snapshots, and branches ([Storage](features/storage-and-loading.md)). |
-| SPARQL execution and incremental views | Core complete | Streaming cursors, disk spill, table and graph views, and SSE/WebSocket live streams ([SPARQL](features/sparql-and-execution.md)). |
-| Full-text, vector, entity, and spatial search | Core complete | Tantivy BM25F, filtered quantized HNSW, typeahead, CSR graph algorithms, and GeoSPARQL ([Search](features/search-and-spatial.md)). |
-| Rule reasoning, OWL classification, validation | Core complete (DL partial) | Strict mode rejects incomplete DL modules; verify `complete` in classification reports ([OWL 2](features/owl-classification.md)). |
-| Access control, TLS, backups, replication | Core complete (async replica) | Engine-enforced grants, post-quantum hybrid TLS 1.3, encrypted repos, manual replica promotion ([Deploy](deploy/README.md)). |
-| MCP, Ask, agent memory, and GraphRAG | Partial to core complete | Cited memory needs no LLM; Ask accuracy varies by model; durable jobs omit batch mode ([MCP and Ask](features/mcp-and-ask.md)). |
-| Language bindings (Rust, Python, Node, JVM) | Core complete (from source) | Built from source with shared `ErrorCategory`; no WebAssembly database build ([Libraries](reference/libraries/README.md)). |
+| Storage, versioned WAL, compaction, history | Implemented | Durable commits, Format 6 default (`flat` and Unix `lsm` opt-in), snapshots, and branches ([Storage](features/storage-and-loading.md), [limits](reference/limits.md#storage-and-durability)). |
+| SPARQL execution and incremental views | Implemented with restrictions | Streaming cursors, disk spill, table and graph views, and SSE/WebSocket live streams ([SPARQL](features/sparql-and-execution.md), [limits](reference/limits.md#querying-and-execution)). |
+| Full-text, vector, entity, and spatial search | Implemented with restrictions | Tantivy BM25F, filtered quantized HNSW, typeahead, CSR graph algorithms, and partial GeoSPARQL ([Search](features/search-and-spatial.md), [limits](reference/limits.md#search-spatial-and-graph-algorithms)). |
+| Rule reasoning, OWL classification, validation | Partial by profile | Strict mode rejects incomplete DL modules; verify `complete` and proof coverage per profile ([OWL 2](features/owl-classification.md), [limits](reference/limits.md#reasoning-and-validation)). |
+| Access control, TLS, backups, replication | Implemented | Engine-enforced grants, hybrid TLS 1.3, encrypted backup repos, async single-main replication with manual promotion ([Deploy](deploy/README.md), [limits](reference/limits.md#libraries-server-and-deployment)). |
+| MCP, Ask, agent memory, and GraphRAG | Implemented with restrictions | Cited memory needs no LLM; Ask accuracy varies by model; durable jobs omit batch mode ([MCP and Ask](features/mcp-and-ask.md), [limits](reference/limits.md#ai-agents-and-ingestion)). |
+| Language bindings (Rust, Python, Node, JVM) | Implemented from source | Embedded libraries and HTTP clients with API differences; no browser WebAssembly database build ([Libraries](reference/libraries/README.md), [limits](reference/limits.md#libraries-server-and-deployment)). |
 
 ## Compatibility boundaries with peer engines
 
@@ -52,29 +55,29 @@ measured performance comparisons live in [Engine comparison](COMPARISON.md).
 ### Apache Jena and Fuseki
 
 - **Carries over directly:** SPARQL Query, SPARQL Update, Graph Store Protocol, RDF Patch,
-  RDF Thrift, standard Jena `RDFConnectionFuseki` clients, `/$/` admin routes, and
-  supported `config.ttl` or `shiro.ini` configurations imported with `sparkles config`.
-- **Intentional divergences:** Sparkles preserves exact lexical forms (computed decimals
-  can serialize without trailing `.0`), uses Jena aggregate error semantics by default
-  (configurable via `--aggregate-errors`), includes RDF 1.2 reifiers in `DESCRIBE` by
-  default, stores materialized inferences in `urn:x-sparkles:inferred`, defaults GeoSPARQL
-  to WGS 84 geodesics over spherical haversine, and defaults full-text stemming to
-  Snowball.
+  RDF Thrift, standard Jena `RDFConnectionFuseki` clients, tested `/$/` admin routes, and
+  supported `config.ttl` or `shiro.ini` settings imported with `sparkles config`.
+- **Intentional defaults and divergences:** Sparkles keeps lexical term identity distinct
+  from computed decimal serialization (which can omit trailing `.0`), uses Jena aggregate
+  error semantics by default (configurable via `--aggregate-errors`), includes RDF 1.2
+  reifiers in `DESCRIBE` by default, writes materialized inferences to
+  `urn:x-sparkles:inferred`, defaults GeoSPARQL to WGS 84 geodesics over spherical
+  haversine, and defaults applicable language analyzers to Snowball stemming.
 - **Not supported:** native `sparkles serve` does not load Java servlets, Fuseki Java
   modules, JavaScript or context ARQ extensions, or raw TDB2 and Lucene directories.
   Dump TDB2 to N-Quads to migrate, or embed `sparkles-jena` in Java for `DatasetGraph`
-  and automatic ARQ fallback.
+  with configurable AUTO, NEVER, or ALWAYS ARQ fallback.
 
 ### QLever and Oxigraph
 
-- **Term identity:** unlike QLever, Sparkles never folds distinct lexical forms of equal
-  numeric values (such as `"01"^^xsd:integer` and `"1"^^xsd:integer`), preserving exact
-  RDF term identity while still comparing values numerically.
+- **Term identity:** unlike QLever, Sparkles preserves distinct lexical forms of equal
+  numeric values (such as `"01"^^xsd:integer` and `"1"^^xsd:integer`) as distinct RDF
+  terms while still comparing values numerically.
 - **Parser reuse:** Sparkles reuses Oxigraph's RDF model, I/O, result serializers, and a
   patched `spargebra` 0.4.8 adding ARQ syntax extensions, nesting caps, and resolved-IRI
   byte budgets ([`vendor/spargebra/PATCHED.md`](../vendor/spargebra/PATCHED.md)). It does
   not use RocksDB, `sparopt`, or `spareval`, and does not open Oxigraph storage files or
-  compile to browser WebAssembly.
-- **Extension mapping:** QLever `ql:has-predicate`, `ql:contains-word`, and
-  `SERVICE spatialSearch:` map to Sparkles predicate patterns, `text:query`, and
+  compile the database engine to browser WebAssembly.
+- **Conceptual extension mapping:** QLever `ql:has-predicate`, `ql:contains-word`, and
+  `SERVICE spatialSearch:` correspond to Sparkles predicate patterns, `text:query`, and
   GeoSPARQL spatial queries.
