@@ -55,12 +55,17 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     margin: 0;
     padding: 0;
     border: 0;
+    box-sizing: border-box;
     background: transparent;
+    overflow: auto;
     cursor: zoom-out;
   }
   .nb-zoom[open] {
     display: grid;
-    place-items: center;
+    grid-template: minmax(100%, auto) / minmax(100%, auto);
+  }
+  .nb-zoom[open][data-nb-zoom-svg] {
+    padding: min(1.5rem, 4dvh) min(1.5rem, 4vw);
   }
   .nb-zoom::backdrop {
     background: color-mix(in oklch, var(--nb-background) 85%, transparent);
@@ -72,36 +77,42 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
   .nb-zoom .sp-themed-shot {
     display: grid;
     place-items: center;
+    margin: auto;
   }
   .nb-zoom-img {
     max-width: 95vw;
     max-height: 95dvh;
+    margin: auto;
     object-fit: contain;
   }
-  /* Vector diagrams scale smoothly past their intrinsic CSS pixel size and
-     render on a contrasting surface that matches their own prefers-color-scheme
-     palette (external <img> SVGs evaluate prefers-color-scheme, not data-mode). */
+  /* Vector diagrams scale smoothly past their intrinsic CSS pixel size without
+     ever shrinking below their inline or intrinsic width on constrained
+     viewports. Embedded SVGs inherit the page's overridden color-scheme from
+     BaseLayout, so var(--nb-card) keeps high contrast in both OS-driven and
+     manually toggled light/dark modes. */
   .nb-zoom-img.nb-zoom-svg {
-    width: min(92vw, calc((90dvh - 2.5rem) * var(--nb-zoom-ratio, 1.5) + 2.5rem));
+    width: max(
+      var(--nb-zoom-min-width, 0px),
+      min(
+        calc(92vw - 2.5rem - 2px),
+        calc((90dvh - 2.5rem - 2px) * var(--nb-zoom-ratio, 1.5))
+      )
+    );
     height: auto;
-    max-width: 92vw;
-    max-height: 90dvh;
+    max-width: none;
+    max-height: none;
     padding: 1.25rem;
     border: 1px solid var(--nb-border);
     border-radius: var(--nb-radius, 0.5rem);
-    background: #ffffff;
+    background: var(--nb-card);
     box-shadow: var(--nb-shadow-lg);
-    box-sizing: border-box;
-  }
-  @media (prefers-color-scheme: dark) {
-    .nb-zoom-img.nb-zoom-svg {
-      background: #0f0f0f;
-    }
+    box-sizing: content-box;
   }
   .nb-zoom-close {
     position: fixed;
     top: 1rem;
     inset-inline-end: 1rem;
+    z-index: 1;
     display: grid;
     place-items: center;
     width: 2.25rem;

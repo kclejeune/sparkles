@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { DOCS_DIR } from "../src/lib/docs-source.ts";
 import {
+  computeSvgZoomDimensions,
   isSvgSource,
   MIN_SVG_ZOOM_DIMENSION,
   shouldZoomImage,
@@ -107,7 +108,101 @@ describe("image-zoom SVG and raster eligibility", () => {
     assert.equal(svgAspectRatio(Number.NaN, 100), null);
   });
 
-  test("every architecture SVG in docs/images/ qualifies for lightbox zoom and ImageZoom styles SVG modal contrast", () => {
+  test("computeSvgZoomDimensions never shrinks tall or wide SVGs below inline or intrinsic size on constrained viewports", () => {
+    // Tall SVG (640x784 access-ask-ingestion-flow.svg) on a 1366x768 laptop:
+    // viewport-fit width would shrink to ~530px, so zoom holds at least 640x784
+    // inside the scrollable lightbox instead of shrinking.
+    const tallAt1366 = computeSvgZoomDimensions({
+      intrinsicWidth: 640,
+      intrinsicHeight: 784,
+      renderedWidth: 640,
+      viewportWidth: 1366,
+      viewportHeight: 768,
+    });
+    assert.ok(tallAt1366);
+    assert.equal(tallAt1366.minWidth, 640);
+    assert.ok(tallAt1366.width >= 640, `expected width >= 640, got ${tallAt1366.width}`);
+    assert.ok(tallAt1366.height >= 784, `expected height >= 784, got ${tallAt1366.height}`);
+    assert.equal(tallAt1366.overflowsViewport, true);
+
+    // If the inline SVG is rendered narrower than intrinsic, zooming enlarges it
+    // to at least intrinsic dimensions.
+    const tallNarrowInline = computeSvgZoomDimensions({
+      intrinsicWidth: 640,
+      intrinsicHeight: 784,
+      renderedWidth: 500,
+      viewportWidth: 1366,
+      viewportHeight: 768,
+    });
+    assert.ok(tallNarrowInline);
+    assert.equal(tallNarrowInline.minWidth, 640);
+    assert.equal(tallNarrowInline.width, 640);
+    assert.equal(tallNarrowInline.height, 784);
+
+    // If the inline SVG is rendered wider than intrinsic, zooming preserves at
+    // least the inline width on constrained viewports.
+    const tallStretchedInline = computeSvgZoomDimensions({
+      intrinsicWidth: 640,
+      intrinsicHeight: 784,
+      renderedWidth: 700,
+      viewportWidth: 1366,
+      viewportHeight: 768,
+    });
+    assert.ok(tallStretchedInline);
+    assert.equal(tallStretchedInline.minWidth, 700);
+    assert.equal(tallStretchedInline.width, 700);
+    assert.ok(tallStretchedInline.height > 784);
+
+    // On a roomy 1920x1080 desktop, the tall SVG enlarges past 640x784 while
+    // fitting cleanly without scrolling.
+    const tallAt1920 = computeSvgZoomDimensions({
+      intrinsicWidth: 640,
+      intrinsicHeight: 784,
+      renderedWidth: 640,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+    });
+    assert.ok(tallAt1920);
+    assert.ok(tallAt1920.width > 640, `expected enlargement > 640, got ${tallAt1920.width}`);
+    assert.ok(tallAt1920.height > 784, `expected enlargement > 784, got ${tallAt1920.height}`);
+    assert.equal(tallAt1920.overflowsViewport, false);
+
+    // Wide SVG on a narrow mobile viewport scrolls at full intrinsic width.
+    const wideOnMobile = computeSvgZoomDimensions({
+      intrinsicWidth: 920,
+      intrinsicHeight: 532,
+      renderedWidth: 358,
+      viewportWidth: 390,
+      viewportHeight: 844,
+    });
+    assert.ok(wideOnMobile);
+    assert.equal(wideOnMobile.width, 920);
+    assert.equal(wideOnMobile.height, 532);
+    assert.equal(wideOnMobile.overflowsViewport, true);
+
+    assert.equal(
+      computeSvgZoomDimensions({
+        intrinsicWidth: 0,
+        intrinsicHeight: 784,
+        renderedWidth: 640,
+        viewportWidth: 1366,
+        viewportHeight: 768,
+      }),
+      null,
+    );
+    assert.equal(
+      computeSvgZoomDimensions({
+        intrinsicWidth: 640,
+        intrinsicHeight: 784,
+        renderedWidth: 640,
+        viewportWidth: 0,
+        viewportHeight: 768,
+      }),
+      null,
+    );
+  });
+
+  test("every architecture SVG in docs/images/ qualifies for lightbox zoom and ImageZoom styles SVG modal contrast and scrolling", () => {
     const imagesDir = path.join(DOCS_DIR, "images");
     const svgs = fs.readdirSync(imagesDir).filter((name) => name.endsWith(".svg")).sort();
     assert.ok(svgs.length >= 7, "docs/images/ should contain architecture SVGs");
@@ -119,17 +214,30 @@ describe("image-zoom SVG and raster eligibility", () => {
       assert.ok(widthMatch && heightMatch, `${name} should declare width and height`);
       const width = Number(widthMatch[1]);
       const height = Number(heightMatch[1]);
+      const renderedWidth = Math.min(width, 740);
       assert.equal(
         shouldZoomImage({
           isSvg: true,
           intrinsicWidth: width,
           intrinsicHeight: height,
-          renderedWidth: Math.min(width, 740),
+          renderedWidth,
           viewportWidth: 1440,
           viewportHeight: 900,
         }),
         true,
         `${name} (${width}x${height}) should qualify for zoom`,
+      );
+      const zoomedAt1366 = computeSvgZoomDimensions({
+        intrinsicWidth: width,
+        intrinsicHeight: height,
+        renderedWidth,
+        viewportWidth: 1366,
+        viewportHeight: 768,
+      });
+      assert.ok(zoomedAt1366, `${name} should compute valid zoomed dimensions`);
+      assert.ok(
+        zoomedAt1366.width >= Math.max(renderedWidth, width),
+        `${name} must not shrink below max(inline, intrinsic) width at 1366x768`,
       );
     }
 
@@ -138,8 +246,19 @@ describe("image-zoom SVG and raster eligibility", () => {
       "../src/components/ui/image-zoom/ImageZoom.astro",
     );
     const astroSource = fs.readFileSync(astroPath, "utf8");
-    assert.match(astroSource, /\.nb-zoom-img\.nb-zoom-svg\b/);
-    assert.match(astroSource, /--nb-zoom-ratio/);
-    assert.match(astroSource, /prefers-color-scheme:\s*dark/);
+    const svgRuleMatch = /\.nb-zoom-img\.nb-zoom-svg\s*\{([^}]+)\}/.exec(astroSource);
+    assert.ok(svgRuleMatch, "ImageZoom.astro should define .nb-zoom-img.nb-zoom-svg");
+    const svgRule = svgRuleMatch[1];
+    assert.match(svgRule, /--nb-zoom-ratio/);
+    assert.match(svgRule, /--nb-zoom-min-width/);
+    assert.match(svgRule, /max-width:\s*none/);
+    assert.match(svgRule, /max-height:\s*none/);
+    assert.match(svgRule, /background:\s*var\(--nb-card\)/);
+    assert.match(astroSource, /\.nb-zoom\s*\{[^}]*overflow:\s*auto/);
+    assert.doesNotMatch(
+      astroSource,
+      /@media\s*\(prefers-color-scheme:/,
+      "SVG lightbox surface should track var(--nb-card) rather than an OS-only prefers-color-scheme override",
+    );
   });
 });

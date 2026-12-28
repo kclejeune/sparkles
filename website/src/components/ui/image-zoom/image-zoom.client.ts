@@ -8,7 +8,11 @@ import {
   activeThemedImage,
   themedImageAlt,
 } from "../../../lib/themed-shot-client";
-import { isSvgSource, shouldZoomImage, svgAspectRatio } from "../../../lib/image-zoom";
+import {
+  computeSvgZoomDimensions,
+  isSvgSource,
+  shouldZoomImage,
+} from "../../../lib/image-zoom";
 
 const TRIGGER = "[data-nb-zoom-trigger]";
 
@@ -101,11 +105,17 @@ mount("[data-nb-image-zoom]", (root) => {
     }
     const sourceImg = activeThemedImage(source);
     const isSvg = Boolean(sourceImg && isSvgSource(sourceImg.currentSrc || sourceImg.getAttribute("src")));
-    const svgRatio =
+    const svgSizing =
       isSvg && sourceImg
         ? (() => {
-            const { width, height } = imageDimensions(sourceImg, true);
-            return svgAspectRatio(width, height);
+            const { width, height, shown } = imageDimensions(sourceImg, true);
+            return computeSvgZoomDimensions({
+              intrinsicWidth: width,
+              intrinsicHeight: height,
+              renderedWidth: shown,
+              viewportWidth: innerWidth,
+              viewportHeight: innerHeight,
+            });
           })()
         : null;
     const views =
@@ -114,16 +124,25 @@ mount("[data-nb-image-zoom]", (root) => {
         : [...clone.querySelectorAll<HTMLImageElement>("img")];
     for (const view of views) {
       for (const name of ["loading", "width", "height", "style"]) view.removeAttribute(name);
-      if (isThemed) view.classList.add("nb-zoom-img");
-      else view.className = isSvg ? "nb-zoom-img nb-zoom-svg" : "nb-zoom-img";
-      if (isSvg && svgRatio !== null) {
-        view.style.setProperty("--nb-zoom-ratio", String(svgRatio));
+      if (isThemed) {
+        view.classList.add("nb-zoom-img");
+        if (isSvg) view.classList.add("nb-zoom-svg");
+      } else {
+        view.className = isSvg ? "nb-zoom-img nb-zoom-svg" : "nb-zoom-img";
+      }
+      if (isSvg && svgSizing) {
+        view.style.setProperty("--nb-zoom-ratio", String(svgSizing.aspectRatio));
+        view.style.setProperty("--nb-zoom-min-width", `${svgSizing.minWidth}px`);
       }
     }
+    if (isSvg) dialog.setAttribute("data-nb-zoom-svg", "");
+    else dialog.removeAttribute("data-nb-zoom-svg");
     media.replaceWith(clone);
     media = clone;
     opener = trigger;
     dialog.showModal();
+    dialog.scrollTop = 0;
+    dialog.scrollLeft = 0;
     lockScroll();
   };
 
@@ -131,9 +150,22 @@ mount("[data-nb-image-zoom]", (root) => {
     const trigger = (event.target as Element).closest<HTMLElement>(TRIGGER);
     if (trigger && content.contains(trigger)) open(trigger);
   };
-  // Esc, the close button, or a click anywhere closes it.
-  const onDialogClick = () => dialog.close();
+  // Esc, the close button, or a click anywhere inside the viewport (not on a
+  // scrollbar track) closes it.
+  const onDialogClick = (event: MouseEvent) => {
+    if (event.target === dialog) {
+      const rect = dialog.getBoundingClientRect();
+      const onScrollbar =
+        event.clientX < rect.left + dialog.clientLeft ||
+        event.clientX >= rect.left + dialog.clientLeft + dialog.clientWidth ||
+        event.clientY < rect.top + dialog.clientTop ||
+        event.clientY >= rect.top + dialog.clientTop + dialog.clientHeight;
+      if (onScrollbar) return;
+    }
+    dialog.close();
+  };
   const onClose = () => {
+    dialog.removeAttribute("data-nb-zoom-svg");
     unlockScroll();
     opener?.focus();
     opener = null;
