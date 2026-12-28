@@ -93,12 +93,22 @@ impl LoadArgs {
             !self.files.is_empty() || self.csv.mapping.is_some(),
             "no files given"
         );
-        crate::cli::common::single_stdin(
-            self.files
-                .iter()
-                .chain(&self.csv.mapping)
-                .chain(&self.csv.template),
-        )
+        let paths = self
+            .files
+            .iter()
+            .chain(&self.csv.mapping)
+            .chain(&self.csv.template);
+        crate::cli::common::single_stdin(paths.clone())?;
+        // An explicit kind lets us reject incompatible options before probing paths.
+        if self.csv.mapping_kind.is_some() {
+            self.csv.validate_mapping()?;
+        }
+        for path in paths {
+            if path.as_os_str() != "-" {
+                csv_cmd::check_input(path)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -109,6 +119,11 @@ pub fn run(
     vocab_codec: Option<sparkles::builder::VocabCodec>,
     no_patterns: bool,
 ) -> Result<()> {
+    let remote_target = args
+        .loc
+        .is_none()
+        .then(|| remote_dataset("load", args.server.as_deref(), args.dataset.as_deref()))
+        .transpose()?;
     args.validate_inputs()?;
     let LoadArgs {
         loc,
@@ -129,7 +144,7 @@ pub fn run(
         strict,
         message,
         server,
-        dataset,
+        dataset: _,
         insecure_http,
         quiet,
     } = args;
@@ -154,10 +169,6 @@ pub fn run(
     if loc.is_none() && (csv.lookup || no_validate) {
         bail!("--lookup and --no-validate require --loc");
     }
-    let remote_target = loc
-        .is_none()
-        .then(|| remote_dataset("load", server.as_deref(), dataset.as_deref()))
-        .transpose()?;
     let explicit = match compression.as_str() {
         "auto" => None,
         c => Some(sparkles::codec::Codec::parse(c)?),
@@ -167,16 +178,6 @@ pub fn run(
         .map(sparkles::annotations::validate_user_message)
         .transpose()?
         .flatten();
-    // With an explicit kind this check reads no files. Reject incompatible
-    // options before probing the input paths, just as csv convert does.
-    if csv.mapping_kind.is_some() {
-        csv.validate_mapping()?;
-    }
-    // Table conversion and mapping detection open the originals before
-    // codec probing sees any temporary files.
-    for path in files.iter().chain(&csv.mapping).chain(&csv.template) {
-        csv_cmd::check_input(path)?;
-    }
     // a template with --lookup reads the database's head before the load
     let early = match (&loc, csv.lookup) {
         (Some(loc), true) => Some(crate::cli::common::open_local_write(

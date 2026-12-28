@@ -1364,13 +1364,16 @@ fn breaking_a_repository_lock_requires_confirmation_in_both_spellings() {
 #[test]
 fn missing_load_inputs_leave_catalog_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let out = run(
-        dir.path(),
-        None,
-        &["load", "--data-dir", ".", "--dataset", "books"],
-    );
-    assert!(expect(&out, 1).contains("no files given"), "{out:?}");
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    let load = &["load", "--data-dir", ".", "--dataset", "books"][..];
+    for (files, error) in [
+        (&[][..], "no files given"),
+        (&["missing.ttl"], "missing.ttl"),
+    ] {
+        let out = run(dir.path(), None, &[load, files].concat());
+        assert!(expect(&out, 1).contains(error), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }
 
 #[cfg(feature = "ontology")]
