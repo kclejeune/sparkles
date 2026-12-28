@@ -854,6 +854,16 @@ impl FamilyLog {
         };
         let log = Self::writer(path, end, len)?;
         if log.file.metadata()?.len() != log.len {
+            // Windows append handles lack FILE_WRITE_DATA, which truncation needs.
+            // Keep normal writes append-only and flush the handle that resized the file.
+            #[cfg(windows)]
+            {
+                let repair = OpenOptions::new().write(true).open(path)?;
+                repair.set_len(log.len)?;
+                repair.sync_all()?;
+                return Ok(log);
+            }
+            #[cfg(not(windows))]
             log.file.set_len(log.len)?;
         }
         // the bytes that stay may never have been synchronized either

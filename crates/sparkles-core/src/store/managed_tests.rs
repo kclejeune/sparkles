@@ -1403,11 +1403,16 @@ fn oversized_view_marks_are_unavailable() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mark(&s, "urn:w")));
     assert!(r.is_err());
     s.set_failpoint("managed-settings-written", None);
-    // sparse, so that only a reader without a limit would take its length in memory
+    // Windows can reserve the entire length on disk. Cross the actual size limit
+    // there and keep the large sparse file on Unix to catch unbounded reads.
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(root.join(graphs::FILE))
         .unwrap();
+    #[cfg(windows)]
+    file.set_len(crate::managed::MAX_SETTINGS_BYTES as u64 + 1)
+        .unwrap();
+    #[cfg(not(windows))]
     file.set_len(1 << 40).unwrap();
     drop(file);
     let refused = |s: &Store| {
