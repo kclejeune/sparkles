@@ -218,6 +218,36 @@ async fn backup_recovery_follows_the_catalog_across_mount_paths() {
     assert_eq!(published[0].extension().unwrap(), "nq");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn copied_catalog_reclaims_only_abandoned_backups() {
+    let s = server_with_type(DbType::Persistent);
+    let root = &s.state.data_dir;
+    let dir = root.join("backups");
+    std::fs::create_dir_all(&dir).unwrap();
+    let stale = sparkles_runtime::http::tasks_ctx::stage_backup(root).unwrap();
+    let (_, abandoned) = stale.keep().unwrap();
+
+    // A copy of the catalog retains its owner UUID but has its own catalog lock.
+    let copy = tempfile::tempdir().unwrap();
+    let owner = "nq-backup-owner.json";
+    std::fs::copy(root.join(owner), copy.path().join(owner)).unwrap();
+    std::os::unix::fs::symlink(&dir, copy.path().join("backups")).unwrap();
+    let (ready, release) = pause(&s.state, "http-backup-publish");
+    let path = start(&s.app, BACKUP).await;
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let live = files(&dir).into_iter().find(|p| p != &abandoned).unwrap();
+
+    drop(open_app_state(copy.path(), StoreOptions::default(), |_| {}));
+    assert!(!abandoned.exists());
+    assert!(live.is_file(), "the copy reclaimed a live dump");
+    drop(release);
+    terminal(&s.app, &path, "done").await;
+    let published = files(&dir);
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].extension().unwrap(), "nq");
+}
+
 const CLONE: &str = "/$/datasets/ds/clone?name=copy";
 const COMPACT: &str = "/$/compact/ds";
 

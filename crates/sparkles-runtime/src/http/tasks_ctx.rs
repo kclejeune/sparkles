@@ -1,6 +1,7 @@
 //! Shared task admission and path-redaction helpers used by runtime and HTTP handlers.
 
 use super::*;
+use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
 
@@ -107,14 +108,14 @@ impl BackupOwner {
     }
 
     fn load_or_create(data_dir: &Path) -> io::Result<Self> {
-        if let Some(owner) = Self::read(data_dir)? {
-            return Ok(owner);
-        }
         // The catalog lock excludes other processes, but the first backups of
-        // different datasets can start together in this process.
+        // different datasets can start together. Even readers must wait for
+        // write_atomic to sync the directory after the rename.
         static CREATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _guard = CREATE.lock();
         if let Some(owner) = Self::read(data_dir)? {
+            // A previous attempt may have failed after the rename.
+            sparkles::fsutil::sync_dir(data_dir)?;
             return Ok(owner);
         }
         let owner = Self {
@@ -132,10 +133,42 @@ impl BackupOwner {
 
 /// Stage a dump beside its destination so publication is a single rename.
 pub fn stage_backup(data_dir: &Path) -> io::Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new()
-        .prefix(&BackupOwner::load_or_create(data_dir)?.prefix())
-        .rand_bytes(RANDOM_CHARS)
-        .tempfile_in(data_dir.join("backups"))
+    let prefix = BackupOwner::load_or_create(data_dir)?.prefix();
+    let dir = data_dir.join("backups");
+    loop {
+        let tmp = tempfile::Builder::new()
+            .prefix(&prefix)
+            .rand_bytes(RANDOM_CHARS)
+            .tempfile_in(&dir)?;
+        // A copied catalog can share both the owner UUID and the backup
+        // volume. Keep the lock through publication or cancellation. If its
+        // recovery won the race between creation and locking, start afresh.
+        match tmp.as_file().try_lock() {
+            Ok(()) if tmp.path().try_exists()? => return Ok(tmp),
+            Ok(()) | Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn remove_abandoned(entry: &std::fs::DirEntry) -> io::Result<()> {
+    if !entry.file_type()?.is_file() {
+        return Ok(());
+    }
+    let path = entry.path();
+    let mut options = std::fs::File::options();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path)?;
+    match file.try_lock() {
+        Ok(()) => std::fs::remove_file(path),
+        Err(TryLockError::WouldBlock) => Ok(()),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// Called once after catalog lock acquisition, before admitting any backup workers.
@@ -158,9 +191,11 @@ pub(crate) fn recover_backups(data_dir: &Path) -> io::Result<()> {
             .is_some_and(|tail| {
                 tail.len() == RANDOM_CHARS && tail.bytes().all(|b| b.is_ascii_alphanumeric())
             })
-            && entry.file_type()?.is_file()
+            && let Err(e) = remove_abandoned(&entry)
+            // Another recovery, publication or cancellation can win the race.
+            && e.kind() != io::ErrorKind::NotFound
         {
-            std::fs::remove_file(entry.path())?;
+            return Err(e);
         }
     }
     Ok(())
