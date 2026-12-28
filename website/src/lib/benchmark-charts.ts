@@ -3479,7 +3479,7 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
               ],
               "lower",
             ),
-            caption: "Persistent datasets save checksummed SPKCLSF v1 classifications by default; bars measure direct kept-cache reads (with SHA-256 and taxonomy validation) against cold classify(), distinct from reopened classify() which still opens the ontology. The 370k-class ontology is a synthetic SNOMED-scale EL benchmark.",
+            caption: "Persistent datasets save checksummed SPKCLSF classifications by default (current builds write v2 and read v1/v2); bars measure direct kept-cache SPKCLSF v1 reads (with SHA-256 and taxonomy validation) against cold classify(), distinct from reopened classify() which still opens the ontology. The 370k-class ontology is a synthetic SNOMED-scale EL benchmark.",
           },
         ],
       },
@@ -3902,7 +3902,7 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
               ],
               "lower",
             ),
-            caption: `Persistent datasets save checksummed SPKCLSF v1 classifications by default; bars measure direct kept-cache reads (${fmtRatio(dlData.restartGo.speedup)} GO, ${fmtRatio(dlData.restartSnomed.speedup)} synthetic SNOMED-scale EL, ${fmtRatio(dlData.restartChebi.speedup)} ChEBI lite vs cold classify()), distinct from reopened classify() which still opens the ontology.`,
+            caption: `Persistent datasets save checksummed SPKCLSF classifications by default (current builds write v2 and read v1/v2); bars measure direct kept-cache SPKCLSF v1 reads (${fmtRatio(dlData.restartGo.speedup)} GO, ${fmtRatio(dlData.restartSnomed.speedup)} synthetic SNOMED-scale EL, ${fmtRatio(dlData.restartChebi.speedup)} ChEBI lite vs cold classify()), distinct from reopened classify() which still opens the ontology.`,
           },
           {
             id: "dl-incr-memory",
@@ -4970,7 +4970,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "load-bulk-sparql",
             title: "SPARQL LOAD mode: bulk rebuild (default) vs transactional · 1M quads (Boat)",
-            subtitle: "Lower is better · bulk rebuild (default) wall time (s); transactional LOAD stages boundedly and acquires the writer lock on commit",
+            subtitle: "Lower is better · bulk rebuild (default) wall time (s); transactional LOAD stages up to 65,536 quads or 16 MiB, then acquires the writer lock for remaining quads and commit",
             direction: "lower",
             headline: bulkSparqlBars[0]!.display,
             badge: "1.3–1.8× faster · ~45% less RSS",

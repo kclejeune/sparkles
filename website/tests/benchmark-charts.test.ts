@@ -747,7 +747,7 @@ describe("benchmark-charts extraction", () => {
       .tabs!.flatMap((t) => t.charts)
       .find((c) => c.id === "load-bulk-sparql")!;
     assert.doesNotMatch(bulkLoad.subtitle, /concurrent writes/i);
-    assert.match(bulkLoad.subtitle, /stages boundedly.*writer lock on commit/i);
+    assert.match(bulkLoad.subtitle, /stages up to 65,536 quads or 16 MiB.*writer lock/i);
 
     const memCharts = getBenchmarkCharts("benchmarks/memory")!.tabs!.flatMap((t) => t.charts);
     for (const cacheId of ["mem-cache-lat", "mem-cache-rss", "mem-cache-tput"]) {
