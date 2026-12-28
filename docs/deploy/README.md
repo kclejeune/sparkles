@@ -1,54 +1,37 @@
 ---
-description: Run, configure, secure, back up, replicate, monitor, size and upgrade a Sparkles server.
+description: Configure, deploy, secure, back up, replicate, monitor, and upgrade Sparkles locally or on production servers.
 ---
 
-# Deploy
+# Deployment and configuration
 
-A Sparkles server is one process holding an exclusive lock on its data directory. Before
-storing durable data, configure access control, verify a restore and enable readiness
-monitoring.
+Sparkles runs as a single-writer process holding an exclusive lock on its data directory,
+serving local workspaces and production servers from the same binary. Start with
+configuration to tune memory, settings, and secrets on any host, and configure access
+control, verified restores, and readiness probes before storing durable data.
 
-## Setup
+## Configuration and setup
 
-### Deployment options
+- [Configuration and sizing](configure.md): layer flags, locked settings files, sealed
+  secrets, live reloads, memory profiles, and disk spill budgets for local and server hosts.
+- [Deployment options](choose-a-deployment.md): select embedded libraries, standalone
+  binaries, Docker Compose, Kubernetes Helm, NixOS, or Home Manager.
+- [Access control and security](access-control.md): require authentication, terminate TLS,
+  scope dataset and triple grants, and restrict outbound requests before leaving loopback.
 
-[Select Docker, Compose, Kubernetes Helm, NixOS, Home Manager or source builds](choose-a-deployment.md).
+## Protection and operations
 
-### Configuration
+- [Backup, restore, and replication](backup-and-replication.md): capture deduplicated local
+  or S3 backups, run restore drills, and stream asynchronous read replicas with manual
+  failover.
+- [Monitoring and upgrades](monitoring-and-upgrades.md): wire liveness and readiness
+  probes, export Prometheus metrics and OpenTelemetry traces, configure alerts, and migrate
+  on-disk formats safely.
 
-[Layer flags, locked settings files, sealed secrets and live reloads](configure.md).
+## Reference
 
-### Access control
-
-[Enable authentication and scope dataset, graph and triple grants](access-control.md)
-before exposing the server past loopback.
-
-## Data protection
-
-### Backup and restore
-
-[Run deduplicated local or S3 backups, encrypt repositories and verify restores](backup-and-restore.md).
-
-### Replication
-
-[Follow a primary dataset asynchronously and promote manually on failover](replication.md).
-
-## Operation
-
-### Monitoring
-
-[Route traffic with readiness probes and collect metrics, traces and alerts](monitoring.md).
-
-### Sizing and scale
-
-[Budget memory profiles, query pools, spill storage and billion-triple hosts](sizing.md).
-
-### Upgrading
-
-[Verify format versions, migrate side by side and roll back safely](upgrading.md).
-
-## Deeper reference
-
-- [Server operations](../operations/README.md) summarizes operational workflows and limits.
-- [Access control and protocols](../server/README.md) covers Fuseki, GraphQL, stored queries and linked data.
-- [Deployment reference](../reference/deployment.md) lists server flags and packaging options.
+- [Config, flags, and environment](../reference/configuration.md): exhaustive tables of
+  server flags, environment variables, packaging values, and config schemas.
+- [HTTP and protocol API](../reference/http-api.md): full endpoint, header, and status
+  code specifications.
+- [Limits and tradeoffs](../reference/limits.md): hard caps, unsupported clustering modes,
+  and operational boundaries.

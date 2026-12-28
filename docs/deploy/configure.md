@@ -1,102 +1,165 @@
 ---
-description: Configure server defaults, dataset settings, declared prefixes, sealed secrets, notifications and live reloads.
+description: Layer startup flags, locked settings files, sealed secrets, live reloads, memory profiles, and disk spill budgets for Sparkles.
 ---
 
-# Configuration
+# Configuration and sizing
 
-Sparkles layers startup flags, environment variables, a shared settings file and
-per-dataset settings inside the data directory. Verify effective limits before serving
-production traffic.
+Sparkles layers startup flags and environment variables, a shared JSON settings file, and
+per-dataset runtime settings stored inside the data directory. Verify effective limits with
+a dry run before serving traffic, whether tuning a local instance or sizing a production
+host.
 
 ```mermaid
 flowchart TD
-    env["Flags and env vars (restart)"] --> merge["Startup merge"]
-    file["--settings (Locked defaults and overrides)"] --> merge
-    ds["Per-dataset settings (API)"] --> merge
-    merge --> srv["Running server (reloadable files)"]
+    flags["Flags and env vars (restart)"] --> merge["Startup merge"]
+    file["Shared settings file (defaults + locks)"] --> merge
+    ds["Per-dataset runtime settings (HTTP API)"] --> merge
+    merge --> srv["Running server (live reloadable files)"]
 ```
 
-## Startup and reloads
+## Configuration layers and live reloads
 
-### Dry run verification
+Startup flags and environment variables set host-level ceilings and require a restart to
+change. A shared settings file sets cross-dataset defaults and locks selected fields so
+dataset administrators cannot override them at runtime. Per-dataset settings live inside
+the data directory and update live over HTTP or through the Web UI.
 
-Print the computed memory profile, cache caps, query pool and disk limits for a host
-before starting traffic.
+### Dry-run verification
+
+Print the resolved JSON deployment plan for a host, including computed memory profile,
+cache caps, shared query pool, and disk limits, without binding a socket or writing files:
 
 ```sh
 sparkles serve --data /var/lib/sparkles --dry-run
 ```
 
-Inspect `/$/server/memory` on a running server for live headroom against startup estimates.
-
-### Reloading configuration
-
-On Unix hosts, Sparkles polls reloadable files (auth and settings) every two seconds and
-reloads on `SIGHUP`. Pass `--watch-config=false` when orchestration manages restarts.
-Flags and environment variables need a restart; dataset settings update through the API.
-
-- **TLS certificates:** polled once a minute and reloaded on `SIGHUP` without dropping
-  the listener.
-- **Authentication files:** invalid edits keep the prior policy active and log an error;
-  in-flight checks during a swap can return `503 authority-changed`.
-- **Kubernetes ConfigMaps:** keep `restartOnConfigChange: false` for live reload or
-  enable it to roll pods via checksum annotations.
-
-## Layered settings
-
-### Server defaults and locking
-
-A startup settings file sets defaults for all datasets and locks selected fields against
-dataset-admin overrides. Validate the file in CI before deploying.
+Validate a shared settings file offline in CI before deploying it with `--settings`:
 
 ```sh
 sparkles settings check settings.json
-sparkles serve --data /var/lib/sparkles --settings settings.json
 ```
 
-Read effective settings via `/$/settings/{ds}/{kind}` and update with `If-Match` to
-prevent lost edits ([settings API](../API.md#settings)).
+### Live reloads and runtime settings
 
-### Declared prefixes
+On Unix hosts, Sparkles polls reloadable configuration files every two seconds (following
+symlinks so updated Kubernetes ConfigMap and Secret volumes take effect) and reloads on
+`SIGHUP`. Reloadable files include settings, model config, auth, backup, rate limits,
+replication, and peer rosters. Pass `--watch-config=false` when orchestration rolls
+processes on change instead. Invalid edits leave the active policy in place and log an
+error; in-flight auth checks during a swap can return `503 authority-changed`.
 
-Declared prefixes keep namespace expansion consistent across CLI, LSP and web UI, and data
-loads never overwrite them ([declared prefixes](../USAGE.md#declared-prefixes)).
+Inspect and update runtime settings, model allowlists, and live memory headroom over HTTP
+or in **Admin > Server** (`/ui/admin/server`):
 
-### Global model settings
+```http
+GET   /$/settings
+GET   /$/settings/{ds}/{kind}
+PATCH /$/settings/{ds}/{kind}
+GET   /$/server/settings/models
+PATCH /$/server/settings/models
+GET   /$/server/memory
+```
 
-Manage provider allowlists, token budgets and rate limits via the CLI or Server Models UI
-([server settings](../API.md#server-settings),
-[runtime models](../USAGE.md#changing-models-and-keys-at-runtime)).
+Send the current `ETag` in `If-Match` when updating settings so concurrent edits fail
+instead of overwriting each other. Declared prefixes keep namespace expansion consistent
+across the CLI, LSP, and Web UI and are never overwritten by RDF data loads.
 
-![Server Models configuration form showing a reorderable allowlist of three models and typed per-model token, temperature, timeout, structured-output, and pricing cards.](../images/models-settings.png)
+![Server Models settings screen showing the model allowlist and per-model token, temperature, timeout, and pricing controls](../images/models-settings.png)
+
+## Sealed secrets and key management
+
+Runtime credentials stored through the server secrets API (such as remote model API keys)
+live in `<data>/secrets/` with mode `0600`, sealed on disk before writing. No endpoint ever
+returns or logs a secret value.
+
+```http
+GET    /$/server/secrets
+PUT    /$/server/secrets/{name}
+DELETE /$/server/secrets/{name}
+```
+
+Supply a 32-byte sealing key at startup with `--secrets-key` (from a file, environment
+variable, systemd credential, or helper command) or through the systemd credential
+`sparkles-secrets-key`. Without an explicit source, Sparkles generates `<data>/secrets.key`
+(mode 0400) on first secret write and seals any plaintext secret files found at startup.
+
+To keep runtime values as plaintext files without sealing, pass `--secrets-key none`.
+
+- **Missing key fails startup:** keep an offline copy of `secrets.key` or your key source,
+  because the server refuses to start when sealed secrets exist without the matching key.
+- **Backup exclusions:** dataset backups omit sealed secrets and `secrets.key`; whole-server
+  backups include sealed secrets while omitting `secrets.key` so archives stay unreadable
+  without the key.
+- **Scope of sealing:** sealing covers stored runtime credentials only; RDF indexes,
+  vocabularies, and WAL files rely on host disk encryption.
+
+## Sizing and scale
+
+Sparkles trades resident memory for query speed through decoded-block caches while bounding
+execution with a shared query memory pool and external disk spill. Both built-in profiles
+(`default` and `small`) cap all automatic caches combined within 25% of startup memory (the
+lower of physical RAM and Linux cgroup limits, assuming 512 MiB when unreadable).
+
+| Automatic ceiling | `default` profile | `small` profile |
+|---|---:|---:|
+| Block cache | 1,024 MiB | 256 MiB |
+| Result cache | 256 MiB | 64 MiB |
+| SERVICE cache | 64 MiB | 16 MiB |
+| History cache | 512 MiB | 128 MiB |
+| Derived-table cache | 256 MiB | 64 MiB |
+| Single-query memory | 8,192 MiB | 1,024 MiB |
+| Shared query pool | Half left after caches | Same, capped at 2,048 MiB |
+
+Vector indexes, spatial indexes, and loaded local embedding models add memory outside the
+query pool. Set explicit vector and spatial budgets (`--vector-memory-mb`, `--geo-mb`) on
+small hosts so resident memory stays inside container limits.
+
+### Published scale measurements
+
+Benchmark runs measure one workload on a dedicated host and are not production SLAs. On
+the reference host `forge`, full English DBpedia (1.01B distinct triples, 205.9M terms)
+inside a 14 GiB cap with no swap and an 8 GiB query budget built a 28.7 GiB index in
+Sparkles (versus 33.4 GiB for QLever and 69.7 GiB for Fluree), finished at 4,480 MiB RSS
+(`mmap` counts reclaimable file pages, whereas QLever's `pread` at 1,426 MiB excludes
+them), and served 1,517 q/s on `entity-facts-1` at 16 clients
+([DBpedia results](../benchmarks/dbpedia/RESULTS.md)).
+
+On `forge` with the 10.5M-triple synthetic set (378 MiB working set), a 256 MiB block
+cache matched 1,024 MiB (237 q/s and 1,056 ms versus 234 q/s and 1,058 ms), while
+disabling the cache dropped throughput to 127 q/s and 3,548 ms
+([Memory and disk results](../benchmarks/memory/RESULTS.md)).
+
+### Disk spill and capacity errors
+
+Streamed sorts, groupings, distinct operations, and joins spill excess state to local
+non-tmpfs storage configured with `--spill-dir`. Set `--spill` to `encrypted` for
+per-process in-memory spill keys or `off` to keep intermediate query data off disk.
+
+Spill files, staged uploads, local backups, restores, and bulk writes share per-filesystem
+space reservations respecting `--min-free-disk-mb` (default 1,024 MiB).
+
+Diagnose capacity responses using the HTTP status and the live memory endpoint:
+
+- **`503` with `Retry-After`:** shared query pool is full; check live headroom or tune
+  `--query-admission-wait`.
+- **`503 write-backpressure`:** write queue is saturated or another update overlaps; wait
+  `Retry-After` and resend.
+- **`507` on query:** per-query row, response byte, memory, or spill budget exhausted
+  (named in the error body).
+- **`507` on write:** free disk reserve or dataset quota reached; inspect usage with
+  `sparkles quota`.
+
+Check computed limits for a smaller profile before restarting:
 
 ```sh
-sparkles settings --global show
+sparkles serve --data /var/lib/sparkles --memory-profile small --dry-run
 ```
 
-## Secrets and keys
+## Reference and next steps
 
-Runtime secrets such as model API keys are sealed on disk using `--secrets-key`, a systemd
-credential or a data-directory key. Keep an offline copy of the sealing key.
-
-- **Missing key:** startup fails if sealed secrets exist without the key.
-- **Dataset backups:** omit sealed secrets and the sealing key.
-- **Server backups:** include sealed secrets, omitting the sealing key.
-
-Sealing covers stored credentials only; live RDF indexes, vocabularies and WAL files rely
-on host disk encryption.
-
-## Notifications and watches
-
-Webhook, ntfy and email channels alert on backup failures, GC errors, stale reviews and
-exhausted token budgets, each with its own retry queue. Watches send email digests when
-commits touch chosen entities or ontology subtrees. See
-[notifications](../USAGE.md#sending-notifications),
-[notifications API](../API.md#notifications) and [watches API](../API.md#watches).
-
-## Next steps
-
-- [Access control](access-control.md) sets authentication, TLS and grant rules.
-- [Sizing and scale](sizing.md) tunes memory profiles, query pools and disk spill.
-- [Deployment reference](../reference/deployment.md) lists all flags and environment
-  variables.
+- **All flags and schemas:** [Config, flags, and environment](../reference/configuration.md)
+  documents every `serve` flag, environment variable, and JSON settings schema.
+- **Browser administration:** [Datasets, branches, and admin](../features/ui-datasets-and-admin.md)
+  covers the Server, Models, and Storage UI screens.
+- **Network security:** [Access control and security](access-control.md) sets up
+  authentication, TLS, and grant rules.

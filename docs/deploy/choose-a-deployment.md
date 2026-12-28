@@ -1,111 +1,120 @@
 ---
-description: Select between Docker, Compose, Kubernetes Helm, NixOS, Home Manager and source builds for a Sparkles deployment.
+description: Select between embedded libraries, standalone binaries, Docker Compose, Kubernetes Helm, NixOS, and Home Manager for Sparkles.
 ---
 
 # Deployment options
 
-Sparkles runs as a single-writer process holding an exclusive lock on its data directory.
-Pick the packaging target that matches your host, update cadence and secret manager.
+Every persistent Sparkles server runs as one writer process holding an exclusive
+`sparkles.lock` on its data directory. Multi-writer clustering and automatic failover are
+outside Sparkles' design, so scale read throughput with
+[asynchronous read replicas](backup-and-replication.md#replication) and pick the packaging
+target that matches your host and secret manager.
 
-```mermaid
-flowchart TD
-    pkg["Docker, Helm, NixOS or source"] --> srv["sparkles serve (single writer)"]
-    srv --> lock["Exclusive sparkles.lock + data dir"]
-    srv -->|"async main stream"| rep["Optional read replicas"]
-```
+| Target | Primary fit | Storage and secrets | Key constraint |
+|---|---|---|---|
+| Embedded library | In-process Rust, Python, Node, or JVM apps | Local directory in app process | No HTTP server; single writer per directory |
+| Standalone binary | Bare-metal Linux, macOS, or Windows CLI | Host filesystem and systemd files | Manual service supervision and updates |
+| Docker and Compose | Single-host services and CI stacks | Named volumes and read-only mounts | Mount auth files owned by UID `10001` |
+| Kubernetes Helm | Cluster deployments with Ingress or Gateway | Single-replica `StatefulSet` and `ReadWriteOnce` PVC | One pod per data claim; chart validates auth |
+| NixOS and Home Manager | Declarative Linux servers and workstations | `/var/lib/sparkles` and systemd `LoadCredential` | Home Manager installs CLI only, no server |
 
-## Selection criteria
+Linux is the primary production platform. For language library setup, see
+[Libraries](../reference/libraries/README.md).
 
-- **Docker and Compose:** local stacks, single-host services and CI with container volumes.
-- **Kubernetes Helm:** clusters managing `PersistentVolumeClaim`, Ingress or `HTTPRoute` and
-  `Secret` objects.
-- **NixOS:** reproducible Linux hosts with systemd credentials and declarative nginx.
-- **Home Manager:** developer workstations needing the CLI, completions, man pages and
-  agent memory hooks without a server.
-- **Source builds and archives:** custom Cargo features, embedded apps or bare-metal hosts
-  without containers.
+## Containers and Compose
 
-Linux is the primary production platform. Multi-writer clustering and active-active
-failover are outside Sparkles' design; scale reads with
-[asynchronous replicas](replication.md).
+### Docker images
 
-## Container deployments
-
-### Docker image
-
-The default image packages the server, embedded UI and CA certificates under unprivileged
-user `10001`. Select the `ocr` target when document ingestion needs PDFium and ONNX
-Runtime.
+The default container image builds on Debian 13 (`trixie`) and packages the server,
+embedded Web UI, and CA certificates under unprivileged user `10001`. Select the `ocr`
+target when document ingestion needs PDFium and ONNX Runtime, or override
+`DEBIAN_RELEASE=bookworm` for Debian 12.
 
 ```sh
 docker build -t sparkles .
 docker build --target ocr -t sparkles:ocr .
 ```
 
-Images build on Debian 13 by default, and `--build-arg DEBIAN_RELEASE=bookworm` selects
-Debian 12. Nix builds equivalent images without Docker:
+Nix builds equivalent OCI archives without a Docker daemon:
 
 ```sh
-nix build .#image        # or .#image-ocr
+nix build .#image
 ./result | docker load
 ```
 
-See [Nix images and binaries](../USAGE.md#nix-images-and-binaries) and the
-[Docker and Compose reference](../reference/deployment.md#docker-and-compose).
+Use `.#image-ocr` to build the OCR variant through Nix.
 
 ### Docker Compose
 
-The shipped Compose file binds loopback port `3030`, mounts named volumes for data and
-models, checks `/$/ready` every 30 seconds and sets a stop grace longer than the 20-second
-default drain window.
+The repository `compose.yaml` binds port `3030` on host loopback, persists datasets in the
+`sparkles-data` volume, checks readiness every 30 seconds, and gives containers a
+30-second stop grace period longer than the 20-second default drain window.
 
 ```sh
 docker compose up -d
 docker compose --profile models-pull run --rm models-pull
 ```
 
-Before exposing beyond loopback, mount an auth file owned by user `10001`, pass
-`--auth-config` and remove `SPARKLES_ALLOW_OPEN_NETWORK`.
+The default Compose stack sets `SPARKLES_ALLOW_OPEN_NETWORK=1` solely because its port
+mapping stays private on loopback. Before publishing a container past loopback, mount an
+auth file readable by UID 10001, pass `--auth-config`, and remove that environment
+variable.
 
-## Orchestrated and declarative hosts
+Never run the default service and the OCR service against the same data volume at once,
+because both processes contend for `sparkles.lock`.
 
-### Kubernetes Helm
+## Kubernetes Helm
 
-`deploy/helm/sparkles` deploys a single-replica `StatefulSet` with a `ReadWriteOnce`
-claim matching the writer lock. Chart validation requires authentication or explicit
-open-network mode, plus a pod termination grace exceeding server shutdown grace.
+The chart in `deploy/helm/sparkles` deploys a single-replica `StatefulSet` backed by a
+ReadWriteOnce PersistentVolumeClaim so the cluster never attaches one data directory to
+two writer pods at once.
+
+Chart validation enforces two safety checks: enable authentication or set
+`server.allowOpenNetwork=true` explicitly, and keep `terminationGracePeriodSeconds`
+(default 40) longer than `server.shutdownGrace` (default 20).
 
 ```sh
 helm upgrade --install sparkles deploy/helm/sparkles \
-  --set image.repository=registry.example.org/sparkles \
+  --set image.repository=ghcr.io/kclejeune/sparkles \
   --set image.tag=v1.0.0 \
   --set auth.enabled=true \
   --set auth.existingSecret=sparkles-auth
 ```
 
-Pods default to non-root, read-only root filesystem and dropped Linux capabilities. See
-[Helm values](../reference/deployment.md#kubernetes-helm).
+Pods default to non-root UID 10001, a read-only root filesystem, dropped Linux
+capabilities, and no mounted Kubernetes API token. Enable `ocr.enabled=true` with a model
+claim or image volume for scanned PDFs, and choose local embedding delivery through
+`models.delivery` (direct download, init-container pull, or OCI image volumes). The chart
+also wires Ingress or Gateway API HTTPRoute hosts straight into `--public-host`.
 
-### NixOS and Home Manager
+## NixOS, Home Manager, and release archives
 
-The NixOS module configures `services.sparkles` under systemd with data in
-`/var/lib/sparkles`, `LoadCredential` secrets and build-time settings validation. Home
-Manager installs the CLI, completions, man pages and user config without login
-credentials. See [NixOS options](../reference/deployment.md#nixos-servicessparkles),
-[Home Manager options](../reference/deployment.md#home-manager-programssparkles) and
-[Deploying on NixOS](../USAGE.md#deploying-on-nixos).
+### Declarative Nix modules
 
-## Source builds and release artifacts
+The NixOS module `services.sparkles` runs Sparkles under systemd with data in
+`/var/lib/sparkles`, hardened service isolation, systemd `LoadCredential` secret delivery,
+and optional nginx reverse-proxy wiring. At build time, Nix checks declared settings with
+`sparkles settings check` so invalid values fail before deployment.
 
-Release archives ship four Linux builds (glibc and static musl on x86_64 and arm64),
-Apple silicon macOS and Windows x64, bundling the CLI, UI, man pages, completions,
-OpenAPI spec and license notices. Each release publishes checksums and its Sigstore
-signature separately in `SHA256SUMS.sigstore.json`, not inside the archives. Source
-builds select features such as `backup`, `otel` or `pdf-ocr`. See
-[building from source](../DEVELOPMENT.md#building-from-source) and
-[server artifact candidates](../DEVELOPMENT.md#server-artifact-candidates).
+The Home Manager module `programs.sparkles` installs the CLI, shell completions, man
+pages, and workstation configuration without running a background server or storing login
+credentials.
 
-## Next steps
+### Release archives and source builds
 
-- [Configuration](configure.md) layers server and dataset settings.
-- [Access control](access-control.md) sets authentication and grants before exposure.
+Release archives ship four Linux builds (glibc and static musl for x86_64 and arm64), Apple
+silicon macOS, and Windows x64. Each archive bundles the `sparkles` binary, embedded Web
+UI, shell completions, man pages, OpenAPI specs, and license notices. Checksums and
+Sigstore signatures publish separately in `SHA256SUMS.sigstore.json` outside the archives.
+
+Build from source when toggling Cargo features such as `backup`, `otel`, `pdf-ocr`, or
+`embed-local`; see [Install](../get-started/install.md).
+
+## Reference and next steps
+
+- **Flags and packaging values:** [Config, flags, and environment](../reference/configuration.md)
+  lists all Docker, Compose, Helm, and NixOS options.
+- **Settings and capacity:** [Configuration and sizing](configure.md) covers layered
+  settings, sealed secrets, and memory profiles.
+- **Network hardening:** [Access control and security](access-control.md) configures
+  authentication, TLS, and outbound rules before exposing a listener.
