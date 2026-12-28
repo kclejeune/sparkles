@@ -484,6 +484,86 @@ describe('shadcn-svelte UI primitives', () => {
     fallbackContainer.remove();
   });
 
+  it('focusInitialDialogElement skips unchecked radios when a checked sibling exists in the same form or root', () => {
+    // 1. Checked sibling in the same root (no form) skips earlier unchecked radios
+    const rootRadios = document.createElement('div');
+    rootRadios.tabIndex = -1;
+    rootRadios.innerHTML = `
+      <input type="radio" name="format" value="turtle" data-testid="root-radio-1" />
+      <input type="radio" name="format" value="jsonld" checked data-testid="root-radio-2" />
+      <input type="radio" name="format" value="ntriples" data-testid="root-radio-3" />
+    `;
+    document.body.appendChild(rootRadios);
+    focusInitialDialogElement(rootRadios);
+    expect(document.activeElement).toBe(rootRadios.querySelector('[data-testid="root-radio-2"]'));
+    rootRadios.remove();
+
+    // 2. Checked sibling in the same <form> skips earlier unchecked radios, while a different <form>
+    //    with the same radio name remains an independent radio group
+    const formRadios = document.createElement('div');
+    formRadios.tabIndex = -1;
+    formRadios.innerHTML = `
+      <form id="form-a">
+        <input type="radio" name="scope" value="a1" data-testid="form-a-1" />
+        <input type="radio" name="scope" value="a2" data-testid="form-a-2" />
+      </form>
+      <form id="form-b">
+        <input type="radio" name="scope" value="b1" data-testid="form-b-1" />
+        <input type="radio" name="scope" value="b2" checked data-testid="form-b-2" />
+      </form>
+    `;
+    document.body.appendChild(formRadios);
+    // form-a has no checked sibling in form-a, so form-a-1 is focused
+    focusInitialDialogElement(formRadios);
+    expect(document.activeElement).toBe(formRadios.querySelector('[data-testid="form-a-1"]'));
+    // Within form-b alone, form-b-1 is skipped in favor of checked form-b-2
+    const formB = formRadios.querySelector<HTMLElement>('#form-b')!;
+    formB.tabIndex = -1;
+    focusInitialDialogElement(formB);
+    expect(document.activeElement).toBe(formRadios.querySelector('[data-testid="form-b-2"]'));
+    formRadios.remove();
+
+    // 3. Radio outside a <form> is not grouped with a checked radio inside a <form>
+    const mixedScope = document.createElement('div');
+    mixedScope.tabIndex = -1;
+    mixedScope.innerHTML = `
+      <input type="radio" name="mode" value="outside" data-testid="outside-radio" />
+      <form>
+        <input type="radio" name="mode" value="inside" checked data-testid="inside-radio" />
+      </form>
+    `;
+    document.body.appendChild(mixedScope);
+    focusInitialDialogElement(mixedScope);
+    expect(document.activeElement).toBe(mixedScope.querySelector('[data-testid="outside-radio"]'));
+    mixedScope.remove();
+
+    // 4. Unnamed radios are not grouped, so an unchecked unnamed radio remains focusable
+    const unnamedRadios = document.createElement('div');
+    unnamedRadios.tabIndex = -1;
+    unnamedRadios.innerHTML = `
+      <input type="radio" value="a" data-testid="unnamed-1" />
+      <input type="radio" value="b" checked data-testid="unnamed-2" />
+    `;
+    document.body.appendChild(unnamedRadios);
+    focusInitialDialogElement(unnamedRadios);
+    expect(document.activeElement).toBe(unnamedRadios.querySelector('[data-testid="unnamed-1"]'));
+    unnamedRadios.remove();
+
+    // 5. Groups whose checked sibling is disabled still allow focusing the first enabled radio
+    const edgeRadios = document.createElement('div');
+    edgeRadios.tabIndex = -1;
+    edgeRadios.innerHTML = `
+      <input type="radio" name="tier" value="pro" data-testid="enabled-unchecked" />
+      <input type="radio" name="tier" value="free" checked disabled data-testid="disabled-checked" />
+    `;
+    document.body.appendChild(edgeRadios);
+    focusInitialDialogElement(edgeRadios);
+    expect(document.activeElement).toBe(
+      edgeRadios.querySelector('[data-testid="enabled-unchecked"]'),
+    );
+    edgeRadios.remove();
+  });
+
   it('restores visible keyboard focus indicators on Tabs.Content and Command.Input', async () => {
     renderFixture();
 

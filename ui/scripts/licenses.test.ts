@@ -124,6 +124,18 @@ describe('inferLicenseFromFiles', () => {
       'Copyright (c) 2024 Example Corp\n',
       'Copyright (c) 2024 Example Corp\nNon-commercial use only.\n',
     );
+    const sameLineRestriction = VALID_MIT.replace(
+      'Copyright (c) 2024 Example Corp\n',
+      'Copyright (c) 2024 Example Corp. Non-commercial use only.\n',
+    );
+    const sameLineClauseRestriction = VALID_MIT.replace(
+      'Copyright (c) 2024 Example Corp\n',
+      'Copyright (c) 2024 Example Corp, non-commercial use only\n',
+    );
+    const sameLineExtraSentence = VALID_MIT.replace(
+      'Copyright (c) 2024 Example Corp\n',
+      'Copyright (c) 2024 Example Corp. Do not deploy to production.\n',
+    );
     const appendedRestriction = `${VALID_MIT}\nNon-commercial use only.\n`;
     const truncatedBody = VALID_MIT.slice(0, VALID_MIT.indexOf('IN NO EVENT SHALL'));
     const missingCopyright = VALID_MIT.replace('Copyright (c) 2024 Example Corp\n', '');
@@ -132,6 +144,9 @@ describe('inferLicenseFromFiles', () => {
       ['omitted redistribution rights', omittedRedistribution],
       ['altered grant (non-commercial)', nonCommercialGrant],
       ['prepended restriction', prependedRestriction],
+      ['same-line copyright restriction', sameLineRestriction],
+      ['same-line comma copyright restriction', sameLineClauseRestriction],
+      ['same-line extra sentence on copyright line', sameLineExtraSentence],
       ['appended restriction', appendedRestriction],
       ['truncated warranty disclaimer', truncatedBody],
       ['missing copyright notice', missingCopyright],

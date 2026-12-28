@@ -75,11 +75,43 @@ function isUnselectedTab(el: HTMLElement): boolean {
   return el.getAttribute('role') === 'tab' && el.getAttribute('aria-selected') === 'false';
 }
 
+function isRadioInput(el: Element): el is HTMLInputElement {
+  return el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'radio';
+}
+
+function isUncheckedRadioInCheckedGroup(el: HTMLElement): boolean {
+  if (!isRadioInput(el) || el.checked || !el.name) return false;
+
+  const root = el.getRootNode();
+  const scope =
+    root && 'querySelectorAll' in root
+      ? (root as Document | ShadowRoot | Element)
+      : el.ownerDocument;
+  const form = el.form;
+
+  for (const candidate of scope.querySelectorAll<HTMLInputElement>('input[name]')) {
+    if (
+      candidate !== el &&
+      isRadioInput(candidate) &&
+      candidate.checked &&
+      candidate.name === el.name &&
+      candidate.form === form &&
+      !isDisabledControl(candidate) &&
+      !hasNegativeTabIndex(candidate) &&
+      isElementVisibleAndActive(candidate)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isFocusableCandidate(el: HTMLElement): boolean {
   if (el.matches(CLOSE_BUTTON_SELECTOR)) return false;
   if (hasNegativeTabIndex(el)) return false;
   if (isDisabledControl(el)) return false;
   if (isUnselectedTab(el)) return false;
+  if (isUncheckedRadioInCheckedGroup(el)) return false;
   return isElementVisibleAndActive(el);
 }
 
@@ -90,8 +122,9 @@ function tryFocus(candidate: HTMLElement): boolean {
 
 /**
  * Focus the first meaningful control inside a dialog or sheet, never focusing a built-in
- * Close button (`data-slot="dialog-close"` / `data-slot="sheet-close"`) or an unselected tab
- * first. Falls back to the container itself (`tabindex="-1"`) when no other control accepts focus.
+ * Close button (`data-slot="dialog-close"` / `data-slot="sheet-close"`), an unselected tab,
+ * or an unchecked radio button that has a checked sibling in its group. Falls back to the
+ * container itself (`tabindex="-1"`) when no other control accepts focus.
  */
 export function focusInitialDialogElement(container: HTMLElement | null): void {
   if (!container) return;

@@ -172,11 +172,34 @@ const MIT_BODY_NORMALIZED = MIT.slice(MIT.indexOf('Permission is hereby granted'
   .replace(/\s+/g, ' ')
   .trim();
 const MIT_TITLE_LINE = /^(?:the\s+)?mit\s+license(?:\s*\(mit\))?$/i;
-const COPYRIGHT_LINE = /^copyright\b/i;
+const COPYRIGHT_LINE =
+  /^copyright(?:\s+(?:\(c\)|©))?\s+(?:(?:19|20)\d{2}(?:\s*[-–]\s*(?:(?:19|20)\d{2}|present)|\s*,\s*(?:19|20)\d{2})*,?\s+)(.+)$/i;
+const TRAILING_CONTACT =
+  /\s+(?:<https?:\/\/[^\s<>]+>|<[^\s<>@]+@[^\s<>@]+>|\(https?:\/\/[^\s()]+\))$/i;
+const COPYRIGHT_FORBIDDEN_PUNCT = /[;:!?()[\]<>—–]|--|\s-\s/;
+const COPYRIGHT_SENTENCE_BREAK = /(?<!\b[A-Za-z])\.\s+\S/;
+const COPYRIGHT_RESTRICTION_WORDS =
+  /\b(?:non-?commercial|commercial|licen[cs]e[ds]?|restrict(?:ed|ion|ions)?|prohibit(?:ed|s)?|forbid(?:den|s)?|permission|terms?|conditions?|redistribut(?:e|ion)|modif(?:y|ication)|patent|trademark|warranty|except|unless|only|subject\s+to|all\s+rights\s+reserved|personal\s+use|academic|educational|internal\s+use|evaluation|proprietary|confidential|gpl|agpl|lgpl|mpl|apache|bsd|copyleft)\b/i;
+
+/**
+ * Whether a preamble line is a plain single-clause copyright notice
+ * (`Copyright (c)? <years> <holder>`) with no trailing restriction sentence or license terms.
+ * @param {string} line
+ */
+function isStandardCopyrightLine(line) {
+  const match = COPYRIGHT_LINE.exec(line);
+  if (!match) return false;
+  const holder = match[1].replace(TRAILING_CONTACT, '').trim();
+  if (!holder) return false;
+  if (COPYRIGHT_FORBIDDEN_PUNCT.test(holder)) return false;
+  if (COPYRIGHT_SENTENCE_BREAK.test(holder)) return false;
+  if (COPYRIGHT_RESTRICTION_WORDS.test(holder)) return false;
+  return true;
+}
 
 /**
  * Whether `text` matches the complete standard MIT license text, allowing only an optional
- * standard MIT title and one or more copyright-holder/year lines before the grant.
+ * standard MIT title and one or more plain copyright-holder/year lines before the grant.
  * @param {string} text
  */
 export function isStandardMitText(text) {
@@ -192,7 +215,7 @@ export function isStandardMitText(text) {
   for (let i = 0; i < preamble.length; i++) {
     const line = preamble[i];
     if (i === 0 && MIT_TITLE_LINE.test(line)) continue;
-    if (COPYRIGHT_LINE.test(line)) {
+    if (isStandardCopyrightLine(line)) {
       sawCopyright = true;
       continue;
     }
