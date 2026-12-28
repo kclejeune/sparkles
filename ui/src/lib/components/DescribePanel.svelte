@@ -160,7 +160,7 @@
         {#if invalid}<p class="bad">{invalid}</p>{/if}
         {#if canEdit}
           <div class="row actions">
-            <button class="btn primary sm" type="submit" disabled={saving || !changed || !!invalid}>
+            <button class="btn sm" type="submit" disabled={saving || !changed || !!invalid}>
               Save
             </button>
             <button

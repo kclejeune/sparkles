@@ -266,7 +266,7 @@
         {/if}
         <span class="spacer"></span>
         <button
-          class="btn primary sm"
+          class="btn sm"
           disabled={!file || busy || ingestStatus.loading}
           onclick={requestStart}>Ingest</button
         >

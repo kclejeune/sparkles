@@ -244,7 +244,7 @@
             {/if}
           </span>
           <button
-            class="btn primary sm rerun"
+            class="btn sm rerun"
             disabled={busy || readOnly}
             onclick={() => onstart('Reasoning', () => api.rerunReasoning(target))}
             title="Re-run {r.profile} on the current data"

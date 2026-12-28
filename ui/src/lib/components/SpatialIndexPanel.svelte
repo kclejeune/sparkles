@@ -321,7 +321,7 @@
     <div class="row">
       <span class="spacer"></span>
       <button
-        class="btn primary"
+        class="btn"
         onclick={openConfig}
         disabled={readOnly}
         title={readOnly ? 'The server is read-only' : undefined}
