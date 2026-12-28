@@ -9,7 +9,7 @@ loading, querying, validating, versioning, and administering RDF datasets. Full 
 examples live in [USAGE.md](../USAGE.md) and task guides live in
 [CLI, formatting, and linting](../features/cli-and-formatting.md).
 
-## Standalone local commands versus server commands
+## Local CLI vs. Server CLI
 
 Sparkles operates in three distinct modes depending on how a command targets data. Local
 persistent directories use exclusive file locking through `sparkles.lock`, so offline write
@@ -98,7 +98,7 @@ ignore store flags. `log` accepts `--branch` while ignoring the other store flag
 | `tasks` | Server HTTP | List, follow, or cancel background server tasks (`list`, `show`, `cancel`). | `--server URL`, `--dataset NAME`, `--active`, `--format table\|json`, `--watch`, `--interval 2`, `--quiet`. |
 | `config` | Standalone file | Convert or check Apache Jena Fuseki `config.ttl` and `shiro.ini` (`import fuseki`, `check fuseki`). | `PATH...`, `--out DIR`, `--check`, `--force`, `--shiro`, `--passwd`, `--format text\|json`. |
 
-### Running queries and tasks monitoring
+### Query and task monitoring
 
 `running` and `tasks` default to their `list` subcommand, so `sparkles running --watch` and
 `sparkles running list --watch` behave identically. Both display every query or task the
@@ -140,7 +140,7 @@ status `130` while leaving the server task running.
 | `csv` | Standalone file | Convert CSV or TSV tables to RDF (`convert`) or emit CSVW metadata (`mapping`). | Input file(s), `--base`, `--key`, `--format nt\|nq\|ttl`. |
 | `map` | File, local, or HTTP | Run, validate, convert, or draft R2RML, RML, and YARRRML mappings. | Mapping file; `--loc` or `--server --dataset` for stored mappings. |
 
-### Progress output on standard error
+### Progress on stderr
 
 Local `load` and other long-running commands draw progress on standard error while keeping
 standard output clean for data or JSON receipts. On a terminal at least 50 columns wide and

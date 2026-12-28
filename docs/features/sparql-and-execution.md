@@ -66,7 +66,7 @@ GET      /ols4/api/ontologies
 
 Administrators draft GraphQL schemas from SHACL shapes or observed graph data, optionally enable commit-pinned mutations with dry-run previews, and restrict readers to stored GraphQL queries. Linked-data routes publish dereferenceable HTML and RDF documents alongside an OLS4-compatible ontology API.
 
-## Streaming execution, disk spill, and explain plans
+## Streaming, disk spill, and explain plans
 
 One pull executor serves both eager and streamed responses. In `execution=auto` mode, Sparkles streams results with a cursor (including initial bindings) whenever every operator in the plan supports streaming, canceling work automatically when the HTTP client disconnects. Write transactions collect eagerly and reject explicit streaming modes.
 

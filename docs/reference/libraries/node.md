@@ -24,7 +24,7 @@ nix build .#sparkles-node
 Set `SPARKLES_NODE_NATIVE` to override the `.node` addon path loaded by
 `@sparkles-rdf/engine`. The native addon uses `mimalloc` by default for its own allocations.
 
-## Embedded versus HTTP quick start
+## Embedded vs. HTTP quick start
 
 Both packages implement the shared `SparqlDataset` interface from `@sparkles-rdf/common`,
 using `bigint` for commit numbers and quad counts so code runs identically against a local

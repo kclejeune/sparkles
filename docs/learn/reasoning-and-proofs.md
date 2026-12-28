@@ -36,7 +36,7 @@ Four algorithmic thresholds govern the Semantic Web stack:
 
 Because `N2ExpTime` is intractable on arbitrary inputs, W3C standardized **three tractable OWL 2 profiles** (EL, QL, and RL) beside RDFS and full OWL 2 DL. Each profile deletes the exact constructs that trigger intractability for its target workload.
 
-## The tractable profiles and full OWL 2 DL
+## Tractable profiles and OWL 2 DL
 
 Each profile below solves a distinct modeling problem, entails a concrete class of inferences, and deliberately excludes constructs to preserve its algorithmic guarantee.
 
@@ -226,7 +226,7 @@ The five levels trade expressivity against algorithmic guarantees along a clear 
 | OWL 2 RL | Forward-chaining rules over instance graphs. | PTIME data | Right-hand existentials, right-hand disjunction. |
 | OWL 2 DL | Full decidable `SROIQ(D)` modeling. | N2ExpTime combined (consistency, satisfiability, subsumption) | Simple-role and regularity rules; needs budgets on hard inputs. |
 
-## Beating worst-case complexity in practical reasoners
+## Practical reasoner optimizations
 
 If core OWL 2 DL decision problems (consistency, satisfiability, and subsumption) are `N2ExpTime-complete` in the worst case, it is reasonable to ask how real reasoners such as **ELK**, **HermiT**, **Konclude**, and **Sparkles** classify ontologies with tens of thousands of classes in milliseconds or seconds.
 
@@ -247,7 +247,7 @@ Optimizations bridge the gap for typical domain ontologies, yet two hard boundar
 - **Dense non-Horn combinations:** ontologies containing deeply nested disjunctions, large numerical cardinality bounds (such as `≥ 50` distinct fillers), or cyclic combinations of inverses, nominals, and universal restrictions still trigger exponential branching and state explosion. Engines with bounded DL modes protect availability through explicit time, work, width, or memory caps and report completeness flags on every run.
 - **Full DL realization over massive ABoxes:** running full tableaux consistency and instance realization over tens of millions of instance triples can quickly exceed practical memory and latency limits. That mathematical boundary explains the standard multi-layer architecture used in production knowledge graphs: apply **OWL 2 EL or DL** to classify and audit the TBox, apply **OWL 2 RL, QL, or RDFS** to reason over large operational ABoxes, and apply **SHACL or ShEx** to validate closed-world data contracts.
 
-## Materialization versus query-time execution
+## Materialization vs. query-time reasoning
 
 Reasoners execute rules at two different points in the data lifecycle, trading write cost against read latency:
 
@@ -294,13 +294,13 @@ On the running operations platform, these pieces fit together in two layers: an 
 
 Pause on two profile design boundaries before moving to validation.
 
-### Transitivity inside OWL 2 QL
+### Transitivity in OWL 2 QL
 
 Why can OWL 2 QL rewrite `owl:inverseOf` into a finite SPARQL union over asserted triples, yet deliberately excludes `owl:TransitiveProperty`?
 
 An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`), keeping the rewritten query finite and in `AC⁰` data complexity. Transitivity spans unbounded hop counts that cannot be expanded into any finite non-recursive union of conjunctive queries.
 
-### Right-hand existentials inside OWL 2 RL
+### Right-hand existentials in OWL 2 RL
 
 Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every service has some owner team?
 

@@ -27,7 +27,7 @@ test states via `mise` tasks.
 | W3C OWL 2 RL, QL, DL | `crates/sparkles-owl/tests/w3c_owl.rs`, `sparkles-reasoner` | 97 of 102 OWL 2 RL verdicts per mode; OWL 2 QL rewriting and EL/DL classification tests. |
 | openCypher TCK and Graphalytics | `mise run test:tck`, `testsuite/graphalytics/` | openCypher TCK read-only subset; all six Graphalytics algorithms on reference example graphs. |
 
-## Dual-executor equivalence, spill matrices, and differential testing
+## Executor parity, spill matrices, and differential tests
 
 Every W3C SPARQL test executes in both eager collected mode and unified pull-cursor mode
 across multiple batch sizes. Setting `SPARKLES_W3C_SPILL=plain` or `encrypted` forces the

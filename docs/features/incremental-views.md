@@ -60,7 +60,7 @@ By default, views update asynchronously on a shared worker pool (`--view-threads
 - **Commit-time maintenance:** set `"maintenance": "commit"` on a fully incremental table view so every reader sees the updated view immediately on commit. Setting `"onFailure": "reject"` refuses writes that exceed the view budget with HTTP 409 instead of suspending the view.
 - **Graph views:** set `"mode": "graph"` on a `CONSTRUCT` view to write its net changes into a reserved named graph (default `urn:x-sparkles:view:{name}`) so ordinary triple patterns, Graph Store reads, and exports see it directly. Under read-restricting policies, graph views require explicit `"declassify": true` (recorded in the audit log) before non-admin readers can read the derived graph.
 
-## Streaming live queries over SSE and WebSockets
+## Live queries over SSE and WebSockets
 
 Applications subscribing to live changes connect to the live SSE route or upgrade the WebSocket route to multiplex multiple client-named subscriptions on one socket. Send a JSON subscription frame with an optional `coalesceMs` batch window or `after` resume token:
 

@@ -75,7 +75,7 @@ ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>> ;
 
 Separating the **reifier** from the **triple term** prevents metadata conflation. Suppose a second audit (`ops:review-57`) verifies the exact same dependency edge a month later from a different ticket. If metadata were attached directly to the triple term itself, both sources and both verification dates would pool on one node, making it impossible to tell which ticket corresponded to which date. With distinct reifiers pointing to the same triple term, `ops:review-42` and `ops:review-57` preserve two independent provenance records cleanly.
 
-### Asserted versus unasserted claims
+### Asserted vs. unasserted claims
 
 Writing a `rdf:reifies` triple does **not** assert the embedded triple as true in the graph. The asserted edge `ops:billing-api ops:dependsOn ops:ledger-db .` and the reification triple `ops:review-42 rdf:reifies <<( ... )>> .` are logically independent.
 
@@ -169,7 +169,7 @@ Re-integrated into the operations dataset, RDF 1.2 turns the plain dependency ca
 
 Pause on two subtle distinctions in statement metadata.
 
-### Reification versus assertion
+### Reification vs. assertion
 
 Suppose a dataset contains only `ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>>` and its PROV-O metadata, with no standalone triple for the dependency itself. Does a query for `ops:billing-api ops:dependsOn ?dep` return `ops:ledger-db`?
 

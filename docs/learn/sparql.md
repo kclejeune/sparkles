@@ -182,7 +182,7 @@ ORDER BY ?g ?s ?p
 
 Dataset clauses shape what the query sees before `WHERE` runs: `FROM <iri>` merges the specified graphs into the query's default graph, and `FROM NAMED <iri>` restricts which graphs `GRAPH ?g` can visit.
 
-### Matching RDF 1.2 annotations and triple terms
+### RDF 1.2 annotations and triple terms
 
 SPARQL 1.2 mirrors Turtle 1.2's annotation braces `{| ... |}` and triple terms `<<( ?s ?p ?o )>>`, allowing one query to read both live edges and their attached provenance reifiers:
 

@@ -21,7 +21,7 @@ sparkles update --loc ./db --dry-run --file rename-department.ru
 
 Terminal commands also accept `--branch` and `--at` to inspect isolated branches or historical commits directly.
 
-## Standalone RDF and SPARQL file tools
+## Local RDF and SPARQL file tools
 
 Sparkles validates syntax, converts between RDF 1.2 serializations, compares graphs up to blank-node isomorphism, and checks SPARQL query or update syntax without creating a database directory.
 

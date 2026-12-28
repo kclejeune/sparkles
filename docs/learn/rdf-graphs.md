@@ -251,7 +251,7 @@ Suppose two separate Turtle files both define a maintenance window using the lab
 
 No. Blank-node labels are existential placeholders scoped to one parsed document or dataset. Parsing and merging two separate files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
 
-### Lexical versus value equality
+### Lexical vs. value equality
 
 Can a single RDF graph contain both `"1"^^xsd:integer` and `"01"^^xsd:integer` as objects of the same predicate on one subject?
 

@@ -8,7 +8,7 @@ Production systems need hard data contracts: every published record must carry r
 
 In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL reasoning over `ops-catalog.trig` and `ops:telemetry-feed` derived that `ops:refund-worker` belongs to `ops:RequiresHumanApproval` and flagged a contradiction when a stale script tagged it for auto-deployment, yet raised zero complaints about its missing runbook (`ops:runbook`). By the end of this chapter, SHACL and ShEx contracts validate both asserted service records and OWL-inferred approval-gated classes before non-conforming commits can land.
 
-## Open-world inference versus closed-world validation
+## Open-world inference vs. closed-world validation
 
 Ontologies and shape languages answer opposite questions about the same RDF dataset:
 
@@ -163,7 +163,7 @@ Compared with `ops-shapes.ttl`, both schemas reject `ops:refund-worker` on raw `
 
 The ShEx schema additionally checks `rdf:langString` datatypes, optional `xsd:decimal` SLO targets, and nested dependency labels, while omitting SHACL's `sh:uniqueLang true` check (which core ShEx does not express natively).
 
-## Choosing between SHACL and ShEx and recursive complexity
+## SHACL vs. ShEx and recursion
 
 ### Comparing SHACL and ShEx
 
@@ -198,7 +198,7 @@ This closes the full six-chapter operations lifecycle: RDF 1.2 stores the servic
 
 Pause on two validation architecture decisions.
 
-### Raw versus entailed validation
+### Raw vs. entailed validation
 
 `ops:ApprovalGatedShape` targets `ops:RequiresHumanApproval` and requires an `ops:approverGroup`. If that shape runs strictly against raw `ops-catalog.trig` without reasoning, does it flag `ops:refund-worker`?
 

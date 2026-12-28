@@ -123,7 +123,7 @@ estimation applies QLever's 0.7 factor.
     and fused reachability counts promote visited hash sets to a 1-bit-per-term
     base-vocabulary bitmap (up to 2^31 terms) without increasing peak memory.
 
-## Scan, filter, aggregation, top-k, and wire-direct fast paths
+## Scan, filter, aggregate, and wire fast paths
 
 - **Vocabulary-key and columnar filters:** `CONTAINS`, `STRSTARTS`, `STRENDS`, `REGEX`,
   constant `STRLEN`, and `LANGMATCHES` evaluate directly on stored key bytes in parallel

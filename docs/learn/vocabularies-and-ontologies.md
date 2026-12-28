@@ -10,7 +10,7 @@ An **ontology** moves those domain definitions out of ad-hoc queries and into th
 
 This chapter builds on the shared operations dataset (`ops-catalog.trig` and `ops:telemetry-feed`) from [Chapter 1](rdf-graphs.md), where the refund worker (`ops:refund-worker`) omits a runbook and depends on a payments gateway that telemetry equates via `owl:sameAs` to the billing API and onward to the customer ledger PII store. At the end of [Chapter 3](sparql.md), determining whether the refund worker touches sensitive data required a hand-written property path alternating dependency and alias edges in both directions; by the end of this chapter, a compact OWL 2 TBox encodes the entire deployment policy once so both the refund worker and checkout service qualify for human approval automatically.
 
-## Schemas versus ontologies
+## Schemas vs. ontologies
 
 Engineers arriving from SQL, Protocol Buffers, or JSON Schema often expect RDFS and OWL to behave like structural validators. Treating an ontology as a record schema produces constant surprises because the two solve completely different problems.
 
@@ -92,7 +92,7 @@ Suppose a new triple asserts that `ops:worker-9` depends on `ops:ledger-db` with
 
 The same rule creates a subtle modeling hazard: if an author mistakenly asserts that an owner team (`ops:team-payments`) depends on `ops:ledger-db`, RDFS calmly entails that the team is an `ops:Component` instead of signaling a type mismatch. Overly narrow `rdfs:domain` declarations pollute graphs with unintended types whenever predicates are reused broadly.
 
-### Concrete problems RDFS cannot express
+### Limits of RDFS expressivity
 
 RDFS deliberately stays minimal so its closure is tiny and trivial to compute. Five routine requirements on the operations graph expose its exact ceiling:
 
@@ -102,7 +102,7 @@ RDFS deliberately stays minimal so its closure is tiny and trivial to compute. F
 4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness. It can never state that two deployment-policy classes, `ops:AutoDeployEligible` and `ops:RequiresHumanApproval`, cannot overlap; outside recognized datatype clashes under D-entailment (such as an ill-typed literal), an RDFS graph cannot express logical contradictions.
 5. **Intensional class definitions:** RDFS supports only **extensional** membership (explicitly asserting instance types or inheriting up `rdfs:subClassOf`). It cannot define a class by logical conditions on its outgoing edges, such as "every component that depends on at least one sensitive store."
 
-## SKOS taxonomies versus OWL classes
+## SKOS taxonomies vs. OWL classes
 
 Before reaching for formal logic, teams often need controlled vocabularies for navigation, tagging, and multilingual search. **SKOS** (Simple Knowledge Organization System) models informal **concept schemes** without imposing set-theoretic inheritance.
 
@@ -132,7 +132,7 @@ Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when
 
 **OWL 2** (Web Ontology Language) addresses every limit of RDFS by grounding RDF vocabularies in **Description Logic (DL)**, a family of decidable fragments of first-order logic. Description Logic organizes knowledge into three primitives: **classes** (unary predicates denoting sets of individuals, called *concepts* in DL literature), **properties** (binary relations between individuals or between individuals and literals, called *roles*), and **individuals** (named entities).
 
-### Extensional versus intensional definitions
+### Extensional vs. intensional definitions
 
 Manually tagging every service with `ops:RequiresHumanApproval` is an **extensional** definition: membership is defined solely by listing instances one by one. Whenever a dependency changes, manual tags go stale.
 
@@ -151,7 +151,7 @@ OWL 2 enriches predicates (distinguishing **object properties** linking individu
 - **Functionality (`owl:FunctionalProperty`):** each subject has at most one value for *P*. Because of No-UNA, if a functional object property links *x* to both *a* and *b*, OWL 2 infers `a owl:sameAs b` instead of throwing an error, contradicting only when *a* and *b* are proven distinct (via `owl:differentFrom`, disjoint classes, or distinct literal values on a functional datatype property).
 - **Property chains (`owl:propertyChainAxiom`, written *P*₁ ∘ *P*₂ ⊑ *R*):** composes a sequence of distinct predicates into one target predicate. Declaring the chain `ops:dependsOn` followed by `ops:affectedBy` (the inverse of incident-affect edges) as a sub-property of `ops:impactedBy` propagates incidents upstream across every transitive dependency.
 
-### Existential versus universal restrictions
+### Existential vs. universal restrictions
 
 Description Logic builds anonymous class expressions by restricting what an individual connects to along a property. Two quantifiers form the core of OWL 2 class expressions, and confusing them is the single most common modeling mistake in OWL:
 
@@ -173,7 +173,7 @@ OWL 2 combines named classes and restrictions using set-theoretic operators and 
 - **Disjointness (*A* ⊓ *B* ⊑ ⊥, `owl:disjointWith`):** declares that no individual can belong to both classes simultaneously. Asserting membership in both turns the ontology inconsistent.
 - **Qualified cardinality (≥ *n P*.*C*, ≤ *n P*.*C*, = *n P*.*C*):** constrains how many *distinct* instances of *C* an individual relates to via *P* (such as requiring a high-availability service to have at least two replicas in distinct regions). Under No-UNA, proving ≥ 2 requires proving that two targets are distinct (via `owl:differentFrom` or disjoint classes), and ≤ 1 merges two targets via `owl:sameAs` unless axioms prove them distinct.
 
-### The operations policy in OWL 2
+### Operations policy in OWL 2
 
 Combining these axioms encodes the entire deployment and incident policy directly in RDF Turtle:
 
@@ -220,7 +220,7 @@ The operations TBox declares `ops:dependsOn rdfs:domain ops:Component`. If an en
 
 No. Under open-world semantics, `rdfs:domain` acts as an inference rule rather than a write check, so RDFS silently entails `ops:team-payments a ops:Component` instead of raising an error.
 
-### Universal versus existential restrictions on isolated nodes
+### Universal vs. existential restrictions on isolated nodes
 
 Consider a standalone service with zero asserted `ops:dependsOn` triples in an OWL graph. Does the ontology entail membership in `∀ops:dependsOn.ops:ApprovedService`, membership in `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
 
