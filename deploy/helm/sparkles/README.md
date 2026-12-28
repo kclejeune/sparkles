@@ -21,7 +21,21 @@ helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
 The data PVC mounts at `/var/lib/sparkles`. The server uses the `catalog` child
 so a restore can stage a sibling and rename it atomically. Follow the
 [volume migration procedure](../../README.md#container-storage-and-upgrades)
-before upgrading a claim that holds data at its root.
+before upgrading a claim that holds data at its root. A read-only init
+container checks the volume before startup. Custom images need a POSIX shell
+at `/bin/sh` for this check.
+
+An inline document can set the port, watch setting and shutdown grace. The
+chart derives the pod and headless Service ports from the document and rejects
+conflicting chart values. The pod requires host `0.0.0.0` and the catalog
+path above. For an external document, match those settings and the pod port
+in the file. Allow at least five seconds beyond the file's shutdown grace in
+the pod termination budget.
+
+Public declarations require file paths for authentication, backup and
+replication. Use named references such as `apiKey: {secret: gw}` for model
+credentials. The chart checks credential fields before rendering the
+ConfigMap. Keep sensitive values out of arbitrary text, URLs and host headers.
 
 `config` renders a version 1 document as `sparkles.json`. An external ConfigMap
 mounts at `/etc/sparkles/plan`. The following example uses an external YAML
@@ -50,7 +64,7 @@ backup:
 
 Use a server image that supports the selected flags. The sealing key mounts
 read-only at `/run/secrets/sparkles/sealing` with mode `0440`. The pod's
-`fsGroup` and effective group must both be 10001. External Secrets Operator,
+`fsGroup` and the effective user and group must all be 10001. External Secrets Operator,
 Vault or a CSI driver that syncs to a Kubernetes Secret can supply the file.
 The server must support group-readable sealing keys. Repository key files
 remain owner-only. In `backup.toml`, use `key = { source = "env", var = "BACKUP_KEY" }`
@@ -71,14 +85,14 @@ value. Keep key material out of chart values, ConfigMaps and the data volume.
 | `podAnnotations`, `podLabels` | `{}` | |
 | `podSecurityContext` | uid and gid 10001, non-root, `RuntimeDefault` seccomp | |
 | `securityContext` | read-only root filesystem, no privilege escalation, all capabilities dropped | |
-| `server.port` | `3030` | The port in the pod. |
+| `server.port` | unset | The pod listens on the inline port or 3030. |
 | `server.logFormat` | `json` | `--log-format`. |
 | `server.logLevel` | the server's default | `RUST_LOG`. |
-| `server.shutdownGrace` | `20` | `--shutdown-grace` in seconds. |
+| `server.shutdownGrace` | unset | The document sets the grace in seconds. The server defaults to 20. |
 | `server.allowOpenNetwork` | `false` | Serve without authentication (`SPARKLES_ALLOW_OPEN_NETWORK=1`). |
 | `server.publicHosts` | `[]` | More `--public-host` names. The Service names and the Ingress and HTTPRoute hosts are added on their own. |
 | `server.clusterDomain` | `cluster.local` | The DNS domain of the Service names. |
-| `server.watchConfig` | `true` | `--watch-config`, which reloads the configuration files when Kubernetes updates their volumes. `false` passes `--watch-config=false`. |
+| `server.watchConfig` | unset | A unified document controls reloads. Otherwise the chart watches mounted policies by default. |
 | `server.lockConfig`, `server.readOnly` | `false` | Pass `--lock-config` and `--read-only` independently. |
 | `server.outboundAllow` | `[]` | Each host or CIDR adds an `--outbound-allow` argument. |
 | `bolt.enabled`, `bolt.port` | `false`, `7687` | Bind Bolt on the pod address and expose its port through both Services. |

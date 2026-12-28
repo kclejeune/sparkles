@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
+  "required": ["podSecurityContext", "configKeys"],
   "definitions": {
     "fileKey": { "type": "string", "pattern": "^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)?$" },
     "secretRef": {
@@ -67,25 +68,25 @@
     "podLabels": { "type": "object" },
     "podSecurityContext": {
       "type": "object",
-      "required": ["fsGroup", "runAsGroup"],
-      "properties": { "fsGroup": { "const": 10001 }, "runAsGroup": { "const": 10001 } }
+      "required": ["fsGroup", "runAsGroup", "runAsUser"],
+      "properties": { "fsGroup": { "const": 10001 }, "runAsGroup": { "const": 10001 }, "runAsUser": { "const": 10001 } }
     },
-    "securityContext": { "type": "object", "properties": { "runAsGroup": { "const": 10001 } } },
+    "securityContext": { "type": "object", "properties": { "runAsGroup": { "const": 10001 }, "runAsUser": { "const": 10001 } } },
     "server": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
         "logFormat": { "enum": ["text", "json"] },
         "logLevel": { "type": "string" },
-        "shutdownGrace": { "type": "number", "minimum": 0 },
+        "shutdownGrace": { "type": ["number", "null"], "minimum": 0 },
         "allowOpenNetwork": { "type": "boolean" },
         "lockConfig": { "type": "boolean" },
         "readOnly": { "type": "boolean" },
         "outboundAllow": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "publicHosts": { "type": "array", "items": { "type": "string" } },
         "clusterDomain": { "type": "string" },
-        "watchConfig": { "type": "boolean" },
+        "watchConfig": { "type": ["boolean", "null"] },
         "extraArgs": { "type": "array", "items": { "type": "string" } },
         "extraEnv": { "type": "array" },
         "extraEnvFrom": { "type": "array" }
@@ -93,10 +94,44 @@
     },
     "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
     "restartOnConfigChange": { "type": "boolean" },
-    "config": { "type": "object", "properties": { "version": { "const": 1 } },
-      "if": { "minProperties": 1 }, "then": { "required": ["version"] } },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "if": { "minProperties": 1 },
+      "then": { "required": ["version"] },
+      "properties": {
+        "version": { "const": 1 },
+        "$schema": { "type": "string" },
+        "include": { "type": "array", "items": { "type": "string" } },
+        "server": {
+          "type": "object",
+          "properties": {
+            "authConfig": { "type": "string" },
+            "backupConfig": { "type": "string" },
+            "replicationConfig": { "type": "string" },
+            "data": { "const": "/var/lib/sparkles/catalog" },
+            "host": { "const": "0.0.0.0" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "shutdownGrace": { "type": "number", "minimum": 0 },
+            "watchConfig": { "type": "boolean" }
+          }
+        },
+        "datasets": { "type": "array" },
+        "auth": { "type": "string", "minLength": 1 },
+        "backup": { "type": "string", "minLength": 1 },
+        "replication": { "type": "string", "minLength": 1 },
+        "settings": { "type": ["object", "string"] },
+        "models": { "type": ["object", "string"] },
+        "rateLimits": { "type": ["object", "string"] },
+        "connections": { "type": ["object", "string"] },
+        "sources": { "type": ["object", "string"] },
+        "pinned": { "type": "array", "items": { "type": "string" } },
+        "locked": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "existingConfigMap": { "type": "string" },
     "configKeys": {
+      "required": ["config", "settings", "models", "rateLimits"],
       "type": "object",
       "additionalProperties": false,
       "properties": {

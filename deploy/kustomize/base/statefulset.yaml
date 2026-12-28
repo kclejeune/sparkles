@@ -53,6 +53,28 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 40
+      initContainers:
+        - name: catalog-check
+          image: ghcr.io/kclejeune/sparkles:0.1.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/sparkles
+              readOnly: true
+          workingDir: /var/lib/sparkles
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              if test -e config.json || test -d databases || test -e secrets.key; then
+                echo "Migrate the old volume into catalog before starting Sparkles" >&2
+                exit 1
+              fi
       containers:
         - name: sparkles
           image: ghcr.io/kclejeune/sparkles:0.1.0
@@ -67,8 +89,6 @@ spec:
             - "3030"
             - --log-format
             - json
-            - --shutdown-grace
-            - "20"
             - --public-host
             - "sparkles"
             - --public-host
@@ -81,7 +101,6 @@ spec:
             - /etc/sparkles/config/sparkles.json
             - --auth-config
             - /etc/sparkles/auth/auth.toml
-            - --watch-config
           env:
             # the image's health check script, for `kubectl exec ... sparkles-healthcheck`
             - name: SPARKLES_HEALTHCHECK_PORT

@@ -49,14 +49,14 @@ securityContext:
     drop: [ALL]
 
 server:
-  # -- The port the server listens on in the pod.
-  port: 3030
+  # -- The pod port defaults to config.server.port or 3030.
+  port: null
   # -- `--log-format`: text or json.
   logFormat: json
   # -- RUST_LOG. Empty keeps the server's default filter.
   logLevel: ""
   # -- `--shutdown-grace` in seconds. terminationGracePeriodSeconds must be longer.
-  shutdownGrace: 20
+  shutdownGrace: null
   # -- Serve without authentication on the pod's address (SPARKLES_ALLOW_OPEN_NETWORK=1).
   # Every client that reaches the Service may then read, write and administer every
   # dataset. Either this or `auth` must be set.
@@ -72,7 +72,8 @@ server:
   clusterDomain: cluster.local
   # -- Reload the configuration files when Kubernetes updates their volumes
   # (`--watch-config`). Kubernetes sends no SIGHUP when a ConfigMap or Secret changes.
-  watchConfig: true
+  # Leave unset to respect the unified document and server defaults.
+  watchConfig: null
   # -- More `serve` arguments.
   extraArgs: []
   # -- More environment variables of the server container.

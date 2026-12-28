@@ -64,9 +64,7 @@ has_arg "$args" t-sparkles.db.svc.cluster.local open
 lacks_arg "$args" --models-dir open
 lacks_arg "$args" --models-download open
 [[ $(yq 'select(.kind == "ConfigMap") | .data["settings.json"]' <<< "$out" | yq -p json '.defaults.assistant.enabled') == false ]] || fail "open: settings.json"
-if yq 'select(.kind == "StatefulSet") | .spec.template.spec.initContainers' <<< "$out" | grep -qv null; then
-  fail "open: init containers without model delivery"
-fi
+[[ $(yq '.spec.template.spec.initContainers[].name' <<< "$sts") == catalog-check ]] || fail "open: expected only the catalog preflight"
 
 # full: secrets stay out of the ConfigMap; keys become file references
 out=$(render -f "$chart/ci/full-values.yaml")
@@ -93,7 +91,7 @@ after=$(render -f "$chart/ci/full-values.yaml" --set-json 'settings={"defaults":
 
 # pull: init container with the manifest, server downloads off, store read-only
 out=$(render -f "$chart/ci/models-pull-values.yaml")
-init=$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.initContainers[0].args | join(" ")' <<< "$out")
+init=$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.initContainers[] | select(.name == "models-pull") | .args | join(" ")' <<< "$out")
 [[ $init == "models pull --manifest /etc/sparkles/config/models-manifest.json --dir /models" ]] || fail "pull: init args: $init"
 args=$(server_args <<< "$out")
 has_arg "$args" --models-dir pull
@@ -129,7 +127,7 @@ lacks_arg "$args" --models-dir download-default
 
 # imageCopy: an init container from the model image, data in an emptyDir
 out=$(render -f "$chart/ci/models-copy-values.yaml")
-[[ $(yq 'select(.kind == "StatefulSet") | .spec.template.spec.initContainers[0].image' <<< "$out") == registry.example.org/sparkles-models:qwen3-embedding-0.6b ]] || fail "imageCopy: init image"
+[[ $(yq 'select(.kind == "StatefulSet") | .spec.template.spec.initContainers[] | select(.name == "models-copy") | .image' <<< "$out") == registry.example.org/sparkles-models:qwen3-embedding-0.6b ]] || fail "imageCopy: init image"
 [[ $(yq 'select(.kind == "StatefulSet") | .spec.template.spec.volumes[] | select(.name == "data") | has("emptyDir")' <<< "$out") == true ]] || fail "imageCopy: data emptyDir"
 [[ $(yq 'select(.kind == "StatefulSet") | .spec | has("volumeClaimTemplates")' <<< "$out") == false ]] || fail "imageCopy: no claim template"
 

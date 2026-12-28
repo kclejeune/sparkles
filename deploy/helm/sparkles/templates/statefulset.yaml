@@ -8,6 +8,8 @@
 {{- $modelSecrets = append $modelSecrets $ref.secretName }}
 {{- end }}
 {{- $modelSecrets = uniq $modelSecrets }}
+{{- $declared := default dict .Values.config.server }}
+{{- $unified := or .Values.config (and .Values.existingConfigMap .Values.configKeys.config) }}
 {{- $watched := or .Values.config .Values.existingConfigMap .Values.secretsKey.existingSecret .Values.settings .Values.models.config .Values.rateLimits .Values.auth.enabled .Values.backup.enabled }}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -71,8 +73,27 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
-      {{- if has $delivery (list "pull" "imageCopy") }}
+      {{- if or .Values.persistence.enabled (has $delivery (list "pull" "imageCopy")) }}
       initContainers:
+        {{- if .Values.persistence.enabled }}
+        - name: catalog-check
+          image: {{ include "sparkles.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/sparkles
+              readOnly: true
+          workingDir: /var/lib/sparkles
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              if test -e config.json || test -d databases || test -e secrets.key; then
+                echo "Migrate the old volume into catalog before starting Sparkles" >&2
+                exit 1
+              fi
+        {{- end }}
         {{- if eq $delivery "pull" }}
         # fetch the manifest's pinned snapshots; snapshots already present and verified
         # need no network
@@ -111,7 +132,7 @@ spec:
               mountPath: {{ .Values.models.mountPath }}
             - name: tmp
               mountPath: /tmp
-        {{- else }}
+        {{- else if eq $delivery "imageCopy" }}
         # the image needs `sh` and `cp`, such as an image built FROM busybox
         - name: models-copy
           image: {{ .Values.models.image.reference }}
@@ -138,16 +159,24 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - serve
+            {{- if not (hasKey $declared "data") }}
             - --data
             - /var/lib/sparkles/catalog
+            {{- end }}
+            {{- if not (hasKey $declared "host") }}
             - --host
             - 0.0.0.0
+            {{- end }}
+            {{- if not (hasKey $declared "port") }}
             - --port
-            - {{ .Values.server.port | quote }}
+            - {{ include "sparkles.port" . | quote }}
+            {{- end }}
             - --log-format
             - {{ .Values.server.logFormat }}
+            {{- if and (not (hasKey $declared "shutdownGrace")) (ne .Values.server.shutdownGrace nil) }}
             - --shutdown-grace
             - {{ .Values.server.shutdownGrace | quote }}
+            {{- end }}
             {{- range (include "sparkles.publicHosts" . | fromJsonArray) }}
             - --public-host
             - {{ . | quote }}
@@ -220,10 +249,10 @@ spec:
             {{- $hasWatchArg = true }}
             {{- end }}
             {{- end }}
-            {{- if not $hasWatchArg }}
-            {{- if not .Values.server.watchConfig }}
+            {{- if and (not $hasWatchArg) (not (hasKey $declared "watchConfig")) }}
+            {{- if eq .Values.server.watchConfig false }}
             - --watch-config=false
-            {{- else if $watched }}
+            {{- else if or .Values.server.watchConfig (and (not $unified) $watched) }}
             - --watch-config
             {{- end }}
             {{- end }}
@@ -265,7 +294,7 @@ spec:
             {{- end }}
             # the image's health check script, for `kubectl exec ... sparkles-healthcheck`
             - name: SPARKLES_HEALTHCHECK_PORT
-              value: {{ .Values.server.port | quote }}
+              value: {{ include "sparkles.port" . | quote }}
             {{- with .Values.server.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -275,7 +304,7 @@ spec:
           {{- end }}
           ports:
             - name: http
-              containerPort: {{ .Values.server.port }}
+              containerPort: {{ include "sparkles.port" . }}
               protocol: TCP
             {{- if .Values.bolt.enabled }}
             - name: bolt

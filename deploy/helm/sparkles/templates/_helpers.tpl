@@ -113,6 +113,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (eq .Values.secretsKey.source "ring-file") (not .Values.secretsKey.existingSecret) }}
 {{- fail "ring-file needs secretsKey.existingSecret" }}
 {{- end }}
+{{- $keys := .Values.configKeys }}
+{{- if and .Values.existingConfigMap (not (or $keys.config $keys.settings $keys.models $keys.rateLimits)) }}
+{{- fail "existingConfigMap requires at least one configKeys selection" }}
+{{- end }}
+{{- if and (not .Values.existingConfigMap) (or (ne $keys.config "sparkles.json") $keys.settings $keys.models $keys.rateLimits) }}
+{{- fail "configKeys requires an existingConfigMap" }}
+{{- end }}
 {{- if .Values.existingConfigMap }}
 {{- range $key, $inline := dict "config" .Values.config "settings" .Values.settings "models" .Values.models.config "rateLimits" .Values.rateLimits }}
 {{- if and $inline (index $.Values.configKeys $key) }}
@@ -120,7 +127,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if and .Values.bolt.enabled (or (eq .Values.bolt.port .Values.server.port) (eq .Values.bolt.port .Values.service.port)) }}
+{{- $declared := default dict .Values.config.server }}
+{{- range $key := list "port" "shutdownGrace" "watchConfig" }}
+{{- if and (hasKey $declared $key) (ne (index $.Values.server $key) nil) (ne (toString (index $declared $key)) (toString (index $.Values.server $key))) }}
+{{- fail (printf "server.%s conflicts with config.server.%s" $key $key) }}
+{{- end }}
+{{- end }}
+{{- if and .Values.bolt.enabled (or (eq (int .Values.bolt.port) (int (include "sparkles.port" .))) (eq (int .Values.bolt.port) (int .Values.service.port))) }}
 {{- fail "Bolt needs a separate port from HTTP" }}
 {{- end }}
 {{- range .Values.server.extraArgs }}
@@ -128,7 +141,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- fail "Configure the listener, storage and termination settings through chart values" }}
 {{- end }}
 {{- end }}
-{{- if lt (int64 .Values.terminationGracePeriodSeconds) (add 5 (ceil .Values.server.shutdownGrace)) }}
+{{- $grace := .Values.server.shutdownGrace }}
+{{- if hasKey $declared "shutdownGrace" }}{{ $grace = $declared.shutdownGrace }}{{ end }}
+{{- if eq $grace nil }}{{ $grace = 20 }}{{ end }}
+{{- if lt (int64 .Values.terminationGracePeriodSeconds) (add 5 (ceil $grace)) }}
 {{- fail "terminationGracePeriodSeconds must cover server.shutdownGrace and five seconds for cancellation" }}
 {{- end }}
 {{- if and (has .Values.models.delivery (list "image" "imageCopy")) (not .Values.models.image.reference) }}
@@ -141,3 +157,37 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- fail "ocr.enabled needs ocr.models.existingClaim or ocr.models.imageReference" }}
 {{- end }}
 {{- end }}
+
+{{/* Inspect nested maps and arrays before rendering any public files. Never
+     interpolate rejected values into diagnostics. */}}
+{{- define "sparkles.public" -}}
+{{- if and (kindIs "string" .) (regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@" .) }}
+{{- fail "Public ConfigMap URLs must not contain credentials" }}
+{{- else if kindIs "map" . }}
+{{- $hasKind := hasKey . "kind" }}
+{{- range $field, $value := . }}
+{{- $name := lower $field | replace "-" "" | replace "_" "" }}
+{{- if or (has $name (list "apikey" "password" "token" "urlsecret" "signingsecret")) (and (eq $name "auth") $hasKind) (and (has $name (list "auth" "cacert")) (kindIs "map" $value) (hasKey $value "secret")) }}
+{{- if not (and (kindIs "map" $value) (eq (len $value) 1) (kindIs "string" $value.secret) (regexMatch "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$" $value.secret)) }}
+{{- fail "ConfigMap credentials must be named references of the form {secret: NAME}" }}
+{{- end }}
+{{- else if has $name (list
+  "secret" "credentials" "masterkey" "sealingkey" "keyring" "signingkey"
+  "encryptionkey" "repositorykey" "clientkey" "apikeys" "passwords" "bearer"
+  "secrets" "secretskey" "privatekey" "secretkey" "key" "keys" "hash" "tokens"
+  "passwordhash" "tokenhash" "authorization" "proxyauthorization" "xapikey" "cookie"
+  "clientsecret" "accesskeyid" "secretaccesskey" "sessiontoken" "accesstoken"
+  "refreshtoken" "bearertoken" "passphrase") }}
+{{- fail "Unsupported credential field in public ConfigMap input" }}
+{{- else }}
+{{- include "sparkles.public" $value }}
+{{- end }}
+{{- end }}
+{{- else if kindIs "slice" . }}
+{{- range . }}{{ include "sparkles.public" . }}{{ end }}
+{{- end }}
+{{- end }}
+
+{{- define "sparkles.port" -}}
+{{- coalesce (default dict .Values.config.server).port .Values.server.port 3030 -}}
+{{- end -}}

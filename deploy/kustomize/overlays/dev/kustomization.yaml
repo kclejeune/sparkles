@@ -9,12 +9,12 @@ patches:
       name: sparkles
     patch: |-
       - op: test
-        path: /spec/template/spec/containers/0/args/21
+        path: /spec/template/spec/containers/0/args/19
         value: --auth-config
       - op: remove
-        path: /spec/template/spec/containers/0/args/22
+        path: /spec/template/spec/containers/0/args/20
       - op: remove
-        path: /spec/template/spec/containers/0/args/21
+        path: /spec/template/spec/containers/0/args/19
   - patch: |-
       apiVersion: apps/v1
       kind: StatefulSet
@@ -25,6 +25,7 @@ patches:
         persistentVolumeClaimRetentionPolicy: null
         template:
           spec:
+            initContainers: null
             containers:
               - name: sparkles
                 env:

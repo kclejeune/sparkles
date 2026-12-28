@@ -37,6 +37,7 @@ dockerTools.streamLayeredImage {
   contents = [
     sparkles
     cacert
+    dockerTools.binSh # The chart checks the PVC layout with shell builtins.
     rootfs
   ]
   ++ lib.optionals ocr [
