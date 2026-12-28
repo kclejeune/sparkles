@@ -649,6 +649,49 @@ impl NumColumn {
         }
     }
 
+    /// Give a cold numeric scan a head start while the store replays its WAL.
+    /// Count page-cache pressure once across all partitions. Small files and
+    /// machines with little or unknown headroom keep demand-driven hints.
+    #[cfg(unix)]
+    pub(crate) fn prefetch_open(&self, cache_bytes: u64) {
+        if self.disk_bytes() < 1 << 20 || cache_bytes == 0 {
+            return;
+        }
+        let Some(memory) = crate::builder::memory_headroom() else {
+            return;
+        };
+        if memory >= 1 << 30 {
+            let budget = (memory / 128).min(cache_bytes / 8).min(16 << 20);
+            self.prefetch_prefix(budget as usize);
+        }
+    }
+
+    #[cfg(unix)]
+    fn prefetch_prefix(&self, budget: usize) -> usize {
+        let mut left = budget;
+        for (_, part) in &self.parts {
+            if left < HINT_CHUNK {
+                break;
+            }
+            if let Some(col) = part {
+                left -= col.prefetch_prefix(left);
+            }
+        }
+        if self.is_mapped() && self.count != 0 && left >= HINT_CHUNK {
+            // Skip the kinds and rank if the opener already read them.
+            let start = if self.head.is_some() {
+                self.values / HINT_CHUNK * HINT_CHUNK
+            } else {
+                0
+            };
+            let end = (self.values + self.count as usize * 8)
+                .min(start.saturating_add(left / HINT_CHUNK * HINT_CHUNK));
+            self.advise(std::iter::once((start, end)));
+            left -= (end - start).next_multiple_of(HINT_CHUNK);
+        }
+        budget - left
+    }
+
     /// Ask once, in the life of the mapping, for each [`HINT_CHUNK`] of the file that
     /// `ranges` (byte ranges in ascending order) touch to be read ahead (see
     /// [`crate::index::io_hints`]). Nearby chunks are asked for in one request. A warm
@@ -1156,6 +1199,45 @@ pub(crate) mod tests {
             "actual mapped numeric reads must be observed"
         );
         assert_eq!(&actual, expected, "independent full page-set oracle");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upfront_numeric_hints_share_one_bounded_window() {
+        if !crate::index::io_hints() {
+            return;
+        }
+        let (_dir, num) = numeric_profile_fixture();
+        let pages = |col: &NumColumn| {
+            col.hinted
+                .iter()
+                .map(|w| w.load(Relaxed).count_ones() as usize)
+                .sum::<usize>()
+        };
+        assert_eq!(num.prefetch_prefix(HINT_CHUNK - 1), 0);
+        assert_eq!(pages(&num), 0);
+        assert_eq!(num.prefetch_prefix(3 * HINT_CHUNK + 1), 3 * HINT_CHUNK);
+        assert_eq!(pages(&num), 3);
+        let first = num.values / HINT_CHUNK;
+        assert_ne!(
+            num.hinted[first / 64].load(Relaxed) & (1 << (first % 64)),
+            0
+        );
+        let total = num.prefetch_prefix(usize::MAX);
+        assert_eq!(total, pages(&num) * HINT_CHUNK);
+        assert!(total <= (num.disk_bytes() as usize).next_multiple_of(HINT_CHUNK));
+        let (_other, mut second) = numeric_profile_fixture();
+        second.head = None;
+        let combined = NumColumn::combine(
+            vec![(0, Some(num)), (PROFILE_NUMBERS, Some(second))],
+            2 * PROFILE_NUMBERS,
+        )
+        .unwrap();
+        let budget = total + HINT_CHUNK;
+        assert_eq!(combined.prefetch_prefix(budget), budget);
+        let second = combined.parts[1].1.as_ref().unwrap();
+        assert_eq!(pages(second), 1);
+        assert_eq!(second.hinted[0].load(Relaxed), 1);
     }
 
     /// A request for the pages of some values marks their chunks once, with the column's

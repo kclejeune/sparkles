@@ -1221,28 +1221,41 @@ fn block_range(
     (b0, b1)
 }
 
-/// The most ranges a join prefetches the blocks of: past it, finding every range's
-/// blocks first costs more than the reads it would overlap.
+/// Bound the work before the first row. When half the window has been
+/// consumed, request only the newly exposed ranges, never the overlap.
 const PREFETCH_RANGES: usize = 16_384;
-
-/// The ranges and blocks a join prefetch walks between two request checks.
 const PREFETCH_CHECK_STEPS: u32 = 1024;
 
-/// Ask the kernel to read the blocks of `ranges` in `perm` that the cache lacks, all
-/// at once before the reader decodes them one by one. On a cold server their reads then
-/// overlap. `cols` are the key columns the reader
-/// decodes besides the ones that bound the ranges. `rule` is the reader's, so the graph and
-/// repeated-variable columns are asked for exactly when [`read_ranges`] decodes them.
+struct ReadAhead {
+    until: usize,
+    end: usize,
+}
+
+impl ReadAhead {
+    fn after_first(start: usize, end: usize) -> Self {
+        Self {
+            until: start.saturating_add(PREFETCH_RANGES),
+            end,
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self, r: usize) -> Option<std::ops::Range<usize>> {
+        if self.until >= self.end || r < self.until - PREFETCH_RANGES / 2 || r >= self.end {
+            return None;
+        }
+        // A clustered scan can seek past many absent keys in one step.
+        let from = self.until.max(r);
+        self.until = r.saturating_add(PREFETCH_RANGES).min(self.end);
+        Some(from..self.until)
+    }
+}
+
+/// Start the read-ahead with the same column mask as the consuming reader.
 fn prefetch(ctx: &Ctx, perm: Perm, ranges: &Ranges, cols: ColMask, rule: &RowRule) -> Result<()> {
-    ctx.check()?;
-    #[cfg(test)]
-    if !ctx.opt.prefetch_blocks {
-        return Ok(());
+    if ranges.len() < 2 {
+        return ctx.check();
     }
-    if !(2..=PREFETCH_RANGES).contains(&ranges.len()) {
-        return Ok(());
-    }
-    let idx = ctx.snap.perm(perm);
     let mut mask = cols | ranges.bound_mask();
     if !matches!(rule.graph, GraphFilter::All) {
         mask |= 1 << rule.graph_col;
@@ -1250,6 +1263,35 @@ fn prefetch(ctx: &Ctx, perm: Perm, ranges: &Ranges, cols: ColMask, rule: &RowRul
     for &(a, b) in rule.eqs {
         mask |= (1 << a) | (1 << b);
     }
+    prefetch_window(
+        ctx,
+        perm,
+        ranges,
+        mask,
+        0..ranges.len().min(PREFETCH_RANGES),
+    )
+}
+
+fn prefetch_window(
+    ctx: &Ctx,
+    perm: Perm,
+    ranges: &Ranges,
+    mask: ColMask,
+    window: std::ops::Range<usize>,
+) -> Result<()> {
+    ctx.check()?;
+    #[cfg(test)]
+    if !ctx.opt.prefetch_blocks {
+        return Ok(());
+    }
+    let large = ranges.len() > PREFETCH_RANGES;
+    if large && !crate::index::io_hints() {
+        return Ok(());
+    }
+    // Keep optional parallel decoding under its existing one-request
+    // admission bound. A sliding window asks only for file pages.
+    let decode = !large && ctx.opt.parallel_decode;
+    let idx = ctx.snap.perm(perm);
     let mut last = None;
     let mut last_span: Option<(usize, (usize, usize))> = None;
     // the segments of the current block that the ranges so far read
@@ -1257,16 +1299,24 @@ fn prefetch(ctx: &Ctx, perm: Perm, ranges: &Ranges, cols: ColMask, rule: &RowRul
     // created at the first block the cache lacks, so a warm request builds nothing
     let mut warm: Option<crate::index::WarmColumns> = None;
     if idx.segmented() {
-        // a warm request costs this one probe: when the cache holds what the first range
-        // reads, the others are taken to be cached too, as a scan's prefetch does
-        let (lo, hi) = ranges.get(0);
-        let (b0, b1) = idx.key_block_range(&lo, &hi);
-        if b0 < b1 && idx.range_cached(&ctx.snap.cache, b0, &lo, &hi, mask) {
+        // A single probe suffices for small joins. For large ones the
+        // previous window can have warmed just the first shared block.
+        let cached = |i| {
+            let (lo, hi) = ranges.get(i);
+            let (b0, b1) = idx.key_block_range(&lo, &hi);
+            b0 < b1 && idx.range_cached(&ctx.snap.cache, b0, &lo, &hi, mask)
+        };
+        if cached(window.start) && (!large || cached(window.end - 1)) {
             return ctx.check();
         }
         // the directories the reads below search, asked for together on a cold server
         let mut steps = 0u32;
-        for i in 0..ranges.len() {
+        for i in window.clone() {
+            steps += 1;
+            if steps >= PREFETCH_CHECK_STEPS {
+                steps = 0;
+                ctx.check()?;
+            }
             let (lo, hi) = ranges.get(i);
             let (b0, b1) = idx.key_block_range(&lo, &hi);
             for b in b0..b1 {
@@ -1286,7 +1336,7 @@ fn prefetch(ctx: &Ctx, perm: Perm, ranges: &Ranges, cols: ColMask, rule: &RowRul
     // a check reads the clock when the request has a deadline, so the loop checks once
     // per `PREFETCH_CHECK_STEPS` ranges and blocks rather than at every one
     let mut steps = 0u32;
-    for i in 0..ranges.len() {
+    for i in window {
         steps += 1;
         if steps >= PREFETCH_CHECK_STEPS {
             steps = 0;
@@ -1322,15 +1372,14 @@ fn prefetch(ctx: &Ctx, perm: Perm, ranges: &Ranges, cols: ColMask, rule: &RowRul
                     last_span = None;
                     if last != Some(b) {
                         last = Some(b);
-                        if idx.prefetch(&ctx.snap.cache, b, mask) && ctx.opt.parallel_decode {
+                        if idx.prefetch(&ctx.snap.cache, b, mask) && decode {
                             warm.get_or_insert_with(|| ctx.snap.cache.warm_columns(idx))
                                 .add(b, mask);
                         }
                     }
                     continue;
                 }
-                if idx.prefetch_segments(&ctx.snap.cache, b, span, mask) && ctx.opt.parallel_decode
-                {
+                if idx.prefetch_segments(&ctx.snap.cache, b, span, mask) && decode {
                     warm.get_or_insert_with(|| ctx.snap.cache.warm_columns(idx))
                         .add_segments(b, span, mask);
                 }
@@ -1339,7 +1388,7 @@ fn prefetch(ctx: &Ctx, perm: Perm, ranges: &Ranges, cols: ColMask, rule: &RowRul
             // consecutive ranges often share a block
             if last != Some(b) {
                 last = Some(b);
-                if idx.prefetch(&ctx.snap.cache, b, mask) && ctx.opt.parallel_decode {
+                if idx.prefetch(&ctx.snap.cache, b, mask) && decode {
                     warm.get_or_insert_with(|| ctx.snap.cache.warm_columns(idx))
                         .add(b, mask);
                 }
@@ -1577,8 +1626,17 @@ fn read_ranges(
     for &(a, b) in rule.eqs {
         mask |= (1 << a) | (1 << b);
     }
+    // A one-range delta fallback from the galloping reader stays within
+    // its own cluster. Its caller already advances the outer window.
+    let mut ahead = ReadAhead::after_first(
+        clusters.first().map_or(0, |c| c.0),
+        clusters.last().map_or(0, |c| c.1),
+    );
     for &(c0, c1) in clusters {
         poll_cancel(ctx)?;
+        if let Some(window) = ahead.advance(c0) {
+            prefetch_window(ctx, perm, ranges, mask, window)?;
+        }
         stats.seeks += 1;
         let mut r = c0;
         let mut last: Option<(usize, Key)> = None;
@@ -1685,6 +1743,11 @@ fn read_ranges(
                     visited = 0;
                     poll_cancel(ctx)?;
                 }
+                if r < c1
+                    && let Some(window) = ahead.advance(r)
+                {
+                    prefetch_window(ctx, perm, ranges, mask, window)?;
+                }
                 Ok(r < c1)
             },
         )?;
@@ -1750,7 +1813,11 @@ fn read_ranges_gallop(
     let mut looked = usize::MAX;
     let mut row = 0usize;
     let mut visited = 0usize;
+    let mut ahead = ReadAhead::after_first(0, ranges.len());
     for r in 0..ranges.len() {
+        if let Some(window) = ahead.advance(r) {
+            prefetch_window(ctx, perm, ranges, mask, window)?;
+        }
         visited += 1;
         if visited >= POLL_WORK {
             visited = 0;
@@ -1937,9 +2004,9 @@ fn read_ranges_gallop(
 /// The part of block `x` that the reader of range `r` holds next: 0 for the whole
 /// columns, or one more than the first segment of `span`. At the first range of a block
 /// whose span has a cold segment, it reads the block whole when the ranges ahead read
-/// much of it ([`dense_ahead`]), instead of segment by segment until it turns dense,
-/// which a join of more ranges than its prefetch takes (`PREFETCH_RANGES`) would
-/// otherwise do in every block. `looked` keeps that walk to once per block.
+/// much of it ([`dense_ahead`]), instead of segment by segment until it turns dense.
+/// This also covers blocks straddling prefetch windows. `looked` keeps that walk
+/// to once per block.
 #[inline(always)]
 fn segment_part(
     ctx: &Ctx,
@@ -2776,6 +2843,57 @@ mod prefetch_tests {
         }
     }
 
+    #[test]
+    fn read_ahead_is_bounded_and_never_repeats_the_overlap() {
+        let size = PREFETCH_RANGES;
+        for end in [0, 1, size - 1, size, size + 1, 3 * size + 7] {
+            let mut ahead = ReadAhead::after_first(0, end);
+            let mut covered = size.min(end);
+            for r in 0..end {
+                if let Some(window) = ahead.advance(r) {
+                    assert_eq!(window.start, covered);
+                    assert_eq!(r + size / 2, window.start);
+                    assert!(!window.is_empty());
+                    assert!(window.end <= end && window.end <= r + size);
+                    covered = window.end;
+                }
+                assert!(r < covered);
+            }
+            assert_eq!(covered, end);
+        }
+        let mut ahead = ReadAhead::after_first(0, 9 * size);
+        assert_eq!(ahead.advance(5 * size), Some(5 * size..6 * size));
+        assert_eq!(ahead.advance(5 * size), None);
+        assert_eq!(ahead.advance(9 * size), None);
+        assert_eq!(
+            ReadAhead::after_first(5 * size, 5 * size + 1).advance(5 * size),
+            None
+        );
+    }
+
+    #[test]
+    fn later_windows_observe_cancellation_and_deadlines() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let keys: Vec<u64> = (0..PREFETCH_RANGES as u64 + 1).collect();
+        let ranges = Ranges::Keys {
+            prefix: &[],
+            keys: &keys,
+        };
+        let tail = PREFETCH_RANGES..keys.len();
+        ctx.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            prefetch_window(&ctx, Perm::Spo, &ranges, ALL_COLS, tail.clone()),
+            Err(Error::Cancelled)
+        ));
+        ctx.cancel.store(false, Ordering::Relaxed);
+        ctx.deadline = Some(Instant::now());
+        assert!(matches!(
+            prefetch_window(&ctx, Perm::Spo, &ranges, ALL_COLS, tail),
+            Err(Error::Timeout)
+        ));
+    }
+
     /// A prefetch checks the request a bounded number of times, not once per range and
     /// block: with a deadline each check reads the clock (spec X07 §9, gate 4).
     #[test]
@@ -3196,6 +3314,72 @@ mod dense_ahead_tests {
         )])
         .unwrap();
         (dir, s)
+    }
+
+    #[test]
+    fn large_clustered_and_galloping_reads_preserve_all_subjects() {
+        let (_dir, s) = store();
+        let snap = s.snapshot();
+        let idx = snap.perm(Perm::Pso);
+        let mut keys = Vec::new();
+        for b in 0..idx.blocks.len() {
+            let block = idx.decode_block(b).unwrap();
+            keys.extend((0..block.len()).map(|i| block.key(i)[1]));
+        }
+        assert!(keys.len() > 3 * PREFETCH_RANGES);
+        let prefix = [snap.lookup_iri("http://e/p").unwrap().0];
+        let ranges = Ranges::Keys {
+            prefix: &prefix,
+            keys: &keys,
+        };
+        let ctx = Ctx::new(snap.clone());
+        let rule = RowRule {
+            graph: &GraphFilter::All,
+            graph_col: Perm::Pso.col_of(G),
+            eqs: &[],
+            dedup: false,
+        };
+        let cols = [vec![1]];
+        for gallop in [true, false] {
+            let mut out = vec![Table::new(vec![0])];
+            let mut admit = |_| Ok(());
+            let mut budget = ProbeBudget::new(&out, &mut admit).unwrap();
+            let mut stats = Stats::default();
+            prefetch(&ctx, Perm::Pso, &ranges, 1 << 1, &rule).unwrap();
+            if gallop {
+                read_ranges_gallop(
+                    &ctx,
+                    Perm::Pso,
+                    &ranges,
+                    &cols,
+                    &rule,
+                    &mut out,
+                    &mut stats,
+                    &mut budget,
+                )
+                .unwrap();
+            } else {
+                let (cl, _) = clusters(&ctx, Perm::Pso, &ranges);
+                read_ranges(
+                    &ctx,
+                    Perm::Pso,
+                    &ranges,
+                    &cl,
+                    &cols,
+                    &rule,
+                    &mut out,
+                    &mut stats,
+                    &mut budget,
+                )
+                .unwrap();
+            }
+            assert!(
+                out[0].cols[0]
+                    .iter()
+                    .map(|id| id.0)
+                    .eq(keys.iter().copied())
+            );
+        }
     }
 
     #[test]

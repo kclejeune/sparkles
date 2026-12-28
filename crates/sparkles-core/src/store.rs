@@ -5301,6 +5301,15 @@ impl Store {
                 gen_.share_blocks_with(g);
             }
         }
+        // Only the live main generation. Opening retained snapshots or
+        // linked branches should not repeat this speculative I/O.
+        #[cfg(unix)]
+        if ctx.is_none()
+            && crate::index::io_hints()
+            && let Some(num) = gen_.vocab.numeric()
+        {
+            num.prefetch_open(opts.cache_bytes);
+        }
         let results = Store::result_cache_for(&opts);
         let mut next_bnode = gen_.meta.next_bnode;
         // a branch numbers its blank nodes in its own range
