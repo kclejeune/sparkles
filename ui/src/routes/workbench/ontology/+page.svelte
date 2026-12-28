@@ -120,7 +120,12 @@
   import WorkbenchStatusBanners from '$components/WorkbenchStatusBanners.svelte';
   import { validateRenameIri } from '$lib/workbench';
   import OntoFrame from '$components/OntoFrame.svelte';
+  import OntoFrameHeader from '$components/OntoFrameHeader.svelte';
   import OntoHeader from '$components/OntoHeader.svelte';
+  import { Button } from '$components/ui/button';
+  import * as DropdownMenu from '$components/ui/dropdown-menu';
+  import * as Sheet from '$components/ui/sheet';
+  import * as Tabs from '$components/ui/tabs';
   import OntoPreview from '$components/OntoPreview.svelte';
   import OntoTree from '$components/OntoTree.svelte';
   import EditorHistory from '$components/EditorHistory.svelte';
@@ -145,21 +150,34 @@
   import TreeCrumbs from '$components/TreeCrumbs.svelte';
 
   import { routes, type OntologyTab } from '$lib/routes';
-  import { tabListKeyMove } from '$lib/tabstrip';
-
-  const TAB_LABEL: [Tab, string][] = [
-    ['tree', 'Tree'],
-    ['dlquery', 'DL Query'],
-    ['header', 'Header'],
-    ['history', 'History'],
-    ['discussions', 'Discussions'],
-    ['bulk', 'Bulk edits'],
-    ['patterns', 'Patterns'],
-    ['imports', 'Imports'],
-    ['review', 'Review'],
-  ];
 
   type Tab = OntologyTab | 'review';
+
+  const PRIMARY_TABS: [Tab, string][] = [
+    ['tree', 'Entities'],
+    ['axioms', 'Axioms'],
+    ['review', 'Review'],
+    ['discussions', 'Discussions'],
+  ];
+
+  const TOOL_TABS: [Tab, string][] = [
+    ['imports', 'Imports'],
+    ['patterns', 'Patterns'],
+    ['bulk', 'Bulk edits'],
+    ['dlquery', 'DL query'],
+  ];
+
+  const EXTRA_TOOL_TABS: [Tab, string][] = [['history', 'History']];
+
+  const ALL_TOOL_TABS: [Tab, string][] = [...TOOL_TABS, ...EXTRA_TOOL_TABS];
+
+  const KNOWN_TABS = new Set<string>([
+    ...PRIMARY_TABS.map(([id]) => id),
+    ...ALL_TOOL_TABS.map(([id]) => id),
+    'header',
+  ]);
+
+  let mobileSheetOpen = $state(false);
 
   // --- the URL's state ---------------------------------------------------------------
   const q = $derived(page.url.searchParams);
@@ -174,10 +192,15 @@
   // `imports=0` excludes the imported axioms from every view (spec U12, import resolution)
   const withImports = $derived(q.get('imports') !== '0');
   const sel: Selection = $derived({ graph, imports: withImports });
-  // the page's one tab row: the tree, DL Query, the header and the history (ROADMAP item 633)
+  // the page's primary views (`Entities`, `Axioms`, `Review`, `Discussions`) plus `Tools`
   const tab = $derived<Tab>(
-    TAB_LABEL.some(([id]) => id === q.get('tab')) ? (q.get('tab') as Tab) : 'tree',
+    ((raw) => {
+      if (raw === 'header') return 'axioms';
+      return raw && KNOWN_TABS.has(raw) ? (raw as Tab) : 'tree';
+    })(q.get('tab')),
   );
+  const activeToolLabel = $derived(ALL_TOOL_TABS.find(([id]) => id === tab)?.[1] ?? null);
+  const primaryTabValue = $derived(PRIMARY_TABS.some(([id]) => id === tab) ? tab : '');
   /** The tree's entity kind, a control at the top of the tree rather than a second tab row. */
   const kind = $derived<EntityKind>(
     (TREE_KINDS as string[]).includes(q.get('kind') ?? '')
@@ -425,7 +448,7 @@
   const fullLoading = $derived(headKey != null && fullLoadingScope === scopeKey());
   const fullFailed = $derived(fullError && fullError.key === headKey ? fullError.error : null);
   $effect(() => {
-    if (tab !== 'header' || !headKey) return;
+    if (tab !== 'axioms' || !headKey) return;
     // a read of this scope in flight, its head's next read included, records its own outcome
     if (fullShown || fullLoadingScope === scopeKey() || fullError?.key === headKey) return;
     untrack(() => void loadFull());
@@ -972,7 +995,7 @@
   let needKey = '';
   $effect(() => {
     const need =
-      !!selected || tab === 'header' || tab === 'dlquery' || tab === 'bulk' || createOpen;
+      !!selected || tab === 'axioms' || tab === 'dlquery' || tab === 'bulk' || createOpen;
     const key = `${selected ?? ''}\u0000${tab}\u0000${createOpen}`;
     const missing = PICKER_KINDS.some((k) => !listed.has(k));
     const failed = listFailed;
@@ -1802,7 +1825,6 @@
   // the command palette (ROADMAP item 631): `/` filters the tree, and this page's commands
   let filterInput: HTMLInputElement | undefined = $state();
   let assertedTreeRef: ReturnType<typeof OntoTree> | undefined = $state();
-  let tabStripRef: HTMLDivElement | undefined = $state();
   usePageSearch(() => {
     if (!filterInput) return false;
     filterInput.focus();
@@ -1816,15 +1838,6 @@
     } catch (e) {
       toasts.error('Could not copy IRI', e);
     }
-  }
-  function onTabKeyDown(e: KeyboardEvent, index: number) {
-    const next = tabListKeyMove(TAB_LABEL.length, index, e.key);
-    if (next == null) return;
-    e.preventDefault();
-    const [nextTab] = TAB_LABEL[next];
-    void nav({ tab: nextTab === 'tree' ? null : nextTab });
-    const buttons = tabStripRef?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-    buttons?.[next]?.focus();
   }
   function onFilterKeyDown(e: KeyboardEvent) {
     if (e.key === 'Escape' && filter) {
@@ -1990,16 +2003,136 @@
         {/if}
       </p>
     </div>
-    <WorkbenchSessionActions
-      {name}
-      {branch}
-      {currentBranch}
-      {canWrite}
-      readonly={readonly || access.restricted}
-      {session}
-      onretryFollow={() => followRun++}
-      onstartSession={startSession}
-    />
+    <div class="tw:hidden tw:md:flex tw:items-center">
+      <WorkbenchSessionActions
+        {name}
+        {branch}
+        {currentBranch}
+        {canWrite}
+        readonly={readonly || access.restricted}
+        {session}
+        onretryFollow={() => followRun++}
+        onstartSession={startSession}
+      />
+    </div>
+    {#if name}
+      <div class="tw:flex tw:items-center tw:md:hidden">
+        <Sheet.Root bind:open={mobileSheetOpen}>
+          <Sheet.Trigger>
+            {#snippet child({ props })}
+              <Button
+                {...props}
+                variant="secondary"
+                size="sm"
+                data-testid="onto-mobile-sheet-trigger"
+              >
+                <Icon name="sliders" size={14} />
+                Author &amp; tools
+              </Button>
+            {/snippet}
+          </Sheet.Trigger>
+          <Sheet.Content side="bottom" data-testid="onto-mobile-sheet">
+            <Sheet.Header>
+              <Sheet.Title>Authoring &amp; tools</Sheet.Title>
+              <Sheet.Description>
+                {headerTitle}{branch ? ` · ${branch}` : ''}
+              </Sheet.Description>
+            </Sheet.Header>
+            <div class="tw:flex tw:flex-col tw:gap-sp-3 tw:overflow-y-auto tw:px-sp-4 tw:py-sp-3">
+              <div class="tw:flex tw:flex-wrap tw:items-center tw:gap-sp-2">
+                {#if !readonly && kindTab}
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onclick={() => {
+                      mobileSheetOpen = false;
+                      openCreate(kindTab, createParentFor(kindTab));
+                    }}
+                  >
+                    <Icon name="plus" size={13} />
+                    New {KIND_SINGULAR[kindTab]}
+                  </Button>
+                {/if}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onclick={() => {
+                    mobileSheetOpen = false;
+                    policyDraft = { ...policy };
+                    policyOpen = true;
+                  }}
+                >
+                  <Icon name="key" size={13} />
+                  IRI policy
+                </Button>
+                <WorkbenchSessionActions
+                  {name}
+                  {branch}
+                  {currentBranch}
+                  {canWrite}
+                  readonly={readonly || access.restricted}
+                  {session}
+                  onretryFollow={() => followRun++}
+                  onstartSession={() => {
+                    mobileSheetOpen = false;
+                    void startSession();
+                  }}
+                />
+              </div>
+              <WorkbenchContextBar
+                {graph}
+                {graphs}
+                {branch}
+                branches={branchList}
+                {prefixes}
+                ongraph={(g) => nav({ graph: g, iri: null })}
+                onbranch={(b) => nav({ branch: b })}
+              >
+                {#snippet afterGraph()}
+                  <label
+                    class="form-row check"
+                    title="Include or exclude the axioms of the imported graphs"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={withImports}
+                      onchange={(e) => nav({ imports: e.currentTarget.checked ? null : '0' })}
+                    />
+                    Imported axioms
+                  </label>
+                  <label class="form-row check"
+                    ><input
+                      type="checkbox"
+                      checked={searchInferences}
+                      onchange={(e) => nav({ inferences: e.currentTarget.checked ? 'true' : null })}
+                    />Search inferences</label
+                  >
+                {/snippet}
+              </WorkbenchContextBar>
+              <div
+                class="tw:flex tw:flex-col tw:gap-sp-1-5 tw:border-t tw:border-border tw:pt-sp-2-5"
+              >
+                <span class="tw:text-xs tw:font-semibold tw:text-muted-foreground">Tools</span>
+                <div class="tw:flex tw:flex-wrap tw:gap-sp-1-5">
+                  {#each ALL_TOOL_TABS as [t, l] (t)}
+                    <Button
+                      variant={tab === t ? 'secondary' : 'ghost'}
+                      size="sm"
+                      onclick={() => {
+                        mobileSheetOpen = false;
+                        void nav({ tab: t });
+                      }}
+                    >
+                      {l}
+                    </Button>
+                  {/each}
+                </div>
+              </div>
+            </div>
+          </Sheet.Content>
+        </Sheet.Root>
+      </div>
+    {/if}
   </header>
   {#if name}
     <WorkbenchSideErrors
@@ -2008,35 +2141,41 @@
       {branch}
       onretry={() => void loadSide()}
     />
-    <WorkbenchContextBar
-      {graph}
-      {graphs}
-      {branch}
-      branches={branchList}
-      {prefixes}
-      ongraph={(g) => nav({ graph: g, iri: null })}
-      onbranch={(b) => nav({ branch: b })}
-    >
-      {#snippet afterGraph()}
-        <label class="form-row check" title="Include or exclude the axioms of the imported graphs">
-          <input
-            type="checkbox"
-            checked={withImports}
-            onchange={(e) => nav({ imports: e.currentTarget.checked ? null : '0' })}
-          />
-          Imported axioms
-        </label>
-        <label class="form-row check"
-          ><input
-            type="checkbox"
-            checked={searchInferences}
-            onchange={(e) => nav({ inferences: e.currentTarget.checked ? 'true' : null })}
-          />Search inferences</label
-        >
-        {#if searchStatus}<small role="status">{searchStatus}</small>{/if}
-        {#if searchAt}<small>Searching {searchAt}. Editor frames show the branch head.</small>{/if}
-      {/snippet}
-    </WorkbenchContextBar>
+    <div class="tw:hidden tw:md:block">
+      <WorkbenchContextBar
+        {graph}
+        {graphs}
+        {branch}
+        branches={branchList}
+        {prefixes}
+        ongraph={(g) => nav({ graph: g, iri: null })}
+        onbranch={(b) => nav({ branch: b })}
+      >
+        {#snippet afterGraph()}
+          <label
+            class="form-row check"
+            title="Include or exclude the axioms of the imported graphs"
+          >
+            <input
+              type="checkbox"
+              checked={withImports}
+              onchange={(e) => nav({ imports: e.currentTarget.checked ? null : '0' })}
+            />
+            Imported axioms
+          </label>
+          <label class="form-row check"
+            ><input
+              type="checkbox"
+              checked={searchInferences}
+              onchange={(e) => nav({ inferences: e.currentTarget.checked ? 'true' : null })}
+            />Search inferences</label
+          >
+          {#if searchStatus}<small role="status">{searchStatus}</small>{/if}
+          {#if searchAt}<small>Searching {searchAt}. Editor frames show the branch head.</small
+            >{/if}
+        {/snippet}
+      </WorkbenchContextBar>
+    </div>
   {/if}
 
   <WorkbenchStatusBanners
@@ -2052,17 +2191,58 @@
     loadErrorTitle="The ontology could not be read."
   />
   {#if name && (summary || (tab === 'tree' && !loadError))}
-    <div class="tabs onto-tabs" role="tablist" aria-label="Ontology views" bind:this={tabStripRef}>
-      {#each TAB_LABEL as [t, l], idx (t)}
-        <button
-          class="tab"
-          role="tab"
-          aria-selected={tab === t}
-          tabindex={tab === t ? 0 : -1}
-          onclick={() => nav({ tab: t === 'tree' ? null : t })}
-          onkeydown={(e) => onTabKeyDown(e, idx)}>{l}</button
+    <div
+      class="onto-tabs tw:flex tw:min-w-0 tw:items-center tw:justify-between tw:gap-sp-2 tw:border-b tw:border-border"
+    >
+      <Tabs.Root
+        value={primaryTabValue}
+        onValueChange={(v) => {
+          if (v) void nav({ tab: v === 'tree' ? null : v });
+        }}
+        class="tw:min-w-0 tw:flex-1 tw:gap-0"
+      >
+        <Tabs.List
+          variant="underline"
+          aria-label="Ontology views"
+          class="tw:w-full tw:border-b-0"
+          data-testid="onto-primary-tabs"
         >
-      {/each}
+          {#each PRIMARY_TABS as [t, l] (t)}
+            <Tabs.Trigger value={t}>{l}</Tabs.Trigger>
+          {/each}
+        </Tabs.List>
+      </Tabs.Root>
+
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger>
+          {#snippet child({ props })}
+            <Button
+              {...props}
+              variant={activeToolLabel ? 'secondary' : 'ghost'}
+              size="sm"
+              class="tw:shrink-0"
+              data-testid="onto-tools-trigger"
+            >
+              <Icon name="sliders" size={13} />
+              {activeToolLabel ? `Tools · ${activeToolLabel}` : 'Tools'}
+              <Icon name="chevronDown" size={12} />
+            </Button>
+          {/snippet}
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Content align="end" data-testid="onto-tools-menu">
+          {#each TOOL_TABS as [t, l] (t)}
+            <DropdownMenu.Item onSelect={() => void nav({ tab: t })}>
+              {l}
+            </DropdownMenu.Item>
+          {/each}
+          <DropdownMenu.Separator />
+          {#each EXTRA_TOOL_TABS as [t, l] (t)}
+            <DropdownMenu.Item onSelect={() => void nav({ tab: t })}>
+              {l}
+            </DropdownMenu.Item>
+          {/each}
+        </DropdownMenu.Content>
+      </DropdownMenu.Root>
     </div>
     {#if tab === 'review' && summary}
       {#key JSON.stringify([scopeKey(), selected])}
@@ -2092,9 +2272,9 @@
           }}
         />
       {/key}
-    {:else if tab === 'header' && summary}
-      <section class="panel" aria-label="Ontology header">
-        <div class="panel-head"><h2>Ontology header</h2></div>
+    {:else if tab === 'axioms' && summary}
+      <section class="panel" aria-label="Ontology axioms and header">
+        <div class="panel-head"><h2>Ontology axioms &amp; header</h2></div>
         <div class="panel-body">
           <OntoHeader
             {target}
@@ -2659,51 +2839,30 @@
               {/if}
             </div>
           {:else}
-            <div class="panel-head entity-head">
-              <div class="who">
-                <h2>{nameOf(selected)}</h2>
-                <span class="iri-row">
-                  <span class="mono faint iri">{selected}</span>
-                  <button
-                    type="button"
-                    class="btn ghost icon sm"
-                    aria-label="Copy IRI"
-                    title="Copy entity IRI"
-                    onclick={() => void copySelectedIri()}><Icon name="copy" size={12} /></button
-                  >
-                </span>
-                <span class="kinds">
-                  {#each frameKinds as k (k)}<span class="badge">{KIND_SINGULAR[k]}</span>{/each}
-                </span>
-              </div>
-              <span class="spacer"></span>
-              <a
-                class="btn sm ghost"
-                href={routes.browse(name, { iri: selected, graph, branch })}
-                title="Open this entity's page in Browse"
-                ><Icon name="book" size={13} /> Open page</a
-              >
-              {#if room}
-                <PresenceBadges
-                  editors={room.presence.editors}
-                  selfSessionId={coeditSelfSessions}
-                />
-                {#if room.presence.status}
-                  <span class="faint small" role="status" data-coedit-status
-                    >{room.presence.status}</span
-                  >
+            <OntoFrameHeader
+              iri={selected}
+              label={nameOf(selected)}
+              {prefixes}
+              kinds={frameKinds}
+              readonly={readonly || !frameKinds.length}
+              browseHref={routes.browse(name, { iri: selected, graph, branch })}
+              coeditStatus={room?.presence.status ?? null}
+              onrename={openRename}
+              ondelete={remove}
+              oncopy={() => void copySelectedIri()}
+            >
+              {#snippet presence()}
+                {#if room}
+                  <PresenceBadges
+                    editors={room.presence.editors}
+                    selfSessionId={coeditSelfSessions}
+                  />
                 {/if}
-              {/if}
-              <WatchButton dataset={name} branch={branch ?? MAIN} {graph} entity={selected!} />
-              {#if !readonly && frameKinds.length}
-                <button class="btn sm" onclick={() => openRename(selected!)}
-                  ><Icon name="pencil" size={13} /> Rename</button
-                >
-                <button class="btn sm danger" onclick={() => remove(selected!)}
-                  ><Icon name="trash" size={13} /> Delete</button
-                >
-              {/if}
-            </div>
+              {/snippet}
+              {#snippet extraActions()}
+                <WatchButton dataset={name} branch={branch ?? MAIN} {graph} entity={selected!} />
+              {/snippet}
+            </OntoFrameHeader>
             <div class="view-bar">
               <div class="segmented" role="group" aria-label="Entity views">
                 <button aria-pressed={view === 'frame'} onclick={() => nav({ view: null })}
@@ -3459,30 +3618,7 @@
     padding: 0 6px 10px;
   }
   .pad {
-    padding: 10px 14px;
-  }
-  .entity-head .who {
-    display: grid;
-    gap: 2px;
-    min-width: 0;
-  }
-  .entity-head h2 {
-    font-size: var(--fs-lg);
-  }
-  .entity-head .iri-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-  }
-  .entity-head .iri {
-    font-size: var(--fs-xs);
-    overflow-wrap: anywhere;
-  }
-  .kinds {
-    display: flex;
-    gap: 4px;
-    flex-wrap: wrap;
+    padding: var(--sp-2-5) var(--sp-3);
   }
   .view-bar {
     display: flex;

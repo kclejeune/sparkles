@@ -24,6 +24,7 @@ export type Editor = 'ontology' | 'thesaurus' | 'shapes';
  */
 export const ONTOLOGY_TABS = [
   'tree',
+  'axioms',
   'dlquery',
   'header',
   'history',

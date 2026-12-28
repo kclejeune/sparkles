@@ -47,6 +47,7 @@
   import AnnotationRows from './AnnotationRows.svelte';
   import Icon from './Icon.svelte';
   import ManchesterEditor from './ManchesterEditor.svelte';
+  import OntoFrameHeader from './OntoFrameHeader.svelte';
   import { onDestroy, untrack } from 'svelte';
 
   let {
@@ -67,6 +68,13 @@
     onedit,
     onopen,
     ondraftchange,
+    showHeader = false,
+    kinds,
+    browseHref,
+    coeditStatus = null,
+    onrename,
+    ondelete,
+    oncopy,
   }: {
     kind: EntityKind;
     /** Whether the current frame read found that the entity is gone (404). */
@@ -102,6 +110,14 @@
     onopen: (iri: string) => void;
     /** Notify parent when local unsaved draft state changes (for co-editing presence). */
     ondraftchange?: (drafting: boolean) => void;
+    /** Render the P1-6 entity header inside the frame when used standalone. */
+    showHeader?: boolean;
+    kinds?: readonly EntityKind[];
+    browseHref?: string;
+    coeditStatus?: string | null;
+    onrename?: (iri: string) => void;
+    ondelete?: (iri: string) => void;
+    oncopy?: (iri: string) => void;
   } = $props();
 
   let acceptedSource = $state(untrack(() => source));
@@ -604,6 +620,20 @@
 </script>
 
 <div class="frame" data-iri={iri}>
+  {#if showHeader || onrename || ondelete}
+    <OntoFrameHeader
+      {iri}
+      {label}
+      {prefixes}
+      kinds={kinds ?? [acceptedKind]}
+      readonly={parentReadonly}
+      {browseHref}
+      {coeditStatus}
+      {onrename}
+      {ondelete}
+      {oncopy}
+    />
+  {/if}
   {#if remoteConflict}
     <div class="conflict-box" role="alert" data-coedit-conflict>
       <p>
