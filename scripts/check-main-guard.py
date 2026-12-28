@@ -51,7 +51,9 @@ def is_python(path):
 
 def tracked():
     listed = subprocess.run(
-        ["git", "ls-files", "-z", "--", ":(exclude)vendor/", ":(exclude)crates/sparkles-py/tests/rdflib_upstream/"],
+        ["git", "ls-files", "-z", "--", ":(exclude)vendor/",
+         ":(exclude)crates/sparkles-py/tests/rdflib_upstream/test/",
+         ":(exclude)crates/sparkles-py/tests/rdflib_upstream/examples/"],
         cwd=ROOT, capture_output=True, check=True,
     ).stdout
     paths = (os.path.join(ROOT, os.fsdecode(p)) for p in listed.split(b"\0") if p)

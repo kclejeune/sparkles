@@ -33,8 +33,10 @@ class MainGuard(unittest.TestCase):
             (root / "scripts").mkdir()
             checker = shutil.copy(CHECK, root / "scripts")
             tests = root / "crates/sparkles-py/tests"
-            owned = tests / "rdflib_upstream_test.py"
-            for path in (root / "vendor/sample.py", tests / "rdflib_upstream/test/sample.py", owned):
+            upstream = tests / "rdflib_upstream"
+            owned = (upstream / "sparkles_plugin.py", upstream / "exclusions.py", tests / "rdflib_upstream_test.py")
+            vendored = (root / "vendor/sample.py", upstream / "test/sample.py", upstream / "examples/sample.py")
+            for path in (*vendored, *owned):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('if __name__ == "__main__": main()\nlater = 1\n')
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -42,7 +44,7 @@ class MainGuard(unittest.TestCase):
             r = subprocess.run([sys.executable, checker], cwd=root, capture_output=True, text=True)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             reported = [line.partition(":")[0] for line in r.stdout.splitlines()]
-            self.assertEqual(reported, [str(owned.relative_to(root))])
+            self.assertCountEqual(reported, [str(path.relative_to(root)) for path in owned])
 
     def test_a_statement_below_the_block_is_reported(self):
         for guard in ('if __name__ == "__main__":\n    main()\n', "if '__main__'==__name__:main()\n"):
