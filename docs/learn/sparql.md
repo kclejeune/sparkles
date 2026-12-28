@@ -21,9 +21,9 @@ flowchart TD
     pat -->|"μ3"| match3["?service → billing-api<br/>?dep → ledger-db"]
 ```
 
-Because SPARQL uses **homomorphisms** instead of graph isomorphisms, two distinct variables in one pattern can bind to the exact same RDF node if the graph contains a self-loop or converging edges. Queries that require distinct endpoints state that explicitly with a filter such as `FILTER(?a != ?b)`.
+Because SPARQL uses **homomorphisms** instead of graph isomorphisms, two distinct variables in one pattern can bind to the same RDF node if the graph contains a self-loop or converging edges. Queries that require distinct endpoints state that explicitly with a filter such as `FILTER(?a != ?b)`.
 
-## Joins through shared variables
+## Shared-variable joins
 
 Repeating the same variable name across multiple triple patterns requires `μ` to assign that variable one identical RDF term everywhere it appears. Shared variables therefore express relational **inner equijoins** with no explicit `JOIN ... ON` clause:
 
@@ -64,7 +64,7 @@ SPARQL filters evaluate under **three-valued logic**: every filter expression pr
 
 Three-valued logic prevents a single unexpected literal in an open, schema-free graph from aborting an entire query:
 
-- **Filter retention:** a `FILTER` keeps a solution only when its expression evaluates to **true**. Both **false** and **error** discard the solution silently.
+- **Filter retention:** a `FILTER` keeps a solution only when its expression evaluates to **true**. Both **false** and **error** discard the solution without raising an error.
 - **Negation of errors:** logical negation preserves errors (`!error = error`). Consequently, `FILTER(?slo < 99.95)` and `FILTER(!(?slo < 99.95))` both discard any service whose `?slo` is unbound or typed as a string.
 - **Explicit bound checks:** use `BOUND(?var)` inside a filter whenever missing values must pass through an alternative branch.
 
@@ -74,7 +74,7 @@ Three-valued logic prevents a single unexpected literal in an open, schema-free 
 
 ## Optional patterns, negation, and alternatives
 
-Plain triple patterns behave as inner joins: querying `?service ops:runbook ?runbook` drops `ops:refund-worker` immediately because no runbook triple exists for it. Four algebraic operators handle incomplete graphs, exclusions, branching schemas, and computed values.
+Plain triple patterns behave as inner joins: querying `?service ops:runbook ?runbook` drops `ops:refund-worker` immediately because no runbook triple exists for it. SPARQL provides dedicated operators for incomplete graphs, exclusions, branching patterns, and computed values.
 
 ### Left outer joins with `OPTIONAL`
 
@@ -97,10 +97,10 @@ ORDER BY ?name
 
 ### Negation with `MINUS` and `FILTER NOT EXISTS`
 
-SPARQL offers two negation forms whose semantics diverge on subtle cases:
+SPARQL provides two negation operators with different variable-scoping rules:
 
 - **Set-difference negation (`MINUS`):** evaluates the left and right patterns independently, then removes any left-hand solution that is compatible with a right-hand solution **and shares at least one bound variable** with it. If the two patterns share no variables in common, `MINUS` removes nothing.
-- **Correlated negation (`FILTER NOT EXISTS`):** substitutes each left-hand solution into the inner pattern and keeps the row only when no match exists in the graph. It handles outer-variable correlation and disjoint-variable checks cleanly.
+- **Correlated negation (`FILTER NOT EXISTS`):** substitutes each left-hand solution into the inner pattern and keeps the row only when no match exists in the graph. It handles outer-variable correlation and disjoint variables.
 
 The following query lists non-platform services with missing runbooks using both forms:
 
@@ -136,7 +136,7 @@ SELECT ?store ?kind WHERE {
 ORDER BY ?kind
 ```
 
-## Property paths and variable-depth traversal
+## Property paths
 
 Fixed-hop triple patterns break whenever a service topology grows deeper. Writing `?s ops:dependsOn ?m . ?m ops:dependsOn ?db` misses both one-hop and three-hop dependencies.
 
@@ -249,13 +249,13 @@ ORDER BY DESC(?depCount)
 LIMIT 10
 ```
 
-## The four query forms
+## Query forms
 
-SPARQL defines four query forms tailored to different consumers:
+Each SPARQL query form returns a different result shape:
 
 - **`SELECT`:** projects chosen variables and computed expressions into a tabular result set (serialized as JSON, XML, CSV, or TSV).
 - **`ASK`:** returns a single boolean (`true` or `false`) testing whether at least one solution matches, stopping as soon as the first witness is found.
-- **`CONSTRUCT`:** instantiates an RDF triple template once per solution mapping and returns the resulting **RDF graph** (a set of deduplicated triples). Because `CONSTRUCT` outputs valid RDF, queries compose cleanly into multi-stage data pipelines.
+- **`CONSTRUCT`:** instantiates an RDF triple template once per solution mapping and returns the resulting **RDF graph** (a set of deduplicated triples). Because `CONSTRUCT` outputs valid RDF, queries compose into multi-stage data pipelines.
 - **`DESCRIBE`:** returns an RDF graph describing one or more named or bound resources. The W3C standard deliberately leaves the exact subgraph boundary to the server, most commonly a **Concise Bounded Description** (all outgoing triples of the resource, recursively expanding blank nodes).
 
 The following `CONSTRUCT` query derives a compact summary graph classifying which store kinds each service reaches:
@@ -272,7 +272,7 @@ WHERE {
 }
 ```
 
-## Query planning and practical idioms
+## Query planning and idioms
 
 Writing clear SPARQL relies on knowing which structural choices a cost-based query planner handles automatically and which patterns inherently multiply work.
 
@@ -301,16 +301,16 @@ SELECT ?s ?p ?o {
 }
 ```
 
-Three syntactic features make this pattern valid and concise for retrieving outgoing triples of matching subjects, while its physical plan depends on how an engine schedules property paths against triple patterns:
+This pattern combines variable predicates, shared-subject punctuation, and optional `WHERE` syntax, while its physical plan depends on how an engine schedules property paths against triple patterns:
 
 - **Variable predicate (`?p`):** matches every outgoing predicate of `?s` without listing property IRIs individually.
 - **Shared-subject semicolon (`;`):** joins both patterns on `?s` without repeating the subject variable.
 - **Optional `WHERE`:** SPARQL grammar allows omitting the `WHERE` keyword immediately before the outer `{ ... }` block.
 - **Path scheduling and wide scans:** planners that reorder property paths ahead of wide triple patterns evaluate the selective path first and probe outgoing triples by subject. When an engine plans triple-pattern leaves before attaching property paths (as Sparkles does in a single basic graph pattern), an unrestricted `?s ?p ?o` leaf can drive a full scan. Isolating the selective path in a `SELECT DISTINCT` subquery or adding another selective triple pattern can make an index join attractive; check the resulting plan with `EXPLAIN`.
 
-### Automatic query optimization
+### Planner optimizations
 
-Modern SPARQL engines apply five classes of eligible optimization without manual query hints:
+Cost-based SPARQL planners apply several optimizations without manual hints:
 
 - **Join reordering:** statistics on predicate cardinality and distinct values let the planner evaluate selective triple patterns first regardless of written order.
 - **Filter pushdown, range scans, and ID masks:** eligible `FILTER` conditions push down toward base scans. Numeric range pushdown turns bounds on a scan's leading sorted column into index range scans, anchored string prefixes narrow vocabulary lookups, and numeric or calendar (`xsd:date` and `xsd:dateTime`) comparisons can evaluate via encoded ID masks and column filters without decoding every term.
@@ -320,16 +320,16 @@ Modern SPARQL engines apply five classes of eligible optimization without manual
 
 ### Optimizer limits
 
-Four query shapes create structural work that a planner cannot eliminate by reordering alone:
+Some query shapes create structural work that join reordering cannot eliminate:
 
 - **Disconnected Cartesian products:** two graph patterns sharing no variable multiply their row counts (`|A| × |B|`), most often triggered accidentally by a misspelled variable name.
 - **Leading-wildcard regular expressions:** expressions such as `REGEX(?label, ".*vault")` defeat sorted vocabulary prefix scans and force inspecting every candidate literal.
 - **Deep `OPTIONAL` chains:** stacking many optional patterns over multi-valued predicates multiplies intermediate rows and restricts reordering because left-outer joins are non-associative.
 - **Fully open transitive closures:** unbounded paths such as `?x :p* ?y` with both endpoints free can enumerate quadratic reachability pairs across dense connected components.
 
-### Query hygiene
+### Query design practices
 
-Five habits keep queries readable and predictable across engines:
+Consistent query structure keeps execution predictable across engines:
 
 - **Anchor with constants or classes:** supply concrete IRIs, literals, or `rdf:type` constraints so the planner starts from tight cardinality estimates.
 - **Bind at least one path endpoint:** constrain either the subject or object of `+` and `*` paths whenever the question targets a specific subtree or neighborhood.
@@ -337,7 +337,7 @@ Five habits keep queries readable and predictable across engines:
 - **Use `VALUES` for finite lists:** replace long equality disjunctions inside `FILTER` with an inline values table when exact term matching fits the query. Inline values join on RDF term identity and preserve duplicate rows, whereas `=` compares numerically equal literals even across distinct lexical forms or datatypes.
 - **Inspect planned and observed execution:** read `EXPLAIN` output before rewriting syntax by intuition to check join order, index selection, and planner estimates. Sparkles `EXPLAIN` returns estimated cardinalities without running the query; observing actual row counts requires executing the query or reading progress reporting.
 
-## Atomic mutations with SPARQL Update
+## SPARQL Update
 
 Reading a graph and writing back changes in two separate steps creates race conditions and half-migrated states. **SPARQL Update** expresses graph mutations declaratively on the server. The W3C specification mandates atomicity for individual operations such as `DELETE ... INSERT ... WHERE` and leaves request-wide atomicity and isolation to each engine; transactional stores such as Sparkles execute an entire update request atomically under snapshot isolation.
 
@@ -357,7 +357,7 @@ WHERE  { ops:billing-api ops:dependsOn ops:ledger-db }
 
 Deleting an asserted triple removes only that edge; any `rdf:reifies` provenance reifiers attached to its triple term stay in the graph as historical audit evidence unless deleted explicitly.
 
-Combining these operators across `ops-catalog.trig` answers the full operational picture: property paths trace multi-hop exposure to `ops:ledger-db`, optional patterns expose the missing runbook on `ops:refund-worker`, named-graph clauses reach into `ops:telemetry-feed`, annotation patterns read architecture reviews, and atomic updates rewrite live edges safely.
+Together, these operators cover the full operational workflow on `ops-catalog.trig`: property paths trace multi-hop exposure to `ops:ledger-db`, optional patterns expose the missing runbook on `ops:refund-worker`, named-graph clauses reach into `ops:telemetry-feed`, annotation patterns read architecture reviews, and atomic updates rewrite live edges safely.
 
 ## In Sparkles
 

@@ -48,7 +48,7 @@ GET  /$/ontology/{ds}/diff
 PUT  /$/gate/{ds}/{name}
 ```
 
-From the axioms above, classification infers `Myocarditis` as a subclass of `CardiacDisorder` with zero manual parent edges. For release artifacts, chain ROBOT-compatible operations in memory without temporary files:
+From the axioms above, classification infers `Myocarditis` as a subclass of `CardiacDisorder` without manual parent edges. For release artifacts, chain ROBOT-compatible operations in memory without temporary files:
 
 ```sh
 sparkles ontology reason --server http://localhost:3030 --dataset bio-demo \

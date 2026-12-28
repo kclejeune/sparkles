@@ -6,16 +6,16 @@ description: Learn RDF 1.2 statement metadata from first principles, covering ed
 
 Plain triples record what a graph asserts right now, with no place to say who stated a fact, which document backed it, or when it held in the world. Unlike relational audit tables or property-graph edge maps that separate metadata from the core model, RDF 1.2 embeds provenance directly inside the graph. By the end of this chapter, the `ops:billing-api` dependency from [Chapter 1](rdf-graphs.md)'s operations catalog (`ops-catalog.trig`) carries an auditable architecture review, and service ownership changes retain full bitemporal history without breaking live queries.
 
-## The edge-metadata problem
+## Per-edge metadata limits
 
-A binary relation `(subject, predicate, object)` has three slots and no fourth slot for edge attributes. Two intuitive workarounds break down quickly:
+A binary relation `(subject, predicate, object)` has three slots and no fourth slot for edge attributes. Workarounds in plain RDF break down under multiple feeds:
 
 - **Attaching metadata to the subject:** adding `ops:billing-api ops:verifiedOn "2026-09-15"^^xsd:date` fails as soon as `ops:billing-api` has two outgoing dependencies verified on different dates. There is no link connecting the date to the specific edge `ops:dependsOn ops:ledger-db`.
 - **One named graph per triple:** wrapping every individual edge in its own singleton named graph works in theory, yet named graphs are already needed to partition ingestion feeds, security boundaries, and bulk replacements. Minting millions of one-triple graphs fragments graph management and mixes feed provenance with per-claim audit metadata.
 
-An RDF graph therefore needs a first-class mechanism for making **statements about statements** inside a graph.
+RDF needs a direct representation for **statements about statements** inside a graph.
 
-## Classic RDF reification and its limits
+## Classic RDF reification
 
 RDF 1.0 introduced **standard reification**, which represents a statement as an intermediate resource of type `rdf:Statement` with three structural edges pointing to its subject, predicate, and object. Recording that an architecture review (`ops:review-42`) verified the billing API's dependency on the ledger database from a design document (using `prov:wasDerivedFrom` from W3C PROV-O) takes seven triples:
 
@@ -35,7 +35,7 @@ ops:review-42 a rdf:Statement ;
     ops:verifiedOn "2026-09-15"^^xsd:date .
 ```
 
-Classic reification solves the addressing problem at a high structural cost:
+Classic reification carries structural and query costs:
 
 - **Four-triple structural overhead:** reifying one statement requires four structural triples (`rdf:type`, `rdf:subject`, `rdf:predicate`, and `rdf:object`) on top of the asserted base triple (five triples total when asserted, or four for the reification quad alone) before attaching a single provenance attribute.
 - **No structural integrity:** standard RDF imposes no constraint guaranteeing that an `rdf:Statement` node has exactly one subject, one predicate, and one object. Malformed graphs can omit a component or attach two conflicting `rdf:object` edges to one statement node.
@@ -43,7 +43,7 @@ Classic reification solves the addressing problem at a high structural cost:
 
 ## RDF 1.2 triple terms and reifiers
 
-[W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/) resolves classic reification's bloat and fragility by introducing two complementary primitives: **triple terms** and **reifiers**.
+[W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/) replaces classic reification with **triple terms** and **reifiers**.
 
 ### Triple terms
 
@@ -73,13 +73,13 @@ ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>> ;
     ops:verifiedOn "2026-09-15"^^xsd:date .
 ```
 
-Separating the **reifier** from the **triple term** prevents metadata conflation. Suppose a second audit (`ops:review-57`) verifies the exact same dependency edge a month later from a different ticket. If metadata were attached directly to the triple term itself, both sources and both verification dates would pool on one node, making it impossible to tell which ticket corresponded to which date. With distinct reifiers pointing to the same triple term, `ops:review-42` and `ops:review-57` preserve two independent provenance records cleanly.
+Separating the **reifier** from the **triple term** prevents metadata conflation. Suppose a second audit (`ops:review-57`) verifies the same dependency edge a month later from a different ticket. If metadata were attached directly to the triple term itself, both sources and both verification dates would pool on one node, making it impossible to tell which ticket corresponded to which date. With distinct reifiers pointing to the same triple term, `ops:review-42` and `ops:review-57` keep the two provenance records separate.
 
 ### Asserted vs. unasserted claims
 
 Writing a `rdf:reifies` triple does **not** assert the embedded triple as true in the graph. The asserted edge `ops:billing-api ops:dependsOn ops:ledger-db .` and the reification triple `ops:review-42 rdf:reifies <<( ... )>> .` are logically independent.
 
-This separation solves a recurring knowledge-graph problem: recording disputed, proposed, or retired claims without polluting live queries. When `ops:billing-api` later migrates off `ops:ledger-db`, removing the single asserted triple immediately removes the service from active dependency queries, while `ops:review-42` stays intact as historical evidence that the dependency once passed review.
+Keeping assertion and reification independent lets a graph record disputed, proposed, or retired claims without polluting live queries. When `ops:billing-api` later migrates off `ops:ledger-db`, removing the single asserted triple immediately removes the service from active dependency queries, while `ops:review-42` stays intact as historical evidence that the dependency once passed review.
 
 > **Check your intuition:** Suppose a dataset contains only `ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>>` and its PROV-O metadata, with no standalone triple for the dependency itself. Does a query for `ops:billing-api ops:dependsOn ?dep` return `ops:ledger-db`?
 >
@@ -99,7 +99,7 @@ ops:billing-api ops:dependsOn ops:ledger-db
        ops:verifiedOn "2026-09-15"^^xsd:date |} .
 ```
 
-The parser expands that block mechanically into four ordinary triples: the asserted base triple, a fresh blank-node reifier linked via `rdf:reifies` to the triple term, and the two annotation triples on that reifier.
+The parser expands that block into four ordinary triples: the asserted base triple, a fresh blank-node reifier linked via `rdf:reifies` to the triple term, and the two annotation triples on that reifier.
 
 An anonymous blank-node reifier works for read-only metadata, while an explicit IRI reifier (written with `~` before the annotation block) lets later claims cite, audit, or supersede that exact claim:
 
@@ -111,7 +111,7 @@ ops:billing-api ops:dependsOn ops:ledger-db ~ ops:review-42
 
 ## Source provenance with PROV-O
 
-The W3C **[PROV-O](https://www.w3.org/TR/prov-o/)** ontology (`http://www.w3.org/ns/prov#`) defines a standard vocabulary for provenance centered on three classes: **entities** (artifacts or claims), **activities** (reviews, pipelines, or migrations), and **agents** (people, teams, or automated services). Five PROV-O predicates give reifiers interoperable audit trails:
+The W3C **[PROV-O](https://www.w3.org/TR/prov-o/)** ontology (`http://www.w3.org/ns/prov#`) defines a standard vocabulary for provenance centered on three classes: **entities** (artifacts or claims), **activities** (reviews, pipelines, or migrations), and **agents** (people, teams, or automated services). PROV-O defines standard predicates for claim audit trails:
 
 - **Source derivation (`prov:wasDerivedFrom`):** connects a claim reifier to the document, ticket, or text passage supporting it.
 - **Attribution (`prov:wasAttributedTo`):** identifies the human author, team, or automated pipeline that produced the claim.
@@ -141,12 +141,12 @@ Live queries for `ops:billing-api ops:owner ?team` match only `ops:team-payments
 
 ## Valid time and transaction time
 
-Time-varying knowledge graphs move along two orthogonal axes. Collapsing them into one `updatedAt` timestamp breaks retroactive corrections and compliance audits.
+Time-varying knowledge graphs track two separate timelines. Collapsing them into one `updatedAt` timestamp breaks retroactive corrections and compliance audits.
 
-| Dimension | Question answered | Mutability |
+| Timeline | Meaning | Mutability |
 |---|---|---|
-| Transaction time | What did the database know at commit `T`? | Monotonic and append-only; never backdated. |
-| Valid time | When did the fact hold in the real world? | Editable retroactively as corrections arrive. |
+| Transaction time | State recorded in the store at commit `T`. | Monotonic and append-only; never backdated. |
+| Valid time | Interval when the fact held in the real world. | Editable retroactively as corrections arrive. |
 
 Consider an ownership transfer that took effect on Monday morning (`2026-09-07T00:00:00Z`), though an engineer did not record the change in the catalog until Tuesday afternoon (`2026-09-08T14:00:00Z`).
 
@@ -163,7 +163,7 @@ Distinguishing an omitted `validUntil` (still open or unbounded) from an explici
 >
 > **Answer:** Valid time updates retroactively so Tuesday queries over Monday's real-world interval return the new owner. Transaction time stays append-only, so replaying Monday's store commit still returns the old owner that Monday's deployment gate observed.
 
-Re-integrated into the operations dataset, RDF 1.2 turns the plain dependency catalog from Chapter 1 into an auditable record: active edges answer operational queries directly, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain inspectable via `rdf:reifies`, and separate timelines distinguish store commits from real-world effective dates.
+Applied to the operations dataset, these primitives make the Chapter 1 catalog auditable: active edges answer operational queries directly, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain inspectable via `rdf:reifies`, and separate timelines distinguish store commits from real-world effective dates.
 
 ## In Sparkles
 

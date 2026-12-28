@@ -12,12 +12,12 @@ This chapter builds on the shared operations dataset (`ops-catalog.trig` and `op
 
 ## Schemas vs. ontologies
 
-Engineers arriving from SQL, Protocol Buffers, or JSON Schema often expect RDFS and OWL to behave like structural validators. Treating an ontology as a record schema produces constant surprises because the two solve completely different problems.
+Engineers arriving from SQL, Protocol Buffers, or JSON Schema often expect RDFS and OWL to behave like structural validators. Treating an ontology as a record schema produces constant surprises because the two solve different problems.
 
 - **Structural schemas (SQL DDL, JSON Schema, Protobuf):** define the required shape of a complete record or table row. Their primary operation is **validation**: rejecting an incoming payload when a field is missing, misspelled, or carries the wrong type.
 - **Ontologies (RDFS, OWL 2):** define a **formal logical theory** over a domain. Their primary operation is **entailment**: deriving new facts that follow logically from existing statements and detecting logical contradictions between axioms.
 
-| Dimension | Structural schema | Ontology (RDFS / OWL 2) |
+| Aspect | Structural schema | Ontology (RDFS / OWL 2) |
 |---|---|---|
 | Primary role | Validate concrete records against a template. | Define formal meaning and entail implicit facts. |
 | Missing property | Rejected as a schema violation. | Treated as unknown information. |
@@ -28,13 +28,13 @@ Because an ontology lives inside the RDF graph as triples, the same SPARQL query
 
 ## Open-world semantics and identity
 
-Two foundational logical assumptions separate RDF and OWL from relational databases and object-oriented type systems. Both exist because Semantic Web graphs merge incomplete knowledge authored by independent organizations.
+RDF and OWL omit two assumptions built into relational databases and object-oriented type systems, because Semantic Web graphs merge incomplete knowledge authored by independent organizations.
 
-### The Open-World Assumption (OWA)
+### Open-World Assumption (OWA)
 
-Relational databases operate under the **Closed-World Assumption (CWA)**: if a row is absent from the `runbooks` table, the database concludes that the service has no runbook and rejects a query or constraint requiring one.
+Relational databases follow the **Closed-World Assumption (CWA)**: if a row is absent from the `runbooks` table, the database concludes that the service has no runbook and rejects a query or constraint requiring one.
 
-RDFS and OWL 2 operate under the **Open-World Assumption (OWA)**: the absence of a triple means the fact is **unknown**, never that it is false. In the shared operations catalog (`ops-catalog.trig`), `ops:refund-worker` has no `ops:runbook` triple. Under OWA, an OWL axiom stating that every service has at least one runbook raises zero error, because another team's graph might supply that runbook tomorrow.
+RDFS and OWL 2 use the **Open-World Assumption (OWA)**: the absence of a triple means the fact is **unknown**, never that it is false. In the shared operations catalog (`ops-catalog.trig`), `ops:refund-worker` has no `ops:runbook` triple. Under OWA, an OWL axiom stating that every service has at least one runbook raises no error, because another team's graph might supply that runbook tomorrow.
 
 OWA guarantees **monotonicity**: adding new triples to a graph can produce additional entailments, and can reveal contradictions, while never invalidating a previously proven logical consequence. Monotonicity is what makes merging graphs from separate teams safe.
 
@@ -42,14 +42,14 @@ OWA guarantees **monotonicity**: adding new triples to a graph can produce addit
 
 Relational tables enforce the **Unique-Name Assumption (UNA)**: two distinct primary keys (`service_id = 12` and `service_id = 19`) always denote two distinct entities.
 
-OWL 2 makes **no Unique-Name Assumption (No-UNA)**: two different IRIs (such as `ops:payments-gateway` and `ops:billing-api` from the operations catalog and telemetry feed) might denote two separate services, or they might be two names for the exact same service minted by different systems. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical consequences (such as functional or inverse-functional properties, keys, or disjoint classes) prove them equal or distinct, a reasoner leaves their identity open.
+OWL 2 makes **no Unique-Name Assumption (No-UNA)**: two different IRIs (such as `ops:payments-gateway` and `ops:billing-api` from the operations catalog and telemetry feed) might denote two separate services, or they might be two names for the same service minted by different systems. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical consequences (such as functional or inverse-functional properties, keys, or disjoint classes) prove them equal or distinct, a reasoner leaves their identity open.
 
 | Case | Closed-world (SQL) | Open-world (OWL 2) |
 |---|---|---|
 | Missing `ops:runbook` on `ops:refund-worker` | Treated as absent or false; required constraints fail immediately. | Treated as unknown (OWA); another feed can supply the fact later. |
 | Two IRIs (`ops:payments-gateway`, `ops:billing-api`) | Treated as two separate entities by primary key (UNA). | Identity stays open (No-UNA) until `owl:sameAs`, `owl:differentFrom`, or axioms decide it. |
 
-No-UNA turns cross-system entity resolution into a first-class logical operation. When `ops:telemetry-feed` asserts `ops:payments-gateway owl:sameAs ops:billing-api`, every fact about one IRI applies to the other without rewriting historical records or mutating upstream feeds.
+No-UNA turns cross-system entity resolution into a native logical operation. When `ops:telemetry-feed` asserts `ops:payments-gateway owl:sameAs ops:billing-api`, every fact about one IRI applies to the other without rewriting historical records or mutating upstream feeds.
 
 See [Logic foundations](reasoning-and-proofs.md#logic-foundations) in Chapter 5 for the formal definitions of interpretations, models, entailment, monotonicity, soundness, completeness, and decidability.
 
@@ -62,7 +62,7 @@ Description Logic divides an ontological knowledge base into two conceptual laye
 
 Separating terminology from instance assertions allows ontology authors to verify and classify a TBox *before a single instance record exists*. If a class definition contradicts itself in the TBox, an automated classifier catches the design defect immediately, and multiple independent ABoxes can reuse one audited TBox.
 
-## RDF Schema and its limits
+## RDF Schema (RDFS)
 
 **[RDF Schema (RDFS)](https://www.w3.org/TR/rdf-schema/)** is the lightweight vocabulary layer sitting directly above RDF. It adds four inference primitives to the triple model:
 
@@ -88,7 +88,7 @@ ops:dependsOn rdfs:domain ops:Component ;
 
 ### Domain and range as inference rules
 
-Because RDFS operates under open-world entailment, `rdfs:domain` and `rdfs:range` **infer types** instead of validating inputs.
+Because RDFS uses open-world entailment, `rdfs:domain` and `rdfs:range` **infer types** instead of validating inputs.
 
 Suppose a new triple asserts that `ops:worker-9` depends on `ops:ledger-db` without assigning any class to the worker. RDFS never rejects the write; it entails that the worker belongs to `ops:Component`.
 
@@ -96,11 +96,11 @@ The same rule creates a subtle modeling hazard: overly narrow `rdfs:domain` decl
 
 > **Check your intuition:** The operations TBox declares `ops:dependsOn rdfs:domain ops:Component`. If an engineer accidentally asserts that `ops:team-payments` depends on `ops:ledger-db`, does RDFS reject the triple?
 >
-> **Answer:** No. Under open-world semantics, `rdfs:domain` acts as an inference rule rather than a write check, so RDFS silently entails `ops:team-payments a ops:Component` instead of raising an error.
+> **Answer:** No. Under open-world semantics, `rdfs:domain` is an inference rule instead of a write check, so RDFS entails `ops:team-payments a ops:Component` rather than raising an error.
 
-### Limits of RDFS expressivity
+### Expressivity limits
 
-RDFS deliberately stays minimal so its closure is tiny and trivial to compute. Five routine requirements on the operations graph expose its exact ceiling:
+RDFS keeps its rule set small so closure computation stays fast, leaving several modeling requirements outside the language:
 
 1. **Transitivity and inverse edges:** RDFS cannot state that `ops:dependsOn` chains across multiple hops (connecting `ops:checkout` to `ops:ledger-db`), nor that `ops:dependedOnBy` is its exact reverse.
 2. **Multi-predicate property chains:** RDFS cannot compose two distinct predicates into one relationship, such as inferring that a service depending on a component affected by an incident is `ops:impactedBy` that incident.
@@ -112,13 +112,13 @@ RDFS deliberately stays minimal so its closure is tiny and trivial to compute. F
 
 Before reaching for formal logic, teams often need controlled vocabularies for navigation, tagging, and multilingual search. **[SKOS](https://www.w3.org/TR/skos-reference/)** (Simple Knowledge Organization System) models informal **concept schemes** without imposing set-theoretic inheritance.
 
-| Dimension | SKOS (`skos:Concept`) | OWL (`owl:Class`) |
+| Aspect | SKOS (`skos:Concept`) | OWL (`owl:Class`) |
 |---|---|---|
 | Primary purpose | Editorial navigation, tagging, synonyms, multilingual labels. | Formal logical definitions, classification, contradiction checks. |
 | Hierarchy relation | `skos:broader` and `skos:narrower` (loose topic grouping). | `rdfs:subClassOf` (strict mathematical subset). |
 | Instance link | Resources link via domain predicates like `dcterms:subject`. | Individuals belong to classes via `rdf:type`. |
 
-Consider a security taxonomy where `"Databases"` is `skos:broader` than `"Backup strategy"`. That link helps a search interface group related runbooks cleanly. Modeling the same pair with `rdfs:subClassOf` would be logically false, because a backup strategy is not a kind of database.
+Consider a security taxonomy where `"Databases"` is `skos:broader` than `"Backup strategy"`. That link helps a search interface group related runbooks. Modeling the same pair with `rdfs:subClassOf` would be logically false, because a backup strategy is not a kind of database.
 
 For the operations runbooks, a SKOS concept scheme groups PCI compliance (`ops:topic-pci`) under a broader security topic (`ops:topic-security`) alongside search synonyms:
 
@@ -132,7 +132,7 @@ ops:topic-pci a skos:Concept ;
     skos:broader ops:topic-security .
 ```
 
-Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when every member of a subclass must strictly satisfy every logical axiom declared on its superclass. Both layers coexist cleanly in one graph; [Chapter 7: Ontology alignment](ontology-alignment.md) shows how SKOS mapping predicates, SSSOM records, and one-way OWL bridges connect independent vocabularies without triggering unintended equivalence entailments.
+Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when every member of a subclass must strictly satisfy every logical axiom declared on its superclass. Both layers coexist in one graph; [Chapter 7: Ontology alignment](ontology-alignment.md) shows how SKOS mapping predicates, SSSOM records, and one-way OWL bridges connect independent vocabularies without triggering unintended equivalence entailments.
 
 ## OWL 2 and Description Logic
 
@@ -166,14 +166,14 @@ Description Logic builds anonymous class expressions by restricting what an indi
 
 ![Comparison grid of existential and universal OWL restrictions under the Open-World Assumption across three service graphs, showing why unasserted edges leave universal restrictions unknown without a range or closure axiom](../images/learn-owa-quantifiers.svg)
 
-Two sharp logical consequences distinguish ∀*P*.*C* from ∃*P*.*C* under the Open-World Assumption:
+Under the Open-World Assumption, universal and existential restrictions diverge on missing edges:
 
-1. **Vacuous truth versus missing triples:** within a specific mathematical interpretation where an individual has *zero* `ops:dependsOn` successors, that individual satisfies ∀*dependsOn*.*ApprovedService* vacuously (no counterexample successor exists) and fails ∃*dependsOn*.*ApprovedService* (no witness successor exists). However, merely having zero *asserted* triples in an OWL graph entails neither universal satisfaction nor existential failure under OWA, because the ontology still admits models with additional unasserted dependencies. An OWL reasoner entails `∀ops:dependsOn.ops:ApprovedService` when axioms guarantee every possible target belongs to `ops:ApprovedService`, for example via a range axiom (`ops:dependsOn rdfs:range ops:ApprovedService`), or via a closure axiom or max-0 cardinality on a simple (non-transitive) property.
+1. **Vacuous truth versus missing triples:** within a specific mathematical interpretation where an individual has *zero* `ops:dependsOn` successors, that individual satisfies ∀*dependsOn*.*ApprovedService* vacuously (no counterexample successor exists) and fails ∃*dependsOn*.*ApprovedService* (no witness successor exists). However, merely having no *asserted* triples in an OWL graph entails neither universal satisfaction nor existential failure under OWA, because the ontology still admits models with additional unasserted dependencies. An OWL reasoner entails `∀ops:dependsOn.ops:ApprovedService` when axioms guarantee every possible target belongs to `ops:ApprovedService`, for example via a range axiom (`ops:dependsOn rdfs:range ops:ApprovedService`), or via a closure axiom or max-0 cardinality on a simple (non-transitive) property.
 2. **Propagation versus recognition:** asserting that *x* belongs to ∀*P*.*C* alongside an edge *x P y* forces the reasoner to infer that *y* belongs to *C* (propagating types onto targets). Conversely, seeing three edges from *x* along *P* whose targets all belong to *C* still does *not* prove *x* satisfies ∀*P*.*C* under OWA, because an unknown fourth edge might exist outside the graph.
 
-> **Check your intuition:** Consider a standalone service with zero asserted `ops:dependsOn` triples in an OWL graph. Does the ontology entail membership in `∀ops:dependsOn.ops:ApprovedService`, membership in `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
+> **Check your intuition:** Consider a standalone service with no asserted `ops:dependsOn` triples in an OWL graph. Does the ontology entail membership in `∀ops:dependsOn.ops:ApprovedService`, membership in `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
 >
-> **Answer:** Neither. Under the Open-World Assumption, zero asserted triples rule out neither an unasserted unapproved dependency (which falsifies ∀) nor the absence of any approved dependency (which falsifies ∃). Vacuous truth of ∀*dependsOn*.*ApprovedService* holds inside an interpretation known to have zero successors, while in an OWL knowledge base the universal restriction is entailed when axioms guarantee every target is an `ops:ApprovedService` (such as `ops:dependsOn rdfs:range ops:ApprovedService`), even if successors remain unknown.
+> **Answer:** Neither. Under the Open-World Assumption, having no asserted triples rules out neither an unasserted unapproved dependency (which falsifies ∀) nor the absence of any approved dependency (which falsifies ∃). Vacuous truth of ∀*dependsOn*.*ApprovedService* holds inside an interpretation known to have no successors, while in an OWL knowledge base the universal restriction is entailed when axioms guarantee every target is an `ops:ApprovedService` (such as `ops:dependsOn rdfs:range ops:ApprovedService`), even if successors remain unknown.
 
 ### Boolean constructors, cardinality, and disjointness
 

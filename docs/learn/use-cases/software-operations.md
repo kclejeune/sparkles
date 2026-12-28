@@ -58,7 +58,7 @@ In the browser, `/ui/datasets/{name}/merge` groups conflicting changes by subjec
 
 - **Explicit predicate filters:** when calling `SERVICE path:search`, always specify `path:predicate` so path traversal skips metadata triples.
 - **Snapshot retention:** point-in-time queries return `HistoryGone` once commits age past retention unless pinned by a named snapshot.
-- **Multi-scanner identity:** `ops:aliasOf` handles direct alias hops cleanly; reconciling conflicting scanner identities without collapsing nodes via `owl:sameAs` uses the evidence profile.
+- **Multi-scanner identity:** `ops:aliasOf` handles direct alias hops; reconciling conflicting scanner identities without collapsing nodes via `owl:sameAs` uses the evidence profile.
 
 ## Demo preset and related guides
 

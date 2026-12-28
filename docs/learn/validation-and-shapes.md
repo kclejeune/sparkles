@@ -6,23 +6,23 @@ description: Learn closed-world RDF validation from first principles, covering w
 
 Production systems need hard data contracts: every published record must carry required fields, valid datatypes, and bounded cardinalities, and malformed writes must fail before they enter the store. RDFS and OWL 2 do not enforce those contracts, because the **Open-World Assumption (OWA)** treats a missing triple as unknown information and **No Unique-Name Assumption (No-UNA)** leaves distinct IRIs open to merging. Validating a concrete graph snapshot against structural rules (the role SQL `NOT NULL` constraints and JSON Schema fill in application systems) requires a separate **closed-world validation** layer.
 
-In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL reasoning over `ops-catalog.trig` and `ops:telemetry-feed` derived that `ops:refund-worker` belongs to `ops:RequiresHumanApproval` and flagged a contradiction when a stale script tagged it for auto-deployment, yet raised zero complaints about its missing runbook (`ops:runbook`). By the end of this chapter, SHACL and ShEx contracts validate both asserted service records and OWL-inferred approval-gated classes before non-conforming commits can land.
+In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL reasoning over `ops-catalog.trig` and `ops:telemetry-feed` derived that `ops:refund-worker` belongs to `ops:RequiresHumanApproval` and flagged a contradiction when a stale script tagged it for auto-deployment, yet raised no complaints about its missing runbook (`ops:runbook`). By the end of this chapter, SHACL and ShEx contracts validate both asserted service records and OWL-inferred approval-gated classes before non-conforming commits can land.
 
-## Open-world inference vs. closed-world validation
+## Inference vs. validation
 
 Ontologies and shape languages answer opposite questions about the same RDF dataset:
 
 - **Open-world reasoning (RDFS / OWL 2):** treats the graph as an incomplete description of the world. A missing `ops:runbook` triple is unknown, and two distinct owner IRIs might refer to the same team via `owl:sameAs`.
 - **Closed-world validation (SHACL / ShEx):** treats a concrete graph snapshot as complete for the contract being checked, and treats distinct RDF terms as distinct values (Closed-World Assumption plus Unique-Name Assumption). A missing `ops:runbook` fails immediately with a structured violation naming the offending focus node and property path.
 
-| Question | Mechanism | Missing `ops:runbook` |
+| Task | Engine | Missing `ops:runbook` |
 |---|---|---|
-| What else follows logically from the graph? | RDFS / OWL reasoner | Treated as unknown; no error. |
-| Does this snapshot satisfy required fields and types? | SHACL / ShEx validator | Violation naming focus node and path. |
+| Derive implicit facts from the graph | RDFS / OWL reasoner | Treated as unknown; no error. |
+| Check required fields, types, and counts | SHACL / ShEx validator | Violation naming focus node and path. |
 
-## Composing inference and validation
+## Inference and validation order
 
-Because inference and validation solve complementary problems, architecture decisions hinge on *where* validation sits relative to reasoning:
+Pipelines place validation either before or after reasoning depending on what they enforce:
 
 - **Validating raw asserted data (ingest boundary):** checks incoming payloads before reasoning runs. This gate catches malformed literals, wrong node kinds, missing identifiers, or unpermitted predicates immediately on write.
 - **Validating the entailed graph (policy boundary):** runs the open-world reasoner *first*, then evaluates closed-world shapes against the union of asserted and inferred triples.
@@ -43,9 +43,9 @@ Validating the entailed graph turns indirect logical facts into enforceable cont
 
 **[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) is the W3C Recommendation for validating RDF graphs. A SHACL **shapes graph** is itself encoded in RDF triples and evaluated against a **data graph** to produce a structured **validation report** containing a boolean conformance flag and one result entry per violation (identifying the focus node, property path, failing constraint component, and severity).
 
-### Core SHACL primitives
+### Node and property shapes
 
-SHACL organizes constraints into two kinds of shapes:
+SHACL defines node shapes and property shapes:
 
 - **Node shapes (`sh:NodeShape`):** select **focus nodes** in the data graph using target declarations (such as `sh:targetClass` for class members, `sh:targetNode` for explicit IRIs, or subject/object targets of a predicate) and attach constraints to them.
 - **Property shapes (`sh:PropertyShape`):** follow a predicate or SPARQL-style property path (`sh:path`) from each focus node and constrain the reachable values by cardinality (`sh:minCount`, `sh:maxCount`), node kind, datatype, language uniqueness, numeric bounds, or regular expressions.
@@ -101,7 +101,7 @@ When evaluated against the entailed graph from Chapter 5, `ops:ApprovalGatedShap
 
 ### SHACL Compact Syntax
 
-Authoring nested blank nodes in Turtle becomes verbose on large schemas. **SHACL Compact Syntax (SHACLC)** expresses the exact same SHACL core constraints in a concise grammar without manual blank nodes:
+Authoring nested blank nodes in Turtle becomes verbose on large schemas. **SHACL Compact Syntax (SHACLC)** expresses the same SHACL core constraints in a concise grammar without manual blank nodes:
 
 ```text
 PREFIX ops:  <https://ops.example/>
@@ -120,9 +120,9 @@ SHACL Core handles direct property-pair comparisons on the same node (such as `s
 
 **[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions, developed by the W3C ShEx Community Group) approaches RDF validation as a **graph grammar**, analogous to RelaxNG or TypeScript structural interfaces for graph neighborhoods.
 
-### Decoupled schemas and shape maps
+### Schemas and shape maps
 
-SHACL embeds target selection inside the shapes graph (`sh:targetClass`), binding validation to global classes. ShEx separates the two concerns completely:
+SHACL embeds target selection inside the shapes graph (`sh:targetClass`), binding validation to global classes. ShEx separates shape structure from node selection:
 
 - **ShEx schema:** defines reusable structural blueprints describing the allowed outgoing (and inverse incoming) edges, value types, and cardinalities of a node, without hard-coding which graph nodes must match each shape.
 - **Shape map:** pairs concrete graph nodes (or query patterns such as `{FOCUS a ops:Service}`) with shape names at validation time.
@@ -153,7 +153,7 @@ flowchart TD
 
 > **Check your intuition:** Suppose one RDF dataset must satisfy a strict completeness schema on internal ingest and a narrower subset schema when exported to an external partner. Which validation mechanism keeps node targeting separate from shape structure?
 >
-> **Answer:** ShEx with external shape maps. Because a ShEx schema defines structural blueprints without hard-coding global `sh:targetClass` bindings, each pipeline supplies its own shape map over the same dataset cleanly.
+> **Answer:** ShEx with external shape maps. Because a ShEx schema defines structural blueprints without hard-coding global `sh:targetClass` bindings, each pipeline supplies its own shape map over the same dataset.
 
 ### ShEx Compact Syntax
 
@@ -193,11 +193,11 @@ Compared with `ops-shapes.ttl`, both schemas reject `ops:refund-worker` on raw `
 
 The ShEx schema additionally checks `rdf:langString` datatypes, optional `xsd:decimal` SLO targets, and nested dependency labels, while omitting SHACL's `sh:uniqueLang true` check (which core ShEx does not express natively).
 
-## SHACL vs. ShEx and recursion
+## SHACL vs. ShEx
 
-### Comparing SHACL and ShEx
+### Feature comparison
 
-| Dimension | SHACL | ShEx |
+| Aspect | SHACL | ShEx |
 |---|---|---|
 | Specification status | W3C Recommendation. | W3C Community Group specification. |
 | Representation | Native RDF shapes graph (plus SHACLC). | Compact grammar syntax (plus JSON/RDF forms). |
@@ -206,7 +206,7 @@ The ShEx schema additionally checks `rdf:langString` datatypes, optional `xsd:de
 
 Choose **SHACL** when validation contracts live inside the RDF dataset beside the ontology, bind naturally to classes (including inferred OWL classes), or rely on embedded SPARQL rules. Choose **ShEx** when describing recursive graph grammars, validating distinct views of one graph with external shape maps, or exchanging concise structural interfaces between pipelines.
 
-### Complexity of recursive shapes
+### Recursive shape complexity
 
 Validation cost depends on whether shapes reference each other cyclically and whether triple expressions require non-deterministic choice.
 
@@ -217,12 +217,12 @@ W3C SHACL 1.0 Core intentionally leaves recursive shape semantics undefined. ShE
 
 ## Write-time guards and release gates
 
-Running SHACL or ShEx as an occasional batch audit catches broken triples only after downstream dashboards and agents have already consumed them. Two operational patterns move validation ahead of failure:
+Running SHACL or ShEx as an occasional batch audit catches broken triples only after downstream dashboards and agents have already consumed them. Running validation earlier in the write path stops invalid triples before downstream consumers read them:
 
 - **Write-time guards:** evaluate shapes incrementally against the affected neighborhood of every incoming update before the transaction commits, rejecting non-conforming writes immediately while optionally grandfathering pre-existing violations during migrations.
 - **Protected branch gates:** combine SHACL or ShEx shape suites, OWL consistency and unsatisfiability checks, and regression SPARQL queries on staging branches so ontology updates, shape edits, and instance data merge together only when every check passes.
 
-This closes the full six-chapter operations lifecycle: RDF 1.2 stores the service catalog, telemetry feed, and provenance reviews; SPARQL queries and updates them atomically; OWL 2 RL entails `ops:RequiresHumanApproval` across graphs with inspectable proofs; and SHACL or ShEx write guards reject missing runbooks and approver groups on both asserted and inferred classes.
+Across the full operations pipeline, RDF 1.2 stores the service catalog, telemetry feed, and provenance reviews; SPARQL queries and updates them atomically; OWL 2 RL entails `ops:RequiresHumanApproval` across graphs with inspectable proofs; and SHACL or ShEx write guards reject missing runbooks and approver groups on both asserted and inferred classes.
 
 ## In Sparkles
 
