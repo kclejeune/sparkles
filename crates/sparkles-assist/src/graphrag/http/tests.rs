@@ -1105,6 +1105,23 @@ async fn a_refresh_rewrites_reports_of_another_language() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn migration_obeys_a_lock_installed_after_request_admission() {
+    migration_across_reload(
+        json!({"defaults":{"locked":["graphrag.configurations"]}}),
+        "locked-by-config",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migration_refuses_an_unlocked_declaration_added_after_request_admission() {
+    migration_across_reload(
+        json!({"datasets":{"org":{"graphrag":{"budget":{"tokensPerDay":7}}}}}),
+        "declared-settings",
+    )
+    .await;
+}
+
+async fn migration_across_reload(settings: Value, expected_code: &str) {
     use sparkles_runtime::{
         config::{Candidate, Inline},
         http::probe::{CURRENT, Gate, Probe, Release},
@@ -1132,10 +1149,10 @@ async fn migration_obeys_a_lock_installed_after_request_admission() {
         .unwrap();
     let _release = Release(gate.clone());
     let sources = Arc::new(Sources {
-        root: Some(Arc::new(|| {
+        root: Some(Arc::new(move || {
             Ok(Candidate {
                 inline: Inline {
-                    settings: Some(json!({"defaults":{"locked":["graphrag.configurations"]}})),
+                    settings: Some(settings.clone()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1147,7 +1164,7 @@ async fn migration_obeys_a_lock_installed_after_request_admission() {
     gate.release();
     let (status, body) = request.await.unwrap();
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "locked-by-config", "{body}");
+    assert_eq!(body["code"], expected_code, "{body}");
     assert_eq!(runtime(), initial);
 }
 

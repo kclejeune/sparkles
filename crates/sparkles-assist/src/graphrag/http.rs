@@ -369,6 +369,17 @@ async fn post_confirm(
     Ok(Json(json!({ "task": b.task, "confirmed": b.confirm })).into_response())
 }
 
+fn check_migration_declarations(cur: &crate::settings::Resolved) -> ApiResult<()> {
+    if cur.declared.as_object().is_some_and(|m| !m.is_empty()) {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            "declared-settings",
+            "the settings file declares graphrag settings of this dataset; write its configurations there",
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /$/graphrag/{ds}/migrate`: write the dataset's single form as the named form
 /// with one configuration, `default`, which keeps its identity, its build state, its
 /// reports graph and the day's charges (spec C22b §5). It replaces one settings file, so
@@ -407,13 +418,7 @@ async fn post_migrate(
     let Some(next) = doc.migrated() else {
         return Ok(answer(false, &doc));
     };
-    if cur.declared.as_object().is_some_and(|m| !m.is_empty()) {
-        return Err(err_code(
-            StatusCode::CONFLICT,
-            "declared-settings",
-            "the settings file declares graphrag settings of this dataset; write its configurations there",
-        ));
-    }
+    check_migration_declarations(&cur)?;
     if !doc.select(None).is_some_and(|s| s.enabled) {
         return Err(not_enabled());
     }
@@ -424,11 +429,14 @@ async fn post_migrate(
     let (ds2, author) = (ds.clone(), p.id());
     blocking(move || {
         build::while_idle(&st, &ds2, || {
-            crate::settings::http::apply(
+            crate::settings::http::apply_with(
                 &st,
                 &ds2,
                 &crate::settings::GRAPHRAG,
-                crate::settings::http::Op::Put(body),
+                |live| {
+                    check_migration_declarations(live)?;
+                    Ok(crate::settings::http::Op::Put(body))
+                },
                 Some(&cur.etag),
                 None,
                 None,

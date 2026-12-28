@@ -366,6 +366,32 @@ pub fn apply(
     owner_dataset: Option<&Dataset>,
     author: &str,
 ) -> ApiResult<Resolved> {
+    apply_with(
+        st,
+        ds,
+        kind,
+        |_| Ok(op),
+        if_match,
+        ingest_confirmation,
+        owner_dataset,
+        author,
+    )
+}
+
+/// Choose the operation from the live settings under the write lock and
+/// declaration guard. Both stay held through the write so a reload cannot
+/// invalidate a precondition checked by `prepare`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_with(
+    st: &AppState,
+    ds: &Dataset,
+    kind: &'static Kind,
+    prepare: impl FnOnce(&Resolved) -> ApiResult<Op>,
+    if_match: Option<&str>,
+    ingest_confirmation: Option<&Value>,
+    owner_dataset: Option<&Dataset>,
+    author: &str,
+) -> ApiResult<Resolved> {
     let internal = |e: anyhow::Error| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     let lock = st.settings.write_lock(&ds.name, kind);
     let _g = lock.lock();
@@ -384,6 +410,7 @@ pub fn apply(
     let rt = runtime(st, ds, kind).map_err(internal)?;
     let current = super::index::current_codec(kind, ds);
     let cur = resolve_with_index_codec(kind, &declared, &ds.name, rt, providers, current);
+    let op = prepare(&cur)?;
     let owner = format!("/{}", ds.name);
     let new = plan(&cur, op, if_match, &owner)?;
     let r = resolve_with_index_codec(kind, &declared, &ds.name, new, providers, current);
