@@ -1,0 +1,40 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+# Use only in an isolated development namespace. Every client has admin access.
+patches:
+  - target:
+      kind: StatefulSet
+      name: sparkles
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/0/args/21
+        value: --auth-config
+      - op: remove
+        path: /spec/template/spec/containers/0/args/22
+      - op: remove
+        path: /spec/template/spec/containers/0/args/21
+  - patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: sparkles
+      spec:
+        volumeClaimTemplates: null
+        persistentVolumeClaimRetentionPolicy: null
+        template:
+          spec:
+            containers:
+              - name: sparkles
+                env:
+                  - name: SPARKLES_ALLOW_OPEN_NETWORK
+                    value: "1"
+                volumeMounts:
+                  - mountPath: /etc/sparkles/auth
+                    $patch: delete
+            volumes:
+              - name: auth
+                $patch: delete
+              - name: data
+                emptyDir: {}

@@ -1,0 +1,153 @@
+---
+# Source: sparkles/templates/statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sparkles
+  labels:
+    helm.sh/chart: sparkles-0.1.0
+    app.kubernetes.io/name: sparkles
+    app.kubernetes.io/instance: sparkles
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Kustomize
+spec:
+  # one writer on local disk: never more than one pod (docs/USAGE.md#kubernetes-helm)
+  replicas: 1
+  serviceName: sparkles-headless
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sparkles
+      app.kubernetes.io/instance: sparkles
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 20Gi
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: sparkles-0.1.0
+        app.kubernetes.io/name: sparkles
+        app.kubernetes.io/instance: sparkles
+        app.kubernetes.io/version: "0.1.0"
+        app.kubernetes.io/managed-by: Kustomize
+    spec:
+      serviceAccountName: sparkles
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: sparkles
+          image: ghcr.io/kclejeune/sparkles:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --data
+            - /var/lib/sparkles/catalog
+            - --host
+            - 0.0.0.0
+            - --port
+            - "3030"
+            - --log-format
+            - json
+            - --shutdown-grace
+            - "20"
+            - --public-host
+            - "sparkles"
+            - --public-host
+            - "sparkles.default"
+            - --public-host
+            - "sparkles.default.svc"
+            - --public-host
+            - "sparkles.default.svc.cluster.local"
+            - --config
+            - /etc/sparkles/config/sparkles.json
+            - --auth-config
+            - /etc/sparkles/auth/auth.toml
+            - --watch-config
+          env:
+            # the image's health check script, for `kubectl exec ... sparkles-healthcheck`
+            - name: SPARKLES_HEALTHCHECK_PORT
+              value: "3030"
+          ports:
+            - name: http
+              containerPort: 3030
+              protocol: TCP
+          # The server listens before its datasets open. /$/ping shows that the process
+          # answers, so the startup and liveness probes never restart a server that is
+          # still opening datasets or degraded by one that failed to open. /$/ready
+          # answers 503 while datasets open, while one is failed (unless
+          # --ready-ignore-failed) and once the server drains, so only the readiness
+          # probe gates traffic. Both need no credentials with auth.
+          startupProbe:
+            httpGet:
+              path: /$/ping
+              port: http
+              scheme: HTTP
+            periodSeconds: 5
+            failureThreshold: 360
+            timeoutSeconds: 4
+          readinessProbe:
+            httpGet:
+              path: /$/ready
+              port: http
+              scheme: HTTP
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 4
+          livenessProbe:
+            httpGet:
+              path: /$/ping
+              port: http
+              scheme: HTTP
+            periodSeconds: 30
+            failureThreshold: 4
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/sparkles
+            - name: tmp
+              mountPath: /tmp
+            - name: config
+              mountPath: /etc/sparkles/config
+              readOnly: true
+            - name: auth
+              mountPath: /etc/sparkles/auth
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: sparkles
+        - name: auth
+          secret:
+            secretName: sparkles-auth
+            defaultMode: 288 # 0440

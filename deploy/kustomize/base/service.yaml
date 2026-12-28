@@ -1,0 +1,47 @@
+---
+# Source: sparkles/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: sparkles
+  labels:
+    helm.sh/chart: sparkles-0.1.0
+    app.kubernetes.io/name: sparkles
+    app.kubernetes.io/instance: sparkles
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Kustomize
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 3030
+      targetPort: http
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: sparkles
+    app.kubernetes.io/instance: sparkles
+
+---
+# Source: sparkles/templates/service.yaml
+# the StatefulSet's governing Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: sparkles-headless
+  labels:
+    helm.sh/chart: sparkles-0.1.0
+    app.kubernetes.io/name: sparkles
+    app.kubernetes.io/instance: sparkles
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Kustomize
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: 3030
+      targetPort: http
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: sparkles
+    app.kubernetes.io/instance: sparkles

@@ -1,0 +1,19 @@
+---
+# Source: sparkles/templates/configmap.yaml
+# The configuration files without secrets. The pod mounts the whole ConfigMap, without
+# subPath, so that Kubernetes updates the files and --watch-config sees the change.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sparkles
+  labels:
+    helm.sh/chart: sparkles-0.1.0
+    app.kubernetes.io/name: sparkles
+    app.kubernetes.io/instance: sparkles
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Kustomize
+data:
+  sparkles.json: |
+    {
+      "version": 1
+    }
