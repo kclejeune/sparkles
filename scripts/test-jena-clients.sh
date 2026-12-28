@@ -43,7 +43,7 @@ trap cleanup EXIT
 
 log="$work/server.log"
 : > "$log"
-RUST_LOG=info NO_COLOR=1 "$bin" serve --data "$work/data" --host 127.0.0.1 --port "$port" \
+RUST_LOG=info NO_COLOR=1 "$bin" serve --data-dir "$work/data" --host 127.0.0.1 --port "$port" \
   --log-format text --gsp-direct-naming --no-access-log >> "$log" 2>&1 &
 server_pid=$!
 

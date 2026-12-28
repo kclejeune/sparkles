@@ -1,5 +1,5 @@
 //! Software-token handshakes need SoftHSM, OpenSC's `pkcs11-tool` and OpenSSL.
-//! Set SPARKLES_BIN to the built CLI to exercise `sparkles ping` too.
+//! Set SPARKLES_BIN to the built CLI to exercise `sparkles server ready` too.
 //!
 //! ```sh
 //! SPARKLES_TEST_SOFTHSM=/path/to/libsofthsm2.so \
@@ -120,7 +120,7 @@ fn cli(binary: &Path, module: &Path, dir: &Path) {
             .env_remove("SPARKLES_TLS_PROFILE")
             .env("SPARKLES_TLS_PKCS11_PIN", PIN)
             .env_remove("SPARKLES_TLS_PKCS11_URI")
-            .args(["ping", &url, "--tls-pkcs11-module"])
+            .args(["server", "ready", "--server", &url, "--tls-pkcs11-module"])
             .arg(module);
         c
     };
@@ -147,9 +147,9 @@ fn cli(binary: &Path, module: &Path, dir: &Path) {
             false,
         );
         let mut stream = StreamOwned::new(server, socket);
-        let mut request = [0; 13];
+        let mut request = [0; 25];
         stream.read_exact(&mut request).unwrap();
-        assert_eq!(&request, b"GET /$/ready ");
+        assert_eq!(&request, b"GET /api/v1/server/ready ");
         assert_eq!(
             stream.conn.peer_certificates().unwrap(),
             &[CertificateDer::from_pem_file(data("card.pem")).unwrap()]
