@@ -1,4 +1,4 @@
-use crate::server::{Server, Session};
+use crate::server::{SHUTDOWN_WAIT, Server, Session};
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use serde::{Deserialize, Serialize};
@@ -48,15 +48,26 @@ impl Recent {
 pub struct View {
     pub path: PathBuf,
     pub dataset: Option<String>,
-    pub loaded: bool,
     pub pending: Vec<PathBuf>,
     pub zoom: i32,
+}
+
+impl View {
+    pub fn select(&mut self, dataset: Option<String>) -> Vec<PathBuf> {
+        self.dataset = dataset;
+        if self.dataset.is_some() {
+            std::mem::take(&mut self.pending)
+        } else {
+            vec![]
+        }
+    }
 }
 
 pub struct Workspaces {
     history: PathBuf,
     recent: Recent,
     servers: HashMap<PathBuf, Server>,
+    draining: HashMap<PathBuf, Server>,
     pub views: HashMap<String, View>,
     pub last_focused: Option<String>,
     next: u64,
@@ -68,6 +79,7 @@ impl Workspaces {
             recent: Recent::read(&history)?,
             history,
             servers: HashMap::new(),
+            draining: HashMap::new(),
             views: HashMap::new(),
             last_focused: None,
             next: 0,
@@ -86,6 +98,13 @@ impl Workspaces {
     ) -> Result<(String, Session)> {
         let path = path.canonicalize()?;
         ensure!(path.is_dir(), "Expected a Sparkles data directory");
+        if let Some(server) = self.draining.get(&path) {
+            let result = server
+                .completion(SHUTDOWN_WAIT)
+                .context("Workspace is still shutting down. Try opening it again shortly.")?;
+            self.draining.remove(&path);
+            result?;
+        }
         // Never replace or shut down a working catalog on an unsuccessful open.
         if !self.servers.contains_key(&path) {
             let server = Server::open(path.clone(), assets, bridge)?;
@@ -99,7 +118,6 @@ impl Workspaces {
             View {
                 path,
                 dataset: None,
-                loaded: false,
                 pending: vec![],
                 zoom: 100,
             },
@@ -116,29 +134,50 @@ impl Workspaces {
         Some(&self.servers.get(&self.views.get(label)?.path)?.session)
     }
 
-    pub fn close(&mut self, label: &str) -> Option<Server> {
-        let view = self.views.remove(label)?;
-        if self.views.values().any(|v| v.path == view.path) {
-            return None;
+    pub fn close(&mut self, label: &str) {
+        let Some(view) = self.views.remove(label) else {
+            return;
+        };
+        if !self.views.values().any(|v| v.path == view.path)
+            && let Some(mut server) = self.servers.remove(&view.path)
+        {
+            server.stop();
+            self.draining.insert(view.path, server);
         }
-        self.servers.remove(&view.path)
     }
 
-    pub fn take_all(&mut self) -> Vec<Server> {
+    // Mark every workspace draining before waiting, so they shut down in parallel.
+    pub fn shutdown(&mut self) -> Result<()> {
         self.views.clear();
-        self.servers.drain().map(|(_, s)| s).collect()
-    }
-}
-
-pub fn shutdown(mut servers: Vec<Server>) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    for server in &mut servers {
-        server.stop();
-    }
-    for server in servers {
-        if let Err(e) = server.wait(deadline.saturating_duration_since(Instant::now())) {
-            eprintln!("{}: {e}", server.path.display());
+        for (path, mut server) in self.servers.drain() {
+            server.stop();
+            self.draining.insert(path, server);
         }
+        self.reap(SHUTDOWN_WAIT)?;
+        ensure!(
+            self.draining.is_empty(),
+            "Timed out closing {:?}",
+            self.draining.keys()
+        );
+        Ok(())
+    }
+
+    pub fn reap(&mut self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut errors = Vec::new();
+        self.draining.retain(|path, server| {
+            match server.completion(deadline.saturating_duration_since(Instant::now())) {
+                None => true,
+                Some(result) => {
+                    if let Err(e) = result {
+                        errors.push(format!("{}: {e:#}", path.display()));
+                    }
+                    false
+                }
+            }
+        });
+        ensure!(errors.is_empty(), "{}", errors.join("\n"));
+        Ok(())
     }
 }
 
@@ -183,11 +222,44 @@ mod tests {
         work.remember(&three)?;
         assert_ne!(first.origin, switched.origin);
         assert_ne!(first.token, switched.token);
-        assert!(work.close(&one).is_none());
+        work.close(&one);
+        assert!(work.draining.is_empty());
         assert_eq!(work.session(&two).unwrap().origin, first.origin);
-        shutdown(vec![work.close(&two).unwrap()]);
+        work.close(&two);
+        assert_eq!(work.draining.len(), 1);
         assert!(work.session(&three).is_some());
-        shutdown(work.take_all());
+        work.shutdown()?;
         Ok(())
+    }
+
+    #[test]
+    fn immediate_reopen_waits_for_inflight_request_and_maintenance() -> Result<()> {
+        use std::{io::Write, net::TcpStream, sync::mpsc};
+        let root = tempfile::tempdir()?;
+        let mut work = Workspaces::new(root.path().join("recent.json"))?;
+        let (entered, running) = mpsc::channel();
+        let bridge = Router::new().route(
+            "/inflight",
+            axum::routing::get(move || async move {
+                entered.send(()).unwrap();
+                std::future::pending::<()>().await
+            }),
+        );
+        let (label, old) = work.open(root.path(), Router::new(), bridge)?;
+        let host = old.origin.strip_prefix("http://").unwrap();
+        let mut socket = TcpStream::connect(host)?;
+        write!(
+            socket,
+            "GET /inflight HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\n\r\n",
+            old.token
+        )?;
+        running.recv_timeout(Duration::from_secs(5))?;
+        work.close(&label);
+        work.reap(Duration::ZERO)?;
+        assert_eq!(work.draining.len(), 1, "lost the completion handle");
+        let (_, new) = work.open(root.path(), Router::new(), Router::new())?;
+        assert_ne!(old.token, new.token);
+        assert!(work.draining.is_empty());
+        work.shutdown()
     }
 }

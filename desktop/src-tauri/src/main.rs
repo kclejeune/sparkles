@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![recursion_limit = "512"]
 
+mod closing;
+mod download;
 mod menu;
 mod server;
 mod workspace;
@@ -22,7 +24,7 @@ use tauri::{
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
-use workspace::{Workspaces, shutdown};
+use workspace::Workspaces;
 
 fn workspaces(app: &AppHandle) -> MutexGuard<'_, Workspaces> {
     app.state::<Mutex<Workspaces>>().inner().lock().unwrap()
@@ -58,18 +60,11 @@ fn imports(window: &WebviewWindow, paths: Vec<PathBuf>) {
         let Some(view) = work.views.get_mut(window.label()) else {
             return;
         };
-        if !view.loaded {
+        let Some(dataset) = view.dataset.clone() else {
             view.pending.extend(paths);
             return;
-        }
-        let dataset = view.dataset.clone();
+        };
         (work.session(window.label()).unwrap().clone(), dataset)
-    };
-    let Some(dataset) = dataset else {
-        return report(
-            app,
-            Err(anyhow::anyhow!("Select a dataset before importing files.")),
-        );
     };
     let names = paths
         .iter()
@@ -114,50 +109,56 @@ struct Update {
 }
 
 fn bridge(app: AppHandle) -> Router {
-    Router::new().route(
+    download::routes(app.clone()).route(
         "/$/desktop/view",
         post(
             move |headers: HeaderMap, Json(update): Json<Update>| async move {
-                let Some(window) = app.get_webview_window(&update.label) else {
-                    return StatusCode::NOT_FOUND;
-                };
-                let paths = {
-                    let mut work = workspaces(&app);
-                    let Some(session) = work.session(&update.label) else {
-                        return StatusCode::NOT_FOUND;
-                    };
-                    if headers.get(header::HOST).and_then(|v| v.to_str().ok())
-                        != session.origin.strip_prefix("http://")
-                    {
-                        return StatusCode::FORBIDDEN;
-                    }
-                    let view = work.views.get_mut(&update.label).unwrap();
-                    view.dataset = update.dataset;
-                    view.loaded = true;
-                    std::mem::take(&mut view.pending)
-                };
-                let theme = match update.theme.as_str() {
-                    "dark" => Some(tauri::Theme::Dark),
-                    "light" => Some(tauri::Theme::Light),
-                    _ => None,
-                };
-                let _ = window.set_theme(theme);
-                if !paths.is_empty() {
-                    imports(&window, paths);
-                }
-                // A smoke run only succeeds once the real workbench has mounted and
-                // selected its initial dataset through the authenticated API.
-                #[cfg(debug_assertions)]
-                if std::env::var_os("SPARKLES_DESKTOP_SMOKE").is_some() {
-                    let _ = window.eval_with_callback(include_str!("smoke.js"), move |result| {
-                        eprintln!("Sparkles desktop smoke: {result}");
-                        app.exit(if result == "true" { 0 } else { 1 });
-                    });
-                }
-                StatusCode::NO_CONTENT
+                // A simultaneous reopen may be waiting on a draining workspace.
+                // Keep the HTTP runtime free to cancel this request during shutdown.
+                tauri::async_runtime::spawn_blocking(move || update_view(app, headers, update))
+                    .await
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
             },
         ),
     )
+}
+
+fn update_view(app: AppHandle, headers: HeaderMap, update: Update) -> StatusCode {
+    let Some(window) = app.get_webview_window(&update.label) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let paths = {
+        let mut work = workspaces(&app);
+        let Some(session) = work.session(&update.label) else {
+            return StatusCode::NOT_FOUND;
+        };
+        if headers.get(header::HOST).and_then(|v| v.to_str().ok())
+            != session.origin.strip_prefix("http://")
+        {
+            return StatusCode::FORBIDDEN;
+        }
+        let view = work.views.get_mut(&update.label).unwrap();
+        view.select(update.dataset)
+    };
+    let theme = match update.theme.as_str() {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    let _ = window.set_theme(theme);
+    if !paths.is_empty() {
+        imports(&window, paths);
+    }
+    // A smoke run only succeeds once the real workbench has mounted and
+    // selected its initial dataset through the authenticated API.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SPARKLES_DESKTOP_SMOKE").is_some() {
+        let _ = window.eval_with_callback(include_str!("smoke.js"), move |result| {
+            eprintln!("Sparkles desktop smoke: {result}");
+            app.exit(if result == "true" { 0 } else { 1 });
+        });
+    }
+    StatusCode::NO_CONTENT
 }
 
 fn assets(app: &AppHandle) -> Router {
@@ -192,10 +193,7 @@ fn external(app: &AppHandle, url: &Url) {
 }
 
 fn close(app: &AppHandle, label: &str) {
-    let server = workspaces(app).close(label);
-    if let Some(server) = server {
-        shutdown(vec![server]);
-    }
+    workspaces(app).close(label);
 }
 
 fn open_window(app: &AppHandle, path: &Path) -> Result<()> {
@@ -236,7 +234,39 @@ fn open_window(app: &AppHandle, path: &Path) -> Result<()> {
     menu::refresh(app)
 }
 
+// The single-instance callback and macOS Opened can run before setup.
+// Serialize the handoff so an invocation cannot miss the first window.
+#[derive(Default)]
+struct LaunchFiles {
+    ready: bool,
+    pending: Vec<PathBuf>,
+}
+
+impl LaunchFiles {
+    fn receive(&mut self, paths: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
+        if self.ready {
+            Some(paths)
+        } else {
+            self.pending.extend(paths);
+            None
+        }
+    }
+
+    fn ready(&mut self) -> Vec<PathBuf> {
+        self.ready = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
 fn open_files(app: &AppHandle, paths: Vec<PathBuf>) {
+    let Some(paths) = app
+        .state::<Mutex<LaunchFiles>>()
+        .lock()
+        .unwrap()
+        .receive(paths)
+    else {
+        return;
+    };
     if let Some(window) = active(app) {
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -247,7 +277,16 @@ fn open_files(app: &AppHandle, paths: Vec<PathBuf>) {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let pending = vec![]; // macOS delivers paths in RunEvent::Opened.
+    #[cfg(not(target_os = "macos"))]
+    let pending = std::env::args_os().skip(1).map(PathBuf::from).collect();
     tauri::Builder::default()
+        .manage(Mutex::new(LaunchFiles {
+            ready: false,
+            pending,
+        }))
+        .manage(closing::Guard::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             let paths = args
                 .into_iter()
@@ -268,11 +307,8 @@ fn main() -> Result<()> {
             std::fs::create_dir_all(&data)?;
             app.manage(Mutex::new(Workspaces::new(history)?));
             open_window(app.handle(), &data)?;
-            #[cfg(not(target_os = "macos"))]
-            open_files(
-                app.handle(),
-                std::env::args_os().skip(1).map(PathBuf::from).collect(),
-            );
+            let paths = app.state::<Mutex<LaunchFiles>>().lock().unwrap().ready();
+            open_files(app.handle(), paths);
             Ok(())
         })
         .on_menu_event(|app, event| report(app, menu::handle(app, event.id().as_ref())))
@@ -294,6 +330,21 @@ fn main() -> Result<()> {
             } => workspaces(app).last_focused = Some(label),
             RunEvent::WindowEvent {
                 label,
+                event: WindowEvent::CloseRequested { api, .. },
+                ..
+            } => {
+                api.prevent_close();
+                closing::request(app, Some(&label), 0);
+            }
+            RunEvent::ExitRequested { api, code, .. }
+                if !app.state::<closing::Guard>().approved()
+                    && !app.webview_windows().is_empty() =>
+            {
+                api.prevent_exit();
+                closing::request(app, None, code.unwrap_or(0));
+            }
+            RunEvent::WindowEvent {
+                label,
                 event: WindowEvent::Destroyed,
                 ..
             } => close(app, &label),
@@ -304,11 +355,55 @@ fn main() -> Result<()> {
                     .filter_map(|u| u.to_file_path().ok())
                     .collect(),
             ),
+            RunEvent::MainEventsCleared => {
+                if let Some(work) = app.try_state::<Mutex<Workspaces>>() {
+                    let result = work
+                        .try_lock()
+                        .map(|mut work| work.reap(std::time::Duration::ZERO));
+                    if let Ok(result) = result {
+                        report(app, result);
+                    }
+                }
+            }
             RunEvent::Exit => {
-                let servers = workspaces(app).take_all();
-                shutdown(servers);
+                if let Err(e) = workspaces(app).shutdown() {
+                    eprintln!("Sparkles shutdown: {e:#}");
+                }
             }
             _ => {}
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_start_files_wait_for_window_and_selected_dataset() {
+        let mut launch = LaunchFiles::default();
+        let file = PathBuf::from("ontology.owl");
+        assert!(launch.receive(vec![file.clone()]).is_none());
+        let mut view = workspace::View {
+            path: PathBuf::new(),
+            dataset: None,
+            pending: launch.ready(),
+            zoom: 100,
+        };
+        assert!(view.select(None).is_empty());
+        assert_eq!(view.select(Some("main".into())), vec![file]);
+        assert!(view.select(Some("second".into())).is_empty());
+    }
+
+    #[test]
+    fn second_invocation_during_setup_preserves_both_selections() {
+        let mut launch = LaunchFiles::default();
+        let first = PathBuf::from("one.rdf");
+        let second = PathBuf::from("two.ttl");
+        assert!(launch.receive(vec![first.clone()]).is_none());
+        assert!(launch.receive(vec![second.clone()]).is_none());
+        assert_eq!(launch.ready(), vec![first.clone(), second]);
+        assert_eq!(launch.receive(vec![first.clone()]), Some(vec![first]));
+        assert!(launch.pending.is_empty());
+    }
 }

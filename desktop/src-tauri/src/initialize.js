@@ -11,6 +11,28 @@
     return send(input, { ...init, headers });
   };
 
+  // Browse uses ordinary download anchors in the browser. An anchor cannot
+  // supply our bearer, so fetch the same entity and save its bytes locally.
+  document.addEventListener('click', async event => {
+    const link = event.target.closest?.('a[download][data-format]');
+    if (!link || !local(link.href) || event.defaultPrevented) return;
+    event.preventDefault();
+    try {
+      const response = await fetch(link.href, { redirect: 'error' });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const name = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/i)?.[1];
+      if (!name) throw new Error('Missing download filename');
+      // Some WebViews ignore <a download> on Blob URLs. The native dialog
+      // alone chooses the destination, including overwrite confirmation.
+      const saved = await fetch('/$/desktop/save', {
+        method: 'POST', headers: { 'X-Sparkles-Filename': name }, body: await response.blob(),
+      });
+      if (!saved.ok) throw new Error('HTTP ' + saved.status);
+    } catch (error) {
+      alert('Could not download entity: ' + error.message);
+    }
+  }, true);
+
   const open = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) {
     open.call(this, method, url, ...rest);

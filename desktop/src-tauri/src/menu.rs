@@ -33,7 +33,7 @@ pub fn refresh(app: &AppHandle) -> Result<()> {
             "CmdOrCtrl+O",
         )?)
         .separator()
-        .close_window();
+        .item(&item("close", "Close Window", "CmdOrCtrl+W")?);
     #[cfg(not(target_os = "macos"))]
     let file = file.item(&item("quit", "Quit", "CmdOrCtrl+Q")?);
     let edit = SubmenuBuilder::new(app, "Edit")
@@ -99,7 +99,7 @@ fn open(app: &AppHandle, path: std::path::PathBuf) -> Result<()> {
 
 pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
     match id {
-        "quit" => app.exit(0),
+        "quit" => crate::closing::request(app, None, 0),
         "docs" => app
             .opener()
             .open_url("https://sparkles.kclj.io/", None::<&str>)?,
@@ -157,6 +157,7 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
                             }
                         });
                 }
+                "close" => window.close()?,
                 "reload" => window.reload()?,
                 "tools" if window.is_devtools_open() => window.close_devtools(),
                 "tools" => window.open_devtools(),

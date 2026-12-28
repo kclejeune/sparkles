@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 anyhow = "1"
 axum = "0.8"
 getrandom = "0.4"
+http-body-util = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

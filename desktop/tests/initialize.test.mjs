@@ -9,11 +9,11 @@ const init = readFileSync(new URL('../src-tauri/src/initialize.js', import.meta.
   .replace('__TOKEN__', 'sample')
   .replace('__LABEL__', 'workbench-1');
 
-function webview(href = origin + '/ui/', framed = false) {
+function webview(href = origin + '/ui/', framed = false, response) {
   const calls = [];
   const window = {
     Headers, Request, URL,
-    fetch(input, init) { calls.push([input, init]); },
+    fetch(input, init) { calls.push([input, init]); return response; },
     WebSocket: class {
       constructor(url, protocols) { this.protocols = protocols; }
     },
@@ -23,7 +23,9 @@ function webview(href = origin + '/ui/', framed = false) {
     },
     MutationObserver: class { observe() {} },
     location: new URL(href),
-    document: {},
+    document: {
+      addEventListener(event, handler) { this[event] = handler; },
+    },
   };
   window.window = window;
   window.top = framed ? {} : window;
@@ -61,4 +63,29 @@ test('foreign pages, API documents and subframes receive no credentials', () => 
     window.fetch(origin + '/$/whoami');
     assert.equal(calls[0][1], undefined);
   }
+});
+
+test('entity anchors save the authenticated RDF bytes with the server filename', async () => {
+  const rdf = '<urn:s> <urn:p> <urn:o> .';
+  const response = new Response(rdf, { headers: {
+    'Content-Type': 'text/turtle',
+    'Content-Disposition': 'attachment; filename="subject.ttl"',
+  } });
+  const { window, calls } = webview(undefined, false, response);
+  const href = origin + '/$/ontology/main/term?iri=urn%3As&format=ttl';
+  let prevented = false;
+  await window.document.click({
+    target: { closest: () => ({ href, dataset: { format: 'ttl' } }) },
+    preventDefault() { prevented = true; },
+  });
+  assert.ok(prevented);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][0], href);
+  assert.equal(calls[0][1].headers.get('Authorization'), 'Bearer sample');
+  const [url, init] = calls[1];
+  assert.equal(url, '/$/desktop/save');
+  assert.equal(init.method, 'POST');
+  assert.equal(init.headers.get('Authorization'), 'Bearer sample');
+  assert.equal(init.headers.get('X-Sparkles-Filename'), 'subject.ttl');
+  assert.equal(await init.body.text(), rdf);
 });

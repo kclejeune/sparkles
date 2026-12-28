@@ -74,11 +74,17 @@ impl Session {
     }
 }
 
+const GRACE: Duration = Duration::from_secs(2);
+// One shared budget across all workspaces, including the HTTP grace period,
+// cancellation of blocking requests, worker drain and final flush.
+pub const SHUTDOWN_WAIT: Duration = GRACE
+    .saturating_add(shutdown::CANCEL_WAIT.saturating_mul(2))
+    .saturating_add(Duration::from_secs(1));
+
 pub struct Server {
-    pub path: PathBuf,
     pub session: Session,
     stop: Option<watch::Sender<()>>,
-    done: mpsc::Receiver<()>,
+    done: mpsc::Receiver<Result<()>>,
 }
 
 impl Server {
@@ -133,27 +139,22 @@ impl Server {
                         control.drain();
                         let _ = drain.send(());
                     });
-                    shutdown::drain(
-                        std::future::IntoFuture::into_future(serve),
-                        draining,
-                        Duration::from_secs(2),
-                    )
-                    .await
+                    shutdown::drain(std::future::IntoFuture::into_future(serve), draining, GRACE)
+                        .await
                 });
-                if let Err(e) = result {
-                    eprintln!("Sparkles listener failed: {e}");
-                }
-                runtime.shutdown_timeout(shutdown::CANCEL_WAIT);
-                if let Err(e) = managed.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT)
-                {
-                    eprintln!("Sparkles worker shutdown: {e:#}");
-                }
+                // Do not detach Tokio blocking jobs that may still hold the catalog.
+                // The desktop bounds its wait, keeping the completion handle on timeout.
+                drop(runtime);
+                let workers = managed.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT);
                 auth::flush(&state);
                 drop(state);
-                let _ = finished.send(());
+                let _ = finished.send(
+                    result
+                        .context("Sparkles listener failed")
+                        .and(workers.context("Sparkles worker shutdown failed")),
+                );
             })?;
         Ok(Self {
-            path,
             session,
             stop: Some(stop),
             done,
@@ -165,10 +166,21 @@ impl Server {
         self.stop.take();
     }
 
-    pub fn wait(&self, timeout: Duration) -> Result<()> {
-        self.done
-            .recv_timeout(timeout)
-            .context("workspace shutdown did not complete")
+    /// None means that the caller must retain this server and wait again.
+    pub fn completion(&self, timeout: Duration) -> Option<Result<()>> {
+        match self.done.recv_timeout(timeout) {
+            Ok(result) => Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(anyhow::anyhow!(
+                "Workspace thread terminated unexpectedly"
+            ))),
+        }
+    }
+
+    #[cfg(test)]
+    fn wait(&self) -> Result<()> {
+        self.completion(SHUTDOWN_WAIT)
+            .context("Workspace shutdown timed out")?
     }
 }
 
@@ -271,7 +283,7 @@ mod tests {
         assert_eq!(who["principal"]["kind"], "local");
         let old = session.clone();
         server.stop();
-        server.wait(Duration::from_secs(8))?;
+        server.wait()?;
         assert!(client.get(&old.origin).send().is_err());
         let mut reopened = start(dir.path())?;
         assert_ne!(old.token, reopened.session.token);
@@ -284,7 +296,7 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         reopened.stop();
-        reopened.wait(Duration::from_secs(8))
+        reopened.wait()
     }
 
     #[test]
@@ -303,7 +315,7 @@ mod tests {
                 .is_err()
         );
         server.stop();
-        server.wait(Duration::from_secs(8))?;
+        server.wait()?;
         assert!(
             runtime
                 .block_on(server.session.import("main", &file))
@@ -326,7 +338,42 @@ mod tests {
             "{result}"
         );
         reopened.stop();
-        reopened.wait(Duration::from_secs(8))
+        reopened.wait()
+    }
+
+    #[test]
+    fn entity_download_is_authenticated_and_contains_imported_rdf() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("example.ttl");
+        std::fs::write(
+            &file,
+            "<http://example.com/Professor> a <http://www.w3.org/2002/07/owl#Class> .",
+        )?;
+        let mut server = start(dir.path())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(server.session.import("main", &file))?;
+        let client = reqwest::blocking::Client::builder().no_proxy().build()?;
+        let url = format!(
+            "{}/$/ontology/main/term?iri=http%3A%2F%2Fexample.com%2FProfessor&format=ttl",
+            server.session.origin
+        );
+        assert_eq!(client.get(&url).send()?.status(), StatusCode::UNAUTHORIZED);
+        let response = client
+            .get(url)
+            .bearer_auth(&server.session.token)
+            .send()?
+            .error_for_status()?;
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()?
+                .starts_with("text/turtle")
+        );
+        let rdf = response.text()?;
+        assert!(rdf.contains("Professor") && rdf.contains("Class"), "{rdf}");
+        server.stop();
+        server.wait()
     }
 
     #[test]
@@ -361,7 +408,7 @@ mod tests {
         );
         assert!(!response.contains(&server.session.token));
         server.stop();
-        server.wait(Duration::from_secs(8))
+        server.wait()
     }
 
     #[test]
