@@ -56,8 +56,28 @@ pub enum Subject {
 use Placement::*;
 use Subject::*;
 
-/// The placement of every registered file.
-pub const REGISTRY: &[(Subject, Placement)] = &[
+/// Dataset config carried by the dataset-config/1 extension. Existing files
+/// have their own capture and validation rules, including retained history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupDisposition {
+    Existing,
+    Live,
+    Paused,
+    Exclude,
+}
+
+// Keep the public replication table independent of backup policy.
+macro_rules! registry {
+    ($(($subject:expr, $placement:ident $(, $backup:ident)?)),* $(,)?) => {
+        /// The placement of every registered file.
+        pub const REGISTRY: &[(Subject, Placement)] = &[$(($subject, $placement)),*];
+        const BACKUP: &[(Subject, BackupDisposition)] = &[
+            $($(($subject, BackupDisposition::$backup),)?)*
+        ];
+    };
+}
+
+registry! {
     // ---- file kinds
     (Kind("dataset"), Stream),
     (Kind("index"), Stream),
@@ -122,78 +142,78 @@ pub const REGISTRY: &[(Subject, Placement)] = &[
     (Kind("backup-data-keys"), NotDataset),
     (Kind("backup-recipients"), NotDataset),
     // ---- followed settings, the allowlist of the settings endpoint
-    (Dataset("queries.json"), Followed),
-    (Dataset("reasoning.json"), Followed),
-    (Dataset("rdfs.json"), Followed),
-    (Dataset("rdfs-schema.nt"), Followed),
-    (Dataset("query-reasoning.json"), Followed),
-    (Dataset("validation.json"), Followed),
-    (Dataset("validation-shapes.ttl"), Followed),
-    (Dataset("validation-schema.shex"), Followed),
-    (Dataset("validation-schema.json"), Followed),
-    (Dataset("text.json"), Followed),
-    (Dataset("geo.json"), Followed),
-    (Dataset("vector.json"), Followed),
+    (Dataset("queries.json"), Followed, Existing),
+    (Dataset("reasoning.json"), Followed, Existing),
+    (Dataset("rdfs.json"), Followed, Live),
+    (Dataset("rdfs-schema.nt"), Followed, Live),
+    (Dataset("query-reasoning.json"), Followed, Live),
+    (Dataset("validation.json"), Followed, Existing),
+    (Dataset("validation-shapes.ttl"), Followed, Existing),
+    (Dataset("validation-schema.shex"), Followed, Existing),
+    (Dataset("validation-schema.json"), Followed, Existing),
+    (Dataset("text.json"), Followed, Existing),
+    (Dataset("geo.json"), Followed, Existing),
+    (Dataset("vector.json"), Followed, Existing),
     (DatasetDir("validation"), Followed),
     // typed fields of the settings document rather than files of it
-    (Dataset("prefixes.json"), Followed),
-    (Dataset("prefixes-removed.json"), Followed),
+    (Dataset("prefixes.json"), Followed, Existing),
+    (Dataset("prefixes-removed.json"), Followed, Existing),
     // ---- the settings that a capture carries and the settings endpoint does not
-    (Dataset("describe.json"), Inherited),
-    (Dataset("aggregate-errors.json"), Inherited),
-    (Dataset("mappings.json"), Inherited),
-    (Dataset("algo.json"), Inherited),
-    (Dataset("reasoning-imports.json"), Inherited),
-    (Dataset("graphql.json"), Inherited),
-    (Dataset("cypher.json"), Inherited),
-    (Dataset("gate.json"), Inherited),
-    (Dataset("managed.json"), Inherited),
-    (Dataset("evidence.json"), Inherited),
-    (Dataset("jobs.json"), Inherited),
+    (Dataset("describe.json"), Inherited, Existing),
+    (Dataset("aggregate-errors.json"), Inherited, Existing),
+    (Dataset("mappings.json"), Inherited, Existing),
+    (Dataset("algo.json"), Inherited, Existing),
+    (Dataset("reasoning-imports.json"), Inherited, Existing),
+    (Dataset("graphql.json"), Inherited, Existing),
+    (Dataset("cypher.json"), Inherited, Existing),
+    (Dataset("gate.json"), Inherited, Existing),
+    (Dataset("managed.json"), Inherited, Existing),
+    (Dataset("evidence.json"), Inherited, Existing),
+    (Dataset("jobs.json"), Inherited, Existing),
     // later marks do not reach a replica, so a primary refuses to replicate a dataset that
     // has a marked graph
-    (Dataset(crate::view_contract::graphs::FILE), Inherited),
-    (Dataset(crate::mirror::FILE), Inherited),
-    (Dataset(crate::store::INDEX_SETTINGS_FILE), Inherited),
-    (Dataset("origin.json"), Inherited),
+    (Dataset(crate::view_contract::graphs::FILE), Inherited, Existing),
+    (Dataset(crate::mirror::FILE), Inherited, Existing),
+    (Dataset(crate::store::INDEX_SETTINGS_FILE), Inherited, Existing),
+    (Dataset("origin.json"), Inherited, Existing),
     // ---- the dataset's other settings
-    (Dataset("branches.json"), Definition),
-    (Dataset("branch.json"), Definition),
-    (Dataset("assistant.json"), Definition),
-    (Dataset("memory.json"), Definition),
-    (Dataset("ingest.json"), Definition),
-    (Dataset("asks.json"), Definition),
-    (Dataset("query-suggestions.json"), Definition),
-    (Dataset("review.json"), Definition),
-    (Dataset("graphrag.json"), Definition),
-    (Dataset("temporal.json"), Definition),
-    (Dataset("paths.json"), Definition),
-    (Dataset("forms.json"), Definition),
-    (Dataset("backup.json"), Definition),
-    (Dataset("git-sync.json"), Definition),
-    (Dataset("ontology-imports.json"), Definition),
-    (Dataset("ontology-classify.json"), Definition),
-    (Dataset("view.json"), Definition),
-    (Dataset("merge-request.json"), Definition),
-    (Dataset("service-cache.json"), NodeOperational),
-    (Dataset("compaction.json"), NodeOperational),
-    (Dataset("quota.json"), NodeOperational),
-    (Dataset("changelog.json"), NodeOperational),
-    (Dataset("history.json"), NodeOperational),
-    (Dataset(crate::holds::FILE), NodeOperational),
-    (Dataset(super::REPLICATION_FILE), NodeOperational),
-    (Dataset("restore.json"), NodeOperational),
-    (Dataset("maintenance.json"), NodeOperational),
+    (Dataset("branches.json"), Definition, Exclude),
+    (Dataset("branch.json"), Definition, Exclude),
+    (Dataset("assistant.json"), Definition, Live),
+    (Dataset("memory.json"), Definition, Paused),
+    (Dataset("ingest.json"), Definition, Live),
+    (Dataset("asks.json"), Definition, Exclude),
+    (Dataset("query-suggestions.json"), Definition, Exclude),
+    (Dataset("review.json"), Definition, Exclude),
+    (Dataset("graphrag.json"), Definition, Paused),
+    (Dataset("temporal.json"), Definition, Live),
+    (Dataset("paths.json"), Definition, Live),
+    (Dataset("forms.json"), Definition, Live),
+    (Dataset("backup.json"), Definition, Live),
+    (Dataset("git-sync.json"), Definition, Paused),
+    (Dataset("ontology-imports.json"), Definition, Live),
+    (Dataset("ontology-classify.json"), Definition, Paused),
+    (Dataset("view.json"), Definition, Existing),
+    (Dataset("merge-request.json"), Definition, Exclude),
+    (Dataset("service-cache.json"), NodeOperational, Exclude),
+    (Dataset("compaction.json"), NodeOperational, Exclude),
+    (Dataset("quota.json"), NodeOperational, Exclude),
+    (Dataset("changelog.json"), NodeOperational, Exclude),
+    (Dataset("history.json"), NodeOperational, Existing),
+    (Dataset(crate::holds::FILE), NodeOperational, Exclude),
+    (Dataset(super::REPLICATION_FILE), NodeOperational, Exclude),
+    (Dataset("restore.json"), NodeOperational, Exclude),
+    (Dataset("maintenance.json"), NodeOperational, Exclude),
     // the changes that were made to the settings on this node
-    (Dataset("settings-log.jsonl"), NodeOperational),
-    (Dataset("verify.json"), NodeOperational),
-    (Dataset("rename.json"), NodeOperational),
-    (Dataset("graphrag/state.json"), NodeOperational),
-    (Dataset("graphrag/ledger.json"), NodeOperational),
-    (Dataset("validation-status.json"), NodeDerived),
-    (Dataset("text.pending.json"), NodeDerived),
-    (Dataset("text.snapshot.json"), NodeDerived),
-    (Dataset("reasoning-generalized.json"), NodeDerived),
+    (Dataset("settings-log.jsonl"), NodeOperational, Exclude),
+    (Dataset("verify.json"), NodeOperational, Exclude),
+    (Dataset("rename.json"), NodeOperational, Exclude),
+    (Dataset("graphrag/state.json"), NodeOperational, Exclude),
+    (Dataset("graphrag/ledger.json"), NodeOperational, Exclude),
+    (Dataset("validation-status.json"), NodeDerived, Exclude),
+    (Dataset("text.pending.json"), NodeDerived, Exclude),
+    (Dataset("text.snapshot.json"), NodeDerived, Exclude),
+    (Dataset("reasoning-generalized.json"), NodeDerived, Exclude),
     // ---- the data directory
     (Server("config.json"), Cluster),
     (Server("models.json"), Cluster),
@@ -215,7 +235,24 @@ pub const REGISTRY: &[(Subject, Placement)] = &[
     (Server("sessions.json"), NodeSecret),
     (Server("device-grants.json"), NodeSecret),
     (Server(".key-epoch.json"), NodeSecret),
-];
+}
+
+/// New backup settings only. Replication has its own payload contract.
+pub fn dataset_configs() -> impl Iterator<Item = (&'static str, BackupDisposition)> {
+    BACKUP
+        .iter()
+        .filter_map(|&(subject, disposition)| match (subject, disposition) {
+            (Dataset(name), BackupDisposition::Live | BackupDisposition::Paused) => {
+                Some((name, disposition))
+            }
+            _ => None,
+        })
+}
+
+/// Restore policy of a dataset-config/1 file, if any.
+pub fn dataset_config(path: &str) -> Option<BackupDisposition> {
+    dataset_configs().find_map(|(name, policy)| (name == path).then_some(policy))
+}
 
 /// The placement of `subject`, or `None` for a file that the registry does not know. A
 /// caller treats an unknown file as one that must not leave the node.
@@ -269,6 +306,13 @@ mod tests {
         }
         // no entry outlives the kind it names
         for (subject, _) in REGISTRY {
+            if let Dataset(name) = subject {
+                assert_eq!(
+                    BACKUP.iter().filter(|(s, _)| s == subject).count(),
+                    1,
+                    "classify backup of {name}"
+                );
+            }
             if let Kind(id) = subject {
                 assert!(crate::formats::kind(id).is_some(), "{id} is no file kind");
             }

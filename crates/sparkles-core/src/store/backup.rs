@@ -1689,7 +1689,12 @@ impl BackupCapture {
         directories.insert(tmp.path().join(&self.generation));
         let mut buf = vec![0u8; 1 << 20];
         let mut write_member = |f: &CapturedFile| -> Result<()> {
-            let path = tmp.path().join(&f.path);
+            use crate::replication::registry::{BackupDisposition, dataset_config};
+            let path = if dataset_config(&f.path) == Some(BackupDisposition::Paused) {
+                tmp.path().join("restore-paused").join(&f.path)
+            } else {
+                tmp.path().join(&f.path)
+            };
             if let Some(p) = path.parent() {
                 std::fs::create_dir_all(p)?;
                 let mut ancestor = Some(p);
@@ -1826,6 +1831,22 @@ const OPTIONAL_META: [&str; 23] = [
     "cypher.json",
     "gate.json",
 ];
+
+// These files belong to repository backups, never to replication seeds.
+fn capture_dataset_configs(root: &Path, files: &mut Vec<CapturedFile>) -> Result<()> {
+    super::require_real_dir(root, "dataset backup root")?;
+    for (name, _) in crate::replication::registry::dataset_configs() {
+        if let Some(bytes) = super::read_real_file_opt(&root.join(name), name)? {
+            files.push(CapturedFile {
+                path: name.into(),
+                kind: FileKind::Meta,
+                len: bytes.len() as u64,
+                src: FileSource::Bytes(bytes.into()),
+            });
+        }
+    }
+    Ok(())
+}
 
 // A prune can install a checkpoint after the capture read dataset.json.
 // Fence the actual file set, including materialized and memory snapshots.
@@ -2756,15 +2777,14 @@ impl Store {
             files.push(meta_file(name, bytes));
         }
         if let Some(root) = &self.root {
+            capture_dataset_configs(root, &mut files)?;
             for name in OPTIONAL_META {
                 check_preparation()?;
                 if files.iter().any(|f| f.path == name) {
                     continue;
                 }
-                match std::fs::read(root.join(name)) {
-                    Ok(bytes) => files.push(meta_file(name, bytes)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
+                if let Some(bytes) = super::read_real_file_opt(&root.join(name), name)? {
+                    files.push(meta_file(name, bytes));
                 }
             }
         } else {
@@ -3317,6 +3337,9 @@ impl Store {
             "prefixes.json",
             serde_json::to_vec_pretty(&prefixes).unwrap(),
         ));
+        if lease_kind == crate::history::LeaseKind::Backup {
+            capture_dataset_configs(root, &mut files)?;
+        }
         for name in OPTIONAL_META {
             check_preparation()?;
             if name == super::source_manifests::CURRENT && self.is_branch() {
@@ -3328,10 +3351,8 @@ impl Store {
             {
                 continue;
             }
-            match std::fs::read(root.join(name)) {
-                Ok(b) => files.push(meta(name, b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+            if let Some(bytes) = super::read_real_file_opt(&root.join(name), name)? {
+                files.push(meta(name, bytes));
             }
         }
         protect_capture_reader(&mut files, &snap.generation.meta)?;

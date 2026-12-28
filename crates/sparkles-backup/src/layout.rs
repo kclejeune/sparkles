@@ -209,7 +209,10 @@ pub const ROOT_FILES: [&str; 36] = [
 /// and a file name of `[A-Za-z0-9._-]{1,64}` other than `.` and `..`. Anything else
 /// (absolute paths, `..`, more levels) is refused before a path is joined.
 pub fn valid_backup_path(p: &str) -> bool {
-    if ROOT_FILES.contains(&p) || configuration_history_path(p) || source_manifest_seq(p).is_some()
+    if ROOT_FILES.contains(&p)
+        || crate::dataset_config::included(p)
+        || configuration_history_path(p)
+        || source_manifest_seq(p).is_some()
     {
         return true;
     }

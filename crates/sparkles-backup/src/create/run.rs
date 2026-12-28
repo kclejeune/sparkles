@@ -14,6 +14,18 @@ impl Repository {
         server: Option<&Path>,
         o: &CreateOptions,
     ) -> Result<BackupSummary> {
+        self.create_run_with_config(sources, server, o, crate::RunConfig::default)
+            .await
+    }
+
+    /// Snapshot the accepted generation around the two reads of runtime files.
+    pub async fn create_run_with_config(
+        &self,
+        sources: Vec<(Source, CreateOptions)>,
+        server: Option<&Path>,
+        o: &CreateOptions,
+        config: impl Fn() -> crate::RunConfig,
+    ) -> Result<BackupSummary> {
         o.ctl.check()?;
         if self.config.readonly {
             return Err(read_only(&self.config.name));
@@ -25,7 +37,7 @@ impl Repository {
             ));
         }
         let guard = lock::acquire(self, LockKind::Shared, LockOperation::Create, &o.ctl).await?;
-        let result = self.run_locked(sources, server, o, &guard).await;
+        let result = self.run_locked(sources, server, o, &guard, config).await;
         if let Err(e) = guard.release().await {
             tracing::warn!("releasing a run lock: {e}");
         }
@@ -38,6 +50,7 @@ impl Repository {
         server: Option<&Path>,
         o: &CreateOptions,
         guard: &lock::LockGuard,
+        config: impl Fn() -> crate::RunConfig,
     ) -> Result<BackupSummary> {
         let started = Instant::now();
         let created = crate::now_rfc3339();
@@ -46,7 +59,7 @@ impl Repository {
             .iter()
             .map(|(s, o)| (o.dataset_name.as_str(), s.dataset_id))
             .collect::<Vec<_>>();
-        let input = Arc::new(run::capture(server, &selection)?);
+        let input = Arc::new(run::capture(server, &selection, config)?);
         let mut members = Vec::new();
         let mut stats = ManifestStats::default();
         let datasets = o.ctl.part(0.0, 0.95);
@@ -179,10 +192,15 @@ impl Repository {
             policy: None,
             run: Some(o.name.clone()),
             note: o.note.clone(),
-            requires: if crate::manifest::generated(&files) {
-                vec![crate::manifest::GENERATION.into()]
-            } else {
-                vec![]
+            requires: {
+                let mut features = Vec::new();
+                if crate::manifest::generated(&files) {
+                    features.push(crate::manifest::GENERATION.into());
+                }
+                if server.is_some() {
+                    features.push(crate::provenance::FEATURE.into());
+                }
+                features
             },
             files,
             stats,

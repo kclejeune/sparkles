@@ -787,6 +787,8 @@ pub struct VerifyRequest {
 pub struct RestoreRecord {
     /// 1
     pub restore_format: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined: Vec<String>,
     pub repository: RestoreRepository,
     pub backup: String,
     pub source: RestoreSource,

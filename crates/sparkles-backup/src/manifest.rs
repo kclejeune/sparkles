@@ -341,6 +341,24 @@ pub(crate) fn validate_controlled(
         ));
     }
     check_generations(m)?;
+    let config = m
+        .files
+        .iter()
+        .any(|f| crate::dataset_config::included(&f.path));
+    if m.requires
+        .iter()
+        .filter(|r| *r == crate::dataset_config::FEATURE)
+        .count()
+        != usize::from(config)
+    {
+        return bad(
+            "requires",
+            "dataset-config/1 must match the dataset settings".into(),
+        );
+    }
+    if seen.contains("rdfs-schema.nt") && !seen.contains("rdfs.json") {
+        return bad("files", "rdfs-schema.nt needs rdfs.json".into());
+    }
     let definitions = m.requires.iter().any(|r| r == "definitions");
     let mut total = 0u64;
     let history_v2 = m
@@ -363,6 +381,11 @@ pub(crate) fn validate_controlled(
                 Code::IncompatibleFormat,
                 format!("unsupported chunker {name:?}"),
             ));
+        }
+        if crate::dataset_config::included(&f.path)
+            && (f.kind != sparkles_core::store::FileKind::Meta || f.definition.is_some())
+        {
+            return bad(&field("path"), "expected dataset settings metadata".into());
         }
         if f.chunker.is_some() {
             chunked_files = true;

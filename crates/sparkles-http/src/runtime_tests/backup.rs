@@ -958,6 +958,7 @@ async fn restored_datasets_name_their_backup() {
     let src = uuid::Uuid::new_v4();
     let rec = sparkles_backup::RestoreRecord {
         restore_format: 1,
+        quarantined: vec![],
         repository: sparkles_backup::RestoreRepository {
             name: "local".into(),
             id: uuid::Uuid::new_v4(),

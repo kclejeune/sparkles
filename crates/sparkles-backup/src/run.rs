@@ -22,10 +22,8 @@ const SERVER_FILES: &[&str] = &[
     "governance.json",
     "connections.json",
     "auth/tokens.json",
-    "auth/users.json",
     "backup/repositories.json",
     "backup/policies.json",
-    "settings.json",
 ];
 
 fn plain_name(name: &str, max: usize) -> bool {
@@ -50,7 +48,9 @@ fn secret(path: &str) -> bool {
 
 pub(crate) fn check_version(m: &Manifest) -> Result<()> {
     if !formats::BACKUP_RUN.reads(m.format)
-        || m.requires.iter().any(|f| f != crate::manifest::GENERATION)
+        || m.requires
+            .iter()
+            .any(|f| f != crate::manifest::GENERATION && f != crate::provenance::FEATURE)
     {
         return Err(BackupError::new(
             Code::IncompatibleFormat,
@@ -107,12 +107,27 @@ pub(crate) fn validate(m: &Manifest, piece: u64, formats: &[u32], ctl: &crate::C
         }
         crate::manifest::validate_controlled(ds, piece, formats, ctl)?;
     }
+    let provenance = m.files.iter().any(|f| f.path == crate::provenance::PATH);
+    if m.requires
+        .iter()
+        .filter(|r| *r == crate::provenance::FEATURE)
+        .count()
+        != usize::from(provenance)
+    {
+        return Err(BackupError::invalid_backup(
+            "requires",
+            "config-provenance/1 must match its run file",
+        ));
+    }
     let mut paths = HashSet::new();
     for f in &m.files {
         ctl.check()?;
         if !(f.path == "config.json"
             || (server
                 && (SERVER_FILES.contains(&f.path.as_str())
+                    // Legacy runs could include these two paths.
+                    || matches!(f.path.as_str(), "auth/users.json" | "settings.json")
+                    || (f.path == crate::provenance::PATH && f.size <= crate::provenance::LIMIT)
                     || storage_pin(&f.path)
                     || secret(&f.path))))
             || !paths.insert(f.path.as_str())
@@ -170,7 +185,46 @@ fn check_file(path: &str, bytes: &[u8]) -> Result<()> {
 
 // Only named regular files, never a directory walk of the data directory.
 // In particular sessions, device grants, key material and temp files stay out.
-fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+#[cfg(unix)]
+pub(crate) fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut fd =
+        open(root, flags | OFlags::DIRECTORY, Mode::empty()).map_err(std::io::Error::from)?;
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let flags = if parts.peek().is_some() {
+            flags | OFlags::DIRECTORY
+        } else {
+            flags
+        };
+        fd = match openat(&fd, part, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(BackupError::invalid_backup(
+                    path,
+                    "use regular files under the data directory and mount declarations separately. Symbolic links are not supported",
+                ));
+            }
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        };
+    }
+    let mut file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(BackupError::invalid_backup(
+            path,
+            "expected a regular settings file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let mut p = root.to_path_buf();
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -216,9 +270,14 @@ pub fn secrets_guard() -> std::sync::MutexGuard<'static, ()> {
 pub(crate) fn capture(
     root: Option<&Path>,
     members: &[(&str, uuid::Uuid)],
+    config: impl Fn() -> crate::RunConfig,
 ) -> Result<Vec<CapturedFile>> {
     let _guard = secrets_guard();
-    let files = capture_once(root, members)?;
+    if let Some(root) = root {
+        crate::restore::check_directory(root)?;
+    }
+    let before = root.map(|_| config());
+    let mut files = capture_once(root, members)?;
     // Settings writers replace individual files atomically. Reject a changing
     // set instead of mixing revisions across a registration and its policy.
     if root.is_some() {
@@ -228,6 +287,16 @@ pub(crate) fn capture(
         }) {
             return Err(BackupError::new(Code::InvalidRequest, "server settings changed during capture, retry"));
         }
+    }
+    if let Some(before) = before {
+        if before.effective != config().effective {
+            return Err(BackupError::new(
+                Code::InvalidRequest,
+                "server configuration changed during capture, retry",
+            ));
+        }
+        let bytes = crate::provenance::encode(before, &files)?;
+        files.push(meta(crate::provenance::PATH, bytes));
     }
     Ok(files)
 }
@@ -321,10 +390,21 @@ fn capture_once(root: Option<&Path>, members: &[(&str, uuid::Uuid)]) -> Result<V
     Ok(files)
 }
 
-pub(crate) fn check_download(root: &Path, m: &Manifest) -> Result<()> {
+pub(crate) fn check_download(
+    root: &Path,
+    m: &Manifest,
+) -> Result<(Vec<String>, Option<crate::ConfigProvenance>)> {
+    let mut provenance = None;
+    let mut quarantined = Vec::new();
     for f in &m.files {
         let path = root.join(&f.path);
-        let bytes = fs::read(&path)?;
+        let bytes = read(root, &f.path)?
+            .ok_or_else(|| BackupError::invalid_backup(&f.path, "missing server file"))?;
+        if f.path == crate::provenance::PATH {
+            provenance = Some(crate::provenance::decode(&bytes)?);
+            fs::remove_file(path)?;
+            continue;
+        }
         if f.path == "config.json" {
             let catalog = document(&f.path, &bytes)?;
             let rows = catalog["datasets"]
@@ -364,9 +444,10 @@ pub(crate) fn check_download(root: &Path, m: &Manifest) -> Result<()> {
             let paused = root.join("restore-paused").join(&f.path);
             fs::create_dir_all(paused.parent().expect("paused server file"))?;
             fs::rename(root.join(&f.path), paused)?;
+            quarantined.push(format!("restore-paused/{}", f.path));
         }
     }
-    Ok(())
+    Ok((quarantined, provenance))
 }
 
 /// Disable both direct URLs and named providers before opening a run member.

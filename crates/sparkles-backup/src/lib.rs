@@ -38,6 +38,9 @@ pub mod layout;
 pub mod lock;
 pub mod manifest;
 pub mod policy;
+mod provenance;
+pub use provenance::{ConfigProvenance, ConfigSnapshot, RunConfig};
+mod dataset_config;
 mod registration;
 pub mod repo;
 pub mod restore;
@@ -300,6 +303,9 @@ impl std::fmt::Debug for RestoreOptions {
 /// What [`Repository::restore`] did.
 #[derive(Clone, Debug)]
 pub struct RestoreReport {
+    /// Files withheld from startup, relative to the restored directory.
+    pub quarantined: Vec<String>,
+    pub provenance: Option<ConfigProvenance>,
     pub backup: BackupSummary,
     /// the restored directory's dataset id
     pub dataset_id: Uuid,

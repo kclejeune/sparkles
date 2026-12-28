@@ -141,6 +141,27 @@ struct Reader<'a> {
     versions: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
+/// The destination must be a plain directory or an absent child. Check
+/// existing components before creating missing parents or opening a store.
+pub fn check_directory(path: &Path) -> Result<()> {
+    let mut current = PathBuf::new();
+    for part in path.components() {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(BackupError::new(
+                    Code::InvalidRequest,
+                    "backup and restore directories must not contain symbolic links. Use a real child directory under the volume mount",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 impl Repository {
     /// Recover a dataset or run into a fresh staging directory using only
     /// the protected S3 versions in a trusted inventory. No current object
@@ -205,7 +226,18 @@ impl Repository {
         target: &Path,
         o: &RestoreOptions,
     ) -> Result<crate::BackupSummary> {
+        Ok(self.restore_run_report(name, target, o).await?.backup)
+    }
+
+    /// Publish a whole run and return its restore checklist.
+    pub async fn restore_run_report(
+        &self,
+        name: &str,
+        target: &Path,
+        o: &RestoreOptions,
+    ) -> Result<RestoreReport> {
         let target = std::path::absolute(target)?;
+        check_directory(&target)?;
         let parent = target
             .parent()
             .ok_or_else(|| BackupError::new(Code::InvalidRequest, "invalid data directory"))?;
@@ -233,7 +265,7 @@ impl Repository {
             return Err(e);
         }
         sync_dir(parent)?;
-        Ok(report.backup)
+        Ok(report)
     }
 
     /// [`restore`](Self::restore), with the failure kept apart for verification and
@@ -247,6 +279,7 @@ impl Repository {
     ) -> std::result::Result<RestoreReport, Failure> {
         let t0 = Instant::now();
         o.ctl.check()?;
+        check_directory(tmp)?;
         // created first, so that everything written afterwards is inside it; an
         // existing directory is refused and left alone
         let op = if run.is_some() || !matches!(selection, Selection::Current(_)) {
@@ -344,7 +377,7 @@ impl Repository {
         let own = o.ctl.part(0.0, 0.05);
         self.download(&m, tmp, &own, &reader, lock, space).await?;
         m.members = members;
-        crate::run::check_download(tmp, &m)?;
+        let (mut quarantined, provenance) = crate::run::check_download(tmp, &m)?;
         sync_tree(tmp)?;
         let paused = tmp.join("restore-paused");
         let databases = tmp.join("databases");
@@ -365,6 +398,21 @@ impl Repository {
             let report = self
                 .restore_dataset(ds, &path, &member_options, &reader, lock, Some(&paused))
                 .await?;
+            let name = &report.backup.dataset.name;
+            quarantined.extend(
+                report
+                    .quarantined
+                    .iter()
+                    .map(|p| format!("databases/{name}/{p}")),
+            );
+            if paused
+                .join("databases")
+                .join(name)
+                .join("vector.json")
+                .try_exists()?
+            {
+                quarantined.push(format!("restore-paused/databases/{name}/vector.json"));
+            }
             checks.insert(report.backup.dataset.name, report.check.unwrap_or_default());
         }
         if paused.try_exists()? {
@@ -376,6 +424,8 @@ impl Repository {
         o.ctl.report(1.0, "restored");
         Ok(RestoreReport {
             backup: m.summary(&self.config.name),
+            quarantined,
+            provenance,
             dataset_id: m.id,
             identity: "kept",
             forked_from: None,
@@ -449,7 +499,13 @@ impl Repository {
             .chain(m.dataset.branch.as_ref().map(|b| b.next_ordinal))
             .max()
             .filter(|n| *n > 1);
+        let quarantined: Vec<_> = m
+            .files
+            .iter()
+            .filter_map(|f| crate::dataset_config::paused(&f.path))
+            .collect();
         let record = RestoreRecord {
+            quarantined: quarantined.clone(),
             restore_format: 1,
             repository: RestoreRepository {
                 name: self.config.name.clone(),
@@ -599,6 +655,8 @@ impl Repository {
         o.ctl.report(1.0, "restored");
         Ok(RestoreReport {
             backup: m.summary(&self.config.name),
+            quarantined,
+            provenance: None,
             dataset_id,
             identity: if keep { "kept" } else { "new" },
             forked_from,
@@ -630,9 +688,12 @@ impl Repository {
                 blocking(move || {
                     let mut out = Vec::with_capacity(m.files.len());
                     for f in &m.files {
-                        let p = if f.path.contains('/') {
+                        // Never create an active path for a quarantined setting.
+                        let paused = crate::dataset_config::paused(&f.path);
+                        let path = paused.as_deref().unwrap_or(&f.path);
+                        let p = if path.contains('/') {
                             // Nested directories, created here and never through a link.
-                            sparkles_core::store::definitions::stage_file(&dir, &f.path)
+                            sparkles_core::store::definitions::stage_file(&dir, path)
                                 .map_err(|e| BackupError::invalid_backup("files", e))?
                         } else {
                             dir.join(&f.path)
@@ -721,6 +782,7 @@ impl Repository {
             if m.is_run() {
                 return Ok(());
             }
+            crate::dataset_config::check_download(&dir, &m.files)?;
             let policy = sparkles_core::store::INDEX_SETTINGS_FILE;
             if m.files.iter().any(|f| f.path == policy) {
                 sparkles_core::formats::settings_from_slice::<sparkles_core::store::IndexSettings>(
@@ -1138,6 +1200,8 @@ fn swap_dir_with(
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
+    check_directory(target)?;
+    check_directory(restored)?;
     if !restored.is_dir() {
         return Err(BackupError::new(
             Code::InvalidRequest,

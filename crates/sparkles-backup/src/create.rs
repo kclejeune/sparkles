@@ -335,7 +335,8 @@ impl Repository {
         }
         for (path, content) in &o.extra {
             // the control checkpoint is rendered by the capture alone (spec C26 §7.3)
-            if !layout::ROOT_FILES.contains(&path.as_str())
+            if !(layout::ROOT_FILES.contains(&path.as_str())
+                || crate::dataset_config::included(path))
                 || path == sparkles_core::control::CHECKPOINT_FILE
                 || path == sparkles_core::store::INDEX_SETTINGS_FILE
                 || path == sparkles_core::jobs::FILE
@@ -353,6 +354,7 @@ impl Repository {
                 src: FileSource::Bytes(Arc::from(content.as_slice())),
             });
         }
+        crate::dataset_config::check_capture(&files)?;
         let mut paths = HashSet::new();
         for f in &files {
             let allowed = (!retained.is_empty()
@@ -551,6 +553,12 @@ impl Repository {
             .collect();
         let has_text = entries.iter().any(|e| e.path == "text.json");
         let mut requires = Vec::new();
+        if files
+            .iter()
+            .any(|f| crate::dataset_config::included(&f.path))
+        {
+            requires.push(crate::dataset_config::FEATURE.into());
+        }
         if crate::manifest::generated(&entries) {
             requires.push(crate::manifest::GENERATION.into());
         }

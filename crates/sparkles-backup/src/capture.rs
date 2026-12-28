@@ -62,6 +62,25 @@ impl From<BackupCapture> for Source {
     }
 }
 
+fn check_source(dir: &Path) -> Result<()> {
+    crate::restore::check_directory(dir)?;
+    // Store::open also reads settings. Reject links before that first read.
+    for (name, _) in sparkles_core::replication::registry::dataset_configs() {
+        match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(BackupError::invalid_backup(
+                    name,
+                    "expected a regular dataset file, not a symbolic link",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 impl Source {
     /// A source for the database directory `dir` that no other process has open (the
     /// store's "in use by another process" error otherwise): the same files and the
@@ -82,6 +101,7 @@ impl Source {
         control: &sparkles_core::guard::WriteOptions,
         check: impl FnOnce(&Store, &Store, u64) -> Result<()>,
     ) -> Result<Source> {
+        check_source(dir)?;
         if !dir.join("CURRENT").is_file() {
             return Err(BackupError::new(
                 crate::Code::InvalidRequest,
@@ -124,6 +144,7 @@ impl Source {
         options: &sparkles_core::store::MemoryCaptureOptions,
         check: impl FnOnce(&Store, &Store, u64) -> Result<()>,
     ) -> Result<Source> {
+        check_source(dir)?;
         if branch == "main" {
             return Self::from_closed_dir_checked(dir, false, &Default::default(), check);
         }

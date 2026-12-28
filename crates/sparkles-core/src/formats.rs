@@ -810,6 +810,7 @@ pub const BACKUP_DEFINITION: FileKind = FileKind {
 /// A manifest that requires another feature is refused before anything is written.
 pub const BACKUP_MANIFEST_FEATURES: &[&str] = &[
     "blob-generation/1",
+    "dataset-config/1",
     "definitions",
     "evidence-configuration-history/1",
     "evidence-configuration-history/2",
