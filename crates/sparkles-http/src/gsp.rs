@@ -142,6 +142,21 @@ impl futures_util::Stream for GuardedBody {
     }
 }
 
+/// Include queueing and preparation in the export timeout. Keep the original
+/// duration for the read receipt until serialization starts.
+fn anchor_deadline(
+    opts: &mut sparkles::sparql::QueryOptions,
+    started: std::time::Instant,
+) -> sparkles::Result<()> {
+    if let Some(timeout) = opts.timeout {
+        let relative = started
+            .checked_add(timeout)
+            .ok_or_else(|| sparkles::Error::invalid("query timeout is too large"))?;
+        opts.deadline = Some(opts.deadline.map_or(relative, |d| d.min(relative)));
+    }
+    Ok(())
+}
+
 /// Graph Store GET body: the triples or quads `what` names, of one snapshot,
 /// serialized while scanning (see [`stream`]) under the result-size budget. Returns the
 /// body and, for a body returned whole, its bytes and quads.
@@ -154,9 +169,24 @@ async fn graph_body(
     fmt: OutFormat,
     view: Option<Arc<sparkles::access::GraphAccess>>,
     prepared: Option<sparkles::access::PreparedView>,
-    opts: sparkles::sparql::QueryOptions,
+    mut opts: sparkles::sparql::QueryOptions,
     cancel_guard: sparkles_runtime::obs::CancelOnDrop,
 ) -> ApiResult<(axum::body::Body, Option<(u64, u64)>, Option<StreamAbort>)> {
+    anchor_deadline(&mut opts, std::time::Instant::now())?;
+    opts.timeout = None;
+    let mut cancel = opts
+        .cancel
+        .as_ref()
+        .map(|f| sparkles::task::Cancel::from_flag(f.clone()))
+        .unwrap_or_default();
+    if let Some(sources) = &opts.cancellation {
+        cancel = cancel.with_sources(sources.clone());
+    }
+    let ctl = sparkles::task::Control {
+        cancel,
+        deadline: opts.deadline,
+        ..sparkles::task::Control::none()
+    };
     let quads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counted = quads.clone();
     // an export reads every block once: keep the blocks queries use cached
@@ -169,6 +199,7 @@ async fn graph_body(
     let cancel = cancel_guard.0.clone();
     let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| -> sparkles::Result<()> {
         let _prepared = prepared;
+        ctl.check()?;
         // Fast direct-from-Format-6 streaming path for unrestricted dataset / single-graph
         // exports without RDFS materialization.
         let unrestricted = view.as_ref().is_none_or(|v| v.reads_all());
@@ -219,22 +250,6 @@ async fn graph_body(
                     Export::Graph(g) => Some(g),
                     Export::Dataset | Export::Union => None,
                 };
-                let mut cancel = opts
-                    .cancel
-                    .as_ref()
-                    .map(|f| sparkles::task::Cancel::from_flag(f.clone()))
-                    .unwrap_or_default();
-                if let Some(sources) = &opts.cancellation {
-                    cancel = cancel.with_sources(sources.clone());
-                }
-                let deadline = opts
-                    .deadline
-                    .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t));
-                let ctl = sparkles::task::Control {
-                    cancel,
-                    deadline,
-                    ..sparkles::task::Control::none()
-                };
                 let n = sparkles::dump::dump_snapshot_format(
                     &snap,
                     w,
@@ -277,6 +292,7 @@ async fn graph_body(
               -> sparkles::Result<()> {
             if let Some(mut cursor) = cursor {
                 while let Some(batch) = cursor.next_batch()? {
+                    ctl.check()?;
                     for q in batch.quads() {
                         if matches!(what, Export::Dataset) {
                             s.quad(q)?;
@@ -287,7 +303,7 @@ async fn graph_body(
                     counted.fetch_add(batch.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 s.finish()?;
-                return Ok(());
+                return ctl.check();
             }
             let (perm, prefix) = match what {
                 Export::Graph(g) => (Perm::Gspo, vec![g.0]),
@@ -327,20 +343,29 @@ async fn graph_body(
                 Ok(())
             };
             // serialize while scanning: nothing but the current block is held
-            snap.scan(perm, &prefix, |c| {
-                match c {
-                    Chunk::Block(b, start, end) => {
-                        for i in start..end {
-                            write(&b.key(i))?;
+            snap.scan_checked(
+                perm,
+                &prefix,
+                || ctl.check(),
+                |c| {
+                    match c {
+                        Chunk::Block(b, start, end) => {
+                            for i in start..end {
+                                if (i - start).is_multiple_of(1024) {
+                                    ctl.check()?;
+                                }
+                                write(&b.key(i))?;
+                            }
                         }
+                        Chunk::Row(k) => write(&k)?,
                     }
-                    Chunk::Row(k) => write(&k)?,
-                }
-                Ok(true)
-            })?;
+                    Ok(true)
+                },
+            )?;
+            ctl.check()?;
             counted.store(n, std::sync::atomic::Ordering::Relaxed);
             s.finish()?;
-            Ok(())
+            ctl.check()
         };
         match direct {
             Some(direct) => {
@@ -483,6 +508,7 @@ pub(super) async fn gsp_on(
                 Some(_) => None,
             };
             let mut opts = query_options(&st, &ds, &params);
+            anchor_deadline(&mut opts, std::time::Instant::now())?;
             // The GSP target alone selects the graph. Never inherit a merged
             // default, inferred overlay or SPARQL protocol dataset parameters.
             opts.default_graph_extra.clear();
@@ -547,13 +573,13 @@ pub(super) async fn gsp_on(
                     };
                     let what = match &target {
                         Target::Default => Export::Graph(Id::DEFAULT_GRAPH),
-                        Target::Named(iri) => Export::Graph(
-                            snap.lookup_iri(iri)
-                                .filter(|g| snap.count(Perm::Gspo, &[g.0]).unwrap_or(0) > 0)
-                                .ok_or_else(|| {
-                                    err(StatusCode::NOT_FOUND, format!("no such graph: <{iri}>"))
-                                })?,
-                        ),
+                        Target::Named(iri) => {
+                            let graph = snap.lookup_iri(iri).ok_or_else(|| missing(&target))?;
+                            if snap.count_checked(Perm::Gspo, &[graph.0], &|| prep.check())? == 0 {
+                                return Err(missing(&target));
+                            }
+                            Export::Graph(graph)
+                        }
                         Target::Union => Export::Union,
                         Target::Dataset => Export::Dataset,
                     };
@@ -599,9 +625,7 @@ pub(super) async fn gsp_on(
                         export::selection_graph_count(&snap, view.as_deref(), selected)?;
                     let control = export::CheckControl {
                         cancel: Some(&cancel),
-                        deadline: opts
-                            .deadline
-                            .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t)),
+                        deadline: opts.deadline,
                     };
                     let mut includes = export::snapshot_coverage(&snap, view.as_deref(), selected);
                     let catalog = export::read(&st.resources);
@@ -630,6 +654,7 @@ pub(super) async fn gsp_on(
                             st.limits.max_export_bytes,
                         )
                     });
+                    prep.check()?;
                     // The cursor binds and masks the same original snapshot.
                     let (snap, prepared) = if opts.rdfs.is_some() {
                         (original, None)
@@ -1482,5 +1507,114 @@ mod tests {
         );
         drop(grant);
         assert_eq!(pool.granted(), 0);
+    }
+
+    #[test]
+    fn gsp_intersects_deadlines_and_rejects_overflow() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let first = start + Duration::from_secs(1);
+        let mut opts = sparkles::sparql::QueryOptions {
+            timeout: Some(Duration::from_secs(1)),
+            deadline: Some(start + Duration::from_secs(30)),
+            ..Default::default()
+        };
+        anchor_deadline(&mut opts, start).unwrap();
+        assert_eq!(opts.deadline, Some(first));
+        anchor_deadline(&mut opts, first).unwrap();
+        assert_eq!(opts.deadline, Some(first));
+        opts.timeout = Some(Duration::MAX);
+        assert!(anchor_deadline(&mut opts, start).is_err());
+    }
+
+    fn gsp_fixture() -> (tempfile::TempDir, Arc<AppState>, Arc<Dataset>) {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(
+                dir.path(),
+                StoreOptions::default(),
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let ds = st
+            .attach("ds", sparkles_runtime::state::DbType::Mem, None)
+            .unwrap();
+        (dir, st, ds)
+    }
+
+    #[tokio::test]
+    async fn gsp_preparation_consumes_the_serialization_timeout() {
+        use std::time::{Duration, Instant};
+        let (_dir, st, ds) = gsp_fixture();
+        let snap = ds.store.snapshot();
+        let mut opts = sparkles::sparql::QueryOptions {
+            timeout: Some(Duration::from_millis(40)),
+            deadline: Some(Instant::now() + Duration::from_secs(30)),
+            ..Default::default()
+        };
+        // Model a second spent preparing the snapshot without depending on a timer.
+        anchor_deadline(&mut opts, Instant::now() - Duration::from_secs(1)).unwrap();
+        let receipt = read_receipt::of_export(&ds, &snap, None, false, &opts, None, None);
+        assert_eq!(receipt.caps.time_ms, Some(40));
+        for fmt in [RdfFormat::NQuads, RdfFormat::RdfXml] {
+            let (cancel, guard) = cancel_on_drop();
+            opts.cancel = Some(cancel);
+            let result = graph_body(
+                st.clone(),
+                ds.clone(),
+                snap.clone(),
+                Export::Dataset,
+                OutFormat::Rdf(fmt),
+                None,
+                None,
+                opts.clone(),
+                guard,
+            )
+            .await;
+            let Err(err) = result else {
+                panic!("expected timeout for {fmt:?}")
+            };
+            assert_eq!(err.into_response().status(), StatusCode::REQUEST_TIMEOUT);
+        }
+    }
+
+    #[tokio::test]
+    async fn gsp_stream_holds_cancellation_until_the_reader_disconnects() {
+        use std::sync::atomic::Ordering;
+        let (_dir, st, ds) = gsp_fixture();
+        let value = "x".repeat(4096);
+        let nt: String = (0..1024)
+            .map(|i| format!("<urn:s{i}> <urn:p> \"{value}\" .\n"))
+            .collect();
+        ds.store
+            .load(&[sparkles::io::Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let (cancel, guard) = cancel_on_drop();
+        let opts = sparkles::sparql::QueryOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let (body, whole, _) = graph_body(
+            st,
+            ds.clone(),
+            ds.store.snapshot(),
+            Export::Dataset,
+            OutFormat::Rdf(RdfFormat::NQuads),
+            None,
+            None,
+            opts,
+            guard,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("GSP failed with {}", e.0));
+        assert!(whole.is_none());
+        assert!(!cancel.load(Ordering::Acquire));
+        drop(body);
+        assert!(cancel.load(Ordering::Acquire));
     }
 }

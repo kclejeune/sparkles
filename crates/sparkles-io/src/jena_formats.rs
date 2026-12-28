@@ -2574,7 +2574,7 @@ fn direction(d: BaseDirection) -> &'static str {
 /// Zero-allocation length calculation and single-pass encoding for RDF Protobuf messages.
 #[inline]
 fn pb_varint_len(v: u64) -> usize {
-    (((64 - v.leading_zeros()).max(1) + 6) / 7) as usize
+    (64 - v.leading_zeros()).max(1).div_ceil(7) as usize
 }
 
 #[inline]
