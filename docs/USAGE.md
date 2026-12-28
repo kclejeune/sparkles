@@ -701,12 +701,67 @@ with the fine-grained limits and tuning flags in the *Advanced* groups at the en
 
 #### Deployment limits
 
-`sparkles serve --deployment deployment.json --dry-run` checks the same version 1
-JSON document that startup reads. The plan reports the effective limits under
-`server`, their sources under `provenance` and the computed cache and pool sizes
-under `memory`. Starting without `--dry-run` applies them. Changes to the
-deployment file take effect on restart. The separate `--settings` file retains
-its existing reload and runtime override rules.
+The server, `config check` and `config show --effective` use the same version 1
+configuration. Each `--config PATH` adds a document. Without the flag,
+`SPARKLES_CONFIG` supplies one path. The older `--deployment` spelling still works.
+
+```sh
+sparkles config check --config server.jsonc --config policies.yaml
+sparkles config check --no-preflight --config server.jsonc
+sparkles config show --effective --config server.jsonc --port 3031
+sparkles config schema
+```
+
+The [JSON Schema](schemas/sparkles.schema.json) describes the default build.
+JSON and JSONC allow line and block comments, trailing commas and a string
+`$schema`. YAML uses core scalar types. For example, `0440` is decimal 440 and
+`no` is a string. Quote a mode to preserve leading zeroes. YAML anchors, aliases,
+tags and multiple documents in one file are refused.
+
+Each file needs `version: 1`. An `include` array names files relative to the
+including document. Other paths use the working directory. Except for
+`version`, `include` and `$schema`, a section belongs to one file across all
+roots and includes. Duplicate keys, missing includes and cycles fail validation.
+The check normally validates local references. With `--no-preflight` it reads
+only the configuration documents and their includes, so data directories,
+external policies and credentials need not exist in a build sandbox.
+
+The `settings`, `models`, `rateLimits`, `connections` and `sources` sections take
+an object or a path string. The `auth`, `backup` and `replication` sections take
+paths to their existing policy files. A section and its older path under
+`server` cannot both be present. Inline models use the bare provider, role and
+routing object. The settings section keeps its runtime layers and field locks.
+
+```yaml
+version: 1
+include: [limits.jsonc]
+connections:
+  connections:
+    orders: {kind: sqlite, path: /data/orders.db}
+    archive: {kind: s3, bucket: example, auth: {secret: archive}}
+sources: /etc/sparkles/resources.json
+rateLimits:
+  classes:
+    query: {rate: 60/min}
+```
+
+The connections document uses the named map from `connections.json` and
+cannot accompany `settings.server.connections`. SQLite declarations supply
+mapping connections. Source declarations describe S3 and GCS buckets, Azure
+accounts and containers, or HTTP endpoints. Optional `auth.secret` names a
+secret. Declaring metadata does not install a transfer client. Source loads
+still use the existing HTTP, file and S3 access rules. The sources section
+uses the versioned `resources.json` catalog. A declared catalog serves reads
+and refuses edits while leaving the runtime file intact.
+
+The plan prints server values, their `provenance`, domain `owners` and the
+computed memory budgets. Sources identify the default, file, environment
+variable or flag. The watcher follows roots, includes and live references.
+A failed reload keeps the previous generation and watch set. Settings, models,
+rate limits, connections and sources reload together. Listener and dataset
+changes and changes to the paths of auth, backup and replication files need
+a restart. `GET /$/settings` lists these differences in `pendingRestartFields`.
+Edits to the contents of the original policy files still reload live.
 
 ```json
 {
@@ -720,14 +775,14 @@ its existing reload and runtime override rules.
     "totalQueryMemoryMb": 1024,
     "maxTasks": 2
   },
-  "locked": ["maxUpdateBodyMb"]
+  "pinned": ["maxUpdateBodyMb"]
 }
 ```
 
 The names follow the flags in camel case. Durations are in seconds and memory
 and disk sizes are in MiB. Zero has the same meaning as on the command line.
 An explicit flag takes precedence over an environment value, then the deployment
-value, then the default. A locked field needs a declared value and rejects a
+value, then the default. A pinned field needs a declared value and rejects a
 conflicting override. An unknown field or unsupported version stops startup.
 The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 

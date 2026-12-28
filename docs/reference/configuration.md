@@ -4,9 +4,9 @@ description: Lookup reference for sparkles serve flags, configuration files, env
 
 # Config, flags, and environment
 
-Sparkles resolves configuration in strict precedence order: explicit CLI flags override
-environment variables, environment variables override `--deployment` and `--settings` files,
-and locked settings override per-dataset HTTP API mutations. Operational walkthroughs and
+Explicit CLI flags override environment values, which override the [configuration
+documents](../USAGE.md#deployment-limits). A pinned value rejects a conflicting
+override. Locks in the settings section restrict runtime changes. Operational walkthroughs and
 sizing advice live in [Configuration and sizing](../deploy/configure.md) and
 [Choose a deployment](../deploy/choose-a-deployment.md).
 
@@ -22,7 +22,7 @@ polling on Unix) or requires a process restart.
 | Flag | Default | Reload | Behaviour |
 |---|---|---|---|
 | `--data DIR` | `./data` | `restart` | Directory holding dataset registry, persistent stores, and sealed state. |
-| `--deployment FILE`, `--dry-run` | unset, off | `restart` | Versioned JSON deployment manifest (`SPARKLES_DEPLOYMENT`); `--dry-run` validates and prints plan without binding. |
+| `--config PATH`, `--dry-run` | unset, off | mixed | Repeatable JSONC or YAML inputs accept disjoint sections. The `--deployment` alias remains available. A dry run prints the plan without binding. |
 | `--host ADDR`, `--port N` | `127.0.0.1`, `3030` | `restart` | TCP listener (`SPARKLES_HOST`, `SPARKLES_PORT`; `--port 0` picks an ephemeral port). |
 | `--unix-socket PATH` | unset | `restart` | Unix domain socket listener for local reverse proxies. |
 | `--auth-config FILE` | unset (open) | `live` | TOML authentication and RBAC policy; reloads on SIGHUP or `--watch-config`. |
@@ -107,7 +107,7 @@ credentials, model API keys, and webhook secrets) also read the named variable.
 | `SPARKLES_SERVER` | `default_server` in `credentials.toml` | HTTP or HTTPS URL | Default remote server URL for CLI commands and `Client::from_env`. |
 | `SPARKLES_TOKEN` | Saved token in `credentials.toml` | Non-empty bearer token | Overrides stored bearer token for CLI requests, clients, and `sparkles lsp`. |
 | `SPARKLES_HOST`, `SPARKLES_PORT` | `127.0.0.1`, `3030` | Bind address, TCP port | Default listener address and port for `sparkles serve`. |
-| `SPARKLES_DEPLOYMENT` | Unset | Filesystem path | Default deployment manifest for `sparkles serve --deployment`. |
+| `SPARKLES_CONFIG` | Unset | Filesystem path | Default root document for serve, config check and config show. The legacy `SPARKLES_DEPLOYMENT` applies when neither a flag nor this variable supplies a path. |
 | `SPARKLES_IRI_MODE` | `strict` | `strict` or `lenient` | IRI validation mode for OWL functional-style and OWL/XML files (`--iri-mode` overrides). |
 | `SPARKLES_TLS_PROFILE` | `hybrid` | `hybrid`, `hybrid-only`, `post-quantum`, `cnsa2`, `classical`, `legacy` | TLS profile for listeners, client connections, and replication. |
 | `SPARKLES_TLS_IDENTITY` | Unset | Path to PEM cert and key | Client certificate presented for mutual TLS connections. |

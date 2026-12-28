@@ -63,6 +63,7 @@ modes, see [Limits and tradeoffs](reference/limits.md).
 | Capability | Summary | Canonical guide |
 |---|---|---|
 | Embedded libraries and HTTP clients | Native in-process bindings for Rust, Python (`sparkles.aio`, Arrow), Node.js (RDF/JS), and JVM (Apache Jena) plus HTTP clients. | [Libraries overview](reference/libraries/README.md) |
+| Server configuration | Versioned JSONC and YAML files compose disjoint sections. The CLI validates them and shows the source of each setting. | [Configuration](USAGE.md#deployment-limits) |
 | Packaging and deployment | Single binary, Debian and OCR Docker images, Compose, single-replica Kubernetes Helm chart, NixOS, and Home Manager modules. | [Choose a deployment](deploy/choose-a-deployment.md) |
 | Configuration, security, and TLS | Layered locked settings, sealed secrets, post-quantum hybrid TLS 1.3, mTLS/PKCS#11, OIDC, tokens, and engine-enforced grants. | [Access control and security](deploy/access-control.md) |
 | Backups, replication, and monitoring | Encrypted deduplicated local or S3 backups, async `main`-branch read replicas, readiness probes, Prometheus, OpenTelemetry, and webhooks. | [Backup, restore, and replication](deploy/backup-and-replication.md) |

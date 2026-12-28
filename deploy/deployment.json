@@ -8,6 +8,6 @@
     "readiness": "requireAll",
     "shutdownGrace": 25
   },
-  "locked": ["host", "port", "shutdownGrace", "watchConfig"],
+  "pinned": ["host", "port", "shutdownGrace", "watchConfig"],
   "datasets": [{"name": "demo", "storage": {"persistent": "/data/demo"}}]
 }

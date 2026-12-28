@@ -1,6 +1,6 @@
 # Deployment plans
 
-`sparkles serve --deployment FILE --dry-run` prints a version 1 JSON plan. The
+`sparkles serve --config FILE --dry-run` prints a version 1 JSON plan. The
 same compiler runs at startup. A dry run reads configuration, resolves settings
 and checks local model manifests without binding sockets, creating data
 directories, taking writer locks or installing Fuseki files. The `skipped` list
@@ -10,20 +10,20 @@ The [example](deployment.json) uses a wildcard listener. It needs authentication
 or explicit consent to serve every client on the network.
 
 ```sh
-sparkles serve --deployment deploy/deployment.json --dry-run --allow-open-network
+sparkles serve --config deploy/deployment.json --dry-run --allow-open-network
 ```
 
-A document has `version`, `server`, `datasets` and `locked`. Only `version` is
-required. In addition to the [limits](#server-limits), the server fields are
+Every document requires `version: 1`. The [configuration guide](../docs/USAGE.md#deployment-limits)
+covers JSONC, YAML, includes, file references and inline sections. In addition to the [limits](#server-limits), the server fields are
 `host`, `port`, `data`, `watchConfig`, `readOnly`, `readiness`,
 `settings`, `authConfig`, `backupConfig`, `segmentTierConfig`, `rateLimitConfig`,
 `replicationConfig`, `modelConfig` and `fusekiConfig`. Durations are in seconds. Readiness accepts
-`degraded`, `ignoreFailed` or `requireAll`. Relative paths use the working
-directory, as they do on the command line.
+`degraded`, `ignoreFailed` or `requireAll`. Include paths use the directory of the including file.
+Other relative paths use the working directory, as they do on the command line.
 
 Explicit flags take precedence over environment values, followed by deployment
 values and defaults. For example, `--port` overrides `SPARKLES_PORT`, which
-overrides `server.port`. The `locked` array names declared server fields whose
+overrides `server.port`. The `pinned` array names declared server fields whose
 values must agree with any override. The plan reports the source of each setting
 in `provenance`. The memory section distinguishes selected sizes on this host
 from explicit overrides. Secret values and secret source names stay out of the
