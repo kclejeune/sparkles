@@ -10,6 +10,8 @@ To inspect grounded answers and cited steps in the browser, start a server and o
 
 ## MCP server
 
+### Transports and tool profiles
+
 Sparkles serves MCP over stdio for local clients and over Streamable HTTP at `/$/mcp` when running `sparkles serve --mcp`.
 
 ```http
@@ -33,6 +35,8 @@ Writes over MCP are disabled by default and require explicit opt-in flags plus w
 Setting `sparqlUpdates` to `"review"` redirects `main` updates onto a per-agent proposal branch instead of committing directly. Stored updates publish as typed MCP tools with optional ASK or SHACL preconditions, and approved metrics publish as versioned tools that Ask can invoke directly without a model call. Scratch-branch tools create, preview-merge, hand off to reviewers, and expire idle branches automatically via TTL.
 
 ## Grounded Ask
+
+### Query execution and citations
 
 Ask pins one dataset snapshot, gathers bounded schema context and entity links visible to the caller, drafts SPARQL through a configured model provider, executes the query, and repairs empty or failing queries before returning an answer with row citations.
 

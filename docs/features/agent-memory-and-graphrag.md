@@ -10,6 +10,8 @@ To explore cited facts, supersession timelines, and span-verified passages in th
 
 ## Cited agent memory
 
+### Facts, recall, and language bindings
+
 Agent memory needs no LLM or API key. Each asserted fact records its source, quote, timestamp, and review status in a per-source graph so callers can audit, supersede, or retract claims independently.
 
 ```http
