@@ -5,8 +5,11 @@
 import { ApiError, errorMessage, type Task } from './api';
 import { fmtBytes, fmtCount, fmtDuration } from './format';
 import type {
+  HarvestCandidate,
+  HarvestDistribution,
   Resource,
   ResourceCreate,
+  ResourceList,
   ResourceUpdate,
   ResourceUsage,
   ResourceVersion,
@@ -57,6 +60,152 @@ export const findVersion = (r: Resource, version: string): ResourceVersion | und
 /** Whether one of the creation scopes (`*`, `prefix*` or an id) covers `id`. */
 export const mayCreate = (scopes: readonly string[], id: string): boolean =>
   scopes.some((s) => (s.endsWith('*') ? id.startsWith(s.slice(0, -1)) : s === id));
+
+/** The registry name the server always accepts even when no custom registries are configured. */
+export const BUILTIN_REGISTRY = 'obo-foundry';
+
+export type RegistryOption = { name: string; configured: boolean };
+
+/**
+ * Whether the caller holds at least one read-write catalog grant (the prerequisite for
+ * `POST /api/v1/server/catalog/sources/harvest`).
+ */
+export const canHarvestCatalog = (
+  access: ResourceList['access'] | null | undefined,
+  resources: readonly Resource[] = [],
+): boolean =>
+  access?.admin === true ||
+  (access?.create?.length ?? 0) > 0 ||
+  resources.some((r) => r.access.actions.length > 0);
+
+/**
+ * External registries the user may browse: every configured registry returned by the server
+ * plus the built-in `obo-foundry` registry when it is not already configured.
+ */
+export function registryOptions(configured: readonly string[] = []): RegistryOption[] {
+  const seen = new Set<string>();
+  const out: RegistryOption[] = [];
+  for (const raw of configured) {
+    const name = raw.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({ name, configured: true });
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  if (!seen.has(BUILTIN_REGISTRY)) out.push({ name: BUILTIN_REGISTRY, configured: false });
+  return out;
+}
+
+/** Distinct registry names and ID prefixes for filtering the catalog. */
+export function catalogRegistrySuggestions(
+  resources: readonly Resource[],
+  configured: readonly string[] = [],
+): string[] {
+  const seen = new Set<string>();
+  for (const name of configured) if (name.trim()) seen.add(name.trim());
+  for (const r of resources) {
+    const prefix = r.id.split(/[._-]/)[0];
+    if (prefix && prefix !== r.id) seen.add(prefix);
+  }
+  return [...seen].sort((a, b) => a.localeCompare(b));
+}
+
+/** Distinct licence expressions present across visible resources and their versions. */
+export function catalogLicenseSuggestions(resources: readonly Resource[]): string[] {
+  const seen = new Set<string>();
+  for (const r of resources) {
+    if (r.license?.trim()) seen.add(r.license.trim());
+    for (const v of r.versions) if (v.license?.trim()) seen.add(v.license.trim());
+  }
+  return [...seen].sort((a, b) => a.localeCompare(b));
+}
+
+const FORMAT_EXTS: Record<string, string> = {
+  owl: 'OWL',
+  obo: 'OBO',
+  ttl: 'Turtle',
+  nt: 'N-Triples',
+  nq: 'N-Quads',
+  trig: 'TriG',
+  rdf: 'RDF/XML',
+  xml: 'RDF/XML',
+  jsonld: 'JSON-LD',
+  json: 'JSON',
+  hdt: 'HDT',
+  csv: 'CSV',
+  tsv: 'TSV',
+};
+const COMPRESSION_EXTS = new Set(['gz', 'bz2', 'xz', 'zst', 'zip']);
+
+/** Concise media type or inferred RDF/file format label for a distribution. */
+export function distributionFormatLabel(d: Pick<HarvestDistribution, 'url' | 'mediaType'>): string {
+  if (d.mediaType?.trim()) return d.mediaType.trim();
+  let path = d.url;
+  try {
+    path = new URL(d.url).pathname;
+  } catch {
+    // keep raw path fallback
+  }
+  const base = path.split('/').pop()?.toLowerCase() ?? '';
+  const parts = base.split('.').filter(Boolean);
+  if (parts.length < 2) return 'Unknown format';
+  let compressed = '';
+  let ext = parts[parts.length - 1];
+  if (COMPRESSION_EXTS.has(ext) && parts.length >= 3) {
+    compressed = ` (.${ext})`;
+    ext = parts[parts.length - 2];
+  }
+  const label = FORMAT_EXTS[ext];
+  return label ? `${label}${compressed}` : compressed ? compressed.trim() : 'Unknown format';
+}
+
+/** Sum known byte sizes across a harvest candidate's distributions. */
+export function candidateTotalBytes(c: Pick<HarvestCandidate, 'distributions'>): {
+  bytes: number;
+  known: number;
+  total: number;
+} {
+  let bytes = 0;
+  let known = 0;
+  for (const d of c.distributions) {
+    if (d.byteSize != null) {
+      bytes += d.byteSize;
+      known++;
+    }
+  }
+  return { bytes, known, total: c.distributions.length };
+}
+
+/** Suggested catalog resource kind for a harvested candidate. */
+export function candidateDefaultKind(c: HarvestCandidate): Resource['kind'] {
+  if (c.namespace) return 'vocabulary';
+  if (c.distributions.some((d) => /\.(owl|obo)(?:\.(gz|bz2|xz|zst))?$/i.test(d.url)))
+    return 'vocabulary';
+  return 'source';
+}
+
+/** Suggested target named graph IRI for loading a harvested candidate. */
+export function candidateDefaultGraph(c: HarvestCandidate): string {
+  if (c.namespace && graphProblem(c.namespace) === null) return c.namespace;
+  const firstUrl = c.distributions[0]?.url;
+  if (firstUrl && graphProblem(firstUrl) === null) return firstUrl;
+  return '';
+}
+
+/** Optional metadata fields that extended registry responses may carry on a candidate. */
+export function candidateOptionalMeta(c: HarvestCandidate): {
+  license?: string;
+  description?: string;
+} {
+  const raw = c as HarvestCandidate & { license?: unknown; description?: unknown };
+  return {
+    license: typeof raw.license === 'string' && raw.license.trim() ? raw.license.trim() : undefined,
+    description:
+      typeof raw.description === 'string' && raw.description.trim()
+        ? raw.description.trim()
+        : undefined,
+  };
+}
 
 export const RESOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** A path segment `.` or `..` would change the address of the version. */
@@ -480,11 +629,15 @@ export function sourceError(e: unknown): string {
     (e.code && REFUSALS[e.code]) ||
     (e.status === 412
       ? 'It changed since you opened it. Review the current state and try again.'
-      : e.status === 507
-        ? 'The server has no room for the files.'
-        : e.status === 403
-          ? 'Your access does not allow this.'
-          : '');
+      : e.status === 408
+        ? 'The external registry timed out. Try again.'
+        : e.status === 502 || e.status === 503
+          ? 'The external registry could not be reached.'
+          : e.status === 507
+            ? 'The server has no room for the files.'
+            : e.status === 403
+              ? 'Your access does not allow this.'
+              : '');
   return known ? `${known} ${errorMessage(e)}` : errorMessage(e);
 }
 

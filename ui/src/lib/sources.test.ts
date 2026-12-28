@@ -3,7 +3,16 @@ import { ApiError } from './api';
 import {
   allows,
   allowsVersion,
+  BUILTIN_REGISTRY,
+  canHarvestCatalog,
+  candidateDefaultGraph,
+  candidateDefaultKind,
+  candidateOptionalMeta,
+  candidateTotalBytes,
+  catalogLicenseSuggestions,
+  catalogRegistrySuggestions,
   currentVersion,
+  distributionFormatLabel,
   emptyVersion,
   graphProblem,
   graphsOf,
@@ -11,6 +20,7 @@ import {
   lockResources,
   mayCreate,
   pinnedBy,
+  registryOptions,
   resourceCreate,
   resourceDraft,
   resourceUpdate,
@@ -266,13 +276,104 @@ describe('tasks', () => {
 
 it.each([
   [new ApiError(403, 'forbidden'), 'Your access does not allow this. forbidden'],
+  [new ApiError(408, 'timed out'), 'The external registry timed out. Try again.'],
   [new ApiError(412, 'stale'), 'It changed since you opened it.'],
   [new ApiError(409, 'x', { code: 'version-retired' }), 'The version is retired'],
+  [new ApiError(502, 'bad gateway'), 'The external registry could not be reached.'],
+  [new ApiError(503, 'unavailable'), 'The external registry could not be reached.'],
   [new ApiError(507, 'x', { code: 'source-quota' }), 'The source store is full.'],
   [new ApiError(507, 'x'), 'The server has no room for the files.'],
   [new ApiError(500, 'broken'), 'broken'],
 ])('explains %s', (e, text) => {
   expect(sourceError(e)).toContain(text);
+});
+
+describe('external registries and catalog search helpers', () => {
+  it('lists configured registries sorted and appends built-in obo-foundry when absent', () => {
+    expect(registryOptions([])).toEqual([{ name: BUILTIN_REGISTRY, configured: false }]);
+    expect(registryOptions(['s3-catalog', 'bioregistry', 's3-catalog', '  '])).toEqual([
+      { name: 'bioregistry', configured: true },
+      { name: 's3-catalog', configured: true },
+      { name: BUILTIN_REGISTRY, configured: false },
+    ]);
+    expect(registryOptions(['obo-foundry', 'alpha'])).toEqual([
+      { name: 'alpha', configured: true },
+      { name: 'obo-foundry', configured: true },
+    ]);
+  });
+
+  it('detects whether the caller can harvest external registries', () => {
+    const rw = resource('obo-go');
+    const ro = readOnly(rw);
+    expect(canHarvestCatalog({ admin: false, create: [] }, [ro])).toBe(false);
+    expect(canHarvestCatalog(null, [])).toBe(false);
+    expect(canHarvestCatalog({ admin: true, create: [] }, [ro])).toBe(true);
+    expect(canHarvestCatalog({ admin: false, create: ['obo-*'] }, [ro])).toBe(true);
+    expect(canHarvestCatalog({ admin: false, create: [] }, [rw])).toBe(true);
+  });
+
+  it('derives deduplicated registry and licence filter suggestions', () => {
+    const a = resource('obo-go', { license: 'CC-BY-4.0' });
+    const b = resource('s3_mesh', {
+      license: 'CC0-1.0',
+      versions: [{ ...a.versions[0], license: 'MIT' }],
+    });
+    const c = resource('plain', { license: undefined });
+    expect(catalogRegistrySuggestions([a, b, c], ['obo-foundry'])).toEqual([
+      'obo',
+      'obo-foundry',
+      's3',
+    ]);
+    expect(catalogLicenseSuggestions([a, b, c])).toEqual(['CC-BY-4.0', 'CC0-1.0', 'MIT']);
+  });
+
+  it('infers distribution format labels and candidate defaults', () => {
+    expect(
+      distributionFormatLabel({
+        url: 'https://example.org/file',
+        mediaType: 'application/rdf+xml',
+      }),
+    ).toBe('application/rdf+xml');
+    expect(distributionFormatLabel({ url: 'https://purl.obolibrary.org/obo/go.owl' })).toBe('OWL');
+    expect(distributionFormatLabel({ url: 'https://example.org/data.ttl.gz' })).toBe(
+      'Turtle (.gz)',
+    );
+    expect(distributionFormatLabel({ url: 'https://example.org/data.nt.zst' })).toBe(
+      'N-Triples (.zst)',
+    );
+    expect(distributionFormatLabel({ url: 'https://example.org/noext' })).toBe('Unknown format');
+
+    const onto = {
+      id: 'go',
+      title: 'Gene Ontology',
+      version: '2026-01-01',
+      namespace: 'http://purl.obolibrary.org/obo/GO_',
+      distributions: [
+        { url: 'https://purl.obolibrary.org/obo/go.owl', byteSize: 2048 },
+        { url: 'https://purl.obolibrary.org/obo/go.obo' },
+      ],
+    };
+    expect(candidateTotalBytes(onto)).toEqual({ bytes: 2048, known: 1, total: 2 });
+    expect(candidateDefaultKind(onto)).toBe('vocabulary');
+    expect(candidateDefaultGraph(onto)).toBe('http://purl.obolibrary.org/obo/GO_');
+
+    const rawSource = {
+      id: 'wiki',
+      title: 'Wiki',
+      version: null,
+      namespace: null,
+      distributions: [{ url: 'https://example.org/wiki.nt' }],
+    };
+    expect(candidateDefaultKind(rawSource)).toBe('source');
+    expect(candidateDefaultGraph(rawSource)).toBe('https://example.org/wiki.nt');
+    expect(
+      candidateOptionalMeta({
+        ...rawSource,
+        license: 'CC0-1.0',
+        description: 'Open dump',
+      } as typeof rawSource),
+    ).toEqual({ license: 'CC0-1.0', description: 'Open dump' });
+  });
 });
 
 it('builds fixtures with full digests', () => {

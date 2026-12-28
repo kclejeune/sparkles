@@ -2,11 +2,12 @@
 // types, so a change of docs/openapi.json that this page does not follow fails `pnpm check`.
 // The import is type-only and leaves nothing in the bundle.
 
-import type { components } from '../../../js/client/src/openapi';
+import type { components, operations } from '../../../js/client/src/openapi';
 import { json, request, type Task } from './api';
 import { auth } from './auth.svelte';
 
 type Schemas = components['schemas'];
+type Operations = operations;
 
 export type Resource = Schemas['Resource'];
 export type ResourceVersion = Schemas['ResourceVersion'];
@@ -15,6 +16,13 @@ export type ResourceCreate = Schemas['ResourceCreate'];
 export type ResourceUpdate = Schemas['ResourceUpdate'];
 export type ResourceList = Schemas['ResourceList'];
 export type ResourceUsage = Schemas['ResourceUsage'];
+export type CatalogResourceSearchParams = Omit<
+  NonNullable<Operations['listResources']['parameters']['query']>,
+  'format'
+>;
+export type CatalogSourcesParams = NonNullable<
+  Operations['listCatalogSources']['parameters']['query']
+>;
 export type SourceAction = Resource['access']['actions'][number];
 export type SourceBinding = ResourceUsage['bindings'][number];
 export type SourceFile = ResourceUsage['versions'][number]['files'][number];
@@ -26,8 +34,13 @@ export type SourceLoadPlan = Schemas['SourceLoadPlan'];
 export type SourceImportLock = Schemas['SourceImportLock'];
 export type SourceProvenance = Schemas['SourceProvenance'];
 export type SourceStorage = Schemas['SourceStorage'];
-export type HarvestKind = Extract<Schemas['SourceHarvestRequest'], { document: string }>['kind'];
+export type HarvestRequest = Schemas['SourceHarvestRequest'];
+export type HarvestRegistryRequest = Extract<HarvestRequest, { registry: string }>;
+export type HarvestDocumentRequest = Extract<HarvestRequest, { document: string }>;
+export type HarvestKind = HarvestDocumentRequest['kind'];
 export type HarvestPreview = Schemas['SourceHarvestPreview'];
+export type HarvestCandidate = HarvestPreview['candidates'][number];
+export type HarvestDistribution = HarvestCandidate['distributions'][number];
 export type LicenseReport = Schemas['LicenseReport'];
 /** A task of a source operation, whose `detail` has the position of the transfer. */
 export type SourceTask = Task & { detail?: Schemas['SourceTask']['detail'] };
@@ -64,14 +77,20 @@ function send(
   method: string,
   body?: unknown,
   headers: Record<string, string> = {},
+  init?: SourceOptions,
 ): SourceOptions {
+  const initHeaders =
+    init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)
+      ? init.headers
+      : {};
   return options(
     body === undefined
-      ? { method, headers, beforeSend }
+      ? { ...init, method, headers: { ...headers, ...initHeaders }, beforeSend }
       : {
+          ...init,
           method,
           beforeSend,
-          headers: { 'Content-Type': 'application/json', ...headers },
+          headers: { 'Content-Type': 'application/json', ...headers, ...initHeaders },
           body: JSON.stringify(body),
         },
   );
@@ -83,6 +102,37 @@ function send(
  */
 export const listResources = (init?: SourceOptions) =>
   json<ResourceList>('/api/v1/server/catalog/resources', options(init));
+
+/**
+ * Search and filter visible catalog resources on the server, with optional pagination.
+ * `q`, `registry` and `license` are trimmed; empty filters are omitted.
+ */
+export function searchCatalogResources(
+  params: CatalogResourceSearchParams = {},
+  init?: SourceOptions,
+) {
+  const query = new URLSearchParams();
+  const q = params.q?.trim();
+  const registry = params.registry?.trim();
+  const license = params.license?.trim();
+  if (q) query.set('q', q);
+  if (registry) query.set('registry', registry);
+  if (license) query.set('license', license);
+  if (params.limit !== undefined) query.set('limit', String(Math.max(0, Math.floor(params.limit))));
+  if (params.offset !== undefined)
+    query.set('offset', String(Math.max(0, Math.floor(params.offset))));
+  const qs = query.toString();
+  return json<ResourceList>(
+    qs ? `/api/v1/server/catalog/resources?${qs}` : '/api/v1/server/catalog/resources',
+    options(init),
+  );
+}
+
+/** Lists visible catalog sources and, when `registries` is true, configured external registry names. */
+export function listCatalogSources(params: CatalogSourcesParams = {}, init?: SourceOptions) {
+  const qs = params.registries ? '?registries=true' : '';
+  return json<ResourceList>(`/api/v1/server/catalog/sources${qs}`, options(init));
+}
 
 /** One resource with the entity tag that an edit names. */
 export async function readResource(id: string): Promise<{ resource: Resource; etag: string }> {
@@ -172,11 +222,45 @@ export const reloadManifest = (ds: string, commit: number, beforeSend?: BeforeSe
     send(beforeSend, 'POST'),
   );
 
-export const harvest = (kind: HarvestKind, document: string, beforeSend?: BeforeSend) =>
-  json<HarvestPreview>(
+export const harvest = (
+  kind: HarvestKind,
+  document: string,
+  beforeSend?: BeforeSend,
+  filter?: Pick<HarvestDocumentRequest, 'query' | 'limit' | 'offset'>,
+  init?: SourceOptions,
+) => {
+  const query = filter?.query?.trim();
+  const body: HarvestDocumentRequest = {
+    kind,
+    document,
+    ...(query ? { query } : {}),
+    ...(filter?.limit !== undefined ? { limit: Math.max(0, Math.floor(filter.limit)) } : {}),
+    ...(filter?.offset !== undefined ? { offset: Math.max(0, Math.floor(filter.offset)) } : {}),
+  };
+  return json<HarvestPreview>(
     '/api/v1/server/catalog/sources/harvest',
-    send(beforeSend, 'POST', { kind, document }),
+    send(beforeSend, 'POST', body, {}, init),
   );
+};
+
+/** Preview fetchable candidates from a configured external registry or the built-in `obo-foundry`. */
+export function harvestCatalogRegistry(
+  req: HarvestRegistryRequest,
+  beforeSend?: BeforeSend,
+  init?: SourceOptions,
+) {
+  const query = req.query?.trim();
+  const body: HarvestRegistryRequest = {
+    registry: req.registry,
+    ...(query ? { query } : {}),
+    ...(req.limit !== undefined ? { limit: Math.max(0, Math.floor(req.limit)) } : {}),
+    ...(req.offset !== undefined ? { offset: Math.max(0, Math.floor(req.offset)) } : {}),
+  };
+  return json<HarvestPreview>(
+    '/api/v1/server/catalog/sources/harvest',
+    send(beforeSend, 'POST', body, {}, init),
+  );
+}
 
 /** The totals of the source store, for server administrators. */
 export const sourceStorage = (init?: SourceOptions) =>
