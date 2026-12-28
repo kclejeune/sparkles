@@ -17,7 +17,7 @@
 #                Rust build
 #   clippy       Clippy with warnings as errors on the workspace, the formatter's
 #                WebAssembly build and the three binding crates
-#   build-*      the workspace's tests built into nextest archives, in three parts that
+#   build-*      the workspace's tests run in place or archived in three parts that
 #                scripts/ci-test-archive.sh names: core, owl and rest
 #   doctests     the workspace's doctests, which nextest does not run
 #   test-*       each part's tests in shards, with the W3C SPARQL and RDF, SHACL,
@@ -102,6 +102,7 @@ jobs:
       doctests: ${{ steps.filter.outputs.doctests }}
       clippy: ${{ steps.filter.outputs.clippy }}
       base: ${{ steps.base.outputs.base }}
+      direct: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v5
       - name: Base of a push to main
@@ -304,11 +305,8 @@ jobs:
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"
 
-  # The tests are built once and archived, and the shards run the archives. Three jobs build
-  # disjoint parts of the workspace at the same time, since the unit tests of sparkles-core
-  # and of sparkles-owl each compile for minutes as one crate. A part's shards start as soon
-  # as its archive is ready. The doctests run in a job of their own, so the shards do not
-  # wait for them.
+  # The three builds run their tests directly on large runners. On standard
+  # runners each build instead feeds its own set of archive consumers.
   build-rest:
     name: Build tests (rest)
     # Its workspace crates' outputs and incremental state take 5.1 GiB. A smaller limit
@@ -316,9 +314,9 @@ jobs:
     env: { PART: rest, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
     needs: changes
     if: needs.changes.outputs.rest == 'true'
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.direct == 'true' && 90 || 60 }}
     # SPARKLES_RUNNER_LARGE for same-repository events, GitHub's runner otherwise
-    runs-on: &runner-large ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: &runner-large ${{ needs.changes.outputs.direct == 'true' && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps: &build-steps
       - uses: actions/checkout@v5
       # When the runner has less than 60 GiB free, unused preinstalled toolchains are removed
@@ -394,16 +392,23 @@ jobs:
       # One managed-target lease (scripts/cargo-sparkles-task) covers every command of the
       # script. Without it Boxington collects the target after the first command, and the
       # next rebuilds the workspace. A sampler prints memory, swap, load and the largest
-      # compilers every 30 seconds, and the commands stop at 52 minutes so a stall fails
-      # inside the step, lists its processes and preserves its log within the 60-minute job
+      # compilers every 30 seconds, and the commands stop eight minutes before the job limit so a stall fails
+      # inside the step, lists its processes and preserves its log within the job
       # limit.
-      - name: Build the test archive
+      - name: Fetch the conformance suites
+        if: needs.changes.outputs.direct == 'true'
+        run: scripts/fetch-test-suites.sh "$RUNNER_TEMP/test-suites" >> "$GITHUB_ENV"
+      - name: Build and run or archive tests
+        env:
+          DIRECT: ${{ needs.changes.outputs.direct }}
         run: |
           scripts/ci-memory.sh 30 &
           sampler=$!
           trap 'kill "$sampler" 2> /dev/null || true' EXIT
           out=$RUNNER_TEMP/$PART
-          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m 52m \
+          limit=52m
+          if [ "$DIRECT" = true ]; then limit=82m; fi
+          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m "$limit" \
             mbx sparkles-task -- scripts/ci-test-archive.sh "$PART" "$out" || {
             # The processes left at a failure or at the limit, for a stall that is not memory
             status=$?
@@ -411,6 +416,7 @@ jobs:
             ps -eo pid,ppid,stat,etime,rss,args --sort=-rss | head -n 40 | cut -c1-200
             exit "$status"
           }
+          if [ "$DIRECT" = true ]; then exit 0; fi
           if [ "$PART" != rest ]; then
             zstd -q -d -c "$out/raw.tar.zst" | zstd -q -1 -T0 --long=27 -o "$out/tests/tests.tar.zst"
             rm "$out/raw.tar.zst"
@@ -421,6 +427,13 @@ jobs:
             echo "$GITHUB_WORKSPACE" > "$dir/build-workspace"
           done
           ls -l "$out"/*
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && needs.changes.outputs.direct == 'true' }}
+        with:
+          name: junit-${{ env.PART }}-direct
+          path: ${{ runner.temp }}/${{ env.PART }}/reports/*.xml
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Collect the mbx store to its size limit
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         run: |
@@ -440,35 +453,35 @@ jobs:
         run: &remove-swap scripts/ci-swap.sh remove
       # The archives are zstd already.
       - uses: actions/upload-artifact@v4
-        if: env.PART != 'rest'
+        if: needs.changes.outputs.direct == 'false' && env.PART != 'rest'
         with:
           name: nextest-archive-${{ env.PART }}
           path: ${{ runner.temp }}/${{ env.PART }}/tests
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
-        if: env.PART == 'rest'
+        if: needs.changes.outputs.direct == 'false' && env.PART == 'rest'
         with:
           name: nextest-archive-rest-1
           path: ${{ runner.temp }}/rest/rest-1
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
-        if: env.PART == 'rest'
+        if: needs.changes.outputs.direct == 'false' && env.PART == 'rest'
         with:
           name: nextest-archive-rest-2
           path: ${{ runner.temp }}/rest/rest-2
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
-        if: env.PART == 'rest'
+        if: needs.changes.outputs.direct == 'false' && env.PART == 'rest'
         with:
           name: nextest-archive-rest-3
           path: ${{ runner.temp }}/rest/rest-3
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
-        if: env.PART == 'rest'
+        if: needs.changes.outputs.direct == 'false' && env.PART == 'rest'
         with:
           name: nextest-archive-timing
           path: ${{ runner.temp }}/rest/timing
@@ -492,7 +505,7 @@ jobs:
     env: { PART: core, CARGO_PROFILE_DEV_LTO: "off" }
     needs: changes
     if: needs.changes.outputs.core == 'true'
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.direct == 'true' && 90 || 60 }}
     runs-on: *runner-large
     steps: *build-steps
 
@@ -501,7 +514,7 @@ jobs:
     env: { PART: owl, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 1GiB }
     needs: changes
     if: needs.changes.outputs.owl == 'true'
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.direct == 'true' && 90 || 60 }}
     runs-on: *runner-large
     steps: *build-steps
 
@@ -569,7 +582,8 @@ jobs:
   # would stall the shard it fell into, so they run in the timing job.
   test-rest:
     name: Test (rest ${{ matrix.shard }})
-    needs: build-rest
+    needs: [changes, build-rest]
+    if: needs.changes.outputs.direct == 'false'
     env: { PART: rest }
     timeout-minutes: 30
     strategy:
@@ -656,7 +670,8 @@ jobs:
 
   test-core:
     name: Test (core ${{ matrix.shard }})
-    needs: build-core
+    needs: [changes, build-core]
+    if: needs.changes.outputs.direct == 'false'
     env: { PART: core }
     timeout-minutes: 30
     strategy:
@@ -668,7 +683,8 @@ jobs:
 
   test-owl:
     name: Test (owl ${{ matrix.shard }})
-    needs: build-owl
+    needs: [changes, build-owl]
+    if: needs.changes.outputs.direct == 'false'
     env: { PART: owl }
     timeout-minutes: 30
     strategy:
@@ -680,7 +696,8 @@ jobs:
 
   test-timing:
     name: Test (timing)
-    needs: build-rest
+    needs: [changes, build-rest]
+    if: needs.changes.outputs.direct == 'false'
     env: { PART: timing }
     timeout-minutes: 30
     strategy:

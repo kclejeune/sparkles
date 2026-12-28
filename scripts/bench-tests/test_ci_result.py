@@ -10,12 +10,14 @@ ci_result = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci_result)
 
 
-def needs(selected):
+def needs(selected, direct=False):
     outputs = {group: str(group in selected).lower() for group in ci_result.GROUPS}
+    outputs["direct"] = str(direct).lower()
     states = {"changes": {"result": "success", "outputs": outputs}, "checks": {"result": "success"}}
     for group, jobs in ci_result.GROUPS.items():
         for job in jobs:
-            states[job] = {"result": "success" if group in selected else "skipped"}
+            run = group in selected and not (direct and job.startswith("test-"))
+            states[job] = {"result": "success" if run else "skipped"}
     return states
 
 
@@ -23,8 +25,8 @@ class ResultTest(unittest.TestCase):
     def test_all_combinations_require_exact_results(self):
         from itertools import product
 
-        for flags in product((True, False), repeat=len(ci_result.GROUPS)):
-            states = needs({g for g, enabled in zip(ci_result.GROUPS, flags) if enabled})
+        for direct, *flags in product((True, False), repeat=len(ci_result.GROUPS) + 1):
+            states = needs({g for g, enabled in zip(ci_result.GROUPS, flags) if enabled}, direct)
             self.assertEqual(ci_result.problems(states), [])
             for job, state in states.items():
                 expected = state["result"]
@@ -34,7 +36,7 @@ class ResultTest(unittest.TestCase):
                 state["result"] = expected
 
     def test_rejects_missing_or_invalid_outputs_and_jobs(self):
-        for group in ci_result.GROUPS:
+        for group in (*ci_result.GROUPS, "direct"):
             for invalid in ("", "yes", None, False):
                 states = needs(set())
                 outputs = states["changes"]["outputs"]
@@ -62,6 +64,9 @@ class WorkflowTest(unittest.TestCase):
                 job_text = text.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
                 if job == members[0]:
                     self.assertIn(f"if: needs.changes.outputs.{group} == 'true'", job_text)
+                elif job.startswith("test-"):
+                    self.assertIn(f"needs: [changes, {members[0]}]", job_text)
+                    self.assertIn("if: needs.changes.outputs.direct == 'false'", job_text)
                 else:
                     self.assertIn(f"needs: {members[0]}", job_text)
         # Two run only by hand, and the pruner tests nothing.

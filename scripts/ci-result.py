@@ -19,11 +19,17 @@ def problems(needs):
     outputs = needs.get("changes", {}).get("outputs", {})
     found = []
     expected = dict.fromkeys(ALWAYS, "success")
+    direct = outputs.get("direct")
+    if direct not in ("true", "false"):
+        found.append(f"changes: the direct output is {direct!r} instead of 'true' or 'false'")
     for group, jobs in GROUPS.items():
         value = outputs.get(group)
         if value not in ("true", "false"):
             found.append(f"changes: the {group} output is {value!r} instead of 'true' or 'false'")
-        expected.update(dict.fromkeys(jobs, "skipped" if value == "false" else "success"))
+        for job in jobs:
+            archived = job.startswith("test-")
+            skip = value == "false" or (direct == "true" and archived)
+            expected[job] = "skipped" if skip else "success"
     for job, result in expected.items():
         actual = needs.get(job, {}).get("result", "missing")
         if actual != result:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build one part of the workspace's tests into nextest archives for CI's test shards
+# Build one part of the workspace's tests and run in place or archive for CI
 # (.github/workflows/ci.yml, docs/DEVELOPMENT.md "Continuous integration").
 #
 # The unit-test harnesses of sparkles-core and sparkles-owl take minutes to compile and use
@@ -42,7 +42,26 @@ case $part in
 esac
 
 echo "$part: tests from $(date -u +%H:%M:%S)"
-if [ "$part" = rest ]; then
+if [ "${DIRECT:-false}" = true ]; then
+  # Keep both reports outside the managed target, including on test failure.
+  mkdir -p "$out/reports"
+  run_tests() {
+    local label=$1 status=0
+    shift
+    rm -f target/nextest/ci/junit.xml
+    mbx nextest run --locked "${packages[@]}" --profile ci "$@" || status=$?
+    if [ -f target/nextest/ci/junit.xml ]; then
+      mv target/nextest/ci/junit.xml "$out/reports/$label.xml"
+    fi
+    return "$status"
+  }
+  if [ "$part" = rest ]; then
+    run_tests rest -E 'not group(=timing)'
+    run_tests timing -E 'group(=timing)' --test-threads=1
+  else
+    run_tests "$part"
+  fi
+elif [ "$part" = rest ]; then
   # List once under the same lease as all four filtered archive writes. The
   # group filter marks matching cases without dropping the other test names.
   mbx nextest list --locked "${packages[@]}" --profile ci --message-format json -E 'group(=timing)' |
@@ -52,9 +71,11 @@ if [ "$part" = rest ]; then
     mbx nextest archive --locked "${packages[@]}" -E "$(< "$out/$shard.filter")" \
       --zstd-level 1 --archive-file "$out/$shard/tests.tar.zst"
   done
-  mkdir -p "$out/server"
-  tar --zstd -cf "$out/server/sparkles.tar.zst" target/debug/sparkles
 else
   mkdir -p "$out/tests"
   mbx nextest archive --locked "${packages[@]}" --zstd-level -7 --archive-file "$out/raw.tar.zst"
+fi
+if [ "$part" = rest ]; then
+  mkdir -p "$out/server"
+  tar --zstd -cf "$out/server/sparkles.tar.zst" target/debug/sparkles
 fi

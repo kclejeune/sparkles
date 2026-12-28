@@ -107,3 +107,26 @@ class Selection(unittest.TestCase):
             ):
                 with self.subTest(event=event, ref=ref):
                     self.assertEqual(outputs(base, event, ref), dict.fromkeys(ci.ALL, "true"))
+
+
+class RunnerSelection(unittest.TestCase):
+    def test_only_trusted_large_builds_bypass_archives(self):
+        workflow = (SCRIPTS.parent / ".github/workflows/ci.yml").read_text()
+        self.assertIn("direct: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || "
+                      "github.event.pull_request.head.repo.full_name == github.repository) && "
+                      "vars.SPARKLES_RUNNER_LARGE && 'true' || 'false' }}", workflow)
+        build = workflow.split("\n  build-rest:\n")[1].split("\n  build-core:\n")[0]
+        self.assertIn("needs.changes.outputs.direct == 'true' && vars.SPARKLES_RUNNER_LARGE", build)
+        self.assertIn("DIRECT: ${{ needs.changes.outputs.direct }}", build)
+        self.assertIn('if [ "$DIRECT" = true ]; then exit 0; fi', build)
+        uploads = build.split("uses: actions/upload-artifact@v4")[1:]
+        archives = [step for step in uploads if "name: nextest-archive-" in step]
+        self.assertEqual(len(archives), 5)
+        for step in archives:
+            self.assertIn("if: needs.changes.outputs.direct == 'false'", step)
+        self.assertIn("if: env.PART == 'rest'\n        with:\n          name: server-debug", build)
+        script = (SCRIPTS / "ci-test-archive.sh").read_text().split('elif [ "$part" = rest ]')[0]
+        self.assertIn("run_tests rest -E 'not group(=timing)'", script)
+        self.assertIn("run_tests timing -E 'group(=timing)' --test-threads=1", script)
+        self.assertNotIn("mbx nextest archive", script)
+        self.assertIn("mbx test --locked --workspace --doc", workflow.split("\n  doctests:\n")[1])

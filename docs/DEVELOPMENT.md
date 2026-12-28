@@ -1529,9 +1529,9 @@ manual **compatibility-features** input.
 |---|---|
 | Checks | Formatting of the Rust, UI, JavaScript and shell sources, shellcheck, the cited doc paths, the benchmark scripts' tests, the license notices, the generated TypeScript client against `docs/openapi.json`, the API compatibility inventory and checker fixtures, and the UI's build, type check and unit tests. It compiles small tooling fixtures and leaves the workspace crates unbuilt. |
 | Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
-| Build tests | Three jobs build disjoint parts of the workspace with `scripts/ci-test-archive.sh`. Only `rest` also packages the debug server and the timing tests. |
+| Build tests | Three jobs build disjoint parts of the workspace with `scripts/ci-test-archive.sh`. The `rest` job also packages the debug server. |
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
-| Test | Each shard starts when its build finishes. The `timing` job runs the timing group on its own machine. |
+| Test | Standard runners use archive shards and a separate timing job. Large runners run tests in place. |
 | PKCS#11 mutual TLS | SoftHSM signs client handshakes for `sparkles-tls` and the debug CLI. The job checks the peer certificate and requires the CLI handshake to complete. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
 | CI result | Fails the run when an ordinary job that had to run was skipped, failed or was cancelled, since GitHub counts a skipped job as a success. When a change cannot affect the Rust jobs, it expects them to be skipped. The jobs that only a manual run can add, which are Features and the other platforms, report their own results. |
@@ -1557,8 +1557,8 @@ on that snapshot, and each write waited on the snapshot's copy pool, which appar
 needs memory to finish its copies. Every task that touched the root then waited in the
 same place, and the VM stopped until the job's limit ended it without a log. `scripts/ci-memory.sh` prints the runner's memory, swap,
 load and largest compilers every 30 seconds while the commands run, and they stop at 52
-minutes and list the processes left. A run that stalls the runner therefore fails inside
-its build step and keeps its log, instead of reaching the job's 60-minute limit with no
+minutes for archive builds or 82 minutes for in-place tests and list the processes left. A run that stalls the runner therefore fails inside
+its build step and keeps its log, instead of reaching the job's time limit with no
 log.
 
 The transcript import integration test reserves all test slots while it runs in its
@@ -1855,7 +1855,12 @@ use the supported Cargo shim because those tools invoke Cargo themselves. CI kee
 tested Boxington version pinned, including checksum-verified container downloads. Other
 client versions may miss cache entries or lack features used by these build scripts.
 
-Each **Build tests** job holds the target lease until nextest writes its archives
+With `SPARKLES_RUNNER_LARGE` set, each selected build runs nextest in place under
+its target lease. The `rest` job runs the timing group separately with one test
+thread. Doctests run directly in a parallel job on either path.
+
+Fork pull requests, runs with **github-hosted** checked and runs without a large
+runner use archives. Each build holds its target lease until nextest writes its archives
 under `RUNNER_TEMP`. The `sparkles-core` and `sparkles-owl` shards split their respective
 archives by test count. For every other package, `rest` lists the tests once and
 assigns whole binaries to three archives by test count weighted with the slow-test
