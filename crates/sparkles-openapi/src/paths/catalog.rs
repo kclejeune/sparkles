@@ -21,6 +21,7 @@ fn source_manager(p: &mut Paths) {
     routes! { p, tag = "Catalog", see = "source-manager" => {
         GET "/$/sources" => "listCatalogSources", "List catalog sources"
             .doc("Lists the source resources that the caller's catalog grants show, with their versions and the actions the caller may take. A caller without a catalog grant gets `404 no-such-resource`, which a client reads as a server without a catalog.")
+            .q_bool("registries", "Include configured registry names without their endpoints.")
             .ok("Catalog sources.", "ResourceList")
             .errors(&[404, 503]);
 
@@ -37,10 +38,10 @@ fn source_manager(p: &mut Paths) {
             .errors(&[400, 403, 404, 409, 503]);
 
         POST "/$/sources/harvest" => "harvestCatalogSources", "Preview harvested catalog entries"
-            .doc("Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs a read-write catalog grant.")
+            .doc("Supply kind and document, or a configured registry name or obo-foundry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. Needs a read-write catalog grant.")
             .json_req("SourceHarvestRequest")
             .ok("Harvest preview.", "SourceHarvestPreview")
-            .errors(&[400, 403, 404, 413]);
+            .errors(&[400, 403, 404, 408, 413, 502, 503]);
 
         POST "/$/sources/{ds}/load" => "loadCatalogSources", "Replace graphs from pinned sources"
             .doc("Verifies downloads and atomically replaces the recipe's named graphs on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.")
@@ -131,6 +132,11 @@ pub(super) fn resources(p: &mut Paths) {
         GET "/$/resources" => "listResources", "List the resource catalog"
             .doc("Every source, vocabulary and dataset resource that the caller's catalog grants show, with its versions and the actions the caller may take, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. A caller without a catalog grant gets `404 no-such-resource`.")
             .query("format", format.clone(), "`json`, or the RDF syntax of the description. `Accept` decides when it is left out.")
+            .q_str("q", "Match all whitespace-separated words as case-insensitive substrings across id, title, kind, description, namespaces, licences and source URLs.")
+            .q_str("registry", "Match the id prefix before a dot, dash or underscore, or text in a homepage or distribution URL.")
+            .q_str("license", "Match text in the resource or version licence expressions.")
+            .q_int("limit", "Return at most this many matches. Zero returns none.")
+            .q_int("offset", "Skip this many visible matches in catalog order.")
             .resp("200", "The catalog.", Some(rdf_or_json("ResourceList")))
             .errors(&[400, 404, 503]);
 

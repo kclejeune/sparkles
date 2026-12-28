@@ -125,6 +125,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     }};
     put_obj! { put, "ResourceList", "The resources of the catalog.", "resource-catalog" => {
         *"resources": sref_array("Resource"),
+        "registries": strings() => "Configured registry names when requested on the sources route.",
         *"access": closed_schema! {
             *"admin": boolean() => "Whether the caller administers the catalog.",
             *"create": strings() => "The id scopes in which the caller may create resources. A scope is an id, a prefix followed by `*`, or `*`.",
@@ -459,8 +460,12 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         *"manifest": sref("SourceLoadManifest"),
     }};
     put_closed! { put, "SourceHarvestRequest" => {
-        *"kind": string_enum(&["obo-foundry", "bioregistry", "lov", "ckan", "databus", "dcat", "qleverfile"]),
-        *"document": string(),
+        "kind": string_enum(&["obo-foundry", "bioregistry", "lov", "ckan", "databus", "dcat", "qleverfile"]),
+        "document": string(),
+        "registry": string() => "A configured name or obo-foundry, in place of kind and document.",
+        "query": string() => "Match every word as a case-insensitive substring of the candidate metadata.",
+        "offset": int() => "Skip this many matching candidates.",
+        "limit": int() => "Return at most this many candidates.",
     }};
     put_closed! { put, "SourceHarvestPreview" => {
         *"candidates": array(closed_schema! {

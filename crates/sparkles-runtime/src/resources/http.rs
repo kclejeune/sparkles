@@ -337,9 +337,27 @@ async fn list(
 ) -> ApiResult {
     let view = view(&st, &p);
     view.entered()?;
-    let f = rdf_format(&query(&uri), &h)?;
+    let params = query(&uri);
+    let f = rdf_format(&params, &h)?;
+    let number = |key: &str| {
+        params
+            .get(key)
+            .map(|n| {
+                n.parse::<usize>()
+                    .map_err(|_| bad(format!("{key} must be a nonnegative integer")))
+            })
+            .transpose()
+    };
+    let search = super::search::Search {
+        q: params.get("q").cloned(),
+        registry: params.get("registry").cloned(),
+        license: params.get("license").cloned(),
+        offset: number("offset")?.unwrap_or_default(),
+        limit: number("limit")?,
+    };
     blocking(move || {
-        let c = store(&st).read()?;
+        let mut c = view.catalog(store(&st).read()?);
+        search.filter(&mut c);
         Ok(match f {
             Some(f) => rdf(&view, c, None, f),
             None => Json(listing(&st, &view, c)).into_response(),

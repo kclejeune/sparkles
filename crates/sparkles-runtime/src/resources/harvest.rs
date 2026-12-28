@@ -62,6 +62,8 @@ pub struct Preview {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
+    #[serde(skip)]
+    metadata: std::sync::Arc<str>,
     pub(super) id: String,
     title: String,
     pub(super) version: Option<String>,
@@ -75,6 +77,24 @@ pub struct QleverInput {
     files: Vec<String>,
     rdf_format: String,
     graph: Option<String>,
+}
+
+impl Preview {
+    /// Filter candidates after validation and sorting. Qleverfile rules are
+    /// inputs, not registry entries, and remain intact.
+    pub fn filter(&mut self, query: &str, offset: usize, limit: Option<usize>) {
+        self.candidates.retain(|c| {
+            super::search::matches(
+                query,
+                [c.id.as_str(), &c.title, &c.metadata]
+                    .into_iter()
+                    .chain(c.namespace.as_deref())
+                    .chain(c.version.as_deref())
+                    .chain(c.distributions.iter().map(|d| d.url.as_str())),
+            )
+        });
+        super::search::page(&mut self.candidates, offset, limit);
+    }
 }
 
 fn string(value: &Value, key: &str) -> Option<String> {
@@ -94,8 +114,37 @@ fn distribution(url: String) -> Distribution {
     }
 }
 
+fn metadata(row: &Value) -> std::sync::Arc<str> {
+    [
+        "description",
+        "tags",
+        "keywords",
+        "license",
+        "license_id",
+        "source",
+        "registry",
+        "domain",
+    ]
+    .iter()
+    .filter_map(|key| row.get(key))
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join(" ")
+    .into()
+}
+
 fn candidate(id: String, row: &Value, urls: impl IntoIterator<Item = String>) -> Candidate {
+    make_candidate(id, row, urls, metadata(row))
+}
+
+fn make_candidate(
+    id: String,
+    row: &Value,
+    urls: impl IntoIterator<Item = String>,
+    metadata: std::sync::Arc<str>,
+) -> Candidate {
     Candidate {
+        metadata,
         title: string(row, "title")
             .or_else(|| string(row, "name"))
             .unwrap_or_else(|| id.clone()),
@@ -144,10 +193,13 @@ fn json(kind: Kind, value: &Value) -> Result<Vec<Candidate>> {
         }
         Kind::Lov => {
             let id = id(value, "prefix")?;
+            // All versions share the vocabulary metadata.
+            let metadata = metadata(value);
             rows(&value["versions"], "a LOV versions array")?
                 .iter()
                 .map(|row| {
-                    let mut entry = candidate(id.clone(), value, string(row, "fileURL"));
+                    let mut entry =
+                        make_candidate(id.clone(), value, string(row, "fileURL"), metadata.clone());
                     entry.version = string(row, "name").or_else(|| string(row, "issued"));
                     Ok(entry)
                 })
@@ -183,6 +235,7 @@ fn json(kind: Kind, value: &Value) -> Result<Vec<Candidate>> {
             Ok(versions
                 .into_iter()
                 .map(|(version, distributions)| Candidate {
+                    metadata: Default::default(),
                     id: version.clone(),
                     title: version.clone(),
                     version: Some(version),
@@ -206,6 +259,7 @@ fn dcat(document: &str) -> Result<Vec<Candidate>> {
     let mut datasets = HashMap::<NamedOrBlankNode, Vec<NamedOrBlankNode>>::new();
     let mut distributions = HashMap::<NamedOrBlankNode, Vec<Distribution>>::new();
     let mut titles = HashMap::<_, String>::new();
+    let mut metadata = HashMap::<_, String>::new();
     let mut versions = HashMap::<NamedOrBlankNode, String>::new();
     for quad in RdfParser::from_format(RdfFormat::Turtle).for_slice(document.as_bytes()) {
         let quad = quad.map_err(|e| invalid(format!("invalid DCAT Turtle: {e}")))?;
@@ -228,6 +282,19 @@ fn dcat(document: &str) -> Result<Vec<Candidate>> {
                 if let Term::Literal(version) = quad.object {
                     versions.insert(subject, version.value().to_owned());
                 }
+            }
+            _ if matches!(
+                quad.predicate.as_str(),
+                "http://www.w3.org/ns/dcat#keyword"
+                    | "http://www.w3.org/ns/dcat#theme"
+                    | "http://purl.org/dc/terms/description"
+                    | "http://purl.org/dc/terms/license"
+                    | "http://purl.org/dc/terms/source"
+            ) =>
+            {
+                let text = metadata.entry(subject).or_default();
+                text.push(' ');
+                text.push_str(&quad.object.to_string());
             }
             _ if quad.predicate.as_str() == "http://purl.org/dc/terms/title" => {
                 if let Term::Literal(title) = quad.object {
@@ -255,6 +322,7 @@ fn dcat(document: &str) -> Result<Vec<Candidate>> {
                 .cloned()
                 .collect();
             Some(Candidate {
+                metadata: metadata.remove(&dataset).unwrap_or_default().into(),
                 title: titles.remove(&dataset).unwrap_or_else(|| id.clone()),
                 version: versions.remove(&dataset),
                 id,

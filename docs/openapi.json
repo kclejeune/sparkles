@@ -32341,6 +32341,13 @@
             ],
             "type": "object"
           },
+          "registries": {
+            "description": "Configured registry names when requested on the sources route.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "resources": {
             "items": {
               "$ref": "#/components/schemas/Resource"
@@ -35892,12 +35899,24 @@
               "qleverfile"
             ],
             "type": "string"
+          },
+          "limit": {
+            "description": "Return at most this many candidates.",
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Skip this many matching candidates.",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Match every word as a case-insensitive substring of the candidate metadata.",
+            "type": "string"
+          },
+          "registry": {
+            "description": "A configured name or obo-foundry, in place of kind and document.",
+            "type": "string"
           }
         },
-        "required": [
-          "kind",
-          "document"
-        ],
         "type": "object"
       },
       "SourceImportLock": {
@@ -90763,6 +90782,46 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "description": "Match all whitespace-separated words as case-insensitive substrings across id, title, kind, description, namespaces, licences and source URLs.",
+            "in": "query",
+            "name": "q",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match the id prefix before a dot, dash or underscore, or text in a homepage or distribution URL.",
+            "in": "query",
+            "name": "registry",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match text in the resource or version licence expressions.",
+            "in": "query",
+            "name": "license",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return at most this many matches. Zero returns none.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Skip this many visible matches in catalog order.",
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -90866,7 +90925,7 @@
         ],
         "x-sparkles-action": "listResources",
         "x-sparkles-checks": [
-          "Enforce catalog visibility and grants over the full import closure. Hide inaccessible IDs."
+          "Apply catalog visibility before filtering and pagination."
         ],
         "x-sparkles-experimental": true,
         "x-sparkles-family": "native",
@@ -92886,6 +92945,16 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
         "operationId": "listCatalogSources",
+        "parameters": [
+          {
+            "description": "Include configured registry names without their endpoints.",
+            "in": "query",
+            "name": "registries",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -92937,7 +93006,7 @@
         ],
         "x-sparkles-action": "listCatalogSources",
         "x-sparkles-checks": [
-          "Enforce catalog visibility and grants over the full import closure. Hide inaccessible IDs."
+          "Return only visible sources and omit registry endpoints."
         ],
         "x-sparkles-experimental": true,
         "x-sparkles-family": "native",
@@ -92947,7 +93016,7 @@
     },
     "/api/v1/server/catalog/sources/harvest": {
       "post": {
-        "description": "Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs a read-write catalog grant.",
+        "description": "Supply kind and document, or a configured registry name or obo-foundry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. Needs a read-write catalog grant.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -92986,8 +93055,17 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -93018,7 +93096,7 @@
         ],
         "x-sparkles-action": "harvestCatalogSources",
         "x-sparkles-checks": [
-          "Enforce catalog visibility and grants over the full import closure. Hide inaccessible IDs."
+          "Require a read-write catalog grant before reading registry metadata."
         ],
         "x-sparkles-experimental": true,
         "x-sparkles-family": "native",

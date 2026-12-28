@@ -1085,3 +1085,47 @@ async fn a_cancelled_load_task_leaves_no_commit_and_its_retry_reports_the_resume
     let r = send(&s, "bob", "GET", &uri, None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
+
+#[tokio::test]
+async fn catalog_search_pages_only_visible_matches() {
+    let s = auth_server();
+    for id in ["a-secret", "lab-one", "lab-two"] {
+        add(&s, source(id, "https://origin.example/data.nt")).await;
+    }
+    grant(&s, &[("user:carol", "lab-*", "read-only")]).await;
+    let path = "/api/v1/server/catalog/resources";
+    for (filter, expected) in [
+        ("q=TITLE+source&limit=1&offset=1", vec!["lab-two"]),
+        ("registry=LAB&license=cc-by&q=TWO", vec!["lab-two"]),
+        ("registry=origin.example&limit=1", vec!["lab-one"]),
+        ("q=secret", vec![]),
+        ("license=MIT", vec![]),
+        ("limit=0", vec![]),
+    ] {
+        let r = send(&s, "carol", "GET", &format!("{path}?{filter}"), None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let list = r.json();
+        assert_eq!(
+            list["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let r = send(&s, "carol", "GET", &format!("{path}?limit=-1"), None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let path = "/api/v1/server/catalog/sources/harvest";
+    let body = json!({"kind":"obo-foundry","document":json!({"ontologies":[
+        {"id":"z","description":"BRAIN","keywords":["cell"]},{"id":"a","title":"Brain cell"},{"id":"b"}
+    ]}).to_string(),"query":"brain CELL","limit":1,"offset":1});
+    assert_eq!(
+        send(&s, "carol", "POST", path, Some(&body)).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let reply = send(&s, "alice", "POST", path, Some(&body)).await.json();
+    assert_eq!(reply["candidates"][0]["id"], "z", "{reply}");
+    assert!(reply["candidates"][0].get("metadata").is_none());
+}

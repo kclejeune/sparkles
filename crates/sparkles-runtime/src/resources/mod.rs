@@ -26,6 +26,7 @@ pub mod monitor;
 pub mod rdf;
 pub mod recipe;
 pub mod report;
+pub mod search;
 pub mod task;
 pub mod usage;
 

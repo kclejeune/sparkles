@@ -8980,7 +8980,7 @@ read-only server.
 
 | Route | What it does |
 |---|---|
-| `GET /api/v1/server/catalog/resources` | Lists every resource as JSON, or describes the catalog in RDF. |
+| `GET /api/v1/server/catalog/resources` | Lists visible resources as JSON or RDF. The optional filters are `q`, `registry`, `license`, `limit` and `offset`. |
 | `POST /api/v1/server/catalog/resources` | Adds a resource with any initial versions. |
 | `GET /api/v1/server/catalog/resources/{id}` | Reads one resource with its `ETag`, or its RDF description. |
 | `PUT /api/v1/server/catalog/resources/{id}` | Replaces the descriptive members and honours `If-Match`. |
@@ -8997,6 +8997,19 @@ read-only server.
 | `GET /api/v1/server/catalog/resources/{id}/usage` | Reports the [graphs that use the resource](#storage-accounting) and the bytes of its files. |
 | `GET /api/v1/server/catalog/resources/{id}/recipes` | Exports `.htaccess`, w3id or PURL redirection recipes for a vocabulary. |
 | `POST /api/v1/datasets/{ds}/catalog/resources/{id}/install` | Binds a vocabulary's namespaces as prefixes of a dataset. |
+
+Resource search matches every word in `q` as a case-insensitive substring across
+the id, title, kind, description, namespaces, licences and source URLs. The
+`registry` filter matches the id prefix before a dot, dash or underscore, or
+text in a homepage or distribution URL. The `license` filter matches resource
+or version licence expressions. The server skips `offset` visible matches in
+catalog order and returns up to `limit` more. Both numbers are nonnegative.
+
+A harvest preview accepts a configured registry name or `obo-foundry`. The
+server applies its outbound policy to the registry download. A preview needs
+a read-write catalog grant and never registers the results. The `query` words
+match candidate metadata before paging by id and version. Qleverfile inputs
+remain unchanged.
 
 A resource has an `id` of 1 to 64 letters, digits, `.`, `_` and `-` that starts with a
 letter or digit, a `kind` of `source`, `vocabulary` or `dataset`, and a `title`. It may
@@ -9192,9 +9205,9 @@ before the write.
 
 | Route | Operation |
 |---|---|
-| `GET /api/v1/server/catalog/sources` | Lists the source resources of the catalog. |
+| `GET /api/v1/server/catalog/sources` | Lists visible sources. The option `registries=true` includes configured registry names. |
 | `GET /api/v1/server/catalog/sources/storage` | Reports the [figures of the source store](#storage-accounting) to server administrators. |
-| `POST /api/v1/server/catalog/sources/harvest` | Reads `kind` and `document` and previews source candidates or file rules. |
+| `POST /api/v1/server/catalog/sources/harvest` | Reads `kind` and `document` or a `registry` name. The optional body fields `query`, `limit` and `offset` filter preview candidates. |
 | `GET /api/v1/server/catalog/resources/{id}/versions/{version}/recipe` | Builds a recipe from a dataset version's graph sources. |
 | `POST /api/v1/server/catalog/sources/plan` | Resolves a recipe to its distribution URLs, byte sizes when known, checksums and graph assignments. |
 | `POST /api/v1/datasets/{ds}/catalog/load` | Runs a recipe and returns the commit receipt and manifest. |

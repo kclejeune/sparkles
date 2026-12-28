@@ -125,10 +125,7 @@ pub fn require_manifest_reader(p: &Principal, ds: &Dataset) -> ApiResult<()> {
 /// The sources that the caller sees. A caller without a catalog grant gets the answer of
 /// a server without a catalog, which a client reads as the capability it lacks.
 pub fn source_list(st: &AppState, view: &View) -> ApiResult<serde_json::Value> {
-    view.entered()?;
-    let mut catalog = st.resources.read()?;
-    catalog.resources.retain(|r| r.input.kind == Kind::Source);
-    Ok(super::http::listing(st, view, catalog))
+    sources_with_names(st, view, false)
 }
 
 /// The plan of a recipe among the resources that the caller sees.
@@ -167,8 +164,22 @@ pub fn bundle_recipe(st: &AppState, view: &View, pin: &Pin) -> ApiResult<recipe:
     Ok(recipe::bundle(&closure(st, view, pin)?, pin)?)
 }
 
-async fn sources(State(st): St, Extension(p): Extension<Principal>) -> ApiResult {
-    blocking(move || Ok(Json(source_list(&st, &view(&st, &p))?).into_response())).await
+async fn sources(State(st): St, Extension(p): Extension<Principal>, uri: Uri) -> ApiResult {
+    let names = Params::from_query(&uri).get("registries") == Some("true");
+    blocking(move || Ok(Json(sources_with_names(&st, &view(&st, &p), names)?).into_response()))
+        .await
+}
+
+fn sources_with_names(st: &AppState, view: &View, names: bool) -> ApiResult<serde_json::Value> {
+    view.entered()?;
+    let mut catalog = st.resources.read()?;
+    catalog.resources.retain(|r| r.input.kind == Kind::Source);
+    let registries = names.then(|| catalog.registries.keys().cloned().collect::<Vec<_>>());
+    let mut list = super::http::listing(st, view, catalog);
+    if let Some(names) = registries {
+        list["registries"] = json!(names);
+    }
+    Ok(list)
 }
 
 async fn plan(State(st): St, Extension(p): Extension<Principal>, body: Bytes) -> ApiResult {
@@ -178,11 +189,63 @@ async fn plan(State(st): St, Extension(p): Extension<Principal>, body: Bytes) ->
     blocking(move || Ok(Json(load_plan(&st, &view, &recipe)?).into_response())).await
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Harvest {
+    pub registry: Option<String>,
+    pub kind: Option<super::harvest::Kind>,
+    pub document: Option<String>,
+    pub query: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+impl Harvest {
+    pub fn preview(self, st: &AppState, view: &View) -> ApiResult<super::harvest::Preview> {
+        use super::harvest::{Kind, Registry, Request};
+        view.enters_writing()?;
+        let request = match (self.registry, self.kind, self.document) {
+            (None, Some(kind), Some(document)) => Request { kind, document },
+            (Some(name), None, None) => {
+                let catalog = st.resources.read()?;
+                let endpoint = match catalog.registries.get(&name) {
+                    Some(Registry::OboFoundry { endpoint }) => endpoint.as_str(),
+                    None if name == "obo-foundry" => {
+                        "https://obofoundry.org/registry/ontologies.json"
+                    }
+                    None => return Err(super::invalid("unknown registry").into()),
+                };
+                let (_, document) = load::read_document(
+                    st,
+                    endpoint,
+                    None,
+                    super::MAX_FILE_BYTES,
+                    &WriteOptions::default(),
+                )
+                .map_err(|e| e.error)?
+                .ok_or_else(|| super::invalid("registry returned no document"))?;
+                Request {
+                    kind: Kind::OboFoundry,
+                    document,
+                }
+            }
+            _ => return Err(super::invalid("supply either registry or kind and document").into()),
+        };
+        let mut preview = harvest_preview(view, request)?;
+        preview.filter(
+            self.query.as_deref().unwrap_or_default(),
+            self.offset.unwrap_or_default(),
+            self.limit,
+        );
+        Ok(preview)
+    }
+}
+
 async fn harvest(State(st): St, Extension(p): Extension<Principal>, body: Bytes) -> ApiResult {
     let view = view(&st, &p);
     view.enters_writing()?;
-    let request = parse(&body)?;
-    blocking(move || Ok(Json(harvest_preview(&view, request)?).into_response())).await
+    let request: Harvest = parse(&body)?;
+    blocking(move || Ok(Json(request.preview(&st, &view)?).into_response())).await
 }
 
 async fn get_recipe(
