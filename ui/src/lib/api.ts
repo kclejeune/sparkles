@@ -987,8 +987,11 @@ export const lint = (req: LintRequest, signal?: AbortSignal) =>
 
 // --- datasets -----------------------------------------------------------------
 
-export async function listDatasets(retry?: PollRetry): Promise<DatasetInfo[]> {
-  const body = await json<{ datasets: DatasetInfo[] }>('/$/datasets', { retry });
+export async function listDatasets(
+  retry?: PollRetry,
+  requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized'> = {},
+): Promise<DatasetInfo[]> {
+  const body = await json<{ datasets: DatasetInfo[] }>('/$/datasets', { retry, ...requestOptions });
   return body?.datasets ?? [];
 }
 

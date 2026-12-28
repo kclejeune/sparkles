@@ -1,5 +1,6 @@
 // Global UI state (Svelte 5 runes in a module).
 import * as api from './api';
+import { auth } from './auth.svelte';
 import type { PollRetry } from './poll';
 import type { TabQuestion } from './ask';
 import { WELL_KNOWN, type PrefixMap } from './rdf';
@@ -111,10 +112,16 @@ class AppState {
   /** Loads the dataset list; true when it changed since the last load. */
   async refreshDatasets(retry?: PollRetry): Promise<boolean> {
     const request = ++this.#datasetRequest;
+    const { tenure } = auth;
     try {
-      const list = await api.listDatasets(retry);
-      // An older snapshot can arrive after the refresh that observed a new dataset.
-      if (request < this.datasetsRequest) return false;
+      const list = await api.listDatasets(retry, {
+        signal: tenure,
+        onUnauthorized: () => {
+          if (!tenure.aborted) return auth.unauthorized();
+        },
+      });
+      // A reply already on the way can outlive the caller or a newer snapshot.
+      if (tenure.aborted || request < this.datasetsRequest) return false;
       this.datasetsRequest = request;
       const json = JSON.stringify(list);
       const changed = json !== this.#datasetsJson;
@@ -128,10 +135,11 @@ class AppState {
       }
       return changed;
     } catch (e) {
-      if (request > this.datasetsRequest) this.datasetsError = api.errorMessage(e);
+      if (!tenure.aborted && request > this.datasetsRequest)
+        this.datasetsError = api.errorMessage(e);
       return false;
     } finally {
-      this.datasetsLoaded = true;
+      if (!tenure.aborted) this.datasetsLoaded = true;
     }
   }
 

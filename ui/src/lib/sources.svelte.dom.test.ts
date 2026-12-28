@@ -27,6 +27,7 @@ import {
   type Request,
   type SimAction,
 } from './auth-sim';
+import { PollRetry } from './poll';
 import { taskFeed } from './tasks.svelte';
 import { sourceCatalog } from './source-catalog.svelte';
 import { forgetSourceTasks, watchSourceCatalog } from './source-tasks.svelte';
@@ -508,6 +509,65 @@ test.each(['same', 'other', 'revoked'])(
     }
   },
 );
+
+test.each([200, 401])(
+  'a late dataset list after creation leaves the next caller and editor alone (%i)',
+  async (status) => {
+    const close = await open();
+    try {
+      await prepareCreation();
+      server.holding = true;
+      button('Create and load').click();
+      await settle(server);
+      server.release(); // Alice created fresh. Hold the list that confirms its identity.
+      await settle(server);
+      expect(server.waiting).toMatchObject([{ method: 'GET', path: '/$/datasets' }]);
+
+      server.holding = false;
+      server.caller = { name: 'bob', grant: 'server-admin' };
+      await signIn(server);
+      await prepare('edit');
+      const editor = dialog();
+      expect(editor).not.toBeNull();
+      const listed = app.datasets;
+      const request = app.datasetsRequest;
+      expect(listed.map((d) => d.name)).toEqual(datasets);
+
+      server.release(0, status === 401 ? 401 : undefined);
+      await settle(server);
+      expect(server.heldReads).toHaveLength(0);
+      expect(dialog()).toBe(editor);
+      expect(app.datasets).toBe(listed);
+      expect(app.datasetsRequest).toBe(request);
+      expect(app.datasetsError).toBeNull();
+      expect(server.writes.map((r) => r.path)).toEqual(['/$/sources/plan', '/$/datasets']);
+    } finally {
+      await close();
+    }
+  },
+);
+
+test('a current dataset list refusal still defers polling until the caller check finishes', async () => {
+  const close = await open();
+  try {
+    const retry = new PollRetry();
+    server.holding = true;
+    const refresh = app.refreshDatasets(retry);
+    await settle(server);
+    expect(server.waiting).toMatchObject([{ method: 'GET', path: '/$/datasets' }]);
+    server.holding = false;
+    server.release(0, 401);
+    await refresh;
+    await settle(server);
+    expect(server.heldReads).toHaveLength(1);
+    expect(retry.deferred).toBe(true);
+    server.answerRead();
+    await settle(server);
+    expect(retry.deferred).toBe(false);
+  } finally {
+    await close();
+  }
+});
 
 test('a failed caller check hides the catalog until Retry succeeds', async () => {
   const close = await open();
