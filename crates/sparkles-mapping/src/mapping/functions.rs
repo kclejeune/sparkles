@@ -1,14 +1,14 @@
 //! The functions of RML function maps and YARRRML `fn` entries (spec F19 §7.3): a fixed
 //! table of GREL and IDLab functions, under the IRIs and parameter predicates of their
 //! published FnO descriptions, and Sparkles' own `urn:x-sparkles:fn:` functions, which
-//! name every SPARQL 1.1 function by its keyword with the parameters
+//! name SPARQL 1.1 functions and the RDF 1.2 language functions with the parameters
 //! `urn:x-sparkles:fn:arg1`, `arg2` and so on. Any other function fails when
 //! the mapping is read, with the suggestion to use a CONSTRUCT template, where every
 //! SPARQL function is available.
 
 use super::source::{Cell, Dt};
 use oxrdf::vocab::xsd;
-use oxrdf::{BlankNode, Literal, NamedNode, Term};
+use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, Term};
 use std::borrow::Cow;
 
 pub const GREL: &str = "http://users.ugent.be/~bjdmeest/function/grel.ttl#";
@@ -247,9 +247,13 @@ const SPK_FUNCTIONS: &[(&str, usize, &str)] = &[
     ("TIMEZONE", 1, "SPARQL TIMEZONE"),
     ("STR", 1, "SPARQL STR"),
     ("LANG", 1, "SPARQL LANG"),
+    ("LANGDIR", 1, "SPARQL LANGDIR"),
+    ("hasLANG", 1, "SPARQL hasLANG"),
+    ("hasLANGDIR", 1, "SPARQL hasLANGDIR"),
     ("LANGMATCHES", 2, "SPARQL LANGMATCHES"),
     ("DATATYPE", 1, "SPARQL DATATYPE"),
     ("STRLANG", 2, "SPARQL STRLANG"),
+    ("STRLANGDIR", 3, "SPARQL STRLANGDIR"),
     ("STRDT", 2, "SPARQL STRDT"),
     ("BOUND", 1, "SPARQL BOUND"),
     ("ISIRI", 1, "SPARQL ISIRI"),
@@ -389,15 +393,11 @@ impl RunContext {
         at: CallRow,
     ) -> Result<Option<Term>, String> {
         let name = iri.strip_prefix(SPK).ok_or("expected SPARQL function")?;
-        let string = |t: &Term| match t {
-            Term::Literal(l) if l.datatype() == xsd::STRING => Ok(l.value().to_owned()),
-            _ => Err(format!("{name} needs a plain string, got {t}")),
-        };
         Ok(Some(match name {
             "IRI" | "URI" => match args.first().and_then(Option::as_ref) {
                 None => return Ok(None),
                 Some(t @ Term::NamedNode(_)) => t.clone(),
-                Some(t) => resolve(&string(t)?, base)?.into(),
+                Some(t) => resolve(plain_string(name, t)?, base)?.into(),
             },
             "BNODE" => match args.first() {
                 None => {
@@ -408,7 +408,7 @@ impl RunContext {
                 Some(None) => return Ok(None),
                 Some(Some(t)) => {
                     let mut label = format!("n{}r{}x", at.source, at.row);
-                    escape_label(&string(t)?, &mut label);
+                    escape_label(plain_string(name, t)?, &mut label);
                     BlankNode::new_unchecked(label).into()
                 }
             },
@@ -593,6 +593,13 @@ fn temporal(name: &str, s: &str) -> Result<Cell<'static>, String> {
     })
 }
 
+fn plain_string<'a>(name: &str, term: &'a Term) -> Result<&'a str, String> {
+    match term {
+        Term::Literal(l) if l.datatype() == xsd::STRING => Ok(l.value()),
+        _ => Err(format!("{name} needs a plain string, got {term}")),
+    }
+}
+
 /// These functions observe RDF term identity, including language, datatype
 /// and blank node status. The lexical-only FnO interface loses that information.
 pub(super) fn term_function(iri: &str) -> bool {
@@ -602,6 +609,10 @@ pub(super) fn term_function(iri: &str) -> bool {
             "STR"
                 | "DATATYPE"
                 | "LANG"
+                | "LANGDIR"
+                | "hasLANG"
+                | "hasLANGDIR"
+                | "STRLANGDIR"
                 | "ISIRI"
                 | "ISURI"
                 | "ISBLANK"
@@ -651,6 +662,31 @@ pub(super) fn call_terms(iri: &str, args: &[Option<Term>]) -> Result<Option<Term
         "LANG" => Term::Literal(Literal::new_simple_literal(
             literal()?.language().unwrap_or_default(),
         )),
+        "LANGDIR" => Term::Literal(Literal::new_simple_literal(match literal()?.direction() {
+            Some(BaseDirection::Ltr) => "ltr",
+            Some(BaseDirection::Rtl) => "rtl",
+            None => "",
+        })),
+        "hasLANG" => boolean(matches!(t, Term::Literal(l) if l.language().is_some())),
+        "hasLANGDIR" => boolean(matches!(t, Term::Literal(l) if l.direction().is_some())),
+        "STRLANGDIR" => {
+            let [Some(value), Some(language), Some(direction)] = args else {
+                return Ok(None);
+            };
+            let direction = match plain_string(name, direction)? {
+                "ltr" => BaseDirection::Ltr,
+                "rtl" => BaseDirection::Rtl,
+                _ => return Err("STRLANGDIR needs direction ltr or rtl".into()),
+            };
+            Term::Literal(
+                Literal::new_directional_language_tagged_literal(
+                    plain_string(name, value)?,
+                    plain_string(name, language)?,
+                    direction,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        }
         "DATATYPE" => Term::NamedNode(literal()?.datatype().into_owned()),
         "ISIRI" | "ISURI" => boolean(t.is_named_node()),
         "ISBLANK" => boolean(t.is_blank_node()),
@@ -1080,8 +1116,8 @@ mod tests {
 
     #[test]
     fn temporal_and_term_functions() {
-        assert_eq!(SPK_FUNCTIONS.len(), 52);
-        assert_eq!(table().len(), 80);
+        assert_eq!(SPK_FUNCTIONS.len(), 56);
+        assert_eq!(table().len(), 84);
         let f = |k: &str| format!("{SPK}{k}");
         let date = &["2024-02-29T13:04:05.75-05:30"][..];
         for (k, v) in [
@@ -1121,6 +1157,95 @@ mod tests {
             Some(oxrdf::vocab::xsd::INTEGER.into_owned().into())
         );
         assert!(call(&f("STRLANG"), &[vec!["x".into()], vec!["bad tag".into()]]).is_err());
+    }
+
+    #[test]
+    fn language_functions_match_sparql() {
+        use sparkles_core::{sparql, store::Store};
+
+        let store = Store::in_memory(Default::default());
+        let sparql_value = |expr: &str| {
+            let query = format!("SELECT ({expr} AS ?result) WHERE {{}}");
+            let rows = sparql::query(store.snapshot(), &query, &Default::default())
+                .unwrap()
+                .rows()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            rows.row(0).unwrap().values()[0].clone()
+        };
+        let string = |s: &str| Some(Term::Literal(Literal::new_simple_literal(s)));
+        let constructor = format!("{SPK}STRLANGDIR");
+        assert_eq!(lookup(&constructor).unwrap().required, 3);
+        let mut inputs = vec![
+            string("sea"),
+            Some(Literal::from(42).into()),
+            Some(
+                Literal::new_language_tagged_literal("mer", "fr")
+                    .unwrap()
+                    .into(),
+            ),
+            Some(NamedNode::new("urn:sea").unwrap().into()),
+            None,
+        ];
+        for (value, lang, dir) in [("sea", "EN", "ltr"), ("بحر", "AR", "rtl")] {
+            let result =
+                call_terms(&constructor, &[string(value), string(lang), string(dir)]).unwrap();
+            assert!(result.is_some());
+            assert_eq!(
+                result,
+                sparql_value(&format!(r#"STRLANGDIR("{value}", "{lang}", "{dir}")"#))
+            );
+            inputs.push(result);
+        }
+        for name in ["LANGDIR", "hasLANG", "hasLANGDIR"] {
+            let iri = format!("{SPK}{name}");
+            assert_eq!(lookup(&iri).unwrap().required, 1);
+            for input in &inputs {
+                let arg = input
+                    .as_ref()
+                    .map_or_else(|| "?unbound".into(), Term::to_string);
+                let expr = format!("{name}({arg})");
+                let result = call_terms(&iri, std::slice::from_ref(input));
+                if name == "LANGDIR" && matches!(input, Some(Term::NamedNode(_))) {
+                    assert!(result.is_err());
+                    assert_eq!(sparql_value(&expr), None);
+                } else {
+                    assert_eq!(result.unwrap(), sparql_value(&expr), "{expr}");
+                }
+            }
+            let blank = Some(BlankNode::default().into());
+            let result = call_terms(&iri, &[blank]);
+            if name == "LANGDIR" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), Some(Literal::from(false).into()));
+            }
+        }
+    }
+
+    #[test]
+    fn strlangdir_requires_three_bound_strings_and_a_valid_direction() {
+        let iri = format!("{SPK}STRLANGDIR");
+        let string = |s: &str| Some(Term::Literal(Literal::new_simple_literal(s)));
+        let valid = [string("sea"), string("en"), string("ltr")];
+        for index in 0..3 {
+            let mut args = valid.clone();
+            args[index] = None;
+            assert_eq!(call_terms(&iri, &args).unwrap(), None);
+            for invalid in [
+                Literal::from(42).into(),
+                Literal::new_language_tagged_literal("en", "en")
+                    .unwrap()
+                    .into(),
+                NamedNode::new("urn:sea").unwrap().into(),
+            ] {
+                args[index] = Some(invalid);
+                assert!(call_terms(&iri, &args).is_err());
+            }
+        }
+        for (lang, dir) in [("", "ltr"), ("en", "LTR"), ("en", "auto"), ("en", "")] {
+            assert!(call_terms(&iri, &[string("sea"), string(lang), string(dir)]).is_err());
+        }
     }
 
     #[test]

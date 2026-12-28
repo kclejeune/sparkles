@@ -2274,6 +2274,14 @@ fn function_maps_keep_rdf_results_and_argument_maps() {
     let explicit = r#"[ rml:reference "n" ; rr:datatype xsd:integer ]"#;
     let mapped = r#"[ rml:reference "n" ; rml:datatypeMap [ rr:constant xsd:integer ] ]"#;
     let lang = r#"[ rml:reference "word" ; rml:languageMap [ rml:reference "lang" ] ]"#;
+    let directional = call(
+        "STRLANGDIR",
+        &[
+            r#"[ rml:reference "word" ]"#,
+            r#"[ rml:reference "lang" ]"#,
+            r#"[ rr:constant "ltr" ]"#,
+        ],
+    );
     let datatype = call("DATATYPE", &[typed]);
     let condition = r#"[ rr:constant true ]"#;
     for (expr, expected) in [
@@ -2296,6 +2304,17 @@ fn function_maps_keep_rdf_results_and_argument_maps() {
             r#""true"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
         ),
         (datatype, "<http://www.w3.org/2001/XMLSchema#integer>"),
+        (call("LANGDIR", &[&directional]), r#""ltr""#),
+        (call("LANG", &[&directional]), r#""en""#),
+        (
+            call("hasLANG", &[&directional]),
+            r#""true"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+        ),
+        (
+            call("hasLANGDIR", &[&directional]),
+            r#""true"^^<http://www.w3.org/2001/XMLSchema#boolean>"#,
+        ),
+        (directional, r#""sea"@en--ltr"#),
     ] {
         let out = run_text(
             MappingKind::Rml,

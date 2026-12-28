@@ -81,10 +81,11 @@ away and back also ends the starter's access to the task.
   other join reads the parent into a hash table charged to the run's memory budget, and
   past the budget the run fails with the join's name and the parent's row count. The
   command line runs without a budget, and the server charges the query memory budget.
-* **Functions.** RML function maps and YARRRML `function` entries support 80 function names.
+* **Functions.** RML function maps and YARRRML `function` entries support 84 function names.
   28 are GREL and IDLab functions, with the IRIs and parameter predicates of their
-  published FnO descriptions. The other 52 use `urn:x-sparkles:fn:KEYWORD` and
-  `argN` parameters, and cover every SPARQL 1.1 function that is written as a call.
+  published FnO descriptions. The other 56 use `urn:x-sparkles:fn:KEYWORD` and
+  `argN` parameters. They cover every SPARQL 1.1 function written as a call and the
+  SPARQL 1.2 functions `STRLANGDIR`, `LANGDIR`, `hasLANG` and `hasLANGDIR`.
   `ISURI` and `URI` are aliases of `ISIRI` and `IRI`. `EXISTS` takes a graph pattern
   and has no function map. `IF` and `COALESCE` preserve the RDF term of the selected
   argument, including its datatype or language tag. `DATATYPE` returns an IRI. An

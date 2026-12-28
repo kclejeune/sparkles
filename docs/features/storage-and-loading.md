@@ -36,6 +36,14 @@ New persistent datasets default to the `partitioned` index layout (Format 6) wit
 
 Import tabular files and structured documents without writing custom ETL scripts. Sparkles supports CSV and TSV (default keys, W3C CSVW metadata, and Tarql) alongside R2RML, RML-Core, and YARRRML mappings over CSV, JSON, Parquet, and SQLite inputs.
 
+RML and YARRRML function maps construct directional literals with
+`urn:x-sparkles:fn:STRLANGDIR`. Its arguments give the text, language tag
+and direction, either `ltr` or `rtl`.
+
+In the same namespace, `LANGDIR` returns the direction or an empty string
+for a literal without one. The predicates `hasLANG` and `hasLANGDIR` test
+for a language tag and a direction, respectively.
+
 Preview an offline mapping before writing quads, or execute a stored mapping on a running server:
 
 ```sh

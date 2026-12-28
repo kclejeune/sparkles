@@ -23,7 +23,7 @@ modes, see [Limits and tradeoffs](reference/limits.md).
 
 | Capability | Scope | Guide |
 |---|---|---|
-| Columnar storage and bulk loading | Seven compressed permutations, WAL v3 with group commit, online compaction, quotas, CSVW, and R2RML/RML/YARRRML imports. | [Storage, loading, and mappings](features/storage-and-loading.md) |
+| Columnar storage and bulk loading | Seven compressed permutations, WAL v3 with group commit, online compaction, quotas, CSVW, and R2RML/RML/YARRRML imports. Function maps support RDF 1.2 directional literals. | [Storage, loading, and mappings](features/storage-and-loading.md) |
 | Commits, snapshots, and time travel | Gap-free monotonic commits, read receipts, point-in-time queries, named snapshot pins, change feeds, and diffs. | [Versions and branches](features/versions-and-branches.md) |
 | Zero-copy branches, gates, and Git | Isolated branches sharing immutable base files, three-way merges, required gate suites, RDF Patch, `.spkx` archives, and Git sync. | [Versions and branches](features/versions-and-branches.md) |
 | Storage engine internals | 64-bit tagged term IDs, Format 5, 6, and 7 layouts, S3 segment tiering, and cold-read prefetching. | [Storage engine](reference/architecture/storage-engine.md) |
