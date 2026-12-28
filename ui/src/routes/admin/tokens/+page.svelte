@@ -32,16 +32,21 @@
   const admin = $derived(!!caller && auth.serverAdmin);
   const lists = new LatestRun();
   let lifetime: AbortSignal | undefined;
-  let refusedList: string | null = null;
+  type Operation = 'list' | 'mint' | 'revoke';
+  let refused: { principal: string; operation: Operation } | null = null;
+  let writeError = $state<string | null>(null);
 
   // The HTTP client handles 401 before it returns to the page. A late refusal
   // must not invalidate a newer view or a replacement session.
-  function tokenRequest(signal: AbortSignal, operation: 'list' | 'write') {
+  function tokenRequest(signal: AbortSignal, operation: Operation) {
     return {
       signal,
       onUnauthorized: () => {
         if (signal.aborted) return;
-        if (operation === 'list') refusedList = principalKey(caller);
+        // The check aborts this request before its catch handler runs. Keep
+        // only the operation and caller, never the response or token details.
+        const principal = principalKey(caller);
+        if (principal) refused = { principal, operation };
         void auth.unauthorized();
       },
     };
@@ -69,6 +74,7 @@
   async function create() {
     const signal = lifetime;
     if (creating || !caller?.canMintTokens || !signal || signal.aborted) return;
+    writeError = null;
     creating = true;
     try {
       const result = await authApi.mintToken(
@@ -78,7 +84,7 @@
           server: scope.server,
           expiresIn,
         },
-        tokenRequest(signal, 'write'),
+        tokenRequest(signal, 'mint'),
       );
       if (signal.aborted) return;
       created = result;
@@ -101,10 +107,11 @@
     const t = revoking;
     const signal = lifetime;
     if (!t || revokeBusy || !caller || !signal || signal.aborted) return;
+    writeError = null;
     revokeBusy = true;
     revokeError = null;
     try {
-      await authApi.revokeToken(t.id, tokenRequest(signal, 'write'));
+      await authApi.revokeToken(t.id, tokenRequest(signal, 'revoke'));
       if (signal.aborted) return;
       toasts.push('success', `Token ${t.name} revoked`);
       if (revoking === t) revoking = null;
@@ -137,17 +144,25 @@
   // A recheck ends the previous caller's work immediately, even if the same
   // account returns. Never carry a secret, a confirmation or the all-owner view over.
   $effect(() => {
-    if (!caller) return;
+    if (!caller) {
+      if (!auth.rechecking && auth.error === null) refused = null;
+      return;
+    }
     const page = new AbortController();
     lifetime = AbortSignal.any([auth.tenure, page.signal]);
-    // A 401 triggers a caller check. If the same caller returns, wait for
-    // an explicit refresh instead of looping between the list and whoami.
-    if (refusedList === principalKey(caller)) {
+    const operation = refused?.principal === principalKey(caller) ? refused.operation : null;
+    refused = null;
+    // Avoid looping between a refused list and whoami. A refused write
+    // still needs a fresh list, independently of its failure notice.
+    if (operation === 'list') {
       loadError = 'The server refused the request. Refresh to try again.';
     } else {
+      if (operation === 'mint')
+        writeError = 'Could not create the token. The server refused the request.';
+      if (operation === 'revoke')
+        writeError = 'Could not revoke the token. The server refused the request.';
       untrack(() => void refresh());
     }
-    refusedList = null;
     return () => {
       page.abort();
       lists.abortAll();
@@ -155,6 +170,7 @@
       loading = false;
       showAll = false;
       loadError = null;
+      writeError = null;
       revoking = null;
       revokeBusy = false;
       revokeError = null;
@@ -220,10 +236,22 @@
     </PageActions>
   </header>
 
-  {#if !auth.enabled && auth.loaded}
+  {#if auth.error !== null}
+    <div class="error-box" role="alert">
+      <strong>Could not check your permissions.</strong>
+      {auth.error}
+      <button class="btn sm" disabled={auth.rechecking} onclick={() => auth.load()}>Retry</button>
+    </div>
+  {:else if !auth.enabled && auth.loaded}
     <div class="error-box">This server runs without authentication, so it has no tokens.</div>
   {:else if loadError}
     <div class="error-box"><strong>Could not load tokens.</strong> {loadError}</div>
+  {/if}
+  {#if caller && writeError}
+    <div class="error-box" role="alert">
+      {writeError}
+      <button class="btn sm" onclick={() => (writeError = null)}>Dismiss</button>
+    </div>
   {/if}
 
   <section class="panel">
