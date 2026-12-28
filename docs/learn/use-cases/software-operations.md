@@ -50,6 +50,15 @@ POST /api/v1/datasets/{ds}/merge
 GET  /api/v1/datasets/{ds}/diff?from=snapshot:pre-patch&to=head
 ```
 
+Send `{"source":"patch-1042","target":"main","dryRun":true}` to the merge endpoint to
+preview conflicts without publishing changes:
+
+```sh
+curl -X POST http://localhost:3030/api/v1/datasets/ops-demo/merge \
+  -H 'Content-Type: application/json' \
+  -d '{"source":"patch-1042","target":"main","dryRun":true}'
+```
+
 In the browser, `/ui/datasets/{name}/merge` groups conflicting changes by subject so reviewers inspect per-triple choices before committing.
 
 ![Merge preview comparing a branch against main with per-triple conflict choices before commit](../../images/merge.png)

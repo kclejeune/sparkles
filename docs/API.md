@@ -835,7 +835,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | POST   | `/$/datasets`                | Creates a dataset. The form or JSON body has `dbName`, `dbType` = `persistent` \| `mem`, and optionally `geo` and `text`. `name` and `type` are accepted in place of `dbName` and `dbType`, and a request that gives both spellings with different values is a `400`. Fuseki's `dbType` values `tdb2` and `tdb` mean `persistent`, and `dbName` and `dbType` may also be query parameters. `geo` = `true` adds a spatial index with the defaults, and `text` = `true` enables full-text search with the defaults. In a JSON body `geo` can also be a `GeoConfig` (see [GeoSPARQL](#geosparql)) and `text` a `TextConfig` (see [Full-text search](#full-text-search)). An invalid one is a `400` and creates no dataset, and a build without the `geo` or `text` feature returns `501`. A body in an RDF syntax is a Fuseki service description, which `?dryRun=true` checks without creating anything; see [Assembler bodies](#assembler-bodies). `201` on success, `202` with a `Task` when a description has data to load or inferences to materialize, `409` if the dataset exists. |
 | GET    | `/$/datasets/{ds}`           | `DatasetInfo` |
 | POST   | `/$/datasets/{ds}?state=offline\|active` | Fuseki's dataset state. An offline dataset answers `503 {code: "dataset-offline"}` on its own endpoints (`/{ds}/…`) and keeps its admin routes. The state is not persisted, so a restart brings every dataset back. `400` without `state` or for another value. Needs `admin` on the dataset. |
-| POST   | `/$/datasets/{ds}/rename`    | Renames the dataset with the JSON body `{ "name": "new-name" }`, keeping its identity and data. Returns `200` with `{ "name", "renamedFrom" }` and `Location`. Requires server administration. `400` for invalid names, `404` for a missing source. `409` for an existing target, live requests or views, reservations, a running compaction or reasoning task, a backup policy of the config file that names the dataset, or a grant, protection or active minted token scope that covers one of the two names and not the other. A pattern that covers both names, such as `*`, does not block a rename. Live requests block it only if they still hold the dataset after a wait of up to two seconds. The dataset's own views worker does not block it, since a round in progress gets up to two more seconds to end and no new round starts during the rename. The conflict lists the blockers. The rename carries the dataset's request metrics, compaction scheduler state and pending automatic reasoning run over to the new name, and rewrites the backup policies made through the API that name the dataset exactly. A policy that selects it with a glob is left as written, so it selects the dataset afterwards only if the glob matches the new name. |
+| PATCH  | `/api/v1/datasets/{ds}`      | Renames (`{ "name": "new-name" }`, needs `server-admin`) or toggles state (`{ "state": "active" \| "offline" }`, needs `admin`). Returns `409` if busy, named in config policies, or grants diverge. |
 | DELETE | `/$/datasets/{ds}`           | Removes the dataset and its files (`409` if still held after 2 s, or `409 declared-dataset` for `--mount`/`--mem` datasets). Preserves `.pre-migrate-*` copies kept by `dataset migrate --keep-old`. |
 | POST   | `/api/v1/datasets/{ds}/clone`     | Copies the dataset, or some of its graphs, into a new persistent or in-memory dataset. Returns `202` with a `Task`. See [Clone](#clone). |
 | GET/POST | `/$/stats/{ds}`            | `DatasetStats`, which includes Fuseki's request counters in `datasets`. A caller with the metrics permission also receives process-wide `derivedTableCache` accounting when reasoning is built. |
@@ -886,7 +886,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | DELETE | `/api/v1/server/queries/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
-| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, the evaluation of a view, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset, or on the branch when the task works on a single branch, `read` on the whole dataset or branch for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task or one whose branch was renamed or deleted. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
+| POST   | `/api/v1/server/tasks/{id}/cancel` | Cancels a cancellable task (queued tasks, clones, dumps, reasoning, mappings, views, exports, projections, validation searches) and returns `202` (`409 not-cancellable` otherwise). Needs task-appropriate dataset or `server-admin` access. |
 | POST   | `/api/v1/datasets/{ds}/cache/evictions`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
 | GET    | `/api/v1/datasets/{ds}/prefixes`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
@@ -7121,10 +7121,10 @@ enough.
 data whose IRIs are not all valid RFC 3987 IRIs; DBpedia, for example, has some that
 contain U+FFFD. Syntax errors still fail the load.
 
-`sparkles dump --out FILE` and `sparkles backup` take `--compress CODEC`, `--level N` and
+`sparkles dump --output FILE` and `sparkles dump --output-dir DIR` take `--compress CODEC`, `--level N` and
 `--threads N` (zstd). `sparkles backup` and `/$/backup` write zstd (level 3) by default,
 which is about five times faster than gzip for a slightly larger file. `--compress gzip`
-(`?compression=gzip`) gives `.nq.gz`, as Fuseki writes. `sparkles dump --out FILE` goes by
+(`?compression=gzip`) gives `.nq.gz`, as Fuseki writes. `sparkles dump --output FILE` goes by
 the file's extension, and writes uncompressed without one. The extension before the
 compression one, as in `dump.ttl.zst`, picks the syntax unless `--format` names it.
 
@@ -8105,9 +8105,9 @@ The vocabularies and requests are kept in `governance.json` in the data director
 
 | Method | Path | Result |
 |--------|------|--------|
-| GET | `/api/v1/datasets/{ds}/revert?branch=&commit=` | Previews a revert. Nothing is written, and conflicts do not fail the request. |
+| POST | `/api/v1/datasets/{ds}/revert?branch=&commit=` (`dryRun: true`) | Previews a revert. Nothing is written, and conflicts do not fail the request. |
 | POST | `/api/v1/datasets/{ds}/revert?branch=&commit=` | Reverts. Answers `200` with the result, or `409` with the conflict report. |
-| GET | `/api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=` | Previews a cherry-pick. |
+| POST | `/api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=` (`dryRun: true`) | Previews a cherry-pick. Nothing is written, and conflicts do not fail the request. |
 | POST | `/api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=` | Cherry-picks. Answers `200` with the result, or `409` with the conflict report. |
 
 A revert undoes one commit of a branch's history with a new commit of kind `revert` on
@@ -17180,11 +17180,11 @@ resource belongs to the session that called `watch_query`.
 
 | URI | `mimeType` | Content |
 |---|---|---|
-| `sparkles://api/v1/datasets/{ds}/live/{uuid}` | `application/json` | Each read returns a page of unread events. A failed or cancelled delivery leaves that page available for retry. |
+| `sparkles://{ds}/live/{uuid}` | `application/json` | Each read returns a page of unread events. A failed or cancelled delivery leaves that page available for retry. |
 | `sparkles://{ds}/schema` | `application/json` | The `describe_schema` summary at the head commit, for the default graph with default reasoning. |
 | `sparkles://{ds}/prefixes` | `application/sparql-query` | The dataset's prefixes as `PREFIX` lines. |
-| `sparkles://api/v1/datasets/{ds}/stored-queries/{name}/run` | `application/json` | The stored query: `{dataset, name, tool, version, description, query, parameters}`. |
-| `sparkles://api/v1/datasets/{ds}/memory/review` | `application/json` | The [open review items](#open-review-items) of the dataset's memory inbox, the `review` member of the maintenance answer. Listed for a dataset with memory settings to a caller with `write` on it. |
+| `sparkles://{ds}/queries/{name}` | `application/json` | The stored query: `{dataset, name, tool, version, description, query, parameters}`. |
+| `sparkles://{ds}/memory/review` | `application/json` | The [open review items](#open-review-items) of the dataset's memory inbox, the `review` member of the maintenance answer. Listed for a dataset with memory settings to a caller with `write` on it. |
 | `sparkles://{ds}/branches` | `application/json` | `{dataset, creator, notifyBefore?, branches: [{name, head, created, lastChange, ahead, keep?, expires?, expiresSoon?}], expiring}`: the scratch branches the caller created, and the names of those that expire within the dataset's `notifyBefore`. Listed to a caller who gets `create_branch`, which needs `--mcp-allow-update`. |
 
 `watch_query` requires stdio or a stateful HTTP session. It returns a URI directly
@@ -17767,7 +17767,7 @@ A dataset's memory settings name the graphs that hold agent memory. They are kep
 }
 ```
 
-`GET /api/v1/datasets/{ds}/memory` needs `read` and answers the effective settings of
+`GET /api/v1/datasets/{ds}/settings/memory` needs `read` and answers the effective settings of
 [Settings](#settings), which are `{"agentGraphs": [], "agents": {}}` when nothing sets
 them. `PUT /api/v1/datasets/{ds}/settings/memory` needs `admin` and replaces the runtime settings. `agentGraphs` holds at most 50 graph IRIs or patterns with `*`. The
 consolidated graph must not match `agentGraphs`, and `conversationFacts` is `immediate`
@@ -18238,7 +18238,7 @@ since the last one reads nothing.
 The same counts appear as the metrics `sparkles_memory_review_pending` and
 `sparkles_memory_review_oldest_seconds` (see [Metrics](#metrics)), in the brief of
 `POST /api/v1/datasets/{ds}/memory/brief` as a `review` member and `# review:` lines, and as the MCP
-resource `sparkles://api/v1/datasets/{ds}/memory/review`.
+resource `sparkles://{ds}/memory/review`.
 
 ### Review inbox
 
@@ -20266,7 +20266,7 @@ endpoints and secrets here, unlike a dataset's settings, but never a key's value
 `overrides` names, for example, a budget changed at runtime with the budget of
 `--model-config`, and a declared provider removed at runtime as
 `{"path": "providers.local", "declared": {...}, "runtime": null}`.
-`sparkles config --global` and the **Models** and **Notifications** sections of the UI
+`sparkles config --scope server` and the **Models** and **Notifications** sections of the UI
 use these routes.
 
 The `ModelsSettings` schema of the OpenAPI description gives each member of `models` with

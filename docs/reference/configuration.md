@@ -100,13 +100,14 @@ rejecting conflicting overrides), and up to ten domain sections: `server`, `data
 provenance (`default`, `config:PATH`, `env:VAR`, `cli:--flag`).
 
 Precedence runs from explicit CLI flags, then environment variables, then configuration
-documents, then built-in defaults. Declaring a non-layered section marks that domain
-config-owned and rejects runtime HTTP edits with `409 locked-by-config`. Layered
-`settings` and `models` sections enforce field-level locks listed in `server.locked` or
-per-dataset `locked` arrays. Passing `--lock-config` (or `server.lockConfig: true`)
-rejects every runtime configuration edit and token mint (`409 locked-by-config`) while
-keeping data reads and writes, session or revoke calls, secret rotation, and replication
-transitions active.
+documents, then built-in defaults. Declared `sources` catalogs shadow runtime files and
+refuse runtime edits with `409 locked-by-config`, while declared `backup` and
+`replication` files protect their declared entries against runtime mutation unless
+`--lock-config` locks the whole server. Layered `settings` and `models` sections enforce
+field-level locks listed in `server.locked` or per-dataset `locked` arrays. Passing
+`--lock-config` (or `server.lockConfig: true`) rejects every runtime configuration edit
+and token mint (`409 locked-by-config`) while keeping data reads and writes, session or
+revoke calls, secret rotation, and replication transitions active.
 
 On Unix, `--watch-config` (enabled by default) polls reloadable config files every 2 s
 through symlinks and `SIGHUP` reloads immediately, retaining the active generation when a
@@ -115,7 +116,7 @@ a restart. For runtime secrets, `--secrets-key` accepts `file:PATH`, `ring-file:
 (absolute path to a JSON format 1 key ring, primary key first; external `file:` and
 `ring-file:` paths accept mode `0440` with the service GID), `env:VAR`, `credential:NAME`,
 `command:CMD`, or `none`. Create an offline recovery kit before retiring a generated key
-with `sparkles server secrets rekey --recovery-kit --output FILE`.
+with `sparkles server secrets rekey --recovery-kit --data-dir DIR --output FILE`.
 
 Dataset backups capture the fourteen additional runtime configuration files derived from
 the placement registry (requiring `dataset-config/1`), reject symlinks, strip embedding
