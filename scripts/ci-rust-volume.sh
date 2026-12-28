@@ -30,15 +30,20 @@ case "$scope" in
     # Boxington manages the target under MBX_CACHE_DIR inside manylinux.
     # No mount capability or sudo is required in the job container.
     ;;
-  server-musl | node-musl)
+  server-musl)
     # linux-release mounts a separate subtree directly into the builder.
+    exit 0
+    ;;
+  node-musl)
+    # Alpine mounts the checkout at /work and builds in /work/target.
+    bind_cache target target
     exit 0
     ;;
   python-*)
     bind_cache wheel .cache
+    # Maturin mounts the checkout and passes --target-dir target explicitly.
+    bind_cache target target
     echo "RUSTUP_HOME=$root/rustup" >> "$GITHUB_ENV"
-    # Maturin sets CARGO_HOME and MBX_CACHE_DIR inside .cache and uses
-    # Boxington's managed target there.
     exit 0
     ;;
   ci | jvm | node | client-server)

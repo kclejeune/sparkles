@@ -1545,6 +1545,9 @@ lists retries in the summary. A failure leaves the remaining checks enabled and
 the first failing status determines the script's exit code. Clippy checks the
 workspace, the formatter for wasm32 and each binding with and without default
 features. SoftHSM and Apache Jena exercise the local `target/debug/sparkles` binary.
+If neither suite produced a report or the binary is missing, the job rebuilds
+the CLI. A failed rebuild marks both client checks as blocked and preserves
+the first failure status.
 
 The job fetches the W3C SPARQL and RDF suites, Jena's SHACL and ShEx suites
 and Oxigraph's JSON-LD documents through `scripts/fetch-test-suites.sh`. Raising
@@ -1733,9 +1736,11 @@ client's test server and Python wheels. The following steps configure
    Check **github-hosted** on a manual run to exercise the fallback.
 
 Removing the large runner variable restores `ubuntu-24.04`. Fork pull requests
-use GitHub runners even after approval. Binding release tags and release workflow
-calls also stay on GitHub. Changes, Checks, the optional feature and platform
-jobs, CI result, cache pruning and publishing all use GitHub runners.
+use GitHub runners even after approval. Merge groups run the full Rust suite
+on GitHub because their events omit the head repositories of individual pull
+requests. Binding release tags and release workflow calls also stay on
+GitHub. Changes, Checks, the optional feature and platform jobs, CI result,
+cache pruning and publishing all use GitHub runners.
 
 The large GNU server builder allows 30 GiB of RAM and up to 4 GiB of swap in
 its container. Cargo uses the available CPUs. The GitHub fallback limits the
@@ -1759,8 +1764,10 @@ uses the following paths.
 
 After checkout the job mounts the cached target at its usual path with a
 bind mount. The server builder passes the volume into the manylinux
-container. Release containers use separate directories by builder image
-and toolchain. The wheel container sees its cache through the checkout.
+container. GNU Node and JVM release builders mount a separate `/build/target`
+for each binding, builder image and toolchain. The Alpine Node container and
+each Python wheel builder mount the checkout with a separate cached `target/`
+for each platform. The wheel container also sees `.cache/` through the checkout.
 The clean runtime containers receive only the candidate binary.
 
 Namespace runs skip both Rust cache transfers to GitHub. An empty volume

@@ -20,7 +20,7 @@ class RustJob(unittest.TestCase):
         for obsolete in ("nextest-archive", "server-debug", "actions/download-artifact", "shard", "zstd"):
             self.assertNotIn(obsolete, workflow)
 
-    def run_checks(self, **flags):
+    def run_checks(self, *, has_cli=True, **flags):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -40,6 +40,7 @@ case "$*" in
     else exit 3; fi
     if [[ $status != 96 ]]; then echo "$label" > target/nextest/ci/junit.xml; fi
     exit "$status" ;;
+  build*) exit "$BUILD_STATUS" ;;
   *--doc*) exit "$DOC_STATUS" ;;
   *pkcs11*)
     [[ $SPARKLES_BIN == "$PWD/target/debug/sparkles" && -r $SPARKLES_TEST_SOFTHSM ]]
@@ -51,10 +52,11 @@ esac
         (root / "target/nextest/ci").mkdir(parents=True)
         (root / "target/nextest/ci/junit.xml").write_text("stale")
         (root / "target/debug").mkdir()
-        (root / "target/debug/sparkles").touch(mode=0o755)
+        if has_cli:
+            (root / "target/debug/sparkles").touch(mode=0o755)
         env = dict(os.environ, TESTS="true", DOCTESTS="true", CLIPPY="true", RUNNER_TEMP=str(root),
                    SOFTHSM_LIB="/dev/null", PATH=f"{root}:{os.environ['PATH']}", MARKER="true",
-                   ORDINARY="0", TIMING="0", DOC_STATUS="0", JENA_STATUS="0")
+                   ORDINARY="0", TIMING="0", DOC_STATUS="0", JENA_STATUS="0", BUILD_STATUS="0")
         result = subprocess.run(["bash", ROOT / "scripts/ci-rust.sh"], cwd=root, env=env | flags,
                                 capture_output=True, text=True, timeout=10)
         return result, (root / "calls").read_text(), root / "reports"
@@ -80,6 +82,24 @@ esac
         self.assertEqual(result.returncode, 96)
         self.assertFalse(list(reports.iterdir()))
         self.assertLess(calls.index("mbx build"), calls.index("--test pkcs11"))
+
+    def test_failed_rebuild_preserves_first_error_and_never_runs_a_stale_cli(self):
+        result, calls, reports = self.run_checks(ORDINARY="96", TIMING="96", BUILD_STATUS="73")
+        self.assertEqual(result.returncode, 96, result.stdout + result.stderr)
+        self.assertFalse(list(reports.iterdir()))
+        self.assertIn("mbx build", calls)
+        self.assertIn("::error::build-cli failed with status 73", result.stdout)
+        for name in ("pkcs11", "jena-clients"):
+            self.assertNotIn(name, calls)
+            self.assertIn(f"::error::{name} blocked", result.stdout)
+
+    def test_missing_cli_after_tests_fails_the_job_and_keeps_both_reports(self):
+        for build_status, expected in (("73", 73), ("0", 1)):
+            result, calls, reports = self.run_checks(has_cli=False, BUILD_STATUS=build_status)
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            self.assertEqual(sorted(p.name for p in reports.iterdir()), ["ordinary.xml", "timing.xml"])
+            self.assertNotIn("pkcs11", calls)
+            self.assertNotIn("jena-clients", calls)
 
     def test_binding_only_selection(self):
         result, calls, reports = self.run_checks(TESTS="false", DOCTESTS="false")

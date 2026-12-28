@@ -62,14 +62,28 @@ pkcs11() {
   grep -F 'verified SoftHSM CLI handshake and identity conflict' "$log"
 }
 
+# shellcheck disable=SC2329 # Invoked by run_check.
+build_cli() {
+  mbx build --locked -p sparkles-server --bin sparkles || return $?
+  test -x "$SPARKLES_BIN" || return 1
+  cli_ready=true
+}
+
 if [[ $TESTS == true ]]; then
   export SPARKLES_BIN="$PWD/target/debug/sparkles"
+  cli_ready=true
   # A completed workspace test build includes the debug CLI. If neither
   # suite reached execution, never trust a binary left by an earlier run.
   if [[ ! -x $SPARKLES_BIN || (! -f $reports/ordinary.xml && ! -f $reports/timing.xml) ]]; then
-    mbx build --locked -p sparkles-server --bin sparkles
+    cli_ready=false
+    run_check build-cli build_cli
   fi
-  run_check pkcs11 pkcs11
-  run_check jena-clients env JAVA=java scripts/test-jena-clients.sh
+  if [[ $cli_ready == true ]]; then
+    run_check pkcs11 pkcs11
+    run_check jena-clients env JAVA=java scripts/test-jena-clients.sh
+  else
+    echo "::error::pkcs11 blocked because the CLI build failed"
+    echo "::error::jena-clients blocked because the CLI build failed"
+  fi
 fi
 exit "$status"

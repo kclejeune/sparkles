@@ -545,8 +545,8 @@ case $mode in
     ;;
 esac
 
-# The GitHub workflows (the server artifact link, the wheel tests, the CI shards) run on
-# GitHub and not in this gate, so a failure there on the last push is reported here before
+# The GitHub workflows (the server artifact link, the wheel tests, the CI workspace tests)
+# run outside this gate, so a failure there on the last push is reported here before
 # the next batch goes out. GATE_GITHUB_RUNS=0 skips the report.
 if [ "${GATE_GITHUB_RUNS:-1}" != 0 ] && [ $link_only = 0 ]; then
   python3 "$here/github-runs.py" >&2 ||

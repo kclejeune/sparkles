@@ -182,7 +182,8 @@ jobs:
     name: Rust (linux-amd64)
     needs: changes
     if: needs.changes.outputs.tests == 'true' || needs.changes.outputs.doctests == 'true' || needs.changes.outputs.clippy == 'true'
-    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    # A merge group does not identify every contributing PR's head repository.
+    runs-on: ${{ !inputs.github-hosted && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     timeout-minutes: 180
     env:
       TESTS: ${{ needs.changes.outputs.tests }}

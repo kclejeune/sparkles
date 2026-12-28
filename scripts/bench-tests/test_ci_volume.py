@@ -15,6 +15,12 @@ HOSTED = "runner.environment == 'github-hosted'"
 
 
 class RunnerPolicy(unittest.TestCase):
+    def test_merge_groups_fall_back_to_github_even_when_a_large_runner_is_set(self):
+        ci = (WORKFLOWS / "ci.yml").read_text()
+        rust = ci.split("\n  rust:\n")[1].split("\n  features:\n")[0]
+        self.assertIn("runs-on: ${{ !inputs.github-hosted && github.event_name != 'merge_group' && "
+                      + GUARD + " }}", rust)
+
     def test_large_runners_and_rust_cache_actions_are_mutually_exclusive(self):
         for name, expected in (("ci", 1), ("server-artifacts", 1), ("jvm-bindings", 1),
                                ("node-packages", 3), ("python-wheels", 1)):
@@ -85,7 +91,24 @@ class RunnerPolicy(unittest.TestCase):
             base = values["SPARKLES_NVME"]
             self.assertNotIn("CARGO_HOME", values)
             if scope.startswith("python"):
-                self.assertEqual(calls, [f"mount --bind {base}/wheel .cache"])
+                self.assertEqual(calls, [f"mount --bind {base}/wheel .cache", f"mount --bind {base}/target target"])
                 self.assertEqual(values["RUSTUP_HOME"], f"{base}/rustup")
+            elif scope == "node-musl":
+                self.assertEqual(calls, [f"mount --bind {base}/target target"])
             else:
                 self.assertEqual(calls, [])
+
+    def test_container_targets_resolve_under_the_mounted_checkout(self):
+        # Maturin mounts GITHUB_WORKSPACE at its host path. Alpine uses /work.
+        action = (ROOT / ".github/actions/linux-release/action.yml").read_text()
+        self.assertIn('-v "$PWD:/work" -w /work', action)
+        node = (ROOT / "scripts/node-native.sh").read_text()
+        wheel = (WORKFLOWS / "python-wheels.yml").read_text().split("name: Build the wheel\n", 1)[1]
+        for scope, workdir, command in (("node-musl", "/work", node),
+                                        ("python-manylinux", "/workspace", wheel),
+                                        ("python-musllinux", "/workspace", wheel)):
+            values, calls = self.setup_volume(scope)
+            target = re.search(r"--target-dir ([\w./-]+)", command).group(1)
+            mounts = {Path(workdir, dest): src for _, _, src, dest in map(str.split, calls)}
+            self.assertEqual(mounts[Path(workdir, target)], f"{values['SPARKLES_NVME']}/target")
+            self.assertTrue(values["SPARKLES_NVME"].endswith(f"/sparkles-{scope}"))

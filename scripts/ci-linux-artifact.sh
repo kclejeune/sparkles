@@ -47,6 +47,11 @@ if [ -n "${SPARKLES_RELEASE_CACHE:-}" ]; then
     memory=(--memory 30g --memory-swap 34g)
     jobs=$(nproc)
     cache+=(-e MBX_GC_MAX_SIZE=4GiB -e RUSTUP_HOME=/cache/rustup -e MBX_CACHE_DIR=/cache/mbx -e MBX_CACHE_LINKS=0)
+    # Binding builds pass --target-dir target in the unpacked source tree.
+    # Only the server uses Boxington's managed target under /cache/mbx.
+    if [[ $kind != server ]]; then
+      cache+=(-v "$SPARKLES_RELEASE_CACHE/target:/build/target")
+    fi
   elif [ "$kind" != server ]; then
     cache+=(-e MBX_CACHE_DIR=/cache/mbx -e MBX_CACHE_LINKS=0)
   fi

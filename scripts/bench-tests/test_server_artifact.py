@@ -1188,6 +1188,7 @@ for arg in sys.argv:
                     self.assertIn(image, calls[0])
                     self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
                     self.assertIn(f"{temp}:/cache", calls[0])
+                    self.assertNotIn(f"{temp}/target:/build/target", calls[0])
                     self.assertEqual("MBX_CACHE_DIR=/cache/mbx" in calls[0], kind != "server")
                     if kind == "server":
                         self.assertNotIn(f"{temp}:/cache", calls[1])
@@ -1202,6 +1203,18 @@ for arg in sys.argv:
                             rocky.add(runtime)
                         else:
                             self.assertIn(runtime, calls[0])
+            # GNU bindings build from an archive in /build, outside the host checkout.
+            for kind in ("jvm", "node"):
+                shutil.rmtree(Path(temp) / f".artifacts/{kind}-x86_64-unknown-linux-gnu")
+                cache = f"{temp}/sparkles-{kind}/release-{kind}-gnu"
+                result = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", kind, "gnu"],
+                                        env=env | {"ARCH": "x86_64", "SPARKLES_NVME": temp,
+                                                   "SPARKLES_RELEASE_CACHE": cache},
+                                        capture_output=True, check=True, text=True, timeout=10)
+                build = json.loads(result.stdout)
+                workdir = Path(build[build.index("-w") + 1])
+                self.assertEqual(workdir, Path("/build"))
+                self.assertIn(f"{cache}/target:{workdir}/target", build)
             # The large musl builder uses the volume but the smoke image must stay clean.
             shutil.rmtree(Path(temp) / ".artifacts/server-x86_64-unknown-linux-musl")
             result = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", "server", "musl"],
