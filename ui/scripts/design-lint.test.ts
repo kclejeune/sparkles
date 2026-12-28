@@ -11,6 +11,7 @@ import {
   lintKeymapFile,
   lintScriptFile,
   lintSvelteFile,
+  parseCliArgs,
   readBaselineFromGit,
   validateBaseline,
 } from './design-lint.mjs';
@@ -348,4 +349,71 @@ describe('design-lint rules', () => {
     });
     expect(autoOut).toContain('design-lint passed');
   }, 20_000);
+
+  it('rejects bare --base, empty --base=/--check-shrink=, conflicting refs, and unknown flags', () => {
+    // Unit checks on parseCliArgs
+    expect(parseCliArgs([])).toMatchObject({
+      ok: true,
+      requireBase: false,
+      explicitShrinkRef: null,
+    });
+    expect(parseCliArgs(['--check-shrink'])).toMatchObject({
+      ok: true,
+      requireBase: true,
+      explicitShrinkRef: null,
+    });
+    expect(parseCliArgs(['--base=origin/main'])).toMatchObject({
+      ok: true,
+      requireBase: true,
+      explicitShrinkRef: 'origin/main',
+    });
+    expect(parseCliArgs(['--check-shrink=HEAD'])).toMatchObject({
+      ok: true,
+      requireBase: true,
+      explicitShrinkRef: 'HEAD',
+    });
+
+    for (const badArgs of [
+      ['--base'],
+      ['--base', 'origin/main'],
+      ['--base='],
+      ['--base=   '],
+      ['--check-shrink='],
+      ['--unknown-flag'],
+      ['origin/main'],
+      ['--base=HEAD', '--check-shrink=origin/main'],
+    ]) {
+      expect(parseCliArgs(badArgs), `expected error for ${JSON.stringify(badArgs)}`).toMatchObject({
+        ok: false,
+      });
+    }
+
+    // CLI checks: invalid arguments exit non-zero with a usage error instead of falling through.
+    const scriptPath = resolve(process.cwd(), 'scripts/design-lint.mjs');
+    for (const badArgs of [
+      ['--base'],
+      ['--base', 'origin/main'],
+      ['--base='],
+      ['--check-shrink='],
+      ['--bogus'],
+    ]) {
+      let status: number | null = null;
+      let stderr = '';
+      try {
+        execFileSync(process.execPath, [scriptPath, ...badArgs], {
+          cwd: process.cwd(),
+          env: { ...process.env, DESIGN_LINT_BASE: 'refs/heads/nonexistent-design-lint-ref' },
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        const e = err as { status?: number; stderr?: string };
+        status = e.status ?? null;
+        stderr = String(e.stderr ?? '');
+      }
+      expect(status, `expected non-zero exit for ${JSON.stringify(badArgs)}`).not.toBeNull();
+      expect(status, `expected non-zero exit for ${JSON.stringify(badArgs)}`).not.toBe(0);
+      expect(stderr).toContain('usage error');
+    }
+  });
 });

@@ -357,25 +357,122 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
     });
     expect(cleanupRace.status()).toBe(200);
 
-    // Upload-learned prefixes survive subsequent GET /settings/prefixes calls.
+    // Upload-learned prefixes are runtime bindings (C20 §3.4–4): runtime source attribution,
+    // ETag advancement/invalidation on mutation, dry-run isolation, and reset semantics.
     const scratchPrefixes = `${baseUrl}/api/v1/datasets/scratch/settings/prefixes`;
-    expect((await request.get(scratchPrefixes)).status()).toBe(200);
+    const beforeUploadResp = await request.get(scratchPrefixes);
+    expect(beforeUploadResp.status()).toBe(200);
+    const beforeUploadEtag = beforeUploadResp.headers()['etag'];
+    const beforeUploadBody = await beforeUploadResp.json();
+    const defaultScratchFoaf = beforeUploadBody.effective.foaf;
+    expect(typeof defaultScratchFoaf).toBe('string');
+    expect(beforeUploadBody.sources.foaf).toBe('default');
+
+    // Dry-run upload must not mutate runtime prefixes or advance ETag.
+    const dryUploadResp = await request.post(`${baseUrl}/scratch/upload?dryRun=true`, {
+      multipart: {
+        file: {
+          name: 'dry.ttl',
+          mimeType: 'text/turtle',
+          buffer: Buffer.from(
+            '@prefix drypfx: <http://example.org/dry#> .\ndrypfx:s drypfx:p "ok" .\n',
+          ),
+        },
+      },
+    });
+    expect(dryUploadResp.status()).toBe(200);
+    const afterDry = await (await request.get(scratchPrefixes)).json();
+    expect(afterDry.etag).toBe(beforeUploadEtag);
+    expect(afterDry.effective.drypfx).toBeUndefined();
+
+    // Real upload learns a new prefix and overrides an existing default prefix in runtime.
     const uploadResp = await request.post(`${baseUrl}/scratch/upload`, {
       multipart: {
         file: {
           name: 'learned.ttl',
           mimeType: 'text/turtle',
           buffer: Buffer.from(
-            '@prefix learned: <http://example.org/learned#> .\nlearned:s learned:p "ok" .\n',
+            '@prefix learned: <http://example.org/learned#> .\n' +
+              '@prefix foaf: <http://example.org/uploaded-foaf#> .\n' +
+              'learned:s foaf:name "ok" .\n',
           ),
         },
       },
     });
     expect(uploadResp.status()).toBe(200);
     const afterUpload = await (await request.get(scratchPrefixes)).json();
+    expect(afterUpload.etag).not.toBe(beforeUploadEtag);
     expect(afterUpload.effective.learned).toBe('http://example.org/learned#');
+    expect(afterUpload.runtime.learned).toBe('http://example.org/learned#');
+    expect(afterUpload.sources.learned).toBe('runtime');
+    expect(afterUpload.effective.foaf).toBe('http://example.org/uploaded-foaf#');
+    expect(afterUpload.runtime.foaf).toBe('http://example.org/uploaded-foaf#');
+    expect(afterUpload.sources.foaf).toBe('runtime');
+
+    // Stale If-Match PATCH from before the upload fails with 412 precondition-failed.
+    const staleAfterUpload = await request.patch(scratchPrefixes, {
+      headers: { 'If-Match': beforeUploadEtag },
+      data: { stale: 'http://example.org/stale#' },
+    });
+    expect(staleAfterUpload.status()).toBe(412);
+    expect((await staleAfterUpload.json()).code).toBe('precondition-failed');
+
+    // Learned prefixes persist across subsequent GETs.
     const afterSecondGet = await (await request.get(scratchPrefixes)).json();
     expect(afterSecondGet.effective.learned).toBe('http://example.org/learned#');
+    expect(afterSecondGet.sources.learned).toBe('runtime');
+
+    // Resetting a learned-only prefix removes it; resetting an uploaded default override restores the default.
+    const resetLearned = await request.delete(`${scratchPrefixes}?field=learned`, {
+      headers: { 'If-Match': afterUpload.etag },
+    });
+    expect(resetLearned.status()).toBe(200);
+    const resetLearnedBody = await resetLearned.json();
+    expect(resetLearnedBody.effective.learned).toBeUndefined();
+    expect(resetLearnedBody.runtime.learned).toBeUndefined();
+    expect(resetLearnedBody.sources.learned).toBeUndefined();
+
+    const resetScratchFoaf = await request.delete(`${scratchPrefixes}?field=foaf`, {
+      headers: { 'If-Match': resetLearnedBody.etag },
+    });
+    expect(resetScratchFoaf.status()).toBe(200);
+    const resetScratchFoafBody = await resetScratchFoaf.json();
+    expect(resetScratchFoafBody.effective.foaf).toBe(defaultScratchFoaf);
+    expect(resetScratchFoafBody.runtime.foaf).toBeUndefined();
+    expect(resetScratchFoafBody.sources.foaf).toBe('default');
+
+    // An upload declaring a runtime-removed prefix skips it without mutating ETag (C20 §3.4).
+    const removeScratchFoaf = await request.patch(scratchPrefixes, {
+      headers: { 'If-Match': resetScratchFoafBody.etag },
+      data: { foaf: null },
+    });
+    expect(removeScratchFoaf.status()).toBe(200);
+    const removedScratchFoafBody = await removeScratchFoaf.json();
+    expect(removedScratchFoafBody.effective.foaf).toBeUndefined();
+    expect(removedScratchFoafBody.runtime.foaf).toBeNull();
+
+    const uploadRemovedResp = await request.post(`${baseUrl}/scratch/upload`, {
+      multipart: {
+        file: {
+          name: 'removed.ttl',
+          mimeType: 'text/turtle',
+          buffer: Buffer.from(
+            '@prefix foaf: <http://example.org/resurrect#> .\nfoaf:a foaf:b "no" .\n',
+          ),
+        },
+      },
+    });
+    expect(uploadRemovedResp.status()).toBe(200);
+    const afterRemovedUpload = await (await request.get(scratchPrefixes)).json();
+    expect(afterRemovedUpload.etag).toBe(removedScratchFoafBody.etag);
+    expect(afterRemovedUpload.effective.foaf).toBeUndefined();
+    expect(afterRemovedUpload.runtime.foaf).toBeNull();
+
+    const restoreScratchFoaf = await request.delete(`${scratchPrefixes}?field=foaf`, {
+      headers: { 'If-Match': afterRemovedUpload.etag },
+    });
+    expect(restoreScratchFoaf.status()).toBe(200);
+    expect((await restoreScratchFoaf.json()).effective.foaf).toBe(defaultScratchFoaf);
 
     // Memory settings emits leaf source paths matching the SettingsKind contract.
     const memResp = await request.get(`${baseUrl}/api/v1/datasets/org/settings/memory`);

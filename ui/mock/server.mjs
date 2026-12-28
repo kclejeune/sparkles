@@ -2041,6 +2041,13 @@ function tableToNTriples(text, sep, base, key) {
   return { nt: out.join('\n'), rows: lines.length, triples: out.length };
 }
 
+/** Ensure layered prefix state is initialized on `ds` before reading or mutating it. */
+function ensurePrefixLayers(ds) {
+  ds.prefixDefaults ??= { ...ds.prefixes };
+  ds.prefixRuntime ??= {};
+  ds.prefixRev ??= 1;
+}
+
 async function handleUpload(req, res, ds, url) {
   const body = await readBody(req);
   const precondition = ifMatchFails(req, ds);
@@ -2052,7 +2059,8 @@ async function handleUpload(req, res, ds, url) {
       ...ds,
       store: new ox.Store(ds.store.match()),
       prefixes: { ...ds.prefixes },
-      ...(ds.prefixLearned ? { prefixLearned: { ...ds.prefixLearned } } : {}),
+      ...(ds.prefixDefaults ? { prefixDefaults: { ...ds.prefixDefaults } } : {}),
+      ...(ds.prefixRuntime ? { prefixRuntime: { ...ds.prefixRuntime } } : {}),
     };
     if (!loadParts(res, copy, url, parts)) return;
     const limit = Number(url.searchParams.get('changes') ?? 50);
@@ -2093,6 +2101,7 @@ function loadParts(res, ds, url, parts) {
   if (tableFiles.length && !mapped && !base)
     return refuse(400, `${tableFiles[0].filename}: the default mapping needs a base IRI (base=)`);
   const tables = [];
+  const learned = [];
   for (const part of files) {
     if (TABLE.test(part.filename)) {
       const sep = /\.csv/i.test(part.filename) ? ',' : '\t';
@@ -2124,12 +2133,21 @@ function loadParts(res, ds, url, parts) {
       send(res, 400, { ...parseErr(e), error: `Failed to parse ${part.filename}` });
       return null;
     }
-    for (const [, pfx, iri] of text.matchAll(/@prefix\s+([\w-]*):\s*<([^>]+)>/gi)) {
-      ds.prefixLearned = { ...ds.prefixLearned, [pfx]: iri };
-      if (!ds.prefixRuntime || !(pfx in ds.prefixRuntime)) {
+    for (const [, pfx, iri] of text.matchAll(/@prefix\s+([\w.-]*):\s*<([^>]+)>/gi)) {
+      learned.push([pfx, iri]);
+    }
+  }
+  if (learned.length) {
+    ensurePrefixLayers(ds);
+    let mutated = false;
+    for (const [pfx, iri] of learned) {
+      if (!(pfx in ds.prefixRuntime)) {
+        ds.prefixRuntime[pfx] = iri;
         ds.prefixes[pfx] = iri;
+        mutated = true;
       }
     }
+    if (mutated) ds.prefixRev++;
   }
   return tables;
 }
@@ -3307,10 +3325,7 @@ const server = http.createServer(async (req, res) => {
           return fail(res, 405, 'method not allowed');
         }
         if (sub === 'settings' && extra === 'prefixes') {
-          ds.prefixDefaults ??= { ...ds.prefixes };
-          ds.prefixLearned ??= {};
-          ds.prefixRuntime ??= {};
-          ds.prefixRev = ds.prefixRev ?? 1;
+          ensurePrefixLayers(ds);
           const escapeFieldPath = (k) => k.replace(/\\/g, '\\\\').replace(/\./g, '\\.');
           const parseFieldPath = (s) => {
             const out = [];
@@ -3332,9 +3347,8 @@ const server = http.createServer(async (req, res) => {
               .map((t) => t.trim())
               .some((t) => t === '*' || t.replace(/^W\//, '') === etag);
           const currentEtag = () => `"mock-prefixes-${ds.name}-${ds.prefixRev}"`;
-          const basePrefixes = () => ({ ...ds.prefixDefaults, ...ds.prefixLearned });
           const buildPrefixesKind = () => {
-            const effective = basePrefixes();
+            const effective = { ...ds.prefixDefaults };
             const runtime = { ...ds.prefixRuntime };
             for (const [k, v] of Object.entries(runtime)) {
               if (v === null) delete effective[k];
@@ -3385,10 +3399,9 @@ const server = http.createServer(async (req, res) => {
             if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
               return fail(res, 400, 'the body must be a JSON object');
             }
-            const base = basePrefixes();
             for (const [k, v] of Object.entries(patch)) {
               if (v === null) {
-                if (k in base) ds.prefixRuntime[k] = null;
+                if (k in ds.prefixDefaults) ds.prefixRuntime[k] = null;
                 else delete ds.prefixRuntime[k];
               } else if (typeof v === 'string') {
                 ds.prefixRuntime[k] = v;

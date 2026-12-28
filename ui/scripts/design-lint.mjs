@@ -974,20 +974,91 @@ export function checkShrinkAgainstGit({
   return { ok: true, skipped: false, error: null, shrink };
 }
 
+const USAGE = [
+  'Usage: node scripts/design-lint.mjs [options]',
+  'Options:',
+  '  --check-shrink[=<ref>]   Require git ref (default DESIGN_LINT_BASE or origin/main) to resolve and contain a baseline',
+  '  --base=<ref>             Override git ref for shrink comparison (requires ref to resolve and contain a baseline)',
+  '  --update-baseline        Tighten baseline (shrink-only)',
+  '  --init-baseline          Create initial baseline (requires --force if present)',
+  '  --force                  Allow --init-baseline to overwrite an existing baseline',
+  '  --allow-slack            Allow stale baseline slack without failing',
+  '  --json                   Print violations as JSON',
+].join('\n');
+
+const SIMPLE_FLAGS = new Set([
+  '--json',
+  '--init-baseline',
+  '--force',
+  '--update-baseline',
+  '--allow-slack',
+]);
+
+/**
+ * Parse and strictly validate CLI arguments.
+ * Rejects bare `--base`, empty `--base=` / `--check-shrink=`, conflicting refs, and unknown flags.
+ * @param {string[]} argv
+ */
+export function parseCliArgs(argv) {
+  const flags = new Set();
+  let requireBase = false;
+  /** @type {string | null} */
+  let explicitShrinkRef = null;
+
+  /** @param {string} ref */
+  const setExplicitRef = (ref) => {
+    if (explicitShrinkRef !== null && explicitShrinkRef !== ref) {
+      return `conflicting git refs: "${explicitShrinkRef}" vs "${ref}"`;
+    }
+    explicitShrinkRef = ref;
+    return null;
+  };
+
+  for (const arg of argv) {
+    if (SIMPLE_FLAGS.has(arg)) {
+      flags.add(arg);
+      continue;
+    }
+    if (arg === '--check-shrink') {
+      requireBase = true;
+      continue;
+    }
+    if (arg.startsWith('--check-shrink=')) {
+      const ref = arg.slice('--check-shrink='.length);
+      if (!ref.trim()) {
+        return { ok: false, error: '--check-shrink= requires a non-empty git ref' };
+      }
+      requireBase = true;
+      const err = setExplicitRef(ref);
+      if (err) return { ok: false, error: err };
+      continue;
+    }
+    if (arg === '--base') {
+      return { ok: false, error: '--base requires a git ref (use --base=<ref>)' };
+    }
+    if (arg.startsWith('--base=')) {
+      const ref = arg.slice('--base='.length);
+      if (!ref.trim()) {
+        return { ok: false, error: '--base= requires a non-empty git ref' };
+      }
+      requireBase = true;
+      const err = setExplicitRef(ref);
+      if (err) return { ok: false, error: err };
+      continue;
+    }
+    return { ok: false, error: `unknown argument: ${arg}` };
+  }
+
+  return { ok: true, flags, requireBase, explicitShrinkRef };
+}
+
 function main() {
-  const argv = process.argv.slice(2);
-  const args = new Set(argv);
-  const checkShrinkArg = argv.find(
-    (a) => a === '--check-shrink' || a.startsWith('--check-shrink='),
-  );
-  const baseArg = argv.find((a) => a.startsWith('--base='));
-  const explicitShrinkRef =
-    checkShrinkArg && checkShrinkArg.includes('=')
-      ? checkShrinkArg.slice('--check-shrink='.length)
-      : baseArg
-        ? baseArg.slice('--base='.length)
-        : null;
-  const requireBase = Boolean(checkShrinkArg || baseArg);
+  const parsed = parseCliArgs(process.argv.slice(2));
+  if (!parsed.ok) {
+    console.error(`design-lint usage error: ${parsed.error}\n\n${USAGE}`);
+    process.exit(2);
+  }
+  const { flags: args, requireBase, explicitShrinkRef } = parsed;
 
   if (args.has('--json')) {
     const violations = lintProject(UI_ROOT);
