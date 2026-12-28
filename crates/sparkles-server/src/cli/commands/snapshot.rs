@@ -28,6 +28,14 @@ pub enum SnapshotCmd {
         #[arg(long)]
         warm: bool,
     },
+    /// Inspect one named snapshot
+    Show {
+        #[arg(long)]
+        loc: PathBuf,
+        name: String,
+        #[arg(long, default_value = "text", value_parser=["text","json"])]
+        format: String,
+    },
     /// List named snapshots
     List {
         #[arg(long)]
@@ -153,6 +161,27 @@ pub fn run(cmd: SnapshotCmd, opts: StoreOptions) -> Result<()> {
                 s.seq,
                 if created { "" } else { " (already pinned)" }
             );
+        }
+        SnapshotCmd::Show { loc, name, format } => {
+            let store = branch::open_db(&loc, opts)?;
+            let snap = store
+                .snapshots()
+                .into_iter()
+                .find(|s| s.name == name)
+                .with_context(|| format!("no snapshot {name:?}"))?;
+            if format == "json" {
+                println!(
+                    "{}",
+                    serde_json::json!({"name":snap.name,"seq":snap.seq,"commit":snap.commit,"created":sparkles::commit::rfc3339_ms(snap.created_ms),"note":snap.note,"generation":snap.generation,"reconstructable":snap.reconstructable})
+                );
+            } else {
+                println!(
+                    "{} @ commit {}  {}",
+                    snap.name,
+                    snap.seq,
+                    snap.note.unwrap_or_default()
+                );
+            }
         }
         SnapshotCmd::List { loc, format } => {
             let store = branch::open_db(&loc, opts)?;

@@ -120,7 +120,10 @@ fn ordinary_remote_update_keeps_its_wire_and_output_contract() {
     let [request] = requests.as_slice() else {
         panic!("{requests:?}");
     };
-    assert_eq!(request.line, "POST /ds%40review/update HTTP/1.1\r\n");
+    assert_eq!(
+        request.line,
+        "POST /api/v1/datasets/ds/update?branch=review HTTP/1.1\r\n"
+    );
     assert!(
         request
             .headers
@@ -150,7 +153,10 @@ fn ordinary_remote_update_keeps_its_wire_and_output_contract() {
     let [request] = requests.as_slice() else {
         panic!("{requests:?}");
     };
-    assert_eq!(request.line, "POST /ds%40review/update HTTP/1.1\r\n");
+    assert_eq!(
+        request.line,
+        "POST /api/v1/datasets/ds/update?branch=review HTTP/1.1\r\n"
+    );
     assert_eq!(request.body, INSERT.as_bytes());
 }
 
@@ -200,7 +206,10 @@ fn remote_branch_qualifiers_select_one_branch() {
         let [request] = requests.as_slice() else {
             panic!("{requests:?}");
         };
-        assert_eq!(request.line, "POST /ds%40review/update HTTP/1.1\r\n");
+        assert_eq!(
+            request.line,
+            "POST /api/v1/datasets/ds/update?branch=review HTTP/1.1\r\n"
+        );
     }
 }
 

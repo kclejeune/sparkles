@@ -18,7 +18,7 @@ pub struct PatchArgs {
     #[arg(long, conflicts_with_all = ["create", "receipt"])]
     dry_run: bool,
     /// Write a versioned receipt to stdout for each completed write
-    #[arg(long, value_parser = ["jsonl"])]
+    #[arg(long, value_parser = ["json", "jsonl"])]
     receipt: Option<String>,
     /// Create the local database if it is missing (main branch only).
     #[arg(long, requires = "loc")]

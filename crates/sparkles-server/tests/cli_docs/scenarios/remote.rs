@@ -196,7 +196,7 @@ fn remote_query_preserves_data_then_reports_stream_failures() {
     }
     let request = request.unwrap();
     request.expect(
-        "POST /fixture/sparql HTTP/1.1",
+        "POST /api/v1/datasets/fixture/sparql HTTP/1.1",
         "application/sparql-results+json, application/ld+json;q=0.9",
         ASK_ABSENT,
     );
@@ -215,7 +215,7 @@ fn remote_query_preserves_data_then_reports_stream_failures() {
     let (o, request) = remote(&f, &args, &wire);
     let request = request.unwrap();
     request.expect(
-        "POST /fixture/sparql HTTP/1.1",
+        "POST /api/v1/datasets/fixture/sparql HTTP/1.1",
         "text/tab-separated-values",
         SELECT,
     );
@@ -266,7 +266,11 @@ fn remote_update_keeps_raw_receipt_and_refusal_on_separate_channels() {
         return;
     }
     let expect_update = |request: Request| {
-        request.expect("POST /fixture/update HTTP/1.1", "application/json", UPDATE);
+        request.expect(
+            "POST /api/v1/datasets/fixture/update HTTP/1.1",
+            "application/json",
+            UPDATE,
+        );
         request.header("content-type", "application/sparql-update");
         request.header("sparkles-commit-message", "fixture update");
     };

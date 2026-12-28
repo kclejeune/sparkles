@@ -219,7 +219,7 @@ fn usage(command: &str, kind: ErrorKind, message: &str) -> anyhow::Error {
 
 pub(crate) fn exit_on_usage<T>(result: Result<T>) -> Result<T> {
     result.map_err(|error| match error.downcast::<clap::Error>() {
-        Ok(error) => error.exit(),
+        Ok(error) => super::report::usage(error),
         Err(error) => error,
     })
 }
@@ -467,6 +467,93 @@ impl clap::FromArgMatches for CheckTargets {
     fn update_from_arg_matches(&mut self, args: &clap::ArgMatches) -> clap::error::Result<()> {
         Self::from_arg_matches(args).map(drop)
     }
+}
+
+/// Historical reads use the same target precedence and branch validation as queries.
+#[derive(clap::Args)]
+pub(crate) struct ReadTarget {
+    /// Read a single database offline
+    #[arg(long)]
+    loc: Option<PathBuf>,
+    /// Deployment base URL, defaults to SPARKLES_SERVER
+    #[arg(long)]
+    server: Option<String>,
+    /// Remote dataset name, defaults to SPARKLES_DATASET
+    #[arg(long)]
+    dataset: Option<String>,
+    /// Permit an unencrypted connection outside localhost
+    #[arg(long)]
+    insecure_http: bool,
+}
+
+impl ReadTarget {
+    pub(crate) fn resolve(self, command: &str) -> Result<Target<PathBuf>> {
+        if let Some(loc) = self.loc {
+            if self.server.is_some() || self.dataset.is_some() || self.insecure_http {
+                bail!("choose either --store or --server with --dataset");
+            }
+            return Ok(Target::Local(loc));
+        }
+        let server = self
+            .server
+            .or_else(|| std::env::var("SPARKLES_SERVER").ok())
+            .context("provide --store or --server with --dataset")?;
+        let name = self
+            .dataset
+            .or_else(|| std::env::var("SPARKLES_DATASET").ok())
+            .context("--dataset is required with --server")?;
+        let dataset = qualified_dataset(&name, super::commands::branch::branch(), command)?;
+        remote_target(&server, dataset, self.insecure_http)
+    }
+}
+
+#[cfg(feature = "auth")]
+pub(crate) fn read_remote(
+    target: RemoteTarget,
+    route: &str,
+    params: &[(&str, String)],
+    accept: &str,
+) -> Result<()> {
+    let (name, branch) = target
+        .dataset
+        .split_once('@')
+        .map_or((target.dataset.as_str(), None), |(n, b)| (n, Some(b)));
+    let client = crate::remote::Remote::open_base(target.base)?;
+    let path = format!(
+        "/api/v1/datasets/{}/{route}",
+        super::common::percent_encode(name)
+    );
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in params {
+        query.append_pair(k, v);
+    }
+    if let Some(branch) = branch {
+        query.append_pair("branch", branch);
+    }
+    let query = query.finish();
+    let path = if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    };
+    let request = client
+        .req(reqwest::Method::GET, &path)
+        .header("accept", accept);
+    let mut response = client.check(request.send(), Some(&target.dataset))?;
+    let media = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or_default();
+    anyhow::ensure!(
+        media.trim().eq_ignore_ascii_case(accept),
+        "unexpected result media type {media:?}"
+    );
+    super::report::read_stdout(|out| {
+        std::io::copy(&mut response, out)?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]

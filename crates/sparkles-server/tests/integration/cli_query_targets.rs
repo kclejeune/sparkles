@@ -217,7 +217,7 @@ fn normal_remote_query_keeps_wire_parameters_and_raw_bytes() {
     assert_eq!(
         request.line,
         concat!(
-            "POST /ds%40review/sparql?timeout=2.5&execution=streaming&describe=cbd",
+            "POST /api/v1/datasets/ds/sparql?branch=review&timeout=2.5&execution=streaming&describe=cbd",
             "&describe-labels=true&describe-reifiers=true&describe-max-triples=7",
             "&aggregate-errors=spec&describe-max-depth=3&reasoning=demand",
             "&reasoningProfile=rdfs-simple&maxDerived=9 HTTP/1.1\r\n",
@@ -462,7 +462,10 @@ fn matching_remote_branch_selectors_use_one_qualified_path() {
     let [request] = requests.as_slice() else {
         panic!("{requests:?}");
     };
-    assert_eq!(request.line, "POST /ds%40review/sparql HTTP/1.1\r\n");
+    assert_eq!(
+        request.line,
+        "POST /api/v1/datasets/ds/sparql?branch=review HTTP/1.1\r\n"
+    );
     assert_eq!(request.body, ASK.as_bytes());
 }
 
@@ -530,7 +533,7 @@ fn a_remote_read_receipt_goes_to_standard_error() {
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].line,
-            "POST /ds/sparql?receipt=true HTTP/1.1\r\n"
+            "POST /api/v1/datasets/ds/sparql?receipt=true HTTP/1.1\r\n"
         );
         assert_eq!(output.stdout, body.as_bytes());
         expect(&output, 0).to_string()

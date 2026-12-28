@@ -4,14 +4,14 @@ use crate::cli::report;
 use anyhow::{Context, Result, bail};
 use sparkles::store::{DiffOp, HistoryBound, HistoryQuery, Store, StoreOptions};
 use std::io::Write;
-use std::path::PathBuf;
+
 use std::time::Instant;
 
 /// The arguments of `sparkles history`.
 #[derive(clap::Args)]
 pub struct HistoryArgs {
-    #[arg(long)]
-    pub loc: PathBuf,
+    #[command(flatten)]
+    target: crate::cli::target::ReadTarget,
     /// a subject (an IRI, or an N-Triples term); repeat for several
     #[arg(long)]
     pub subject: Vec<String>,
@@ -44,7 +44,7 @@ pub struct HistoryArgs {
     pub periods: bool,
     /// Output format: `text`, or `jsonl` (one JSON record per line ending with a
     /// coverage summary; exits 4 when the limit or missing records leave the answer partial).
-    #[arg(long, default_value = "text", value_parser = ["text", "jsonl"])]
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "jsonl"])]
     pub format: String,
 }
 
@@ -62,7 +62,36 @@ fn term_arg(v: &str) -> Result<oxrdf::Term> {
 }
 
 pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
-    let store = Store::open_existing(&a.loc, opts, None)?;
+    let loc = match a.target.resolve("log")? {
+        crate::cli::target::Target::Local(loc) => loc,
+        #[cfg(feature = "auth")]
+        crate::cli::target::Target::Remote(target) => {
+            anyhow::ensure!(a.format != "jsonl", "remote changes use --format json");
+            let mut params = vec![("limit", a.limit.to_string())];
+            for (key, values) in [
+                ("subject", a.subject),
+                ("predicate", a.predicate),
+                ("object", a.object),
+                ("graph", a.graph),
+            ] {
+                params.extend(values.into_iter().map(|v| (key, v)));
+            }
+            for (key, value) in [("from", a.from), ("to", a.to), ("op", a.op)] {
+                if let Some(v) = value {
+                    params.push((key, v));
+                }
+            }
+            if a.periods {
+                params.push(("periods", "true".into()));
+            }
+            if a.desc {
+                params.push(("order", "desc".into()));
+            }
+            return crate::cli::target::read_remote(target, "changes", &params, "application/json");
+        }
+    };
+    anyhow::ensure!(a.format != "json", "offline changes use --format jsonl");
+    let store = Store::open_existing(&loc, opts, None)?;
     let terms = |v: &[String]| v.iter().map(|t| term_arg(t)).collect::<Result<Vec<_>>>();
     let predicates = terms(&a.predicate)?
         .into_iter()

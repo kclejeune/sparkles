@@ -362,7 +362,7 @@ fn dump_is_staged_until_compressor_finish_and_refuses_implicit_graph_loss() {
 mod remote {
     use super::*;
 
-    const DISCOVERY: &str = r#"{"paths":{"/{ds}/upload":{"post":{"requestBody":{"content":{"multipart/form-data":{}}}}},"/{ds}/update":{"post":{"requestBody":{"content":{"application/vnd.sparkles.update-preview+json":{}}}}}}}"#;
+    const DISCOVERY: &str = r#"{"paths":{"/{ds}/upload":{"post":{"requestBody":{"content":{"multipart/form-data":{}}}}},"/api/v1/datasets/{ds}/update":{"post":{"requestBody":{"content":{"application/vnd.sparkles.update-preview+json":{}}}}}}}"#;
     const RECEIPT: &str = r#"{"dataset":"ds","branch":"review","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"parent":6,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":false}}"#;
 
     #[test]

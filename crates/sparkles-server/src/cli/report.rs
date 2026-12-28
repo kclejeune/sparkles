@@ -72,7 +72,7 @@ pub(super) fn write_receipt(
         &mut out,
         &json!({
             "version": VERSION, "type": "receipt", "command": command,
-            "target": target, "branch": branch, "outcome": outcome,
+            "target": target, "branch": branch, "outcome": outcome, "status":"ok",
             "receipt": receipt,
         }),
     )
@@ -122,3 +122,45 @@ impl std::fmt::Display for Partial {
 }
 
 impl std::error::Error for Partial {}
+
+/// Determine the error channel before parsing. A trailing payload following `--`
+/// must never change how the CLI reports errors.
+pub(crate) fn structured() -> bool {
+    let mut format = false;
+    for word in std::env::args_os().skip(1).take_while(|word| word != "--") {
+        if word == "--non-interactive" || word == "--format=json" || (format && word == "json") {
+            return true;
+        }
+        format = word == "--format";
+    }
+    false
+}
+
+pub(crate) fn fail(code: &str, message: impl std::fmt::Display, hint: &str, exit: i32) -> ! {
+    let mut error = message.to_string();
+    if let Ok(token) = std::env::var("SPARKLES_TOKEN")
+        && !token.is_empty()
+    {
+        error = error.replace(&token, "[redacted]");
+    }
+    eprintln!("{}", json!({"code":code,"error":error,"hint":hint}));
+    std::process::exit(exit)
+}
+
+pub(crate) fn usage(error: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    if error.use_stderr() && structured() {
+        let code = if error.kind() == ErrorKind::ArgumentConflict {
+            "target-conflict"
+        } else {
+            "usage"
+        };
+        fail(
+            code,
+            error,
+            "Run sparkles help COMMAND for the accepted arguments.",
+            2,
+        )
+    }
+    error.exit()
+}

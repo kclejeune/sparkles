@@ -111,6 +111,33 @@ pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
 /// Print validation findings even when earlier commits make the result partial.
 pub(crate) fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
     let partial = e.is::<super::report::Partial>();
+    if super::report::structured() {
+        let (code, status, hint) = if partial {
+            (
+                "partial",
+                super::report::PARTIAL,
+                "Inspect completed changes before retrying.",
+            )
+        } else if matches!(
+            e.downcast_ref::<sparkles::Error>(),
+            Some(sparkles::Error::Rejected(_))
+        ) {
+            (
+                "guard-refused",
+                super::report::REFUSED,
+                "Review the validation findings.",
+            )
+        } else if e.to_string().contains("receipt unknown") {
+            ("unknown", 1, "Check the commit log before retrying.")
+        } else {
+            (
+                "command-failed",
+                1,
+                "Check the command arguments and target.",
+            )
+        };
+        super::report::fail(code, format_args!("{e:#}"), hint, status)
+    }
     if let Some(sparkles::Error::Rejected(r)) = e.downcast_ref::<sparkles::Error>() {
         eprintln!("{e:#}");
         if r.summary.guards.is_empty() {

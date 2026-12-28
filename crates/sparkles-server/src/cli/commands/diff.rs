@@ -5,13 +5,13 @@ use crate::cli::report;
 use anyhow::{Context, Result, bail};
 use sparkles::store::{DiffOp, DiffOptions, StoreOptions};
 use std::io::Write;
-use std::path::PathBuf;
+
 use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct DiffArgs {
-    #[arg(long)]
-    pub loc: PathBuf,
+    #[command(flatten)]
+    target: crate::cli::target::ReadTarget,
     pub from: String,
     #[arg(default_value = "head")]
     pub to: String,
@@ -26,7 +26,7 @@ pub struct DiffArgs {
 
 pub fn run(args: DiffArgs, opts: StoreOptions) -> Result<()> {
     let DiffArgs {
-        loc,
+        target,
         from,
         to,
         graph,
@@ -39,6 +39,24 @@ pub fn run(args: DiffArgs, opts: StoreOptions) -> Result<()> {
     ) {
         bail!("unknown format {format:?}: use diff, json, jsonl, count, patch or patch-binary");
     }
+    let loc = match target.resolve("diff")? {
+        crate::cli::target::Target::Local(loc) => loc,
+        #[cfg(feature = "auth")]
+        crate::cli::target::Target::Remote(target) => {
+            let mut params = vec![("from", from), ("to", to)];
+            if let Some(graph) = graph {
+                params.push(("graph", graph));
+            }
+            let media = match format {
+                "json" => "application/json",
+                "patch" => "application/rdf-patch",
+                "patch-binary" => "application/rdf-patch+thrift",
+                "diff" => "text/x-sparkles-diff",
+                _ => bail!("unsupported remote diff format {format}"),
+            };
+            return crate::cli::target::read_remote(target, "diff", &params, media);
+        }
+    };
     let store = branch::open_db(&loc, opts)?;
     let graph = match graph.as_deref() {
         None => None,

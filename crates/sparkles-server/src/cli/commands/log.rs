@@ -4,12 +4,12 @@ use super::branch;
 use crate::cli::report;
 use anyhow::{Context, Result, bail};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(clap::Args)]
 pub struct LogArgs {
-    #[arg(long)]
-    pub loc: PathBuf,
+    #[command(flatten)]
+    target: crate::cli::target::ReadTarget,
     #[arg(long, default_value_t = 20)]
     pub limit: usize,
     /// only commits before this seq (newest first)
@@ -28,13 +28,38 @@ pub struct LogArgs {
 
 pub fn run(args: LogArgs) -> Result<()> {
     let LogArgs {
-        loc,
+        target,
         limit,
         before,
         after,
         at,
         format,
     } = args;
+    let loc = match target.resolve("log")? {
+        crate::cli::target::Target::Local(loc) => loc,
+        #[cfg(feature = "auth")]
+        crate::cli::target::Target::Remote(target) => {
+            anyhow::ensure!(format != "jsonl", "remote commits use --format json");
+            let mut params = Vec::new();
+            let route = if let Some(at) = at {
+                anyhow::ensure!(
+                    !at.is_empty() && !matches!(at.as_str(), "." | ".."),
+                    "invalid commit reference"
+                );
+                format!("commits/{}", crate::cli::common::percent_encode(&at))
+            } else {
+                params.push(("limit", limit.to_string()));
+                if let Some(n) = before {
+                    params.push(("before", n.to_string()));
+                }
+                if let Some(n) = after {
+                    params.push(("after", n.to_string()));
+                }
+                "commits".into()
+            };
+            return crate::cli::target::read_remote(target, &route, &params, "application/json");
+        }
+    };
     // a branch's own commits, from its directory's files
     let loc = match branch::branch() {
         Some(b) => branch::branch_dir(&loc, b)?,

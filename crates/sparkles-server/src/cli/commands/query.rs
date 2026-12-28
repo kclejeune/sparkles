@@ -135,6 +135,109 @@ pub struct QueryArgs {
     pub outbound: outbound::OutboundArgs,
 }
 
+#[cfg(feature = "auth")]
+fn query_to(
+    target: remote::RemoteTarget,
+    query: &str,
+    accept: Option<&str>,
+    timeout: Option<f64>,
+    params: &[(&str, String)],
+    out: &mut dyn Write,
+) -> Result<()> {
+    use remote::{JsonBody, Remote};
+    use reqwest::Method;
+    let remote::RemoteTarget { base, dataset } = target;
+    let r = Remote::open_base(base)?;
+    let explain = accept.is_none();
+    let (name, branch) = dataset
+        .split_once('@')
+        .map_or((dataset.as_str(), None), |(name, b)| (name, Some(b)));
+    let mut path = format!(
+        "/api/v1/datasets/{}/sparql",
+        crate::cli::common::percent_encode(name)
+    );
+    if explain {
+        path.push_str("/plan");
+    }
+    let mut q = form_urlencoded::Serializer::new(String::new());
+    if let Some(branch) = branch {
+        q.append_pair("branch", branch);
+    }
+    if let Some(t) = timeout {
+        q.append_pair("timeout", &t.to_string());
+    }
+    for (k, v) in params {
+        q.append_pair(k, v);
+    }
+    let q = q.finish();
+    if !q.is_empty() {
+        path.push('?');
+        path.push_str(&q);
+    }
+    let req = if let Some(accept) = accept {
+        r.req(Method::POST, &path)
+            .header("content-type", "application/sparql-query")
+            .header("accept", accept)
+            .body(query.to_string())
+    } else {
+        r.req(Method::POST, &path)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(
+                form_urlencoded::Serializer::new(String::new())
+                    .append_pair("query", query)
+                    .finish(),
+            )
+    };
+    let mut resp = r.check(req.send(), Some(&dataset))?;
+    if explain {
+        let j = resp.json_value()?;
+        writeln!(out, "{}", j["algebra"].as_str().unwrap_or_default())?;
+        writeln!(out, "{}", serde_json::to_string_pretty(&j["plan"])?)?;
+    } else {
+        let media = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .unwrap_or_default()
+            .trim();
+        let permitted = accept.unwrap_or_default().split(',').any(|item| {
+            let offer = item.split(';').next().unwrap_or_default().trim();
+            offer.eq_ignore_ascii_case(media)
+                || matches!(
+                    (offer, media),
+                    ("application/sparql-results+json", "application/json")
+                        | (
+                            "application/sparql-results+xml",
+                            "application/xml" | "text/xml"
+                        )
+                )
+        });
+        if !permitted {
+            bail!("unexpected result media type {media:?}");
+        }
+        let receipt = (params.iter().any(|(k, _)| *k == "receipt")
+            && media != "application/x-sparkles+json")
+            .then(|| {
+                let header = resp.headers().get("sparkles-read-receipt");
+                header.and_then(|v| v.to_str().ok()).map(str::to_string)
+            });
+        resp.copy_to(&mut *out)
+            .context("query interrupted, stdout may contain partial output")?;
+        out.flush()?;
+        // the receipt speaks for the whole answer, so it follows the answer's end
+        match receipt {
+            Some(Some(receipt)) => eprintln!("{receipt}"),
+            Some(None) => eprintln!(
+                "no read receipt: the server does not support it, or streamed an answer that could still be cut short"
+            ),
+            None => {}
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
 pub fn run(
     args: QueryArgs,
     opts: StoreOptions,
@@ -267,10 +370,17 @@ pub fn run(
                 .transpose()?;
             let q = read_query()?;
             let Some(plan) = &jsonld else {
-                return remote::client::query(target, &q, accept, timeout, &params);
+                return query_to(
+                    target,
+                    &q,
+                    accept,
+                    timeout,
+                    &params,
+                    &mut io::stdout().lock(),
+                );
             };
             let mut body = Vec::new();
-            remote::client::query_to(target, &q, accept, timeout, &params, &mut body)?;
+            query_to(target, &q, accept, timeout, &params, &mut body)?;
             let result = Collector::read(plan, &body).context("reading the server's JSON-LD")?;
             return report::read_stdout(|out| result.finish(out));
         }

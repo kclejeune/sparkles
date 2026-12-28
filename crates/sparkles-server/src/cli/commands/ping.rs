@@ -13,6 +13,12 @@ pub struct PingArgs {
     /// not name.
     #[arg(long, env = "SPARKLES_SERVER", default_value = "127.0.0.1:3030")]
     server: String,
+    /// Check this dataset's readiness
+    #[arg(long)]
+    dataset: Option<String>,
+    /// Emit a JSON status record
+    #[arg(long,value_parser=["json"],conflicts_with="quiet")]
+    format: Option<String>,
     /// The path to ask for
     #[arg(long, default_value = "/api/v1/server/ready")]
     path: String,
@@ -54,7 +60,20 @@ fn loopback(url: &reqwest::Url) -> bool {
 }
 
 pub fn run(a: PingArgs) -> Result<()> {
-    let urls = candidates(&a.server, &a.path);
+    let path = if let Some(dataset) = a.dataset {
+        anyhow::ensure!(
+            a.path == "/api/v1/server/ready",
+            "--dataset applies only to readiness"
+        );
+        let name = crate::cli::target::qualified_dataset(&dataset, None, "ping")?;
+        format!(
+            "/api/v1/datasets/{}/ready",
+            crate::cli::common::percent_encode(&name)
+        )
+    } else {
+        a.path
+    };
+    let urls = candidates(&a.server, &path);
     let per_try = std::time::Duration::from_secs_f64(a.timeout.max(0.1) / urls.len() as f64);
     let mut last = String::new();
     for u in &urls {
@@ -78,14 +97,24 @@ pub fn run(a: PingArgs) -> Result<()> {
             .build()?;
         match client.get(url.clone()).send() {
             Ok(r) if r.status() == reqwest::StatusCode::OK => {
-                if !a.quiet {
-                    println!("{u}: ready");
+                let status = if path.ends_with("/live") {
+                    "live"
+                } else {
+                    "ready"
+                };
+                if a.format.is_some() {
+                    println!("{}", serde_json::json!({"status":status}));
+                } else if !a.quiet {
+                    println!("{u}: {status}");
                 }
                 return Ok(());
             }
             Ok(r) => {
                 // the server answered: another scheme would not change that
                 let status = r.status();
+                if a.format.is_some() {
+                    bail!("health check returned {status}");
+                }
                 if !a.quiet {
                     eprintln!("{u}: {status}");
                 }

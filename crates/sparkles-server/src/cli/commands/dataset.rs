@@ -219,7 +219,19 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
         remote(&cmd)?
     };
     if target.json || target.format == "json" {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        let mut value = value;
+        let action = match &cmd {
+            DatasetCmd::List { .. } => None,
+            DatasetCmd::Create { .. } => Some("dataset create"),
+            DatasetCmd::Rename { .. } => Some("dataset rename"),
+            DatasetCmd::Delete { .. } => Some("dataset delete"),
+            DatasetCmd::Clone { .. } => Some("dataset clone"),
+        };
+        if let Some(command) = action {
+            value["command"] = command.into();
+            value["status"] = "ok".into();
+        }
+        println!("{}", serde_json::to_string(&value)?);
     } else if let Some(datasets) = value["datasets"].as_array() {
         println!("name  type  id");
         for d in datasets {

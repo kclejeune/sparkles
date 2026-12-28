@@ -1,5 +1,8 @@
 //! The local and remote targets of `sparkles update`.
 
+#[cfg(feature = "auth")]
+#[path = "update/preview.rs"]
+mod remote_preview;
 use crate::cli::target as cli_target;
 use crate::cli::target::{Selectors, Target};
 use anyhow::{Result, bail};
@@ -49,8 +52,8 @@ pub(crate) struct Args {
     /// List up to N changed quads in the preview (0 through 10,000, default 0)
     #[arg(long, value_name = "N", requires = "dry_run", value_parser = clap::value_parser!(u32).range(..=MAX_LISTED_CHANGES as i64))]
     changes: Option<u32>,
-    /// Output the preview as JSON instead of the human-readable report
-    #[arg(long, requires = "dry_run", value_parser = ["json"])]
+    /// Output the write receipt or preview as JSON
+    #[arg(long, conflicts_with="receipt", value_parser = ["json"])]
     format: Option<String>,
     // where SERVICE and LOAD may connect in a local run (a --server applies its own)
     #[command(flatten)]
@@ -192,6 +195,78 @@ fn batch(statements: &[String]) -> Result<String> {
     Ok(text)
 }
 
+#[cfg(feature = "auth")]
+fn remote_update(
+    target: crate::remote::RemoteTarget,
+    update: &str,
+    message: Option<&str>,
+    aggregate: Option<&str>,
+    receipt: bool,
+) -> Result<ExitCode> {
+    use crate::remote::{JsonBody, Remote};
+    use anyhow::Context;
+    let remote = Remote::open_base(target.base)?;
+    let (name, branch) = target
+        .dataset
+        .split_once('@')
+        .unwrap_or((&target.dataset, "main"));
+    let mut params = form_urlencoded::Serializer::new(String::new());
+    if branch != "main" {
+        params.append_pair("branch", branch);
+    }
+    if let Some(mode) = aggregate {
+        params.append_pair("aggregate-errors", mode);
+    }
+    if receipt {
+        params.append_pair("receipt", "true");
+    }
+    let mut path = format!(
+        "/api/v1/datasets/{}/update",
+        crate::cli::common::percent_encode(name)
+    );
+    let query = params.finish();
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(&query);
+    }
+    let mut request = remote
+        .req(reqwest::Method::POST, &path)
+        .header("content-type", "application/sparql-update")
+        .header("accept", "application/json");
+    if let Some(m) = message {
+        request = request.header(
+            "sparkles-commit-message",
+            crate::remote::client::message_header(m),
+        );
+    }
+    let response = request
+        .body(update.to_owned())
+        .send()
+        .context("receipt unknown, check the commit log before retrying")?;
+    let response = remote.check(Ok(response), Some(name))?;
+    if receipt {
+        let doc = response
+            .json_value()
+            .context("receipt unknown, the server returned no receipt")?;
+        let value = doc.get("receipt").unwrap_or(&doc);
+        let committed = value["committed"]
+            .as_bool()
+            .context("receipt unknown, missing committed field")?;
+        crate::cli::report::write_receipt(
+            &format!("{}/{name}", remote.base),
+            branch,
+            "update",
+            value,
+            committed,
+            false,
+        )?;
+    } else {
+        eprintln!("{} /{name} @ {branch}", remote.base);
+        println!("{}", response.text()?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 impl Args {
     pub(crate) fn resolve(
         &self,
@@ -245,7 +320,7 @@ impl Args {
                     bail!("--no-validate requires --loc");
                 }
                 if self.dry_run {
-                    let ok = crate::remote::client::preview_update(
+                    let ok = remote_preview::preview_update(
                         target,
                         &update,
                         message.as_deref(),
@@ -259,14 +334,13 @@ impl Args {
                         ExitCode::FAILURE
                     });
                 }
-                return crate::remote::client::update(
-                    target.base,
-                    &target.dataset,
+                return remote_update(
+                    target,
                     &update,
                     message.as_deref(),
                     aggregate_errors,
-                )
-                .map(|()| ExitCode::SUCCESS);
+                    self.format.is_some(),
+                );
             }
         };
         let outbound = self.outbound.local_policy()?;
@@ -305,6 +379,8 @@ impl Args {
                     false,
                 );
                 doc["version"] = crate::cli::report::VERSION.into();
+                doc["command"] = "update".into();
+                doc["status"] = "preview".into();
                 serde_json::to_writer(&mut out, &doc)?;
                 writeln!(out)?;
             } else {
@@ -319,12 +395,15 @@ impl Args {
             });
         }
         let s = result?;
-        if self.receipt.is_some() {
+        if self.receipt.is_some() || self.format.is_some() {
             let receipt = s
                 .commit
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("update returned no receipt"))?;
             crate::cli::report::receipt(&loc, &store.branch_name(), "update", receipt, false)?;
+        }
+        if self.format.is_some() {
+            return Ok(ExitCode::SUCCESS);
         }
         let commit = match &s.commit {
             Some(r) if r.committed => format!("commit {}", r.commit.seq),
