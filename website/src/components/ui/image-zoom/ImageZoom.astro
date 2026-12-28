@@ -24,6 +24,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
   [data-nb-zoom-trigger] {
     all: unset;
     max-width: 100%;
+    margin-inline: auto;
     cursor: zoom-in;
     border-radius: 0.25rem;
   }
@@ -76,6 +77,26 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     max-width: 95vw;
     max-height: 95dvh;
     object-fit: contain;
+  }
+  /* Vector diagrams scale smoothly past their intrinsic CSS pixel size and
+     render on a contrasting surface that matches their own prefers-color-scheme
+     palette (external <img> SVGs evaluate prefers-color-scheme, not data-mode). */
+  .nb-zoom-img.nb-zoom-svg {
+    width: min(92vw, calc((90dvh - 2.5rem) * var(--nb-zoom-ratio, 1.5) + 2.5rem));
+    height: auto;
+    max-width: 92vw;
+    max-height: 90dvh;
+    padding: 1.25rem;
+    border: 1px solid var(--nb-border);
+    border-radius: var(--nb-radius, 0.5rem);
+    background: #ffffff;
+    box-shadow: var(--nb-shadow-lg);
+    box-sizing: border-box;
+  }
+  @media (prefers-color-scheme: dark) {
+    .nb-zoom-img.nb-zoom-svg {
+      background: #0f0f0f;
+    }
   }
   .nb-zoom-close {
     position: fixed;

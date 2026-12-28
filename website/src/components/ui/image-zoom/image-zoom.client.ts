@@ -8,10 +8,8 @@ import {
   activeThemedImage,
   themedImageAlt,
 } from "../../../lib/themed-shot-client";
+import { isSvgSource, shouldZoomImage, svgAspectRatio } from "../../../lib/image-zoom";
 
-// Below this gain, zooming isn't worth a button (a phone screenshot already
-// fills the column).
-const MIN_GAIN = 1.2;
 const TRIGGER = "[data-nb-zoom-trigger]";
 
 mount("[data-nb-image-zoom]", (root) => {
@@ -22,18 +20,31 @@ mount("[data-nb-image-zoom]", (root) => {
   let media: HTMLElement = initial;
   let opener: HTMLElement | null = null;
 
+  const imageDimensions = (img: HTMLImageElement, isSvg: boolean) => {
+    const rect = img.getBoundingClientRect();
+    let width = Math.max(Number(img.getAttribute("width")) || 0, img.naturalWidth);
+    let height = Math.max(Number(img.getAttribute("height")) || 0, img.naturalHeight);
+    if (isSvg && (!width || !height)) {
+      width = rect.width;
+      height = rect.height;
+    }
+    return { width, height, shown: rect.width };
+  };
+
   const worthZooming = (target: HTMLElement): boolean => {
     const img = activeThemedImage(target);
     if (!img) return false;
     if (img.closest(`a, button:not(${TRIGGER}), [data-nb-zoom="off"]`)) return false;
-    // The dialog shows the file at its own size, which can beat the attribute.
-    const width = Math.max(Number(img.getAttribute("width")) || 0, img.naturalWidth);
-    const height = Math.max(Number(img.getAttribute("height")) || 0, img.naturalHeight);
-    if (!width || !height) return false;
-    const shown = img.getBoundingClientRect().width;
-    if (!shown) return false;
-    const fit = Math.min((innerWidth * 0.95) / width, (innerHeight * 0.95) / height, 1);
-    return width * fit >= shown * MIN_GAIN;
+    const isSvg = isSvgSource(img.currentSrc || img.getAttribute("src"));
+    const { width, height, shown } = imageDimensions(img, isSvg);
+    return shouldZoomImage({
+      isSvg,
+      intrinsicWidth: width,
+      intrinsicHeight: height,
+      renderedWidth: shown,
+      viewportWidth: innerWidth,
+      viewportHeight: innerHeight,
+    });
   };
 
   const wrap = (target: HTMLElement, display: string) => {
@@ -88,6 +99,15 @@ mount("[data-nb-image-zoom]", (root) => {
     for (const el of [clone, ...clone.querySelectorAll("source, img")]) {
       if (el.hasAttribute("srcset")) el.setAttribute("sizes", "100vw");
     }
+    const sourceImg = activeThemedImage(source);
+    const isSvg = Boolean(sourceImg && isSvgSource(sourceImg.currentSrc || sourceImg.getAttribute("src")));
+    const svgRatio =
+      isSvg && sourceImg
+        ? (() => {
+            const { width, height } = imageDimensions(sourceImg, true);
+            return svgAspectRatio(width, height);
+          })()
+        : null;
     const views =
       clone instanceof HTMLImageElement
         ? [clone]
@@ -95,7 +115,10 @@ mount("[data-nb-image-zoom]", (root) => {
     for (const view of views) {
       for (const name of ["loading", "width", "height", "style"]) view.removeAttribute(name);
       if (isThemed) view.classList.add("nb-zoom-img");
-      else view.className = "nb-zoom-img";
+      else view.className = isSvg ? "nb-zoom-img nb-zoom-svg" : "nb-zoom-img";
+      if (isSvg && svgRatio !== null) {
+        view.style.setProperty("--nb-zoom-ratio", String(svgRatio));
+      }
     }
     media.replaceWith(clone);
     media = clone;
