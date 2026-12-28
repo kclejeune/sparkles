@@ -585,3 +585,23 @@ async fn paged_manifest_roundtrip_and_version_refusal() {
             .is_err()
     );
 }
+
+#[test]
+fn generated_addresses_require_the_feature_and_a_canonical_generation() {
+    let mut m = good();
+    m.files[0].blobs[0].id.push_str(".v1.1");
+    assert_eq!(field_of(&m).1, "requires");
+    m.requires.push(GENERATION.into());
+    validate(&m, PIECE, &[2]).unwrap();
+    for suffix in [
+        "",
+        ".v2.1",
+        ".v1.0",
+        ".v1.01",
+        ".v1.+1",
+        ".v1.18446744073709551616",
+    ] {
+        m.files[0].blobs[0].id = format!("{}{suffix}", hex64('b'));
+        assert_eq!(field_of(&m).0, Code::InvalidBackup);
+    }
+}

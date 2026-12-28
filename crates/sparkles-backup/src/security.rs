@@ -135,6 +135,7 @@ impl Security {
         Ok(crate::create::encode(plain))
     }
     pub fn decode(&self, stored: &[u8], id: &str, size: u64) -> Result<Vec<u8>> {
+        let id = crate::layout::content_id(id);
         #[cfg(feature = "encryption")]
         if let Some(keys) = &self.sealed {
             return keys.open_blob(stored, id, size);

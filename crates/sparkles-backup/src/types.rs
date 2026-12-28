@@ -428,7 +428,7 @@ pub struct BackupSummary {
 /// A stored blob of a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRef {
-    /// lowercase hex SHA-256 of the plaintext
+    /// Physical address, consisting of a content id and optional storage generation.
     pub id: String,
     /// plaintext bytes
     pub size: u64,

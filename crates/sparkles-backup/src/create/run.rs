@@ -179,12 +179,16 @@ impl Repository {
             policy: None,
             run: Some(o.name.clone()),
             note: o.note.clone(),
+            requires: if crate::manifest::generated(&files) {
+                vec![crate::manifest::GENERATION.into()]
+            } else {
+                vec![]
+            },
             files,
             stats,
             derived: Derived { text: None },
             encryption: security.manifest_encryption(),
             branches_omitted: 0,
-            requires: vec![],
             retained: vec![],
             members,
         };

@@ -809,6 +809,7 @@ pub const BACKUP_DEFINITION: FileKind = FileKind {
 /// The features a backup manifest may require in `requires`, which this build reads.
 /// A manifest that requires another feature is refused before anything is written.
 pub const BACKUP_MANIFEST_FEATURES: &[&str] = &[
+    "blob-generation/1",
     "definitions",
     "evidence-configuration-history/1",
     "evidence-configuration-history/2",

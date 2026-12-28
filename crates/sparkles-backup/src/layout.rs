@@ -3,10 +3,11 @@
 //! ```text
 //! <prefix>/
 //!   sparkles-repo.json            marker, created once (conditional create)
-//!   blobs/<hh>/<64 hex>           content blobs, immutable; <hh> = first two hex digits
+//!   blobs/<hh>/<address>          immutable content, keyed by digest and generation
 //!   backups/<name>.json           manifests, immutable, created last (conditional create)
 //!   locks/<uuid>.json             lease objects
 //!   probe/<uuid>                  connection-test objects
+//!   gc/retired/<digest>/v1.<n>   permanent retirement of one physical address
 //!   gc/last.json                  the last GC report (overwritten)
 //! ```
 //!
@@ -54,7 +55,7 @@ pub fn blob_key(id: &str) -> Key {
 pub fn blob_id_of(key: &Key) -> Option<&str> {
     let s = key.as_ref().strip_prefix(BLOBS)?.strip_prefix('/')?;
     let (hh, id) = s.split_once('/')?;
-    (valid_blob_id(id) && id.starts_with(hh)).then_some(id)
+    (hh.len() == 2 && id.starts_with(hh) && blob_address(id).is_some()).then_some(id)
 }
 
 /// `backups/<name>.json` (`name` must be a valid backup name).
@@ -112,7 +113,26 @@ pub fn valid_backup_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// Blob ids: 64 lowercase hex digits.
+/// Physical addresses use the content digest until its first retirement.
+pub fn blob_address(id: &str) -> Option<(&str, u64)> {
+    let (digest, generation) = match id.split_once(".v1.") {
+        None => (id, 0),
+        Some((digest, n)) => (digest, generation_number(n).filter(|&n| n != 0)?),
+    };
+    valid_blob_id(digest).then_some((digest, generation))
+}
+
+pub(crate) fn generation_number(n: &str) -> Option<u64> {
+    let number = n.parse::<u64>().ok()?;
+    (number.to_string() == n).then_some(number)
+}
+
+/// Extract the content id of an already validated physical address.
+pub(crate) fn content_id(id: &str) -> &str {
+    id.split_once(".v1.").map_or(id, |(digest, _)| digest)
+}
+
+/// Content ids: 64 lowercase hex digits.
 pub fn valid_blob_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }

@@ -49,12 +49,15 @@ fn secret(path: &str) -> bool {
 }
 
 pub(crate) fn check_version(m: &Manifest) -> Result<()> {
-    if !formats::BACKUP_RUN.reads(m.format) || !m.requires.is_empty() {
+    if !formats::BACKUP_RUN.reads(m.format)
+        || m.requires.iter().any(|f| f != crate::manifest::GENERATION)
+    {
         return Err(BackupError::new(
             Code::IncompatibleFormat,
             "unsupported backup run version or required feature",
         ));
     }
+    crate::manifest::check_generations(m)?;
     if m.members.iter().any(|ds| {
         ds.kind != layout::MANIFEST_KIND
             || !ds.members.is_empty()
@@ -120,7 +123,7 @@ pub(crate) fn validate(m: &Manifest, piece: u64, formats: &[u32], ctl: &crate::C
             || f.blobs.is_empty()
             || f.blobs
                 .iter()
-                .any(|b| !layout::valid_blob_id(&b.id) || b.size > piece)
+                .any(|b| layout::blob_address(&b.id).is_none() || b.size > piece)
             || f.blobs.iter().try_fold(0_u64, |n, b| n.checked_add(b.size)) != Some(f.size)
         {
             return Err(BackupError::invalid_backup("files", "invalid server file"));

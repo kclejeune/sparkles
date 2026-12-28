@@ -199,7 +199,9 @@ pub struct Faulty {
     pub inner: Arc<dyn ObjectStore>,
     pub hook: Option<Box<PutHook>>,
     pub interrupted_put: Option<InterruptedPut>,
-    pub deleted_blob: Option<mpsc::UnboundedSender<(Key, oneshot::Sender<()>)>>,
+    pub retry_delete: bool,
+    /// Pause immediately before and after applying a blob delete.
+    pub delete_step: Option<mpsc::UnboundedSender<(Key, oneshot::Sender<()>)>>,
     pub before_delete: Option<Arc<KeyHook>>,
     /// may fail a listing
     pub list_hook: Option<Box<KeyHook>>,
@@ -220,7 +222,8 @@ impl Faulty {
             overwrite_then_conflict: false,
             hook: None,
             interrupted_put: None,
-            deleted_blob: None,
+            retry_delete: false,
+            delete_step: None,
             before_delete: None,
             list_hook: None,
             ignore_create: false,
@@ -381,20 +384,32 @@ impl ObjectStore for Faulty {
                     .boxed(),
             );
         }
-        let deleted = self.inner.delete_stream(locations);
-        let Some(tx) = self.deleted_blob.clone() else {
-            return deleted;
+        let Some(tx) = self.delete_step.clone() else {
+            return self.inner.delete_stream(locations);
         };
-        deleted
-            .then(move |result| {
-                let tx = tx.clone();
+        let retry = self.retry_delete;
+        let store = self.inner.clone();
+        locations
+            .then(move |location| {
+                let (tx, store) = (tx.clone(), store.clone());
                 async move {
-                    let key = result?;
-                    if key.as_ref().starts_with("blobs/") {
+                    let key = location?;
+                    let pause = async || {
                         let (resume, wait) = oneshot::channel();
                         if tx.send((key.clone(), resume)).is_ok() {
                             wait.await.unwrap();
                         }
+                    };
+                    if sparkles_backup::layout::blob_id_of(&key).is_some() {
+                        pause().await;
+                        store.delete(&key).await?;
+                        pause().await;
+                        if retry {
+                            // Lose the response and retry the identical physical address.
+                            store.delete(&key).await?;
+                        }
+                    } else {
+                        store.delete(&key).await?;
                     }
                     Ok(key)
                 }

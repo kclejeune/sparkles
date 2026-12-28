@@ -258,6 +258,17 @@ async fn encrypted_repository_roundtrip_dedup_append_cache_verify_and_gc() {
         .await
         .unwrap();
     assert!(gc.deleted > 0);
+    backup(&fresh, &path, "recreated").await;
+    let recreated = fresh.manifest("recreated").await.unwrap();
+    assert!(recreated.requires.iter().any(|f| f == "blob-generation/1"));
+    fresh
+        .restore(
+            "recreated",
+            &tmp.path().join("recreated"),
+            &RestoreOptions::default(),
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

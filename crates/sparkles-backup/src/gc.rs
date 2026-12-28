@@ -92,7 +92,7 @@ impl Repository {
     ///    list `blobs/`; candidates are unreferenced blobs whose `last_modified` is
     ///    older than `o.grace` (younger ones count as `keptYoung`);
     /// 2. **sweep** under an exclusive lock: re-list `backups/`, drop from the
-    ///    candidates the blobs of manifests not seen in the mark, delete the rest
+    ///    candidates the blobs of manifests not seen in the mark, retire and delete the rest
     ///    (`delete_stream`, batches of up to 1000), delete stale locks and `probe/`
     ///    leftovers, write `gc/last.json` ([`crate::LastGc`]).
     ///
@@ -105,7 +105,8 @@ impl Repository {
     ///
     /// The keys and key policy of an encrypted repository are checked once under each
     /// lock, before anything is read or deleted, because key slots can change between the
-    /// two phases. These requests are not part of [`GcReport::requests`].
+    /// two phases. [`GcReport::requests`] excludes these requests, lock traffic and
+    /// writes of retirement markers.
     pub async fn gc(&self, o: &GcOptions) -> Result<GcReport> {
         if self.readonly() {
             return Err(BackupError::new(
@@ -420,6 +421,45 @@ impl Repository {
         Ok(rep)
     }
 
+    // A DELETE can still take effect after the last lease check, even after a
+    // successful response (transport retries). Permanently retire its address
+    // first. A subsequent shared lease then sees the marker before any reuse.
+    pub(crate) async fn retire_blob(&self, key: &Key) -> Result<()> {
+        let id = blob_id_of(key).expect("GC selected a blob");
+        let (digest, n) = crate::layout::blob_address(id).expect("validated address");
+        let marker = Key::from(format!("gc/retired/{digest}/v1.{n}"));
+        self.store.put(&marker, PutPayload::default()).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn writable_blob_id(&self, digest: String) -> Result<String> {
+        let prefix = Key::from(format!("gc/retired/{digest}"));
+        let mut markers = self.store.list(Some(&prefix));
+        let mut next = 0;
+        while let Some(marker) = markers.try_next().await? {
+            let n = marker
+                .location
+                .as_ref()
+                .strip_prefix(prefix.as_ref())
+                .and_then(|s| s.strip_prefix("/v1."))
+                .and_then(crate::layout::generation_number)
+                .and_then(|n| n.checked_add(1))
+                .filter(|_| marker.size == 0)
+                .ok_or_else(|| {
+                    BackupError::new(
+                        Code::IncompatibleFormat,
+                        format!("unsupported blob retirement marker {}", marker.location),
+                    )
+                })?;
+            next = next.max(n);
+        }
+        Ok(if next == 0 {
+            digest
+        } else {
+            format!("{digest}.v1.{next}")
+        })
+    }
+
     async fn sweep_unversioned(
         &self,
         o: &GcOptions,
@@ -444,6 +484,10 @@ impl Repository {
         let batch_size = 1;
         for (i, batch) in keys.chunks(batch_size).enumerate() {
             o.ctl.check()?;
+            lock.check_live().await?;
+            futures::stream::iter(batch.iter().map(Ok))
+                .try_for_each_concurrent(self.config.concurrency(), |key| self.retire_blob(key))
+                .await?;
             lock.check_live().await?;
             req.delete += 1;
             let input = futures::stream::iter(batch.to_vec()).map(Ok).boxed();

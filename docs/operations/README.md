@@ -176,9 +176,12 @@ of that key offline and supports post-quantum key wrapping. A
 [write-only repository](../USAGE.md#write-only-repositories) keeps the backing-up host from
 reading the backups it creates.
 
-Garbage collection checks the exclusive lease before each delete request.
-Breaking a lease cannot cancel a request already sent to storage. Stop
-the previous collector before breaking its lease.
+Before running garbage collection, upgrade all writers and collectors together
+and let earlier requests finish. Existing backups need no conversion. Keep
+`gc/retired/` with the repository and exclude it from lifecycle expiration.
+Each marker reserves a blob address permanently so a delayed delete cannot
+remove a new backup of the same content. Restoring a backup that reuses
+retired content requires a reader that supports `blob-generation/1`.
 
 | Task | Command or route |
 |---|---|

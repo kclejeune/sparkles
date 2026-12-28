@@ -243,9 +243,12 @@ impl Repository {
                 for (file, original) in copied.files.iter_mut().zip(&source.files) {
                     transfer.copy_file(original, file).await?;
                 }
-                copied
-                    .requires
-                    .retain(|feature| feature != chunking::FEATURE);
+                copied.requires.retain(|feature| {
+                    feature != chunking::FEATURE && feature != crate::manifest::GENERATION
+                });
+                if crate::manifest::generated(&copied.files) {
+                    copied.requires.push(crate::manifest::GENERATION.into());
+                }
                 if copied.files.iter().any(|file| file.chunker.is_some()) {
                     copied.requires.push(chunking::FEATURE.into());
                 }
@@ -456,7 +459,10 @@ impl Transfer<'_> {
 
     async fn put_blob(&mut self, path: &str, plain: Vec<u8>) -> Result<BlobRef> {
         let blob = BlobRef {
-            id: self.target_security.blob_id(&plain),
+            id: self
+                .destination
+                .writable_blob_id(self.target_security.blob_id(&plain))
+                .await?,
             size: plain.len() as u64,
         };
         if self.verified.insert(blob.id.clone())
@@ -515,13 +521,13 @@ async fn verify_existing(
             .encryption
             .clone_from(&source_comparable.encryption);
         comparable.stats = source_comparable.stats.clone();
-        comparable
-            .requires
-            .retain(|feature| feature != chunking::FEATURE);
+        comparable.requires.retain(|feature| {
+            feature != chunking::FEATURE && feature != crate::manifest::GENERATION
+        });
 
-        source_comparable
-            .requires
-            .retain(|feature| feature != chunking::FEATURE);
+        source_comparable.requires.retain(|feature| {
+            feature != chunking::FEATURE && feature != crate::manifest::GENERATION
+        });
         for (file, source_file) in comparable.files.iter_mut().zip(&source_comparable.files) {
             file.blobs.clone_from(&source_file.blobs);
             file.chunker.clone_from(&source_file.chunker);

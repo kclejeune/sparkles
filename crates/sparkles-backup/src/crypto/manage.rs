@@ -801,7 +801,7 @@ impl Repository {
                     snapshot.stored_limit(MAX_PIECE_BYTES)?,
                 )
                 .await?;
-                if snapshot.check_orphan(&bytes, id)? == epoch {
+                if snapshot.check_orphan(&bytes, layout::content_id(id))? == epoch {
                     return Err(slots::config(
                         "epoch is still required by an orphan blob; run GC first",
                     ));

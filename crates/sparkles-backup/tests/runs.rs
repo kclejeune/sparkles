@@ -52,6 +52,16 @@ async fn runs_round_trip_through_copy_gc_and_verification() {
         let m = repo.manifest("nightly").await.unwrap();
         assert_eq!(m.members.len(), 2);
         let (copy, _) = memory_repo().await;
+        // Retire the first copy so both the server envelope and the members
+        // must describe the destination's new physical addresses.
+        repo.copy_to(&copy, &CopyOptions::default()).await.unwrap();
+        assert!(copy.delete("nightly").await.unwrap());
+        copy.gc(&GcOptions {
+            grace: std::time::Duration::ZERO,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
         for _ in 0..2 {
             repo.copy_to(&copy, &CopyOptions::default()).await.unwrap();
         }

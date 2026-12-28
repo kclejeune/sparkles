@@ -219,6 +219,12 @@ impl crate::Repository {
             .s3_controls
             .as_ref()
             .ok_or_else(|| s3::unavailable("no version-aware S3 transport"))?;
+        if crate::layout::blob_id_of(key).is_some() {
+            if let Some(guard) = guard {
+                guard.check_live().await?;
+            }
+            self.retire_blob(key).await?;
+        }
         requests.delete += 1;
         match controls
             .delete_version(&head, &version, &self.requests, guard)

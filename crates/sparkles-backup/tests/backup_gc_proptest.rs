@@ -154,7 +154,7 @@ impl Simulation {
             let mut remaining = files[&file.path].as_slice();
             for b in &file.blobs {
                 let (part, rest) = remaining.split_at(b.size as usize);
-                assert_eq!(b.id, blob::blob_id(part));
+                assert_eq!(layout::blob_address(&b.id).unwrap().0, blob::blob_id(part));
                 blobs.insert(layout::blob_key(&b.id));
                 remaining = rest;
             }
@@ -270,7 +270,18 @@ impl Simulation {
         // Damage a payload without changing the size. Only backups that
         // reference this exact chunk should fail the data check.
         let first = self.retained.values().next().unwrap();
-        let key = layout::blob_key(&blob::blob_id(&first.files["dataset.json"]));
+        let digest = blob::blob_id(&first.files["dataset.json"]);
+        let key = first
+            .blobs
+            .iter()
+            .find(|key| {
+                layout::blob_address(layout::blob_id_of(key).unwrap())
+                    .unwrap()
+                    .0
+                    == digest
+            })
+            .unwrap()
+            .clone();
         let original = self.storage.get(&key).await.unwrap().bytes().await.unwrap();
         let mut damaged = original.to_vec();
         *damaged.last_mut().unwrap() ^= 1;

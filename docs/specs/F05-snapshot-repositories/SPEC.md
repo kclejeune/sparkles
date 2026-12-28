@@ -511,8 +511,12 @@ GC runs on `POST /$/repositories/{repo}/gc`, on `sparkles repo gc`, or through
 2. **Sweep**, under an *exclusive* lock:
    * re-list `backups/`, read only the manifests not seen in mark, and remove their blobs
      from C;
-   * delete C in batches (`object_store::ObjectStore::delete_stream`, which uses S3
-     `DeleteObjects` of up to 1000 keys);
+   * check the lease, then write an empty, permanent marker at
+     `gc/retired/<digest>/v1.<n>` for each physical address in the next delete request.
+     A failed marker write stops that request. A dry run writes no markers.
+   * check the lease again after all those markers are visible, then send the delete.
+     S3 bulk requests take up to 1,000 keys. Other backends get one key per request.
+     A protected S3 bucket also checks retention and deletes only the inspected version.
    * delete stale locks and `probe/` leftovers;
    * write `gc/last.json` (the report).
 
@@ -525,11 +529,20 @@ type GcReport = { dryRun: boolean; manifests: number; referencedBlobs: number;
   requests: { list: number; get: number; delete: number }; millis: number; lockWaitMillis: number };
 ```
 
-**Cost on S3.** GC makes ⌈blobs/1000⌉ + ⌈manifests/1000⌉ LIST requests, twice, plus one
-GET per manifest not in the local cache and ⌈candidates/1000⌉ `DeleteObjects` requests.
-At 10.5 M quads with 30 kept generations, that is ≈ 30 × 25 files, or under 1000 blobs,
-so a handful of requests. Backups waiting for the exclusive lock retry for up to
-`lockWait` (10 min) and then fail with `409 repository-locked`.
+A marker retires one address even if deletion fails. The second check prevents
+a collector that lost its lease during retirement from deleting a blob another
+writer already claimed. If the collector loses its lease later, new writers see
+the marker before choosing an address. A delayed request or retry can then
+remove only the old generation. This ordering relies on the same read and list
+consistency as repository locks. Writers and collectors must all support
+retirement before collection runs.
+
+On S3 each retired address costs one marker PUT in addition to the listing,
+manifest reads, lease checks and deletion. The report excludes marker writes
+and lease traffic. Markers must survive bucket lifecycle rules. The repository
+keeps them even after a successful deletion because the backend may retry it.
+Backups wait up to `lockWait` for the collector to release the exclusive lock.
+The default is ten minutes. A timeout returns `409 repository-locked`.
 
 **Versioned buckets.** GC deletes leave delete markers and noncurrent versions. The
 documentation recommends a bucket lifecycle rule that expires noncurrent versions.
@@ -858,10 +871,11 @@ pub struct CreateOptions { pub name: String, pub note: Option<String>, pub polic
 ```
 <prefix>/
   sparkles-repo.json            marker, created once (PutMode::Create)
-  blobs/<hh>/<64 hex>           content blobs, immutable; <hh> = first two hex digits
+  blobs/<hh>/<address>          immutable blobs under the first two digest digits
   backups/<name>.json           manifests, immutable, created last (PutMode::Create)
   locks/<uuid>.json             lease objects (§5.7)
   probe/<uuid>                  connection-test objects, deleted by the test (or by GC)
+  gc/retired/<digest>/v1.<n>   permanent retirement of address generation n
   gc/last.json                  last GC report (informational, overwritten)
 ```
 
@@ -888,8 +902,16 @@ A **blob object** is laid out as follows, little-endian:
 | 8..16 | plaintext length |
 | 16.. | payload |
 
-* The **blob id** is the lowercase hex SHA-256 of the plaintext. Ids do not depend on
-  encoding, so two writers that compress differently still dedup.
+* The content id of a plaintext piece is its lowercase hex SHA-256. Encryption
+  uses a keyed id. The physical address in `blobs[].id` starts as the content id
+  alone, which names generation zero. A later generation appends `.v1.<n>`,
+  where `n` is a positive 64-bit unsigned decimal integer without leading zeros.
+  Manifests with these addresses require `blob-generation/1`. Content checks
+  use the digest without the suffix. Existing manifests and objects need no rewrite.
+* Under a shared lease, create and copy list `gc/retired/<digest>/` before
+  allocating a piece. They use one more than the largest retired generation
+  and refuse unknown marker versions, malformed markers and overflow. A
+  published parent already pins the addresses it supplies for incremental reuse.
 * The writer compresses a piece with LZ4 and keeps the result only if it saves ≥ 10 %.
   The WAL, catalog, delta vocabulary and JSON compress well. Index blocks mostly do not.
 * Readers check the magic, decode, then check the length and the SHA-256.
@@ -1100,7 +1122,7 @@ A manifest comes from storage that someone else may control. Before any write:
   there are no duplicates, the one generation directory named equals `generation`, and
   `CURRENT`'s content (checked after download) equals `generation`;
 * `size` equals the sum of the blob sizes, every blob size is ≤ `pieceBytes`, and every
-  blob id is 64 lowercase hex digits;
+  blob address has a 64-digit lowercase hex digest and an optional versioned generation;
 * the total `size` is ≤ the free space check (§2.3);
 * `dataset.id` and `commit` are well formed. After download, `generation`'s
   `commit.json` must name the same dataset id and a `baseSeq` ≤ `commit.seq`.

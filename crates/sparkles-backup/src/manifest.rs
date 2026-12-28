@@ -14,6 +14,25 @@ use object_store::{GetOptions, ObjectMeta, ObjectStore};
 pub(crate) use pages::encode;
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const GENERATION: &str = "blob-generation/1";
+
+pub(crate) fn generated(files: &[crate::FileEntry]) -> bool {
+    files
+        .iter()
+        .flat_map(|f| &f.blobs)
+        .any(|b| b.id.contains(".v1."))
+}
+
+pub(crate) fn check_generations(m: &Manifest) -> Result<()> {
+    if generated(&m.files) != m.requires.iter().any(|f| f == GENERATION) {
+        return Err(BackupError::invalid_backup(
+            "requires",
+            "blob-generation/1 must match the blob addresses",
+        ));
+    }
+    Ok(())
+}
+
 /// Parse a plaintext manifest. Legacy JSON is bounded by [`MAX_MANIFEST_BYTES`].
 /// Larger objects use SPKM version 1 framing, with the same inner format
 /// checks for dataset manifests and runs. Does not run [`validate`].
@@ -113,7 +132,7 @@ pub(crate) fn manifest_format(branch: Option<&str>) -> u32 {
 /// * every `path` passes `layout::valid_backup_path`, without duplicates, and the only
 ///   generation directory named is `generation`;
 /// * `size` is the sum of the blob sizes, every blob is at most `piece_bytes`, and
-///   every blob id is valid (`layout::valid_blob_id`);
+///   every blob id is valid (`layout::blob_address`);
 /// * `dataset.id` and `commit` are well formed (`commit.generation` is `generation` or
 ///   an earlier one, `commit.ref == "commit:<seq>"`), `encryption` is null.
 ///
@@ -321,6 +340,7 @@ pub(crate) fn validate_controlled(
             ),
         ));
     }
+    check_generations(m)?;
     let definitions = m.requires.iter().any(|r| r == "definitions");
     let mut total = 0u64;
     let history_v2 = m
@@ -441,7 +461,7 @@ pub(crate) fn validate_controlled(
             if j.is_multiple_of(1024) {
                 ctl.check()?;
             }
-            if !valid_blob_id(&b.id) {
+            if crate::layout::blob_address(&b.id).is_none() {
                 return bad(
                     &format!("files[{i}].blobs[{j}].id"),
                     format!("{:?} is not a blob id", b.id),

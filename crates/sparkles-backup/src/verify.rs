@@ -58,7 +58,7 @@ fn blob_refs(m: &Manifest) -> impl Iterator<Item = (&str, u64)> {
 fn check_blob_ids(m: &Manifest) -> std::result::Result<(), String> {
     for (i, f) in m.all_files().enumerate() {
         for (j, b) in f.blobs.iter().enumerate() {
-            if !layout::valid_blob_id(&b.id) {
+            if layout::blob_address(&b.id).is_none() {
                 return Err(format!(
                     "invalid backup: files[{i}].blobs[{j}].id: {:?} is not a blob id",
                     b.id

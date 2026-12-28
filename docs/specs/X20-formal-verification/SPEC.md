@@ -164,19 +164,19 @@ checks. The pilot covers serialized groups and buffered writes.
 
 ### Backup collection and lease loss
 
-The [backup model](../../../formal/BackupGC.tla) checks three blob addresses,
-one backup writer, one reader and one collector. It permits retention pruning,
-reuse during the mark, lease renewal, expiry and forced loss. Every retained
-manifest and every live reader or writer lease must still have its blob.
-The model assumes each admitted backend request completes before a new
-lease holder can reuse its keys.
+The [backup model](../../../formal/BackupGC.tla) checks three contents and
+four physical addresses with one writer, one reader and one collector.
+Every retained manifest and live reader or writer lease must still have
+its blob. The collector retires an address before checking its lease for
+delete admission. The backend can execute and retry the request after
+lease expiry or loss, even after another writer publishes the same content.
 
-Everystate 0.4.13 and TLC 2.19 each generate 17,641 states and find 3,399
-distinct states at depth 19. With the lease check disabled, a collector
-loses its lock and deletes a blob claimed by another writer. Both tools
-report `LiveChunks`. The [live test](../../../crates/sparkles-backup/tests/gc_lease.rs)
-breaks the lease after the first deletion and checks that a replacement
-backup keeps the next blob.
+Everystate 0.4.13 and TLC 2.19 each generate 842,221 states and find 161,640
+distinct states at depth 45. Both report `LiveChunks` if the collector skips
+the final lease check or fails to retire the address. The [live tests](../../../crates/sparkles-backup/tests/gc_lease.rs)
+break the lease between keys and before a backend mutation. The second
+test publishes a replacement before allowing the deletion and retry to run.
+Both traces check the remaining objects against the model.
 
 ### Overlapping group commits
 

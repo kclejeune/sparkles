@@ -47,21 +47,30 @@ quad set, catalog and digest chain must match the surviving transactions.
 
 ## Backup collection
 
-[BackupGC.cfg](BackupGC.cfg) checks three content addresses with one
-manifest per address, zero grace, one writer, one reader and one collector.
-A reader may keep a blob pinned after pruning. A writer may reuse an orphan
+[BackupGC.cfg](BackupGC.cfg) checks three content ids, one manifest per
+address, zero grace, one writer, one reader and one collector. Content 2
+has a second physical address, 4. The other two have one generation each.
+A reader may keep a blob pinned after pruning. A writer can reuse an orphan
 before the exclusive re-list or after a lease break. The sweep lease ages
 in two ticks and can renew while live. `LiveChunks` requires every retained
-or leased address to remain present. [StaleDelete.cfg](StaleDelete.cfg)
-lets an expired collector delete an orphan that another writer has claimed.
+or leased address to remain present.
 
-The [test](../crates/sparkles-backup/tests/gc_lease.rs) prunes two manifests,
-pauses the delete stream after its first key, breaks the lease and publishes
-a replacement that uses the second key. The sweep must refuse the next
-delete and leave both retained blobs intact. The model treats a lease check
-and one backend request as a single step. It excludes a backend completing
-an already admitted request after ownership changes, versioned deletion
-and writers that bypass repository locks.
+`Retire` makes a permanent marker visible. `Admit` checks the lease after
+that write. `Retry` models a successful mutation whose response was lost.
+`Complete` applies the request again or completes the first attempt.
+Both can run after lease loss. [StaleDelete.cfg](StaleDelete.cfg) skips the
+admission check. [ReusePending.cfg](ReusePending.cfg) allows another writer
+to reuse the target of a pending request. The model assumes consistent
+listings, publication under a live writer lease and cooperating clients.
+It abstracts each delete request to one key and omits S3 retention rules.
+
+The [tests](../crates/sparkles-backup/tests/gc_lease.rs) observe the handoff
+between locks and the start of the exclusive re-list. The checker infers the
+candidate set. A control sweep confirms that both orphans are reclaimed.
+`LostSweep` breaks the lease after the first deletion and reuses the second
+key. `DelayedDelete` holds a request before the first mutation, breaks the
+lease and publishes a replacement. Both the first attempt and its retry
+must leave the replacement intact.
 
 ## Buffered WAL recovery
 

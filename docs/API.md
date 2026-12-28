@@ -10359,16 +10359,21 @@ A plaintext repository's layout (format 1) is shared by the server and the CLI:
 ```text
 <prefix>/
   sparkles-repo.json            marker: format, repository id, piece size (created once)
-  blobs/<hh>/<sha-256>          content blobs, immutable (<hh>: the id's first two hex digits)
+  blobs/<hh>/<address>          immutable blobs under the first two digest digits
   backups/<name>.json           manifests, immutable, created last
   locks/<uuid>.json             lock leases
   probe/<uuid>                  connection-test objects
+  gc/retired/<digest>/v1.<n>   permanent retirement of physical generation n
   gc/last.json                  the last GC's report
 ```
 
 A blob is a 16-byte header followed by its payload. The header holds `SPKB`, format 1, the
-codec (raw or LZ4), the encryption (none) and the plaintext length. A blob's id is the
-SHA-256 of the plaintext, so writers that compress differently still deduplicate.
+codec (raw or LZ4), the encryption (none) and the plaintext length. The original address
+is the SHA-256 of the plaintext. After garbage collection retires that address,
+a new copy of the same content uses a suffix such as `.v1.1`. The manifest stores
+the full address in `blobs[].id` and requires `blob-generation/1`. The digest
+still covers only the plaintext. The [backup guide](operations/README.md#backups)
+describes how to preserve the retirement markers.
 
 In builds with `backup-encryption`, the operator's server TOML file can configure
 encrypted repositories. The API refuses encryption settings when it registers or

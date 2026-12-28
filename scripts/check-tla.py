@@ -17,8 +17,9 @@ def run(command, log, expected):
     return output
 
 
-def check(model, counts, fault, invariant, actions):
-    for config, code in [(model, 0), (fault, 12)]:
+def check(model, counts, *faults):
+    for config, invariant, actions in [(model, None, None), *faults]:
+        code = 12 if invariant else 0
         args = ["-config", f"{config}.cfg", f"{model}.tla"]
         data = json.loads(run(["everystate", "-json", *args], out / f"{config}.json", code))
         log = run(
@@ -54,9 +55,11 @@ if not jar.is_file() or hashlib.sha256(jar.read_bytes()).hexdigest() != (
 ):
     sys.exit("Set TLA2TOOLS to the TLC 2.19 jar described in formal/README.md")
 
-check("CommitRecovery", (2825, 1380, 16), "EarlyAck", "Acknowledged",
-      "Write AckBeforeSync Crash Recover")
-check("BackupGC", (17641, 3399, 19), "StaleDelete", "LiveChunks",
-      "Upload LoseWriter Mark Acquire Break Upload Delete")
-check("GroupCommit", (1920, 1161, 20), "FailedTicket", "TicketSafety",
-      "Enqueue Seal Enqueue Write Sync Handoff Seal Write Publish Ack SyncError AckFailed")
+check("CommitRecovery", (2825, 1380, 16),
+      ("EarlyAck", "Acknowledged", "Write AckBeforeSync Crash Recover"))
+check("BackupGC", (842221, 161640, 45),
+      ("StaleDelete", "LiveChunks", "Upload LoseWriter Mark Acquire Break Upload Retire Admit Retry"),
+      ("ReusePending", "LiveChunks", "Upload LoseWriter Mark Acquire Retire Admit Break Upload Retry"))
+check("GroupCommit", (1920, 1161, 20),
+      ("FailedTicket", "TicketSafety",
+       "Enqueue Seal Enqueue Write Sync Handoff Seal Write Publish Ack SyncError AckFailed"))

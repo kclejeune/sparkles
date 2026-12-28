@@ -551,6 +551,9 @@ impl Repository {
             .collect();
         let has_text = entries.iter().any(|e| e.path == "text.json");
         let mut requires = Vec::new();
+        if crate::manifest::generated(&entries) {
+            requires.push(crate::manifest::GENERATION.into());
+        }
         if entries.iter().any(|entry| entry.chunker.is_some()) {
             requires.push(crate::chunking::FEATURE.to_string());
         }
@@ -816,7 +819,11 @@ impl Repository {
         let security = security.clone();
         let (ids, whole) =
             blocking(move || hash_segments_secure(&files2[i], &ends, &cancel, &security)).await?;
-        if ids.iter().zip(&prior.blobs).any(|(id, b)| id != &b.id) {
+        if ids
+            .iter()
+            .zip(&prior.blobs)
+            .any(|(id, b)| id != layout::content_id(&b.id))
+        {
             tracing::warn!(
                 target: "sparkles::backup",
                 repository = %self.config.name,
@@ -908,6 +915,12 @@ impl Repository {
             Ok((Bytes::from(plain), id))
         })
         .await?;
+        // A published parent pins its address throughout this shared lease.
+        let id = if parent_ids.contains(&id) {
+            id
+        } else {
+            self.writable_blob_id(id).await?
+        };
         let blob = BlobRef {
             id: id.clone(),
             size: unit.len,

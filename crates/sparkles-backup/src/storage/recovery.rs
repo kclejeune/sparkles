@@ -110,7 +110,7 @@ impl ProtectedVersions {
             || self
                 .blobs
                 .iter()
-                .any(|(id, v)| !layout::valid_blob_id(id) || !valid(v))
+                .any(|(id, v)| layout::blob_address(id).is_none() || !valid(v))
         {
             return Err(BackupError::new(
                 Code::InvalidRequest,
