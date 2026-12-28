@@ -110,7 +110,7 @@ Configure opens through `SparklesOptions.builder()`:
   (`JenaTransactionException`), and `SparklesStorageException` /
   `SparklesDatasetLockedException` (`JenaException`).
 - **Limits:** musl Linux JVM builds, table loaders, Arrow exports, stored-query list
-  parameters, and ordered live-query position resume are unavailable. Failed algorithm
+  parameters, and ordered live-query position resume are not supported. Failed algorithm
   write-backs can leave partial batches. See [Limits and tradeoffs](../limits.md#libraries-server-and-deployment).
 
 ## C merge-gate interface

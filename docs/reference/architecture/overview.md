@@ -28,12 +28,12 @@ language facades, and server orchestration.
 
 ## Design division and external reuse
 
-Sparkles follows a clear architectural split: Apache Jena and Fuseki semantics on
-QLever-style columnar internals, reusing Oxigraph's syntax and term crates. Neither Apache
-Jena, Fuseki, nor QLever is embedded in the Rust engine; only the JVM binding
-(`sparkles-jena`) links Apache Jena for Java API integration and optional ARQ fallback.
+Sparkles pairs Apache Jena and Fuseki semantics with QLever-style columnar internals and
+Oxigraph's syntax and term crates. Neither Apache Jena, Fuseki, nor QLever is embedded in
+the Rust engine; only the JVM binding (`sparkles-jena`) links Apache Jena for Java API
+integration and optional ARQ fallback.
 
-| Influence | Adopted by Sparkles | Sparkles implementation differences |
+| External project | Adopted surface | Sparkles differences |
 |---|---|---|
 | Apache Jena and ARQ | RDF and dataset semantics, SPARQL and ARQ extensions, built-in functions, reasoning profiles, validation, CLI tools. | Rust columnar planner and executor with 64-bit IDs, incremental materialized reasoning, native language bindings. |
 | Fuseki and TDB2 | HTTP protocols, `/$/` admin routes, single-writer/multi-reader concurrency, bulk load, compaction, backups. | Axum server, engine-enforced access views, monotonic commit identity, retained history, zero-copy linked branches. |
@@ -54,8 +54,8 @@ wraps `sparkles-core` in two primary entry points:
   validation guards, RDFS-on-read settings, query defaults, stored queries, reasoning
   records, and GraphQL mappings on open.
 - **`Catalog`:** manages named dataset directories, exclusive `sparkles.lock` ownership,
-  and clone or restore reservations. Dataset names act as mutable aliases over durable
-  UUIDs so renames preserve identity.
+  and clone or restore reservations. Dataset names are mutable aliases over durable
+  UUIDs, so renames preserve identity.
 
 The `sparkles` crate enables no default Cargo features. Optional features add text,
 geometry, reasoning, ontology classification, SHACL, ShEx, GraphQL, Cypher, backups (via a
@@ -90,6 +90,8 @@ execute through engine-enforced access views, write guards, and review branches.
 
 ![Access control, Ask, and ingestion flowing through engine views and review branches into storage](../../images/access-ask-ingestion-flow.svg)
 
+### Engine-enforced visibility
+
 Authentication establishes a caller principal; authorization compiles dataset, branch,
 endpoint, graph, and triple rules into an engine `AccessView` (`crates/sparkles-core/src/access.rs`,
 `crates/sparkles-core/src/access/triples.rs`). Every read scan, update `WHERE` clause,
@@ -101,8 +103,8 @@ Enforcing visibility inside `sparkles-core` prevents GraphQL, MCP, or index fast
 bypassing grants. Whole-dataset operations such as full validation and data-dependent
 change feeds reject restricted callers. The materialized inferred graph carries separate
 protection because derived facts can expose hidden asserted premises when inference
-visibility is granted or `inferences = "show"` is configured. Visibility hides triples
-rather than IRIs referenced inside visible triples.
+visibility is granted or `inferences = "show"` is configured. Visibility hides matching
+triples; IRIs that also appear inside visible triples stay visible.
 
 ### Layered settings, notifications, and observability
 
@@ -117,12 +119,12 @@ The server owns request IDs, access logs, Prometheus metrics, and OpenTelemetry 
 `sparkles-core` accepts cooperative budgets, deadlines, cancellation tokens, and progress
 callbacks through `Control` without embedding an HTTP server or task queue.
 
-## Subsystem deep dives
+## Subsystem references
 
-Stored quads and commit history remain the single source of truth; derived indexes
+Stored quads and commit history are authoritative; derived indexes
 (Tantivy full-text, quantized HNSW vectors, packed R-tree spatial, schema summaries,
 materialized inferences) track their own build identity, freshness, and fallback rules.
-The four companion architecture references document each subsystem in full:
+Architecture references for each subsystem:
 
 - **[Storage engine](storage-engine.md):** 64-bit term IDs, front-coded and FSST
   vocabularies, Format 5, 6, and 7 layouts, WAL v3, group commit, load planning, segment

@@ -8,7 +8,7 @@ Explicit CLI flags override environment values, which override the [configuratio
 documents](../USAGE.md#deployment-limits). A pinned value rejects a conflicting
 override. Locks in the settings section restrict runtime changes. Operational walkthroughs and
 sizing advice live in [Configuration and sizing](../deploy/configure.md) and
-[Choose a deployment](../deploy/choose-a-deployment.md).
+[Deployment options](../deploy/choose-a-deployment.md).
 
 ## `sparkles serve` flags
 
@@ -84,7 +84,7 @@ with the same bounds.
 
 ## Configuration file schemas
 
-| File or setting | Format | Reload | Scope and key sections |
+| File or setting | Format | Reload | Scope and sections |
 |---|---|---|---|
 | `settings.json` (`--settings`) | JSON | `live` | `defaults`, per-dataset `datasets.<name>`, and `server.locked` arrays locking assistant, memory, ingest, or model fields against runtime HTTP writes (`409 locked-by-config`). |
 | `auth.toml` (`--auth-config`) | TOML | `live` | `[[users]]`, `[[users.grants]]`, `[roles]`, `[[tokens]]`, `[oidc]`, `[cloudflare_access]`, `[proxy]`, and `[[protections]]` (union semantics across dataset, graph, and triple rules). |

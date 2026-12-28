@@ -68,9 +68,8 @@ Revoking a token or session closes its active streams immediately.
 
 ## Grants and union semantics
 
-User and role grants combine strictly by union, with no deny rules: a narrower grant never
-revokes wider access granted by another role. Token scopes narrow an owner's effective
-rights.
+User and role grants combine by union with no deny rules: a narrower grant never revokes
+wider access granted by another role. Token scopes narrow an owner's effective rights.
 
 - **Anonymous without grant:** receives `401` with an authentication challenge.
 - **Signed-in without dataset grant:** receives `404` so unauthorized callers cannot
@@ -145,7 +144,7 @@ Exposed servers enforce browser and outbound SSRF protections by default:
   `--rate-limit-config`, and trust forwarded client IPs only from listed proxy CIDRs or
   `unix`.
 
-## Reference and next steps
+## Reference
 
 - **Full auth schema and flags:** [Config, flags, and environment](../reference/configuration.md)
   documents all `auth.toml`, TLS, OIDC, and rate-limit options.

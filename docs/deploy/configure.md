@@ -5,9 +5,8 @@ description: Layer startup flags, locked settings files, sealed secrets, live re
 # Configuration and sizing
 
 Sparkles layers startup flags and environment variables, a shared JSON settings file, and
-per-dataset runtime settings stored inside the data directory. Verify effective limits with
-a dry run before serving traffic, whether tuning a local instance or sizing a production
-host.
+per-dataset runtime settings stored inside the data directory. Run a dry run before
+serving traffic to inspect effective limits on the host.
 
 ```mermaid
 flowchart TD
@@ -69,7 +68,7 @@ across the CLI, LSP, and Web UI and are never overwritten by RDF data loads.
 ## Sealed secrets and key management
 
 Runtime credentials stored through the server secrets API (such as remote model API keys)
-live in `<data>/secrets/` with mode `0600`, sealed on disk before writing. No endpoint ever
+live in `<data>/secrets/` with mode `0600`, sealed on disk before writing. No endpoint
 returns or logs a secret value.
 
 ```http
@@ -155,7 +154,7 @@ Check computed limits for a smaller profile before restarting:
 sparkles serve --data /var/lib/sparkles --memory-profile small --dry-run
 ```
 
-## Reference and next steps
+## Reference
 
 - **All flags and schemas:** [Config, flags, and environment](../reference/configuration.md)
   documents every `serve` flag, environment variable, and JSON settings schema.

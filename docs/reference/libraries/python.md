@@ -73,7 +73,7 @@ asyncio.run(main())
 `sparkles.Catalog` for multi-dataset directories and an `rdflib` backend plugin that
 delegates SPARQL execution directly to Sparkles.
 
-| Handle or method | Purpose | Sync / Async parity |
+| Handle or method | Purpose | Sync and async support |
 |---|---|---|
 | `Dataset()`, `Dataset(path)`, `Catalog(dir)` | Open in-memory store, persistent local store, or catalog directory. | Both (`aio` opens lazily on first await or `async with`). |
 | `query`, `select`, `ask`, `construct`, `select_cursor`, `graph_cursor` | Execute SPARQL and stream bounded batches (`row["var"]`, `row[0]`, `row.as_dict()`). | Both. |

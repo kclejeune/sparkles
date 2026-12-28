@@ -29,8 +29,8 @@ through `@sparkles-rdf/client`.
 | [Node.js and TypeScript](node.md) | `@sparkles-rdf/engine` | `@sparkles-rdf/client` | Node.js 22.12 or later (Fetch and Streams in browsers) |
 | [JVM and Apache Jena](jvm.md) | `sparkles-jena` (`DatasetGraphSparkles`) | Apache Jena `RDFConnection` | Java 17 or later (Jena 5.6 or 6.2) |
 
-All libraries are currently built from source rather than published to public package
-registries. Inspect the loaded native library build at runtime with `sparkles.build_info()`
+All libraries build from source; none are published to public package registries. Inspect
+the loaded native library build at runtime with `sparkles.build_info()`
 (Python), `Sparkles.buildInfo()` (JVM), or `buildInfo()` (Node.js). The native JVM library
 also exports a C ABI (`libsparkles_ffi`) for merge gates on existing stores; see
 [JVM and Apache Jena](jvm.md#c-merge-gate-interface).
@@ -57,7 +57,7 @@ also exports a C ABI (`libsparkles_ffi`) for merge gates on existing stores; see
 ## Ownership, locking, and error taxonomy
 
 - **Single-writer lock:** opening a persistent store or `BranchSet` acquires `sparkles.lock`
-  until every handle closes. Attempting to open a directory held by `sparkles serve` or
+  until every handle closes. Opening a directory held by `sparkles serve` or
   another process fails with the `locked` error category.
 - **Explicit disposal:** always close datasets, transactions, and partially consumed
   cursors (`close()` or `aclose()`) so old snapshot generations and `sparkles.lock` release

@@ -56,7 +56,7 @@ Each persistent generation records its layout in `meta.json` as `format_version`
 7, selected at the first index build via `SPARKLES_INDEX_FORMAT` (or
 `BuildOptions::index_format` in Rust):
 
-| Format | `SPARKLES_INDEX_FORMAT` | Reader floor | Layout and architectural tradeoff |
+| Format | `SPARKLES_INDEX_FORMAT` | Reader floor | Layout and tradeoffs |
 |---|---|---|---|
 | Format 5 (`flat`) | `flat` (alias `5`) | Reader 5 (17 with `stats.bin`) | One file set per permutation and one vocabulary. In-memory datasets and empty first generations always use `flat`. |
 | Format 6 (`partitioned`, default) | `partitioned` (alias `6`) | Reader 15 (17 with `stats.bin`, 18 with BP128, 19 with virtual GSPO) | Splits vocabulary and permutations into immutable partitions so partial compaction appends new terms and hard-links unchanged ranges. |
@@ -152,6 +152,8 @@ coordinates explicit prefetching across `flat` and `partitioned` stores:
   `star-join` from 78 ms to 33 ms.
 
 ## Load planner, WAL v3, and group commit
+
+### Load-plan routing
 
 The load planner (`crates/sparkles-core/src/store/load_plan.rs`) routes each write between
 transactional delta staging and bulk generation rebuilds. Multi-operation updates, open

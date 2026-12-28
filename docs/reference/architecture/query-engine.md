@@ -31,7 +31,7 @@ and can be disabled per query (`QueryOptions::optimizations`) or process-wide vi
 ## Statistics and cardinality estimation
 
 The planner computes exact single-pattern scan cardinalities from block metadata (at most
-two block decodes) and combines seven estimation sources for joins and filters:
+two block decodes) and estimates join and filter cardinalities from the following sources:
 
 - **Sampled filter selectivity (`sampled_filters`):** replaces the default 30% selectivity
   for single-pattern `FILTER` conjuncts with a snapshot-cached index sample. Sampling checks
@@ -125,6 +125,8 @@ estimation applies QLever's 0.7 factor.
 
 ## Scan, filter, aggregate, and wire fast paths
 
+### SPARQL scan, filter, and wire paths
+
 - **Vocabulary-key and columnar filters:** `CONTAINS`, `STRSTARTS`, `STRENDS`, `REGEX`,
   constant `STRLEN`, and `LANGMATCHES` evaluate directly on stored key bytes in parallel
   without term allocation. Mandatory-literal prefiltering (`keyfilter.rs`) extracts literal
@@ -179,6 +181,8 @@ single-tree probes. Full-text indexing constructs Tantivy documents in parallel 
 bounded admission-controlled queues.
 
 ## Unified cursor executor, disk spill, and budgets
+
+### Execution modes and budgets
 
 | Mode | Execution behavior | Memory and spill behavior |
 |---|---|---|

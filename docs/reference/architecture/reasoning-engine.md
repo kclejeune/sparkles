@@ -13,11 +13,10 @@ virtual graph or compute on demand. For everyday CLI workflows, see
 [Reasoning and rules](../../features/reasoning-and-rules.md) and
 [OWL 2 classification](../../features/owl-classification.md).
 
-## Core execution-time reductions
+## Execution optimizations
 
-Five algorithmic optimizations replace redundant derivations across transitive closures,
-property chains, and disjunctive ontologies with condensed reachability, worker-local
-contexts, reduced automata, parallel preparation, and batched link delivery. Peer
+Rule evaluation and ontology classification avoid redundant derivations across transitive
+closures, property chains, and disjunctive axioms using the optimizations below. Peer
 comparisons against ELK, Konclude, Whelk, HermiT, Nemo, and Ontop appear in
 [OWL 2 EL](../../benchmarks/owl-el.md), [OWL 2 DL](../../benchmarks/owl-dl.md), and
 [OWL 2 RL and QL](../../benchmarks/owl-rl-ql.md).
@@ -162,7 +161,7 @@ flowchart TD
 - **Bounds and module fallback:** weakening disjunctions yields a lower Horn bound while
   selecting one disjunct yields an upper Horn bound. Only undecided candidate pairs invoke
   a preserving axiom module check. Inputs with at least 1 million axioms raise the default
-  Horn allowance from 2 GiB to 4 GiB inside the overall memory cap. Repeated Horn passes
+  Horn allowance from 2 GiB to 4 GiB inside the memory cap. Repeated Horn passes
   share a prefix cache of normalized simple inclusions and assertions (up to one-eighth of
   budget, max 384 MiB, skipped under cancellation, deadlines, or external memory charging).
   Budgets of at least 4 GiB retain up to 768 MiB of refined lower-bound state (combined
@@ -176,7 +175,7 @@ flowchart TD
 - **Measured peer baselines:** on 44 ORE Horn-with-individuals ontologies (1 thread geomean),
   Sparkles measured 9.61 ms versus Konclude 119.5 ms and HermiT 390.6 ms. On 8-thread EL
   classification, Sparkles classified GO in 77 ms versus ELK 579 ms and ChEBI lite in
-  393 ms versus ELK 2,591 ms (large removals remain faster in ELK). On LUBM(100) 1-thread
+  393 ms versus ELK 2,591 ms (ELK is faster on large removals). On LUBM(100) 1-thread
   RL materialization, Sparkles took 32.8 s versus Nemo 304.3 s total (202.4 s reasoning).
   On GO ROBOT `reason`, Sparkles took 3.45 s versus ROBOT 14.04 s. Full host and workload
   methodology lives in [OWL 2 EL](../../benchmarks/owl-el.md),

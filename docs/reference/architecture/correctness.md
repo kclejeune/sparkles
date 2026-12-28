@@ -5,10 +5,9 @@ description: Correctness guarantees, W3C conformance suites, dual-executor equiv
 # Correctness and verification
 
 Sparkles validates query semantics, storage durability, reasoning completeness, and API
-contracts across six verification layers: W3C conformance harnesses, dual-executor and
-spill equivalence matrices, differential testing against reference engines, crash and
-fault-injection suites, automated API compatibility checks, and bounded TLA+ formal
-verification models.
+contracts through W3C conformance harnesses, dual-executor and spill equivalence matrices,
+differential testing against reference engines, crash and fault-injection suites, automated
+API compatibility checks, and bounded TLA+ formal verification models.
 
 ## Conformance test harnesses
 
@@ -73,6 +72,8 @@ conformance checks (`mise run test:tla`, `scripts/check-tla.py`,
 and require seeded fault configurations to trigger the exact expected invariant violation
 and counterexample so vacuous models cannot pass.
 
+### Implemented TLA+ models
+
 | TLA+ model | State space (everystate and TLC) | Checked invariants | Seeded faults and live Rust trace checks |
 |---|---|---|---|
 | `formal/CommitRecovery.tla` | 2,825 generated, 1,380 distinct, depth 16 | `Acknowledged`, `IntactPrefix`, `MonotonicRecovery` across 4 write attempts (up to 2 commits/fence). | `AckBeforeSync` fault; 6 live crash-cut images (`commit_recovery.rs`) verified via `everystate conform`. |
@@ -83,10 +84,10 @@ Before trace replay, `scripts/check-tla-traces.py` validates that each of the 13
 live scenarios reaches its expected terminal state through the prescribed action sequence
 and verifies that every shorter prefix and mutated terminal observation fails the check.
 
-### Additional verification tracks
+### Planned verification targets
 
-Beyond the three implemented TLA+ protocol models, the X20 design defines bounded and
-mechanized verification targets for remaining high-risk subsystems:
+The X20 design also defines bounded and mechanized verification targets for other
+subsystems:
 
 - **Snapshot and compaction concurrency:** exhaustive interleaving tests (Loom or Shuttle)
   covering `ArcSwap` publish paths, generation pinning, and concurrent `sparkles check`.

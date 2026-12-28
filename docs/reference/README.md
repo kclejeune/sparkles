@@ -35,4 +35,4 @@ and operational procedures live in [Deployment and configuration](../deploy/READ
 - **[Feature index](../FEATURES.md):** capability matrix linking every feature area to its guide.
 - **[Standards and compatibility](../CAPABILITIES.md):** W3C conformance status and Apache Jena parity boundaries.
 - **[Limits and tradeoffs](limits.md):** hard caps, unsupported modes, and subsystem boundaries.
-- **[Complete CLI and usage manual](../USAGE.md)** and **[Complete HTTP API specification](../API.md):** exhaustive option and payload manuals.
+- **[Complete CLI and usage manual](../USAGE.md)** and **[Complete HTTP API specification](../API.md):** full option and payload manuals.

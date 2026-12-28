@@ -14,7 +14,7 @@ of every repository encryption key.
 A backup repository stores content-addressed blobs beside commit-pinned manifests; a
 manifest cannot restore without its referenced blobs. Repositories run on local disk or S3
 buckets (with optional FastCDC chunking and storage classes) and support encryption using
-caller-managed recovery keys. KMS, Vault, and `age` integrations remain unavailable. On S3
+caller-managed recovery keys. KMS, Vault, and `age` integrations are not supported. On S3
 Object Lock buckets, keep the protected version inventory outside the repository.
 
 ![Shared generation lifecycle showing how snapshot pins, linked branches, and backup leases hold immutable base generations on disk](../images/generations-branches-backups.svg)
@@ -161,7 +161,7 @@ Promotion mints a new dataset UUID and records the prior UUID in `forkedFrom`. R
 excludes non-`main` branches, encrypted captures, synchronous quorum, and automatic
 failover ([Limits and tradeoffs](../reference/limits.md)).
 
-## Reference and next steps
+## Reference
 
 - **CLI backup and replication commands:** [CLI reference](../reference/cli.md) documents
   `sparkles backup`, `sparkles repo`, and `sparkles replication`.

@@ -90,9 +90,9 @@ HTTP.
 ## Upgrading
 
 On-disk index and metadata files carry explicit format versions, and newer builds refuse
-unknown versions cleanly. Sparkles is experimental and provides no cross-release
-compatibility guarantee, so keep the current binary, a verified backup, and original
-source data during every upgrade.
+unknown versions. Sparkles is experimental and provides no cross-release compatibility
+guarantee, so keep the current binary, a verified backup, and original source data during
+every upgrade.
 
 ```mermaid
 flowchart TD
@@ -122,7 +122,7 @@ To check or migrate every persistent dataset in a stopped server catalog togethe
 dump with the old build and reload into a fresh directory.
 
 Start the new build with `--read-only` (or block writes at the reverse proxy) until the
-readiness endpoint and key application queries pass.
+readiness endpoint and representative application queries pass.
 
 ### Rollback and interrupted operations
 
@@ -133,7 +133,7 @@ Restarting the server after an interrupted delete or in-place restore reconciles
 from `delete.json` and `config.json`. Leave unclear `.kept-*` or `.replaced-*` directories
 untouched and stop all processes before manual recovery.
 
-## Reference and next steps
+## Reference
 
 - **Flags and OTLP variables:** [Config, flags, and environment](../reference/configuration.md)
   documents logging, metrics, OpenTelemetry, and probe flags.

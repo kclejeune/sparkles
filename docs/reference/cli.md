@@ -11,10 +11,11 @@ examples live in [USAGE.md](../USAGE.md) and task guides live in
 
 ## Local CLI vs. Server CLI
 
-Sparkles operates in three distinct modes depending on how a command targets data. Local
-persistent directories use exclusive file locking through `sparkles.lock`, so offline write
-or query commands cannot open a dataset directory while `sparkles serve` holds it. Pass
-`--server` and `--dataset` to operate against a live server over HTTP instead.
+Target flags determine whether a command opens a local store, reads standalone files, or
+connects to a live HTTP server. Local persistent directories use exclusive file locking
+through `sparkles.lock`, so offline write or query commands cannot open a dataset directory
+while `sparkles serve` holds it. Pass `--server` and `--dataset` to operate against a live
+server over HTTP instead.
 
 | Target mode | Flags and environment | Locking and process ownership |
 |---|---|---|
@@ -77,7 +78,7 @@ ignore store flags. `log` accepts `--branch` while ignoring the other store flag
 
 ## Server, datasets, and operations
 
-| Command | Mode | Purpose | Key flags and defaults |
+| Command | Mode | Purpose | Flags and defaults |
 |---|---|---|---|
 | `serve` | Local server | Run the HTTP server, web UI, and optional MCP or Bolt listeners. | `--data ./data`, `--host 127.0.0.1`, `--port 3030`, `--auth-config`, `--tls-cert`, `--tls-key`, `--read-only`. |
 | `version` | Standalone | Print version, build identity, enabled features, allocator, and format versions. | `--verbose`, `--format text\|json`. |
@@ -122,7 +123,7 @@ status `130` while leaving the server task running.
 
 ## Data, queries, and updates
 
-| Command | Mode | Purpose | Key flags and defaults |
+| Command | Mode | Purpose | Flags and defaults |
 |---|---|---|---|
 | `load` | Local or HTTP | Bulk load RDF, CSV, or TSV files (`--create` initializes a new local store). | `--loc PATH` or `--server URL --dataset NAME`, `--graph`, `--base`, `--key`, `--no-validate`, `--dry-run`, `--quiet`. |
 | `query` | Local, files, or HTTP | Execute SELECT, ASK, CONSTRUCT, or DESCRIBE. | `--loc`, `--data`, or `--server --dataset`; `--results text\|json\|csv\|tsv\|xml\|sparkles`, `--memory-mb`, `--at`, `--live`, `--progress`. |
@@ -142,8 +143,8 @@ status `130` while leaving the server task running.
 
 ### Progress on stderr
 
-Local `load` and other long-running commands draw progress on standard error while keeping
-standard output clean for data or JSON receipts. On a terminal at least 50 columns wide and
+Local `load` and other long-running commands draw progress on standard error so standard
+output carries only data or JSON receipts. On a terminal at least 50 columns wide and
 6 lines tall, multi-file loads display up to eight active file bars above the overall bar.
 When standard error is piped or redirected, `load` prints periodic text updates every two
 seconds or 5% of progress. Pass `-q` or `--quiet` to suppress progress bars and phase logs
@@ -160,7 +161,7 @@ while keeping warnings, errors, and final summaries.
 
 ## Versioning, history, and backups
 
-| Command | Mode | Purpose | Key flags and defaults |
+| Command | Mode | Purpose | Flags and defaults |
 |---|---|---|---|
 | `branch` | Local or HTTP | Manage branches and merge gates (`list`, `create`, `show`, `delete`, `protect`, `gate get\|set\|runs`). | `--loc` or `--server --dataset`. |
 | `merge` | Local or HTTP | Three-way merge a source branch into `--into` (`main`), enforcing branch gates. | `--loc` or `--server --dataset`, source branch, `--gate-override-*`. |
@@ -177,7 +178,7 @@ while keeping warnings, errors, and final summaries.
 
 ## Ontologies, reasoning, validation, search, and AI
 
-| Command | Mode | Purpose | Key flags and defaults |
+| Command | Mode | Purpose | Flags and defaults |
 |---|---|---|---|
 | `reason` | Local, files, or HTTP | Unified reasoning entrypoint: materialize, classify, query, explain, diagnose, diff, or clear inferences. | `--profile`, `--loc`, `--server --dataset`, or input files. |
 | `ontology` | Local, files, or HTTP | OWL 2 summaries, axioms, profiles, edits, modules, and classification. | `--loc`, `--server --dataset`, or file; `--graph`, `--no-imports`, `--mode lenient\|strict`, `--iri-mode strict\|lenient`. |
@@ -197,7 +198,7 @@ while keeping warnings, errors, and final summaries.
 
 ## Formatting, linting, editor, and file tools
 
-| Command | Mode | Purpose | Key flags and defaults |
+| Command | Mode | Purpose | Flags and defaults |
 |---|---|---|---|
 | `fmt` | Standalone file | Format SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACLC. | `--check`, `-l`, `--write`, `--sort`, `--canonicalize`. |
 | `lint` | Standalone file | Lint SPARQL, Turtle, and TriG files with optional safe auto-fixes. | `--fix`, `--strict`, `--max-bytes`. |

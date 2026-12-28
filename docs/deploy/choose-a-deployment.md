@@ -10,7 +10,7 @@ outside Sparkles' design, so scale read throughput with
 [asynchronous read replicas](backup-and-replication.md#replication) and pick the packaging
 target that matches your host and secret manager.
 
-| Target | Primary fit | Storage and secrets | Key constraint |
+| Target | Environment | Storage and secrets | Constraint |
 |---|---|---|---|
 | Embedded library | In-process Rust, Python, Node, or JVM apps | Local directory in app process | No HTTP server; single writer per directory |
 | Standalone binary | Bare-metal Linux, macOS, or Windows CLI | Host filesystem and systemd files | Manual service supervision and updates |
@@ -69,9 +69,9 @@ The chart in `deploy/helm/sparkles` deploys a single-replica `StatefulSet` backe
 ReadWriteOnce PersistentVolumeClaim so the cluster never attaches one data directory to
 two writer pods at once.
 
-Chart validation enforces two safety checks: enable authentication or set
-`server.allowOpenNetwork=true` explicitly, and keep `terminationGracePeriodSeconds`
-(default 40) longer than `server.shutdownGrace` (default 20).
+Chart validation requires either authentication or `server.allowOpenNetwork=true`, and
+requires `terminationGracePeriodSeconds` (default 40) to exceed `server.shutdownGrace`
+(default 20).
 
 ```sh
 helm upgrade --install sparkles deploy/helm/sparkles \
@@ -110,7 +110,7 @@ Sigstore signatures publish separately in `SHA256SUMS.sigstore.json` outside the
 Build from source when toggling Cargo features such as `backup`, `otel`, `pdf-ocr`, or
 `embed-local`; see [Install](../get-started/install.md).
 
-## Reference and next steps
+## Reference
 
 - **Flags and packaging values:** [Config, flags, and environment](../reference/configuration.md)
   lists all Docker, Compose, Helm, and NixOS options.
