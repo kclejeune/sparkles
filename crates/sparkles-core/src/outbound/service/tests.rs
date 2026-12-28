@@ -28,13 +28,18 @@ fn policy() -> OutboundPolicy {
     }
 }
 
-// Record the request line and form body at each hop. An empty connection
-// releases accept() when the policy stops the chain before the final 200.
+struct Request {
+    line: String,
+    body: String,
+    headers: Vec<String>,
+}
+
+// An empty connection releases accept() when the policy stops the chain before the final 200.
 fn run(
     policy: OutboundPolicy,
     redirects: &[(u16, &str)],
     query: &str,
-) -> (Result<String>, Vec<(String, String)>) {
+) -> (Result<String>, Vec<Request>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::scope(|scope| {
@@ -47,18 +52,25 @@ fn run(
                     break;
                 }
                 let mut len = 0;
+                let mut headers = Vec::new();
                 for header in reader.by_ref().lines() {
-                    let header = header.unwrap();
+                    let header = header.unwrap().to_ascii_lowercase();
                     if header.is_empty() {
                         break;
                     }
-                    if let Some(n) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    if let Some(n) = header.strip_prefix("content-length:") {
                         len = n.trim().parse().unwrap();
                     }
+                    headers.push(header);
                 }
-                let mut body = vec![0; len];
+                // A stale POST length on a redirected GET must not stall the test.
+                let mut body = vec![0; if line.starts_with("POST ") { len } else { 0 }];
                 reader.read_exact(&mut body).unwrap();
-                requests.push((line.trim().to_owned(), String::from_utf8(body).unwrap()));
+                requests.push(Request {
+                    line: line.trim().to_owned(),
+                    body: String::from_utf8(body).unwrap(),
+                    headers,
+                });
                 let stream = reader.get_mut();
                 if let Some((status, location)) = redirects.get(i) {
                     write!(stream, "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
@@ -97,13 +109,67 @@ fn redirect_preserves_query() {
         let form =
             reqwest::Url::parse_with_params("http://example.test", [("query", QUERY)]).unwrap();
         let form = form.query().unwrap();
-        assert_eq!(requests[0], ("POST /sparql HTTP/1.1".into(), form.into()));
-        let expected = if status <= 303 {
+        assert_eq!(requests[0].line, "POST /sparql HTTP/1.1");
+        assert_eq!(requests[0].body, form);
+        let (line, body) = if status <= 303 {
             (format!("GET /next?graph=g&{form} HTTP/1.1"), String::new())
         } else {
             ("POST /next?graph=g HTTP/1.1".into(), form.into())
         };
-        assert_eq!(requests[1], expected, "HTTP {status}");
+        assert_eq!(requests[1].line, line, "HTTP {status}");
+        assert_eq!(requests[1].body, body, "HTTP {status}");
+    }
+}
+
+#[test]
+fn redirect_filters_hook_headers_on_method_change() {
+    // The process-wide hook must only supply headers for these requests.
+    thread_local! {
+        static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    assert!(crate::outbound::set_headers_hook(|add| {
+        if ACTIVE.get() {
+            add("cOnTeNt-TyPe", "application/test");
+            add("Content-LENGTH", "7"); // query=q
+            add("aUtHoRiZaTiOn", "test");
+            add("X-Trace", "keep");
+        }
+    }));
+    for status in [301, 302, 303, 307, 308] {
+        ACTIVE.set(true);
+        let (result, requests) = run(policy(), &[(status, "/next")], "q");
+        ACTIVE.set(false);
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(requests.len(), 2);
+        for header in [
+            "content-type: application/test",
+            "content-length: 7",
+            "authorization: test",
+        ] {
+            assert!(requests[0].headers.iter().any(|h| h == header), "{header}");
+            assert_eq!(
+                requests[1].headers.iter().any(|h| h == header),
+                status >= 307,
+                "HTTP {status}, {header}"
+            );
+        }
+        assert!(requests[1].headers.iter().any(|h| h == "x-trace: keep"));
+    }
+}
+
+#[test]
+fn redirect_preserves_raw_endpoint_parameters() {
+    let params = "flag&lang=en%20GB&tag=a%2fb&tag=c%26d&empty=&q%3Duery=%FF";
+    let location = format!("/next?%71uery=old&{params}&query&que%72y=other#fragment");
+    for status in [302, 307] {
+        let (result, requests) = run(policy(), &[(status, &location)], QUERY);
+        assert_eq!(result.unwrap(), "ok");
+        let expected = if status == 302 {
+            format!("GET /next?{params}&{} HTTP/1.1", requests[0].body)
+        } else {
+            format!("POST /next?{params} HTTP/1.1")
+        };
+        assert_eq!(requests[1].line, expected);
     }
 }
 
@@ -143,10 +209,10 @@ fn redirect_keeps_get_and_replaces_duplicate_query_parameters() {
     assert_eq!(result.unwrap(), "ok");
     assert_eq!(requests.len(), 3);
     assert_eq!(
-        requests[2].0,
-        format!("GET /two?lang=en&{} HTTP/1.1", requests[0].1)
+        requests[2].line,
+        format!("GET /two?lang=en&{} HTTP/1.1", requests[0].body)
     );
-    assert!(requests[2].1.is_empty());
+    assert!(requests[2].body.is_empty());
 }
 
 #[test]
@@ -155,8 +221,8 @@ fn redirect_limits_encoded_url_length() {
     for status in [301, 302] {
         let (result, requests) = run(policy(), &[(status, "/long")], &query);
         assert_eq!(result.unwrap(), "ok");
-        assert_eq!(requests[1].0, "POST /long HTTP/1.1");
-        assert_eq!(requests[1].1, requests[0].1);
+        assert_eq!(requests[1].line, "POST /long HTTP/1.1");
+        assert_eq!(requests[1].body, requests[0].body);
     }
     let (result, requests) = run(policy(), &[(303, "/long")], &query);
     assert!(matches!(result, Err(Error::Service(m)) if m.contains("GET URL limit")));

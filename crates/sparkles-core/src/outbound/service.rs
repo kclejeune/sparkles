@@ -140,16 +140,17 @@ fn redirect_request(
     // A Location may carry endpoint parameters, or echo the previous GET.
     // Send exactly one query, always the one supplied by the caller.
     next.set_fragment(None);
-    if next.query_pairs().any(|(k, _)| k == "query") {
-        let params: Vec<_> = next
-            .query_pairs()
-            .filter(|(k, _)| k != "query")
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        next.set_query(None);
-        if !params.is_empty() {
-            next.query_pairs_mut().extend_pairs(params);
-        }
+    // Decode only names so that flags and encoded values survive verbatim.
+    let is_query = |param: &str| {
+        let name = param.split_once('=').map_or(param, |(name, _)| name);
+        percent_encoding::percent_decode_str(name).eq("query".bytes())
+    };
+    if let Some(raw) = next.query()
+        && raw.split('&').any(is_query)
+    {
+        let params: Vec<_> = raw.split('&').filter(|p| !is_query(p)).collect();
+        let kept = (!params.is_empty()).then(|| params.join("&"));
+        next.set_query(kept.as_deref());
     }
     let require_get = was_get || status == StatusCode::SEE_OTHER;
     if require_get || matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND) {
@@ -283,12 +284,20 @@ pub(crate) fn open(
                 "credentials in SERVICE redirect".into(),
             )));
         }
-        if target.origin() != next.origin() {
+        let same_origin = target.origin() == next.origin();
+        let was_get = get;
+        (request, get) = redirect_request(&client, next, status, was_get, query)?;
+        if !same_origin {
             headers.clear();
+        } else if get != was_get {
+            headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("content-type")
+                    && !name.eq_ignore_ascii_case("content-length")
+                    && !name.eq_ignore_ascii_case("authorization")
+            });
         }
         redirected.store(true, Ordering::SeqCst);
         hops += 1;
-        (request, get) = redirect_request(&client, next, status, get, query)?;
     };
     let limit = policy.max_response_bytes;
     if let Some(n) = response.content_length() {

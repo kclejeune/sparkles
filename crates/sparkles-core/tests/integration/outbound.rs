@@ -317,7 +317,9 @@ fn every_redirect_hop_is_checked() {
         "/to-metadata" => redirect("http://169.254.169.254/latest/meta-data/"),
         "/to-name" => redirect("http://evil.test:9/sparql"),
         "/to-ftp" => redirect("ftp://example.org/x"),
+        // A redirected SERVICE GET carries the SPARQL query in the request target.
         "/loop" => redirect("/loop"),
+        target if target.starts_with("/loop?query=") => redirect("/loop"),
         "/hop" => redirect("/sparql"),
         _ => results(),
     });
