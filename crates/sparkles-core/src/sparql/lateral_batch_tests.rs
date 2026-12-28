@@ -1290,3 +1290,190 @@ fn optional_without_a_key_is_not_multiplied_by_the_keys() {
         200
     );
 }
+
+struct Streaming;
+
+impl Streaming {
+    fn force() -> Self {
+        FORCE_STREAM.set(true);
+        Self
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        FORCE_STREAM.set(false);
+        INNER_BATCH_HOOK.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+#[test]
+fn streamed_windows_preserve_scope_masks_groups_and_outer_limit() {
+    let _stream = Streaming::force();
+    let store = store_ttl(
+        "@prefix ex: <http://ex.org/> .
+         ex:a ex:p 1, 2, 3 . ex:b ex:p 4, 5 .
+         ex:c ex:q 6 . _:anon ex:p 7, 8 .",
+    );
+    for q in [
+        "SELECT ?k ?v { VALUES ?k { ex:a ex:b ex:c ex:a UNDEF }
+            LATERAL { OPTIONAL { SELECT ?k ?v { ?k ex:p ?v }
+                ORDER BY DESC(?v) LIMIT 1 OFFSET 1 } } } ORDER BY ?k ?v",
+        "SELECT ?k ?v { VALUES ?k { ex:a ex:b ex:c }
+            LATERAL { SELECT ?k ?v { ?k ex:p ?v } LIMIT 1 OFFSET 1 } } LIMIT 2",
+        "SELECT ?k ?v { VALUES ?k { ex:a ex:b }
+            LATERAL { SELECT ?k (MAX(?x) AS ?v) { ?k ex:p ?x }
+                GROUP BY ?k ORDER BY ?v LIMIT 1 } } ORDER BY ?k",
+        "SELECT ?k ?v ?x { VALUES (?k ?x) { (ex:a 99) (ex:b 88) }
+            LATERAL { SELECT ?k (?x + 1 AS ?v) { ?k ex:p ?x }
+                ORDER BY ?x LIMIT 1 } } ORDER BY ?k",
+        "SELECT ?k ?v { ?k ex:p ?unused .
+            LATERAL { SELECT ?k ?v { ?k ex:p ?v } ORDER BY DESC(?v) LIMIT 2 } }
+            ORDER BY ?k ?v",
+    ] {
+        assert_lateral_differential(&store, q, true, true);
+    }
+}
+
+#[test]
+fn streamed_exists_preserves_partial_graph_and_hidden_bindings() {
+    let _stream = Streaming::force();
+    let store = store_trig(
+        "@prefix ex: <http://ex.org/> .
+        ex:g { _:s ex:p 2 . ex:b ex:p 7 . ex:b ex:q 1 }
+        ex:h { ex:c ex:p 12 }",
+    );
+    let reference = QueryOptions {
+        optimizations: Some(Optimizations {
+            decorrelate_exists: false,
+            ..Optimizations::ALL
+        }),
+        ..opts_default()
+    };
+    for negation in ["", "NOT"] {
+        for (body, batch) in [
+            // The row with ?t unbound can use the existing key set. Adding
+            // BIND keeps the same answers but requires the batched probe.
+            ("GRAPH ?g { ?s ex:p ?x } FILTER(?x > ?t)", false),
+            (
+                "GRAPH ?g { ?s ex:p ?x } BIND(?x + 0 AS ?v) FILTER(?v > ?t)",
+                true,
+            ),
+            (
+                "GRAPH ?g { ?s ex:p ?x } FILTER(?x > ?t && EXISTS { GRAPH ?g { ?s ex:q ?y } })",
+                false,
+            ),
+            (
+                "{ SELECT ?x { GRAPH ?g { ?s ex:p ?x } } LIMIT 1 } FILTER(?x > ?t)",
+                false,
+            ),
+        ] {
+            let q = format!(
+                "SELECT ?g ?t {{ VALUES (?g ?t) {{
+                    (ex:g 0) (ex:g 7) (ex:h 11) (ex:h 12) (ex:h 11) (UNDEF 9) (ex:g UNDEF)
+                }} FILTER {negation} EXISTS {{ {body} }} }}"
+            );
+            let (actual, _, _, runs, _) =
+                run_with_mode(store.snapshot(), &q, &opts_default(), false);
+            let (expected, ..) = run_with_mode(store.snapshot(), &q, &reference, true);
+            assert_eq!(
+                format_rows(&actual, false),
+                format_rows(&expected, false),
+                "{q}"
+            );
+            assert_eq!(runs > 0, batch, "{q}");
+        }
+    }
+}
+
+#[test]
+fn high_fanout_inner_batches_release_on_stop_cancel_and_refusal() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..1200 {
+        ttl.push_str(&format!("ex:x{i} ex:p {i} .\n"));
+    }
+    let store = store_ttl(&ttl);
+    let pool = QueryPool::new(16 << 20);
+    let _stream = Streaming::force();
+    for body in [
+        "LATERAL { SELECT ?t ?v { ?s ex:p ?v FILTER(?v > ?t) }
+            ORDER BY DESC(?v) LIMIT 3 OFFSET 2 }",
+        "LATERAL { SELECT ?t ?v { ?s ex:p ?v FILTER(?v > ?t) } LIMIT 3 OFFSET 2 }",
+        "FILTER EXISTS { ?s ex:p ?v FILTER(?v > ?t) }",
+        "FILTER NOT EXISTS { ?s ex:p ?v FILTER(?v > ?t) }",
+    ] {
+        // The unmatched key forces exhaustion. The other keys span several
+        // batches and, in descending order, replace the heap winners repeatedly.
+        let q = format!("SELECT * {{ VALUES ?t {{ 1 2 3 4 5 6 7 8 5000 }} {body} }}");
+        let full = format!("{PREFIXES}{q}");
+        let opts = QueryOptions {
+            pool: Some(pool.clone()),
+            ..opts_default()
+        };
+        let (actual, _, lateral, exists, _) = run_with_mode(store.snapshot(), &q, &opts, false);
+        assert!(lateral + exists > 0, "{q}");
+        let (expected, ..) = run_with_mode(store.snapshot(), &q, &opts_default(), true);
+        assert_eq!(
+            format_rows(&actual, false),
+            format_rows(&expected, false),
+            "{q}"
+        );
+        drop(actual);
+        assert_eq!(pool.granted(), 0);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let mut calls = 0;
+        INNER_BATCH_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                calls += 1;
+                if calls == 2 {
+                    trigger.store(true, Ordering::Release);
+                }
+            }))
+        });
+        let cancelled = QueryOptions {
+            cancel: Some(cancel),
+            ..opts
+        };
+        let result = query(store.snapshot(), &full, &cancelled);
+        assert!(matches!(result, Err(Error::Cancelled)), "{q}");
+        INNER_BATCH_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(pool.granted(), 0, "{q}");
+        let tight = QueryOptions {
+            pool: Some(pool.clone()),
+            max_memory_bytes: Some(2048),
+            ..opts_default()
+        };
+        let result = query(store.snapshot(), &full, &tight);
+        assert!(matches!(result, Err(Error::BudgetExceeded(_))), "{q}");
+        assert_eq!(pool.granted(), 0, "{q}");
+    }
+}
+
+#[test]
+fn eager_result_pulls_large_correlated_outer_in_batches() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\nex:x ex:value 10000 .\n");
+    let rows = DEFAULT_LATERAL_CHUNK_KEYS + 32;
+    for i in 0..rows {
+        ttl.push_str(&format!("ex:k{i} ex:limit {i} .\n"));
+    }
+    let store = store_ttl(&ttl);
+    for (body, lateral) in [
+        (
+            "LATERAL { SELECT ?t ?v { ?s ex:value ?v FILTER(?v > ?t) } LIMIT 1 }",
+            true,
+        ),
+        ("FILTER EXISTS { ?s ex:value ?v FILTER(?v > ?t) }", false),
+    ] {
+        let q = format!("SELECT ?k {{ ?k ex:limit ?t . {body} }}");
+        let (result, plans, batches, probes, _) =
+            run_with_mode(store.snapshot(), &q, &opts_default(), false);
+        assert_eq!(result.len(), rows, "{q}");
+        if lateral {
+            assert!(batches > 1, "{q}");
+            assert_eq!(plans, 1);
+        } else {
+            assert!(probes > 1, "{q}");
+        }
+    }
+}

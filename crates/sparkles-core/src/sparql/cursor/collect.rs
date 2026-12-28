@@ -127,7 +127,10 @@ pub(in crate::sparql) fn collect_with_header<'ctx>(
         && header == Header::Full
         && (super::extsort::eligible(n) || matches!(n.kind, super::Kind::Distinct))
         && ctx.shared().is_some();
-    let (t, mut info) = if spillable {
+    let correlated = header == Header::Full
+        && crate::sparql::lateral_batch::stream_outer(ctx, n)?
+        && ctx.shared().is_some();
+    let (t, mut info) = if spillable || correlated {
         let (table, info, _) = super::pull(ctx, n, usize::MAX)?;
         (table, info)
     } else {

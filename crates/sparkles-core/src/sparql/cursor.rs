@@ -4473,13 +4473,28 @@ pub(super) fn drain(
     node: &Node,
     each: &mut dyn FnMut(&Table) -> Result<()>,
 ) -> Result<()> {
+    drain_until(ctx, node, &mut |batch| {
+        each(batch)?;
+        Ok(false)
+    })
+}
+
+/// A correlated consumer can stop pulling as soon as all keys have an answer.
+/// The current batch and the cloned plan stay admitted through the callback.
+pub(super) fn drain_until(
+    ctx: &Arc<Ctx>,
+    node: &Node,
+    done: &mut dyn FnMut(&Table) -> Result<bool>,
+) -> Result<()> {
     let options = CursorOptions::default();
     // Reserve the cloned plan's owned storage before cloning while the cached `Arc<Node>`
     // remains live; `root` drops before `_plan`, matching `pull_planned`.
     let _plan = OwnedCharge::new(ctx, cloned_plan_bytes(node))?;
     let mut root = Operator::build(ctx, node.clone(), FallbackPolicy::AllowMaterialization)?;
     while let Some(batch) = root.next(ctx, &options, options.batch_rows)? {
-        each(&batch.table)?;
+        if done(&batch.table)? {
+            break;
+        }
     }
     Ok(())
 }

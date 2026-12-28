@@ -471,6 +471,13 @@ pub(super) fn exists_of(e: &Expr) -> Option<(&ExistsSpec, bool)> {
     }
 }
 
+/// A risky variable bound on every input row rules out the global key set.
+/// Leave all other patterns to the usual cost and partial-binding checks.
+pub(super) fn always_risky(ctx: &Ctx, spec: &ExistsSpec, certain: &[VarId]) -> Result<bool> {
+    let (admitted, _held) = admit_meta(ctx, spec, None, true)?;
+    Ok(admitted.is_ok_and(|meta| meta.risky.iter().any(|v| certain.contains(v))))
+}
+
 /// If `spec` is a pure, non-risky, single-key decorrelatable EXISTS pattern (reusing
 /// [`admit_meta`]'s soundness proof for outer-only filters, zero-length paths, graph
 /// scope, and extension calls) whose sole shared variable with `outer_vars` is in

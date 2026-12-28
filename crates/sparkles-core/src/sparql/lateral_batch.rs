@@ -34,7 +34,7 @@ use super::expr::{ExistsSpec, Expr, Row, Val, ebv, eval, eval_charged};
 use super::lateral::LateralSpec;
 use super::plan::{ActiveGraph, Node, Planner};
 use super::sortkey::{Entry, Screen, SortKey, TopK, cmp_keys, sort_positions};
-use super::table::{Table, VarId};
+use super::table::{Materialized, Table, VarId};
 use crate::error::{BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -61,6 +61,9 @@ pub(super) struct LateralRunStats {
 
 #[cfg(test)]
 thread_local! {
+    static FORCE_STREAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INNER_BATCH_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Tests: force pure per-key execution so differential tests compare batched vs per-key.
     pub(crate) static FORCE_PER_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: total `Planner::plan` / `plan_with_input_table` calls performed by `LATERAL`.
@@ -751,6 +754,85 @@ impl KeyMap {
     }
 }
 
+/// Keep the borrowed whole-plan kernel for inputs expected to fit in one
+/// batch. A selective filter may hide a large join just below it.
+fn stream_inner(ctx: &Ctx, node: &Node) -> Option<Arc<Ctx>> {
+    fn large(node: &Node, rows: f64) -> bool {
+        node.est > rows || node.children.iter().any(|c| large(c, rows))
+    }
+    #[cfg(test)]
+    if FORCE_STREAM.get() {
+        return ctx.shared();
+    }
+    let rows = super::CursorOptions::default().batch_rows as f64;
+    large(node, rows).then(|| ctx.shared()).flatten()
+}
+
+/// Read one key chunk, retaining only the existence bit for each key. A
+/// negative answer needs exhaustion, but all positive answers end the pull.
+fn probe_exists(
+    ctx: &Ctx,
+    node: &Node,
+    map: &KeyMap,
+    vars: &[VarId],
+    found: &mut [bool],
+) -> Result<()> {
+    let mut layout = super::checked_layout::Layout::unchecked(false);
+    layout.slots::<usize>(vars.len())?;
+    layout.slots::<Id>(vars.len())?;
+    let _scratch = ctx.charge(layout.bytes())?;
+    let mut key = Vec::with_capacity(vars.len());
+    let mut missing = found.len();
+    let mut probe = |rows: &Table| {
+        check_batch(ctx)?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let cols = key_columns(rows, vars)?;
+        for i in 0..rows.len() {
+            if i.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            if let Some(group) = map.get_row(rows, &cols, i, &mut key)
+                && !found[group]
+            {
+                found[group] = true;
+                missing -= 1;
+                if missing == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    if let Some(shared) = stream_inner(ctx, node) {
+        super::cursor::drain_until(&shared, node, &mut probe)
+    } else {
+        let (input, _) = collect_plan(ctx, node)?;
+        let _held = if input.has_credit() {
+            None
+        } else {
+            Some(ctx.charge(input.table.mem_bytes())?)
+        };
+        probe(&input.table)?;
+        Ok(())
+    }
+}
+
+fn key_columns(rows: &Table, vars: &[VarId]) -> Result<Vec<usize>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cols = Vec::with_capacity(vars.len());
+    for &v in vars {
+        cols.push(
+            rows.col_of(v)
+                .ok_or_else(|| Error::invalid("missing batched correlation key"))?,
+        );
+    }
+    Ok(cols)
+}
+
 // ------------------------------------------------------- Order-by key evaluation ------
 
 enum OrderSource<'a> {
@@ -759,12 +841,19 @@ enum OrderSource<'a> {
 }
 
 #[inline]
-fn id_sort_key(ctx: &Ctx, id: Id) -> Result<SortKey> {
-    let v = ctx.value(id);
-    if v.is_none() && ctx.has_memory_failure() {
-        ctx.check()?;
+fn id_sort_key(ctx: &Ctx, id: Id) -> Result<(SortKey, Option<Charge<'_>>)> {
+    // Numeric inline keys have no dictionary buffer to admit. Keep an owned
+    // decode paid until the heap takes over its payload or rejects the row.
+    if matches!(
+        id.tag(),
+        Tag::Int | Tag::Bool | Tag::Double | Tag::Decimal | Tag::Undef | Tag::Special
+    ) {
+        return Ok((SortKey::new(ctx.value(id)), None));
     }
-    Ok(SortKey::new(v))
+    let decode = ctx.charge(0)?;
+    let val = ctx.value_checked_into(id, &decode)?;
+    let keep = (decode.bytes() > 0).then_some(decode);
+    Ok((SortKey::new(val), keep))
 }
 
 fn eval_sort_key<'a>(
@@ -775,7 +864,7 @@ fn eval_sort_key<'a>(
     var_map: &[Option<usize>],
 ) -> Result<(SortKey, Option<Charge<'a>>)> {
     match source {
-        OrderSource::Var(Some(col)) => Ok((id_sort_key(ctx, col[row_idx])?, None)),
+        OrderSource::Var(Some(col)) => id_sort_key(ctx, col[row_idx]),
         OrderSource::Var(None) => Ok((SortKey::NULL, None)),
         OrderSource::Expr(e) => match eval_charged(
             e,
@@ -789,12 +878,7 @@ fn eval_sort_key<'a>(
             ctx,
         ) {
             Ok(charged) => match charged.val {
-                Val::Id(id) => {
-                    let decode = ctx.charge(0)?;
-                    let val = ctx.value_checked_into(id, &decode)?;
-                    let keep = (decode.bytes() > 0).then_some(decode);
-                    Ok((SortKey::new(val), keep))
-                }
+                Val::Id(id) => id_sort_key(ctx, id),
                 Val::V(v) | Val::Dec(_, v) => Ok((SortKey::new(Some(v)), charged.charge)),
             },
             Err(_) => {
@@ -809,7 +893,9 @@ fn eval_sort_key<'a>(
 
 #[inline]
 fn topk_entry_bytes(keys: &[SortKey]) -> u64 {
-    let fixed = (std::mem::size_of::<Entry<usize>>() as u64)
+    // Cover Vec growth (including a live old buffer) and the temporary
+    // entries and positions used when the heap is drained in rank order.
+    let fixed = (4 * size_of::<Entry<usize>>() as u64)
         .saturating_add((keys.len() as u64).saturating_mul(std::mem::size_of::<SortKey>() as u64));
     let payload: u64 = keys.iter().map(SortKey::payload_bytes).sum();
     fixed.saturating_add(payload)
@@ -826,104 +912,273 @@ fn per_group_index_bytes(per_group: &[Vec<usize>]) -> u64 {
     outer.saturating_add(inner).saturating_add(128)
 }
 
-/// Rank rows of `r` per local group using bounded `TopK` heaps of capacity `cap = offset + limit`.
-/// Returns the per-group kept row indices along with a live `Charge` covering them.
-fn group_topk_rows<'a>(
-    ctx: &'a Ctx,
-    r: &Table,
-    num_local: usize,
-    key_map: &KeyMap,
-    key_cols: &[usize],
-    order_keys: &[(Expr, bool)],
-    (offset, limit): (usize, usize),
-) -> Result<(Vec<Vec<usize>>, Charge<'a>)> {
-    let cap = offset.saturating_add(limit);
-    if cap == 0 || r.is_empty() {
-        let out = vec![Vec::new(); num_local];
-        let charge = ctx.charge(per_group_index_bytes(&out))?;
-        return Ok((out, charge));
-    }
-    let asc: Vec<bool> = order_keys.iter().map(|(_, a)| *a).collect();
-    let sources: Vec<OrderSource<'_>> = order_keys
-        .iter()
-        .map(|(e, _)| match e {
-            Expr::Var(v) => OrderSource::Var(r.col_of(*v).map(|c| r.cols[c].as_slice())),
-            other => OrderSource::Expr(other),
-        })
-        .collect();
-    let var_map = if sources.iter().any(|s| matches!(s, OrderSource::Expr(_))) {
-        r.var_map(ctx.nvars())
+/// A heap payload names a row in the original table for a whole input. For a
+/// cursor it names an owned slot. The next winner takes the last evicted slot,
+/// so even a descending sequence of replacements needs only one spare row.
+fn save_row(
+    ctx: &Ctx,
+    kept: &mut Materialized<'_>,
+    slot: usize,
+    batch: &Table,
+    row: usize,
+) -> Result<()> {
+    if slot == kept.table.len {
+        if kept.table.cols[0].len() == kept.table.cols[0].capacity() {
+            kept.reserve_rows(ctx, slot + 1)?;
+        }
+        for (to, from) in kept.table.cols.iter_mut().zip(&batch.cols) {
+            to.push(from[row]);
+        }
+        kept.table.len += 1;
     } else {
-        Vec::new()
-    };
-
-    let base_heap_bytes = (num_local as u64)
-        .saturating_mul(std::mem::size_of::<TopK<usize>>() as u64 + 32)
-        .saturating_add(128);
-    // Declare `heap_charge` BEFORE `heaps` so `heaps` drops before its charge on unwind.
-    let heap_charge = ctx.charge(base_heap_bytes)?;
-    let mut heap_bytes = base_heap_bytes;
-    let mut heaps: Vec<TopK<usize>> = (0..num_local)
-        .map(|_| TopK::new(cap, asc.clone()))
-        .collect();
-    let mut scratch_key = Vec::with_capacity(key_cols.len());
-
-    for row_idx in 0..r.len() {
-        if row_idx.is_multiple_of(4096) {
-            ctx.check()?;
+        for (to, from) in kept.table.cols.iter_mut().zip(&batch.cols) {
+            to[slot] = from[row];
         }
-        let Some(local_g) = key_map.get_row(r, key_cols, row_idx, &mut scratch_key) else {
-            continue;
+    }
+    Ok(())
+}
+
+struct Grouped<'a> {
+    input: Materialized<'a>,
+    per_group: Vec<Vec<usize>>,
+    _held: Charge<'a>,
+}
+
+struct Chunk<'a> {
+    map: &'a KeyMap,
+    vars: &'a [VarId],
+    groups: usize,
+}
+
+impl Chunk<'_> {
+    fn group<'a>(
+        &self,
+        ctx: &'a Ctx,
+        node: &Node,
+        order: Option<&[(Expr, bool)]>,
+        slice: Option<(usize, Option<usize>)>,
+        chunk_charge: &Charge<'_>,
+    ) -> Result<Grouped<'a>> {
+        let mut layout = super::checked_layout::Layout::unchecked(false);
+        layout.slots::<usize>(self.vars.len())?;
+        layout.slots::<Id>(self.vars.len())?;
+        let _scratch = ctx.charge(layout.bytes())?;
+        let stream = slice
+            .and_then(|(_, limit)| limit)
+            .and_then(|_| stream_inner(ctx, node));
+        let mut input = if stream.is_some() {
+            Materialized::empty_fast(ctx, &node.vars, &[])?
+        } else {
+            let (input, _) = collect_plan(ctx, node)?;
+            if !input.has_credit() {
+                chunk_charge.add(input.table.mem_bytes())?;
+            }
+            input
         };
-        let (first, mut first_credit) = eval_sort_key(ctx, &sources[0], r, row_idx, &var_map)?;
-        if heaps[local_g].screen(&first) == Screen::Reject {
-            heaps[local_g].skip();
-            drop(first);
-            drop(first_credit);
-            continue;
-        }
-        let mut row_keys = Vec::with_capacity(sources.len());
-        row_keys.push(first);
-        let mut extra_credits: Vec<Charge<'_>> = Vec::new();
-        if let Some(c) = first_credit.take() {
-            extra_credits.push(c);
-        }
-        for src in sources.iter().skip(1) {
-            let (sk, credit) = eval_sort_key(ctx, src, r, row_idx, &var_map)?;
-            row_keys.push(sk);
-            if let Some(c) = credit {
-                extra_credits.push(c);
+        let (per_group, held) = if let (Some(keys), Some((offset, Some(limit)))) = (order, slice) {
+            self.topk(
+                ctx,
+                node,
+                stream.as_ref(),
+                &mut input,
+                keys,
+                offset..offset.saturating_add(limit),
+            )?
+        } else {
+            let mut remaining = slice;
+            if let (Some(shared), Some((offset, Some(limit)))) = (stream, slice) {
+                // Without an order the first window is final. Discard OFFSET
+                // rows immediately, and stop once every key has filled its limit.
+                let _counts = ctx.charge(crate::algo::memory::bytes::<usize>(self.groups)?)?;
+                let mut seen = vec![0usize; self.groups];
+                let mut missing = self.groups;
+                let mut key = Vec::with_capacity(self.vars.len());
+                let cap = offset.saturating_add(limit);
+                super::cursor::drain_until(&shared, node, &mut |batch| {
+                    check_batch(ctx)?;
+                    let cols = key_columns(batch, self.vars)?;
+                    for row in 0..batch.len() {
+                        if row.is_multiple_of(1024) {
+                            ctx.check()?;
+                        }
+                        let Some(g) = self.map.get_row(batch, &cols, row, &mut key) else {
+                            continue;
+                        };
+                        if seen[g] == cap {
+                            continue;
+                        }
+                        seen[g] += 1;
+                        if seen[g] > offset {
+                            let slot = input.table.len();
+                            save_row(ctx, &mut input, slot, batch, row)?;
+                        }
+                        if seen[g] == cap {
+                            missing -= 1;
+                            if missing == 0 {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(false)
+                })?;
+                remaining = None;
             }
-        }
-        let added = topk_entry_bytes(&row_keys);
-        let next_bytes = heap_bytes.saturating_add(added);
-        if next_bytes > heap_charge.bytes() {
-            let slack = (next_bytes / 4).min(64 << 10);
-            heap_charge.resize(next_bytes.saturating_add(slack))?;
-        }
-        heap_bytes = next_bytes;
-        drop(extra_credits);
+            let cols = key_columns(&input.table, self.vars)?;
+            group_inner_rows(
+                ctx,
+                &input.table,
+                self.groups,
+                self.map,
+                &cols,
+                order,
+                remaining,
+            )?
+        };
+        Ok(Grouped {
+            input,
+            per_group,
+            _held: held,
+        })
+    }
 
-        if let Some(evicted) = heaps[local_g].offer(row_keys, row_idx) {
-            let freed = topk_entry_bytes(&evicted.keys);
-            drop(evicted);
-            heap_bytes = heap_bytes.saturating_sub(freed);
-            if heap_charge.bytes() > heap_bytes.saturating_add(64 << 10) {
-                heap_charge.resize(heap_bytes)?;
+    fn topk<'a>(
+        &self,
+        ctx: &'a Ctx,
+        node: &Node,
+        stream: Option<&Arc<Ctx>>,
+        input: &mut Materialized<'_>,
+        order_keys: &[(Expr, bool)],
+        window: std::ops::Range<usize>,
+    ) -> Result<(Vec<Vec<usize>>, Charge<'a>)> {
+        let mut layout = super::checked_layout::Layout::unchecked(false);
+        layout.slots::<TopK<usize>>(self.groups)?;
+        layout.slots::<Vec<usize>>(self.groups)?;
+        layout.slots::<bool>(
+            self.groups
+                .checked_mul(order_keys.len())
+                .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?,
+        )?;
+        layout.slots::<OrderSource<'_>>(order_keys.len())?;
+        layout.slots::<Charge<'_>>(order_keys.len())?;
+        layout.slots::<SortKey>(order_keys.len())?;
+        let heap_charge = ctx.charge(layout.bytes())?;
+        let mut heap_bytes = layout.bytes();
+        let mut heaps: Vec<TopK<usize>> = (0..self.groups)
+            .map(|_| TopK::new(window.end, order_keys.iter().map(|(_, asc)| *asc).collect()))
+            .collect();
+        let mut scratch_key = Vec::with_capacity(self.vars.len());
+        let mut spare: Option<usize> = None;
+        let mut rank = |r: &Table, mut kept: Option<&mut Materialized<'_>>| -> Result<bool> {
+            check_batch(ctx)?;
+            if r.is_empty() {
+                return Ok(false);
             }
-        }
-    }
-    ctx.check()?;
+            let key_cols = key_columns(r, self.vars)?;
+            let sources: Vec<OrderSource<'_>> = order_keys
+                .iter()
+                .map(|(e, _)| match e {
+                    Expr::Var(v) => OrderSource::Var(r.col_of(*v).map(|c| r.cols[c].as_slice())),
+                    other => OrderSource::Expr(other),
+                })
+                .collect();
+            let map = sources
+                .iter()
+                .any(|s| matches!(s, OrderSource::Expr(_)))
+                .then(|| r.charged_var_map(ctx))
+                .transpose()?;
+            let var_map = map.as_ref().map_or(&[][..], |(_, m)| m.as_slice());
+            let mut extra_credits = Vec::with_capacity(sources.len());
 
-    let mut per_group = Vec::with_capacity(num_local);
-    for heap in heaps {
-        let sorted = heap.into_sorted();
-        let kept: Vec<usize> = sorted.into_iter().skip(offset).map(|e| e.payload).collect();
-        per_group.push(kept);
+            for row_idx in 0..r.len() {
+                if row_idx.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                let Some(local_g) = self.map.get_row(r, &key_cols, row_idx, &mut scratch_key)
+                else {
+                    continue;
+                };
+                let (first, mut first_credit) =
+                    eval_sort_key(ctx, &sources[0], r, row_idx, var_map)?;
+                if heaps[local_g].screen(&first) == Screen::Reject {
+                    heaps[local_g].skip();
+                    drop(first);
+                    drop(first_credit);
+                    continue;
+                }
+                let mut row_keys = Vec::with_capacity(sources.len());
+                row_keys.push(first);
+                if let Some(c) = first_credit.take() {
+                    extra_credits.push(c);
+                }
+                for src in sources.iter().skip(1) {
+                    let (sk, credit) = eval_sort_key(ctx, src, r, row_idx, var_map)?;
+                    row_keys.push(sk);
+                    if let Some(c) = credit {
+                        extra_credits.push(c);
+                    }
+                }
+                let added = topk_entry_bytes(&row_keys);
+                let next_bytes = heap_bytes.saturating_add(added);
+                if next_bytes > heap_charge.bytes() {
+                    let slack = (next_bytes / 4).min(64 << 10);
+                    heap_charge.resize(next_bytes.saturating_add(slack))?;
+                }
+                heap_bytes = next_bytes;
+                extra_credits.clear();
+
+                let slot = kept
+                    .as_ref()
+                    .map_or(row_idx, |t| spare.take().unwrap_or(t.table.len));
+                if let Some(evicted) = heaps[local_g].offer(row_keys, slot) {
+                    let freed = topk_entry_bytes(&evicted.keys);
+                    if kept.is_some() {
+                        spare = Some(evicted.payload);
+                    }
+                    drop(evicted);
+                    heap_bytes = heap_bytes.saturating_sub(freed);
+                    if heap_charge.bytes() > heap_bytes.saturating_add(64 << 10) {
+                        heap_charge.resize(heap_bytes)?;
+                    }
+                }
+                if let Some(t) = kept.as_deref_mut()
+                    && spare != Some(slot)
+                {
+                    save_row(ctx, t, slot, r, row_idx)?;
+                }
+            }
+            Ok(false)
+        };
+        if let Some(shared) = stream {
+            super::cursor::drain_until(shared, node, &mut |batch| rank(batch, Some(input)))?;
+        } else {
+            rank(&input.table, None)?;
+        }
+        ctx.check()?;
+        drop(scratch_key);
+        let mut per_group = Vec::with_capacity(self.groups);
+        for heap in heaps {
+            ctx.check()?;
+            let sorted = heap.into_sorted_with_ctx(ctx)?;
+            let kept: Vec<usize> = sorted
+                .into_iter()
+                .skip(window.start)
+                .map(|e| e.payload)
+                .collect();
+            per_group.push(kept);
+        }
+        heap_charge.resize(per_group_index_bytes(&per_group))?;
+        Ok((per_group, heap_charge))
     }
-    let live_bytes = per_group_index_bytes(&per_group);
-    heap_charge.resize(live_bytes)?;
-    Ok((per_group, heap_charge))
+}
+
+fn check_batch(ctx: &Ctx) -> Result<()> {
+    #[cfg(test)]
+    INNER_BATCH_HOOK.with(|hook| {
+        if let Some(f) = hook.borrow_mut().as_mut() {
+            f();
+        }
+    });
+    ctx.check()
 }
 
 /// Group rows of `r` by local group, optionally sorting each group by `order_keys` and
@@ -939,16 +1194,6 @@ fn group_inner_rows<'a>(
     order_keys: Option<&[(Expr, bool)]>,
     slice: Option<(usize, Option<usize>)>,
 ) -> Result<(Vec<Vec<usize>>, Charge<'a>)> {
-    if r.is_empty() {
-        let out = vec![Vec::new(); num_local];
-        let charge = ctx.charge(per_group_index_bytes(&out))?;
-        return Ok((out, charge));
-    }
-    // Bounded Top-K per group (ORDER BY + LIMIT K [OFFSET M]).
-    if let (Some(keys), Some((offset, Some(limit)))) = (order_keys, slice) {
-        return group_topk_rows(ctx, r, num_local, key_map, key_cols, keys, (offset, limit));
-    }
-
     let base_bytes = (num_local as u64)
         .saturating_mul(std::mem::size_of::<Vec<usize>>() as u64)
         .saturating_add(128);
@@ -974,11 +1219,18 @@ fn group_inner_rows<'a>(
         if unordered_cap.is_some_and(|cap| bucket.len() >= cap) {
             continue;
         }
-        let next_bytes = list_bytes.saturating_add(std::mem::size_of::<usize>() as u64);
-        if next_bytes > list_charge.bytes() {
-            list_charge.resize(next_bytes.saturating_add((next_bytes / 4).min(64 << 10)))?;
+        if bucket.len() == bucket.capacity() {
+            let old = bucket.capacity();
+            let next = old.saturating_mul(2).max(4);
+            let peak = list_bytes.saturating_add(crate::algo::memory::bytes::<usize>(next)?);
+            if peak > list_charge.bytes() {
+                list_charge.resize(peak.saturating_add((peak / 4).min(64 << 10)))?;
+            }
+            bucket
+                .try_reserve_exact(next - old)
+                .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+            list_bytes = peak - crate::algo::memory::bytes::<usize>(old)?;
         }
-        list_bytes = next_bytes;
         bucket.push(row_idx);
     }
 
@@ -1048,11 +1300,8 @@ fn group_inner_rows<'a>(
 fn apply_slice_in_place(bucket: &mut Vec<usize>, offset: usize, limit: Option<usize>) {
     let start = offset.min(bucket.len());
     let end = limit.map_or(bucket.len(), |l| start.saturating_add(l).min(bucket.len()));
-    if start == 0 {
-        bucket.truncate(end);
-    } else {
-        *bucket = bucket[start..end].to_vec();
-    }
+    bucket.copy_within(start..end, 0);
+    bucket.truncate(end - start);
 }
 
 // -------------------------------------------------------- Batched LATERAL kernel ------
@@ -1093,6 +1342,37 @@ impl Template {
             }),
         )
     }
+}
+
+/// Give a large outer input to resumable operators even when the caller
+/// needs the complete result. Only the final output has to be collected.
+/// A key set that can serve even some rows keeps its whole-input cost model.
+pub(super) fn stream_outer(ctx: &Ctx, node: &Node) -> Result<bool> {
+    use super::plan::Kind;
+    let [outer] = node.children.as_slice() else {
+        return Ok(false);
+    };
+    if outer.est <= DEFAULT_LATERAL_CHUNK_KEYS as f64 || ctx.calls_extensions || force_per_key() {
+        return Ok(false);
+    }
+    let expr = match &node.kind {
+        Kind::Lateral(spec) => return Ok(analyze_lateral(ctx, spec).is_some()),
+        Kind::Filter(exprs) if exprs.len() == 1 => &exprs[0],
+        Kind::Extend(_, expr) => expr,
+        _ => return Ok(false),
+    };
+    let Some((spec, _)) = exists_of(expr) else {
+        return Ok(false);
+    };
+    if !ctx.opt.decorrelate_exists
+        || super::exists::in_per_row()
+        || spec.calls_service()
+        || super::exprcache::observable(ctx, expr).is_some()
+        || !matches!(spec.pattern(), GraphPattern::Filter { .. })
+    {
+        return Ok(false);
+    }
+    super::exists::always_risky(ctx, spec, &outer.certain)
 }
 
 /// Attempt batched execution for a `LateralSpec`.
@@ -1368,8 +1648,19 @@ pub(super) fn run_lateral(
 
                 let lease_mark = ctx.plan_lease_count();
                 let _lease_guard = LeaseGuard(ctx, lease_mark);
-                let input = match collect_plan(ctx, reset_input.0) {
-                    Ok((input, _)) => input,
+                let chunk = Chunk {
+                    map: &key_map,
+                    vars: &mask_vars,
+                    groups: chunk_gids.len(),
+                };
+                let grouped = match chunk.group(
+                    ctx,
+                    reset_input.0,
+                    compiled_order.as_deref(),
+                    shape.slice,
+                    &chunk_charge,
+                ) {
+                    Ok(grouped) => grouped,
                     Err(Error::BudgetExceeded(b))
                         if b.kind == BudgetKind::Rows && shape.slice.is_some() =>
                     {
@@ -1381,39 +1672,8 @@ pub(super) fn run_lateral(
                     }
                     Err(err) => return Err(err),
                 };
-                let r = input.as_table();
-                if !input.has_credit() {
-                    chunk_charge.add(r.mem_bytes())?;
-                }
-
-                // Keep `per_group_charge` before `per_group` so `per_group` drops before
-                // its `QueryPool` charge (even on early `?` unwind).
-                let (per_group_charge, per_group) = if r.is_empty() {
-                    let empty = vec![Vec::new(); chunk_gids.len()];
-                    let charge = ctx.charge(per_group_index_bytes(&empty))?;
-                    (charge, empty)
-                } else {
-                    let r_key_cols: Vec<usize> = mask_vars
-                        .iter()
-                        .map(|&v| {
-                            r.col_of(v).ok_or_else(|| {
-                                Error::invalid(
-                                    "batched LATERAL inner result is missing a key column",
-                                )
-                            })
-                        })
-                        .collect::<Result<_>>()?;
-                    let (pg, c) = group_inner_rows(
-                        ctx,
-                        r,
-                        chunk_gids.len(),
-                        &key_map,
-                        &r_key_cols,
-                        compiled_order.as_deref(),
-                        shape.slice,
-                    )?;
-                    (c, pg)
-                };
+                let r = grouped.input.as_table();
+                let per_group = &grouped.per_group;
 
                 // Determine visible right columns (respecting sub-select projection).
                 let visible_right = |v: VarId| -> Option<usize> {
@@ -1518,9 +1778,7 @@ pub(super) fn run_lateral(
                 }
 
                 // Drop allocations strictly before their charges.
-                drop(per_group);
-                drop(per_group_charge);
-                drop(input);
+                drop(grouped);
                 drop(_lease_guard);
                 drop(reset_input);
                 drop(key_map);
@@ -1742,11 +2000,10 @@ pub(super) fn exists_mask(ctx: &Ctx, t: &Table, e: &Expr) -> Result<Option<Vec<b
 }
 
 struct ExistsBatchResult<'a> {
-    /// Kept first so `answers` and `fallback_rows` drop before their `Charge`.
-    _charge: Charge<'a>,
     /// `Some(pass)` for batched rows; `None` for rows listed in `fallback_rows`.
     answers: Vec<Option<bool>>,
     fallback_rows: Vec<usize>,
+    _charge: Charge<'a>,
 }
 
 fn eval_exists_batch<'a>(
@@ -2004,9 +2261,15 @@ fn eval_exists_batch<'a>(
                         ) => return Err(err),
                         Err(_) => return Ok(None),
                     };
-                    // High-fanout guard: if the inner pattern is estimated to emit far more
-                    // rows per key than early-stop per-row evaluation (`limit 1`), bail out.
-                    if planned.est > 250_000.0 && planned.est > (chunk_gids.len() as f64) * 512.0 {
+                    // Prefer a single selective lookup per key at extreme fanout.
+                    // A filter-only key cannot bind a scan in the inner pattern.
+                    // Those keys can share the scan and stop at the last witness.
+                    if planned.est > 250_000.0
+                        && planned.est > (chunk_gids.len() as f64) * 512.0
+                        && !(matches!(spec.pattern(), GraphPattern::Filter { inner, .. }
+                            if !ambient_is_var && !pattern_mentions_any_var(ctx, inner, &key_set))
+                            && ctx.shared().is_some())
+                    {
                         return Ok(None);
                     }
                     note_exists_batch_plan();
@@ -2017,45 +2280,20 @@ fn eval_exists_batch<'a>(
 
             let lease_mark = ctx.plan_lease_count();
             let _lease_guard = LeaseGuard(ctx, lease_mark);
-            let executed = super::depth::guard_exists(|| collect_plan(ctx, reset_input.0));
-            let (input, _) = match executed {
-                Ok(v) => v,
-                Err(Error::BudgetExceeded(_)) => return Ok(None),
+            let Some(_bits) = ctx.try_charge_optional(chunk_gids.len() as u64) else {
+                return Ok(None);
+            };
+            let mut found_local = vec![false; chunk_gids.len()];
+            let executed = super::depth::guard_exists(|| {
+                probe_exists(ctx, reset_input.0, &key_map, &mask_vars, &mut found_local)
+            });
+            match executed {
+                Ok(()) => {}
                 Err(
                     err @ (Error::Timeout | Error::Cancelled | Error::Io(_) | Error::Corrupt(_)),
                 ) => return Err(err),
                 Err(_) => return Ok(None),
-            };
-            let r = input.as_table();
-            if !input.has_credit()
-                && let Err(err) = chunk_charge.add(r.mem_bytes())
-            {
-                return match err {
-                    Error::BudgetExceeded(_) => Ok(None),
-                    other => Err(other),
-                };
             }
-
-            let mut found_local = vec![false; chunk_gids.len()];
-            if !r.is_empty() {
-                let r_key_cols: Option<Vec<usize>> =
-                    mask_vars.iter().map(|&v| r.col_of(v)).collect();
-                let Some(r_key_cols) = r_key_cols else {
-                    return Ok(None);
-                };
-                let mut scratch_key = Vec::with_capacity(r_key_cols.len());
-                for row_idx in 0..r.len() {
-                    if row_idx.is_multiple_of(4096) {
-                        ctx.check()?;
-                    }
-                    if let Some(local_g) =
-                        key_map.get_row(r, &r_key_cols, row_idx, &mut scratch_key)
-                    {
-                        found_local[local_g] = true;
-                    }
-                }
-            }
-
             for (local_g, &gid) in chunk_gids.iter().enumerate() {
                 let pass = found_local[local_g] != negated;
                 for (i, &row_idx) in groups[gid].rows.iter().enumerate() {
@@ -2066,7 +2304,6 @@ fn eval_exists_batch<'a>(
                 }
             }
             batched_any = true;
-            drop(input);
             drop(_lease_guard);
             drop(reset_input);
             drop(key_map);
