@@ -875,7 +875,7 @@ thread_local! {
 #[cfg(test)]
 struct SyncObservation {
     path: PathBuf,
-    fail: bool,
+    fail_on: std::ops::Range<usize>,
     calls: usize,
     phase: Option<SyncPhase>,
 }
@@ -926,7 +926,7 @@ pub fn sync_dir(dir: &FsPath) -> std::io::Result<()> {
                 .is_none_or(|expected| SYNC_PHASE.with(|actual| actual.get()) == expected)
         {
             probe.calls += 1;
-            if probe.fail {
+            if probe.fail_on.contains(&probe.calls) {
                 return Err(std::io::Error::other(
                     "injected targeted directory sync failure",
                 ));

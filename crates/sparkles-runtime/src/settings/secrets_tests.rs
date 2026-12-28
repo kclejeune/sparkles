@@ -49,7 +49,7 @@ impl SyncProbe {
         Self(DIR_SYNC_PROBE.with(|slot| {
             slot.replace(Some(SyncObservation {
                 path: path.to_path_buf(),
-                fail,
+                fail_on: if fail { 1..usize::MAX } else { 0..0 },
                 calls: 0,
                 phase,
             }))
@@ -60,8 +60,12 @@ impl SyncProbe {
         DIR_SYNC_PROBE.with(|slot| slot.borrow().as_ref().unwrap().calls)
     }
 
+    fn fail_on(&self, calls: std::ops::Range<usize>) {
+        DIR_SYNC_PROBE.with(|slot| slot.borrow_mut().as_mut().unwrap().fail_on = calls);
+    }
+
     fn allow(&self) {
-        DIR_SYNC_PROBE.with(|slot| slot.borrow_mut().as_mut().unwrap().fail = false);
+        self.fail_on(0..0);
     }
 }
 
@@ -987,6 +991,47 @@ async fn rejected_inventory_sync_keeps_cli_and_http_on_the_accepted_ring() {
     assert_eq!(src.publish(&st).unwrap(), 2);
     assert_eq!(identical.calls(), 2);
     assert_eq!(kit("identical")["activeKeyId"], accepted);
+}
+
+#[cfg(all(feature = "backup", unix))]
+#[tokio::test]
+async fn failed_inventory_rollback_blocks_exports_until_rotation_repairs_them() {
+    let (root, data, source) = offline_fixture();
+    let mut state =
+        AppState::new(&data, Default::default(), std::time::Duration::from_secs(1)).unwrap();
+    state.settings.server.sealing = Sealing::start(Some(&source), &data).unwrap();
+    crate::settings::server::start(&mut state, None, &Default::default()).unwrap();
+    record_inventory(&state).unwrap();
+    let st = Arc::new(state);
+    let initial = st.settings.server.sealing.ids()[0].clone();
+    let check_status = async |ready: bool| {
+        let Ok(Json(status)) = list(State(st.clone())).await else {
+            panic!("could not read the live secrets status");
+        };
+        assert_eq!(status["activeKeyId"], initial);
+        assert_eq!(status["recoveryKit"]["ready"], ready);
+    };
+    std::fs::write(root.path().join("new.key"), "ab".repeat(32)).unwrap();
+    let src = crate::reload::Sources::default();
+    // Let the first sync persist the marker. Fail the post-rename sync,
+    // then vary whether the rollback can sync the restored inventory.
+    for (fail_on, ready) in [(2..3, true), (2..4, false)] {
+        let probe = SyncProbe::new(&data, false);
+        probe.fail_on(fail_on);
+        assert!(src.publish(&st).is_err());
+        assert_eq!(probe.calls(), 3);
+        drop(probe);
+        let out = root.path().join(if ready { "restored" } else { "blocked" });
+        assert_eq!(recovery_kit(&data, &out).is_ok(), ready);
+        assert_eq!(out.exists(), ready);
+        check_status(ready).await;
+    }
+    assert!(rotate(State(st.clone()), None).await.is_ok());
+    check_status(true).await;
+    let out = root.path().join("repaired");
+    recovery_kit(&data, &out).unwrap();
+    let kit: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    assert_eq!(kit["activeKeyId"], initial);
 }
 
 #[cfg(all(feature = "backup", unix))]

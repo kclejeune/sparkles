@@ -88,15 +88,19 @@ impl PendingInventory {
     }
 }
 
+fn mark_incomplete(st: &AppState) {
+    st.settings
+        .server
+        .sealing
+        .state
+        .inventory_incomplete
+        .store(true, Ordering::Release);
+}
+
 /// Startup and runtime edits have already installed their keys.
 pub fn record_inventory(st: &AppState) -> Result<()> {
-    let sealing = &st.settings.server.sealing;
-    let pending = stage_inventory(st, sealing, None).inspect_err(|_| {
-        sealing
-            .state
-            .inventory_incomplete
-            .store(true, Ordering::Release);
-    })?;
+    let pending = stage_inventory(st, &st.settings.server.sealing, None)
+        .inspect_err(|_| mark_incomplete(st))?;
     pending.complete(st)
 }
 
@@ -185,26 +189,29 @@ pub(crate) fn stage_inventory(
     // An interrupted publication or failed rollback must fail closed. The
     // lock file is empty only when the CLI may use the inventory.
     gate.set_len(1)?;
-    if let Err(error) = gate
+    let rename = gate
         .sync_all()
         // A newly created gate must survive a crash before the rename.
         .and_then(|()| sync_dir(&st.data_dir))
-        .and_then(|()| candidate.persist(&file).map(drop).map_err(|e| e.error))
-    {
-        gate.set_len(metadata.len())?;
-        gate.sync_all()?;
-        return Err(error.into());
-    }
-    if let Err(error) = sync_dir(&st.data_dir) {
-        if let Some(old) = rollback {
-            old.persist(&file)?;
-        } else {
-            std::fs::remove_file(&file)?;
-        }
-        // If restoring the old name also fails to sync, stay incomplete.
-        sync_dir(&st.data_dir)?;
-        gate.set_len(metadata.len())?;
-        gate.sync_all()?;
+        .and_then(|()| candidate.persist(&file).map(drop).map_err(|e| e.error));
+    let renamed = rename.is_ok();
+    if let Err(error) = rename.and_then(|()| sync_dir(&st.data_dir)) {
+        let restore = || -> Result<()> {
+            if renamed {
+                if let Some(old) = rollback {
+                    old.persist(&file)?;
+                } else {
+                    std::fs::remove_file(&file)?;
+                }
+                sync_dir(&st.data_dir)?;
+            }
+            gate.set_len(metadata.len())?;
+            gate.sync_all()?;
+            Ok(())
+        };
+        // A rejected reload keeps the live keys. If their inventory cannot
+        // be restored, status and rotation must see the same failure as the CLI.
+        restore().inspect_err(|_| mark_incomplete(st))?;
         return Err(error.into());
     }
     Ok(PendingInventory(Some(gate)))
