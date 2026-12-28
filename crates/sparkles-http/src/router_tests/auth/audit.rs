@@ -1,31 +1,6 @@
 //! Detached-worker audit cancellation tests exercising `http::algo::probe`.
 use super::*;
 
-fn records(buf: &Buf) -> Vec<J> {
-    String::from_utf8(buf.0.lock().clone())
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<J>(line).ok())
-        .filter(|record| record["target"] == "sparkles::audit")
-        .collect()
-}
-
-fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<J>) {
-    let buf = Buf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(buf.clone())
-        .finish();
-    let result = tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
-        run()
-    });
-    (result, records(&buf))
-}
-
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -44,7 +19,7 @@ enum DetachedOperation {
 fn cancellation_worker_case(operation: DetachedOperation, fail: bool, detach: bool) {
     use crate::algo::probe::{CURRENT, Gate, Probe, Release};
 
-    let ((id, request_id), events) = capture(|| {
+    let ((id, request_id), events) = capture_audit(|| {
         runtime().block_on(async {
             let s = auth_server();
             let name = "audit-detached";
