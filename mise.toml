@@ -471,7 +471,10 @@ depends = ["fmt:rust:check", "ui:fmt:check", "node:fmt:check"]
 
 [tasks."fmt:rust:check"]
 description = "Check Rust formatting in the main workspace and the three bindings"
-sources = ["@group:rust", "rustfmt.toml", ".rustfmt.toml"]
+sources = [
+  "@group:rust", "rustfmt.toml", ".rustfmt.toml",
+  "crates/sparkles-ffi/bindgen/Cargo.toml", "crates/sparkles-ffi/bindgen/src/**",
+]
 outputs = []
 run = [
   "mbx fmt --all --check",
@@ -938,7 +941,7 @@ run = "set -- crates/sparkles-node/Cargo.toml\n{{vars.binding_lock_check}}"
 
 [tasks."lock:ffi:check"]
 description = "Verify the sparkles-ffi Cargo lockfile, offline first"
-sources = ["@group:binding-deps", "crates/sparkles-ffi/Cargo.*"]
+sources = ["@group:binding-deps", "crates/sparkles-ffi/Cargo.*", "crates/sparkles-ffi/bindgen/Cargo.toml"]
 outputs = []
 run = "set -- crates/sparkles-ffi/Cargo.toml\n{{vars.binding_lock_check}}"
 
@@ -1263,6 +1266,7 @@ depends = ["licenses:rust:check", "licenses:ui:check"]
 description = "Check the Rust and binding notices against the Cargo locks"
 sources = [
   "Cargo.*", "crates/*/Cargo.*", "vendor/**", "scripts/third-party-licenses.py", "THIRD_PARTY_LICENSES.md",
+  "crates/sparkles-ffi/bindgen/Cargo.toml",
   "crates/sparkles-py/THIRD_PARTY_LICENSES.md", "jvm/sparkles-jena/THIRD_PARTY_LICENSES.md", "js/engine/THIRD_PARTY_LICENSES.md",
 ]
 outputs = []

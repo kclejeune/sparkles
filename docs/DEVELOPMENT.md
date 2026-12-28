@@ -987,11 +987,11 @@ workflow.
 
 `crates/sparkles-ffi` is the native library of the JVM bindings
 ([USAGE](USAGE.md#jvm-apache-jena), [spec P04](specs/P04-jvm-bindings/README.md)). It exports
-the engine through UniFFI 0.32 and is its own cargo workspace with its own `Cargo.lock`,
-for the same reasons as `crates/sparkles-py`. UniFFI's bindings generator, with its
-template engine and object-file reader, is a binary of the crate behind the `bindgen`
-feature, so the generated Kotlin and the library's scaffolding always come from the same
-UniFFI version. `mise run jvm:lock` refreshes the lock from the root one.
+the engine through UniFFI 0.32. The library and the `sparkles-ffi-bindgen` generator
+package share a Cargo workspace and a single `Cargo.lock`, so the Kotlin bindings and
+the library's scaffolding use the same UniFFI version. Separate Cargo invocations keep
+the generator's dependencies out of the native library. `mise run jvm:lock` refreshes
+the shared lockfile from the root workspace's lockfile.
 
 The library also exports the C interface of `crates/sparkles-ffi/include/sparkles.h`, which
 is written by hand in `crates/sparkles-ffi/src/c_api.rs`. `SPARKLES_C_ABI_VERSION` rises
