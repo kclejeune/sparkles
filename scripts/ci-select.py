@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Only pull requests narrow the ordinary Rust jobs against the merge's base."""
+"""Only pull requests narrow the steps of the Rust job against the merge's base."""
 import importlib.util
 import os
 from pathlib import Path
@@ -7,8 +7,7 @@ import re
 import subprocess
 import sys
 
-ALL = {"core", "owl", "rest", "doctests", "clippy"}
-PART = {"sparkles-core": "core", "sparkles-owl": "owl"}
+ALL = {"tests", "doctests", "clippy"}
 BINDINGS = {"sparkles-node", "sparkles-py", "sparkles-ffi"}
 
 
@@ -29,7 +28,7 @@ def select(files, cc):
             crates.add(parts[1])
         elif path.startswith(("js/engine/src/", "jvm/sparkles-jena/src/main/kotlin/")):
             # The facade checks named bindings against their source.
-            jobs.add("rest")
+            jobs.add("tests")
             continue
         elif path.startswith(("js/", "jvm/", "website/", "deploy/", "nix/", "docs/images/", "docs/benchmarks/")):
             continue
@@ -38,7 +37,7 @@ def select(files, cc):
         elif path.startswith("ui/"):
             # The Rust jobs use a placeholder UI. Two tests read the source JSON.
             if path.startswith("ui/build/") or path.endswith(".json"):
-                jobs.add("rest")
+                jobs.add("tests")
             continue
         else:
             # Shared roots, workflows, scripts, API inputs and unknown files.
@@ -52,7 +51,7 @@ def select(files, cc):
         if not isinstance(chosen, list) or not chosen or not crates.issubset(chosen):
             return ALL
         jobs.add("clippy")
-        jobs.update(PART.get(name, "rest") for name in chosen)
+        jobs.add("tests")
         if cc.LIBS.intersection(chosen):
             jobs.add("doctests")
     return jobs
@@ -72,7 +71,7 @@ def selection(base):
         spec.loader.exec_module(cc)
         return select(diff.decode().split("\0")[:-1], cc)
     except Exception as error:  # Any failure to prove a narrower selection runs everything.
-        print(f"ci-select: running all Rust jobs ({error})", file=sys.stderr)
+        print(f"ci-select: running all Rust checks ({error})", file=sys.stderr)
         return ALL
 
 

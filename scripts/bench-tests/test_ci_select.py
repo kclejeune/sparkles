@@ -36,9 +36,9 @@ class Selection(unittest.TestCase):
 
     def test_uses_reverse_dependencies_for_builds_and_doctests(self):
         self.assertEqual(self.select("crates/sparkles-core/src/lib.rs"), ci.ALL)
-        self.assertEqual(self.select("crates/sparkles-owl/src/lib.rs"), {"owl", "rest", "clippy", "doctests"})
-        self.assertEqual(self.select("crates/sparkles/src/lib.rs"), {"rest", "clippy", "doctests"})
-        self.assertEqual(self.select("crates/sparkles-server/src/main.rs"), {"rest", "clippy"})
+        self.assertEqual(self.select("crates/sparkles-owl/src/lib.rs"), {"tests", "clippy", "doctests"})
+        self.assertEqual(self.select("crates/sparkles/src/lib.rs"), {"tests", "clippy", "doctests"})
+        self.assertEqual(self.select("crates/sparkles-server/src/main.rs"), {"tests", "clippy"})
         self.assertEqual(self.select("crates/sparkles-ffi/src/lib.rs"), {"clippy"})
 
     def test_shared_or_unknown_inputs_override_every_narrow_decision(self):
@@ -57,8 +57,8 @@ class Selection(unittest.TestCase):
                                      "jvm/sample-java/src/test/a.java"), set())
         for path in ("ui/src/lib/provider-presets.json", "ui/src/lib/pattern-fixtures.json",
                      "js/engine/src/lib.ts", "jvm/sparkles-jena/src/main/kotlin/Api.kt"):
-            self.assertEqual(self.select(path), {"rest"}, path)
-            self.assertEqual(self.select(path, "crates/sparkles-node/src/lib.rs"), {"rest", "clippy"})
+            self.assertEqual(self.select(path), {"tests"}, path)
+            self.assertEqual(self.select(path, "crates/sparkles-node/src/lib.rs"), {"tests", "clippy"})
 
     def test_no_base_and_failures_run_everything(self):
         for value in ("", "main", "a" * 39):
@@ -107,36 +107,6 @@ class Selection(unittest.TestCase):
             ):
                 with self.subTest(event=event, ref=ref):
                     self.assertEqual(outputs(base, event, ref), dict.fromkeys(ci.ALL, "true"))
-
-
-class RunnerSelection(unittest.TestCase):
-    def test_only_trusted_large_builds_bypass_archives(self):
-        workflow = (SCRIPTS.parent / ".github/workflows/ci.yml").read_text()
-        self.assertIn("direct: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || "
-                      "github.event.pull_request.head.repo.full_name == github.repository) && "
-                      "vars.SPARKLES_RUNNER_LARGE && 'true' || 'false' }}", workflow)
-        build = workflow.split("\n  build-rest:\n")[1].split("\n  build-core:\n")[0]
-        self.assertIn("needs.changes.outputs.direct == 'true' && vars.SPARKLES_RUNNER_LARGE", build)
-        self.assertIn("DIRECT: ${{ needs.changes.outputs.direct }}", build)
-        self.assertIn('if [ "$DIRECT" = true ]; then exit 0; fi', build)
-        uploads = build.split("uses: actions/upload-artifact@v4")[1:]
-        archives = [step for step in uploads if "name: nextest-archive-" in step]
-        self.assertEqual(len(archives), 5)
-        for step in archives:
-            self.assertIn("if: needs.changes.outputs.direct == 'false'", step)
-        self.assertIn("server: ${{ steps.server.outputs.artifact-id }}", build)
-        self.assertIn("id: server\n        if: ${{ !cancelled() && env.PART == 'rest' }}\n"
-                      "        with:\n          name: server-debug", build)
-        for job in ("pkcs11", "jena-clients"):
-            client = workflow.split(f"\n  {job}:\n")[1].split("    steps:", 1)[0]
-            self.assertIn("if: ${{ !cancelled() && needs.build-rest.outputs.server != '' }}", client)
-        script = (SCRIPTS / "ci-test-archive.sh").read_text().split('elif [ "$part" = rest ]')[0]
-        self.assertIn("run_tests rest -E 'not group(=timing)'", script)
-        self.assertIn("run_tests timing -E 'group(=timing)' --test-threads=1", script)
-        self.assertNotIn("mbx nextest archive", script)
-        docs = workflow.split("\n  doctests:\n")[1].split("\n  test-rest:\n")[0]
-        self.assertIn("needs.changes.outputs.direct == 'true' && vars.SPARKLES_RUNNER_LARGE", docs)
-        self.assertIn("mbx test --locked --workspace --doc", docs)
 
 
 class BindingWorkflows(unittest.TestCase):

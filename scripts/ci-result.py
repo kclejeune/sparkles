@@ -6,30 +6,18 @@ import os
 import sys
 
 ALWAYS = ("changes", "checks")
-GROUPS = {
-    "core": ("build-core", "test-core"),
-    "owl": ("build-owl", "test-owl"),
-    "rest": ("build-rest", "test-rest", "test-timing", "pkcs11", "jena-clients"),
-    "doctests": ("doctests",),
-    "clippy": ("clippy",),
-}
+GROUPS = ("tests", "doctests", "clippy")
 
 
 def problems(needs):
     outputs = needs.get("changes", {}).get("outputs", {})
     found = []
     expected = dict.fromkeys(ALWAYS, "success")
-    direct = outputs.get("direct")
-    if direct not in ("true", "false"):
-        found.append(f"changes: the direct output is {direct!r} instead of 'true' or 'false'")
-    for group, jobs in GROUPS.items():
+    for group in GROUPS:
         value = outputs.get(group)
         if value not in ("true", "false"):
             found.append(f"changes: the {group} output is {value!r} instead of 'true' or 'false'")
-        for job in jobs:
-            archived = job.startswith("test-")
-            skip = value == "false" or (direct == "true" and archived)
-            expected[job] = "skipped" if skip else "success"
+    expected["rust"] = "success" if any(outputs.get(g) == "true" for g in GROUPS) else "skipped"
     for job, result in expected.items():
         actual = needs.get(job, {}).get("result", "missing")
         if actual != result:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Free disk on a GitHub-hosted Ubuntu runner for the CI test build and its shards, and
+# Free disk on a GitHub-hosted Ubuntu runner for the CI test build, and
 # record the least free space the job reaches.
 #
 # Usage: scripts/ci-free-disk.sh start [GIB] | wait | report

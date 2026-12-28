@@ -1,38 +1,5 @@
-# The main checks for main, release tags, merge groups and pull requests (docs/DEVELOPMENT.md,
-# "Continuous integration"). The jobs run in parallel, so a push waits for the longest
-# chain, which is the longest test build followed by one of its test shards. They run on standard
-# GitHub-hosted runners unless the repository variables SPARKLES_RUNNER_LARGE (the
-# compile-heavy jobs) and SPARKLES_RUNNER (the test shards, the doctests and the checks)
-# name another runner label. Fork pull requests always use GitHub's runners.
-#
-# mbx builds in local mode with no remote cache. Swatinem/rust-cache carries the Cargo
-# registry and the dependencies' part of the target directory between runs, and
-# actions/cache carries mbx's object store for each commit. Clippy keeps one pair and the
-# test build another, which the doctests and the feature jobs restore. Runs on main save,
-# and runs on other branches and pull requests only restore.
-#
-#   checks       formatting of Rust, UI, JavaScript and shell, shellcheck, cited doc
-#                paths, the benchmark scripts' tests, the UI's type check, unit tests and
-#                build, the license notices and the generated TypeScript client; no
-#                Rust build
-#   clippy       Clippy with warnings as errors on the workspace, the formatter's
-#                WebAssembly build and the three binding crates
-#   build-*      the workspace's tests run in place or archived in three parts that
-#                scripts/ci-test-archive.sh names: core, owl and rest
-#   doctests     the workspace's doctests, which nextest does not run
-#   test-*       each part's tests in shards, with the W3C SPARQL and RDF, SHACL,
-#                ShEx and JSON-LD suites fetched at pinned commits
-#   pkcs11       mutual TLS with SoftHSM and the debug CLI
-#   jena-clients Apache Jena's own HTTP clients against the debug server binary
-#   features     an opt-in manual compatibility matrix with the server defaults off
-#                and one optional feature set on, built apart from the archive
-#   prune-caches on main, the superseded entries of the caches that Clippy and the test
-#                build save
-#
-# A manual run can also test Linux arm64 and macOS on Apple silicon, for example before
-# a release. Windows storage, catalog and backup tests run daily and on manual dispatch
-# in windows-storage.yml. The server embeds ui/build, and its build script writes a
-# placeholder page when the UI is missing, so the Rust jobs do not build the UI.
+# Only the Linux x86_64 Rust job can use a larger runner. Both runner
+# classes execute the same checks in one checkout and one Boxington lease.
 name: CI
 
 # Only pull requests use the diff to narrow the ordinary Rust jobs.
@@ -76,11 +43,10 @@ env:
   # mbx would replace each build script with a launcher whose binary lives in the target's
   # profile directory, which rust-cache's cleanup removes, so build scripts run directly.
   MBX_BUILD_SCRIPT_EXECUTION: "0"
-  # The limit of a saved mbx store. The test builds of `rest` and `owl` set their own.
+  # Limit the size of the local object store.
   MBX_GC_MAX_SIZE: 3GiB
   CARGO_TERM_COLOR: always
-  # Omit DWARF debug info from debug and test builds so the nextest archive stays small
-  # and parallel shard downloads finish quickly; panic file and line numbers remain intact.
+  # Omit DWARF to limit disk use. Panics retain file and line numbers.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   RUST_BACKTRACE: "1"
@@ -96,13 +62,10 @@ jobs:
       actions: read
       contents: read
     outputs:
-      core: ${{ steps.filter.outputs.core }}
-      owl: ${{ steps.filter.outputs.owl }}
-      rest: ${{ steps.filter.outputs.rest }}
+      tests: ${{ steps.filter.outputs.tests }}
       doctests: ${{ steps.filter.outputs.doctests }}
       clippy: ${{ steps.filter.outputs.clippy }}
       base: ${{ steps.base.outputs.base }}
-      direct: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v5
       - name: Base of a push to main
@@ -112,7 +75,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}
         run: python3 scripts/ci-main-base.py --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" --head "$GITHUB_SHA" --accepted "$ACCEPTED" >> "$GITHUB_OUTPUT"
-      - name: Select affected Rust jobs
+      - name: Select affected Rust checks
         id: filter
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -125,8 +88,7 @@ jobs:
     env: { MISE_DISABLE_TOOLS: mr-boxington }
     needs: changes
     timeout-minutes: 20
-    # SPARKLES_RUNNER for same-repository events, GitHub's runner otherwise
-    runs-on: &runner ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       # The fixed bootstrap source and trusted base need complete ancestry proof.
       - uses: actions/checkout@v5
@@ -216,160 +178,35 @@ jobs:
         if: ${{ !cancelled() }}
         run: pnpm --dir ui test
 
-  # Clippy runs on every platform of a run because cfg-gated code differs between them.
-  # The binding crates are their own workspaces and share the target directory, so they
-  # reuse most of the workspace's checked dependencies.
-  clippy:
-    name: Clippy (${{ matrix.platform }})
+  rust:
+    name: Rust (linux-amd64)
     needs: changes
-    if: needs.changes.outputs.clippy == 'true'
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(inputs.all-platforms && '["linux-amd64", "linux-arm64", "macos-arm64"]' || '["linux-amd64"]') }}
-    # Linux amd64 uses SPARKLES_RUNNER_LARGE for same-repository events.
-    runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    if: needs.changes.outputs.tests == 'true' || needs.changes.outputs.doctests == 'true' || needs.changes.outputs.clippy == 'true'
+    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    env:
+      TESTS: ${{ needs.changes.outputs.tests }}
+      DOCTESTS: ${{ needs.changes.outputs.doctests }}
+      CLIPPY: ${{ needs.changes.outputs.clippy }}
+      CARGO_PROFILE_DEV_LTO: "off"
+      MBX_GC_MAX_SIZE: 6GiB
+      MISE_DISABLE_TOOLS: mr-boxington
+      JENA_VERSION: "6.2.0"
     steps:
       - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with: { cache: false, rustflags: "" }
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          cache-bin: false
-          env-vars: &rust-cache-env CARGO CC CFLAGS CXX CMAKE RUST MBX
-          shared-key: clippy-${{ matrix.platform }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The server's build script writes ui/build/index.html when it is missing, and the
-      # write is newer than the build, so every later Cargo command in the job would build
-      # the server and relink its tests again. The same placeholder, written first, avoids
-      # that.
-      - name: UI placeholder
-        run: &ui-placeholder |
-          if [ ! -e ui/build/index.html ]; then
-            mkdir -p ui/build
-            printf '%s' '<!doctype html><title>Sparkles</title><p>The UI has not been built. Run <code>pnpm -C ui install &amp;&amp; pnpm -C ui build</code> and rebuild the server.</p>' > ui/build/index.html
-          fi
-      # mbx's object store keeps the workspace crates' outputs by the hash of their inputs,
-      # so a crate whose sources and dependencies did not change is not compiled again,
-      # while Cargo's fingerprints in the restored target cover only the dependencies.
-      # Main runs save the store under the commit, and other runs restore the latest.
-      - uses: actions/cache/restore@v4
-        id: mbx-store
-        with:
-          path: &mbx-store |
-            ${{ runner.os == 'macOS' && '~/Library/Caches/mbx' || '~/.cache/mbx' }}
-            !${{ runner.os == 'macOS' && '~/Library/Caches/mbx' || '~/.cache/mbx' }}/targets
-          key: mbx-store-clippy-${{ matrix.platform }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-clippy-${{ matrix.platform }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
-      # local mode: no remote cache, and no link cache, which would add every test binary
-      # to the saved store
-      - uses: jdx/mr-boxington-action@v1.10.2
-        with:
-          backend: local
-          version: 2.5.1
-          cache-links: false
-          empty-volume-fallback: false
-      - name: Disk space before Clippy
-        run: df -h "$GITHUB_WORKSPACE"
-      - name: Workspace
-        run: mbx clippy --locked --workspace --all-targets -- -D warnings
-      - name: Formatter for wasm32 (mise run fmt:wasm)
-        if: ${{ !cancelled() && matrix.platform == 'linux-amd64' }}
-        run: mbx clippy --locked -p sparkles-fmt-wasm --target wasm32-unknown-unknown -- -D warnings
-      # node and the wasm-bindgen test runner at the versions mise.toml pins
-      - uses: jdx/mise-action@v5
-        if: ${{ !cancelled() && matrix.platform == 'linux-amd64' }}
-        with:
-          install_args: node github:wasm-bindgen/wasm-bindgen@0.2.130
-      - name: Formatter entry points in node (mise run fmt:wasm)
-        if: ${{ !cancelled() && matrix.platform == 'linux-amd64' }}
-        env:
-          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-        run: >-
-          mise exec node github:wasm-bindgen/wasm-bindgen@0.2.130 --
-          mbx test --locked -p sparkles-fmt-wasm --target wasm32-unknown-unknown --test wasm_runtime
-      - name: Bindings (mise run py:lint jvm:lint node:lint)
-        if: ${{ !cancelled() && matrix.platform == 'linux-amd64' }}
-        run: |
-          for crate in sparkles-py sparkles-ffi sparkles-node; do
-            for features in "" --no-default-features; do
-              echo "::group::$crate $features"
-              mbx clippy --locked --manifest-path "crates/$crate/Cargo.toml" --target-dir target --all-targets $features -- -D warnings
-              echo "::endgroup::"
-            done
-          done
-      - name: Collect the mbx store to its size limit
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-        run: |
-          mbx gc
-          du -sh "$(dirname "$(mbx cache dir)")"
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v4
-        with:
-          path: *mbx-store
-          key: ${{ steps.mbx-store.outputs.cache-primary-key }}
-      - name: Disk space after Clippy
-        if: ${{ always() }}
-        run: df -h "$GITHUB_WORKSPACE"
-
-  # The three builds run their tests directly on large runners. On standard
-  # runners each build instead feeds its own set of archive consumers.
-  build-rest:
-    name: Build tests (rest)
-    outputs:
-      server: ${{ steps.server.outputs.artifact-id }}
-    # Its workspace crates' outputs and incremental state take 5.1 GiB. A smaller limit
-    # drops most of the state, and the next run compiles those crates from nothing.
-    env: { PART: rest, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
-    needs: changes
-    if: needs.changes.outputs.rest == 'true'
-    timeout-minutes: ${{ needs.changes.outputs.direct == 'true' && 90 || 60 }}
-    # SPARKLES_RUNNER_LARGE for same-repository events, GitHub's runner otherwise
-    runs-on: &runner-large ${{ needs.changes.outputs.direct == 'true' && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
-    steps: &build-steps
-      - uses: actions/checkout@v5
-      # When the runner has less than 60 GiB free, unused preinstalled toolchains are removed
-      # in the background during the setup steps.
       - name: Free disk space
         run: &free-disk scripts/ci-free-disk.sh start 60
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with: { cache: false, rustflags: "" }
-      # A compile can exceed the physical memory of a 16 GB runner, so a job adds swap,
-      # 16 GiB unless it sets SWAP_GIB, as scripts/ci-swap.sh describes. It is a file in the
-      # root file system, or zram where the root is on device mapper, since swap writes to
-      # a file on a device-mapper snapshot can hang the VM. The test build sets 2. Splitting
-      # the server across `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`,
-      # `sparkles-http`, `sparkles-mcp`, `sparkles-assist` and `sparkles-server` broke up the monolithic
-      # compile, though ordinary upstream libraries still compile alongside the libraries'
-      # `cfg(test)` harnesses, so `sparkles-runtime`, `sparkles-http`, `sparkles-mcp` and `sparkles-assist`
-      # compiles can overlap.
-      # A large swap lets overlapping compiles thrash for the whole job limit instead of
-      # ending sooner with an out-of-memory kill and its log, while the archive step's RSS
-      # sampler (`scripts/ci-memory.sh`) records peak memory across the split graph. The
-      # step prints the memory and swap it ends with, so a run records the total the runner
-      # had.
-      - name: Add swap
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          SWAP_GIB: "2"
+      - name: Add swap on small runners
+        env: { SWAP_GIB: "2" }
         run: &add-swap scripts/ci-swap.sh add
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
-          env-vars: *rust-cache-env
-          shared-key: tests-${{ env.PART }}
+          env-vars: &rust-cache-env CARGO CC CFLAGS CXX CMAKE RUST MBX
+          shared-key: tests-linux-amd64
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: UI placeholder
-        run: *ui-placeholder
-      # Boxington 2 stores a workspace crate's incremental state with its output, so a crate
-      # that changed compiles from the state the last main run saved. Test harnesses are not
-      # stored, so they carry none. The runner's unpacked copy of the state stays out of the
-      # cache. The first path ends in `*` because the action archives a directory it matches
-      # whole, whatever the later lines exclude. rustc 1.99 keeps no such state
-      # for an optimized crate unless its link-time optimization is off, which is what
-      # CARGO_PROFILE_DEV_LTO sets. It turns off only the default thin LTO inside a crate.
       - uses: actions/cache/restore@v4
         id: mbx-store
         with:
@@ -377,356 +214,108 @@ jobs:
             ~/.cache/mbx/*
             !~/.cache/mbx/targets
             !~/.cache/mbx/incremental
-          key: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
-      # local mode: no remote cache, and no link cache, which would add every test binary
-      # to the saved store. The action saves no cache of its own on a runner whose store is
-      # an empty volume.
+          key: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
           version: 2.5.1
           cache-links: false
           empty-volume-fallback: false
+      # Writing the placeholder before compilation keeps the server build script fresh.
+      - name: UI placeholder
+        run: &ui-placeholder |
+          if [ ! -e ui/build/index.html ]; then
+            mkdir -p ui/build
+            printf '%s' '<!doctype html><title>Sparkles</title><p>The UI has not been built. Run <code>pnpm -C ui install &amp;&amp; pnpm -C ui build</code> and rebuild the server.</p>' > ui/build/index.html
+          fi
+      - name: Disk space before compilation
+        id: ready
+        run: &free-disk-wait scripts/ci-free-disk.sh wait
       - uses: taiki-e/install-action@v2
+        if: env.TESTS == 'true'
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
-      # The core and owl test binaries share most of their code, which zstd finds with a long window.
-      # nextest 0.9.146 cannot write one, so it writes its fastest level and a second pass
-      # recompresses at level 1 with a 128 MB window (--long=27, the largest nextest reads).
-      # The server's build script writes a placeholder ui/build, which debug builds read from
-      # disk at run time, so the shards get it next to the archive. The Jena clients job gets
-      # the server binary alone.
-      - name: Disk space before test archive
-        run: &free-disk-wait scripts/ci-free-disk.sh wait
-      # One managed-target lease (scripts/cargo-sparkles-task) covers every command of the
-      # script. Without it Boxington collects the target after the first command, and the
-      # next rebuilds the workspace. A sampler prints memory, swap, load and the largest
-      # compilers every 30 seconds, and the commands stop eight minutes before the job limit so a stall fails
-      # inside the step, lists its processes and preserves its log within the job
-      # limit.
       - name: Fetch the conformance suites
-        if: needs.changes.outputs.direct == 'true'
+        if: ${{ !cancelled() && env.TESTS == 'true' }}
         run: scripts/fetch-test-suites.sh "$RUNNER_TEMP/test-suites" >> "$GITHUB_ENV"
-      - name: Build and run or archive tests
+      - uses: jdx/mise-action@v5
+        if: ${{ !cancelled() && env.CLIPPY == 'true' }}
+        with:
+          install_args: node github:wasm-bindgen/wasm-bindgen@0.2.130
+      - name: Install SoftHSM
+        if: ${{ !cancelled() && env.TESTS == 'true' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y softhsm2 opensc openssl
+          lib=$(find /usr/lib -name libsofthsm2.so -print -quit)
+          test -r "$lib"
+          echo "SOFTHSM_LIB=$lib" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v5
+        if: ${{ !cancelled() && env.TESTS == 'true' }}
+        with: { distribution: temurin, java-version: "21" }
+      - uses: actions/cache@v4
+        id: jena
+        if: ${{ !cancelled() && env.TESTS == 'true' }}
+        with:
+          path: ${{ runner.temp }}/apache-jena-${{ env.JENA_VERSION }}
+          key: apache-jena-${{ env.JENA_VERSION }}
+      - name: Download Apache Jena
+        if: ${{ !cancelled() && env.TESTS == 'true' && steps.jena.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: curl -fsSL "https://archive.apache.org/dist/jena/binaries/apache-jena-$JENA_VERSION.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+      - name: Run workspace tests, doctests, Clippy, PKCS#11 and Jena clients
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
-          DIRECT: ${{ needs.changes.outputs.direct }}
+          JENA_HOME: ${{ runner.temp }}/apache-jena-${{ env.JENA_VERSION }}
         run: |
           scripts/ci-memory.sh 30 &
           sampler=$!
           trap 'kill "$sampler" 2> /dev/null || true' EXIT
-          out=$RUNNER_TEMP/$PART
-          limit=52m
-          if [ "$DIRECT" = true ]; then limit=82m; fi
-          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m "$limit" \
-            mbx sparkles-task -- scripts/ci-test-archive.sh "$PART" "$out" || {
-            # The processes left at a failure or at the limit, for a stall that is not memory
+          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m 160m \
+            mbx sparkles-task -- scripts/ci-rust.sh || {
             status=$?
-            echo "the test commands ended with status $status at $(date -u +%H:%M:%S)"
             ps -eo pid,ppid,stat,etime,rss,args --sort=-rss | head -n 40 | cut -c1-200
+            free -h
             exit "$status"
           }
-          if [ "$DIRECT" = true ]; then exit 0; fi
-          if [ "$PART" != rest ]; then
-            zstd -q -d -c "$out/raw.tar.zst" | zstd -q -1 -T0 --long=27 -o "$out/tests/tests.tar.zst"
-            rm "$out/raw.tar.zst"
-          fi
-          for dir in "$out/tests" "$out"/rest-* "$out/timing"; do
-            [ -d "$dir" ] || continue
-            tar -cf "$dir/ui-build.tar" ui/build
-            echo "$GITHUB_WORKSPACE" > "$dir/build-workspace"
-          done
-          ls -l "$out"/*
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && needs.changes.outputs.direct == 'true' }}
+        if: ${{ !cancelled() && env.TESTS == 'true' }}
         with:
-          name: junit-${{ env.PART }}-direct
-          path: ${{ runner.temp }}/${{ env.PART }}/reports/*.xml
+          name: junit-linux-amd64
+          path: ${{ runner.temp }}/reports/*.xml
           retention-days: 7
-          if-no-files-found: ignore
-      - name: Collect the mbx store to its size limit
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-        run: |
-          mbx gc
-          du -sh "$(dirname "$(mbx cache dir)")"
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v4
-        with:
-          path: *test-store
-          key: ${{ steps.mbx-store.outputs.cache-primary-key }}
-      - name: Disk space after test archive
-        if: ${{ always() }}
-        run: &free-disk-report scripts/ci-free-disk.sh report
-      # A persistent runner keeps the machine, so the job removes its own swap.
-      - name: Remove swap
-        if: ${{ always() && env.CI_SWAP != '' }}
-        run: &remove-swap scripts/ci-swap.sh remove
-      # The archives are zstd already.
-      - uses: actions/upload-artifact@v4
-        if: needs.changes.outputs.direct == 'false' && env.PART != 'rest'
-        with:
-          name: nextest-archive-${{ env.PART }}
-          path: ${{ runner.temp }}/${{ env.PART }}/tests
-          retention-days: 1
-          compression-level: 0
-      - uses: actions/upload-artifact@v4
-        if: needs.changes.outputs.direct == 'false' && env.PART == 'rest'
-        with:
-          name: nextest-archive-rest-1
-          path: ${{ runner.temp }}/rest/rest-1
-          retention-days: 1
-          compression-level: 0
-      - uses: actions/upload-artifact@v4
-        if: needs.changes.outputs.direct == 'false' && env.PART == 'rest'
-        with:
-          name: nextest-archive-rest-2
-          path: ${{ runner.temp }}/rest/rest-2
-          retention-days: 1
-          compression-level: 0
-      - uses: actions/upload-artifact@v4
-        if: needs.changes.outputs.direct == 'false' && env.PART == 'rest'
-        with:
-          name: nextest-archive-rest-3
-          path: ${{ runner.temp }}/rest/rest-3
-          retention-days: 1
-          compression-level: 0
-      - uses: actions/upload-artifact@v4
-        if: needs.changes.outputs.direct == 'false' && env.PART == 'rest'
-        with:
-          name: nextest-archive-timing
-          path: ${{ runner.temp }}/rest/timing
-          retention-days: 1
-          compression-level: 0
-      - uses: actions/upload-artifact@v4
-        id: server
-        if: ${{ !cancelled() && env.PART == 'rest' }}
-        with:
-          name: server-debug
-          path: ${{ runner.temp }}/rest/server
-          retention-days: 1
-          compression-level: 0
-      - name: Disk and memory on build failure
-        if: failure()
-        run: |
-          df -h
-          free -h
-
-  build-core:
-    name: Build tests (core)
-    env: { PART: core, CARGO_PROFILE_DEV_LTO: "off" }
-    needs: changes
-    if: needs.changes.outputs.core == 'true'
-    timeout-minutes: ${{ needs.changes.outputs.direct == 'true' && 90 || 60 }}
-    runs-on: *runner-large
-    steps: *build-steps
-
-  build-owl:
-    name: Build tests (owl)
-    env: { PART: owl, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 1GiB }
-    needs: changes
-    if: needs.changes.outputs.owl == 'true'
-    timeout-minutes: ${{ needs.changes.outputs.direct == 'true' && 90 || 60 }}
-    runs-on: *runner-large
-    steps: *build-steps
-
-  # nextest does not run doctests. They build the workspace's libraries again, from the
-  # test build's dependency cache, in parallel with the test build.
-  doctests:
-    name: Doctests
-    needs: changes
-    if: needs.changes.outputs.doctests == 'true'
-    timeout-minutes: 45
-    runs-on: ${{ needs.changes.outputs.direct == 'true' && vars.SPARKLES_RUNNER_LARGE || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
-    # the build of the `rest` part, whose caches this job restores
-    env: { CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
-    steps:
-      - uses: actions/checkout@v5
-      # The same removal as in the test build, when the runner has less than 60 GiB free
-      - name: Free disk space
-        run: *free-disk
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with: { cache: false, rustflags: "" }
-      - name: Add swap
-        if: runner.os == 'Linux'
-        shell: bash
-        run: *add-swap
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          cache-bin: false
-          env-vars: *rust-cache-env
-          shared-key: tests-rest
-          save-if: false
-      - uses: actions/cache/restore@v4
-        id: mbx-store
-        with:
-          path: *test-store
-          key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
-      # local mode: no remote cache, and no link cache, which would add every test binary
-      # to the saved store. The action saves no cache of its own on a runner whose store is
-      # an empty volume.
-      - uses: jdx/mr-boxington-action@v1.10.2
-        with:
-          backend: local
-          version: 2.5.1
-          cache-links: false
-          empty-volume-fallback: false
-      - name: Disk space before doctests
-        run: *free-disk-wait
-      - name: Doctests
-        run: mbx test --locked --workspace --doc
-      - name: Disk space after doctests
-        if: ${{ always() }}
-        run: *free-disk-report
-      - name: Remove swap
-        if: ${{ always() && env.CI_SWAP != '' }}
-        run: *remove-swap
-
-  # Each shard runs a part of the tests from an archive. The settings come from
-  # .config/nextest.toml: every failure reported at the end, the slowest tests started
-  # first, and a test that runs past ten minutes stopped. The suite includes
-  # openapi::tests::checked_in_copy_is_current, which fails when docs/openapi.json is out
-  # of date.
-  #
-  # Only core and owl split a shared archive by count. The tests of the `timing` group need the
-  # machine to themselves, and one of them runs for about two minutes on a runner, which
-  # would stall the shard it fell into, so they run in the timing job.
-  test-rest:
-    name: Test (rest ${{ matrix.shard }})
-    needs: [changes, build-rest]
-    if: needs.changes.outputs.direct == 'false'
-    env: { PART: rest }
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    runs-on: *runner
-    steps: &test-steps
-      - uses: actions/checkout@v5
-      # The same removal as in the test build, when the runner has less than 60 GiB free
-      - name: Free disk space
-        run: *free-disk
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: nextest-archive-${{ env.PART == 'rest' && format('rest-{0}', matrix.shard) || env.PART }}
-          path: ${{ runner.temp }}
-      # shallow sparse checkouts of Apache Jena's and Oxigraph's test directories, about
-      # 35 MB, which take a few seconds
-      - name: Fetch the conformance suites
-        run: scripts/fetch-test-suites.sh "$RUNNER_TEMP/test-suites" >> "$GITHUB_ENV"
-      # cargo-nextest is called directly: the archive needs no Cargo, and calling cargo
-      # would make rustup install the pinned toolchain first. The archive is extracted
-      # into the checkout, where the build job's target directory was, because tests find
-      # the server binary, the UI and their fixtures by paths fixed at compile time. When
-      # the build ran on a runner with another checkout path, as when only one of the
-      # runner variables is set, a link from that path leads to this checkout.
-      - name: Wait for the free disk space
-        run: *free-disk-wait
-      - name: mbx nextest
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          # The link assumes one job at a time on the machine, as on ephemeral runners.
-          build_workspace=$(cat "$RUNNER_TEMP/build-workspace")
-          if [ "$build_workspace" != "$GITHUB_WORKSPACE" ]; then
-            if [ -e "$build_workspace" ] && [ ! -L "$build_workspace" ]; then
-              echo "the build's checkout path $build_workspace exists on this runner" >&2
-              exit 1
-            fi
-            sudo mkdir -p "$(dirname "$build_workspace")"
-            sudo ln -sfn "$GITHUB_WORKSPACE" "$build_workspace"
-            echo "CI_WORKSPACE_LINK=$build_workspace" >> "$GITHUB_ENV"
-          fi
-          tar -xf "$RUNNER_TEMP/ui-build.tar"
-          if [ "$PART" = timing ]; then
-            select=(-E 'group(=timing)')
-          elif [ "$PART" = rest ]; then
-            select=(-E 'not group(=timing)')
-          else
-            select=(--partition "slice:$SHARD")
-          fi
-          cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst" \
-            --workspace-remap . --extract-to . --profile ci "${select[@]}"
+          if-no-files-found: warn
       - name: Summarize tests that passed on retry
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.TESTS == 'true' }}
         run: |
-          report=target/nextest/ci/junit.xml
-          if [ -f "$report" ]; then
+          for report in "$RUNNER_TEMP"/reports/*.xml; do
+            [ -f "$report" ] || continue
             python3 scripts/nextest-slow.py "$report" "$RUNNER_TEMP/slow-tests.txt"
             if [ -s "$RUNNER_TEMP/flaky-tests.txt" ]; then
               {
-                echo '### Tests that passed on retry'
+                echo "### Tests that passed on retry in $(basename "$report")"
                 echo
                 sed 's/^/    /' "$RUNNER_TEMP/flaky-tests.txt"
               } >> "$GITHUB_STEP_SUMMARY"
             fi
-          fi
-      - name: Disk space after the tests
-        if: ${{ always() }}
-        run: *free-disk-report
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+          done
+      - name: Collect the mbx store to its size limit
+        if: github.ref == 'refs/heads/main'
+        run: mbx gc
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.mbx-store.outputs.cache-hit != 'true'
         with:
-          name: junit-${{ env.PART }}-${{ strategy.job-index }}
-          path: target/nextest/ci/junit.xml
-          retention-days: 7
-          if-no-files-found: ignore
-      - name: Remove the checkout link
-        if: ${{ always() && env.CI_WORKSPACE_LINK != '' }}
-        run: sudo rm -f "$CI_WORKSPACE_LINK" || true
+          path: *test-store
+          key: ${{ steps.mbx-store.outputs.cache-primary-key }}
+      - name: Disk space after compilation
+        if: ${{ always() }}
+        run: &free-disk-report scripts/ci-free-disk.sh report
+      - name: Remove swap
+        if: ${{ always() && env.CI_SWAP != '' }}
+        run: scripts/ci-swap.sh remove
 
-  test-core:
-    name: Test (core ${{ matrix.shard }})
-    needs: [changes, build-core]
-    if: needs.changes.outputs.direct == 'false'
-    env: { PART: core }
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/3", "2/3", "3/3"]
-    runs-on: *runner
-    steps: *test-steps
-
-  test-owl:
-    name: Test (owl ${{ matrix.shard }})
-    needs: [changes, build-owl]
-    if: needs.changes.outputs.direct == 'false'
-    env: { PART: owl }
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/2", "2/2"]
-    runs-on: *runner
-    steps: *test-steps
-
-  test-timing:
-    name: Test (timing)
-    needs: [changes, build-rest]
-    if: needs.changes.outputs.direct == 'false'
-    env: { PART: timing }
-    timeout-minutes: 30
-    strategy:
-      matrix:
-        shard: [timing]
-    runs-on: *runner
-    steps: *test-steps
-
-  # The split server crates' unit and integration tests (`sparkles-openapi`, `sparkles-lsp`,
-  # `sparkles-runtime`, `sparkles-http`, `sparkles-server`, and `sparkles-mcp` + `sparkles-assist` when MCP
-  # features are active)
-  # with default features off and one feature set on (scripts/test-features.sh,
-  # mise run test:features). The archive above builds the default features only, so a test
-  # that assumes a feature's routes, or their absence, would pass there and fail here. Each
-  # set recompiles the selected server-layer crates under its own feature combination, so
-  # the sets are separate manual compatibility jobs that restore the test build's cache.
-  # Ordinary pushes and pull requests validate the default server. A new set goes in the
-  # script's default list and in this matrix.
+  # Opt-in compatibility checks build the server with one feature set at a time.
   features:
     name: Features (${{ matrix.set }})
     needs: changes
@@ -755,7 +344,7 @@ jobs:
         with:
           cache-bin: false
           env-vars: *rust-cache-env
-          shared-key: tests-rest
+          shared-key: tests-linux-amd64
           save-if: false
       - name: UI placeholder
         run: *ui-placeholder
@@ -763,8 +352,8 @@ jobs:
         id: mbx-store
         with:
           path: *test-store
-          key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
+          key: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
       # to the saved store. The action saves no cache of its own on a runner whose store is
       # an empty volume.
@@ -788,76 +377,6 @@ jobs:
       - name: Disk space after feature tests
         if: ${{ always() }}
         run: *free-disk-report
-
-  pkcs11:
-    name: PKCS#11 mutual TLS
-    needs: build-rest
-    if: ${{ !cancelled() && needs.build-rest.outputs.server != '' }}
-    timeout-minutes: 15
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: server-debug
-          path: ${{ runner.temp }}
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with: { cache: false, rustflags: "" }
-      - uses: jdx/mr-boxington-action@v1.10.2
-        with:
-          backend: local
-          version: 2.5.1
-          cache-links: false
-          empty-volume-fallback: false
-      - name: Run the software token and CLI handshakes
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y softhsm2 opensc openssl
-          tar -xf "$RUNNER_TEMP/sparkles.tar.zst" -C "$RUNNER_TEMP" --zstd target/debug/sparkles
-          export SPARKLES_BIN="$RUNNER_TEMP/target/debug/sparkles"
-          SPARKLES_TEST_SOFTHSM=$(find /usr/lib -name libsofthsm2.so -print -quit)
-          export SPARKLES_TEST_SOFTHSM
-          test -r "$SPARKLES_TEST_SOFTHSM"
-          mbx test --locked -p sparkles-tls --all-features --test pkcs11 -- --nocapture | tee "$RUNNER_TEMP/pkcs11.log"
-          # A filtered, ignored or empty test binary must fail the job too.
-          grep -F 'verified SoftHSM CLI handshake and identity conflict' "$RUNNER_TEMP/pkcs11.log"
-
-  # Apache Jena's own HTTP clients (RDFConnectionRemote, RDFConnectionFuseki, GSP, DSP,
-  # QueryExecHTTP, UpdateExecHTTP) and Fuseki admin calls against the debug server binary
-  # that the build job uploads (mise run test:jena-clients). The job is short, so it stays
-  # on GitHub's runner.
-  jena-clients:
-    name: Jena clients
-    needs: build-rest
-    if: ${{ !cancelled() && needs.build-rest.outputs.server != '' }}
-    timeout-minutes: 15
-    runs-on: ubuntu-24.04
-    env:
-      JENA_VERSION: "6.2.0"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: server-debug
-          path: ${{ runner.temp }}
-      - uses: actions/setup-java@v5
-        with: { distribution: temurin, java-version: "21" }
-      - uses: actions/cache@v4
-        id: jena
-        with:
-          path: ${{ runner.temp }}/apache-jena-${{ env.JENA_VERSION }}
-          key: apache-jena-${{ env.JENA_VERSION }}
-      - name: Download Apache Jena
-        if: steps.jena.outputs.cache-hit != 'true'
-        run: curl -fsSL "https://archive.apache.org/dist/jena/binaries/apache-jena-$JENA_VERSION.tar.gz" | tar -xz -C "$RUNNER_TEMP"
-      - name: Run Jena's clients against the server
-        run: |
-          tar -xf "$RUNNER_TEMP/sparkles.tar.zst" -C "$RUNNER_TEMP" --zstd target/debug/sparkles
-          SPARKLES_BIN="$RUNNER_TEMP/target/debug/sparkles" \
-          JENA_HOME="$RUNNER_TEMP/apache-jena-$JENA_VERSION" \
-          JAVA="$(command -v java)" \
-            scripts/test-jena-clients.sh
 
   # Linux arm64 and macOS on Apple silicon, for a manual run with all-platforms checked:
   # one job per platform that builds and runs the tests, with the conformance suites.
@@ -900,7 +419,10 @@ jobs:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - name: Fetch the conformance suites
         run: scripts/fetch-test-suites.sh "$RUNNER_TEMP/test-suites" >> "$GITHUB_ENV"
+      - name: Workspace Clippy
+        run: mbx clippy --locked --workspace --all-targets -- -D warnings
       - name: mbx nextest
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           # Encrypted library tests opt in within this shell, lowering both limits.
@@ -920,7 +442,7 @@ jobs:
   # run was skipped, failed or was cancelled.
   result:
     name: CI result
-    needs: [changes, checks, clippy, build-core, build-owl, build-rest, doctests, test-core, test-owl, test-rest, test-timing, pkcs11, jena-clients]
+    needs: [changes, checks, rust]
     if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -943,8 +465,8 @@ jobs:
   # this job keeps the newest entry of each family and deletes the others.
   prune-caches:
     name: Prune superseded caches
-    needs: [clippy, build-core, build-owl, build-rest, other-platforms]
-    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.clippy.result != 'skipped' || needs.build-rest.result != 'skipped' || needs.other-platforms.result != 'skipped') }}
+    needs: [rust, other-platforms]
+    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.rust.result != 'skipped' || needs.other-platforms.result != 'skipped') }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     permissions:
@@ -959,4 +481,4 @@ jobs:
       - name: Delete superseded cache entries
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/gha-cache-prune.py mbx-store-clippy- v0-rust-clippy- mbx-store-tests- v0-rust-tests-
+        run: python3 scripts/gha-cache-prune.py mbx-store-tests- v0-rust-tests-

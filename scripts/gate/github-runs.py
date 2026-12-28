@@ -2,7 +2,7 @@
 """Report the latest finished GitHub Actions run of each workflow on main.
 
 The batch gate runs on the gate hosts and runs none of the GitHub workflows, such as the
-server artifact link, the wheel tests or the CI test shards. scripts/gate/gate.sh and
+server artifact link, the wheel tests or the CI workspace tests. scripts/gate/gate.sh and
 scripts/gate/nightly.sh call this before they start, so that a workflow that failed on
 the last push is seen before the next batch goes out.
 

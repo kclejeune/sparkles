@@ -30,9 +30,8 @@ path = "junit.xml"
 
 # Tests whose outcome depends on how long a run takes, such as whether planning stops
 # soon after its timeout. They run one at a time and alone, with no other test on the
-# machine, since other work stretches the time a stop takes. CI runs them in a job of
-# their own. scripts/ci-rest-shards.py discovers this group's binaries in rest
-# and the runners apply complementary group filters.
+# machine, since other work stretches the time a stop takes. CI runs this group separately
+# after the ordinary tests finish.
 [test-groups.timing]
 max-threads = 1
 
