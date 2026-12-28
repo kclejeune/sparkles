@@ -210,10 +210,7 @@
   function fileSignatures(files: readonly FileParityItem[]): string[] {
     return files
       .map((f) => {
-        const syntax =
-          f.rdfFormat !== undefined
-            ? normalizeRdfFormat(f.rdfFormat)
-            : normalizeRdfFormat(undefined, f.url);
+        const syntax = normalizeRdfFormat(f.rdfFormat, f.url);
         return JSON.stringify([
           f.source?.resource ?? '',
           f.source?.version ?? '',
@@ -570,41 +567,44 @@
       }
 
       if (plan.mode === 'fetch') {
-        if (plan.registrationStep === 'reuse-version') {
-          let liveResource: Resource;
-          try {
-            ({ resource: liveResource } = await readResource(plan.resourceId, {
-              beforeSend: execAccess.beforeSend,
-            }));
-          } catch (e) {
-            if (!viewAccess.stands()) return;
-            if (e instanceof api.ApiError && e.status === 404) {
+        const reviewedFiles = plan.files;
+        const resourceId = plan.resourceId;
+        const versionId = plan.version;
+        const task = await startSourceTask(
+          [resourceId],
+          'fetch',
+          async (send) => {
+            let liveResource: Resource;
+            try {
+              ({ resource: liveResource } = await readResource(resourceId, {
+                beforeSend: send,
+              }));
+            } catch (e) {
+              if (e instanceof api.ApiError && e.status === 404) {
+                send();
+                void sourceCatalog.changed();
+                throw new PreviewDriftError(
+                  'The registered resource no longer exists on the server, so nothing was fetched.',
+                );
+              }
+              throw e;
+            }
+            send();
+            const liveVer = findVersion(liveResource, versionId);
+            if (
+              !liveVer ||
+              liveVer.retired ||
+              !allowsVersion(liveResource, liveVer, 'fetch') ||
+              !distributionsPinned(liveVer.distributions ?? []) ||
+              !filesMatch(reviewedFiles, registeredFilesFor(liveResource.id, liveVer, 'fetch', ''))
+            ) {
               void sourceCatalog.changed();
               throw new PreviewDriftError(
-                'The registered resource no longer exists on the server, so nothing was fetched.',
+                'The registered version changed on the server and no longer matches the reviewed preview, so nothing was fetched.',
               );
             }
-            throw e;
-          }
-          if (!viewAccess.stands()) return;
-          const liveVer = findVersion(liveResource, plan.version);
-          if (
-            !liveVer ||
-            liveVer.retired ||
-            !allowsVersion(liveResource, liveVer, 'fetch') ||
-            !distributionsPinned(liveVer.distributions ?? []) ||
-            !filesMatch(plan.files, registeredFilesFor(liveResource.id, liveVer, 'fetch', ''))
-          ) {
-            void sourceCatalog.changed();
-            throw new PreviewDriftError(
-              'The registered version changed on the server and no longer matches the reviewed preview, so nothing was fetched.',
-            );
-          }
-        }
-        const task = await startSourceTask(
-          [plan.resourceId],
-          'fetch',
-          (send) => fetchVersion(plan.resourceId, plan.version, send),
+            return fetchVersion(resourceId, versionId, send);
+          },
           undefined,
           execAccess.beforeSend,
         );
@@ -616,6 +616,7 @@
       }
 
       const ds = plan.dataset;
+      let loadIfMatch = plan.ifMatch;
       if (plan.createDataset) {
         const made = await api.createDataset(
           ds,
@@ -650,6 +651,53 @@
             `Your access or catalog state for ${plan.resourceId} changed, so nothing was loaded.`,
           );
         }
+        if (
+          typeof made.id === 'string' &&
+          made.id.length > 0 &&
+          typeof made.head === 'number' &&
+          Number.isSafeInteger(made.head) &&
+          made.head >= 0
+        ) {
+          loadIfMatch = revisionTag({
+            datasetId: made.id,
+            branchId: made.id,
+            commit: made.head,
+          });
+        } else {
+          const branches = await api.branches(
+            ds,
+            undefined,
+            undefined,
+            execAccess.beforeSend,
+            sourceUnauthorized(),
+          );
+          if (!viewAccess.stands()) return;
+          if (targetDatasetId !== undefined && targetDatasetId !== branches.datasetId) {
+            throw new PreviewDriftError(
+              `The identity of the newly created dataset ${ds} changed before loading, so nothing was loaded.`,
+            );
+          }
+          if (targetDatasetId === undefined && branches.datasetId) {
+            targetDatasetId = branches.datasetId;
+          }
+          const main = branches.branches.find((b) => b.name === 'main');
+          if (!main) {
+            throw new PreviewDriftError(
+              `Could not determine the initial revision of newly created dataset ${ds}, so nothing was loaded.`,
+            );
+          }
+          loadIfMatch = revisionTag({
+            datasetId: branches.datasetId,
+            branchId: main.id,
+            commit: main.head,
+          });
+        }
+      }
+
+      if (!loadIfMatch) {
+        throw new PreviewDriftError(
+          'The reviewed dataset revision could not be verified, so nothing was loaded.',
+        );
       }
 
       const recipe =
@@ -662,28 +710,34 @@
             files: '',
           },
         ]);
-      const livePlan = await planLoad(recipe, execAccess.beforeSend);
-      if (!viewAccess.stands()) return;
-      if (!datasetStillValid()) {
-        throw new PreviewDriftError(
-          'The target dataset changed while planning the load, so nothing was loaded.',
-        );
-      }
-      if (!plan.createDataset && !plan.ifMatch) {
-        throw new PreviewDriftError(
-          'The reviewed dataset revision could not be verified, so nothing was loaded.',
-        );
-      }
-      if (!filesMatch(plan.files, livePlan.files)) {
-        throw new PreviewDriftError(
-          'The resolved files no longer match the reviewed preview, so nothing was loaded.',
-        );
-      }
-
+      const reviewedFiles = plan.files;
+      const pinnedIfMatch = loadIfMatch;
       const task = await startSourceTask(
         [plan.resourceId],
         'load',
-        (send) => loadRecipe(ds, recipe, plan.ifMatch, send),
+        async (send) => {
+          let livePlan: SourceLoadPlan;
+          try {
+            livePlan = await planLoad(recipe, send);
+          } catch (e) {
+            if (e instanceof api.ApiError && e.status === 404) {
+              send();
+              void sourceCatalog.changed();
+              throw new PreviewDriftError(
+                'The registered resource or version no longer exists on the server, so nothing was loaded.',
+              );
+            }
+            throw e;
+          }
+          send();
+          if (!filesMatch(reviewedFiles, livePlan.files)) {
+            void sourceCatalog.changed();
+            throw new PreviewDriftError(
+              'The resolved files no longer match the reviewed preview, so nothing was loaded.',
+            );
+          }
+          return loadRecipe(ds, recipe, pinnedIfMatch, send);
+        },
         sourceTarget(ds, 'load', targetStay, targetDatasetId),
         execAccess.beforeSend,
       );

@@ -376,6 +376,12 @@ describe('external registries and catalog search helpers', () => {
     expect(distributionFormatLabel({ url: 'https://example.org/data.nt.zst' })).toBe(
       'N-Triples (.zst)',
     );
+    expect(distributionFormatLabel({ url: 'https://example.org/data.ttl.br' })).toBe(
+      'Turtle (.br)',
+    );
+    expect(distributionFormatLabel({ url: 'https://example.org/data.ttl.lz4' })).toBe(
+      'Turtle (.lz4)',
+    );
     expect(distributionFormatLabel({ url: 'https://example.org/noext' })).toBe('Unknown format');
     expect(normalizeRdfFormat('Application/RDF+XML; charset=utf-8')).toBe('application/rdf+xml');
     expect(normalizeRdfFormat('text/rdf+n3')).toBe('text/turtle');
@@ -383,6 +389,23 @@ describe('external registries and catalog search helpers', () => {
       'application/rdf+xml',
     );
     expect(normalizeRdfFormat(undefined, 'https://example.org/data.ttl.zst')).toBe('text/turtle');
+    expect(normalizeRdfFormat(undefined, 'https://example.org/data.ttl.br')).toBe('text/turtle');
+    expect(normalizeRdfFormat(undefined, 'https://example.org/data.ttl.lz4')).toBe('text/turtle');
+    expect(normalizeRdfFormat('application/octet-stream', 'https://example.org/data.ttl.br')).toBe(
+      'text/turtle',
+    );
+    expect(
+      normalizeRdfFormat(
+        'application/octet-stream; charset=binary',
+        'https://example.org/data.ttl.lz4',
+      ),
+    ).toBe('text/turtle');
+    expect(
+      normalizeRdfFormat('application/octet-stream', 'https://example.org/data.OWL.BR?dl=1'),
+    ).toBe('application/rdf+xml');
+    expect(normalizeRdfFormat('application/octet-stream', 'https://example.org/data.bin')).toBe(
+      'application/octet-stream',
+    );
     expect(normalizeRdfFormat('text/turtle', 'https://purl.obolibrary.org/obo/go.owl')).toBe(
       'text/turtle',
     );

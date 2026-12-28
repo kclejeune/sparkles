@@ -1003,9 +1003,12 @@ of the shell polls source tasks, and a retry starts the same operation again, wh
 A load reviews the plan of the server first and names the graphs that hold data. A load that
 replaces one asks for a confirmation and sends `If-Match` with the reviewed head, so its task
 fails without a commit when the dataset changed since then. A retry sends the same tag. A
-load into new graphs sends no tag, so an unrelated commit does not end it. Promotion, retirement, version removal and deletion list the
-affected graphs. The manifest reader, the reload and the withdrawal preview of the earlier
-administration page moved to the Sources tab.
+general catalog load into new graphs sends no tag, so an unrelated commit does not end it.
+Registry harvest installs always bind `If-Match` to the reviewed revision of an existing
+dataset or to the initial `main` revision of a newly created dataset, retain that tag across
+retries and revalidate live distributions on every attempt. Promotion, retirement, version
+removal and deletion list the affected graphs. The manifest reader, the reload and the
+withdrawal preview of the earlier administration page moved to the Sources tab.
 
 A version named `.` or `..` has no address of its own in a browser, which resolves the
 segment and its escapes away. Its page uses the segment `~.` or `~..`, and the controls whose

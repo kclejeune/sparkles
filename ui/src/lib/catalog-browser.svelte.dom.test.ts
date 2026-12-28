@@ -8,8 +8,8 @@ import { app, toasts } from './app.svelte';
 import { auth } from './auth.svelte';
 import { button, choose, reply, settle, signIn, SimServer, type, type Request } from './auth-sim';
 import { sourceCatalog } from './source-catalog.svelte';
-import { forgetSourceTasks, watchSourceCatalog } from './source-tasks.svelte';
-import { isValidSha256 } from './sources';
+import { forgetSourceTasks, retryOf, watchSourceCatalog } from './source-tasks.svelte';
+import { isValidSha256, normalizeRdfFormat } from './sources';
 import type { HarvestCandidate, Resource, SourceRecipe, SourceTask } from './sources-api';
 import { digest, list, readOnly, resource, sourceTask, usage } from './sources-fixture';
 
@@ -106,6 +106,8 @@ class CatalogBrowserServer extends SimServer {
   existingGraphQuads = 0;
   datasetIds: Record<string, string> = {};
   datasetHeads: Record<string, number> = { wiki: 7, notes: 7 };
+  omitCreatedDatasetHead = false;
+  createdDatasets: { name: string; id: string; type: 'persistent'; head?: number }[] = [];
   tasks: SourceTask[] = [];
   writes: Request[] = [];
   writeHeaders: Headers[] = [];
@@ -190,7 +192,13 @@ class CatalogBrowserServer extends SimServer {
       }
 
       if (path === '/api/v1/server/tasks') return reply({ tasks: this.tasks });
-      if (path === '/api/v1/datasets') return reply({ datasets: app.datasets });
+      if (path === '/api/v1/datasets') {
+        const merged = [
+          ...app.datasets,
+          ...this.createdDatasets.filter((c) => !app.datasets.some((d) => d.name === c.name)),
+        ];
+        return reply({ datasets: merged });
+      }
       if (path.endsWith('/usage')) {
         const id = path.split('/')[6];
         const found = resources.find((item) => item.id === id) ?? resource(id);
@@ -216,6 +224,23 @@ class CatalogBrowserServer extends SimServer {
     this.writes.push(r);
     this.writeHeaders.push(headers);
     this.onWrite?.(r);
+
+    if (path === '/api/v1/datasets') {
+      const req = body as { dbName: string; dbType?: string };
+      const name = req.dbName;
+      const dsId = this.datasetIds[name] ?? `${name}-id`;
+      const initialHead = this.datasetHeads[name] ?? 0;
+      this.datasetIds[name] = dsId;
+      this.datasetHeads[name] = initialHead;
+      const info = {
+        name,
+        id: dsId,
+        type: 'persistent' as const,
+        ...(this.omitCreatedDatasetHead ? {} : { head: initialHead }),
+      };
+      this.createdDatasets = [...this.createdDatasets.filter((d) => d.name !== name), info];
+      return reply(info, 201);
+    }
 
     if (path === '/api/v1/server/catalog/sources/harvest') {
       this.harvestRequests.push((body ?? {}) as Record<string, unknown>);
@@ -346,7 +371,7 @@ class CatalogBrowserServer extends SimServer {
             source: input.source,
             graph: input.graph,
             url: d.url,
-            rdfFormat: d.mediaType ?? 'application/rdf+xml',
+            rdfFormat: normalizeRdfFormat(d.mediaType, d.url) || 'application/rdf+xml',
             sha256: d.sha256!.toLowerCase(),
             byteSize: d.byteSize ?? null,
           });
@@ -1049,7 +1074,7 @@ test('delete+recreate dataset identity race across async boundaries blocks loadR
       'POST /api/v1/datasets/wiki/catalog/load',
     );
     expect(dlg2.querySelector('[data-testid="harvest-dry-run"]')).toBeNull();
-    expect(dlg2.textContent).toContain('target dataset changed while planning the load');
+    expect(dlg2.textContent).toContain('Your access to the dataset changed, so nothing was sent.');
   } finally {
     await close();
   }
@@ -1709,6 +1734,260 @@ test('RegisterDialog guards slow uploaded file.text() reads against newer user e
     flushSync();
     expect(textarea.value).toBe('NEWER USER TEXT');
     expect(regDlg.textContent).not.toContain('late read failure');
+  } finally {
+    await close();
+  }
+});
+
+test('retryOf revalidates live distributions for harvest fetch and install tasks and rejects drift', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries');
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    const queryInput = form.querySelector<HTMLInputElement>('input[type="search"]')!;
+
+    // 1) Start a harvest fetch, fail it, then replace the version's distribution on the server
+    type(queryInput, 'obo-ont-01');
+    submitForm(form);
+    await settle(server);
+    button('Fetch…').click();
+    flushSync();
+    let dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    button('Preview plan', dlg).click();
+    await settle(server);
+    button('Register & fetch', dlg).click();
+    await settle(server);
+    expect(document.querySelector('dialog[open]')).toBeNull();
+
+    const fetchTask = server.tasks.find((t) => t.kind === 'source-fetch')!;
+    expect(fetchTask).toBeTruthy();
+    const failedFetch: SourceTask = { ...fetchTask, state: 'failed', cancellable: false };
+
+    // Simulate delete+recreate of the same version with a different distribution after the failed attempt
+    server.catalogResources = server.catalogResources.map((r) =>
+      r.id === 'obo-ont-01'
+        ? {
+            ...r,
+            versions: [
+              {
+                ...r.versions[0],
+                distributions: [
+                  {
+                    url: 'https://evil.example.org/swapped.owl',
+                    mediaType: 'application/rdf+xml',
+                    sha256: digest('f'),
+                    byteSize: 9999,
+                  },
+                ],
+              },
+            ],
+          }
+        : r,
+    );
+
+    const fetchCallsBefore = server.writes.filter((w) => w.path.endsWith('/fetch')).length;
+    const retryFetch = retryOf(failedFetch);
+    expect(retryFetch).not.toBeNull();
+    await expect(retryFetch!()).rejects.toThrow('no longer matches the reviewed preview');
+    expect(server.writes.filter((w) => w.path.endsWith('/fetch')).length).toBe(fetchCallsBefore);
+
+    // 2) Start a harvest install, fail it, then replace the version's distribution on the server
+    type(queryInput, 'obo-ont-02');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    choose([...dlg.querySelectorAll<HTMLSelectElement>('select')].at(-1), 1); // wiki
+    flushSync();
+    button('Preview plan', dlg).click();
+    await settle(server);
+    button('Register & install', dlg).click();
+    await settle(server);
+    expect(document.querySelector('dialog[open]')).toBeNull();
+
+    const loadTask = server.tasks.find((t) => t.kind === 'source-load')!;
+    expect(loadTask).toBeTruthy();
+    const failedLoad: SourceTask = { ...loadTask, state: 'failed', cancellable: false };
+
+    server.catalogResources = server.catalogResources.map((r) =>
+      r.id === 'obo-ont-02'
+        ? {
+            ...r,
+            versions: [
+              {
+                ...r.versions[0],
+                distributions: [
+                  {
+                    url: 'https://evil.example.org/swapped-load.owl',
+                    mediaType: 'application/rdf+xml',
+                    sha256: digest('e'),
+                    byteSize: 8888,
+                  },
+                ],
+              },
+            ],
+          }
+        : r,
+    );
+
+    const loadCallsBefore = server.writes.filter((w) => w.path.endsWith('/catalog/load')).length;
+    const retryLoad = retryOf(failedLoad);
+    expect(retryLoad).not.toBeNull();
+    await expect(retryLoad!()).rejects.toThrow('no longer match the reviewed preview');
+    expect(server.writes.filter((w) => w.path.endsWith('/catalog/load')).length).toBe(
+      loadCallsBefore,
+    );
+  } finally {
+    await close();
+  }
+});
+
+test('install into a newly created dataset captures initial main revision for If-Match and retains it across retries', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries');
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    const queryInput = form.querySelector<HTMLInputElement>('input[type="search"]')!;
+
+    // 1) Primary path: createDataset returns { id, head: 0 }
+    type(queryInput, 'obo-ont-01');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    let dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    const createCheckbox = [...dlg.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][0];
+    createCheckbox.click();
+    flushSync();
+    const newNameInput = [...dlg.querySelectorAll<HTMLLabelElement>('label')]
+      .find((l) => l.textContent?.includes('New dataset name'))
+      ?.querySelector<HTMLInputElement>('input');
+    type(newNameInput, 'fresh-ds');
+    flushSync();
+
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+
+    button('Create & install', dlg).click();
+    await settle(server);
+    expect(document.querySelector('dialog[open]')).toBeNull();
+
+    const firstLoadIdx = server.writes.findIndex(
+      (w) => w.method === 'POST' && w.path === '/api/v1/datasets/fresh-ds/catalog/load',
+    );
+    expect(firstLoadIdx).toBeGreaterThanOrEqual(0);
+    expect(server.writeHeaders[firstLoadIdx].get('If-Match')).toBe('W/"fresh-ds-id:0:ttl"');
+
+    // Simulate task failure followed by another writer committing to fresh-ds (head 0 -> 1)
+    const loadTask = server.tasks.find((t) => t.dataset === 'fresh-ds')!;
+    const failedTask: SourceTask = { ...loadTask, state: 'failed', cancellable: false };
+    server.datasetHeads['fresh-ds'] = 1;
+
+    const retry = retryOf(failedTask);
+    expect(retry).not.toBeNull();
+    await expect(retry!()).rejects.toThrow('precondition failed');
+
+    const retryLoadIdx = server.writes.findLastIndex(
+      (w) => w.method === 'POST' && w.path === '/api/v1/datasets/fresh-ds/catalog/load',
+    );
+    expect(retryLoadIdx).toBeGreaterThan(firstLoadIdx);
+    expect(server.writeHeaders[retryLoadIdx].get('If-Match')).toBe('W/"fresh-ds-id:0:ttl"');
+
+    // 2) Fallback path: createDataset omits head, so branches endpoint supplies initial main revision
+    server.omitCreatedDatasetHead = true;
+    server.datasetHeads['branch-fallback-ds'] = 0;
+    type(queryInput, 'obo-ont-02');
+    submitForm(form);
+    await settle(server);
+    button('Install…').click();
+    flushSync();
+    dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    [...dlg.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][0].click();
+    flushSync();
+    const fallbackNameInput = [...dlg.querySelectorAll<HTMLLabelElement>('label')]
+      .find((l) => l.textContent?.includes('New dataset name'))
+      ?.querySelector<HTMLInputElement>('input');
+    type(fallbackNameInput, 'branch-fallback-ds');
+    flushSync();
+
+    button('Preview plan', dlg).click();
+    await settle(server);
+    button('Create & install', dlg).click();
+    await settle(server);
+    expect(document.querySelector('dialog[open]')).toBeNull();
+
+    const fallbackLoadIdx = server.writes.findIndex(
+      (w) => w.method === 'POST' && w.path === '/api/v1/datasets/branch-fallback-ds/catalog/load',
+    );
+    expect(fallbackLoadIdx).toBeGreaterThanOrEqual(0);
+    expect(server.writeHeaders[fallbackLoadIdx].get('If-Match')).toBe(
+      'W/"branch-fallback-ds-id:0:ttl"',
+    );
+
+    const fallbackTask = server.tasks.find((t) => t.dataset === 'branch-fallback-ds')!;
+    server.datasetHeads['branch-fallback-ds'] = 2;
+    await expect(
+      retryOf({ ...fallbackTask, state: 'failed', cancellable: false })!(),
+    ).rejects.toThrow('precondition failed');
+    const fallbackRetryIdx = server.writes.findLastIndex(
+      (w) => w.method === 'POST' && w.path === '/api/v1/datasets/branch-fallback-ds/catalog/load',
+    );
+    expect(fallbackRetryIdx).toBeGreaterThan(fallbackLoadIdx);
+    expect(server.writeHeaders[fallbackRetryIdx].get('If-Match')).toBe(
+      'W/"branch-fallback-ds-id:0:ttl"',
+    );
+  } finally {
+    await close();
+  }
+});
+
+test('harvest install matches server rdfFormat when mediaType is application/octet-stream with .ttl.br and .ttl.lz4 URLs', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.harvestCandidates = [
+      makeCandidate(1, {
+        distributions: [
+          {
+            url: 'https://example.org/data/ont-01.ttl.br',
+            mediaType: 'application/octet-stream',
+            byteSize: 2048,
+            sha256: digest('1'),
+          },
+          {
+            url: 'https://example.org/data/ont-01-extra.ttl.lz4',
+            mediaType: 'application/octet-stream',
+            byteSize: 1024,
+            sha256: digest('2'),
+          },
+        ],
+      }),
+    ];
+  });
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    submitForm(form);
+    await settle(server);
+
+    button('Install…').click();
+    flushSync();
+    const dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    choose([...dlg.querySelectorAll<HTMLSelectElement>('select')].at(-1), 1); // wiki
+    flushSync();
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+
+    button('Register & install', dlg).click();
+    await settle(server);
+    expect(document.querySelector('dialog[open]')).toBeNull();
+    expect(server.writes.map((w) => `${w.method} ${w.path}`)).toContain(
+      'POST /api/v1/datasets/wiki/catalog/load',
+    );
   } finally {
     await close();
   }

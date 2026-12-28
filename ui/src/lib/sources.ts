@@ -135,7 +135,9 @@ const FORMAT_EXTS: Record<string, string> = {
   csv: 'CSV',
   tsv: 'TSV',
 };
-const COMPRESSION_EXTS = new Set(['gz', 'bz2', 'xz', 'zst', 'zip']);
+const COMPRESSION_EXTS = new Set(['gz', 'bz2', 'xz', 'zst', 'br', 'lz4', 'zip']);
+/** Compression suffixes stripped by the backend `Codec::strip_extension`. */
+const RDF_COMPRESSION_EXTS = new Set(['gz', 'bz2', 'xz', 'zst', 'br', 'lz4']);
 
 const RDF_SYNTAX_BY_MEDIA_TYPE: Record<string, string> = {
   'text/turtle': 'text/turtle',
@@ -145,6 +147,7 @@ const RDF_SYNTAX_BY_MEDIA_TYPE: Record<string, string> = {
   'application/n3': 'text/turtle',
   turtle: 'text/turtle',
   ttl: 'text/turtle',
+  n3: 'text/turtle',
   'application/n-triples': 'application/n-triples',
   'text/plain': 'application/n-triples',
   'n-triples': 'application/n-triples',
@@ -172,6 +175,8 @@ const RDF_SYNTAX_BY_MEDIA_TYPE: Record<string, string> = {
   'application/json': 'application/ld+json',
   'json-ld': 'application/ld+json',
   jsonld: 'application/ld+json',
+  'json-ld-streaming': 'application/ld+json',
+  'jsonld-streaming': 'application/ld+json',
 };
 
 const RDF_SYNTAX_BY_EXT: Record<string, string> = {
@@ -192,30 +197,37 @@ const RDF_SYNTAX_BY_EXT: Record<string, string> = {
 };
 
 /**
- * Normalize an RDF syntax name or media type (or infer it from a distribution URL) to the
- * canonical media type reported by the server's load planner in `rdfFormat`.
+ * Normalize an RDF syntax name or media type (or infer it from a distribution URL when the
+ * media type is absent or unrecognized, such as `application/octet-stream`) to the canonical
+ * media type reported by the server's load planner in `rdfFormat`.
  */
 export function normalizeRdfFormat(format?: string | null, url?: string): string {
   const raw = format?.trim();
-  if (raw) {
-    const base = raw.split(';')[0].trim().toLowerCase();
-    return RDF_SYNTAX_BY_MEDIA_TYPE[base] ?? base;
+  const base = raw ? raw.split(';')[0].trim().toLowerCase() : '';
+  if (base) {
+    const known = RDF_SYNTAX_BY_MEDIA_TYPE[base];
+    if (known) return known;
   }
-  if (!url) return '';
-  let path = url;
-  try {
-    path = new URL(url).pathname;
-  } catch {
-    // keep raw path fallback
+  if (url) {
+    let path = url;
+    try {
+      path = new URL(url).pathname;
+    } catch {
+      // keep raw path fallback
+    }
+    const baseName = path.split('/').pop()?.toLowerCase() ?? '';
+    const parts = baseName.split('.').filter(Boolean);
+    if (parts.length >= 2) {
+      let ext = parts[parts.length - 1];
+      if (RDF_COMPRESSION_EXTS.has(ext) && parts.length >= 3) {
+        ext = parts[parts.length - 2];
+      }
+      const byExt = RDF_SYNTAX_BY_EXT[ext];
+      if (byExt) return byExt;
+      if (!base) return ext;
+    }
   }
-  const baseName = path.split('/').pop()?.toLowerCase() ?? '';
-  const parts = baseName.split('.').filter(Boolean);
-  if (parts.length < 2) return '';
-  let ext = parts[parts.length - 1];
-  if (COMPRESSION_EXTS.has(ext) && parts.length >= 3) {
-    ext = parts[parts.length - 2];
-  }
-  return RDF_SYNTAX_BY_EXT[ext] ?? ext;
+  return base;
 }
 
 /** Concise media type or inferred RDF/file format label for a distribution. */
@@ -260,7 +272,7 @@ export function candidateTotalBytes(c: Pick<HarvestCandidate, 'distributions'>):
 /** Suggested catalog resource kind for a harvested candidate. */
 export function candidateDefaultKind(c: HarvestCandidate): Resource['kind'] {
   if (c.namespace) return 'vocabulary';
-  if (c.distributions.some((d) => /\.(owl|obo)(?:\.(gz|bz2|xz|zst))?$/i.test(d.url)))
+  if (c.distributions.some((d) => /\.(owl|obo)(?:\.(gz|bz2|xz|zst|br|lz4))?$/i.test(d.url)))
     return 'vocabulary';
   return 'source';
 }
