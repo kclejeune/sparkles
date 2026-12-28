@@ -585,7 +585,7 @@ BSD license. `scripts/bench-sp2b/sp2b.nix` builds it from the release, which it 
 checksum, against the nixpkgs revision in `flake.lock`. The generator seeds its random
 numbers with a constant, so a size always gives the same document. The 17 queries come
 from the same release. The script converts the generated Turtle to N-Triples once with
-`sparkles convert`, so all engines load the same file. Requests time out after 600
+`sparkles tools convert`, so all engines load the same file. Requests time out after 600
 seconds.
 
 The benchmark supplies `--max-result-mb 4096` unless `SPARKLES_ARGS` already selects a
@@ -630,12 +630,12 @@ commits them. The 14 queries are in `scripts/bench-lubm/queries.txt`, written ou
 the descriptions in the LUBM paper.
 
 Several queries only return their complete answers with inference. The script therefore
-materializes the data with `sparkles infer`, once with the `rdfs` profile and once with
+materializes the data with `sparkles graph reason run`, once with the `rdfs` profile and once with
 the `owl-rl` profile, each on its own copy of the loaded data. `--infer-profiles`
 (`INFER_PROFILES`) runs only some of them, which saves the disk of a second dump at 1,000
 universities. For each materialization `results/inference.json` and the record get the
 wall time, the peak RSS, the number of derived triples, the reasoner's own estimate of
-its peak heap and its thread count from `sparkles infer --status`, and the SHA-256 of the
+its peak heap and its thread count from `sparkles graph reason status`, and the SHA-256 of the
 sorted derived triples. The digest lets two builds' closures be compared, and
 `DERIVED_DIGEST=0` skips the sort it needs. The derived graph streams from
 `sparkles dump` through `sort` into one pass that counts and hashes it, and the run stops
@@ -1455,7 +1455,7 @@ servers run with `--no-embedding`, so nothing leaves the worker. Each run's
 `metrics-<run>.txt` also records the server's peak resident memory.
 
 `--views async:N` defines N table views on each store after loading it, with
-`sparkles views put`, before any server starts. Each view selects the writers' literal
+`sparkles graph view put`, before any server starts. Each view selects the writers' literal
 predicate with its own filter, so each has a circuit of its own and every commit that
 writes a literal touches all of them. Write-path items of
 F13 compare `--views none` with `async:N` to measure what views add to a commit.

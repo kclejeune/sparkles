@@ -6,24 +6,27 @@ description: HTTP request and response contracts for Fuseki-compatible SPARQL an
 
 Sparkles accepts standard SPARQL and Graph Store requests from Fuseki clients.
 Check the [Fuseki migration guide](get-started/migration/fuseki-and-jena.md) for
-configuration, limits and unsupported extensions. The `/$/…` extensions provide dataset administration, history, search
-configuration, validation and agent services. The sections below are grouped by area,
-from the server and its datasets through queries, history, search, reasoning and
-validation, to access control and the agent endpoints.
+configuration, limits and unsupported extensions. The native `/api/v1/…` endpoints provide
+dataset administration, history, search configuration, validation and agent services,
+while `/$/…` and `/{ds}` retain the Apache Jena Fuseki compatibility layer. The sections
+below are grouped by area, from the server and its datasets through queries, history,
+search, reasoning and validation, to access control and the agent endpoints.
 
 [USAGE.md](USAGE.md) provides workflows and CLI and binding examples. This document owns
 the HTTP contracts. [openapi.json](openapi.json) is their machine-readable description.
 For a first request and deployment guidance, start with
 [quick start and deployment](get-started/quick-start.md).
 
-All admin endpoints live under `/$/`. Dataset names match `[A-Za-z0-9_.-]+` and are
-addressed as `/{ds}`. JSON responses use `application/json`.
+Native endpoints live under `/api/v1/` (with dataset resources under `/api/v1/datasets/{ds}`
+and server administration under `/api/v1/server`), Fuseki compatibility endpoints stay
+under `/{ds}` and `/$/`, and protocol adapters serve `/mcp`, `/ld`, and `/ols4/api`.
+Dataset names match `[A-Za-z0-9_.-]+`. JSON responses use `application/json`.
 
 Without `sparkles serve --auth-config` the server is open, as described below. With it,
 every route needs credentials or a grant to `anonymous`. See
 [Authentication and access control](#authentication-and-access-control).
 
-A machine-readable description of this API is served at `/$/openapi.json`. See
+A machine-readable description of this API is served at `/api/v1/openapi.json`. See
 [OpenAPI description](#openapi-description).
 
 **Server and datasets**
@@ -90,9 +93,9 @@ A machine-readable description of this API is served at `/$/openapi.json`. See
 
 ## OpenAPI description
 
-`GET /$/openapi.json` returns an OpenAPI 3.1 description of this API, and
-`GET /$/openapi.yaml` returns the same document as YAML. Both are public and carry an
-`ETag`, so `If-None-Match` revalidates them with `304`. `sparkles openapi [--format yaml]`
+`GET /api/v1/openapi.json` returns an OpenAPI 3.1 description of this API, and
+`GET /api/v1/openapi.yaml` returns the same document as YAML. Both are public and carry an
+`ETag`, so `If-None-Match` revalidates them with `304`. `sparkles tools openapi [--format yaml]`
 prints the document without a server. The [OpenAPI document](openapi.json) is also
 available in the repository. The [OpenAPI and CLI reference design](specs/X03-openapi-and-completions.md)
 covers shell completions and man pages.
@@ -117,30 +120,30 @@ explanation of a query. A test sends requests to a server and checks their JSON 
 and the answers against the schemas.
 
 The UI's Server page links both documents. Any OpenAPI viewer can open them, for example
-Swagger UI or Redocly pointed at `http://localhost:3030/$/openapi.json`. The
+Swagger UI or Redocly pointed at `http://localhost:3030/api/v1/openapi.json`. The
 [Rust client](specs/P02-rust-client.md) uses the routes, parameters and response
 schemas in this document.
 
 ```sh
-curl -s localhost:3030/'$/openapi.json' | jq '.paths | keys | length'
-sparkles openapi --format yaml > sparkles-api.yaml
+curl -s localhost:3030//api/v1/openapi.json | jq '.paths | keys | length'
+sparkles tools openapi --format yaml > sparkles-api.yaml
 ```
 
 ## Server
 
-The server exposes [health checks and metrics](specs/C01-observability-and-budgets.md) under `/$/`.
+The server exposes [health checks and metrics](specs/C01-observability-and-budgets.md) under `/api/v1/server` (with Fuseki compatibility aliases under `/$/`).
 
 | Method | Path          | Description |
 |--------|---------------|-------------|
-| GET    | `/$/ping`     | Liveness check. Returns a plain-text timestamp with `200` whenever the process serves HTTP. |
-| GET    | `/$/ready`    | Readiness check. Returns `200` when the server is ready and `503` otherwise. The body is always `ReadyInfo`, sent with `Cache-Control: no-store`. |
-| GET    | `/$/ready/{ds}` | Readiness of one dataset. `datasets` has one entry, and `ready` is false while the dataset is opening or failed. `404` if the dataset is unknown. |
-| GET    | `/$/server`   | `{ "version", "startedAt", "uptimeSeconds", "readOnly", "datasets": [DatasetInfo], "limits": Limits, "auth": { "enabled": boolean } }`. Anonymous callers receive no `version`, `commit`, `target`, `formats` or `limits` when authentication is enabled. |
-| GET    | `/$/whoami`   | The caller and its permissions. See [whoami](#whoami). |
-| GET    | `/$/openapi.json`, `/$/openapi.yaml` | The OpenAPI 3.1 description of the API. See [OpenAPI description](#openapi-description). |
-| POST   | `/$/format`   | Formats a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads or JSON-LD document. See [Formatting](#formatting). |
-| POST   | `/$/lint`     | Lints a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads, JSON-LD or SHACLC document. See [Linting](#linting). |
-| GET    | `/$/metrics`  | Prometheus text format 0.0.4 (`text/plain; version=0.0.4`). See [Metrics](#metrics). `?format=json` returns the same counters as a JSON `MetricsSnapshot`, which the UI uses. `404` when the server runs with `--no-metrics`. `--metrics-addr` serves it on a second address too. |
+| GET    | `/api/v1/server/live`, `/$/ping` | Liveness check. Returns a plain-text timestamp with `200` whenever the process serves HTTP. |
+| GET    | `/api/v1/server/ready` | Readiness check. Returns `200` when the server is ready and `503` otherwise. The body is always `ReadyInfo`, sent with `Cache-Control: no-store`. |
+| GET    | `/api/v1/datasets/{ds}/ready` | Readiness of one dataset. `datasets` has one entry, and `ready` is false while the dataset is opening or failed. `404` if the dataset is unknown. |
+| GET    | `/api/v1/server`, `/$/server` | `{ "version", "startedAt", "uptimeSeconds", "readOnly", "datasets": [DatasetInfo], "limits": Limits, "auth": { "enabled": boolean } }`. Anonymous callers receive no `version`, `commit`, `target`, `formats` or `limits` when authentication is enabled. |
+| GET    | `/api/v1/auth/me` | The caller and its permissions. See [whoami](#whoami). |
+| GET    | `/api/v1/openapi.json`, `/api/v1/openapi.yaml` | The OpenAPI 3.1 description of the API. See [OpenAPI description](#openapi-description). |
+| POST   | `/api/v1/tools/format` | Formats a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads or JSON-LD document. See [Formatting](#formatting). |
+| POST   | `/api/v1/tools/lint` | Lints a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads, JSON-LD or SHACLC document. See [Linting](#linting). |
+| GET    | `/api/v1/server/metrics`, `/$/metrics` | Prometheus text 0.0.4 (`text/plain; version=0.0.4`); `?format=json` returns a JSON `MetricsSnapshot`. Returns `404` under `--no-metrics`; also served on `--metrics-addr`. See [Metrics](#metrics). |
 
 ```ts
 type ReadyInfo = {
@@ -174,9 +177,9 @@ only an empty terminology.
 ### Startup
 
 `serve` binds its listener before it opens the registered datasets, so `/$/ping` answers
-at once and `/$/ready` reports `"status": "starting"` until startup has finished. The
+at once and `/api/v1/server/ready` reports `"status": "starting"` until startup has finished. The
 datasets open in parallel on `--open-threads` threads, which default to the number of
-cores and at most 4. The datasets of `--mem`, `--loc` and `--fuseki-config` are attached
+cores and at most 4. The datasets of `--mem`, `--mount` and `--fuseki-config` are attached
 once the registered ones are open, and the startup steps that name datasets, such as
 `--text`, `--geo`, `--validate` and `--rdfs`, run after that. Meanwhile each dataset
 still to open is listed with `"state": "opening"`, and a request to it answers `503`
@@ -194,7 +197,7 @@ callers share the open and each can abandon its own wait. A timeout while
 waiting returns `408`. A failed open reports `failed` and a later request
 can retry after one second. The server never creates a replacement on failure.
 
-Use `/$/ready` for the states of all visible registrations. The dataset lists
+Use `/api/v1/server/ready` for the states of all visible registrations. The dataset lists
 in `/$/datasets` and `/$/server` describe open stores. Operations that enumerate
 the catalog do not wake every idle store. A wildcard backup run refuses an
 incomplete set while any registration is closed.
@@ -244,12 +247,12 @@ directory or CURRENT file is missing has the kind `missing` and names the expect
 finished, the server reports `"status": "degraded"` and is not ready while any dataset
 is failed. `--ready-ignore-failed` keeps such a server ready, still reporting
 `degraded`. `--require-all-datasets` stops the server with an error instead. A startup
-step for a failed dataset is skipped and logged. A `--mem` or `--loc` dataset that fails
+step for a failed dataset is skipped and logged. A `--mem` or `--mount` dataset that fails
 to attach, or another startup step that fails, still stops the server. Once startup has
 finished, `DELETE /$/datasets/{ds}` deletes a failed dataset and frees its name, as
 [USAGE.md](USAGE.md#upgrading-databases) describes.
 
-`/$/ready` lists only the datasets the caller may read, or all of them with the
+`/api/v1/server/ready` lists only the datasets the caller may read, or all of them with the
 `metrics` permission. Only a server administrator reads a failure's full message, which
 names paths, and other callers get a fixed sentence. `GET /$/server` lists the failed
 datasets under `refusedDatasets` with their `kind`, and the ones still opening under
@@ -267,7 +270,7 @@ describes which endpoint each health check uses.
 
 ### Shutdown
 
-On SIGTERM or SIGINT the server stops accepting connections, and `/$/ready` answers `503`
+On SIGTERM or SIGINT the server stops accepting connections, and `/api/v1/server/ready` answers `503`
 with `"status": "draining"`. Requests in flight get `sparkles serve --shutdown-grace`
 seconds to finish (default 20). Requests still running after that are cancelled. A
 cancelled query stops at its next check. A cancelled write stops before its commit and
@@ -288,7 +291,7 @@ of the request carries it.
 
 `sparkles serve` logs one INFO line per completed request under the target
 `sparkles::access`. `--no-access-log` turns it off. Requests to `/ui/*`, `/$/ping`,
-`/$/ready` and `/$/metrics` are logged at DEBUG. Each line has these fields:
+`/api/v1/server/ready` and `/$/metrics` are logged at DEBUG. Each line has these fields:
 
 * `dataset`, or `$none`.
 * `operation`: `query`, `update`, `gsp`, `upload`, `patch`, `shacl`, `shex`, `explain`,
@@ -402,7 +405,7 @@ their own label, and the others share `$other`. In the embedding series, the ind
 the datasets that share `$other` add up their counters and backlogs by index name, and the
 largest lag stands for them all. A (dataset, operation) pair appears after
 its first request, and from then on with all nine outcomes. The `denied` outcome is a
-refusal by the auth layer. Health checks (`/$/ping`, `/$/ready`), `/$/metrics` and UI
+refusal by the auth layer. Health checks (`/$/ping`, `/api/v1/server/ready`), `/$/metrics` and UI
 assets are not counted. The validation series cover every validated write to a dataset
 with write-time validation, whether it comes over HTTP, over MCP or from a reasoning task.
 Deleting a dataset removes its named series. Once datasets past
@@ -482,8 +485,8 @@ endpoint from the start with zeros.
 Fuseki's other meters come from Micrometer's JVM and system binders, and Sparkles has no
 equivalent for them. They are the `jvm_*` memory, garbage collector, thread and class
 loader gauges, `process_files_*`, `process_cpu_usage`, `system_cpu_usage`,
-`system_load_average_1m`, `disk_free_bytes` and `disk_total_bytes`. `/{ds}/shex`,
-`/{ds}/explain`, `/{ds}/graphql`, `/{ds}/cypher`, `/{ds}/prefixes` and the `/$/` routes have no Fuseki
+`system_load_average_1m`, `disk_free_bytes` and `disk_total_bytes`. `/api/v1/datasets/{ds}/validation/shex`,
+`/api/v1/datasets/{ds}/sparql/plan`, `/api/v1/datasets/{ds}/graphql`, `/api/v1/datasets/{ds}/cypher`, `/{ds}/prefixes`, `/api/v1/` and the `/$/` routes have no Fuseki
 endpoint, so only the Sparkles names count them.
 
 #### Metrics listener
@@ -661,14 +664,14 @@ each request class per client:
 
 | Class | Requests |
 |-------|----------|
-| `auth` | Every path under `/$/auth/`, matched or not: login, token minting, device flow and the OIDC callback. |
-| `query` | `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/diff`, `/{ds}/cypher`, `/{ds}/graphql` and `/{ds}/graphql/schema`, Graph Store `GET`/`HEAD` and reads of `/{ds}/patch`, `/{ds}` with `query=` or a GET, `/$/schema/*`, `/$/stats/*`, `/$/export/{ds}`, `/$/validate/*`, `/$/reason/{ds}/diagnostics`, `/$/graphql/{ds}/draft`, `/$/commits/{ds}/timeline`, `/$/format`, `/$/lint`, read-only runs and summaries on `POST /$/algo/{ds}/run`, `POST /$/algo/{ds}/export`, and MCP tool calls and resource reads at `/$/mcp` |
-| `update` | `/{ds}/update`, `/{ds}/upload`, `POST` and `PATCH /{ds}/patch`, Graph Store `PUT`/`POST`/`DELETE`, GraphQL mutations (which also count as `query`), `/{ds}` with `update=` or any other write, and the MCP tools that write (`sparql_update`, `assert_facts`, `create_branch`, `merge_branch` and `delete_branch`). Write-back requests on `POST /$/algo/{ds}/run` also use this class. A form POST to `/{ds}` counts as an update. |
-| `admin` | `/$/…` requests other than `GET`, `HEAD` and `OPTIONS` that are not in the `query` or `update` class. These cover dataset management, compaction, backups, reasoning, caches and full-text. |
+| `auth` | Every path under `/api/v1/auth/`, matched or not: login, token minting, device flow and the OIDC callback. |
+| `query` | SPARQL, stored-query runs, plan, SHACL, ShEx, diff, Cypher, GraphQL, Graph Store reads, schema, stats, archive, validate, reasoning diagnostics, commit timeline, format, lint, read-only algorithm runs and exports, and read MCP calls. |
+| `update` | SPARQL updates, uploads, RDF Patch writes, Graph Store writes, GraphQL mutations (also counted as `query`), form POSTs to `/{ds}`, write-back algorithm runs, and writing MCP tools. |
+| `admin` | `/api/v1/…` and Fuseki `/$/…` requests other than `GET`, `HEAD` and `OPTIONS` that are not in the `query` or `update` class. These cover dataset management, compaction, backups, reasoning, caches and full-text. |
 | `preauth` | Every request, before authentication. Counts failed credential checks per client address and per IPv6 /48. Has no per-dataset form. |
 
-`/$/ping`, `/$/ready*`, `/$/metrics`, the UI and the other `/$/` reads are never limited.
-Neither are `/{ds}/text`, `/{ds}/changes`, `/{ds}/geo` and `/{ds}/prefixes`.
+`/api/v1/server/live`, `/$/ping`, `/api/v1/server/ready*`, `/api/v1/server/metrics`, `/$/metrics`, the UI and other admin reads are never limited.
+Neither are `/api/v1/datasets/{ds}/search/text`, `/api/v1/datasets/{ds}/change-feed`, `/api/v1/datasets/{ds}/search/geo` and `/{ds}/prefixes`.
 An MCP message is charged by its tool and the dataset it names, and other MCP messages
 are not limited (see [HTTP endpoint](#http-endpoint-mcp)).
 
@@ -793,7 +796,7 @@ credential checks. These count as failures:
 * an invalid session cookie
 * an unknown device user code or loopback code
 * a failed OIDC callback
-* a cross-origin or CSRF refusal on an `/$/auth/` route
+* a cross-origin or CSRF refusal on an `/api/v1/auth/` route
 
 Nothing else is charged. An authorization `403` does not count, whether it comes from a
 read-only server, a `SERVICE` or `LOAD` refused by policy, or a missing permission.
@@ -808,7 +811,7 @@ An address or /48 that has spent its budget is refused with `429` (`"limitClass"
 requests that would hash a password or that turn out to present an unknown token. The
 requests that hash a password are HTTP Basic and UI password logins whose credentials are
 not in the verified-credential cache. Valid tokens, sessions and proxy identities,
-anonymous requests, `/$/ping`, `/$/ready` and the UI keep working. One client guessing
+anonymous requests, `/$/ping`, `/api/v1/server/ready` and the UI keep working. One client guessing
 from a shared address therefore does not take down the other clients or a load
 balancer's health checks. A password check takes the cost of a failure before it starts
 and gives it back when the password is right, so concurrent guesses from one address
@@ -833,59 +836,59 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | GET    | `/$/datasets/{ds}`           | `DatasetInfo` |
 | POST   | `/$/datasets/{ds}?state=offline\|active` | Fuseki's dataset state. An offline dataset answers `503 {code: "dataset-offline"}` on its own endpoints (`/{ds}/…`) and keeps its admin routes. The state is not persisted, so a restart brings every dataset back. `400` without `state` or for another value. Needs `admin` on the dataset. |
 | POST   | `/$/datasets/{ds}/rename`    | Renames the dataset with the JSON body `{ "name": "new-name" }`, keeping its identity and data. Returns `200` with `{ "name", "renamedFrom" }` and `Location`. Requires server administration. `400` for invalid names, `404` for a missing source. `409` for an existing target, live requests or views, reservations, a running compaction or reasoning task, a backup policy of the config file that names the dataset, or a grant, protection or active minted token scope that covers one of the two names and not the other. A pattern that covers both names, such as `*`, does not block a rename. Live requests block it only if they still hold the dataset after a wait of up to two seconds. The dataset's own views worker does not block it, since a round in progress gets up to two more seconds to end and no new round starts during the rename. The conflict lists the blockers. The rename carries the dataset's request metrics, compaction scheduler state and pending automatic reasoning run over to the new name, and rewrites the backup policies made through the API that name the dataset exactly. A policy that selects it with a glob is left as written, so it selects the dataset afterwards only if the glob matches the new name. |
-| DELETE | `/$/datasets/{ds}`           | Removes the dataset and its files. Requests to the dataset that arrive meanwhile answer `404`. A persistent dataset that a running request or task still holds after a wait of up to two seconds answers `409`, so that no old handle can write into a dataset later created under the same name. The dataset's own views worker does not count, as for a rename. A dataset of the server's command line (`--loc` or `--mem`) answers `409` with the code `declared-dataset` and stays as it is, since the next start would attach it again. Its `DatasetInfo` has `declared: true`. SPARQL Update and the Graph Store Protocol still clear its data. A copy that `sparkles migrate --keep-old` kept in `.pre-migrate-<version>-<name>` is not removed. |
-| POST   | `/$/datasets/{ds}/clone`     | Copies the dataset, or some of its graphs, into a new persistent or in-memory dataset. Returns `202` with a `Task`. See [Clone](#clone). |
+| DELETE | `/$/datasets/{ds}`           | Removes the dataset and its files (`409` if still held after 2 s, or `409 declared-dataset` for `--mount`/`--mem` datasets). Preserves `.pre-migrate-*` copies kept by `dataset migrate --keep-old`. |
+| POST   | `/api/v1/datasets/{ds}/clone`     | Copies the dataset, or some of its graphs, into a new persistent or in-memory dataset. Returns `202` with a `Task`. See [Clone](#clone). |
 | GET/POST | `/$/stats/{ds}`            | `DatasetStats`, which includes Fuseki's request counters in `datasets`. A caller with the metrics permission also receives process-wide `derivedTableCache` accounting when reasoning is built. |
 | GET/POST | `/$/stats`                 | Fuseki's statistics: `{ "datasets": { "/ds": FusekiCounters } }` for every dataset the caller may read. A caller with the metrics permission also receives process-wide `derivedTableCache` accounting when reasoning is built. |
-| GET    | `/$/quota/{ds}`              | *Extension.* `DatasetQuota`: the storage quota in effect and the bytes the dataset uses. See [Storage quotas](#storage-quotas). |
-| PUT    | `/$/quota/{ds}`              | *Extension.* Gives a persistent dataset a quota of its own. The JSON body is `{ "maxBytes": number }` or `{ "maxMb": number }`, and `0` means unlimited. Returns `DatasetQuota`. Needs `server-admin`. `400` for an in-memory dataset or a malformed body. |
-| DELETE | `/$/quota/{ds}`              | *Extension.* Removes the dataset's own quota, so `--max-dataset-mb` applies again. Returns `DatasetQuota`. Needs `server-admin`. |
-| GET    | `/$/schema/{ds}`             | *Extension.* `SchemaSummary`: classes and predicates with exact counts and their declarations. An RDF `Accept` gets the same report as a VoID description. See [Schema discovery](#schema-discovery). |
-| GET    | `/$/schema/{ds}/classes`     | *Extension.* `Page<ClassEntry>` |
-| GET    | `/$/schema/{ds}/predicates`  | *Extension.* `Page<PredicateEntry>` |
-| GET    | `/$/schema/{ds}/constraints` | *Extension.* The SHACL constraints layer of the report alone. See [Constraints layer](#constraints-layer). |
-| GET    | `/$/schema/{ds}/profiles`    | *Extension.* `ClassProfiles`: the predicates the instances of each class use, and those that point at them. See [Class profiles](#class-profiles). |
-| GET    | `/$/schema/{ds}/diff`        | *Extension.* `SchemaDiff`: the classes and predicates added, removed and changed between two states. See [Schema diffs](#schema-diffs). |
-| POST   | `/$/graph/{ds}/groups`       | *Extension.* `GroupsAnswer`: the groups or members of a class or of a group, with the edges between them, for the Explore overview. See [Graph overview](#graph-overview). |
-| POST   | `/$/graph/{ds}/facets`       | *Extension.* `FacetsAnswer`: the facet histograms of a class, a list of IRIs or a query's values, with brushes that filter each other. See [Facets](#facets). |
+| GET    | `/api/v1/datasets/{ds}/settings/quota`              | *Extension.* `DatasetQuota`: the storage quota in effect and the bytes the dataset uses. See [Storage quotas](#storage-quotas). |
+| PUT    | `/api/v1/datasets/{ds}/settings/quota`              | Sets a persistent dataset's quota via `{ "maxBytes": number }` or `{ "maxMb": number }` (`0` unlimited). Returns `DatasetQuota`. Needs `server-admin`; `400` on in-memory datasets. |
+| DELETE | `/api/v1/datasets/{ds}/settings/quota`              | *Extension.* Removes the dataset's own quota, so `--max-dataset-mb` applies again. Returns `DatasetQuota`. Needs `server-admin`. |
+| GET    | `/api/v1/datasets/{ds}/schema`             | *Extension.* `SchemaSummary`: classes and predicates with exact counts and their declarations. An RDF `Accept` gets the same report as a VoID description. See [Schema discovery](#schema-discovery). |
+| GET    | `/api/v1/datasets/{ds}/schema/classes`     | *Extension.* `Page<ClassEntry>` |
+| GET    | `/api/v1/datasets/{ds}/schema/predicates`  | *Extension.* `Page<PredicateEntry>` |
+| GET    | `/api/v1/datasets/{ds}/schema/constraints` | *Extension.* The SHACL constraints layer of the report alone. See [Constraints layer](#constraints-layer). |
+| GET    | `/api/v1/datasets/{ds}/schema/profiles`    | *Extension.* `ClassProfiles`: the predicates the instances of each class use, and those that point at them. See [Class profiles](#class-profiles). |
+| GET    | `/api/v1/datasets/{ds}/schema/diff`        | *Extension.* `SchemaDiff`: the classes and predicates added, removed and changed between two states. See [Schema diffs](#schema-diffs). |
+| POST   | `/api/v1/datasets/{ds}/graph/groups`       | *Extension.* `GroupsAnswer`: the groups or members of a class or of a group, with the edges between them, for the Explore overview. See [Graph overview](#graph-overview). |
+| POST   | `/api/v1/datasets/{ds}/graph/facets`       | *Extension.* `FacetsAnswer`: the facet histograms of a class, a list of IRIs or a query's values, with brushes that filter each other. See [Facets](#facets). |
 | POST   | `/$/compact/{ds}`            | Merges the delta (updates) into a freshly built, sorted base index. Writes go on during the build, and the writer lock is held only for the switch. Returns a cancellable `Task`. `409` while a compaction of the dataset is queued or running. The old generation is removed once no reader or retained history needs it, which is what Fuseki's `?deleteOld=true` asks for. `deleteOld` with no value or `true` is accepted, and `deleteOld=false` is a `400`. |
-| GET    | `/$/compaction/{ds}`         | *Extension.* `CompactionStatus`: the dataset's automatic compaction, its settings and what it sees. See [Automatic compaction](#automatic-compaction). |
-| PUT    | `/$/compaction/{ds}`         | *Extension.* Replaces the dataset's own compaction settings with the JSON object's. Returns `CompactionStatus`. |
-| DELETE | `/$/compaction/{ds}`         | *Extension.* Removes the dataset's own compaction settings, so the server's apply. Returns `CompactionStatus`. |
-| GET    | `/$/tiering/{ds}`            | *Extension.* `TieringStatus`: what the server has moved of the dataset's index to its segment tier, and what waits. See [Segment tier](#segment-tier). |
+| GET    | `/api/v1/datasets/{ds}/settings/compaction`         | *Extension.* `CompactionStatus`: the dataset's automatic compaction, its settings and what it sees. See [Automatic compaction](#automatic-compaction). |
+| PUT    | `/api/v1/datasets/{ds}/settings/compaction`         | *Extension.* Replaces the dataset's own compaction settings with the JSON object's. Returns `CompactionStatus`. |
+| DELETE | `/api/v1/datasets/{ds}/settings/compaction`         | *Extension.* Removes the dataset's own compaction settings, so the server's apply. Returns `CompactionStatus`. |
+| GET    | `/api/v1/datasets/{ds}/tiering`            | *Extension.* `TieringStatus`: what the server has moved of the dataset's index to its segment tier, and what waits. See [Segment tier](#segment-tier). |
 | POST   | `/$/backup/{ds}`             | Writes an N-Quads dump to `<data>/backups/{ds}_{time}.nq.zst` with zstd level 3. A build without zstd writes gzip (`.nq.gz`). `?compression=gzip\|xz\|bzip2\|zstd\|brotli\|lz4\|none` and `?level=N` pick another codec. The extension follows the codec, so `compression=gzip` gives Fuseki's `.nq.gz`. Levels are 0–9 for gzip and xz, 1–9 for bzip2, 1–19 for zstd and 0–11 for brotli. lz4 and none take no level. Any other level is a `400`. Returns a cancellable `Task` whose message gives the size and time. `409` while a backup of the dataset is queued or running. `507` when the data directory's file system has less than `--min-free-disk-mb` free, and the task fails once writing would go below it. zstd uses at most 4 threads (a quarter of the cores). Incremental, deduplicated backups to a file system or S3 are described under [Backup repositories](#backup-repositories). |
-| POST   | `/$/backups/{ds}`            | Fuseki's alias of `/$/backup/{ds}` when the request has no JSON body. A JSON body (an `application/json` content type, or a body that is a JSON object) makes it a backup into a repository instead; see [Backup routes](#backup-routes). |
+| POST   | `/$/backups/{ds}`            | Fuseki compatibility alias of `/$/backup/{ds}` for compressed N-Quads dumps; rejects JSON bodies. Native dumps use `POST /api/v1/datasets/{ds}/dumps`, and deduplicated repository backups use `POST /api/v1/datasets/{ds}/backups`; see [Backup routes](#backup-routes). |
 | GET/POST | `/$/backups-list`          | Fuseki's list of the N-Quads backups in `<data>/backups`: `{ "backups": [string] }`, file names sorted. A caller without `server-admin` sees the files of the datasets it administers. |
 | GET/POST | `/$/validate/query`, `/$/validate/update`, `/$/validate/iri`, `/$/validate/data`, `/$/validate/langtag` | Fuseki's validators. See [Validators](#validators). |
-| POST   | `/$/reason/{ds}`             | Materializes inferences, or [previews the run](#write-previews) with `?dryRun=true`. The JSON body is `{ "profile": "auto" \| "rdfs" \| "rdfs-simple" \| "owl-rl" \| "rules", "promotionCeiling"?: "rdfs-simple" \| "rdfs" \| "owl-rl" \| "unbounded", "rules"?: string, "vocabularies"?: ["geosparql"], "geoDefaultGeometry"?: boolean, "threads"?: number, "maxInferred"?: number }`. `profile: "auto"` inspects the input graphs and selects `rdfs-simple`, `rdfs` or `owl-rl`, and `promotionCeiling` (also a form field) caps upward profile promotion without blocking demotion. `threads`, also a form field or a query parameter, caps the threads the run evaluates rules on below the server's reasoning pool (`serve --reason-threads`). The run waits until that many of the pool's threads are free. `maxInferred`, also a form field or a query parameter, lowers the number of derived triples the run may produce below the server's limit (`serve --reason-max-inferred`, 50 million by default). A value above the server's limit is refused with `400`, and a run that passes its limit fails its task and commits nothing. The failed task's `detail` is then `{ "code": "inferred-limit", "maxInferred": number }`, and its message names the rule that produced the most candidates. A form takes `vocabulary` (repeated) and `geoDefaultGeometry`. See [Query rewrite and RDFS entailment](#query-rewrite-spatialequals-and-rdfs-entailment). The body can also name the input graphs with `dataGraphs`, `ontologyGraphs`, `imports`, `locationMapping`, `skipImports`, `maxImports`, `ontPolicy` and `refreshImports`, and a form with `dataGraph`, `ontologyGraph` and `imports` ([input graphs and imports](#input-graphs-and-imports)). `{ "rerun": true }` or `?rerun=true` re-runs the recorded profile selector (`auto` or explicit), promotion ceiling, rules, extras and input graphs, and returns `409` when nothing is recorded. A run updates the previous materialization incrementally when it can, and `{ "full": true }` or `?full=true` asks for a full one ([incremental runs](#reasoning-status-and-diagnostics)). `400` for an unknown profile, promotion ceiling or vocabulary, a malformed input graph, or the inferred graph as an input. Returns a cancellable `Task` whose `detail` says how the run went. |
-| GET    | `/$/reason/{ds}`             | `ReasoningStatus`, or `{ "reasoning": null, "head": number }`. See [Reasoning status and diagnostics](#reasoning-status-and-diagnostics). |
-| PUT    | `/$/reason/{ds}/auto`        | *Extension.* Sets the dataset's own automatic re-runs with `{ "enabled": boolean, "debounceSeconds"?: number, "maxDelaySeconds"?: number, "promotionCeiling"?: "rdfs-simple" \| "rdfs" \| "owl-rl" \| "unbounded" }`. `promotionCeiling` caps upward profile promotion on scheduled re-runs when the recorded profile is `auto`. Returns the `ReasoningStatus`. `409` when nothing is recorded, `403` on a read-only server. |
-| DELETE | `/$/reason/{ds}/auto`        | *Extension.* Removes the dataset's own setting, so the server's `--auto-reason` applies again. Returns the `ReasoningStatus`. |
-| GET    | `/$/reason/{ds}/query`       | *Extension.* The dataset's query-time reasoning setting ([Automatic choice](#automatic-choice)), with live `routing` status for `profile: "auto"`, `owlQl` status for `owl-ql`, and the status of the cache of derived tables for callers with the metrics permission. |
-| PUT    | `/$/reason/{ds}/query`       | *Extension.* Sets the query-time reasoning setting: the default mode, the profile and rules, the input graphs, the budget and the stale policy. `400` with the code `reasoning-setting` for a value outside its range, `403` on a read-only server. Returns the setting. |
-| DELETE | `/$/reason/{ds}/query`       | *Extension.* Removes the setting, so queries read the materialized inferences by default again. |
-| GET    | `/$/reason/{ds}/diagnostics` | `DiagnosticsReport`: OWL 2 RL inconsistency checks. |
-| POST   | `/$/reason/{ds}/explain`     | *Extension.* Derivation trees for an inferred triple, from the facts the caller reads. See [Explanations](#explanations). |
-| GET | `/$/reason/{ds}/diff` | *Extension.* Read-only entailment changes between retained states under one program. See [Entailment diffs](#entailment-diffs). |
-| POST | `/$/reason/{ds}/justify` | *Extension.* Subset-minimal supports for a finding or an unsatisfiable class. See [Minimal justifications](#minimal-justifications). |
-| DELETE | `/$/reason/{ds}`             | Drops materialized inferences. |
-| GET    | `/$/rdfs/{ds}`               | The dataset's RDFS-on-read setting, `{ "enabled": false }` when there is none. See [RDFS on read](#rdfs-on-read). |
-| PUT    | `/$/rdfs/{ds}`               | Sets RDFS on read, like Fuseki's `--rdfs`. The body is `{ "graph": IRI \| "default" }` for a schema graph of the dataset, or a schema document in an RDF syntax given by `Content-Type`. Needs `admin`. `400` for a malformed body, `415` for another content type, `403` on a read-only server. |
-| DELETE | `/$/rdfs/{ds}`               | Removes RDFS on read. Needs `admin`. |
-| GET    | `/$/describe/{ds}`           | *Extension.* The dataset's DESCRIBE setting. See [DESCRIBE](#describe). |
-| PUT    | `/$/describe/{ds}`           | *Extension.* Replaces the DESCRIBE setting with the JSON object's options: `mode`, `labels`, `reifiers`, `maxTriples` and `maxDepth`. Needs `admin`. `400` for a malformed body, `403` on a read-only server. |
-| DELETE | `/$/describe/{ds}`           | *Extension.* Restores the DESCRIBE defaults. Needs `admin`. |
-| GET    | `/$/aggregate-errors/{ds}`   | *Extension.* How the dataset's aggregates read errors. See [Aggregate errors](#aggregate-errors). |
-| PUT    | `/$/aggregate-errors/{ds}`   | *Extension.* Sets the dataset's reading from the JSON object's `mode`, which is `jena`, `sparkles` or `spec`. Needs `admin`. `400` for a malformed body, `403` on a read-only server. |
-| DELETE | `/$/aggregate-errors/{ds}`   | *Extension.* Removes the dataset's reading, so that it follows the server's default. Needs `admin`. |
-| GET    | `/$/running?dataset=NAME`     | Lists the caller’s active queries as [`RunningQuery`](#running-queries) objects. The dataset filter is optional. Server administrators see all callers. |
-| GET    | `/$/running/{id}`             | Returns one active query by its `Sparkles-Query-Id`, and the progress of its operators when it was asked for. `Accept: text/event-stream` follows it. See [Live query progress](#live-query-progress). An unknown or inaccessible query returns `404`. |
-| DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
+| POST   | `/api/v1/datasets/{ds}/reasoning`             | Materializes inferences or previews with `?dryRun=true` (`profile`, `promotionCeiling`, `rules`, `vocabularies`, `threads`, `maxInferred`, input graphs, `rerun`, `full`). Returns a cancellable `Task`. See [Reasoning](#reasoning-status-and-diagnostics). |
+| GET    | `/api/v1/datasets/{ds}/reasoning`             | `ReasoningStatus`, or `{ "reasoning": null, "head": number }`. See [Reasoning status and diagnostics](#reasoning-status-and-diagnostics). |
+| PUT    | `/api/v1/datasets/{ds}/settings/reason-auto`        | Configures automatic re-runs (`enabled`, `debounceSeconds`, `maxDelaySeconds`, `promotionCeiling`). Returns `ReasoningStatus`; `409` when unrecorded, `403` on a read-only server. |
+| DELETE | `/api/v1/datasets/{ds}/settings/reason-auto`        | *Extension.* Removes the dataset's own setting, so the server's `--auto-reason` applies again. Returns the `ReasoningStatus`. |
+| GET    | `/api/v1/datasets/{ds}/settings/reason-query`       | *Extension.* The dataset's query-time reasoning setting ([Automatic choice](#automatic-choice)), with live `routing` status for `profile: "auto"`, `owlQl` status for `owl-ql`, and the status of the cache of derived tables for callers with the metrics permission. |
+| PUT    | `/api/v1/datasets/{ds}/settings/reason-query`       | Sets query-time reasoning defaults (mode, profile, rules, input graphs, budget, stale policy). Returns the setting; `400 reasoning-setting` on invalid values, `403` when read-only. |
+| DELETE | `/api/v1/datasets/{ds}/settings/reason-query`       | *Extension.* Removes the setting, so queries read the materialized inferences by default again. |
+| GET    | `/api/v1/datasets/{ds}/reasoning/diagnostics` | `DiagnosticsReport`: OWL 2 RL inconsistency checks. |
+| POST   | `/api/v1/datasets/{ds}/reasoning/explain`     | *Extension.* Derivation trees for an inferred triple, from the facts the caller reads. See [Explanations](#explanations). |
+| GET | `/api/v1/datasets/{ds}/reasoning/diff` | *Extension.* Read-only entailment changes between retained states under one program. See [Entailment diffs](#entailment-diffs). |
+| POST | `/api/v1/datasets/{ds}/reasoning/justify` | *Extension.* Subset-minimal supports for a finding or an unsatisfiable class. See [Minimal justifications](#minimal-justifications). |
+| DELETE | `/api/v1/datasets/{ds}/reasoning`             | Drops materialized inferences. |
+| GET    | `/api/v1/datasets/{ds}/settings/rdfs`               | The dataset's RDFS-on-read setting, `{ "enabled": false }` when there is none. See [RDFS on read](#rdfs-on-read). |
+| PUT    | `/api/v1/datasets/{ds}/settings/rdfs`               | Sets RDFS on read using `{ "graph": IRI \| "default" }` or an RDF schema body (`Content-Type`). Needs `admin`; `400` malformed, `415` unsupported type, `403` read-only. |
+| DELETE | `/api/v1/datasets/{ds}/settings/rdfs`               | Removes RDFS on read. Needs `admin`. |
+| GET    | `/api/v1/datasets/{ds}/settings/describe`           | *Extension.* The dataset's DESCRIBE setting. See [DESCRIBE](#describe). |
+| PUT    | `/api/v1/datasets/{ds}/settings/describe`           | *Extension.* Replaces the DESCRIBE setting with the JSON object's options: `mode`, `labels`, `reifiers`, `maxTriples` and `maxDepth`. Needs `admin`. `400` for a malformed body, `403` on a read-only server. |
+| DELETE | `/api/v1/datasets/{ds}/settings/describe`           | *Extension.* Restores the DESCRIBE defaults. Needs `admin`. |
+| GET    | `/api/v1/datasets/{ds}/settings/aggregate-errors`   | *Extension.* How the dataset's aggregates read errors. See [Aggregate errors](#aggregate-errors). |
+| PUT    | `/api/v1/datasets/{ds}/settings/aggregate-errors`   | *Extension.* Sets the dataset's reading from the JSON object's `mode`, which is `jena`, `sparkles` or `spec`. Needs `admin`. `400` for a malformed body, `403` on a read-only server. |
+| DELETE | `/api/v1/datasets/{ds}/settings/aggregate-errors`   | *Extension.* Removes the dataset's reading, so that it follows the server's default. Needs `admin`. |
+| GET    | `/api/v1/server/queries?dataset=NAME`     | Lists the caller’s active queries as [`RunningQuery`](#running-queries) objects. The dataset filter is optional. Server administrators see all callers. |
+| GET    | `/api/v1/server/queries/{id}`             | Returns one active query by its `Sparkles-Query-Id`, and the progress of its operators when it was asked for. `Accept: text/event-stream` follows it. See [Live query progress](#live-query-progress). An unknown or inaccessible query returns `404`. |
+| DELETE | `/api/v1/server/queries/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
 | DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, the evaluation of a view, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset, or on the branch when the task works on a single branch, `read` on the whole dataset or branch for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task or one whose branch was renamed or deleted. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
-| POST   | `/$/cache/clear/{ds}`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
-| GET    | `/$/prefixes/{ds}`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
+| POST   | `/api/v1/datasets/{ds}/cache/evictions`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
+| GET    | `/api/v1/datasets/{ds}/prefixes`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
 | POST/PUT | `/{ds}/prefixes`           | Binds `prefix` to `uri`, given in the query, a form or a JSON body `{prefix, uri}`, in the runtime layer of the [prefixes kind](#prefixes), and clears a removal of the name. Names may be up to 256 bytes and IRIs up to 4096, and the IRI must be absolute. An invalid name or IRI is a `400`. So is a new prefix once the dataset has `--max-prefixes` (1000) of them, counting removals. Replacing an existing binding is fine. A name the settings file locks is a `409` with the code `locked-by-config`, unless the binding restates the locked IRI. Prefixes of loaded data are added up to the same limit, and they skip names the settings file declares or locks and names the dataset removed. Prefixes are metadata, so no commit is made. |
 | DELETE | `/{ds}/prefixes?prefix=p`    | Removes a stored binding and returns `204`. For a name the settings file declares, it also stores a removal, so the declared prefix stops applying until a settings reset of the name. A locked name is a `409` with `locked-by-config`. A name that is neither stored nor declared, or is already removed, is a `404`. |
@@ -969,7 +972,7 @@ type Task = {
                             // except for callers with server-admin
   phase?: string;           // the step of a running task; see Task progress
   estimatedRemainingMs?: number; // the predicted time to the end of the counted step
-  cancellable: boolean;     // DELETE /$/tasks/{id} would be accepted now
+  cancellable: boolean;     // POST /api/v1/server/tasks/{id}/cancel would be accepted now
   detail?: object;          // a typed result, for task kinds that have one
   // Fuseki's names
   taskId: string;           // the id
@@ -1047,7 +1050,7 @@ type RunningQuery = {
   memoryLimitBytes?: number; // absent without a memory limit
   timeoutMs?: number;        // absent without a timeout
   metadata?: string;         // the tx_metadata of a Bolt client, as text
-  // the rest only from /$/running/{id}, for a query sent with Sparkles-Progress: true
+  // the rest only from /api/v1/server/queries/{id}, for a query sent with Sparkles-Progress: true
   plan?: CursorPlan;                // the planned tree, and the executed one after the end
   nodes?: OperatorProgress[];       // each operator before those below it
   hotspots?: { id: string; operator: string; selfMs: number; share: number; hot: boolean }[];
@@ -1074,7 +1077,7 @@ type OperatorProgress = {
 };
 ```
 
-`GET /$/running`, `GET /$/running/{id}` and the `202` of a cancellation use this form. It
+`GET /api/v1/server/queries`, `GET /api/v1/server/queries/{id}` and the `202` of a cancellation use this form. It
 never carries the text of the query or its bindings. The members from `plan` on are
 described under [Live query progress](#live-query-progress), and the plan names the
 patterns of the query.
@@ -1119,7 +1122,7 @@ stored queries. A client that wants to follow the query also sends an `X-Request
 its own, since it then knows the ID before the response starts.
 
 ```sh
-curl -N -H 'Accept: text/event-stream' http://localhost:3030/$/running/slow-1 &
+curl -N -H 'Accept: text/event-stream' http://localhost:3030/api/v1/server/queries/slow-1 &
 curl -H 'Sparkles-Progress: true' -H 'X-Request-Id: slow-1' \
   --data-urlencode 'query=SELECT ...' http://localhost:3030/ds/sparql
 ```
@@ -1135,7 +1138,7 @@ dataset. After the caller's grants or the policy change, an active query keeps i
 without the plan and the counts and can still be cancelled, its stream answers `403` with
 the code `access-changed`, and an ended query answers `404`.
 
-`GET /$/running/{id}` with `Accept: application/json` returns the `RunningQuery` as it is
+`GET /api/v1/server/queries/{id}` with `Accept: application/json` returns the `RunningQuery` as it is
 at that moment. With `Accept: text/event-stream` it returns these events.
 
 | Event | Data |
@@ -1149,7 +1152,7 @@ A stream waits up to five seconds for a query that has not arrived, so it can be
 first. The query stays readable for 60 seconds after its end, with the state `ended` in
 JSON and an `end` event in a stream. The server keeps at most 128 ended queries, whose
 plans and counts take at most 32 MiB together, and drops the oldest first. The list
-`/$/running` shows none of them. A stream on a query without the header answers `409` with
+`/api/v1/server/queries` shows none of them. A stream on a query without the header answers `409` with
 the code `no-progress`.
 
 `outcome` is that of the response. It is `ok` when the whole answer was written, also for
@@ -1285,7 +1288,7 @@ with the defaults. A delta of 35,000 deletions already reaches the adjusted
 threshold. The absolute trigger still applies if set below the floor.
 
 A `0` turns off the corresponding absolute size, idle or age trigger. A dataset's own
-settings at `/$/compaction/{ds}` override the built-in defaults. `--no-auto-compact`
+settings at `/api/v1/datasets/{ds}/settings/compaction` override the built-in defaults. `--no-auto-compact`
 turns automatic compaction off for every dataset.
 
 **Partial compaction.** When the delta's quads use only terms the dataset already has, a
@@ -1301,7 +1304,7 @@ more than 32,768 distinct subject or node characteristic sets keeps the sets it 
 before and counts the nodes of new ones in the remainder, where a rebuild can keep a
 different selection of the rare ones. Terms that no quad uses any more stay in the
 vocabulary until a full compaction.
-The `partial` setting in `/$/compaction/{ds}` chooses between `auto`, `always`, and `off`.
+The `partial` setting in `/api/v1/datasets/{ds}/settings/compaction` chooses between `auto`, `always`, and `off`.
 
 **When not.** A due compaction waits while the previous one ended less than
 `minIntervalSeconds` ago, or after a failed one (one minute, doubling up to an hour). It
@@ -1314,7 +1317,7 @@ lacks room for the new generation plus `--min-free-disk-mb`. At most
 takes a `--max-tasks` slot only when one is free. Automatic compactions never queue
 behind other tasks. A manual compaction waits for none of these.
 
-**Settings.** `GET /$/compaction/{ds}` returns the status. `PUT` replaces the dataset's own
+Compaction settings use `GET /api/v1/datasets/{ds}/settings/compaction` to return the status. `PUT` replaces the dataset's own
 settings with a JSON object of the settings above, and `DELETE` removes them. Both return
 the status. A persistent dataset keeps its settings in `compaction.json` in its
 directory, which backups and clones leave out. An in-memory dataset keeps them for as long
@@ -1354,7 +1357,7 @@ type CompactionStatus = {
 shows it in its Storage panel. A compaction task's message starts with `auto:` when the
 policy started it, and names the trigger, the time, how many blocks a partial compaction
 rewrote, the commits it carried over and how long it held the writer lock. A compaction
-is cancellable with `DELETE /$/tasks/{id}`. A bulk commit during the build makes it moot,
+is cancellable with `POST /api/v1/server/tasks/{id}/cancel`. A bulk commit during the build makes it moot,
 and it ends with `abandoned` in its message. An in-place restore cancels a running
 compaction of its dataset.
 
@@ -1375,7 +1378,7 @@ tasks. After a failed or cancelled transfer the next one waits a minute, which d
 with each failure up to an hour. A replica and a read-only server move no ranges, and a
 branch waits while its dataset is a replica.
 
-`GET /$/tiering/{ds}` needs `read` on the dataset and takes `branch`. It looks at local
+`GET /api/v1/datasets/{ds}/tiering` needs `read` on the dataset and takes `branch`. It looks at local
 files and never contacts the bucket.
 
 ```ts
@@ -1466,7 +1469,7 @@ the load.
 
 `tdb2:location` is otherwise ignored, because Sparkles keeps its databases under its data
 directory. `tdb2:unionDefaultGraph` must match `--union-default-graph`. Inferences are
-materialized once, and later writes follow `--auto-reason` or `PUT /$/reason/{ds}/auto`.
+materialized once, and later writes follow `--auto-reason` or `PUT /api/v1/datasets/{ds}/settings/reason-auto`.
 Anything without a counterpart is refused with a `400` that names it. That covers access
 control in the description, which belongs in the `--auth-config` file, timeouts of the
 server, the dataset or an endpoint, which `serve --timeout` and `--update-timeout` set for
@@ -1500,7 +1503,7 @@ language tag validator answers in HTML only. A missing parameter is a `400`.
 
 ## Schema discovery
 
-`GET /$/schema/{ds}` reports a dataset’s [classes and predicates](specs/C02-schema-discovery.md) in three layers:
+`GET /api/v1/datasets/{ds}/schema` reports a dataset’s [classes and predicates](specs/C02-schema-discovery.md) in three layers:
 
 * **observed** holds exact counts over the selected graphs at one snapshot. A triple
   stored in several selected graphs counts once. These counts measure the current data and
@@ -1706,10 +1709,10 @@ requests make. The declarations follow the description as the triples that asser
 tags.
 
 The CLI equivalent prints the complete report without pagination:
-`sparkles schema --loc DB [--graph default|union|IRI] [--declared-graph G]
+`sparkles graph schema --store DB [--graph default|union|IRI] [--declared-graph G]
 [--no-inferences] [--declared asserted|all] [--subject-classes] [--shapes SOURCE]…
 [--format text|json|void|turtle] [--timeout S] [--max-entries N]`, or `--data FILE…` in
-place of `--loc`. `--profiles [--class IRI]…` prints [class profiles](#class-profiles)
+place of `--store`. `--profiles [--class IRI]…` prints [class profiles](#class-profiles)
 instead, and `--diff FROM [--to TO]` a [schema diff](#schema-diffs), each as `text` or
 `json`. `json` is the `SchemaSummary` with every item and `next: null`. `text`
 prints one line per class and per predicate, a line of subject classes under each
@@ -1738,13 +1741,13 @@ cursor issued with it does not continue a listing without it.
 
 ### Class profiles
 
-`GET /$/schema/{ds}/profiles` returns a [profile](specs/C02-schema-discovery.md#6-phasing)
+`GET /api/v1/datasets/{ds}/schema/profiles` returns a [profile](specs/C02-schema-discovery.md#6-phasing)
 for each class with instances. It lists the predicates those instances use and the
 predicates that point at them. The instances of a class are the
 subjects typed with it in the selection, as the report counts them, so subclass
 instances count under a superclass only when the selection holds materialized
 inferences. A subject with several classes counts under each. The parameters `graph`,
-`reasoning`, `timeout` and `at` are those of `/$/schema/{ds}`, and `class` (repeatable)
+`reasoning`, `timeout` and `at` are those of `/api/v1/datasets/{ds}/schema`, and `class` (repeatable)
 profiles only the classes it names. A named class without instances gets an empty
 profile.
 
@@ -1773,12 +1776,12 @@ type ClassProfiles = {
 
 The counts are measurements of one snapshot, like the report's. A profile costs one pass
 over the selection's `rdf:type` triples and, per predicate, one pass over `POS[p]` and one
-over `PSO[p]`. Errors are those of `/$/schema/{ds}`, and `400` also covers a malformed
+over `PSO[p]`. Errors are those of `/api/v1/datasets/{ds}/schema`, and `400` also covers a malformed
 `class`.
 
 ### Graph overview
 
-`POST /$/graph/{ds}/groups` returns a [graph overview](specs/U06-large-graph-rendering.md#3-server-and-api-changes)
+`POST /api/v1/datasets/{ds}/graph/groups` returns a [graph overview](specs/U06-large-graph-rendering.md#3-server-and-api-changes)
 with counts of edges between groups. It can group the instances of a class, subdivide
 a group from a previous response or group the entire dataset by GraphRAG community.
 The Rust library gives
@@ -1852,7 +1855,7 @@ to some graphs or under protections of triples sees only what its own queries wo
 read. The route needs `read` through the `query` endpoint, takes `timeout` and
 `reasoning` as `/{ds}/sparql` does, waits for a grant of the query memory pool like a
 query, and answers `408`, `503` and `507` as a query does. A request names its branch
-with `?branch=`, as the other dataset routes under `/$/` do, and a `branch` member of the
+with `?branch=`, as the other dataset routes under `/api/v1/datasets/{ds}/` do, and a `branch` member of the
 body is a `400`. Answers are kept per branch, commit, view and request, at most 64 of
 them and 16 MiB in all, so opening the same group again at the same commit is
 immediate. The view in that key holds the caller's graphs, the protections of triples
@@ -1888,7 +1891,7 @@ they were at that point of main.
 
 ### Facets
 
-`POST /$/graph/{ds}/facets` returns [facet counts](specs/U11-linked-views.md#32-phase-2-prerequisite-a-facets-route)
+`POST /api/v1/datasets/{ds}/graph/facets` returns [facet counts](specs/U11-linked-views.md#32-phase-2-prerequisite-a-facets-route)
 for Explore and the query page. It counts entities by the values of up to six properties.
 The Rust library gives the same answer through `ds.graph().facets`.
 
@@ -1966,11 +1969,11 @@ JVM do not bind it.
 
 ### Schema diffs
 
-`GET /$/schema/{ds}/diff?from=…[&to=…]` compares the [schema reports](specs/C02-schema-discovery.md#6-phasing)
+`GET /api/v1/datasets/{ds}/schema/diff?from=…[&to=…]` compares the [schema reports](specs/C02-schema-discovery.md#6-phasing)
 for two states of the dataset. `from` and `to` take the values `at` takes, such as `42`, `commit:42`,
 `time:<RFC 3339>` or `snapshot:<name>`, and `to` defaults to the head. Both states must
 still be readable, as they must be for point-in-time queries. The selection parameters are those of
-`/$/schema/{ds}`. The head's report comes from the dataset's kept report, and an older
+`/api/v1/datasets/{ds}/schema`. The head's report comes from the dataset's kept report, and an older
 state's report is computed for the request.
 
 ```ts
@@ -2055,7 +2058,7 @@ type PropertyConstraint = {
 };
 ```
 
-`GET /$/schema/{ds}/constraints` answers `{schemaFormat, dataset, snapshot: {version,
+`GET /api/v1/datasets/{ds}/schema/constraints` answers `{schemaFormat, dataset, snapshot: {version,
 generation}, constraints}` with the layer alone, without counting anything. It takes
 `shapes` and `at`. The layer is built for every request and is not cached with the
 report. With `at`, shapes graphs are read at that state, and the guard's shapes are
@@ -2085,7 +2088,7 @@ named.
 
 ### Drafted shapes
 
-`GET /$/schema/{ds}/shapes` [drafts SHACL shapes and a ShEx schema](specs/C02-schema-discovery.md#11-phase-4-shapes-drafted-from-the-data) from the data, as a
+`GET /api/v1/datasets/{ds}/schema/shapes` [drafts SHACL shapes and a ShEx schema](specs/C02-schema-discovery.md#11-phase-4-shapes-drafted-from-the-data) from the data, as a
 starting point for [write-time validation](#write-time-validation). Each class with
 instances gets one node shape with `sh:targetClass`, and each predicate its instances
 use gets a property shape. The instances of a class are its SHACL instances: the
@@ -2125,7 +2128,7 @@ the threshold is listed as rejected with the same counts.
 
 | Param | Default | Meaning |
 |---|---|---|
-| `graph` | `default` | As for `/$/schema/{ds}`. |
+| `graph` | `default` | As for `/api/v1/datasets/{ds}/schema`. |
 | `reasoning` | `false` | Include the inferred graph, as write-time validation's `includeInferences` does. |
 | `support` | `1` | The threshold, in (0, 1]. |
 | `class` | every class with instances outside the built-in namespaces | Draft these classes only (repeatable IRIs). |
@@ -2170,18 +2173,18 @@ list the class and its subclasses, `EXTRA rdf:type { rdf:type [ex:C ex:Sub] + }`
 the shape map selects the direct instances of each class. `sh:uniqueLang` has no ShEx
 counterpart and is left out of it, and so are date ranges, since ShEx has numeric facets
 only. `sh:node` is `@<shape>` in ShEx, and `sh:or` of datatypes is `(A OR B)`. The draft reads only the graphs the caller may read,
-and the errors are those of `/$/schema/{ds}`. Installing a draft is a separate step: send
-the Turtle to `PUT /$/validation/{ds}` with `mode: "warn"`, or use the schema browser's
+and the errors are those of `/api/v1/datasets/{ds}/schema`. Installing a draft is a separate step: send
+the Turtle to `PUT /api/v1/datasets/{ds}/settings/validation` with `mode: "warn"`, or use the schema browser's
 **Draft shapes** dialog.
 
-`sparkles schema --loc DB --draft-shapes [--support S] [--closed] [--max-in N]
+`sparkles graph schema --store DB --draft-shapes [--support S] [--closed] [--max-in N]
 [--max-count N] [--max-inverse N] [--class IRI]… [--min-instances N] [--with-inferences]
 [--format turtle|shexc|json]` prints the draft, and the MCP tool `draft_shapes` returns
 it to an agent. The Rust API is `sparkles::schema::draft_shapes`.
 
 ### Clone
 
-`POST /$/datasets/{ds}/clone` [copies one consistent snapshot](specs/C06-clone-to-sandbox.md) of `{ds}` into a new,
+`POST /api/v1/datasets/{ds}/clone` [copies one consistent snapshot](specs/C06-clone-to-sandbox.md) of `{ds}` into a new,
 independent dataset. Use it to try updates, reasoning or loads without touching the
 original. Parameters come from the query string, a form body or a JSON body:
 
@@ -2210,7 +2213,7 @@ same answers without them in the meantime.
 
 #### Archive transfer
 
-`GET /$/export/{ds}` streams `application/vnd.sparkles.export` for a dataset admin.
+`GET /api/v1/datasets/{ds}/archive` streams `application/vnd.sparkles.export` for a dataset admin.
 The `branch` and `at` parameters select the source. A clone POST with that media
 type takes the destination in `?name=NEW`. A JSON clone request can instead name
 a remote dataset with `{"name":"NEW","remote":{"url":"https://a.example/prod","branch":"dev","at":"commit:57","credential":"prod"}}`.
@@ -2351,7 +2354,7 @@ type DatasetOrigin = {            // origin.json in the clone's directory
 };
 ```
 
-`sparkles clone --loc SRC --to DST [--inferences copy|drop] [--at SEL] [--graph G]…
+`sparkles dataset clone --store SRC --to DST [--inferences copy|drop] [--at SEL] [--graph G]…
 [--mode auto|link|rebuild] [--jobs copy|drop]` does the same offline. `DST` must not
 exist or must be empty. `SRC` must be a database that no server has open. A run that
 stops before it finishes leaves a `DST.clone-tmp-PID` directory, which the next run into
@@ -2363,7 +2366,7 @@ With `jobs=copy`, the clone receives the source's runs, outbox deliveries and re
 jobs as they were at the copied commit. Every run, attempt, publication and delivery has a
 new id, so nothing in the clone shares an identity or a lease with the source, and no
 lease token of the source works there. Work that had not ended is paused, as it is after a
-[restore](#durable-jobs). `POST /$/jobs/{name}/recover` with an empty body reads the
+[restore](#durable-jobs). `POST /api/v1/datasets/{name}/jobs/recover` with an empty body reads the
 recovery of the clone, and with `{"resume": [run ids]}` it releases selected runs. Paused
 deliveries and recurring jobs are released through their own routes. The `reason` of a
 paused run names the run it was copied from. The source keeps its own work and leases.
@@ -2423,7 +2426,7 @@ they were read and, when they were, gives the graph, the materialization's profi
 query. Without a materialization it is `{"included": false}` and the read covers the
 asserted axioms. An edit or a diff with `inferences` is `400`.
 
-`GET /$/ontology/{ds}` answers the ontology header, the counts of declared entities by
+`GET /api/v1/datasets/{ds}/ontology` answers the ontology header, the counts of declared entities by
 kind and of axioms by type, the graphs read, the imports and whether each resolved, the
 number of triples read and unmapped, and the first 100 diagnostics. The counts cover the
 terminology, which is everything but the class and property assertions. Its `ETag` names
@@ -2516,7 +2519,7 @@ them. This costs memory proportional to the signature. A read refuses more than
 entities, with an invalid-request error. The existing request deadline and cancellation
 also apply. A stopped read returns an error, never partial counts or conformance.
 
-`GET /$/ontology/{ds}/axioms` lists the axioms, 100 at a time by default and at most
+`GET /api/v1/datasets/{ds}/ontology/axioms` lists the axioms, 100 at a time by default and at most
 10,000 (`limit`, `offset`, and `next` in the answer). `type` keeps the axiom types it
 lists, comma separated, and `about` keeps the axioms that mention an IRI. In an asserted
 listing, an `about` IRI that the ontology neither declares nor uses is `404`. `assertions=true` adds the
@@ -2568,12 +2571,12 @@ refusals and those of branch selection, authentication, the rate limiter and the
 admission, which answer before the route. A stop or a deadline ends the page while it is scanned, rendered
 or serialized, even when one equivalence of an inconsistent ontology names every class.
 
-`GET /$/ontology/{ds}/entities` lists the entities the ontology declares or, in a lenient
+`GET /api/v1/datasets/{ds}/ontology/entities` lists the entities the ontology declares or, in a lenient
 read, types by their use, as `{kind, iri}` in IRI order, 100 at a time by default and at
 most 10,000 (`limit`, `offset`, and `next` in the answer). `kind` keeps the kinds it
 lists, comma separated, such as `Class,ObjectProperty`.
 
-`GET /$/ontology/{ds}/search?q=TEXT` searches the entities of the ontology for a
+`GET /api/v1/datasets/{ds}/ontology/search?q=TEXT` searches the entities of the ontology for a
 typeahead or a results page. An entity is an IRI that some graph types as an OWL class,
 property, named individual or datatype, an RDFS class, property or datatype, or a SKOS
 concept, concept scheme or collection. The search matches its labels (`rdfs:label`,
@@ -2633,7 +2636,7 @@ branch's entity index already reflected the head, applied the changes of later c
 or was built for this request, which the first search of a branch after the server
 starts does.
 
-`GET /$/ontology/{ds}/hierarchy` answers one level of a hierarchy for the ontology
+`GET /api/v1/datasets/{ds}/ontology/hierarchy` answers one level of a hierarchy for the ontology
 browser and for trees that open one level at a time. It reads the store's indexes and
 not the whole ontology for the ordinary asserted path. Strict materialized hierarchy
 counts and reduction can inspect more rows than the returned page. `kind` is
@@ -2674,7 +2677,7 @@ source-pinned contract below.
       "http://purl.obolibrary.org/obo/GO_0043231"]], "truncated": false } }
 ```
 
-`GET /$/ontology/{ds}/individuals` pages named individuals by asserted named type.
+`GET /api/v1/datasets/{ds}/ontology/individuals` pages named individuals by asserted named type.
 Without a selector, `groups` holds type buckets as `{ type, total }`, where `type` is a
 name object with the hierarchy route's name fields. A null type identifies Untyped.
 With `type=IRI`, `individuals` lists named members of that asserted class. With
@@ -2704,7 +2707,7 @@ A candidate before the cursor or outside the returned page does not trigger that
 Root discovery and Untyped reads apply the type cap to every individual they
 examine, and direct lookup applies it to its individual. Type lists are never truncated.
 
-`GET /$/ontology/{ds}/term?iri=IRI` answers what the graphs read say about one entity
+`GET /api/v1/datasets/{ds}/ontology/term?iri=IRI` answers what the graphs read say about one entity
 for the ontology browser's pages, again from the store's indexes without reading the
 whole ontology. `statements` are the entity's triples whose object is an IRI or a
 literal, each with its `property`, `value`, `graph` and the `annotations` that a
@@ -2740,7 +2743,7 @@ syntax. An IRI that the graphs read do not mention is `404`. The route takes `gr
 contract below. An asserted JSON answer carries the commit as its entity tag and answers `If-None-Match` and `If-Match`, and a
 download carries the commit in its headers without an entity tag.
 
-`GET /$/ontology/{ds}/entity?iri=IRI` answers what the ontology says about one entity.
+`GET /api/v1/datasets/{ds}/ontology/entity?iri=IRI` answers what the ontology says about one entity.
 `kinds` lists the kinds the IRI has, and `labels` and `annotations` its `rdfs:label`
 literals and annotation assertions. Each kind adds a member. `class` has
 `superClasses`, `subClasses`, `equivalentClasses`, `disjointClasses`, `disjointUnions`,
@@ -2803,7 +2806,7 @@ expression other than a class is an object with its `type` and members such as
 The ontology summary, profile check and the `axioms`, `entities`, `entity`, `search`,
 `hierarchy`, `individuals`, `term` and `classification` reads accept `imports=fetch`. The
 read then first fetches each import of its closure that resolves to no graph, as
-`POST /$/ontology/{ds}/imports/fetch` does, through the outbound policy into a graph and
+`POST /api/v1/datasets/{ds}/ontology/imports/fetch` does, through the outbound policy into a graph and
 an import-map entry in its own commit, and answers `fetchedImports` and `fetchWarnings`.
 It needs a writable server, admin access to the dataset, an unprotected branch and the
 head, and has no entity tag. With authentication on, each fetching read passes the origin and
@@ -2826,7 +2829,7 @@ local files, custom import targets and restricted views, and store each document
 in the graph named by its import IRI. Native handles do not update a server import map.
 Historical and transaction reads cannot fetch.
 
-`POST /$/ontology/{ds}/check` takes `graph`, `imports`, `mode`, `profiles` (`el`, `ql`,
+`POST /api/v1/datasets/{ds}/ontology/check` takes `graph`, `imports`, `mode`, `profiles` (`el`, `ql`,
 `rl`, `dl` or `all`, with `dl` by default), `assertions` and `maxViolations`, and answers
 one report per profile. A report says whether the ontology conforms and lists at most
 `maxViolations` violations, 1,000 by default, with the total. Each violation has the rule
@@ -2839,7 +2842,7 @@ datatype map needs a lexical form of that datatype (§5.7), a datatype restricti
 facets and values from its datatype's facet space (§7.5), and a datatype that a datatype
 definition introduces cannot type a literal or be restricted (§9.4).
 
-`POST /$/ontology/{ds}/axioms` adds the axioms of `add` and removes those of `remove` in
+`POST /api/v1/datasets/{ds}/ontology/axioms` adds the axioms of `add` and removes those of `remove` in
 one commit. Each axiom is its JSON form or a string in functional-style syntax with the
 dataset's prefixes. A removed axiom takes its triples with it, including the blank nodes of its
 class expressions and lists, except those another axiom or triple still uses. Removing an
@@ -2854,7 +2857,7 @@ and kept. `addedAxioms` lists the axioms the edit wrote, declarations included, 
 list is cut. Each entry has the `type`, `ofn` and `axiom` of a listing. An added axiom of
 several classes or individuals, such as an `EquivalentClasses`, is listed whole when part
 of it was already present, so the lists do not always undo the edit. A revert of the
-edit's commit through `POST /$/revert/{ds}` undoes it exactly. The route takes the parameters of the other writes, such as `dryRun` and
+edit's commit through `POST /api/v1/datasets/{ds}/revert` undoes it exactly. The route takes the parameters of the other writes, such as `dryRun` and
 `receipt`, and an `If-Match` with the summary's tag. A non-merge edit with that tag
 returns `412` if the import targets change even when the commit stays the same.
 An axiom the forward mapping cannot
@@ -2862,7 +2865,7 @@ write, such as a `DisjointClasses` of one class, is `400` with code `invalid-axi
 Writing needs write access to the target graph, and a removal needs it on the graphs the
 removed triples are in.
 
-`DELETE /$/ontology/{ds}/entity?iri=IRI` removes an entity in one commit. It removes the
+`DELETE /api/v1/datasets/{ds}/ontology/entity?iri=IRI` removes an entity in one commit. It removes the
 entity's declarations, the axioms of the graphs read that mention it and the assertions
 about it that the store holds there, with the blank nodes of their expressions as an
 edit's removals do. The graphs, imports and mode are chosen as for the other routes, and
@@ -2872,7 +2875,7 @@ the ontology does not mention removes nothing and makes no commit. The route tak
 parameters of the other writes, such as `dryRun` and `receipt`, and an `If-Match` with
 the summary's tag, and it needs write access to the graphs the removed triples are in.
 
-`GET /$/ontology/{ds}/diff` lists the axioms that differ between the commits `from` and
+`GET /api/v1/datasets/{ds}/ontology/diff` lists the axioms that differ between the commits `from` and
 `to`, which take the forms of `at` and default to the head for `to`. The graphs, imports
 and mode are chosen as for the other routes. The terminology of each state is read as
 the summary reads it and the two sets of axioms are compared, so an axiom that moved
@@ -2925,13 +2928,13 @@ These facts do not establish classifier completeness or provide entailment proof
 
 ### Ontology review and refactoring
 
-The following operations use the dataset prefix `/$/ontology/{ds}` and the
+The following operations use the dataset prefix `/api/v1/datasets/{ds}/ontology` and the
 requested branch. The summary with `view=diagram` returns a read-only graph of
 declared entities and named hierarchy, domain, range and restriction edges. Each
 node carries `iri` and `kinds`. Edges include `source`, `target`, `kind`, `property`
 and `inverse`. Cardinality and functional edges include a numeric `count`.
 Check `truncated` before relying on the diagram for coverage. Read observed
-instance counts separately from `GET /$/schema/{ds}/profiles` at the same
+instance counts separately from `GET /api/v1/datasets/{ds}/schema/profiles` at the same
 commit with the same graph selector. The diagram refuses `metrics` and remote fetches.
 
 `POST /parse` accepts `{"as":"document","text":"Ontology: <urn:o> Class: <urn:C>"}`.
@@ -2944,7 +2947,7 @@ Smaller request memory budgets can lower these limits.
 `GET /iri-policy?graph=urn:terms` lists visible vocabulary resources and their
 IRI policies. Omit `graph` to list policies across the dataset. Only the caller's
 OBO ranges are shown. Reserve the IRI on main with
-`POST /$/resources/{id}/mint/{ds}` before applying the edit. A reservation
+`POST /api/v1/datasets/{ds}/catalog/resources/{id}/mint` before applying the edit. A reservation
 survives an abandoned edit.
 
 `POST /axioms?dryRun=true` previews a refactoring. Repeat the request without
@@ -3009,7 +3012,7 @@ under the usual write grants and revision checks. The response then includes
 
 ### Reading a kept classification
 
-`GET /$/ontology/{ds}/classification` reads an existing classification without running
+`GET /api/v1/datasets/{ds}/ontology/classification` reads an existing classification without running
 one. Only an explicit `justify` request starts private classifier trials. Only an
 explicit `imports=fetch` request can write to the dataset. `graph`, `imports`, `mode`, `branch`, `at`, `assertions` and
 `elOnly` select the asserted source and whether to read the terminology-only or
@@ -3020,7 +3023,7 @@ slot. Use the producing run's selectors for a dedicated read of its pinned resul
 Its named-class capabilities are direct parent and child
 equivalence groups, roots, equivalent named classes and unsatisfiability. The entity and
 axiom routes read the terminology-only kept result with `classification=kept`, and
-`GET /$/ontology/{ds}/axioms?classification=kept` refuses `assertions=true`. A result
+`GET /api/v1/datasets/{ds}/ontology/axioms?classification=kept` refuses `assertions=true`. A result
 also keeps the named object and data property hierarchies of its run and, from an
 assertion-inclusive classification, the direct named types of its named individuals.
 With `justify=IRI`, the read checks the target IRI at the requested page offset in
@@ -3134,7 +3137,7 @@ writes. The other ontology methods keep their existing behavior.
 
 ### Classifying an ontology
 
-`POST /$/ontology/{ds}/classify` classifies the ontology's terminology and, by default, the
+`POST /api/v1/datasets/{ds}/ontology/classify` classifies the ontology's terminology and, by default, the
 assertions the store holds, choosing the OWL 2 EL, Horn or disjunctive rules that the axioms
 need. It takes `graph`, `imports` and `mode` in the body, `at` as a query parameter and
 `assertions` in the body or the query string, and answers the inferred class hierarchy and
@@ -3299,7 +3302,7 @@ more. The OWL API calls these unparsed triples and reports them through its RDF 
 metadata. Sparkles calls them unmapped, since a read of the store maps stored triples and
 parses nothing.
 
-`POST /$/ontology/{ds}/parse` reads `text` in the OWL 2 Manchester Syntax as the value
+`POST /api/v1/datasets/{ds}/ontology/parse` reads `text` in the OWL 2 Manchester Syntax as the value
 that `as` names, which is `classExpression` by default or `dataRange`, `individual`,
 `literal` or `axiom`. It takes `graph`, `imports` and `mode` as the other routes do. A
 name is a full IRI in angle brackets, a prefixed name with the dataset's prefixes, a
@@ -3331,7 +3334,7 @@ span `start` and `end` in UTF-16 code units. A name that several entities share 
                  { "iri": "http://ex.org/old/Course", "kind": "Class", "label": "Course" }] }
 ```
 
-`POST /$/ontology/{ds}/dl-query` answers a class expression as Protégé's DL Query tab
+`POST /api/v1/datasets/{ds}/ontology/dl-query` answers a class expression as Protégé's DL Query tab
 does, with its equivalent classes, its direct and inferred superclasses and subclasses,
 and its instances. `expression` is Manchester text, functional-style text with
 `syntax: "functional"`, or the JSON form as an object. `answers` names the lists wanted,
@@ -3380,7 +3383,7 @@ caller whose grants limit endpoints needs the `query` endpoint.
   "counts": { "equivalents": 1, "directSuperclasses": 1, "subclasses": 1, "instances": 1 } }
 ```
 
-`POST /$/ontology/{ds}/guards` compiles the asserted terminology into SHACL Core shapes in
+`POST /api/v1/datasets/{ds}/ontology/guards` compiles the asserted terminology into SHACL Core shapes in
 Turtle. A reasoner reads an axiom such as a domain as a reason to infer a type, and never
 rejects data for it. The compiled shape reads the same axiom as a constraint on the data
 at hand, so a missing type or value is a violation. Two IRIs count as two values, even
@@ -3411,7 +3414,7 @@ refused with `400`, and one that passes the memory budget with `507`.
   "unmapped": 0 }
 ```
 
-The route installs nothing. The text of `shapes` goes to `PUT /$/validation/{ds}` as
+The route installs nothing. The text of `shapes` goes to `PUT /api/v1/datasets/{ds}/settings/validation` as
 `{"mode": "reject", "shapes": {"inline": "…"}}`. An installed guard does not follow later
 edits of the ontology, so the shapes are compiled again after one. The IRI of a shape is
 derived from its axiom and stays the same when other axioms change. `sh:class` and
@@ -3420,7 +3423,7 @@ graph that lacks the class hierarchy rejects an instance of a subclass where the
 superclass is required. The library answers the shapes with `Ontologies::shacl_guards`.
 The bindings and MCP have no operation for them.
 
-`POST /$/ontology/{ds}/module` extracts the syntactic locality module of a set of
+`POST /api/v1/datasets/{ds}/ontology/module` extracts the syntactic locality module of a set of
 entities. `seed` names classes, properties, individuals and datatypes by IRI, at most
 10,000 of them. For any axiom whose entities all lie in the answer's `signature`, the
 module entails it exactly when the ontology's axioms do, under the OWL 2 direct semantics.
@@ -3538,13 +3541,13 @@ to by the OWL 2 Mapping to RDF Graphs.
 
 ### Automatic classification
 
-A classification through `POST /$/ontology/{ds}/classify` runs within the request's
+A classification through `POST /api/v1/datasets/{ds}/ontology/classify` runs within the request's
 deadline. An ontology whose classification takes longer, such as SNOMED CT, is classified
 as a [durable job](#durable-jobs) of the built-in `classify` kind. A definition of that
 kind names at most one graph, which receives the taxonomy, and has concurrency 1. Only the
 server's own worker, `urn:x-sparkles:principal:builtin-worker`, claims its runs, so a
 definition's `workers` list is empty or names that principal alone, and
-`POST /$/jobs/{ds}/claim` never returns such a run.
+`POST /api/v1/datasets/{ds}/jobs/claim` never returns such a run.
 
 ```json
 {
@@ -3557,7 +3560,7 @@ definition's `workers` list is empty or names that principal alone, and
 ```
 
 A submission's payload takes `graph`, `imports`, `mode`, `assertions`, `elOnly`,
-`expansion` and `threads` with the meaning they have on `POST /$/ontology/{ds}/classify`
+`expansion` and `threads` with the meaning they have on `POST /api/v1/datasets/{ds}/ontology/classify`
 (`assertions` defaults to `true`), and refuses other members, `at` and `inferences`. A
 payload that reads the definition's graph is
 refused, and so is a recurring job whose payload is. The submitter must read every graph,
@@ -3596,7 +3599,7 @@ state. On a cache miss, an explicit classification can build a fresh result with
 its bounds. A dedicated kept GET reports the requested result's availability and
 starts no build. See [reading a kept classification](#reading-a-kept-classification).
 
-`GET`, `PUT` and `DELETE /$/ontology/{ds}/auto` read and change the dataset's automatic
+`GET`, `PUT` and `DELETE /api/v1/datasets/{ds}/settings/ontology-auto` read and change the dataset's automatic
 classification, which `<db>/ontology-classify.json` keeps as format 1. The body of `PUT`
 is `{"enabled": true, "definition": "classify", "payload": {...}, "debounceSeconds": 5,
 "maxDelaySeconds": 60}`, with every member but `enabled` optional, or `{"enabled": false}`.
@@ -3658,20 +3661,20 @@ reads add a digest of the map and vocabulary entries after their format, as in
 `W/"…:12:owl.0123456789abcdef"`, and such a tag still satisfies an edit's `If-Match` at
 that commit.
 
-`GET /$/ontology/{ds}/imports` answers the map, `{dataset, revision, admin, maxEntries,
+`GET /api/v1/datasets/{ds}/ontology/imports` answers the map, `{dataset, revision, admin, maxEntries,
 entries}`, with its revision as the entity tag. Each entry has `iri`, `graph` and `source`
 (`manual`, `catalog` or `fetch`), and may have `file`, `location`, `branch`, `commit`,
 `etag`, `digest` and `fetched`. A dataset administrator sees every entry, and another
 reader sees those whose graph holds triples it can read. The map belongs to the dataset,
 so every branch shares it. It holds at most 4,096 entries.
 
-`PATCH /$/ontology/{ds}/imports` takes `{"set": {IRI: graph}, "remove": [IRI]}` with
+`PATCH /api/v1/datasets/{ds}/ontology/imports` takes `{"set": {IRI: graph}, "remove": [IRI]}` with
 `admin`. A graph given as a string makes a manual entry, and a set value can instead be a
 whole entry, such as one that an `import-map-unwritten` answer lists, which is kept as
 given. The `If-Match` header must name the map's revision. A change without it or with `*`
 is `428`, and one that names an older revision is `412`.
 
-`POST /$/ontology/{ds}/imports/catalog` takes a multipart body with a `catalog` part, an
+`POST /api/v1/datasets/{ds}/ontology/imports/catalog` takes a multipart body with a `catalog` part, an
 OASIS XML catalog of at most 1 MiB and 1,000 entries, and one part per file it names,
 each named by the path the catalog gives. A `uri` entry whose relative `uri` names a part
 replaces the graph of its `name` with that file, and one whose `uri` is an absolute IRI
@@ -3683,7 +3686,7 @@ that ends inside an element, or that has a document type or entity declaration i
 and nothing outside the body is read. Blank nodes keep their identity within each file,
 also inside triple terms and composite literals, and stay distinct between files.
 
-`POST /$/ontology/{ds}/imports/fetch` takes `{"iri", "location"?, "graph"?}` with `admin`.
+`POST /api/v1/datasets/{ds}/ontology/imports/fetch` takes `{"iri", "location"?, "graph"?}` with `admin`.
 It downloads the location, which defaults to the entry's location and then to the IRI and
 must be `http` or `https`, through the server's outbound policy, makes the graph hold the
 document in one commit and writes the entry with its location, branch, commit, ETag,
@@ -3697,7 +3700,7 @@ head, and if the map cannot be written after the commit, the `500` answer
 
 ### Pattern-based axiom generation
 
-`POST /$/ontology/{ds}/patterns/preview` evaluates CSV or TSV spreadsheet rows against a
+`POST /api/v1/datasets/{ds}/ontology/patterns/preview` evaluates CSV or TSV spreadsheet rows against a
 declarative template or pattern specification without modifying the dataset, requiring
 dataset read access on the `query` endpoint. The JSON body takes `table` with `data` and
 an optional `format` of `auto`, `csv`, or `tsv`, `spec` with `mode` set to `robot` or
@@ -3721,7 +3724,7 @@ against both terminology and stored assertions, auto-declarations, estimated RDF
 and per-row diagnostics, together with the pattern preview entity tag (covering the head
 commit, import targets, and dataset prefix bindings) and commit headers.
 
-`POST /$/ontology/{ds}/patterns/apply` evaluates the table and specification under the
+`POST /api/v1/datasets/{ds}/ontology/patterns/apply` evaluates the table and specification under the
 writer lock against the head snapshot and commits all generated axioms in one atomic
 ontology edit, requiring dataset write access on the `update` endpoint. It enforces
 read-only mode, protected branches, target graph write grants, `If-Match` preconditions,
@@ -3736,8 +3739,8 @@ structural specification errors refuse the commit under either error policy.
 
 ### Real-time co-editing (Ontology Workbench)
 
-`GET /$/ontology/{ds}/coedit/presence`, `POST /$/ontology/{ds}/coedit/presence`,
-`DELETE /$/ontology/{ds}/coedit/presence` and `GET /$/ontology/{ds}/coedit/stream`
+`GET /api/v1/datasets/{ds}/ontology/coedit/presence`, `POST /api/v1/datasets/{ds}/ontology/coedit/presence`,
+`DELETE /api/v1/datasets/{ds}/ontology/coedit/presence` and `GET /api/v1/datasets/{ds}/ontology/coedit/stream`
 coordinate live editor presence and entity-axiom delta broadcasts per branch, graph and
 entity IRI. Rooms are keyed by the store's branch identifier so distinct branches and
 recreated branches never share presence or deltas. Read access on the dataset, branch and
@@ -3752,10 +3755,10 @@ global and per-principal room, session and connection limits (`429` when full), 
 byte and retained-buffer budgets, clean shutdown drain, credential, policy and evidence
 visibility revocation checks before each event, and masked delta recomputation for
 restricted subscribers and multi-graph writes. Live delta broadcasts cover
-`POST /$/ontology/{ds}/axioms` and `DELETE /$/ontology/{ds}/entity`, while other writes
+`POST /api/v1/datasets/{ds}/ontology/axioms` and `DELETE /api/v1/datasets/{ds}/ontology/entity`, while other writes
 reach open pages through the commit feed.
 
-`POST /$/ontology/{ds}/axioms` accepts optional `merge: true`, `ifHead` (base commit
+`POST /api/v1/datasets/{ds}/ontology/axioms` accepts optional `merge: true`, `ifHead` (base commit
 sequence, falling back to a single commit `If-Match` tag) and `entity` IRI. The handler
 plans the concurrent merge lock-free over the write's mutation scope (its named graphs
 and target graph) and verifies under the writer lock that the opened head still matches
@@ -3780,7 +3783,7 @@ caller's `diff` endpoint read view and set `remoteTruncated: true` when capped.
 | POST       | `/{ds}/upload`        | Multipart file upload. The format comes from the file name extension or the content type. Optional `graph` field. CSV and TSV tables are mapped to triples, as [CSV and TSV uploads](#csv-and-tsv-uploads) describes. |
 | POST/PATCH | `/{ds}/patch`         | Applies an RDF Patch in one commit, as Fuseki's `patch` operation. See [Applying RDF Patch](#applying-rdf-patch). |
 | POST       | `/{ds}/shacl`         | SHACL validation, as in Fuseki's `/{ds}/shacl`. See [SHACL validation](#shacl-validation). |
-| POST       | `/{ds}/shex`          | ShEx validation. This is a Sparkles extension; Fuseki has none. See [ShEx validation](#shex-validation). |
+| POST       | `/api/v1/datasets/{ds}/validation/shex`          | ShEx validation. This is a Sparkles extension; Fuseki has none. See [ShEx validation](#shex-validation). |
 
 Results are negotiated with `Accept` or, Fuseki style, the `format=` parameter. Fuseki's
 `output=` and `results=` are the same parameter, and its short names work: `json`, `xml`,
@@ -3907,7 +3910,7 @@ Query parameters beyond the standard protocol:
   projection or a slice of one scan skips the cache, since a SELECT cursor reads it in
   place from the index. The access log entry and the metrics are recorded once both the
   query and the response body have finished. Stored-query runs accept the same
-  `execution` option. The MCP tools, GraphQL, SPARQL diffs and `/{ds}/explain` collect
+  `execution` option. The MCP tools, GraphQL, SPARQL diffs and `/api/v1/datasets/{ds}/sparql/plan` collect
   their whole result because each returns one document.
 * `send=<n>` caps the number of rows serialized. For CONSTRUCT and DESCRIBE it applies
   only to native Sparkles JSON, which can signal truncation. RDF responses keep the
@@ -3932,7 +3935,7 @@ Query parameters beyond the standard protocol:
   it. It is meant for benchmarking, and `explain` accepts it too. `sparkles serve
   --result-cache-mb N` sets the server-wide cache budget (default 256, `0` disables the
   cache). The cache is keyed by snapshot version, so updates invalidate it.
-  `POST /$/cache/clear/{ds}` empties it. `nocache=true` also skips the cache of remote
+  `POST /api/v1/datasets/{ds}/cache/evictions` empties it. `nocache=true` also skips the cache of remote
   results that `SERVICE <cache:…>` uses ([SERVICE options](#service-options-loop-bulk-and-cache)).
 * `describe`, `describe-labels`, `describe-reifiers`, `describe-max-triples` and
   `describe-max-depth` choose how a DESCRIBE query describes a resource. See
@@ -4045,7 +4048,7 @@ The profiles are `http://www.w3.org/ns/json-ld#expanded`, `#compacted`, `#flatte
 The URL parameters select JSON-LD whatever `Accept` says. A `format` parameter that names
 another syntax takes precedence, and the answer is then written in that syntax unchanged. A
 `POST` query reads these parameters from its URL and not from its form body. A stored query
-at `/{ds}/queries/{name}` reads only the `Accept` header, since its URL parameters are the
+at `/api/v1/datasets/{ds}/stored-queries/{name}/run` reads only the `Accept` header, since its URL parameters are the
 query's own. `compact` without a context declares the prefixes of the answer.
 
 The server never fetches a remote context. `sparkles serve --jsonld-context IRI=FILE`
@@ -4111,7 +4114,7 @@ Both services list the following.
   setting has those limits. `spk:` is `urn:x-sparkles:`.
 * `sd:defaultDataset`, an `sd:Dataset` with its default graph and up to 1000 named
   graphs. Its `rdfs:seeAlso` links the dataset's VoID description,
-  `/$/schema/{ds}?format=turtle` (see [Schema discovery](#schema-discovery)).
+  `/api/v1/datasets/{ds}/schema?format=turtle` (see [Schema discovery](#schema-discovery)).
 
 Only a caller that may query the dataset gets a description, as for a query. Named graphs
 the caller may not read are left out. The `void:triples` counts of the graphs are given
@@ -4363,7 +4366,7 @@ Besides ARQ's aggregates above, it accepts `LATERAL`, `LET`, `SEMIJOIN`, `ANTIJO
 path forms `distinct(…)`, `multi(…)`, `shortest(…)` and `:p^:q`, CONSTRUCT templates with
 `GRAPH`, and Jena's composite datatypes with `FOLD` and `UNFOLD`, with ARQ's results. None of them changes the meaning of a SPARQL query. The
 Rust parser rejects them with `SparqlParser::with_arq_syntax(false)`, and
-`sparkles qparse --syntax sparql` checks a query as strict SPARQL without
+`sparkles tools parse-query --syntax sparql` checks a query as strict SPARQL without
 [ARQ extensions](specs/G06-arq-query-extensions.md).
 
 **`LATERAL { … }`** evaluates its group once for each solution of the patterns before it
@@ -4444,7 +4447,7 @@ WHERE { GRAPH ?g { ?s ?p ?o } }
   `quads` array as `[subject, predicate, object, graph]`. The default graph is
   `null`. RDF Thrift and RDF Protobuf encode each default graph statement as
   a triple message and each named graph statement as a quad message.
-* `sparkles query --results trig` or `--results nq` prints the quads. In Rust,
+* `sparkles query --format trig` or `--format nq` prints the quads. In Rust,
   `QueryResult::quads` holds them and `Dataset::construct_quads` returns everything as
   quads. In Python, `construct()` returns the triples and their `quads` attribute holds
   the named graphs' quads.
@@ -4558,7 +4561,7 @@ ARQ's `JSON` query form is not supported.
 
 ### Service cache
 
-`GET /$/service-cache/{ds}` returns the stored setting and the effective
+`GET /api/v1/datasets/{ds}/settings/service-cache` returns the stored setting and the effective
 `disk`, `diskCapacityBytes`, `ttlSeconds`, `diskEntries` and `diskBytes`.
 All three methods require dataset admin access. A read-only server permits only GET.
 `PUT` replaces the setting with a JSON object such as
@@ -4630,7 +4633,7 @@ request, dataset branch and graph view, so callers with different credentials, O
 or graph views never read each other's entries. Library users choose the scope with
 `QueryOptions::service_scope`. The cache holds `--service-cache-mb` (64) for the whole
 server, skips any entry larger than an eighth of that, and keeps no entry for a response
-that was cut short. `POST /$/cache/clear/{ds}` empties it, the `no_cache` query option
+that was cut short. `POST /api/v1/datasets/{ds}/cache/evictions` empties it, the `no_cache` query option
 skips it, and the dataset's statistics report it as `serviceCache`.
 
 A streamed query returns the solutions of a loop's first requests before it sends the
@@ -4668,7 +4671,7 @@ the files may take (`diskMb`, default `--service-cache-disk-mb`, 256) and the ti
 dataset's directory, named by the SHA-256 of its key, and the least recently used files
 are removed first. The files hold neither the caller's scope nor the user information,
 query string and fragment of the endpoint's URL. Backups and clones leave the directory
-out, `POST /$/cache/clear/{ds}` empties it, and turning `disk` off removes it. A file
+out, `POST /api/v1/datasets/{ds}/cache/evictions` empties it, and turning `disk` off removes it. A file
 from a newer release is neither read nor overwritten. A file whose read fails answers
 nothing and stays in place, with a warning in the server log. While it cannot be read, a
 new response does not replace it, and `se:cacheRm` neither removes nor counts it. Later
@@ -4733,7 +4736,7 @@ A request's `aggregate-errors` parameter sets the reading of one query, or of th
 clauses of one update at `/{ds}/update`. Without it the request takes the dataset's
 setting, and a dataset without a setting takes the server's
 default, which `sparkles serve --aggregate-errors` sets. The setting lives at
-`/$/aggregate-errors/{ds}`. `GET` needs read access and returns `mode`, `source`
+`/api/v1/datasets/{ds}/settings/aggregate-errors`. `GET` needs read access and returns `mode`, `source`
 (`dataset` or `default`) and the list of `modes`. `PUT` with `{"mode": "spec"}` sets the
 dataset's reading, and `DELETE` removes it. Both need admin, and a read-only server
 refuses them with `403`. A persistent dataset keeps its setting in
@@ -4747,11 +4750,11 @@ carry the `view-evaluated` warning. A plan's
 Group operator names the reading when it is not `jena`.
 
 ```sh
-curl -X PUT localhost:3030/$/aggregate-errors/ds -H 'Content-Type: application/json' \
+curl -X PUT localhost:3030/api/v1/datasets/ds/settings/aggregate-errors -H 'Content-Type: application/json' \
   -d '{"mode": "spec"}'
 curl 'localhost:3030/ds/sparql?aggregate-errors=sparkles' \
   --data-urlencode 'query=SELECT (MIN(?v) AS ?m) WHERE { OPTIONAL { ?s <http://example.org/p> ?v } }'
-sparkles query --loc db --aggregate-errors spec 'SELECT (AVG(?v) AS ?a) WHERE { ?s ?p ?v }'
+sparkles query --store db --aggregate-errors spec 'SELECT (AVG(?v) AS ?a) WHERE { ?s ?p ?v }'
 ```
 
 ### DESCRIBE
@@ -4761,7 +4764,7 @@ its WHERE clause binds. The dataset sets the default [description mode](specs/G0
 A request can override it.
 
 The three built-in modes are always available. To register a stored handler,
-send `{"mode":"query:links"}` to `PUT /$/describe/{ds}`. The dataset-visible stored
+send `{"mode":"query:links"}` to `PUT /api/v1/datasets/{ds}/settings/describe`. The dataset-visible stored
 query `links` must declare one `resource` parameter of type `term` or `iri` and
 contain a deterministic local CONSTRUCT without FROM. Each resource binds
 `?resource` under the caller's graph permissions. The merged graph shares one
@@ -4799,7 +4802,7 @@ protected from some triples, gets descriptions without them.
 On data without reifiers, `cbd` gives Jena's answer. Jena's `DescribeBNodeClosure`
 ignores reifiers, so `"reifiers": false` gives Jena's answer on any data.
 
-The setting lives at `/$/describe/{ds}`. `GET` needs read access. It returns every
+The setting lives at `/api/v1/datasets/{ds}/settings/describe`. `GET` needs read access. It returns every
 option, with `null` for a limit that is not set, along with `source` (`dataset` or
 `default`) and the list of `modes`. `PUT` replaces the setting with a JSON object of
 options, and the options it leaves out take their defaults. `DELETE` restores the
@@ -4807,11 +4810,11 @@ defaults. Both need admin, and a read-only server refuses them with `403`. A per
 dataset keeps its setting in `describe.json`.
 
 ```sh
-curl -X PUT localhost:3030/$/describe/ds -H 'Content-Type: application/json' \
+curl -X PUT localhost:3030/api/v1/datasets/ds/settings/describe -H 'Content-Type: application/json' \
   -d '{"mode": "scbd", "labels": true, "maxTriples": 10000}'
 curl 'localhost:3030/ds/sparql?describe=outgoing' --data-urlencode 'query=DESCRIBE <http://example.org/a>'
-sparkles describe-settings --loc db --set mode=scbd --set maxDepth=4
-sparkles query --loc db --describe outgoing --describe-labels 'DESCRIBE <http://example.org/a>'
+sparkles config set describe --store db  mode=scbd --set maxDepth=4
+sparkles query --store db --describe outgoing --describe-labels 'DESCRIBE <http://example.org/a>'
 ```
 
 A query request may set `describe=cbd|scbd|outgoing|query:NAME`, `describe-labels=true|false` and
@@ -4997,7 +5000,7 @@ message. Updates, Graph Store writes, uploads and RDF Patches also evaluate `If-
 and `If-None-Match` under the writer lock. A dry run needs the permission the write
 needs. A read-only server refuses it unless started with `--allow-dry-runs`.
 
-`POST /$/reason/{ds}?dryRun=true` previews a materialization with the same document. The
+`POST /api/v1/datasets/{ds}/reasoning?dryRun=true` previews a materialization with the same document. The
 run holds the writer lock and answers in the request instead of starting a task. It stops
 when the client disconnects or at the update timeout, also while it waits for the writer
 lock. `maxMemory` in the query string caps the bytes that the resolution of its imports and
@@ -5126,7 +5129,7 @@ the receipt of a successful response name the branch that the write was publishe
 even when it has been renamed since. These forms do not verify a reviewed `datasetId`,
 so a client compares `Sparkles-Dataset-Id` itself.
 
-For a reviewed upload, first check that `GET /$/branches/{ds}` returns
+For a reviewed upload, first check that `GET /api/v1/datasets/{ds}/branches` returns
 `uploadBranchIfMatch: true`. Send the same form of tag using the selected row's
 `id` and `head` on the ordinary multipart `POST /{ds}@{branch}/upload?receipt=true`.
 The existing upload tag rules still apply. Every server that can receive the
@@ -5337,12 +5340,12 @@ from `[A-Za-z0-9_-]` and starts with a letter or digit.
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET | `/$/queries/{ds}` | `read` | `{dataset, queries: [...]}`: each SPARQL definition the caller may see, without its text, with `name`, `kind` and `version`. `graphql` lists the GraphQL definitions when there are any, with `language` in place of `kind`. |
-| GET | `/$/queries/{ds}/{name}` | `read` | The definition with `name`, `dataset`, `kind` and `version`. `?version=N` reads an older version while it is kept and the caller may see it. `ETag: "v<N>"`. |
-| GET | `/$/queries/{ds}/{name}/versions` | `read` | The kept versions the caller may see, newest first. |
-| PUT | `/$/queries/{ds}/{name}` | `read` through `query`, `admin` for a dataset-visible definition or an update | Stores the JSON definition as the next version. The body may also carry `message`, or the request a `Sparkles-Commit-Message` header. `201` for a new query and `200` otherwise, with `changed: false` when the definition was already current. A `GET` answer can be sent back as is. |
-| DELETE | `/$/queries/{ds}/{name}` | `read` through `query`, `admin` for a dataset-visible definition | Removes the query and its versions (`204`). `If-Match` applies. |
-| GET, POST | `/{ds}/queries/{name}` | `read` through `query`, or `write` through `update` for a stored update | Runs the query or update. |
+| GET | `/api/v1/datasets/{ds}/stored-queries` | `read` | `{dataset, queries: [...]}`: each SPARQL definition the caller may see, without its text, with `name`, `kind` and `version`. `graphql` lists the GraphQL definitions when there are any, with `language` in place of `kind`. |
+| GET | `/api/v1/datasets/{ds}/stored-queries/{name}` | `read` | The definition with `name`, `dataset`, `kind` and `version`. `?version=N` reads an older version while it is kept and the caller may see it. `ETag: "v<N>"`. |
+| GET | `/api/v1/datasets/{ds}/stored-queries/{name}/versions` | `read` | The kept versions the caller may see, newest first. |
+| PUT | `/api/v1/datasets/{ds}/stored-queries/{name}` | `read` (`query`), or `admin` for dataset-visible definitions/updates | Stores the next version (`message` or `Sparkles-Commit-Message`). Returns `201` if new, `200` otherwise (`changed: false` when unchanged). |
+| DELETE | `/api/v1/datasets/{ds}/stored-queries/{name}` | `read` through `query`, `admin` for a dataset-visible definition | Removes the query and its versions (`204`). `If-Match` applies. |
+| GET, POST | `/api/v1/datasets/{ds}/stored-queries/{name}/run` | `read` through `query`, or `write` through `update` for a stored update | Runs the query or update. |
 
 `If-Match: "v<N>"` on a `PUT` stores only over version N, and `If-None-Match: *` stores
 only when the caller has no query of the name, otherwise the answer is `412`. The
@@ -5358,7 +5361,7 @@ kept. A `--read-only` server refuses changes with `403`. If `queries.json` canno
 read when the dataset opens, the server logs the error, lists no queries and refuses
 changes with `409` until the file is fixed or removed.
 
-**Running a query.** `GET /{ds}/queries/{name}?minAge=40` runs the query with `?minAge`
+To run a stored query, `GET /api/v1/datasets/{ds}/stored-queries/{name}/run?minAge=40` binds `?minAge`
 bound to `40`. Values come from the query string, from a form body, or from a JSON object
 body (`Content-Type: application/json`), where numbers and booleans may be JSON values.
 `$minAge=40` is the same as `minAge=40`. The run has the request parameters of
@@ -5526,7 +5529,7 @@ rule. Accounts of different sign-in methods, such as `user:ann` and
 administrator. The CLI and the libraries open the dataset directly and are trusted with
 the author that they name.
 
-**Running a metric.** `GET` or `POST /{ds}/queries/{name}?by=country` groups the value by
+To run a governed metric, `GET` or `POST /api/v1/datasets/{ds}/stored-queries/{name}/run?by=country` groups the value by
 the listed dimensions. `by` can be repeated, hold names separated by commas, or be an
 array in a JSON body. An undeclared dimension answers `400 metric-dimension`. The answer
 is always JSON.
@@ -5598,13 +5601,13 @@ readers then see only its dataset-visible versions. An admin's edit of a private
 keeps its owner. A run names another owner's private query with the
 `Sparkles-Query-Owner` header.
 
-`sparkles queries --loc DB list|get|versions|put|delete|run` manages and runs the
+`sparkles graph stored --store DB list|get|versions|put|delete|run` manages and runs the
 stored queries of a database directory (see [Usage](USAGE.md#stored-queries)). The Rust
 API is `sparkles::stored`.
 
 ## Temporal select
 
-`POST /{ds}/temporal/select` runs a [stored SELECT](#stored-queries) and checks the
+`POST /api/v1/datasets/{ds}/temporal/select` runs a [stored SELECT](#stored-queries) and checks the
 validity of each `?claim` at one [recorded state](#point-in-time-reads-and-snapshots).
 It needs `read` through the query endpoint and uses the caller's graph and triple
 permissions. The query cannot call a remote service or remove service cache entries.
@@ -5682,12 +5685,12 @@ branch that it writes to.
 
 | Method | Path | Result |
 |---|---|---|
-| GET | `/$/mappings/{ds}` | The mappings without their text, each with its kind, version, check summary and last run. |
-| PUT | `/$/mappings/{ds}/{name}` | Stores the body as the next version. `Content-Type` names the kind. |
-| GET | `/$/mappings/{ds}/{name}` | The text and metadata, or the text alone when `Accept` names the kind's media type. `?version=N` reads an older version. |
-| GET | `/$/mappings/{ds}/{name}/versions` | The kept versions, newest first. |
-| DELETE | `/$/mappings/{ds}/{name}` | Deletes the mapping and its versions. |
-| POST | `/{ds}/mappings/{name}/run` | Runs it and commits once. |
+| GET | `/api/v1/datasets/{ds}/mappings` | The mappings without their text, each with its kind, version, check summary and last run. |
+| PUT | `/api/v1/datasets/{ds}/mappings/{name}` | Stores the body as the next version. `Content-Type` names the kind. |
+| GET | `/api/v1/datasets/{ds}/mappings/{name}` | The text and metadata, or the text alone when `Accept` names the kind's media type. `?version=N` reads an older version. |
+| GET | `/api/v1/datasets/{ds}/mappings/{name}/versions` | The kept versions, newest first. |
+| DELETE | `/api/v1/datasets/{ds}/mappings/{name}` | Deletes the mapping and its versions. |
+| POST | `/api/v1/datasets/{ds}/mappings/{name}/run` | Runs it and commits once. |
 
 The media types are `text/turtle` for R2RML and RML, `application/yaml` for YARRRML,
 `application/csvm+json` for CSVW metadata and `application/sparql-query` for a template,
@@ -5722,7 +5725,7 @@ after receiving the files.
 A completed run returns the usual report. If the run is still queued or running,
 the server returns `202` and a task. Poll `GET /$/tasks/{id}` for progress and
 final counts. The caller that started the run and an administrator of the selected
-branch can request cancellation before commit with `DELETE /$/tasks/{id}`.
+branch can request cancellation before commit with `POST /api/v1/server/tasks/{id}/cancel`.
 
 Callers that read the whole branch see its mapping tasks. The caller that started a run
 follows its own task even when its grants cover only some graphs, and those grants show
@@ -5737,9 +5740,9 @@ Previews and anonymous callers that read only some graphs wait for the result on
 connection.
 
 ```sh
-curl -X PUT localhost:3030/$/mappings/ds/people -H 'Content-Type: application/yaml' \
+curl -X PUT localhost:3030/api/v1/datasets/ds/mappings/people -H 'Content-Type: application/yaml' \
   --data-binary @people.yml
-curl -X POST 'localhost:3030/ds/mappings/people/run?mode=replace' \
+curl -X POST 'localhost:3030/api/v1/datasets/ds/mappings/people/run?mode=replace' \
   -F file=@people.csv -F file=@cities.csv
 ```
 
@@ -5747,7 +5750,7 @@ curl -X POST 'localhost:3030/ds/mappings/people/run?mode=replace' \
 
 R2RML logical tables and RML sources of kind `urn:x-sparkles:connection:NAME` read the
 server's named connections, which the server-wide settings kind `connections` holds
-(`/$/server/settings/connections`, server `admin`, and `server.connections` in the
+(`/api/v1/server/settings/connections`, server `admin`, and `server.connections` in the
 settings file). Its one member, `connections`, maps names to descriptions. Sparkles
 opens SQLite files read-only and refuses PostgreSQL and DuckDB connections.
 
@@ -5817,16 +5820,16 @@ subqueries under `GRAPH ?g` are recompute nodes. A `FILTER` with a correlated `E
 one inside an expression, or one whose `*`, `?` or `{0,n}` path ends at a variable of the
 outer rows is maintained by the operator the plan names `ExistsFilter`, which evaluates
 the condition with the query engine for the rows a commit can have changed. The plan in
-`GET /$/views/{ds}/{name}` marks each operator `incremental` or `recompute`, with the
+`GET /api/v1/datasets/{ds}/views/{name}` marks each operator `incremental` or `recompute`, with the
 reason.
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET | `/$/views/{ds}` | `read` | `{dataset, views: [...]}`, each view with its definition and state but without its plan. |
-| GET | `/$/views/{ds}/{name}` | `read` | The view with its state, its columns, its rows counted with multiplicity, `stateBytes`, the passes run and skipped, `passMs`, `recomputeMs`, `evaluation` and its plan. A caller who may not read the view's rows gets neither `rows` nor `stateBytes`, here or in the list. |
-| PUT | `/$/views/{ds}/{name}` | `admin` | Defines or replaces the view and starts its first evaluation as a `view-build` task. `201` for a new view, `200` otherwise, with the plan and `task`. Cancelling the task suspends the view until a rebuild. A definition larger than 1 MiB is `400 invalid-view`. |
-| DELETE | `/$/views/{ds}/{name}` | `admin` | Removes the view and its state (`204`). The triples of a graph view stay in an ordinary graph unless `?dropGraph=true` deletes them on every branch, which needs `admin` on every branch. |
-| POST | `/$/views/{ds}/{name}/rebuild` | `admin` | Evaluates the view again from scratch as a task and lifts a suspension (`202`), including the pause of a restored or cloned view. A `--read-only` server answers `403`. |
+| GET | `/api/v1/datasets/{ds}/views` | `read` | `{dataset, views: [...]}`, each view with its definition and state but without its plan. |
+| GET | `/api/v1/datasets/{ds}/views/{name}` | `read` | Returns view state, columns, multiplicity rows, `stateBytes`, pass counters, timings, `evaluation`, and plan. Restricted callers omit `rows` and `stateBytes`. |
+| PUT | `/api/v1/datasets/{ds}/views/{name}` | `admin` | Defines or replaces the view and starts a `view-build` task (`201` new, `200` updated). Cancelling suspends the view. Definitions over 1 MiB return `400 invalid-view`. |
+| DELETE | `/api/v1/datasets/{ds}/views/{name}` | `admin` | Removes the view and its state (`204`). The triples of a graph view stay in an ordinary graph unless `?dropGraph=true` deletes them on every branch, which needs `admin` on every branch. |
+| POST | `/api/v1/datasets/{ds}/views/{name}/rebuild` | `admin` | Evaluates the view again from scratch as a task and lifts a suspension (`202`), including the pause of a restored or cloned view. A `--read-only` server answers `403`. |
 
 A view's `state` is `building` while it is evaluated, `current` at the head commit,
 `behind` with `commits` while its pass runs after a commit, `suspended` with a `reason`
@@ -5911,8 +5914,8 @@ When the record of marks is missing or cannot be verified, those callers see no 
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET | `/$/view-graphs/{ds}` | `admin` on every branch | `{dataset, graphs: [{graph, view?, undeclassified}]}`, the graphs reserved for views and those that are marked. |
-| POST | `/$/view-graphs/{ds}/declassify` | `admin` on every branch | Removes the mark of `{"graph": IRI}` and records `view_graph_declassified` in the audit log. `404` when the graph is not marked, and `409 view-graph` while a view without `declassify` writes it. |
+| GET | `/api/v1/datasets/{ds}/view-graphs` | `admin` on every branch | `{dataset, graphs: [{graph, view?, undeclassified}]}`, the graphs reserved for views and those that are marked. |
+| POST | `/api/v1/datasets/{ds}/view-graphs/declassify` | `admin` on every branch | Removes the mark of `{"graph": IRI}` and records `view_graph_declassified` in the audit log. `404` when the graph is not marked, and `409 view-graph` while a view without `declassify` writes it. |
 
 ### Reading and keeping views
 
@@ -5989,14 +5992,14 @@ view is built from the data. An in-memory dataset keeps view state in memory onl
 Backups and persistent clones carry the view definitions but not their checkpoints. A
 restored or cloned view is suspended with the reason `restored` or `cloned`, answers
 reads with `503 view-suspended`, and stays suspended across restarts until
-`POST /$/views/{ds}/{name}/rebuild` or a new definition resumes it. A suspended
+`POST /api/v1/datasets/{ds}/views/{name}/rebuild` or a new definition resumes it. A suspended
 definition uses `view.json` format 2 unless branch selection, retained history,
 provenance or a graph view requires format 3. Both formats preserve the suspension. A `--read-only` server refuses rebuilds with `403`. The view then
 resolves its principal and its stored query under the server's current policy, and is
 `failed` when either no longer resolves. In-memory clones carry the definitions suspended
 in the same way.
 
-`sparkles views --loc DB list|get|put|delete|rebuild|explain|graphs|declassify` manages the views of a
+`sparkles graph view --store DB list|get|put|delete|rebuild|explain|graphs|declassify` manages the views of a
 database directory or, with `--server`, of a server (see
 [Usage](USAGE.md#incremental-views)). The Rust API is `Dataset::views()` and
 `sparkles::incr`.
@@ -6009,7 +6012,7 @@ reaches. `Dataset::attach_internal` takes an `InternalSpec`, either
 since a commit with `counts(after)`, and drops counts that were acted on with
 `discard_through(commit)`. An accumulator's query is a SELECT without grouping whose
 result has the key columns and the changed fact's own columns. Internal circuits are
-not listed under `/$/views/{ds}`, `SERVICE view:read` does not read them, and they
+not listed under `/api/v1/datasets/{ds}/views`, `SERVICE view:read` does not read them, and they
 are checkpointed under `circuits/{id}/main/`.
 
 A rows circuit can keep a provenance annotation for each row, set with
@@ -6024,10 +6027,10 @@ operator and pattern. An accumulator does not take a provenance setting.
 
 ## Live queries
 
-`GET /{ds}/live/ws` multiplexes [WebSocket subscriptions](features/incremental-views.md)
+`GET /api/v1/datasets/{ds}/live/ws` multiplexes [WebSocket subscriptions](features/incremental-views.md)
 on one connection with the same events and subscription limits as SSE.
 
-`GET /{ds}/live?query=…` runs a SELECT, ASK or CONSTRUCT query that a view could be and
+`GET /api/v1/datasets/{ds}/live?query=…` runs a SELECT, ASK or CONSTRUCT query that a view could be and
 streams its result and its changes as server-sent events. It needs `read` on the dataset,
 and the query reads the caller's view of the dataset.
 
@@ -6097,7 +6100,7 @@ and diffs being coalesced. Other users signing in or out do not end it.
 
 ## GraphQL
 
-A dataset can answer [GraphQL queries](specs/C03-graphql/README.md) at `/{ds}/graphql` once an administrator installs a
+A dataset can answer [GraphQL queries](specs/C03-graphql/README.md) at `/api/v1/datasets/{ds}/graphql` once an administrator installs a
 mapping schema. The mapping schema is GraphQL SDL whose types and fields name RDF classes
 and predicates with directives. The server derives the schema clients see from it, with
 lookups, connections, filters and orders. A request runs as a fixed number of SPARQL
@@ -6196,17 +6199,17 @@ takes `NAME_ASC`, `AGE_DESC` and so on for single-valued value fields, and `ID_A
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET, POST | `/{ds}/graphql` | `read` through the `graphql` endpoint | Runs a document. `POST` takes `application/json` with `query`, `operationName`, `variables` and `extensions`, or the document as `application/graphql`. `GET` takes the same parameters in the query string and runs queries only. `extensions.sparkles.storedQuery` names a [stored query](#stored-graphql-queries) in place of `query`. |
-| GET | `/{ds}/graphql/schema` | `read` through the `graphql` endpoint | The API schema as SDL. |
-| GET | `/$/graphql/{ds}` | `read` | The configuration with its version. `?version=N` reads a kept one. `ETag: "v<N>"`. |
-| GET | `/$/graphql/{ds}/versions` | `read` | The kept versions, newest first. |
-| PUT | `/$/graphql/{ds}` | `admin` | Installs a configuration as the next version. `201` for the first one, `200` otherwise, with `changed` and `warnings`. A body of `application/graphql` replaces the SDL and keeps the other fields. `If-Match` and `If-None-Match: *` apply. An invalid schema is `400` with each error and its line. A schema that breaks stored GraphQL queries is `409` and names them, unless `force=true`. |
-| DELETE | `/$/graphql/{ds}` | `admin` | Removes the configuration and its versions (`204`). While stored GraphQL queries fit the schema this is `409`, unless `force=true`. |
-| GET | `/$/graphql/{ds}/draft` | `read` | A drafted mapping schema as SDL, or with `format=json` its decisions. `source=shapes` drafts from the write-time guard's SHACL shapes or the graph `shapesGraph`, and `source=observed` from the shapes the data supports, with `support`, `graph`, `class` and `minInstances`. A caller that may not read every shapes graph of the guard gets the answer of a dataset without a guard. Nothing is installed. |
+| GET, POST | `/api/v1/datasets/{ds}/graphql` | `read` (`graphql`) | Runs a GraphQL document (`application/json` or `application/graphql`; `GET` queries only). `extensions.sparkles.storedQuery` selects a [stored query](#stored-graphql-queries). |
+| GET | `/api/v1/datasets/{ds}/graphql/schema` | `read` through the `graphql` endpoint | The API schema as SDL. |
+| GET | `/api/v1/datasets/{ds}/graphql/config` | `read` | The configuration with its version. `?version=N` reads a kept one. `ETag: "v<N>"`. |
+| GET | `/api/v1/datasets/{ds}/graphql/config/versions` | `read` | The kept versions, newest first. |
+| PUT | `/api/v1/datasets/{ds}/graphql/config` | `admin` | Installs the next config version (`201` first, `200` otherwise; `If-Match`/`If-None-Match` supported). `application/graphql` updates SDL only. Returns `400` on invalid SDL, `409` on broken stored queries unless `force=true`. |
+| DELETE | `/api/v1/datasets/{ds}/graphql/config` | `admin` | Removes the configuration and its versions (`204`). While stored GraphQL queries fit the schema this is `409`, unless `force=true`. |
+| GET | `/api/v1/datasets/{ds}/graphql/config/draft` | `read` | Drafts SDL (or JSON decisions with `format=json`) from `source=shapes` or `source=observed` (`support`, `graph`, `class`, `minInstances`). Installs nothing; unreadable guards are ignored. |
 
 The configuration is kept in the database directory as `graphql.json`, which backups and
 clones include. An in-memory dataset keeps it in memory. Each branch has a configuration
-of its own, and a new branch starts without one, so `PUT /$/graphql/{ds}?branch=NAME`
+of its own, and a new branch starts without one, so `PUT /api/v1/datasets/{ds}/graphql/config?branch=NAME`
 installs the schema there.
 
 ```json
@@ -6362,14 +6365,14 @@ already broken does not hold a change back.
 There are two ways to run one. Both need `read` through the `graphql` endpoint, answer
 with a GraphQL response and send `Sparkles-Query-Version` and `Sparkles-Query-Digest`.
 
-* `GET` or `POST /{ds}/queries/{name}` takes the variables from the query string, a form
+* `GET` or `POST /api/v1/datasets/{ds}/stored-queries/{name}/run` takes the variables from the query string, a form
   body or a JSON body. Text values take the types of their variables, and a list
   repeats its name. A variable of an input object type takes its JSON text.
-* `/{ds}/graphql` takes `"extensions": { "sparkles": { "storedQuery": "PeopleNamed" } }`
+* `/api/v1/datasets/{ds}/graphql` takes `"extensions": { "sparkles": { "storedQuery": "PeopleNamed" } }`
   and `variables` in place of `query`. A request with both a document and a stored query is
   `400`, and an unknown or hidden name is `404`.
 
-With `persistedOnly: true` in the configuration, `/{ds}/graphql` refuses the documents of
+With `persistedOnly: true` in the configuration, `/api/v1/datasets/{ds}/graphql` refuses the documents of
 callers without `admin` with `PERSISTED_QUERY_REQUIRED`, mutations included. The stored
 queries that the whole dataset sees still run, by either route. A private stored query is
 refused as well, because any reader can store one. The admin routes of stored queries are therefore the
@@ -6388,7 +6391,7 @@ runs with the caller's graph view and protections of triples, so filters, lookup
 document hash and the number of groups, and are counted in the histogram
 `sparkles_graphql_groups`. A mutation also needs `write` through the `update` endpoint.
 
-`sparkles graphql --loc DB run|schema get|put|delete|versions|draft` runs documents and
+`sparkles graph graphql run|schema get|put|delete|versions|draft --store DB` runs documents and
 manages the configuration of a database directory (see [Usage](USAGE.md#graphql)). The
 Rust API is the crate `sparkles-graphql`. The MCP server offers `graphql_query` and a tool
 per stored GraphQL query, whose input schema maps `Int` to `integer`, `Float` to
@@ -6489,14 +6492,14 @@ command line, the language bindings and the MCP tool `graphql_query` run queries
 
 ## Cypher
 
-A dataset answers read-only [openCypher](specs/F01-cypher.md) queries at `/{ds}/cypher`.
+A dataset answers read-only [openCypher](specs/F01-cypher.md) queries at `/api/v1/datasets/{ds}/cypher`.
 Nothing has to be installed or copied. The query reads the dataset as a property graph
 and compiles to the SPARQL algebra that `/{ds}/sparql` runs, so the planner, the indexes,
 budgets, access control, reasoning and past states apply as they do there. The default-on
 Cargo feature `cypher` provides the endpoint.
 
 ```sh
-curl localhost:3030/books/cypher -H 'Content-Type: application/json' -d '{
+curl localhost:3030/api/v1/datasets/books/cypher -H 'Content-Type: application/json' -d '{
   "query": "MATCH (p:Person)-[:knows]->(f) WHERE p.age > $min RETURN p.name AS name, f",
   "parameters": { "min": 30 }
 }'
@@ -6537,9 +6540,9 @@ Case is never folded. Results write each IRI as the shortest name that resolves 
 
 | Method | Path | Access | What it does |
 |---|---|---|---|
-| GET, POST | `/{ds}/cypher` | `read` through the `query` endpoint | Runs a query. `POST` takes `application/json` or a form. |
-| GET | `/$/cypher/{ds}` | `read` | The dataset's settings. |
-| PUT | `/$/cypher/{ds}` | `admin` | Replaces the settings. A member that the body leaves out takes its default. |
+| GET, POST | `/api/v1/datasets/{ds}/cypher` | `read` through the `query` endpoint | Runs a query. `POST` takes `application/json` or a form. |
+| GET | `/api/v1/datasets/{ds}/settings/cypher` | `read` | The dataset's settings. |
+| PUT | `/api/v1/datasets/{ds}/settings/cypher` | `admin` | Replaces the settings. A member that the body leaves out takes its default. |
 
 The query is `query` or `statement`, and `parameters` is an object, which a form or a
 query string gives as JSON text. The parameters of `/{ds}/sparql` apply in the query
@@ -6665,7 +6668,7 @@ of its results share one deadline and one memory limit. Names resolve against wh
 or a notification never names a hidden class or predicate. Requests use the `query` class of
 rate limits and are logged with `operation=cypher`.
 
-`sparkles cypher` runs the same queries on a database directory or a server (see
+`sparkles graph cypher` runs the same queries on a database directory or a server (see
 [Usage](USAGE.md#cypher)). The Rust API is the crate `sparkles-cypher` and
 `Dataset::cypher()` of the `sparkles` crate. `Cypher::cursor` returns typed rows as they
 are pulled, and reads the labels and properties of the nodes and relationships of one batch
@@ -6741,7 +6744,7 @@ A query has `--timeout`, and a client can ask for another time with `tx_timeout`
 `--max-timeout`. A transaction has its own `tx_timeout`, or `--max-timeout` without one. A paused
 result ends when its time passes, and the next request reports the timeout.
 
-A running query is listed at [`/$/running`](#running-queries) with the transaction metadata of
+A running query is listed at [`/api/v1/server/queries`](#running-queries) with the transaction metadata of
 its client in `metadata`, and can be cancelled there. `RESET`, a closed connection and a client
 that stops reading also cancel it.
 
@@ -6917,7 +6920,7 @@ The same counters are in `/$/metrics` as `sparkles_index_columns_decoded_total`,
 
 ## Explain
 
-`GET|POST /{ds}/explain?query=…` returns `{ "algebra": string /* SSE */, "plan": PlanNode }`.
+`GET|POST /api/v1/datasets/{ds}/sparql/plan?query=…` returns `{ "algebra": string /* SSE */, "plan": PlanNode }`.
 The plan is not executed, so `actualRows` is -1. The root `PlanNode` lists `warnings` when
 something in the query did not run the way it reads, although the answer is the same:
 
@@ -6942,7 +6945,7 @@ ids of such a plan derives them from its shape. A plan without `planFormat` is i
 1, and a reader refuses a format it does not know. The OpenAPI description lists
 `planFormat` on `PlanNode` and `CursorPlan`, and the plan view of the UI shows plans in
 formats 1 and 2 and says that it cannot show a plan in any other. The estimated plan of
-`/{ds}/explain` and the plan of an executed query have the same shape, so an `ASK` has
+`/api/v1/datasets/{ds}/sparql/plan` and the plan of an executed query have the same shape, so an `ASK` has
 its `Slice` root and a `CONSTRUCT` or `DESCRIBE` has a `CONSTRUCT` or `DESCRIBE` root in
 both. A node can also carry these members.
 
@@ -6978,7 +6981,7 @@ A query that a budget or its timeout stopped answers with its error as before. I
 `application/x-sparkles+json` format the error body also carries `plan`, the plan as it
 stood when the query stopped, and `commit`. The nodes that were still running have
 `complete: false`, and their counts are those reached so far. The UI's **Explain why**
-sends that plan to `/{ds}/sparql/explain`.
+sends that plan to `/api/v1/datasets/{ds}/ai/query-explanations`.
 
 ## Compression
 
@@ -6992,9 +6995,9 @@ request.
 |---|---|---|
 | `--http-compression auto\|off` | `auto` | Offers `zstd`, `br`, `gzip`, and `deflate` at their default compression levels. |
 | `--max-decompressed-mb` | `65536` | Cap on compressed request bodies after decompression and on RDF source bytes, including plain RDF. `0` means none. |
-| `--max-query-body-mb` | `16` | Largest body of a SPARQL query, `/{ds}/explain`, `/{ds}/shacl` or `/{ds}/shex` request. `0` means none. |
+| `--max-query-body-mb` | `16` | Largest body of a SPARQL query, `/api/v1/datasets/{ds}/sparql/plan`, `/{ds}/shacl` or `/api/v1/datasets/{ds}/validation/shex` request. `0` means none. |
 | `--max-update-body-mb` | `256` | Largest body of a SPARQL update. `0` means none. |
-| `--max-admin-body-mb` | `16` | Largest body of an admin request (`/$/…`) or a `/{ds}/prefixes` change. `0` means none. |
+| `--max-admin-body-mb` | `16` | Largest body of an admin request (`/api/v1/…` or `/$/…`) or a `/{ds}/prefixes` change. `0` means none. |
 | `--max-upload-mb` | `4096` | Largest Graph Store write or upload body, after HTTP decompression. `0` means none. |
 | `--min-free-disk-mb` | `1024` | Free space that must remain in the temporary directory after a spooled request body, and on the data directory's file system after a commit, rebuild, clone or N-Quads backup. `0` turns the check off. |
 | `--max-mem-dataset-mb` | `4096` | Largest in-memory (`dbType=mem`) dataset. A commit that would grow one past it fails with `507`. `0` means none. |
@@ -7009,11 +7012,11 @@ nothing.
 
 **Body ceilings.** A body that is read whole has the ceiling of its request class:
 
-* `--max-query-body-mb` for queries, `/{ds}/explain`, the shapes graph of `/{ds}/shacl`
-  and the schema of `/{ds}/shex`
+* `--max-query-body-mb` for queries, `/api/v1/datasets/{ds}/sparql/plan`, the shapes graph of `/{ds}/shacl`
+  and the schema of `/api/v1/datasets/{ds}/validation/shex`
 * `--max-update-body-mb` for updates
-* `--max-admin-body-mb` for `/$/…` requests and prefix changes
-* a fixed 64 KiB for `/$/auth/*`
+* `--max-admin-body-mb` for `/api/v1/…` and `/$/…` admin requests and prefix changes
+* a fixed 64 KiB for `/api/v1/auth/*`
 
 The ceiling counts decompressed bytes and is checked while the body is read, so the server
 never holds more than the ceiling. A declared `Content-Length` over it is refused before
@@ -7213,7 +7216,7 @@ Ordinary memory, validation, access and request limits still apply.
 
 **Commit messages.** A write can carry a message in the `Sparkles-Commit-Message` request
 header. Updates, Graph Store `PUT`, `POST` and `DELETE`, uploads and patches accept it. The message
-is stored with the commit and appears as `message` in receipts, in `/$/commits` and in
+is stored with the commit and appears as `message` in receipts, in `/api/v1/datasets/{ds}/commits` and in
 `sparkles log`. It must be UTF-8 text of at most 1024 bytes with no control characters,
 and surrounding whitespace is trimmed. A header that is empty after trimming sets no
 message. Clients that can only send ASCII headers, such as browsers, can send an RFC 8187
@@ -7237,9 +7240,9 @@ digest chains from 32 zero bytes. The exact input is defined in
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/$/commits/{ds}` | Lists commits, newest first. `?limit=` sets the page size (default 50, max 1000). `?before=<seq>` pages backwards, and `?after=<seq>` lists the commits after `seq`, oldest first. Returns `{dataset, datasetId, head, firstRetained, complete, commits: Commit[], next: string \| null}`. |
-| GET | `/$/commits/{ds}/timeline` | The commits of a branch in buckets, for a time slider over a long history. See [the commit timeline](#the-commit-timeline). |
-| GET | `/$/commits/{ds}/{ref}` | One commit. `ref` is `42`, `commit:42` or `head`. `404` beyond the head, `410` if the commit is no longer retained. |
+| GET | `/api/v1/datasets/{ds}/commits` | Lists commits newest first (`?limit=` default 50, max 1000; `?before=` backwards; `?after=` oldest first). Returns `{dataset, datasetId, head, firstRetained, complete, commits, next}`. |
+| GET | `/api/v1/datasets/{ds}/commits/timeline` | The commits of a branch in buckets, for a time slider over a long history. See [the commit timeline](#the-commit-timeline). |
+| GET | `/api/v1/datasets/{ds}/commits/{ref}` | One commit. `ref` is `42`, `commit:42` or `head`. `404` beyond the head, `410` if the commit is no longer retained. |
 
 ### Read receipts
 
@@ -7329,7 +7332,7 @@ defines each value. The server fills them in as follows.
 
 ### The commit timeline
 
-`GET /$/commits/{ds}/timeline` cuts the commits of a branch into runs of consecutive
+`GET /api/v1/datasets/{ds}/commits/timeline` cuts the commits of a branch into runs of consecutive
 numbers, so that a client can draw a history of any length. It reads the commit catalog
 once, needs read permission and counts against the `query` rate-limit class. `branch=`
 names the branch, as for the other commit routes. `from` and `to` are commit numbers that
@@ -7360,7 +7363,7 @@ grants cover only some graphs gets no quad counts, because they cover every grap
 parameter that is out of range.
 
 Entries of `GET /$/datasets[/{ds}]` gain `id`, `head` and `modified`, the head's timestamp.
-`sparkles log --loc DB [--limit N] [--before SEQ | --after SEQ | --at REF] [--format json]`
+`sparkles log --store DB [--limit N] [--before SEQ | --after SEQ | --at REF] [--format json]`
 lists commits without taking the database lock, so it works next to a running server.
 
 ## Branches and merges
@@ -7417,11 +7420,10 @@ they must agree, and a request that names two different branches gets `400` with
 `invalid-branch`. A branch the request may not see answers `404` with code
 `no-such-branch`, the same answer as for a branch that does not exist.
 
-The admin routes `/$/commits`, `/$/snapshots`, `/$/history`, `/$/compaction`,
-`/$/compact`, `/$/tiering`, `/$/stats`, `/$/schema`, `/$/reason`, `/$/validation`,
-`/$/graphql`, `/$/prefixes`, `/$/describe`, `/$/text`, `/$/geo`, `/$/vector`,
-`/$/rdfs`, `/$/cache`, `/$/ontology` and `/$/datasets/{ds}/clone` take `branch` as a
-query parameter. Other admin routes refuse a branch other than `main`.
+The native dataset routes under `/api/v1/datasets/{ds}/` (`commits`, `snapshots`,
+`settings/*`, `compact`, `tiering`, `stats`, `schema`, `reasoning`, `validation`,
+`graphql`, `prefixes`, `indexes/*`, `cache/evictions`, `ontology`, and `clone`) take
+`branch` as a query parameter. Other admin routes refuse a branch other than `main`.
 
 Responses from a branch other than `main` carry two more headers, which cross-origin
 clients can read:
@@ -7442,7 +7444,7 @@ history, so `?branch=dev&at=commit:40` reads commit 40 of `main` when `dev` star
 branch.
 
 The diff endpoint compares branches with `fromBranch` and `toBranch`, which default to
-the request's branch. `GET /prod/diff?fromBranch=main&toBranch=dev` gives the net
+the request's branch. `GET /api/v1/datasets/prod/diff?fromBranch=main&toBranch=dev` gives the net
 changes from `main`'s head to `dev`'s head, and `from` and `to` select commits within
 those branches. Entries of `GET /$/datasets` gain `branches`, the number of branches
 including `main`.
@@ -7451,13 +7453,13 @@ including `main`.
 
 | Method | Path | Result |
 |--------|------|--------|
-| GET | `/$/branches/{ds}` | Lists visible branches with `main` first, then by name. The response includes `dataset`, `datasetId`, `branches`, `exemptPredicates` and [`uploadBranchIfMatch`](#reviewed-updates-and-uploads). |
-| PATCH | `/$/branches/{ds}` | Sets `exemptPredicates`, the dataset's predicates exempt from conflicts. Needs `admin` on `main`. |
-| POST | `/$/branches/{ds}` | Creates a branch from JSON `{name, from?, at?, protected?, note?}`. `from` defaults to `main` and `at` to its head. Answers `201` with `Location` and the `Branch`. |
-| GET | `/$/branches/{ds}/{name}` | The `Branch`, or `404 no-such-branch`. |
-| PATCH | `/$/branches/{ds}/{name}` | Changes `name`, `protected` or `note` (`null` removes the note). `scratch: false` clears the mark of a [scratch branch](#memory-writes) and needs `admin`. |
-| DELETE | `/$/branches/{ds}/{name}` | Deletes the branch, its commits, snapshots and storage. `?force=true` deletes one with unmerged commits, and `?reparent=true` one that other branches start from. A branch that an [evidence hold](#evidence-holds) names is refused with `409 branch-held`, and `?releaseHolds=true`, which needs `admin` on the whole dataset, releases those holds first. Answers `204`. A caller whose grants are limited to some graphs may delete only the scratch branches it created. |
-| POST | `/$/branches/{ds}/{name}/relink` | Moves a linked branch onto `main`'s current index and answers the `RelinkResult`. See [Relinking](#relinking). |
+| GET | `/api/v1/datasets/{ds}/branches` | Lists visible branches with `main` first, then by name. The response includes `dataset`, `datasetId`, `branches`, `exemptPredicates` and [`uploadBranchIfMatch`](#reviewed-updates-and-uploads). |
+| PATCH | `/api/v1/datasets/{ds}/branches` | Sets `exemptPredicates`, the dataset's predicates exempt from conflicts. Needs `admin` on `main`. |
+| POST | `/api/v1/datasets/{ds}/branches` | Creates a branch from JSON `{name, from?, at?, protected?, note?}`. `from` defaults to `main` and `at` to its head. Answers `201` with `Location` and the `Branch`. |
+| GET | `/api/v1/datasets/{ds}/branches/{name}` | The `Branch`, or `404 no-such-branch`. |
+| PATCH | `/api/v1/datasets/{ds}/branches/{name}` | Changes `name`, `protected` or `note` (`null` removes the note). `scratch: false` clears the mark of a [scratch branch](#memory-writes) and needs `admin`. |
+| DELETE | `/api/v1/datasets/{ds}/branches/{name}` | Deletes the branch (`204`). Use `?force=true` for unmerged commits, `?reparent=true` for child branches, and `?releaseHolds=true` (full `admin`) for held branches (`409 branch-held`). Restricted callers may delete only their own scratch branches. |
+| POST | `/api/v1/datasets/{ds}/branches/{name}/relink` | Moves a linked branch onto `main`'s current index and answers the `RelinkResult`. See [Relinking](#relinking). |
 
 A read-only server (`serve --read-only`) refuses every route that changes branches with
 `403` and the update endpoint's error. That covers the `POST`, `PATCH` and `DELETE` routes
@@ -7498,7 +7500,7 @@ Deleting a branch is refused with `409 unmerged` while it has commits its upstre
 not have, unless `force=true` is given, and with `409 has-children` while other branches
 start from it. Deleting `main` answers `400`.
 
-**Renaming.** `PATCH /$/branches/{ds}/{name}` with `{"name": "NEW"}` renames a branch.
+To rename a branch, `PATCH /api/v1/datasets/{ds}/branches/{name}` with `{"name": "NEW"}` updates its name.
 It keeps its id, its commits, its storage and the branches created from it, which name
 it as their upstream from then on, and its open state on the server carries over. The
 old name answers `404 no-such-branch` afterwards, in the path form and in `branch=`
@@ -7534,8 +7536,8 @@ branches including `main`, 64 by default, and creating another answers
 
 | Method | Path | Result |
 |--------|------|--------|
-| GET | `/$/merge/{ds}?source=&target=` | Previews a merge. Nothing is written, and conflicts do not fail the request. |
-| POST | `/$/merge/{ds}` | Merges. Answers `200` with the result, or `409` with the conflict report. |
+| POST | `/api/v1/datasets/{ds}/merge` (`dryRun: true`) | Previews a merge. Nothing is written, and conflicts do not fail the request. |
+| POST | `/api/v1/datasets/{ds}/merge` | Merges. Answers `200` with the result, or `409` with the conflict report. |
 
 ```ts
 type MergeRequest = {
@@ -7632,9 +7634,9 @@ every merge. The cells of an exempt predicate never conflict: the merge keeps bo
 sides' changes to them, as the `quad` scope does for every cell, in the `cell` and the
 `subject` scope alike. `exempt` lists such predicates for one merge, revert or
 cherry-pick, as IRIs with or without angle brackets, and the preview takes `exempt`
-once per predicate. `PATCH /$/branches/{ds}` with `{"exemptPredicates": [...]}` sets
+once per predicate. `PATCH /api/v1/datasets/{ds}/branches` with `{"exemptPredicates": [...]}` sets
 the dataset's own list, which every merge of the dataset adds to its own, and needs
-`admin` on `main`. `GET /$/branches/{ds}` shows the list. No predicate is exempt by
+`admin` on `main`. `GET /api/v1/datasets/{ds}/branches` shows the list. No predicate is exempt by
 default.
 
 `onConflict` resolves every remaining conflict one way: `ours` keeps the target's
@@ -7653,7 +7655,7 @@ kind `merge`, `revert` or `cherry-pick`. The answer is `202` with the task,
 `Location: /$/tasks/{id}` and `Preference-Applied: respond-async`. The task reports its
 stages in `progress` and `message`, and a replay reports each commit. Its `detail` holds
 the result once it is done, or the conflict report when conflicts stopped it, and it
-then ends `failed`. `DELETE /$/tasks/{id}` cancels it: the merge stops at its next
+then ends `failed`. `POST /api/v1/server/tasks/{id}/cancel` cancels it: the merge stops at its next
 check, and nothing is published unless the commit was already made. A replay keeps the
 commits it made before the cancel. A task has no request timeout, and it waits for a
 task slot like other tasks. A dry run ignores the preference and answers at once.
@@ -7778,7 +7780,7 @@ on the check determines whether findings block the merge.
 <urn:lint> a chk:LintCheck ; chk:shapesGraph <urn:shapes> .
 ```
 
-`PUT /$/gate/{ds}/{name}` with
+`PUT /api/v1/datasets/{ds}/branches/{name}/gate` with
 `{"suites": [IRI, …]}` requires the suites and pins each one at the revision the branch
 holds now, together with the digest of each shapes graph the suite reads. The route
 waits for the branch's writer lock and reads the suites under it, so a merge in progress
@@ -7786,7 +7788,7 @@ publishes under the old requirement before the new one is saved, and every later
 meets the new one. An empty list removes the requirement. The route needs `admin` on the branch,
 and the branch must be protected, which `409 branch-not-protected` reports otherwise. A
 branch that requires suites keeps its protection, and removing it answers
-`409 gate-suites-required`. `GET /$/gate/{ds}/{name}` lists the required suites, their
+`409 gate-suites-required`. `GET /api/v1/datasets/{ds}/branches/{name}/gate` lists the required suites, their
 pinned `inputs` and the `state` of each on the branch, which is `current`, `changed`,
 `missing` or `invalid`. A suite is `changed` when its revision or one of its pinned
 shapes graphs differs on the branch now.
@@ -7811,7 +7813,7 @@ running stops with `cannot-replay` at its next commit once suites are required. 
 that passes returns the verdict under `gate` in its result. A merge with
 `dryRun: true` runs the gate as the merge would and returns the verdict under
 `merge.gate`, for a passing gate and for an override it would accept.
-`GET /$/merge/{ds}?source=work` returns the verdict under `gate` even when it fails.
+`POST /api/v1/datasets/{ds}/merge` with `{"source":"work","dryRun":true}` returns the verdict under `gate` even when it fails.
 A preview uses the same candidate and limits as a merge. It writes no commit or run
 record. An unresolved conflict or an up-to-date target leaves no candidate to judge.
 
@@ -7846,7 +7848,7 @@ case. The event repeats at most 512 characters of the reason and the first 32 ch
 
 The gate runs under the target's writer lock, so it always has a deadline and finite
 budgets. Server settings in `defaults.gate`, dataset settings in `datasets.{ds}.gate`
-and the runtime layer at `/$/settings/{ds}/gate` set positive bounds. The runtime
+and the runtime layer at `/api/v1/datasets/{ds}/settings/gate` set positive bounds. The runtime
 file is `gate.json` format 1. Changing it requires admin on the whole dataset. A synchronous request's `timeout` in seconds can
 shorten the server deadline. The gate stops at the earlier of that deadline and
 `timeoutMs` from its start. Tasks keep the gate and task bounds after the HTTP
@@ -7894,7 +7896,7 @@ Each gated merge writes one run record per required suite into the graph
 revision, the source and target heads, the report, the digests of the shapes graphs the
 suite read and any override. Forks inherit the graph at the fork point. Merges
 and replays omit changes to it. Broad `CLEAR ALL`, `CLEAR NAMED`, `DROP ALL` and
-`DROP NAMED` operations preserve the graph. Direct writes to it are refused. `GET /$/gate/{ds}/{name}/runs` lists
+`DROP NAMED` operations preserve the graph. Direct writes to it are refused. `GET /api/v1/datasets/{ds}/branches/{name}/gate/runs` lists
 the records of the gated merges into the branch, oldest first, leaving out the records
 it inherited from its upstream. It answers one page of at least `limit` records (100 by
 default, at most 1,000) in whole merges, and `next`, when set, is the `after` parameter
@@ -7918,7 +7920,7 @@ without graph restrictions, since its detail holds the verdict and any conflicts
 task names the incarnations of both branches, and the queued merge is bound to them. Once
 a branch is deleted or renamed and another is listed under the name, only server admins
 see the task, including the caller who started it. MCP merges and dry runs use the same
-server and dataset gate limits as HTTP merges. `sparkles merge` on a local directory runs
+server and dataset gate limits as HTTP merges. `sparkles branch merge` on a local directory runs
 the gate with the default limits, and an override there or through an embedded library
 needs the same reason, checks, heads and branch ids ([USAGE](USAGE.md#merge-gates)). An MCP caller whose access
 is limited to some graphs or triples cannot merge into a branch that requires gate
@@ -7927,7 +7929,7 @@ merge started, and the gate does not run.
 
 ### Merge requests
 
-`POST /$/merge-requests/{ds}` proposes a conflict-free change to a protected branch.
+`POST /api/v1/datasets/{ds}/merge-requests` proposes a conflict-free change to a protected branch.
 The body takes `source`, `title`, optional `target` (default `main`), `description`
 and `review`. The author needs write access on the source through the branch routes.
 All participants need read access to both whole branches through the merge routes.
@@ -7938,7 +7940,7 @@ A failed verdict is available for review. A draft starts at revision 1.
 {"source":"work","target":"main","title":"Review new classes","review":true}
 ```
 
-`GET /$/merge-requests/{ds}` lists visible summaries. `GET /$/merge-requests/{ds}/{id}`
+`GET /api/v1/datasets/{ds}/merge-requests` lists visible summaries. `GET /api/v1/datasets/{ds}/merge-requests/{id}`
 returns the proposal, its reviews, `gate` and whether it is `stale`. Each mutation below
 takes the current `revision` and advances it once. The suffixes are relative to that
 individual request.
@@ -7997,7 +7999,7 @@ format 6 refuse to open the dataset. Every merge surface refuses other merges wi
 `409 cannot-replay`, and removing the branch's protection answers
 `409 change-requests-required`.
 
-`PUT /$/vocabularies/{ds}/{id}` governs a branch or changes a vocabulary. Its body names
+`PUT /api/v1/datasets/{ds}/vocabularies/{id}` governs a branch or changes a vocabulary. Its body names
 the `branch`, an optional `title`, the `graphs` as IRIs, the `editors`, `reviewers` and
 `approvers`, and `requiredApprovals` from 1 to 10, which defaults to 1. A member is
 `user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME`, `role:NAME` or `local`. An approver
@@ -8005,9 +8007,9 @@ also holds the reviewer role. The route needs `admin` on the whole release branc
 the branch must be protected, which `409 branch-not-protected` reports otherwise. A branch
 has at most one vocabulary, and a vocabulary keeps its branch. A change of the roles or of
 the required approvals raises the vocabulary's `revision`, so reviews made before it no
-longer count. `DELETE /$/vocabularies/{ds}/{id}` removes the vocabulary and the branch's
+longer count. `DELETE /api/v1/datasets/{ds}/vocabularies/{id}` removes the vocabulary and the branch's
 requirement, and answers `409 vocabulary-in-use` while the vocabulary has open requests.
-`GET /$/vocabularies/{ds}` lists the vocabularies whose release branch the caller can
+`GET /api/v1/datasets/{ds}/vocabularies` lists the vocabularies whose release branch the caller can
 read, each with the roles the caller holds under `yourRoles`. A server without
 authentication answers `409 governance-needs-auth` when a branch would be governed, since
 every caller there is the server's operator, who cannot approve its own requests. On a
@@ -8015,10 +8017,10 @@ persistent server, governing an in-memory dataset answers
 `409 governance-needs-persistence` because an in-memory dataset receives a new identity on
 restart.
 
-`POST /$/change-requests/{ds}` opens a request with the `vocabulary`, the `source` branch,
+`POST /api/v1/datasets/{ds}/change-requests` opens a request with the `vocabulary`, the `source` branch,
 a `title`, an optional `description` and `review: true` to open it for review at once
 instead of as a draft. A source branch has at most one open request per vocabulary, which
-`409 change-request-exists` reports. `GET /$/change-requests/{ds}` lists the requests
+`409 change-request-exists` reports. `GET /api/v1/datasets/{ds}/change-requests` lists the requests
 newest first, filtered by `vocabulary` and by `state`, which is `draft`, `review`,
 `approved`, `merged`, `rejected` or `open`. It returns at most `limit` requests and a
 `next` value for the following page's `after`. A page starts its 2-second deadline at the
@@ -8026,7 +8028,7 @@ beginning of the handler, bounds branch head reads to that deadline, stops early
 2 seconds or 2000 scanned requests and then answers `partial: true`, with `next` after the
 last request it scanned. A request whose source or release branch cannot be read is listed
 with `unreadable: true`, a null `sourceHead` and its stored status, and it is never
-approved. `GET /$/change-requests/{ds}/{id}` returns one request with its history under
+approved. `GET /api/v1/datasets/{ds}/change-requests/{id}` returns one request with its history under
 `events`. `PATCH` on it authorizes each supplied field independently against the current
 record. The author changes the title and description and moves the request between `draft`
 and `review` with write access on the source branch. The author withdraws a request with
@@ -8034,7 +8036,7 @@ source write access, or an approver rejects one with release write access, using
 `status: "rejected"`. A no-op `PATCH` from a caller who holds neither role answers `403`,
 and a no-op from an authorized caller returns the request without rewriting the file.
 
-`POST /$/change-requests/{ds}/{id}/reviews` records a comment, an approval or a request
+`POST /api/v1/datasets/{ds}/change-requests/{id}/reviews` records a comment, an approval or a request
 for changes as `verdict` `comment`, `approve` or `changes`, with an optional `body` of at
 most 16 KiB. An approval names the source `head` it approves, and a head that moved
 answers `409 head-moved`. Approvals and requests for changes need the reviewer or
@@ -8050,9 +8052,9 @@ gives. The groups of other OIDC and proxy accounts are known only from their own
 so their approvals through a group or role do not count, and a vocabulary that needs
 several approvals from such accounts lists them by identity.
 
-`POST /$/change-requests/{ds}/{id}/merge` merges an approved request into its release
+`POST /api/v1/datasets/{ds}/change-requests/{id}/merge` merges an approved request into its release
 branch. The body takes `message`, `dryRun`, `changes`, `gateOverride` and `expect.target`
-as `POST /$/merge/{ds}` does, and nothing else. On both merge routes, a `dryRun` value
+as `POST /api/v1/datasets/{ds}/merge` does, and nothing else. On both merge routes, a `dryRun` value
 that is neither a boolean nor null answers `400 invalid-merge` before anything merges. A
 successful dry run answers the write preview with the merge report under `merge`, except
 when the release branch is already up to date, in which case it answers the top-level
@@ -8103,10 +8105,10 @@ The vocabularies and requests are kept in `governance.json` in the data director
 
 | Method | Path | Result |
 |--------|------|--------|
-| GET | `/$/revert/{ds}?branch=&commit=` | Previews a revert. Nothing is written, and conflicts do not fail the request. |
-| POST | `/$/revert/{ds}?branch=&commit=` | Reverts. Answers `200` with the result, or `409` with the conflict report. |
-| GET | `/$/cherry-pick/{ds}?source=&commit=&branch=` | Previews a cherry-pick. |
-| POST | `/$/cherry-pick/{ds}?source=&commit=&branch=` | Cherry-picks. Answers `200` with the result, or `409` with the conflict report. |
+| GET | `/api/v1/datasets/{ds}/revert?branch=&commit=` | Previews a revert. Nothing is written, and conflicts do not fail the request. |
+| POST | `/api/v1/datasets/{ds}/revert?branch=&commit=` | Reverts. Answers `200` with the result, or `409` with the conflict report. |
+| GET | `/api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=` | Previews a cherry-pick. |
+| POST | `/api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=` | Cherry-picks. Answers `200` with the result, or `409` with the conflict report. |
 
 A revert undoes one commit of a branch's history with a new commit of kind `revert` on
 that branch. `branch` names the branch, `main` by default, and `commit` the commit's
@@ -8160,7 +8162,7 @@ and a protected branch refuses it.
 
 ### Commit graph
 
-`GET /$/commit-graph/{ds}` lists the commits of several branches in one page, newest
+`GET /api/v1/datasets/{ds}/commit-graph` lists the commits of several branches in one page, newest
 first, for drawing them as a graph. Each branch contributes its own commits, the ones
 after its starting commit, so every commit appears once, on the branch that made it.
 The UI's History panel draws this list in its Graph view.
@@ -8199,7 +8201,7 @@ commit of a replayed fast-forward the commit it replays, also given in `replayed
 parent can name a deleted branch, with `branch: null`, or a branch the caller may not
 read. Such a parent never appears in the list. Commits whose metadata is no longer
 retained are left out. Each commit carries `reconstructable` and `snapshots` as in
-`/$/commits`, and a caller whose grants cover some graphs only gets the commits
+`/api/v1/datasets/{ds}/commits`, and a caller whose grants cover some graphs only gets the commits
 without their counts.
 
 ### Relinking
@@ -8212,7 +8214,7 @@ the branch holds. The branch's differences from that index become a sparse overl
 relink writes those differences rather than a full index.
 
 ```
-POST /$/branches/prod/dev/relink
+POST /api/v1/datasets/prod/branches/dev/relink
 ```
 
 The body is empty or `{}`. The branch keeps its id, head, commits, snapshots, blank-node
@@ -8239,7 +8241,7 @@ type RelinkResult = {
 
 With `Prefer: respond-async` the relink runs as a cancellable task. The answer is `202`
 with the task and `Location: /$/tasks/{id}`, the task reports its progress, and its
-`detail` is the `RelinkResult`. `DELETE /$/tasks/{id}` cancels it, and a cancelled relink
+`detail` is the `RelinkResult`. `POST /api/v1/server/tasks/{id}/cancel` cancels it, and a cancelled relink
 leaves the branch as it was.
 
 Relinking needs `admin` on the branch, which a grant limited to some branches may give.
@@ -8250,14 +8252,14 @@ older Sparkles versions refuse to open the dataset afterwards.
 
 The same operation is `Dataset::relink_branch` and `relink_branch_with` in Rust,
 `Dataset.branches.relink` in Python and Node, and `branches().relink` on
-`DatasetGraphSparkles` in Java and Kotlin. `sparkles branch relink --loc DB NAME` runs it on
+`DatasetGraphSparkles` in Java and Kotlin. `sparkles branch relink --store DB NAME` runs it on
 a stopped database.
 
 ### Storage, history and access
 
 A backup to a [backup repository](#backup-repositories) captures one branch as a
 standalone dataset: `main` by default, or the branch selected with `?branch=NAME` on
-`/$/backups/{ds}`. The same selector scopes listing and per-backup actions. Scheduled
+`/api/v1/datasets/{ds}/backups`. The same selector scopes listing and per-backup actions. Scheduled
 policies continue to capture `main`. A branch capture includes `dataset.branch`, which
 holds the UUID of the enclosing dataset, the UUID and name of the captured branch, and
 its reserved blank-node allocation range. Restoring it creates a new dataset identity and
@@ -8278,11 +8280,11 @@ of one dataset, the rest add up under `branch="$other"`. `sparkles_branch_held_b
 counts, per dataset, the bytes kept only for branches: upstream generations that a
 branch's link reads and that are no longer current, and retired branches.
 
-A linked branch holds the upstream generations it reads, and `GET /$/history/{ds}` lists
+A linked branch holds the upstream generations it reads, and `GET /api/v1/datasets/{ds}/settings/retention` lists
 such a hold as `branch:NAME` in `heldBy`. Each branch also keeps its starting commit
 readable, listed as `branch-base:NAME`, so a merge back is always possible. The automatic
 compaction scheduler and the history upkeep treat each open branch as a dataset, and
-`GET /$/compaction/{ds}?branch=dev` reports a branch's state.
+`GET /api/v1/datasets/{ds}/settings/compaction?branch=dev` reports a branch's state.
 
 A dataset's storage quota covers its whole directory, every branch included. The first
 compaction of a linked branch adds a full index, so it is refused when it would take the
@@ -8298,7 +8300,7 @@ need `admin` on it. A revert needs `write` on its branch, a cherry-pick `read` o
 `write` on its branch, and a rename `write` on both names. The endpoint names `branches`
 and `merge` limit a grant to the branch routes and to merges, reverts and cherry-picks.
 
-`sparkles branch`, `sparkles merge`, `sparkles revert` and `sparkles cherry-pick` do the
+`sparkles branch`, `sparkles branch merge`, `sparkles branch revert` and `sparkles branch cherry-pick` do the
 same from the command line, on a local database or a server, and `--branch NAME`
 chooses the branch of `query`, `update`, `load`, `dump`, `log`, `diff`, `snapshot`,
 `compact`, `stats`, `clone`, `patch`, `revert` and `cherry-pick` (see
@@ -8316,8 +8318,8 @@ named snapshots and its retention window. It holds them in memory, where they sh
 of their structure with the live state.
 
 **Selector.** The `at` parameter, in the query string or a form body, selects the state
-to read. `/{ds}/sparql`, `/{ds}/query`, `/{ds}?query=`, `/{ds}/explain`, Graph Store
-`GET`/`HEAD`, `/{ds}/shacl`, `/$/stats/{ds}` and `/$/schema/{ds}…` accept it, and so do
+to read. `/{ds}/sparql`, `/{ds}/query`, `/{ds}?query=`, `/api/v1/datasets/{ds}/sparql/plan`, Graph Store
+`GET`/`HEAD`, `/{ds}/shacl`, `/$/stats/{ds}` and `/api/v1/datasets/{ds}/schema…` accept it, and so do
 clones and dumps (see below).
 
 | `at` | State |
@@ -8364,7 +8366,7 @@ longer kept is `410 history-gone`, and the body lists the readable ranges:
 A commit is readable while a retained generation holds its state. When none does, a read
 rebuilds the state from the [change log](#history-queries). It starts at the next
 retained state and undoes the recorded commits in between, so the log must record each of
-them in full. `reconstructableFromLog` of `GET /$/history/{ds}` lists the commits this
+them in full. `reconstructableFromLog` of `GET /api/v1/datasets/{ds}/settings/retention` lists the commits this
 reaches. A bulk commit recorded with its counts only, a gap, or a log that starts later
 ends the range, and the `410` message then names the commits that are not recorded. The
 fields `reconstructable` and `oldestReconstructable` cover the retained states only, here
@@ -8387,7 +8389,7 @@ read near the head or near a cached commit replays only the commits in between.
 
 ### Diffs between commits
 
-`GET /{ds}/diff?from=SEL&to=SEL` returns the net change between two readable states. The
+`GET /api/v1/datasets/{ds}/diff?from=SEL&to=SEL` returns the net change between two readable states. The
 added quads are those `to` has and `from` lacks, and the removed quads are the reverse.
 Both parameters take
 the selectors of `at`. `to` defaults to the head and `from` to the commit before `to`, so
@@ -8513,7 +8515,7 @@ answers JSON only, and with `quads=true`, the diff lines or an RDF Patch it answ
 
 ### Comparing a query between two states
 
-`POST /{ds}/sparql/diff?from=SEL&to=SEL` runs one SELECT query at two states and returns
+`POST /api/v1/datasets/{ds}/sparql/diff?from=SEL&to=SEL` runs one SELECT query at two states and returns
 the rows only one of them has. The query is the body, as `application/sparql-query`, a
 form with `query`, or JSON with `query` and the parameters. `from` is required. `to`
 defaults to the head, and both take the selectors of `at`. `branch` and `reasoning` are as
@@ -8565,7 +8567,7 @@ the memory the comparison trades for not keeping the rows.
 
 ### Change feed
 
-`GET /{ds}/changes?after=SEL` lists the commits after a commit, oldest first, each with
+`GET /api/v1/datasets/{ds}/change-feed?after=SEL` lists the commits after a commit, oldest first, each with
 the quads it added and removed relative to its parent. It needs read permission on the
 dataset. `after` takes the selectors of `at` and defaults to the head, so a request
 without it waits for the next commit. Resuming is simple: a client that applied commit
@@ -8658,7 +8660,7 @@ the id for its next connection and dispatches nothing. An error ends the stream 
 the error's JSON body.
 
 ```sh
-curl -N -H 'Accept: text/event-stream' 'http://localhost:3030/ds/changes?after=41'
+curl -N -H 'Accept: text/event-stream' 'http://localhost:3030/api/v1/datasets/ds/change-feed?after=41'
 ```
 
 ### History queries
@@ -8729,7 +8731,7 @@ SELECT ?s ?p ?o ?c WHERE {
 `hist:subject`, `hist:predicate` and `hist:object` give the triple without the SPARQL 1.2
 syntax (`[] hist:subject ex:alice ; hist:object ?o ; hist:op ?op`). History queries work
 through every query endpoint, the MCP query tool included, and their results are never
-cached. The MCP tool `list_changes` lists changes as `GET /{ds}/history` does.
+cached. The MCP tool `list_changes` lists changes as `GET /api/v1/datasets/{ds}/changes` does.
 
 **Periods.** `SERVICE hist:periods` returns the ranges of commits during which each
 matching quad held, in place of its separate changes:
@@ -8761,8 +8763,8 @@ A call keeps the matching changes of the whole log in memory until it ends, whet
 they lead to a result. It is refused when what it holds passes `--history-cache-mb`, and a
 SPARQL call also when it passes the memory limit of the query.
 
-**Over HTTP**, `GET /{ds}/history` returns the changes as JSON. It needs the same grant
-as `/{ds}/diff`.
+**Over HTTP**, `GET /api/v1/datasets/{ds}/changes` returns the changes as JSON. It needs the same grant
+as `/api/v1/datasets/{ds}/diff`.
 
 | Parameter | Meaning |
 |---|---|
@@ -8788,12 +8790,12 @@ as `/{ds}/diff`.
 are older than the log, because it started later or retention dropped them. A `bulk`
 commit loaded, or dropped graphs of, more than 1,000,000 quads in a non-empty dataset and
 is recorded with its counts only. A `gap` is a stretch the log could not record. A SPARQL history query skips
-these commits silently. `sparkles history --loc DB --subject IRI` prints the same changes
+these commits silently. `sparkles log --changes --store DB --subject IRI` prints the same changes
 from the command line.
 
 With `periods=true`, `changes` is empty and `periods` lists each quad with `from`, `to`,
 `fromUnknown` and `toUnknown`. The parameters `from` and `to` then select the periods that
-overlap their range, and do not cut them. `sparkles history --periods` prints the same
+overlap their range, and do not cut them. `sparkles log --changes --periods` prints the same
 list, with `?` for an unknown bound and `now` for an open end.
 
 ```json
@@ -8802,7 +8804,7 @@ list, with `?` for an unknown bound and `now` for an open end.
 ```
 
 **Diffs** and the [change feed](#change-feed) read the change log when the write-ahead
-logs cannot answer, so `/{ds}/diff?from=12` and `/{ds}/changes?after=12` work even after
+logs cannot answer, so `/api/v1/datasets/{ds}/diff?from=12` and `/api/v1/datasets/{ds}/change-feed?after=12` work even after
 the generation that held commit 12 was compacted away.
 [Point-in-time reads](#point-in-time-reads-and-snapshots) rebuild such a commit from the
 log too.
@@ -8822,7 +8824,7 @@ open recovers the unsynced tail from the write-ahead log, without the authors of
 commits. The log lives in `<dataset>/changes/` and counts toward the dataset's quota. It
 is on by default with a 1 GiB limit, and whole segments of 16 MiB are dropped, oldest
 first. `serve --no-change-log` and `--change-log-mb` change the server's default, and a
-dataset's own settings go in the `changeLog` member of `PUT /$/history/{ds}`:
+dataset's own settings go in the `changeLog` member of `PUT /api/v1/datasets/{ds}/settings/retention`:
 
 ```json
 { "changeLog": { "enabled": true, "keepCommits": 100000, "keepAge": "90d", "maxBytes": "4GiB" } }
@@ -8835,7 +8837,7 @@ restores every default. Turning the log off deletes it, and turning it on starts
 the next commit. A streamed history query without `hist:limit` or input holds the
 commits from the start of its range until it has read them or is closed. While it does,
 retention keeps the segments that hold them, past `maxBytes` too, and turning the log
-off is refused with `409 Conflict`. `GET /$/history/{ds}` reports the log as `changeLog`: `enabled`, the
+off is refused with `409 Conflict`. `GET /api/v1/datasets/{ds}/settings/retention` reports the log as `changeLog`: `enabled`, the
 `first` and `last` commits covered, `segments`, `bytes`, `pending` commits not yet
 written, `maxBytes`, `settings` and an `error` if the log stopped. Backups and clones do
 not copy the log.
@@ -8844,15 +8846,15 @@ not copy the log.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/$/snapshots/{ds}` | `{ dataset, datasetId, head, snapshots: NamedSnapshot[] }` |
-| POST | `/$/snapshots/{ds}` | Pins a commit. The body is `{ name, at?: selector (default head), note?, expires?, warm?, text? }`, as JSON, a form or the query string. `expires` is an RFC 3339 time or a duration from now (`90s`, `30m`, `12h`, `7d`, `2w`). `warm: true` keeps the pinned state materialized. `text: true` builds a full-text index for the pin on a persistent dataset. Returns `201` and `Location` for a new pin. Returns `200` when an existing pin meets the request, or `409` when it pins another commit or lacks a requested text index. `409` with `code: "history-limit"` beyond `--max-snapshots` (256) or `--history-max-generations` (8). `410` if the commit is no longer readable. |
-| GET | `/$/snapshots/{ds}/{name}` | `NamedSnapshot` |
-| DELETE | `/$/snapshots/{ds}/{name}` | `204`. Generations that only this snapshot kept are removed. |
-| POST | `/$/snapshots/{ds}/{name}/rebase` | Starts a cancellable task to rebuild the pin as a base generation. Returns `202` and the task location. |
-| PUT | `/$/snapshots/{ds}/{name}/text` | Builds or replaces the pin's full-text index and returns `NamedSnapshot`. |
-| DELETE | `/$/snapshots/{ds}/{name}/text` | Releases the index and keeps the RDF pin. Returns `204`. |
-| GET | `/$/history/{ds}` | `HistoryStatus` |
-| PUT | `/$/history/{ds}` | Sets the retention window and returns `HistoryStatus`. The body is `{ keepCommits?, keepAge?, maxBytes?, schedules?, catalog?, changeLog? }`. `schedules` replaces the pin schedules when it is present, `catalog` replaces the catalog horizon (`null` turns it off), and `changeLog` replaces the change log settings (see [History queries](#history-queries)). |
+| GET | `/api/v1/datasets/{ds}/snapshots` | `{ dataset, datasetId, head, snapshots: NamedSnapshot[] }` |
+| POST | `/api/v1/datasets/{ds}/snapshots` | Pins a commit (`name`, `at`, `note`, `expires`, `warm`, `text`). Returns `201` (new), `200` (matching existing), `409` (conflict or `history-limit`), or `410` (expired commit). |
+| GET | `/api/v1/datasets/{ds}/snapshots/{name}` | `NamedSnapshot` |
+| DELETE | `/api/v1/datasets/{ds}/snapshots/{name}` | `204`. Generations that only this snapshot kept are removed. |
+| POST | `/api/v1/datasets/{ds}/snapshots/{name}/rebase` | Starts a cancellable task to rebuild the pin as a base generation. Returns `202` and the task location. |
+| PUT | `/api/v1/datasets/{ds}/snapshots/{name}/text` | Builds or replaces the pin's full-text index and returns `NamedSnapshot`. |
+| DELETE | `/api/v1/datasets/{ds}/snapshots/{name}/text` | Releases the index and keeps the RDF pin. Returns `204`. |
+| GET | `/api/v1/datasets/{ds}/settings/retention` | `HistoryStatus` |
+| PUT | `/api/v1/datasets/{ds}/settings/retention` | Sets retention (`keepCommits`, `keepAge`, `maxBytes`, `schedules`, `catalog`, `changeLog`) and returns `HistoryStatus`. Present sections replace prior values; `catalog: null` disables the horizon. See [History queries](#history-queries). |
 
 ```ts
 type NamedSnapshot = { name: string; ref: string; seq: number; commit: Commit | null;
@@ -8885,7 +8887,7 @@ inside a generation keeps the whole generation, so its other commits stay readab
 [Evidence holds](#evidence-holds) keep generations the same way, listed as
 `source-holds`, and while `holds.json` cannot be read every generation is listed so.
 Removing a generation first renames it to `gen-NNNN.deleting`, so an interrupted removal
-is finished at the next open. `GET /$/commits/{ds}` adds `oldestReconstructable` and
+is finished at the next open. `GET /api/v1/datasets/{ds}/commits` adds `oldestReconstructable` and
 `reconstructable`, plus `reconstructable` and `snapshots` on each commit.
 
 `maxBytes` caps the disk used by generations that only the retention window keeps. When
@@ -8904,7 +8906,7 @@ dataset quota and `retention.maxBytes`. Pin indexes are kept until they are drop
 or the RDF pin is deleted or expires. Creating or rebuilding a pin index holds the
 dataset writer, so RDF commits wait during the build. The server applies its default
 query timeout to the build and returns `408` if the deadline expires. To add an index
-to an existing pin, use `PUT /$/snapshots/{ds}/{name}/text`. A build that needs the
+to an existing pin, use `PUT /api/v1/datasets/{ds}/snapshots/{name}/text`. A build that needs the
 active configuration returns `503` while that index recovers.
 
 The first text search opens the pin's index. A missing or unreadable index returns
@@ -8915,16 +8917,16 @@ identity-preserving copies keep the reference and reidentified copies keep the
 RDF pin and clear its text reference. Clones and branches use their own active
 full-text configurations.
 
-The **catalog horizon** bounds the commit catalog. Without one, `/$/commits` and
+The **catalog horizon** bounds the commit catalog. Without one, `/api/v1/datasets/{ds}/commits` and
 `sparkles log` keep every commit's metadata forever, at 64 bytes a commit. With
 `catalog: { keepCommits: 100000, keepAge: "90d" }`, the catalog drops the records, messages
 and digests of commits that are older than both the oldest readable commit and the
 horizon. A commit is kept if either limit keeps it. The history upkeep prunes once at
 least 1,024 records, and an eighth of the catalog, can go. Setting the horizon prunes at
-once, and so does `sparkles snapshot gc`. Commit numbers never repeat, because the head is
-never pruned. A pruned commit answers `410` in `/$/commits/{ds}/{ref}`, and
+once, and so does `sparkles branch snapshot gc`. Commit numbers never repeat, because the head is
+never pruned. A pruned commit answers `410` in `/api/v1/datasets/{ds}/commits/{ref}`, and
 `firstRetained` moves up. Pruning writes a new `commits.bin` and `annotations.bin` that
-replace the old files atomically. Backups, restores, `sparkles check` and the dataset
+replace the old files atomically. Backups, restores, `sparkles dataset verify` and the dataset
 quota handle the shorter files like any others.
 
 A **schedule** pins the head every `every` (at least a minute) as `PREFIX` followed by the
@@ -8935,9 +8937,9 @@ that schedules call for, and removes the history that has aged out of the window
 read-only server does not run it.
 
 **Past states elsewhere.** `/$/stats/{ds}?at=` describes a past state, and every stats
-response carries `commit`, `at` and a `history` summary. `/$/schema/{ds}?at=` discovers
+response carries `commit`, `at` and a `history` summary. `/api/v1/datasets/{ds}/schema?at=` discovers
 the schema of a past state, and its cursors stay valid because a past state never
-changes. `/{ds}/shacl?at=` validates a past state. `POST /$/datasets/{ds}/clone` takes
+changes. `/{ds}/shacl?at=` validates a past state. `POST /api/v1/datasets/{ds}/clone` takes
 `at` in its JSON or form body and records the commit as `forkedFrom.seq`.
 `POST /$/backup/{ds}?at=` dumps a past state and names the file after its commit. A
 selector that cannot be read fails before a clone or dump task starts.
@@ -8950,19 +8952,19 @@ and `sparkles_history_cache_entries` per dataset. It also reports the counters
 
 **CLI.** The history commands are these:
 
-* `sparkles snapshot create --loc DB NAME [--at SEL] [--note TEXT] [--expires 7d] [--warm]`
-* `sparkles snapshot list|history --loc DB [--format json]`
-* `sparkles snapshot delete --loc DB NAME`
-* `sparkles snapshot retain --loc DB [--keep-commits N] [--keep-age 7d] [--max-bytes 10GiB] [--off]`
-* `sparkles snapshot schedule --loc DB --prefix daily- --every 1d [--keep-last 7]`, or
+* `sparkles branch snapshot create --store DB NAME [--at SEL] [--note TEXT] [--expires 7d] [--warm]`
+* `sparkles branch snapshot list|history --store DB [--format json]`
+* `sparkles branch snapshot delete --store DB NAME`
+* `sparkles config set retention --store DB [--keep-commits N] [--keep-age 7d] [--max-bytes 10GiB] [--off]`
+* `sparkles config show retention --schedules --store DB --prefix daily- --every 1d [--keep-last 7]`, or
   `--remove PREFIX`, or no options to list the schedules
-* `sparkles snapshot gc --loc DB`, which runs the history upkeep once and prunes the
+* `sparkles branch snapshot gc --store DB`, which runs the history upkeep once and prunes the
   commit catalog
-* `sparkles snapshot catalog --loc DB [--keep-commits N] [--keep-age 90d] [--off]`, which
+* `sparkles config set retention --catalog --store DB [--keep-commits N] [--keep-age 90d] [--off]`, which
   sets the catalog horizon and prunes
-* `sparkles diff --loc DB FROM [TO] [--graph IRI|default] [--format diff|json|count|patch|patch-binary]`
-* `sparkles query --loc DB --at SEL …`, `sparkles dump --loc DB --at SEL` and
-  `sparkles clone --loc DB --to DIR --at SEL`
+* `sparkles diff --store DB FROM [TO] [--graph IRI|default] [--format diff|json|count|patch|patch-binary]`
+* `sparkles query --store DB --at SEL …`, `sparkles dump --store DB --at SEL` and
+  `sparkles dataset clone --store DB --to DIR --at SEL`
 
 These commands open the database, so stop a server that holds it or use the HTTP API.
 `sparkles log` reads without the lock and marks with `*` the commits a point-in-time read
@@ -8982,23 +8984,23 @@ read-only server.
 
 | Route | What it does |
 |---|---|
-| `GET /$/resources` | Lists every resource as JSON, or describes the catalog in RDF. |
-| `POST /$/resources` | Adds a resource with any initial versions. |
-| `GET /$/resources/{id}` | Reads one resource with its `ETag`, or its RDF description. |
-| `PUT /$/resources/{id}` | Replaces the descriptive members and honours `If-Match`. |
-| `DELETE /$/resources/{id}` | Removes a resource that nothing references and honours `If-Match`. |
-| `POST /$/resources/{id}/versions` | Adds a version. |
-| `DELETE /$/resources/{id}/versions/{version}` | Removes a version that nothing references. |
-| `POST /$/resources/{id}/versions/{version}/retire` | [Retires a version](#source-mirrors), which keeps its record and refuses new loads. |
-| `POST /$/resources/{id}/versions/{version}/mirror` | Promotes a version to a [mirror](#source-mirrors) in a dataset. |
-| `POST /$/resources/{id}/acceptance` | Records the caller's acceptance of restricted terms. |
-| `DELETE /$/resources/{id}/acceptance` | Withdraws the acceptance. |
-| `GET /$/resources/{id}/license` | Reports a version's licence obligations and the gate's verdict. |
-| `GET /$/resources/{id}/notice` | Writes a version's NOTICE as plain text. |
-| `GET /$/resources/{id}/header` | Reads a vocabulary's header from its graphs. |
-| `GET /$/resources/{id}/usage` | Reports the [graphs that use the resource](#storage-accounting) and the bytes of its files. |
-| `GET /$/resources/{id}/recipes` | Exports `.htaccess`, w3id or PURL redirection recipes for a vocabulary. |
-| `POST /$/resources/{id}/install/{ds}` | Binds a vocabulary's namespaces as prefixes of a dataset. |
+| `GET /api/v1/server/catalog/resources` | Lists every resource as JSON, or describes the catalog in RDF. |
+| `POST /api/v1/server/catalog/resources` | Adds a resource with any initial versions. |
+| `GET /api/v1/server/catalog/resources/{id}` | Reads one resource with its `ETag`, or its RDF description. |
+| `PUT /api/v1/server/catalog/resources/{id}` | Replaces the descriptive members and honours `If-Match`. |
+| `DELETE /api/v1/server/catalog/resources/{id}` | Removes a resource that nothing references and honours `If-Match`. |
+| `POST /api/v1/server/catalog/resources/{id}/versions` | Adds a version. |
+| `DELETE /api/v1/server/catalog/resources/{id}/versions/{version}` | Removes a version that nothing references. |
+| `POST /api/v1/server/catalog/resources/{id}/versions/{version}/retire` | [Retires a version](#source-mirrors), which keeps its record and refuses new loads. |
+| `POST /api/v1/server/catalog/resources/{id}/versions/{version}/mirror` | Promotes a version to a [mirror](#source-mirrors) in a dataset. |
+| `POST /api/v1/server/catalog/resources/{id}/acceptance` | Records the caller's acceptance of restricted terms. |
+| `DELETE /api/v1/server/catalog/resources/{id}/acceptance` | Withdraws the acceptance. |
+| `GET /api/v1/server/catalog/resources/{id}/license` | Reports a version's licence obligations and the gate's verdict. |
+| `GET /api/v1/server/catalog/resources/{id}/notice` | Writes a version's NOTICE as plain text. |
+| `GET /api/v1/server/catalog/resources/{id}/header` | Reads a vocabulary's header from its graphs. |
+| `GET /api/v1/server/catalog/resources/{id}/usage` | Reports the [graphs that use the resource](#storage-accounting) and the bytes of its files. |
+| `GET /api/v1/server/catalog/resources/{id}/recipes` | Exports `.htaccess`, w3id or PURL redirection recipes for a vocabulary. |
+| `POST /api/v1/datasets/{ds}/catalog/resources/{id}/install` | Binds a vocabulary's namespaces as prefixes of a dataset. |
 
 A resource has an `id` of 1 to 64 letters, digits, `.`, `_` and `-` that starts with a
 letter or digit, a `kind` of `source`, `vocabulary` or `dataset`, and a `title`. It may
@@ -9059,7 +9061,7 @@ serving.
 
 ### Catalog grants
 
-`GET` and `PUT /$/source-grants` read and replace the grants, and both need server `admin`.
+`GET` and `PUT /api/v1/server/catalog/grants` read and replace the grants, and both need server `admin`.
 The body is `{"grants": […]}` with at most 10,000 entries.
 
 ```json
@@ -9099,7 +9101,7 @@ covers the whole record.
 Each record carries `access` with the caller's `tier` and the `actions` it may take now. A
 list carries `access` with `admin` and `create`, the id scopes in which the caller may
 create resources. A caller without any grant gets `404 no-such-resource` from
-`GET /$/resources` and `GET /$/sources`, which a client reads as a server without a catalog.
+`GET /api/v1/server/catalog/resources` and `GET /api/v1/server/catalog/sources`, which a client reads as a server without a catalog.
 
 The grants are the file `source-grants.json` in the data directory, which the server reads
 when it starts. A file that it cannot read hides the catalog from everyone except server
@@ -9132,13 +9134,13 @@ the more restrictive class and `OR` the less restrictive one. A missing licence,
 `NOASSERTION` and `NONE` have the class `unknown`. Data whose class is `restricted` or
 `unknown` may not be redistributed.
 
-`GET /$/resources/{id}/license?version=…` reports the obligations of a version, which
+`GET /api/v1/server/catalog/resources/{id}/license?version=…` reports the obligations of a version, which
 is the current one by default. They are its own licence and, transitively, the licences
 of its imports and of its graphs' sources. Each graph of a dataset version has its own
 class, which is the most restrictive of its obligations. The report gives
 `redistributable`, the `policy` and the `verdict` of the licence gate. The verdict is
 `warn` for data that may not be redistributed under `serve --license-policy warn`, the
-default, and `refuse` under `--license-policy enforce`. `GET /$/resources/{id}/notice`
+default, and `refuse` under `--license-policy enforce`. `GET /api/v1/server/catalog/resources/{id}/notice`
 writes the NOTICE with each licence, its attribution, its page, the SHA-256 digests of its
 files and the graphs it covers.
 
@@ -9152,7 +9154,7 @@ own policy or the stricter policy requested by the client. Both outcomes respect
 caller’s graph and triple permissions and give no catalog identifiers.
 
 A resource with restricted terms needs an administrator's acceptance, which
-`POST /$/resources/{id}/acceptance` records with the caller and the time. The
+`POST /api/v1/server/catalog/resources/{id}/acceptance` records with the caller and the time. The
 acceptance names the licences it accepted, so a later version under other terms leaves
 it stale, and the report lists the resource in `unaccepted`. A change of the resource's
 licences through `PUT` withdraws it. A resource without restricted terms answers
@@ -9167,7 +9169,7 @@ the dataset `graphs` that hold it, each a `dataset` and a `graph`. A prefix and 
 namespace IRI belong to one vocabulary of the server, and a second claim is
 `409 namespace-owned`.
 
-`GET /$/resources/{id}/header` reads the `owl:Ontology` or `skos:ConceptScheme` of each
+`GET /api/v1/server/catalog/resources/{id}/header` reads the `owl:Ontology` or `skos:ConceptScheme` of each
 of those graphs, with its `owl:versionIRI`, `owl:versionInfo`, `dct:license`,
 `dct:title`, `vann:preferredNamespacePrefix` and `vann:preferredNamespaceUri`. The read
 runs with the caller's grants and the server's query timeout and budgets, and rate
@@ -9177,7 +9179,7 @@ current version, and without it one segment of the version IRI's path, or its
 fragment, must. SPDX licence pages
 compare by identifier, and other licence IRIs compare exactly.
 
-`POST /$/resources/{id}/install/{ds}` binds the namespaces of the vocabulary, and of the
+`POST /api/v1/datasets/{ds}/catalog/resources/{id}/install` binds the namespaces of the vocabulary, and of the
 vocabularies its current version imports, as prefixes of the dataset in one write of the
 `prefixes` settings kind. The write honours the operator's locks and `--max-prefixes`.
 A prefix that the dataset binds to another IRI is `409 prefix-conflict` with the
@@ -9194,19 +9196,19 @@ before the write.
 
 | Route | Operation |
 |---|---|
-| `GET /$/sources` | Lists the source resources of the catalog. |
-| `GET /$/sources/storage` | Reports the [figures of the source store](#storage-accounting) to server administrators. |
-| `POST /$/sources/harvest` | Reads `kind` and `document` and previews source candidates or file rules. |
-| `GET /$/resources/{id}/versions/{version}/recipe` | Builds a recipe from a dataset version's graph sources. |
-| `POST /$/sources/plan` | Resolves a recipe to its distribution URLs, byte sizes when known, checksums and graph assignments. |
-| `POST /$/sources/{ds}/load` | Runs a recipe and returns the commit receipt and manifest. |
-| `GET /$/sources/{ds}/manifests/{commit}` | Reads a retained or current source manifest by commit number. |
-| `POST /$/sources/{ds}/manifests/{commit}/reload` | Verifies the original pinned plan and replaces the same graphs in a new commit. |
-| `GET /$/resources/{id}/versions/{version}/lock` | Exports a deterministic lock with digests of the root and transitive imports. |
-| `POST /$/resources/{id}/versions/{version}/lock` | Validates the supplied lock against the catalog. |
-| `POST /$/resources/{id}/versions/{version}/lock/propose/{ds}?branch=review` | Records a lock change, its pin diff and gate results on an existing review branch. |
-| `POST /$/resources/{id}/versions/{version}/bundle/{ds}` | Replaces a graph per pinned vocabulary version and binds its namespaces. |
-| `POST /$/resources/{id}/mint/{ds}` | Reserves an IRI using the vocabulary's policy. The JSON body may supply `label`. |
+| `GET /api/v1/server/catalog/sources` | Lists the source resources of the catalog. |
+| `GET /api/v1/server/catalog/sources/storage` | Reports the [figures of the source store](#storage-accounting) to server administrators. |
+| `POST /api/v1/server/catalog/sources/harvest` | Reads `kind` and `document` and previews source candidates or file rules. |
+| `GET /api/v1/server/catalog/resources/{id}/versions/{version}/recipe` | Builds a recipe from a dataset version's graph sources. |
+| `POST /api/v1/server/catalog/sources/plan` | Resolves a recipe to its distribution URLs, byte sizes when known, checksums and graph assignments. |
+| `POST /api/v1/datasets/{ds}/catalog/load` | Runs a recipe and returns the commit receipt and manifest. |
+| `GET /api/v1/datasets/{ds}/catalog/manifests/{commit}` | Reads a retained or current source manifest by commit number. |
+| `POST /api/v1/datasets/{ds}/catalog/manifests/{commit}/reload` | Verifies the original pinned plan and replaces the same graphs in a new commit. |
+| `GET /api/v1/server/catalog/resources/{id}/versions/{version}/lock` | Exports a deterministic lock with digests of the root and transitive imports. |
+| `POST /api/v1/server/catalog/resources/{id}/versions/{version}/lock` | Validates the supplied lock against the catalog. |
+| `POST /api/v1/datasets/{ds}/catalog/resources/{id}/versions/{version}/lock/propose?branch=review` | Records a lock change, its pin diff and gate results on an existing review branch. |
+| `POST /api/v1/datasets/{ds}/catalog/resources/{id}/versions/{version}/bundle` | Replaces a graph per pinned vocabulary version and binds its namespaces. |
+| `POST /api/v1/datasets/{ds}/catalog/resources/{id}/mint` | Reserves an IRI using the vocabulary's policy. The JSON body may supply `label`. |
 
 A recipe is `{"kind":"recipe","format":1,"inputs":[...]}`. Each input names a
 `source` with `resource` and `version`, and an absolute named `graph` IRI outside
@@ -9301,7 +9303,7 @@ position `source` among `sources`, `receivedBytes`, `totalBytes` when the size i
 already held the file. At the end `detail.result` holds the body of the synchronous answer,
 or `detail.error` the error with its `status`.
 
-`DELETE /$/tasks/{id}` cancels the task until it publishes. A cancelled load leaves no commit
+`POST /api/v1/server/tasks/{id}/cancel` cancels the task until it publishes. A cancelled load leaves no commit
 and keeps the received prefix, so a retry resumes. A server that stops ends its source tasks,
 and the next server continues only [promotions](#source-mirrors). The task is visible to the caller that
 started it, as long as its grants show every resource of the task, and to server
@@ -9309,7 +9311,7 @@ administrators. A caller without a name of its own cannot start one.
 
 #### Source checks
 
-`POST /$/resources/{id}/check` asks the origin whether the files of the current version
+`POST /api/v1/server/catalog/resources/{id}/check` asks the origin whether the files of the current version
 changed. An HTTP check sends the last `ETag` and `Last-Modified` and stops after the headers,
 an S3 check compares the object metadata, and a file check compares the size and the
 modification time. A file whose validators changed is read into the source store, and only its
@@ -9324,13 +9326,13 @@ SHA-256 digest decides what the check reports.
 | `failed` | The origin failed. `message` in the schedule's `lastCheck` names the reason. |
 | `skipped` | The creator of the schedule may no longer change the resource. |
 
-`proposal.version` is the body that `POST /$/resources/{id}/versions` takes, so accepting a
+`proposal.version` is the body that `POST /api/v1/server/catalog/resources/{id}/versions` takes, so accepting a
 proposal is that request. The digest is whatever arrived, without a pin from upstream, and
 `proposal.hops` names each URL and redirect that led to it. The version string is the one of
 the registry entry when it is valid and new, and `auto-<date>-<first 8 digits of the digest>`
 otherwise. One digest has one proposal.
 
-`PUT /$/resources/{id}/schedule` replaces the schedule, and `GET` reads it with the last
+`PUT /api/v1/server/catalog/resources/{id}/schedule` replaces the schedule, and `GET` reads it with the last
 check, the proposal and the bytes that checks fetched on this UTC day.
 
 ```json
@@ -9368,14 +9370,14 @@ earlier resource with the same id. Existing resources can still be read, changed
 The file holds only upstream state, schedules and internal identities, so stopping the server
 and moving the file away starts anew.
 
-`POST /$/resources/{id}/versions/{version}/fetch` reads and verifies every file of a pinned
+`POST /api/v1/server/catalog/resources/{id}/versions/{version}/fetch` reads and verifies every file of a pinned
 version without a load, so that a later load needs no request to the origin. Checks and
 fetches need a read-write grant and accepted terms.
 
 #### Source mirrors
 
 A mirror is one graph of a dataset that holds one version of a resource and that only a
-promotion writes. `POST /$/resources/{id}/versions/{version}/mirror` promotes a version.
+promotion writes. `POST /api/v1/server/catalog/resources/{id}/versions/{version}/mirror` promotes a version.
 
 ```json
 {"dataset": "obo", "graph": "http://purl.obolibrary.org/obo/go.owl"}
@@ -9408,7 +9410,7 @@ branch and graph of the dataset. These are checked again before the commit. Beca
 promotion can outlive its request, the caller has to be a configured user or token, an owner
 of a token among them. Single sign-on and proxy identities are refused with `403`.
 
-`POST /$/resources/{id}/versions/{version}/retire` retires a version. Its record, digests
+`POST /api/v1/server/catalog/resources/{id}/versions/{version}/retire` retires a version. Its record, digests
 and provenance stay, and a load that used it can be repeated from its manifest. Plans, new
 loads, fetches and promotions of the version answer `409 version-retired`. The current
 version is then the newest one that is not retired. The source store keeps the files of a
@@ -9421,7 +9423,7 @@ record.
 
 #### Storage accounting
 
-`GET /$/resources/{id}/usage` lists the files of each version and the `bindings` of the
+`GET /api/v1/server/catalog/resources/{id}/usage` lists the files of each version and the `bindings` of the
 resource. A binding is a graph whose newest source manifest names a version of the resource,
 with its `dataset`, `commit`, `version` and `sha256`. Only datasets that the caller may query
 appear, and only graphs that the caller may read whole. `logicalBytes` is the raw size of a
@@ -9431,7 +9433,7 @@ not change when another file enters or leaves the store. It is null when the sto
 copy that the distribution's URL may read. `complete` is false when the provenance of a
 readable dataset is partly unknown, as after a merge, or cannot be read.
 
-`GET /$/sources/storage` needs server `admin`, since its figures count every resource.
+`GET /api/v1/server/catalog/sources/storage` needs server `admin`, since its figures count every resource.
 `storedBytes` is the size of all chunks and object manifests, which the quota limits.
 `savedBytes` is what sharing chunks saves, and chunks that a crash left without an object
 count only as stored until the next installation removes them. `pinnedBytes` covers the
@@ -9484,11 +9486,11 @@ agents receive bounded `DESCRIBE` RDF, negotiated through `Accept` with `Vary: A
 
 | Route | What it does |
 |---|---|
-| `GET /$/ld` | Resolves `?iri=<IRI>`, answering `303 See Other` to `/$/ld/doc` for slash IRIs and `200 OK` directly for hash IRIs. |
-| `GET /$/ld/doc` | Returns the negotiated HTML or RDF representation of `?iri=<IRI>` directly with `200 OK`. |
-| `GET /$/ld/ns/{prefix}` | Resolves the namespace root of hosted `prefix` with the same 303 or 200 behaviour as `/$/ld` (also served with a trailing slash at `/$/ld/ns/{prefix}/`). |
-| `GET /$/ld/ns/{prefix}/{*local}` | Resolves `<namespace_iri><local>` under hosted `prefix` with the same 303 or 200 behaviour as `/$/ld`. |
-| `GET /$/resources/{id}/recipes` | Exports w3id, Apache `.htaccess` or PURL redirection rules for a vocabulary resource. |
+| `GET /ld` | Resolves `?iri=<IRI>`, answering `303 See Other` to `/ld/doc` for slash IRIs and `200 OK` directly for hash IRIs. |
+| `GET /ld/doc` | Returns the negotiated HTML or RDF representation of `?iri=<IRI>` directly with `200 OK`. |
+| `GET /ld/ns/{prefix}` | Resolves the namespace root of hosted `prefix` with the same 303 or 200 behaviour as `/ld` (also served with a trailing slash at `/ld/ns/{prefix}/`). |
+| `GET /ld/ns/{prefix}/{*local}` | Resolves `<namespace_iri><local>` under hosted `prefix` with the same 303 or 200 behaviour as `/ld`. |
+| `GET /api/v1/server/catalog/resources/{id}/recipes` | Exports w3id, Apache `.htaccess` or PURL redirection rules for a vocabulary resource. |
 
 Content negotiation supports `text/html`, `text/turtle`, `application/ld+json`,
 `application/rdf+xml` and `application/n-triples`, or explicit selection with `format=`
@@ -9508,7 +9510,7 @@ lower. When the caller has no read access to the backing dataset or graph, or wh
 readable triples match the IRI, the server answers `404 Not Found` without issuing a
 redirect.
 
-`GET /$/resources/{id}/recipes` needs server `admin` and accepts `kind=w3id` (the default),
+`GET /api/v1/server/catalog/resources/{id}/recipes` needs server `admin` and accepts `kind=w3id` (the default),
 `kind=htaccess` or `kind=purl`, an optional `base=` public URL, an optional `mount=`
 directory path stripped from `.htaccess` patterns (defaulting to the shared first path
 segment for `w3id` and the site root for `htaccess`) and `format=text` or `format=json`.
@@ -9521,8 +9523,8 @@ enclosing Apache virtual host, because Apache does not permit that directive in 
 
 | Route | What it does |
 |---|---|
-| `GET /$/ontology/{ds}/doc` | Generates an ontology document from the dataset's default and named graphs. |
-| `GET /$/ld/resources/{id}/doc` | Generates documentation for a catalog resource. A vocabulary reads its registered graph locations, and a dataset resource reads the dataset it names. |
+| `GET /api/v1/datasets/{ds}/ontology/doc` | Generates an ontology document from the dataset's default and named graphs. |
+| `GET /ld/resources/{id}/doc` | Generates documentation for a catalog resource. A vocabulary reads its registered graph locations, and a dataset resource reads the dataset it names. |
 
 Both routes serve HTML with a term index, annotation coverage, and sections for asserted
 hierarchy, definitions, usage and examples. Pass `iri=<IRI>` to focus on a single term
@@ -9533,7 +9535,7 @@ HTML.
 
 ### Catalog term search
 
-`GET /$/ld/search?q=<text>` returns `total`, `hits` and `facets`. Each hit includes an
+`GET /ld/search?q=<text>` returns `total`, `hits` and `facets`. Each hit includes an
 `iri`, `ontology` catalog id, `label`, `kind` and a `documentation` URL. A term
 registered in two resources can appear once in each. Facets count matching terms by
 catalog id before paging. Repeat `ontology` or pass comma-separated ids to limit the
@@ -9594,22 +9596,21 @@ mounted file system) or a bucket prefix (`s3`, AWS S3 or an S3-compatible servic
 MinIO, Cloudflare R2 or Ceph RGW). A **backup** is one dataset at one commit, described
 by an immutable manifest. Persistent and in-memory datasets can both be backed up.
 
-Backups are made, listed, restored and verified per dataset under `/$/backups/{ds}`.
-Repositories are registered and maintained under `/$/repositories`. Lifecycle policies,
-which hold schedules and retention, live under `/$/backup-policies`. The web UI has a
-Backups page for all three. The older `POST /$/backup/{ds}`, which writes an N-Quads dump
-in the data directory, also works for in-memory datasets. N-Quads dumps include
+Backups are made, listed, restored and verified per dataset under `/api/v1/datasets/{ds}/backups`.
+Repositories are registered and maintained under `/api/v1/server/backups/repositories`. Lifecycle policies,
+which hold schedules and retention, live under `/api/v1/server/backups/policies`. The web UI has a
+Backups page for all three. `POST /api/v1/datasets/{ds}/dumps` (and the Fuseki compatibility
+aliases `POST /$/backup/{ds}` and `POST /$/backups/{ds}`, which reject repository JSON),
+which writes an N-Quads dump in the data directory, also works for in-memory datasets. N-Quads dumps include
 `urn:x-sparkles:checks:runs` for inspection. Dataset loads of current and older
 N-Quads dumps skip every quad in that graph, even if a record names the current
 namespace. Importing RDF cannot establish trusted merge history. Use a repository
 backup to retain the dataset's history.
 
-Fuseki uses `POST /$/backups/{ds}` as another name for `POST /$/backup/{ds}`, and its
-clients send no body. So a `POST /$/backups/{ds}` is a backup into a repository only when
-its body is JSON: an `application/json` content type, or a body that is a JSON object.
-Without one it writes Fuseki's N-Quads dump. The web UI always sends JSON, and a
-repository backup always names its `repository`, so no request of the repository API
-changed meaning. The CLI works directly on repositories by default. With `--server URL`,
+Fuseki uses `POST /$/backups/{ds}` as another name for `POST /$/backup/{ds}` for N-Quads
+dumps and rejects JSON repository payloads on both compatibility paths. Repository
+backups require a JSON body naming `repository` on `POST /api/v1/datasets/{ds}/backups`.
+The CLI works directly on repositories by default. With `--server URL`,
 it uses saved credentials and waits for the task unless `--no-wait` is set.
 
 **What a backup holds.** A backup contains:
@@ -9677,7 +9678,7 @@ writers. Under the writer lock it only records the length of the append-only fil
 the prefixes, and `sparkles_backup_capture_lock_seconds` measures that step. It then reads
 through open file handles. Writes, compactions and bulk commits continue during the
 upload. The backup holds a lease on its generation, so history collection keeps the
-directory until the upload ends. `GET /$/history/{ds}` shows the lease as a hold
+directory until the upload ends. `GET /api/v1/datasets/{ds}/settings/retention` shows the lease as a hold
 `backup:<name>`.
 
 **Incremental and deduplicated.** Files are stored as blobs named by the SHA-256 of their
@@ -9703,7 +9704,7 @@ checks before it publishes a dataset:
 
 1. It validates the manifest's paths, sizes and format before writing anything.
 2. It checks every blob's length and SHA-256, and every file's SHA-256.
-3. It runs `sparkles check` on the restored directory, `quick` by default.
+3. It runs `sparkles dataset verify` on the restored directory, `quick` by default.
 4. It opens the directory and compares its head commit and quad count with the manifest.
    A mismatch, or a restored history that does not open, fails with
    `500 restore-mismatch`. The storage failure behind it is in the server's log.
@@ -9733,57 +9734,57 @@ dataset's backups. The backups of `/{ds}` are those of the live dataset `ds`, pl
 of the dataset it replaced under the same name by an in-place restore (its `forkedFrom`
 id). A `server-admin` also sees every backup taken of a dataset named `ds`, which is how a
 deleted dataset is restored for disaster recovery. A backup outside this set returns
-`404 no-such-backup`, as a missing one does. In `GET /$/backups/{ds}`, `sameLineage`
+`404 no-such-backup`, as a missing one does. In `GET /api/v1/datasets/{ds}/backups`, `sameLineage`
 marks the backups of the live dataset or of the one it replaced.
 
 ### Backup routes
 
-Every request body is JSON, and an empty body means `{}`, except on `POST /$/backups/{ds}`,
-where a request without a JSON body is Fuseki's N-Quads dump. Run creation and repository
+Every request body is JSON, and an empty body means `{}` (except on
+`POST /api/v1/datasets/{ds}/backups`, which requires a JSON object naming `repository`). Run creation and repository
 copy reject unknown request fields. Task endpoints return `202` with the
 [`Task`](#datasets-admin) once it has started or been queued. Some also return a
 `Location`, as noted.
 
 | Method | Path | Needs | Description |
 |--------|------|-------|-------------|
-| GET | `/$/repositories` | any caller | `{repositories: (Repository \| RepositoryBrief)[]}`. A `server-admin` sees every repository. A caller with `admin` on some dataset sees `{name, type, readonly, reachable}`, enough to pick a target. Other callers get `[]`. |
-| POST | `/$/repositories[?verify=false]` | `server-admin` | Registers a repository from a [`RegisterRepositoryRequest`](#backup-types). Returns `201` with the repository, its location and the connection test result unless verification was skipped. |
-| GET | `/$/repositories/{repo}` | `server-admin` | `Repository`. Its totals and last GC are refreshed in the background. |
-| PUT | `/$/repositories/{repo}` | `server-admin` | Changes the settings. The body is a `RepositoryConfig`, in which `name` may be left out and cannot change. `409 location-immutable` if `type`, `path`, `bucket`, `prefix` or `endpoint` changes. `409 read-only-config` for a repository from the config file. The repository is reopened with the new settings at its next use. |
-| DELETE | `/$/repositories/{repo}` | `server-admin` | Unregisters the repository (`204`). Its contents stay. `409 repository-in-use` while a policy backs up into it (`policies`) or a task uses it (`task`). `409 read-only-config`. |
-| POST | `/$/repositories/{repo}/test` | `server-admin` | Runs the connection test and returns a `TestReport`. The test creates an object under `probe/` with a conditional create. It creates the object again and expects "already exists", which shows that conditional writes work. It then reads, lists and deletes the object. |
-| POST | `/$/repositories/{repo}/verify` | `server-admin` | Verifies every backup and counts orphaned blobs. The body is `{level?: "exists" \| "data"}`, default `exists`. `restore` is a `400 invalid-request`. Starts a server-wide `backup-verify` task with `detail: VerifyReport`. |
-| GET | `/$/repositories/{repo}/backups` | `server-admin` | `{backups: BackupSummary[], next: string \| null}`, newest `completed` first. Filters are `?dataset=NAME`, `?datasetId=UUID` and `?policy=P`. `?limit=N` defaults to 100, at most 1000. `?before=T` lists only backups completed before the RFC 3339 instant `T`. Pass `next` to get the following page. |
-| POST | `/$/repositories/{repo}/backups` | `server-admin` | Starts a `backup-create` task for a [multi-dataset run](#backup-runs). The body must select one or more datasets. |
-| POST | `/$/server/backups` | `server-admin` | Starts a `backup-create` task for a [server run](#backup-runs). The body names the repository and optionally selects datasets. |
-| POST | `/$/repositories/{repo}/copy` | `server-admin` | Starts a `backup-copy` task to [copy complete backups](#backup-runs) to another registered repository. |
-| POST | `/$/repositories/{repo}/gc` | `server-admin` | Deletes unreferenced blobs. The body is `{dryRun?: boolean, graceHours?: number}`, and the grace period defaults to 24 hours. Starts a server-wide `backup-gc` task with `detail: GcReport`. `409 repository-read-only`. |
-| GET | `/$/repositories/{repo}/locks` | `server-admin` | `{locks: Lock[]}` |
-| DELETE | `/$/repositories/{repo}/locks/{id}` | `server-admin` | Breaks a lock (`204`). The action is audited. `404 no-such-lock`, `409 repository-read-only`. |
-| GET | `/$/backups/{ds}[?repository=R]` | `read` on `ds` | `{dataset, datasetId: string \| null /* the live dataset's */, backups: BackupSummary[]}`. Lists the dataset's backups in every repository, or in `R` only, newest first, with `sameLineage`. A repository that cannot be reached is left out. One found unreachable in the last minute is not tried again. |
-| POST | `/$/backups/{ds}` | `admin` on `ds` | A JSON body with `{repository, name?, note?, includeHistory?}` starts a `backup-create` task. Its detail contains a [`BackupSummary`](#backup-types). |
-| GET | `/$/backups/{ds}/{repo}/{backup}` | `read` on `ds` | `Backup`: the summary plus the manifest's files, blobs and upload statistics. |
-| DELETE | `/$/backups/{ds}/{repo}/{backup}` | `admin` on `ds` | Deletes the backup's manifest (`204`). Its blobs go at the next GC. `409 backup-busy` (with `task`) while a restore or verification of the backup runs on this server. `409 repository-read-only`. |
-| POST | `/$/backups/{ds}/{repo}/{backup}/restore` | `admin` on `ds` and on the target | Restores the backup. The body is a `RestoreRequest`. Starts a `backup-restore` task with `Location: /$/datasets/{target}`. See [Restore](#restore). |
-| POST | `/$/backups/{ds}/{repo}/{backup}/verify` | `admin` on `ds` | Verifies one backup. The body is `{level?: "exists" \| "data" \| "restore"}`, default `exists`. Starts a `backup-verify` task with `detail: VerifyReport`. The result is remembered as the backup's `verified`. |
-| GET | `/$/backup-policies` | `server-admin` | `{policies: Policy[]}` |
-| POST | `/$/backup-policies` | `server-admin` | Creates a policy. The body is a `PolicyConfig`. Returns `201`, `Location: /$/backup-policies/{policy}` and the `Policy`. `409 policy-exists` if a policy or repository has the name. `404 no-such-repository`, `409 repository-read-only`. A new policy first runs at its next scheduled instant. |
-| POST | `/$/backup-policies/preview` | `server-admin` | Previews a schedule. The body is `{schedule, timezone?: string /* UTC */, count?: number /* 5, at most 20 */, nameTemplate?, dataset?}`. Returns `{next: string[] /* RFC 3339 UTC */, description, sample?}`. `sample` renders `nameTemplate` for `dataset` at `next[0]`. |
-| GET | `/$/backup-policies/{policy}` | `server-admin` | `Policy` |
-| PUT | `/$/backup-policies/{policy}` | `server-admin` | Replaces the settings and returns the `Policy`. The body is a `PolicyConfig`, in which `name` may be left out and cannot change. Enabling or disabling a policy is a PUT. `409 read-only-config` for a policy from the config file. A new schedule or time zone takes effect at its next instant. |
-| DELETE | `/$/backup-policies/{policy}` | `server-admin` | `204`. A run in progress stops before its next dataset. `409 read-only-config`. |
-| POST | `/$/backup-policies/{policy}/run` | `server-admin` | Runs the policy now, even a disabled one. Starts a server-wide `backup-policy` task with `detail: PolicyRun` and `Location: /$/tasks/{id}`. The schedule does not move. `409 policy-running` (with `task`), `503 too-many-tasks`, `403 server-read-only`. |
-| POST | `/$/backup-policies/{policy}/retention[?dryRun=true]` | `server-admin` | Applies the policy's retention now. Returns `{dryRun, delete: BackupSummary[], keep: BackupSummary[], errors?: string[]}`. With `dryRun` nothing is deleted. A deletion that fails stays in `delete` and adds an entry to `errors`. |
-| GET | `/$/backup-policies/{policy}/runs[?limit=N]` | `server-admin` | `{runs: PolicyRun[]}`, newest first. `limit` defaults to 50, at most 1000. |
+| GET | `/api/v1/server/backups/repositories` | any caller | `{repositories: (Repository \| RepositoryBrief)[]}`. A `server-admin` sees every repository. A caller with `admin` on some dataset sees `{name, type, readonly, reachable}`, enough to pick a target. Other callers get `[]`. |
+| POST | `/api/v1/server/backups/repositories[?verify=false]` | `server-admin` | Registers a repository from a [`RegisterRepositoryRequest`](#backup-types). Returns `201` with the repository, its location and the connection test result unless verification was skipped. |
+| GET | `/api/v1/server/backups/repositories/{repo}` | `server-admin` | `Repository`. Its totals and last GC are refreshed in the background. |
+| PUT | `/api/v1/server/backups/repositories/{repo}` | `server-admin` | Updates `RepositoryConfig` (name immutable). Returns `409 location-immutable` if storage location changes, `409 read-only-config` for config-owned repos. Reopens on next use. |
+| DELETE | `/api/v1/server/backups/repositories/{repo}` | `server-admin` | Unregisters the repository (`204`). Its contents stay. `409 repository-in-use` while a policy backs up into it (`policies`) or a task uses it (`task`). `409 read-only-config`. |
+| POST | `/api/v1/server/backups/repositories/{repo}/test` | `server-admin` | Runs a conditional-write probe under `probe/` (create, duplicate check, read, list, delete) and returns a `TestReport`. |
+| POST | `/api/v1/server/backups/repositories/{repo}/verify` | `server-admin` | Verifies every backup and counts orphaned blobs. The body is `{level?: "exists" \| "data"}`, default `exists`. `restore` is a `400 invalid-request`. Starts a server-wide `backup-verify` task with `detail: VerifyReport`. |
+| GET | `/api/v1/server/backups/repositories/{repo}/backups` | `server-admin` | Lists `{backups, next}` newest first. Supports `?dataset`, `?datasetId`, `?policy`, `?limit` (default 100, max 1000), and `?before` (RFC 3339). |
+| POST | `/api/v1/server/backups/repositories/{repo}/backups` | `server-admin` | Starts a `backup-create` task for a [multi-dataset run](#backup-runs). The body must select one or more datasets. |
+| POST | `/api/v1/server/backups` | `server-admin` | Starts a `backup-create` task for a [server run](#backup-runs). The body names the repository and optionally selects datasets. |
+| POST | `/api/v1/server/backups/repositories/{repo}/copy` | `server-admin` | Starts a `backup-copy` task to [copy complete backups](#backup-runs) to another registered repository. |
+| POST | `/api/v1/server/backups/repositories/{repo}/gc` | `server-admin` | Deletes unreferenced blobs. The body is `{dryRun?: boolean, graceHours?: number}`, and the grace period defaults to 24 hours. Starts a server-wide `backup-gc` task with `detail: GcReport`. `409 repository-read-only`. |
+| GET | `/api/v1/server/backups/repositories/{repo}/locks` | `server-admin` | `{locks: Lock[]}` |
+| DELETE | `/api/v1/server/backups/repositories/{repo}/locks/{id}` | `server-admin` | Breaks a lock (`204`). The action is audited. `404 no-such-lock`, `409 repository-read-only`. |
+| GET | `/api/v1/datasets/{ds}/backups[?repository=R]` | `read` on `ds` | Returns `{dataset, datasetId, backups}` newest first with `sameLineage`, across all reachable repositories or `R` alone (skips repositories unreachable in the last minute). |
+| POST | `/api/v1/datasets/{ds}/backups` | `admin` on `ds` | A JSON body with `{repository, name?, note?, includeHistory?}` starts a `backup-create` task. Its detail contains a [`BackupSummary`](#backup-types). |
+| GET | `/api/v1/datasets/{ds}/backups/{repo}/{backup}` | `read` on `ds` | `Backup`: the summary plus the manifest's files, blobs and upload statistics. |
+| DELETE | `/api/v1/datasets/{ds}/backups/{repo}/{backup}` | `admin` on `ds` | Deletes the backup's manifest (`204`). Its blobs go at the next GC. `409 backup-busy` (with `task`) while a restore or verification of the backup runs on this server. `409 repository-read-only`. |
+| POST | `/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore` | `admin` on `ds` and on the target | Restores the backup. The body is a `RestoreRequest`. Starts a `backup-restore` task with `Location: /$/datasets/{target}`. See [Restore](#restore). |
+| POST | `/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify` | `admin` on `ds` | Verifies one backup. The body is `{level?: "exists" \| "data" \| "restore"}`, default `exists`. Starts a `backup-verify` task with `detail: VerifyReport`. The result is remembered as the backup's `verified`. |
+| GET | `/api/v1/server/backups/policies` | `server-admin` | `{policies: Policy[]}` |
+| POST | `/api/v1/server/backups/policies` | `server-admin` | Creates a policy from `PolicyConfig`. Returns `201`, `Location`, and `Policy` (`409 policy-exists`, `404 no-such-repository`, `409 repository-read-only`). First runs at next scheduled instant. |
+| POST | `/api/v1/server/backups/policies/preview` | `server-admin` | Previews a schedule. The body is `{schedule, timezone?: string /* UTC */, count?: number /* 5, at most 20 */, nameTemplate?, dataset?}`. Returns `{next: string[] /* RFC 3339 UTC */, description, sample?}`. `sample` renders `nameTemplate` for `dataset` at `next[0]`. |
+| GET | `/api/v1/server/backups/policies/{policy}` | `server-admin` | `Policy` |
+| PUT | `/api/v1/server/backups/policies/{policy}` | `server-admin` | Replaces `PolicyConfig` (name immutable; also enables or disables). Returns `Policy` or `409 read-only-config` for config-owned policies. Schedule changes take effect next run. |
+| DELETE | `/api/v1/server/backups/policies/{policy}` | `server-admin` | `204`. A run in progress stops before its next dataset. `409 read-only-config`. |
+| POST | `/api/v1/server/backups/policies/{policy}/run` | `server-admin` | Runs the policy now, even a disabled one. Starts a server-wide `backup-policy` task with `detail: PolicyRun` and `Location: /$/tasks/{id}`. The schedule does not move. `409 policy-running` (with `task`), `503 too-many-tasks`, `403 server-read-only`. |
+| POST | `/api/v1/server/backups/policies/{policy}/retention[?dryRun=true]` | `server-admin` | Applies the policy's retention now. Returns `{dryRun, delete: BackupSummary[], keep: BackupSummary[], errors?: string[]}`. With `dryRun` nothing is deleted. A deletion that fails stays in `delete` and adds an entry to `errors`. |
+| GET | `/api/v1/server/backups/policies/{policy}/runs[?limit=N]` | `server-admin` | `{runs: PolicyRun[]}`, newest first. `limit` defaults to 50, at most 1000. |
 
 Registration initializes an empty location unless `readonly` is set, or attaches
-an existing repository. It returns `Location: /$/repositories/{repo}`. The server
+an existing repository. It returns `Location: /api/v1/server/backups/repositories/{repo}`. The server
 tests the connection unless `?verify=false` skips the test. An unreachable location
 stays registered with a failed test. A duplicate name, location or repository id
 returns `409 repository-exists`. A location holding unrelated files returns
 `409 not-a-repository`. An incompatible format returns `422 incompatible-repository`.
 
-A single-dataset creation returns `Location: /$/backups/{ds}/{repo}/{name}`.
+A single-dataset creation returns `Location: /api/v1/datasets/{ds}/backups/{repo}/{name}`.
 An unknown dataset or repository returns `404 no-such-dataset` or
 `404 no-such-repository`. A read-only repository returns `409 repository-read-only`
 and an existing backup name returns `409 backup-exists`. Only one backup of a
@@ -9803,7 +9804,7 @@ instants pass.
 
 ### Backup runs
 
-`POST /$/repositories/{repo}/backups` accepts a nonempty array of distinct dataset
+`POST /api/v1/server/backups/repositories/{repo}/backups` accepts a nonempty array of distinct dataset
 names or `"*"` for all datasets. The repository in the path selects the destination.
 If the body includes `repository`, it must match the path. A request for two datasets
 with their retained history can use the following body.
@@ -9812,7 +9813,7 @@ with their retained history can use the following body.
 {"datasets": ["alpha", "beta"], "name": "pair", "includeHistory": true}
 ```
 
-`POST /$/server/backups` requires `repository` and defaults to all datasets. An empty
+`POST /api/v1/server/backups` requires `repository` and defaults to all datasets. An empty
 `datasets` array captures server state alone. The server run includes the catalog,
 server settings, repository registrations, policies, auth records and sealed secrets.
 It excludes sessions, device grants, plaintext secrets and the sealing key.
@@ -9837,7 +9838,7 @@ describes the settings and the offline inspection command.
 Repository listings include runs. Dataset listings omit them. A server administrator
 can inspect, verify or delete a run through the backup routes using its
 `dataset.name` for `{ds}`. Restore runs offline with
-`sparkles backup restore-server RUN --repo REPO --data DIR`. The target must be
+`sparkles backup restore-server RUN --repo REPO --data-dir DIR`. The target must be
 absent or empty. Sparkles installs the catalog only after it checks the files and
 opens every restored dataset.
 
@@ -9853,7 +9854,7 @@ and move the selected files back to their original relative paths. Reinstate mod
 providers before their embedding settings and each repository registration with
 its storage requirements before enabling policies that use it.
 
-`POST /$/repositories/{repo}/copy` requires a different, writable `destination`.
+`POST /api/v1/server/backups/repositories/{repo}/copy` requires a different, writable `destination`.
 The optional `names`, `dataset` and RFC 3339 `since` filters apply together. An omitted
 or empty name list selects all backups before the other filters. The time bound is
 inclusive. A matching member selects its entire run. Copying from an encrypted
@@ -9862,14 +9863,14 @@ reports `copied`, `alreadyPresent`, `uploadedBlobs` and `uploadedBytes` in `deta
 
 ### Restore
 
-Send a `RestoreRequest` to `POST /$/backups/{ds}/{repo}/{backup}/restore` to create a dataset or replace an existing one.
+Send a `RestoreRequest` to `POST /api/v1/datasets/{ds}/backups/{repo}/{backup}/restore` to create a dataset or replace an existing one.
 
 ```ts
 type RestoreRequest = {
   target?: string;          // the dataset to create (default: {ds}), or to replace
   replace?: boolean;        // replace the registered dataset `target` in place
   identity?: "auto" | "new" | "keep";   // default auto (see Identity)
-  check?: "quick" | "full" | "none";    // sparkles check before publishing; default quick
+  check?: "quick" | "full" | "none";    // sparkles dataset verify before publishing; default quick
   keepReplaced?: boolean;   // in place: keep the old files as databases/.kept-{target}-{task}
 };
 ```
@@ -9886,7 +9887,7 @@ free space may have shrunk while it waited for a slot.
   renamed into `databases/{target}` and the dataset is registered, as with a clone.
 * **In place** (`replace: true`). `target` must be a persistent dataset in this server's
   data directory. An unknown target is `404 no-such-dataset`, and an in-memory dataset or
-  one attached with `--loc` is `409 not-managed`. No backup task may be working on the
+  one attached with `--mount` is `409 not-managed`. No backup task may be working on the
   target (`409 dataset-busy`, with `task`).
 
   Once the backup is downloaded and checked, requests to `/{target}` get
@@ -9924,9 +9925,9 @@ unqualified `sparkles:admin` scope. The repository must use S3 Object Lock.
 
 | Method and path | Result |
 |---|---|
-| `GET /$/repositories/{repo}/protected/{backup}` | Returns the current protected version inventory. Save it outside the repository while the backup is trusted. |
-| `POST /$/repositories/{repo}/protected/{backup}/check` | Accepts the inventory and returns `{"shadowedObjects":[]}` with any changed or hidden keys in the array. |
-| `POST /$/repositories/{repo}/protected/{backup}/restore` | Accepts `{"inventory": …, "target":"recovered"}` and returns a cancellable `202` restore task. The target must be a new dataset name. |
+| `GET /api/v1/server/backups/repositories/{repo}/protected/{backup}` | Returns the current protected version inventory. Save it outside the repository while the backup is trusted. |
+| `POST /api/v1/server/backups/repositories/{repo}/protected/{backup}/check` | Accepts the inventory and returns `{"shadowedObjects":[]}` with any changed or hidden keys in the array. |
+| `POST /api/v1/server/backups/repositories/{repo}/protected/{backup}/restore` | Accepts `{"inventory": …, "target":"recovered"}` and returns a cancellable `202` restore task. The target must be a new dataset name. |
 
 POST bodies require `application/json` and fit within both 16 MiB and the
 admin body limit. Export reserves room for a compact restore request with a
@@ -9994,7 +9995,7 @@ type Repository = RepositoryConfig & {
            dedupRatio: number /* logical / stored */; asOf: string } | null;
   lastGc: (GcReport & { finished: string }) | null;
   policies: string[];        // policies that back up into it
-  test?: TestReport;         // POST /$/repositories only
+  test?: TestReport;         // POST /api/v1/server/backups/repositories only
 };
 type RepositoryBrief = { name: string; type: string; readonly: boolean; reachable: boolean };
 
@@ -10013,7 +10014,7 @@ type BackupSummary = {
   logicalBytes: number;      // the size of its files
   addedBytes: number;        // stored bytes of the blobs it uploaded first
   policy: string | null; run: string | null; note: string | null;
-  sameLineage?: boolean;     // GET /$/backups/{ds} only
+  sameLineage?: boolean;     // GET /api/v1/datasets/{ds}/backups only
   verified: { level: "exists" | "data" | "restore"; status: "ok" | "error"; at: string } | null;
                              // the last verification on this server
 };
@@ -10038,7 +10039,7 @@ type VerifyReport = {
   backups: { name: string; status: "ok" | "error";
              missing: string[];   // blobs missing or of the wrong size
              corrupt: string[];   // blobs whose content does not hash to their id
-             check?: object }[];  // restore: the sparkles check report
+             check?: object }[];  // restore: the sparkles dataset verify report
   orphans?: { blobs: number; bytes: number };   // repository verification only
   requests: { list: number; head: number; get: number };
   millis: number;
@@ -10102,7 +10103,7 @@ Timestamps are RFC 3339 in UTC with milliseconds. Sizes are in bytes.
 
 A policy backs up the datasets that match `datasets` into `repository` on a schedule, then
 applies its retention. It backs up one dataset after another. Each is a backup like
-`POST /$/backups/{ds}` and holds a task slot while it runs. In-memory datasets that match
+`POST /api/v1/datasets/{ds}/backups` and holds a task slot while it runs. In-memory datasets that match
 are backed up too, each through its temporary copy on disk.
 
 * **Schedules.** A schedule is a cron expression with 5 fields (minute hour day-of-month
@@ -10171,7 +10172,7 @@ are backed up too, each through its temporary copy on disk.
 Server-wide tasks (`dataset: ""`) are listed for `server-admin` only. Backup tasks take
 their own slots. At most `sparkles serve --backup-max-tasks` (default 2) run at once, and
 the others wait as `queued`. Up to 4 more per slot may wait. Past that, a request returns
-`503 too-many-tasks`. Every backup task can be cancelled with `DELETE /$/tasks/{id}`,
+`503 too-many-tasks`. Every backup task can be cancelled with `POST /api/v1/server/tasks/{id}/cancel`,
 including while it is queued. Cancellation is checked between object requests and every
 8 MiB of data, and the task ends `cancelled`. A failed task's `message` starts with the
 error code, for example `repository-unavailable: …`. A cancelled backup leaves only
@@ -10310,7 +10311,7 @@ they like.
   send it SIGHUP, and register the repository:
 
   ```sh
-  curl -X POST http://localhost:3030/$/repositories -H 'Content-Type: application/json' -d '{
+  curl -X POST http://localhost:3030/api/v1/server/backups/repositories -H 'Content-Type: application/json' -d '{
     "name": "lab", "type": "s3", "bucket": "lab", "endpoint": "http://127.0.0.1:9000",
     "pathStyle": true, "allowHttp": true,
     "credentials": {"source": "named", "name": "lab"}}'
@@ -10594,7 +10595,7 @@ SELECT ?s ?score ?label WHERE {
   staged. A burst of writes therefore shares one index commit. If an index is behind
   after a failed update, text queries return `503` until it is rebuilt. They never
   return stale results.
-* **Rebuilds.** `POST /$/text/{ds}/rebuild` builds a new index from a snapshot while
+* **Rebuilds:** `POST /api/v1/datasets/{ds}/indexes/text/rebuild` builds a new index from a snapshot while
   writes go on and the current index answers searches. The commits made meanwhile are
   then applied to the new index, which takes the current one's place, so writes wait
   only for that last step. A compaction or bulk commit during the build renumbers the
@@ -10613,7 +10614,7 @@ SELECT ?s ?score ?label WHERE {
   an index still return `400`. A snapshot taken while the index was unavailable stays
   unavailable even after a newer snapshot becomes ready. A recovery that keeps restarting because writes or compactions outpace it is
   retried automatically up to three times, after 5, 30 and 120 seconds. A failed attempt
-  can be retried with the rebuild endpoint or `sparkles index text --loc DB --rebuild`.
+  can be retried with the rebuild endpoint or `sparkles index text --store DB --rebuild`.
   A new linked branch copies its upstream's checkpoint when that checkpoint is at or
   before the fork point and catches it up before the branch opens, so its text search
   is ready at once. A clone builds its index before the clone completes, so the clone
@@ -10653,11 +10654,11 @@ SELECT ?s ?score ?label WHERE {
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/$/text/{ds}` | `TextStatus` (below), or `{ "enabled": false }` |
-| PUT | `/$/text/{ds}` | Enables or reconfigures the index. The body is a `TextConfig`, and an empty body means the defaults. Returns `202` with the build `Task` (`kind: "text-rebuild"`). |
-| DELETE | `/$/text/{ds}` | Disables and deletes the index (`204`). |
-| POST | `/$/text/{ds}/rebuild` | Rebuilds the index from the current data while writes go on (see Rebuilds above). Returns `202` with a `Task`, `409` if a rebuild is running, or `400` if the index is not enabled. |
-| GET, POST | `/{ds}/text?q=&predicate=&lang=&graph=&limit=&highlight=` | Searches the index and returns `TextHits` (below), best first. `q` is a query string, `predicate` may repeat, `graph` searches one named graph instead of the default graph, `limit` is 1 to 1000 (20 by default), and `highlight=false` leaves out the snippets. It needs `read` on the dataset. `400` for a missing `q` or a bad parameter, as for `text:query`. |
+| GET | `/api/v1/datasets/{ds}/indexes/text` | `TextStatus` (below), or `{ "enabled": false }` |
+| PUT | `/api/v1/datasets/{ds}/indexes/text` | Enables or reconfigures the index. The body is a `TextConfig`, and an empty body means the defaults. Returns `202` with the build `Task` (`kind: "text-rebuild"`). |
+| DELETE | `/api/v1/datasets/{ds}/indexes/text` | Disables and deletes the index (`204`). |
+| POST | `/api/v1/datasets/{ds}/indexes/text/rebuild` | Rebuilds the index from the current data while writes go on (see Rebuilds above). Returns `202` with a `Task`, `409` if a rebuild is running, or `400` if the index is not enabled. |
+| GET, POST | `/api/v1/datasets/{ds}/search/text?q=&predicate=&lang=&graph=&limit=&highlight=` | Searches the index and returns `TextHits` best first (`limit` 1–1000, default 20; repeatable `predicate`; optional `graph`, `lang`, `highlight=false`). Needs `read`; `400` on invalid parameters. |
 
 ```ts
 type TextConfig = {
@@ -10702,7 +10703,7 @@ an optional list of predicates.
 Dataset info (`/$/datasets`) has `text: null | { state, docs }`. The configuration lives
 in the database directory, in `text.json`, with the index in `text/`. The CLI commands
 are
-`sparkles index text --loc DB [--predicate IRI…] [--exclude-graph IRI…] [--language TAG…] [--rebuild | --status | --disable]`
+`sparkles index text --store DB [--predicate IRI…] [--exclude-graph IRI…] [--language TAG…] [--rebuild | --status | --disable]`
 and `sparkles serve --text NAME[=config.json]`.
 
 ### Multi-field text search
@@ -10890,15 +10891,15 @@ exactly.
 
 | Method | Path | Result |
 |---|---|---|
-| GET | `/$/vector/{ds}` | `{ budgetBytes, usedBytes, generation, indexes, predicates }`. `indexes` holds a `VectorIndexStatus` per index. `predicates` lists the predicates packed without an index, as `{ predicate, bytes, malformed, dimensions: [{ dimension, vectors }] }`. |
-| GET | `/$/vector/{ds}/{name}` | One `VectorIndexStatus`, or `404`. |
-| PUT | `/$/vector/{ds}/{name}` | Creates (`201`) or replaces (`200`) the index. The body is its configuration, and the response is `{ index, task }`, where the task follows the build. `409` when another index has the predicate. |
-| DELETE | `/$/vector/{ds}/{name}` | Drops the index and its files, with `204`. |
-| POST | `/$/vector/{ds}/{name}/rebuild` | Builds the index again from RDF. Returns `202` and a task. |
-| POST | `/$/vector/{ds}/{name}/recall?samples=100&k=10&ef=` | Measures recall@k against the exact search, with stored vectors as queries. Returns `{ k, samples, ef, recall, hnswMs, exactMs }`. `recall` is `null` when no vector was sampled, for example while the index has no graph to search. |
-| POST | `/$/vector/{ds}/{name}/projection?method=pca` | Computes a two-dimensional projection of the index and keeps it. See [Embedding map](#embedding-map). |
-| GET | `/$/vector/{ds}/{name}/projection?bbox=&limit=&colour=` | The kept projection with its density grid, classes and up to 50,000 points. |
-| GET | `/$/vector-projections/{ds}` | The indexes the caller can project, as `{ limited, indexes: [{ name, predicate, dimension, metric, methods }] }`. |
+| GET | `/api/v1/datasets/{ds}/indexes/vector` | `{ budgetBytes, usedBytes, generation, indexes, predicates }`. `indexes` holds a `VectorIndexStatus` per index. `predicates` lists the predicates packed without an index, as `{ predicate, bytes, malformed, dimensions: [{ dimension, vectors }] }`. |
+| GET | `/api/v1/datasets/{ds}/indexes/vector/{name}` | One `VectorIndexStatus`, or `404`. |
+| PUT | `/api/v1/datasets/{ds}/indexes/vector/{name}` | Creates (`201`) or replaces (`200`) the index. The body is its configuration, and the response is `{ index, task }`, where the task follows the build. `409` when another index has the predicate. |
+| DELETE | `/api/v1/datasets/{ds}/indexes/vector/{name}` | Drops the index and its files, with `204`. |
+| POST | `/api/v1/datasets/{ds}/indexes/vector/{name}/rebuild` | Builds the index again from RDF. Returns `202` and a task. |
+| POST | `/api/v1/datasets/{ds}/indexes/vector/{name}/recall?samples=100&k=10&ef=` | Measures recall@k against exact search using stored vectors. Returns `{ k, samples, ef, recall, hnswMs, exactMs }` (`recall` is `null` if no vectors are sampled). |
+| POST | `/api/v1/datasets/{ds}/indexes/vector/{name}/projection?method=pca` | Computes a two-dimensional projection of the index and keeps it. See [Embedding map](#embedding-map). |
+| GET | `/api/v1/datasets/{ds}/indexes/vector/{name}/projection?bbox=&limit=&colour=` | The kept projection with its density grid, classes and up to 50,000 points. |
+| GET | `/api/v1/datasets/{ds}/indexes/vector-projections` | The indexes the caller can project, as `{ limited, indexes: [{ name, predicate, dimension, metric, methods }] }`. |
 
 A `VectorIndexStatus` is
 `{ name, predicate, dimension, metric, model?, state, progress?, code?, message?, generation, rows, overlay: { inserts, deletes, indexed, pending, overBudget }, skipped: { malformed, wrongDimension, zeroNorm }, memory: { segmentBytes, hnswBytes, residency }, hnsw, exactThreshold, files?, lastBuild?, embedding? }`.
@@ -10916,27 +10917,27 @@ The configuration lives in `vector.json` in the database directory.
 The CLI is `sparkles index vector`:
 
 ```sh
-sparkles index vector create  --loc DB --name NAME --predicate IRI --dim D [--metric cosine|dot|euclidean]
+sparkles index vector create  --store DB --name NAME --predicate IRI --dim D [--metric cosine|dot|euclidean]
                               [--model LABEL] [--m 16] [--ef-construction 128] [--ef-search 128]
                               [--exact-threshold 10000] [--no-hnsw]
-sparkles index vector drop    --loc DB --name NAME
-sparkles index vector rebuild --loc DB --name NAME
-sparkles index vector list    --loc DB
-sparkles index vector status  --loc DB [--name NAME]
+sparkles index vector drop    --store DB --name NAME
+sparkles index vector rebuild --store DB --name NAME
+sparkles index vector list    --store DB
+sparkles index vector status  --store DB [--name NAME]
 ```
 
-Each command takes `--server URL --dataset NAME` instead of `--loc`. `create` and
+Each command takes `--server URL --dataset NAME` instead of `--store`. `create` and
 `rebuild` wait for the build.
 
 ### Embedding map
 
-`POST /$/vector/{ds}/{name}/projection` computes a two-dimensional projection of an
+`POST /api/v1/datasets/{ds}/indexes/vector/{name}/projection` computes a two-dimensional projection of an
 index's entities at the head of the branch, and `GET` on the same path reads it. The UI's
 embedding map draws it.
 
 ```sh
-curl -X POST 'http://localhost:3030/$/vector/wiki/abstracts/projection?method=pca'
-curl 'http://localhost:3030/$/vector/wiki/abstracts/projection?limit=1000'
+curl -X POST 'http://localhost:3030/api/v1/datasets/wiki/indexes/vector/abstracts/projection?method=pca'
+curl 'http://localhost:3030/api/v1/datasets/wiki/indexes/vector/abstracts/projection?limit=1000'
 ```
 
 `method=pca`, the default, finds the two leading principal components of a sample of up
@@ -10947,7 +10948,7 @@ under its `timeout`, and a larger one runs as a task. `method=neighbours` starts
 PCA positions and lays out the index's HNSW neighbour graph, moving each entity toward its
 neighbours and away from crowded regions. It always runs as a cancellable task of kind
 `vector-projection`, and the `POST` answers `202` with the task. Anyone with `read` on the
-whole dataset may cancel it with `DELETE /$/tasks/{id}`, since anyone who can start one
+whole dataset may cancel it with `POST /api/v1/server/tasks/{id}/cancel`, since anyone who can start one
 can. The projection reads the index's base rows and the vectors inserted since, and the
 layout also follows the links of nodes that were added to the graph after its build. The
 optional body is
@@ -11030,10 +11031,10 @@ from an unrestricted one in these points.
   because a commit may have put an entity under a protection.
 * An index without a vector the caller reads answers the same `404` as a missing index.
 
-`GET /$/vector-projections/{ds}` lists the indexes a caller can project, with the `methods`
+`GET /api/v1/datasets/{ds}/indexes/vector-projections` lists the indexes a caller can project, with the `methods`
 open to it. `?branch=NAME` lists those of another branch, as it selects the branch of the
 two projection routes, and the default is `main`. An index configured with `"hnsw": false`
-has no neighbour graph, so its `methods` are `["pca"]`. The status route `/$/vector/{ds}`
+has no neighbour graph, so its `methods` are `["pca"]`. The status route `/api/v1/datasets/{ds}/indexes/vector`
 counts every vector, so it answers `403` to a restricted caller, who finds its indexes here.
 For that caller `limited` is `true`, `methods` is `["pca"]`, and the list leaves out every
 index without a vector the caller reads, whether the index is hidden, still being built or
@@ -11060,7 +11061,7 @@ literals under the index's predicate, in the literal's graph. Everything else in
 section about searches and indexes then applies to those vectors unchanged.
 
 ```json
-PUT /$/vector/ds/docs
+PUT /api/v1/datasets/ds/indexes/vector/docs
 {
   "predicate": "http://example.org/embedding",
   "dimension": 768,
@@ -11117,8 +11118,8 @@ pointing a [local model](specs/F12-local-embeddings.md) at another snapshot.
                "predicates": ["http://www.w3.org/2000/01/rdf-schema#label"] }
 ```
 
-For an index with a local provider, `GET /$/vector/{ds}/{name}` adds the model's entry
-of `GET /$/models` as `embedding.local`, with its `state`.
+For an index with a local provider, `GET /api/v1/datasets/{ds}/indexes/vector/{name}` adds the model's entry
+of `GET /api/v1/server/models` as `embedding.local`, with its `state`.
 
 **Chunking.** Without `chunking`, a text longer than `maxInputChars` is cut, and the rest
 is not embedded. With it, a text longer than `size` is split into chunks of at most
@@ -11169,7 +11170,7 @@ not limited.
   solutions depend on which graphs exist, or a `?s` or `?g` taken from `VALUES` or
   `BIND`. `MINUS` keeps the footprint but always runs the full pass. The record is kept in `embed/NAME.log` in the
   database directory, so a restart sends nothing for text that did not change, and
-  commits made while no worker ran (from `sparkles update --loc`, say) are caught up. A
+  commits made while no worker ran (from `sparkles update --store`, say) are caught up. A
   new `model`, dimension, `sendDimensions` or `combine` embeds everything again, and a new
   URL or key does not. Backups and clones do not hold the record, so a restored or cloned
   dataset embeds its text again when its worker first runs.
@@ -11191,7 +11192,7 @@ not limited.
 
 | Method | Path | Result |
 |---|---|---|
-| POST | `/$/vector/{ds}/{name}/reembed` | Embeds every selected text of the index again, for example after the model behind a name changed. Answers `202` and the index's status. Needs `admin`. |
+| POST | `/api/v1/datasets/{ds}/indexes/vector/{name}/reembed` | Embeds every selected text of the index again, for example after the model behind a name changed. Answers `202` and the index's status. Needs `admin`. |
 
 The status of an index that computes its vectors has an `embedding` object:
 
@@ -11238,12 +11239,12 @@ an unknown secret name, a URL with credentials, or a URL the outbound policy ref
 The CLI:
 
 ```sh
-sparkles index vector create  --loc DB --name NAME --predicate IRI --dim D --embed-url URL --embed-model MODEL
+sparkles index vector create  --store DB --name NAME --predicate IRI --dim D --embed-url URL --embed-model MODEL
                               (--embed-from IRI … | --embed-query SPARQL) [--embed-lang RANGE …] [--embed-class IRI …]
                               [--embed-api-key-env VAR | --embed-api-key-file PATH | --embed-secret NAME]
                               [--embed-config FILE|JSON]
-sparkles index vector embed   --loc DB [--name NAME] [--embed-timeout 3600] [--embedding-secret NAME=env:VAR]
-sparkles index vector reembed --loc DB --name NAME     # or --server URL --dataset NAME
+sparkles index vector embed   --store DB [--name NAME] [--embed-timeout 3600] [--embedding-secret NAME=env:VAR]
+sparkles index vector reembed --store DB --name NAME     # or --server URL --dataset NAME
 sparkles serve --embedding-secret openai=env:OPENAI_API_KEY [--no-embedding]
 ```
 
@@ -11409,8 +11410,8 @@ described under "Edges from a pattern" below.
 * **Dataset defaults.** The `paths` kind of [Settings](#settings), kept in
   `<db>/paths.json`, holds `excludedPredicates`, the predicates the web UI's path finder
   skips by default. It defaults to `rdf:type` and `owl:sameAs` and holds at most 50
-  absolute IRIs without duplicates. `GET /$/settings/{ds}/paths` reads it and
-  `PUT /$/settings/{ds}/paths` changes it. A search names its own predicates, so the
+  absolute IRIs without duplicates. `GET /api/v1/datasets/{ds}/settings/paths` reads it and
+  `PUT /api/v1/datasets/{ds}/settings/paths` changes it. A search names its own predicates, so the
   setting changes no query.
 * **Directions per predicate.** `path:predicate ex:knows, (ex:parent path:backward)`
   follows `ex:knows` from subject to object and `ex:parent` from object to subject, so
@@ -11661,7 +11662,7 @@ compute an unpersonalized ranking. Omitting the source still runs ordinary PageR
 
 ### Runs over HTTP
 
-`POST /$/algo/{ds}/run` takes a JSON request and runs it as the query it stands for.
+`POST /api/v1/datasets/{ds}/algorithms/runs` takes a JSON request and runs it as the query it stands for.
 Read-only requests, including `summary=true`, require `read` through the `query`
 endpoint. Requests with `write` require `write` through the `update` endpoint. A caller
 that has neither grant is refused before the body is read. The server then parses the
@@ -11741,7 +11742,7 @@ The answer is `202` with a task of kind `algo-run`. The task computes at the hea
 and then writes batches in commits with the message `algo run <uuid> batch i/n`. It needs
 `write` through the update endpoint, and an active-task precheck refuses another
 algorithm task for the same dataset. It does not reserve that name atomically. A run that is
-cancelled with `DELETE /$/tasks/{id}` keeps the batches it committed. When the task
+cancelled with `POST /api/v1/server/tasks/{id}/cancel` keeps the batches it committed. When the task
 ends, its `detail` holds the IRI of the run, the commit it computed at, and the rows,
 triples and commits written. Task and query cancellation sources are both checked during
 computation, result preparation and batch writes, including writer admission. A supplied
@@ -11840,7 +11841,7 @@ A background run is followed with `GET /$/tasks/{id}` and its task needs only `r
 request for the same key while the task runs joins it, and its answer is the same task with
 `joined: true`. The callers that started or joined a run can follow its task even when their
 view of the dataset is restricted, and the caller that started it, or a dataset admin, can
-cancel it with `DELETE /$/tasks/{id}`. Both rights hold only while the caller can still read
+cancel it with `POST /api/v1/server/tasks/{id}/cancel`. Both rights hold only while the caller can still read
 the dataset through the same view it had when it started or joined the run. The task of a
 run on a branch names the dataset as `ds@branch`, so access to it is checked on that
 branch. A run checks its cancellation and deadline again while it decodes its rows, and a
@@ -11857,10 +11858,10 @@ rows, the summary and `kept`, and the same request then answers from the cache w
 
 | Route | Needs | Meaning |
 |---|---|---|
-| `GET /$/algo/{ds}/projections` | read | The definitions. A server administrator also gets the size of the projection cache, which all datasets share. |
-| `GET /$/algo/{ds}/projections/{name}` | read | One definition with its revision, as the `ETag` `"r3"`. A definition created again after a delete continues from the revision it had. |
-| `PUT /$/algo/{ds}/projections/{name}` | admin | Create or replace a definition. `If-Match: "r3"` replaces only that revision and `If-None-Match: *` only creates. A bare string in `predicates` means that predicate in the algorithm's direction. |
-| `DELETE /$/algo/{ds}/projections/{name}` | admin | Remove a definition. |
+| `GET /api/v1/datasets/{ds}/algorithms/projections` | read | The definitions. A server administrator also gets the size of the projection cache, which all datasets share. |
+| `GET /api/v1/datasets/{ds}/algorithms/projections/{name}` | read | One definition with its revision, as the `ETag` `"r3"`. A definition created again after a delete continues from the revision it had. |
+| `PUT /api/v1/datasets/{ds}/algorithms/projections/{name}` | admin | Create or replace a definition. `If-Match: "r3"` replaces only that revision and `If-None-Match: *` only creates. A bare string in `predicates` means that predicate in the algorithm's direction. |
+| `DELETE /api/v1/datasets/{ds}/algorithms/projections/{name}` | admin | Remove a definition. |
 
 A name has letters, digits, `_` and `-`, at most 64 characters. A definition has the
 members of a projection above in camel case: `predicates`, `direction`, `nodeClasses`,
@@ -11878,20 +11879,20 @@ A format 1 file still reads, and a missing format marker reads as 1 without rewr
 file. A release that knows only format 1 refuses format 2 with `Unsupported`, so it opens
 the dataset until the first projection is deleted. A newer version returns `Unsupported` before dataset
 metadata changes, including when it belongs to an active or retained branch.
-`sparkles migrate --check` applies the same version check without changing files.
+`sparkles dataset migrate --check` applies the same version check without changing files.
 Malformed JSON, duplicate known struct fields or malformed current definitions leave
 the list empty, report why in `warning`, and refuse catalog changes, so that the damaged
 file is never overwritten.
 
 ### Projection export
 
-`POST /$/algo/{ds}/export` streams a projection as Arrow tables, so that a library outside
+`POST /api/v1/datasets/{ds}/algorithms/export` streams a projection as Arrow tables, so that a library outside
 the server can analyse the graph that an algorithm would run on. The body names the
 projection, and an empty object stands for every predicate between resources except
 `rdf:type`.
 
 ```sh
-curl -s 'http://localhost:3030/$/algo/social/export' -o people.arrows \
+curl -s 'http://localhost:3030/api/v1/datasets/social/algorithms/export' -o people.arrows \
   -H 'Content-Type: application/json' \
   -d '{"projection": {"predicates": ["http://xmlns.com/foaf/0.1/knows"], "direction": "undirected"}}'
 ```
@@ -12108,7 +12109,7 @@ configuration or generation are removed, and the base is built again. Queries ru
 without the index in the meantime. `serve --read-only` writes no index files, and builds
 the index in memory when the files do not fit. The files are derived data. Backups and
 clones leave them out, and they are deleted with their generation or by
-`DELETE /$/geo/{ds}`.
+`DELETE /api/v1/datasets/{ds}/indexes/geo`.
 
 **W3C Basic Geo.** With `"wgs84": true`, a subject with `wgs84_pos:lat` and
 `wgs84_pos:long` (`http://www.w3.org/2003/01/geo/wgs84_pos#`) in the same graph is also a
@@ -12135,11 +12136,11 @@ Each spatial operator in an executed plan reports these `counters`:
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/$/geo/{ds}` | `GeoStatus` (below), or `{ "enabled": false }` |
-| PUT | `/$/geo/{ds}` | Enables or reconfigures the index. The body is a `GeoConfig`, and an empty body means the defaults. Returns `202` with the build `Task` (`kind: "geo-index"`). Errors are `400 invalid geo configuration: …` and `409 spatial index build already running`. |
-| DELETE | `/$/geo/{ds}` | Disables the index (`204`) and removes `geo.json` and the index files. |
-| POST | `/$/geo/{ds}/rebuild` | Rebuilds the current generation's base, and its files, from RDF. Returns `202` with a `Task`, `400 spatial index is not enabled`, or `409` if a build is running. |
-| GET | `/{ds}/geo?bbox=minLon,minLat,maxLon,maxLat[&graph=IRI][&predicate=IRI][&limit=N][&tolerance=DEG]` | Returns the indexed geometries that meet a CRS84 box, as `application/geo+json` (below). Needs read access to the dataset. Without a ready index (off, building or failed), the same answer comes from a scan of the configured predicates, or of the default ones. `400` for a bad `bbox` (not four numbers, min after max, or a latitude outside ±90), a `limit` outside 1–50,000, or a negative `tolerance`. `404` for an unknown dataset. |
+| GET | `/api/v1/datasets/{ds}/indexes/geo` | `GeoStatus` (below), or `{ "enabled": false }` |
+| PUT | `/api/v1/datasets/{ds}/indexes/geo` | Enables or reconfigures the spatial index with a `GeoConfig` body (`{}` uses defaults). Returns `202` with a `geo-index` task (`400` invalid config, `409` build running). |
+| DELETE | `/api/v1/datasets/{ds}/indexes/geo` | Disables the index (`204`) and removes `geo.json` and the index files. |
+| POST | `/api/v1/datasets/{ds}/indexes/geo/rebuild` | Rebuilds the current generation's base, and its files, from RDF. Returns `202` with a `Task`, `400 spatial index is not enabled`, or `409` if a build is running. |
+| GET | `/api/v1/datasets/{ds}/search/geo?bbox=minLon,minLat,maxLon,maxLat[&graph=IRI][&predicate=IRI][&limit=N][&tolerance=DEG]` | Returns geometries meeting a CRS84 box as `application/geo+json` (falls back to a scan without a ready index). Needs `read`; `limit` 1–50,000; `400` on invalid `bbox`, `limit`, or `tolerance`. |
 
 ```ts
 type GeoConfig = {
@@ -12170,7 +12171,7 @@ type GeoStatus = {
   lastBuild?: { at: string; ms: number; rows: number };
   files?: { bytes: number; opened: boolean };   // the base's index files; opened: read, not built
 };
-type GeoFeatureCollection = {   // GET /{ds}/geo
+type GeoFeatureCollection = {   // GET /api/v1/datasets/{ds}/search/geo
   type: "FeatureCollection";
   features: {
     type: "Feature";
@@ -12187,7 +12188,7 @@ type GeoFeatureCollection = {   // GET /{ds}/geo
 };
 ```
 
-`GET /{ds}/geo` tests each geometry exactly against the box in CRS84. It transforms each
+`GET /api/v1/datasets/{ds}/search/geo` tests each geometry exactly against the box in CRS84. It transforms each
 geometry to CRS84 and simplifies it to `tolerance` degrees. The default tolerance is the
 box's width / 1024, and a ring keeps at least four positions. `graph` narrows the result
 to one graph, with `urn:x-arq:DefaultGraph` for the default graph. `predicate` narrows it
@@ -12198,9 +12199,9 @@ The `over-budget` state means that the index would need more than `serve --geo-m
 (4096 MiB), and queries run without it. The `failed` state means that a build or a
 commit's update of the index failed. The write itself never fails because of the index.
 Queries run without the index until a rebuild or a compaction. The configuration lives in
-the database directory as `geo.json`. `sparkles check` validates it, clones copy it, and
+the database directory as `geo.json`. `sparkles dataset verify` validates it, clones copy it, and
 backups include it. The CLI commands are
-`sparkles index geo --loc DB [--predicate IRI…] [--feature-link IRI…] [--exclude-graph IRI…] [--wgs84 | --no-wgs84] [--distance geodesic|haversine] [--rebuild | --status | --disable]`
+`sparkles index geo --store DB [--predicate IRI…] [--feature-link IRI…] [--exclude-graph IRI…] [--wgs84 | --no-wgs84] [--distance geodesic|haversine] [--rebuild | --status | --disable]`
 and `sparkles serve --geo NAME[=geo.json]`.
 
 ### Hulls, aggregates, Jena filter functions, UTM and conversion
@@ -12261,11 +12262,11 @@ Literals in a UTM CRS are indexed. Distances between them are Euclidean in metre
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/$/geo/convert` | Open to any caller, like `/$/format`. The body is `{"literals": [{"value": "POINT(2 3)", "datatype": "http://www.opengis.net/ont/geosparql#wktLiteral"}, …]}`, with at most 10,000 literals. Returns `200 {"results": [{"geometry": {…}} \| {"error": "…"}]}` in request order. Each result is the literal as an RFC 7946 geometry in CRS84 (longitude, latitude), or the reason it has none. EPSG:4326 coordinates are swapped and projected CRSs are transformed. An empty geometry becomes an empty `GeometryCollection`. Reasons are messages such as `malformed literal at offset N: …`, `unknown CRS <…>: no transform to CRS84` and `not a geometry literal datatype: <…>`. `400` for a body of another shape or too many literals. `501` without the `geo` feature. |
+| POST | `/api/v1/tools/geo/convert` | Public converter accepting up to 10,000 geometry literals (`literals: [{value, datatype}]`) and returning RFC 7946 CRS84 geometries or per-item errors (`400` invalid/oversized, `501` without `geo`). |
 
-For a dataset named `convert`, this route takes the place of `GET /$/geo/{ds}`. That
-dataset's index status is not available over HTTP (`405`). Its other `/$/geo/convert/…`
-routes and `sparkles index geo --loc DB --status` still work.
+For a dataset named `convert`, this route takes the place of `GET /api/v1/datasets/{ds}/indexes/geo`. That
+dataset's index status is not available over HTTP (`405`). Its other `/api/v1/tools/geo/convert…`
+routes and `sparkles index geo --store DB --status` still work.
 
 **Conformance.** Sparkles passes 37 of 44 cases in Oxigraph's GeoSPARQL suite.
 The [seven exceptions](../testsuite/geosparql/oxigraph/expected-failures.txt) reflect
@@ -12434,8 +12435,8 @@ and `SPARKLES_DISABLE_OPTIMIZATIONS`).
 
 **Query rewrite**, GeoSPARQL's Query Rewrite Extension, is off by default. Switch it on
 per dataset with `"queryRewrite": true` in the spatial index configuration
-(`PUT /$/geo/{ds}`). `sparkles serve --no-geo-rewrite` switches it off for the whole
-server, whatever the datasets say. `GET /$/geo/{ds}` shows the effective value. With
+(`PUT /api/v1/datasets/{ds}/indexes/geo`). `sparkles serve --no-geo-rewrite` switches it off for the whole
+server, whatever the datasets say. `GET /api/v1/datasets/{ds}/indexes/geo` shows the effective value. With
 rewrite on, a triple pattern whose predicate is one of the 24 topological properties
 (`geo:sfWithin`, `geo:ehMeet`, `geo:rcc8po`, …) matches the asserted triples and the
 derived ones as one set:
@@ -12474,7 +12475,7 @@ rewrite or an index. `?f spatial:equals ex:A` derives `sfEquals` between feature
 geometries and geometry literals in the same way, and never matches asserted triples.
 
 **RDFS entailment** of the GeoSPARQL vocabulary comes from
-`sparkles infer run --loc DB --profile rdfs --vocab geosparql`, or from `POST /$/reason/{ds}`
+`sparkles graph reason run --store DB --profile rdfs --vocab geosparql`, or from `POST /api/v1/datasets/{ds}/reasoning`
 with `"vocabularies": ["geosparql"]`. It adds the GeoSPARQL 1.1 and Simple Features class
 and property axioms to the profile's rules. These include
 `sf:Polygon ⊑ sf:Surface ⊑ sf:Geometry ⊑ geo:Geometry`,
@@ -12505,7 +12506,7 @@ SELECT ?g WHERE { ?g a sf:Surface }            # every geometry with a polygon s
 ```
 
 **Default geometries.** Query rewrite follows `geo:hasDefaultGeometry` only.
-`sparkles infer run --geo-default-geometry` (`"geoDefaultGeometry": true`) materializes
+`sparkles graph reason run --geo-default-geometry` (`"geoDefaultGeometry": true`) materializes
 `F geo:hasDefaultGeometry G` for every feature `F` that has exactly one `geo:hasGeometry`
 (`G`) and no `geo:hasDefaultGeometry`, like Jena's `applyDefaultGeometry`. It runs with
 the profile, which is `rdfs` unless another is given, and the profile's rules see these
@@ -12520,9 +12521,9 @@ appear in three places:
 
 * The Map tab of query results. WKT and GeoJSON literals in CRS84, EPSG:4326 and Web
   Mercator are read in the browser. Other CRSs and every GML and KML literal go through
-  `POST /$/geo/convert`.
+  `POST /api/v1/tools/geo/convert`.
 * The explorer's map card, with Nearby (`spatial:nearbyGeom`).
-* The map of the Spatial index panel, which calls `GET /{ds}/geo` for the box in view.
+* The map of the Spatial index panel, which calls `GET /api/v1/datasets/{ds}/search/geo` for the box in view.
 
 The basemap is the UI's own Natural Earth 1:110m land, coastlines and boundaries (public
 domain), so the maps work offline and contact nothing else.
@@ -12627,7 +12628,7 @@ type ReasoningRun = {
 };
 ```
 
-**Incremental runs.** A re-run, an automatic run and `sparkles infer` update the
+For incremental runs, a re-run, an automatic run and `sparkles graph reason run` update the
 previous materialization instead of computing it again when they can. Such a run reads
 the triples added to and removed from the input graphs since the recorded commit, from
 the commit diff. With several input graphs, a triple counts as added when no input graph
@@ -12648,7 +12649,7 @@ are not valid RDF and so never reach the inferred graph. Each dataset of a serve
 it in memory after a run, up to `serve --reason-cache-triples` derived triples. The limit
 is 10 million by default, and a derived triple takes about 40 bytes. The kept closure
 holds only the derived triples and reads the input graphs from the store's indexes. After a
-restart, and in `sparkles infer`, the run builds it again from the input graphs and the
+restart, and in `sparkles graph reason run`, the run builds it again from the input graphs and the
 inferred graph of the recorded commit. A persistent dataset keeps the derived triples that
 are not valid RDF in its `reasoning-generalized.*` files for that purpose. An in-memory
 dataset without a kept closure runs in full.
@@ -12694,7 +12695,7 @@ runs. Runs are incremental when they can be, and then take milliseconds for smal
 changes.
 
 A dataset can have its own setting, which takes precedence over the server's.
-`PUT /$/reason/{ds}/auto` with `{"enabled": true}` turns automatic runs on for that
+`PUT /api/v1/datasets/{ds}/settings/reason-auto` with `{"enabled": true}` turns automatic runs on for that
 dataset even without `--auto-reason`, and `{"enabled": false}` turns them off. Without
 `debounceSeconds`, the dataset uses the server's debounce, or 5 seconds when the server
 has none. The maximum delay defaults to 12 × the debounce. When the recorded profile is
@@ -12703,15 +12704,15 @@ has none. The maximum delay defaults to 12 × the debounce. When the recorded pr
 `promotionCeiling` or the previous resolved profile when unset, while demotion is never
 blocked. The setting is stored in the
 dataset's `reasoning.json`, survives re-runs and restarts, and goes away with
-`DELETE /$/reason/{ds}`. `sparkles infer` keeps it too.
+`DELETE /api/v1/datasets/{ds}/reasoning`. `sparkles graph reason run` keeps it too.
 
 A write that waits for the writer lock supersedes an automatic run that started after
 the debounce. The run is cancelled at its next check, the task ends `cancelled`, and the
 write goes ahead. The next run starts after the next debounce. A run forced by the
 maximum delay is never superseded, so continuous writes cannot postpone it forever. A
-`DELETE /$/tasks/{id}` cancels any reasoning run, and a cancelled run changes nothing.
+`POST /api/v1/server/tasks/{id}/cancel` cancels any reasoning run, and a cancelled run changes nothing.
 
-**Diagnostics.** `GET /$/reason/{ds}/diagnostics` runs a fixed set of checks taken from
+For diagnostics, `GET /api/v1/datasets/{ds}/reasoning/diagnostics` runs a fixed set of checks taken from
 the OWL 2 RL rules whose conclusion is `false` (OWL 2 Profiles §4.3). Each check is one
 SPARQL query over the default graph, plus the inferences when they are included. Those
 rules are sound, so every finding is a genuine inconsistency. Finding nothing does not
@@ -12842,13 +12843,13 @@ are `spk:` properties, and evidence with several terms is an RDF list. The repor
                sh:resultMessage "ex:tom is an instance of the disjoint classes ex:Cat and ex:Dog" ] .
 ```
 
-In the CLI, `sparkles infer --loc DB --status` prints the status.
-`sparkles infer --loc DB --check [--checks a,b] [--limit N] [--no-inferences] [--graph G]… [--closure subclass|none] [--format text|json|turtle]`
-runs the checks. Use `sparkles infer run --loc DB --check` to materialize before checking.
+In the CLI, `sparkles graph reason status --store DB ` prints the status.
+`sparkles graph reason run --store DB --check [--checks a,b] [--limit N] [--no-inferences] [--graph G]… [--closure subclass|none] [--format text|json|turtle]`
+runs the checks. Use `sparkles graph reason run --store DB --check` to materialize before checking.
 The original form also materializes when given a profile, rules or vocabulary extras.
 `--graph` works as the `graph` parameter. The checks exit with 0 (`none-found`),
 1 (`violations-found`) or 2 (`incomplete` or a diagnostics error).
-`sparkles stats` shows a `reasoning` line.
+`sparkles dataset stats` shows a `reasoning` line.
 
 ### Input graphs and imports
 
@@ -12866,7 +12867,7 @@ The request can name other graphs:
 | `ontPolicy` | none | The request supplies Jena ontology policy RDF inline as RDF/XML or Turtle. |
 | `refreshImports` | `false` | Loads again the imports that earlier runs fetched. |
 
-The CLI reads the policy from `sparkles infer --ont-policy FILE`. The HTTP
+The CLI reads the policy from `sparkles graph reason run --ont-policy FILE`. The HTTP
 field contains RDF text and never names a server file. Pairs of `publicURI`
 and `altURL` supply exact mappings. Location mapper prefixes supply prefix
 rewrites. Explicit mappings take precedence. The policy's `ignoreImport`
@@ -12894,7 +12895,7 @@ any other failed fetch is a warning. An import that does not resolve is a warnin
 Its graph names stay watched, so loading the graph later makes the inferences stale.
 
 ```sh
-curl -X POST localhost:3030/$/reason/ds -H 'Content-Type: application/json' -d '{
+curl -X POST localhost:3030/api/v1/datasets/ds/reasoning -H 'Content-Type: application/json' -d '{
   "profile": "owl-rl",
   "ontologyGraphs": ["http://example.org/ontology"],
   "imports": "fetch",
@@ -12902,7 +12903,7 @@ curl -X POST localhost:3030/$/reason/ds -H 'Content-Type: application/json' -d '
 }'
 ```
 
-`sparkles infer` takes `--data-graph` and `--ontology-graph` (repeatable), `--imports`,
+`sparkles graph reason run` takes `--data-graph` and `--ontology-graph` (repeatable), `--imports`,
 `--location-mapping FILE` with a Jena location-mapping file, and `--refresh-imports`.
 Without them, it reads the graphs that the recorded status names. Its fetches use the
 local `--outbound-*` policy, which allows private addresses unless
@@ -12910,7 +12911,7 @@ local `--outbound-*` policy, which allows private addresses unless
 
 ## Explanations
 
-`POST /$/reason/{ds}/explain` answers why the dataset entails a triple, with derivation
+`POST /api/v1/datasets/{ds}/reasoning/explain` answers why the dataset entails a triple, with derivation
 trees over the materialized inferences or over what RDFS on read answers. It needs `read`
 on the dataset, takes the same rate limit class as a query, and reads on a branch with
 `?branch=`. The body names the triple with terms of the SPARQL JSON results format, and a
@@ -13041,7 +13042,7 @@ identity make the search incomplete. Such identities cannot be recreated by inse
 
 The library call is `Dataset::reasoning().explain`, and the Python and Node.js bindings
 expose it as `ds.reasoning.explain(triple)` with the triple in Turtle. In the CLI,
-`sparkles infer --loc DB --why '<http://ex.org/tom> a ex:Animal' [--max-trees N]
+`sparkles graph reason explain --store DB --why '<http://ex.org/tom> a ex:Animal' [--max-trees N]
 [--max-depth N] [--timeout S] [--format text|json]` prints the trees indented, one premise
 per line with its rule or graph. It exits with 1 when no derivation is found and with 2
 when the search passes its limits. The MCP tool `explain_inference` returns the same
@@ -13056,7 +13057,7 @@ An existing unrelated conflict does not mark every hypothesis inconsistent.
 
 ## Entailment diffs
 
-`GET /$/reason/{ds}/diff?from=main&to=feature` compares the reasoning consequences of two
+`GET /api/v1/datasets/{ds}/reasoning/diff?from=main&to=feature` compares the reasoning consequences of two
 retained states. A selector is a commit number, `head`, a branch name or `branch@commit`.
 The caller needs query read permission on both selected branches. Graph grants apply
 separately to each state. The comparison never changes either state or its materialization.
@@ -13122,7 +13123,7 @@ entailments on a real write is refused before the write runs. A preview without 
 usable candidate has `entailments: null` and `entailmentsUnavailable` explaining why.
 
 Merge, revert and cherry-pick JSON dry-run bodies accept `entailments: true` with the
-program and controls. `GET /$/merge/{ds}?source=feature&entailments=true` compares the
+program and controls. `POST /api/v1/datasets/{ds}/merge` with `{"source":"feature","dryRun":true,"entailments":true}` compares the
 actual merged target candidate against the pinned target state, preserving the target's
 independent changes. Unresolved merge conflicts leave the candidate unavailable.
 A change to either head or branch identity between inspection and simulation
@@ -13131,7 +13132,7 @@ invalidates the preview.
 The library exposes `Dataset::reasoning().diff` and `.diff_preview`. Python uses
 `ds.reasoning.diff(from_state, to_state, options=options)`. Node uses
 `ds.reasoning.diff(from, to, options)`, and the JVM uses `ds.reasoning().diff(from, to,
-options)`. The CLI accepts `sparkles infer --loc DB --diff main..feature` with JSON,
+options)`. The CLI accepts `sparkles graph reason diff --store DB  main..feature` with JSON,
 text, TriG or RDF Patch output. The read-only MCP tool `entailment_diff` accepts
 `dataset`, `from`, `to`, `profile`, `rules`, `inputs`, `sampleLimit` and
 `timeoutSeconds`. Its sample limit is at most 100 per direction. Memory and inference
@@ -13139,7 +13140,7 @@ ceilings come from server policy.
 
 ## Minimal justifications
 
-`POST /$/reason/{ds}/justify` accepts exactly one target. `finding` carries the `check`,
+`POST /api/v1/datasets/{ds}/reasoning/justify` accepts exactly one target. `finding` carries the `check`,
 `focus` and `evidence` from a diagnostics finding. `class` is a class IRI to probe for
 unsatisfiability. `classes: "all"` probes the relevant superclass cones of disjointness,
 complement and `owl:Nothing` axioms. `at` selects the retained state, `head` by default.
@@ -13162,7 +13163,7 @@ the bounded search stops. A result with `holds: false` is conclusive only when i
 `complete` is true. Cancellation remains an error. Nonmonotone rules require exhaustive
 subset checks, which can exhaust the allowance sooner than monotone contraction.
 
-`GET /$/reason/{ds}/diagnostics?justify=true` attaches a first `justification` to each
+`GET /api/v1/datasets/{ds}/reasoning/diagnostics?justify=true` attaches a first `justification` to each
 finding, or `null` when no support was certified within the allowance, together with
 `justificationComplete`. `justificationsComplete` and `justificationChecks` cover the
 whole report. Diagnostics and supports share one retained snapshot and deadline.
@@ -13179,18 +13180,18 @@ schema, without materializing anything. It is Fuseki's `--rdfs FILE` and Jena's
 read in the state each query sees, or a document given once.
 
 ```sh
-curl -X PUT localhost:3030/$/rdfs/ds -H 'Content-Type: text/turtle' --data-binary @schema.ttl
-curl -X PUT localhost:3030/$/rdfs/ds -H 'Content-Type: application/json' -d '{"graph": "http://example.org/schema"}'
-sparkles serve --loc ds=db --rdfs ds=schema.ttl
-sparkles query --loc db --rdfs schema.ttl 'SELECT ?x { ?x a <http://example.org/Animal> }'
+curl -X PUT localhost:3030/api/v1/datasets/ds/settings/rdfs -H 'Content-Type: text/turtle' --data-binary @schema.ttl
+curl -X PUT localhost:3030/api/v1/datasets/ds/settings/rdfs -H 'Content-Type: application/json' -d '{"graph": "http://example.org/schema"}'
+sparkles serve --mount ds=db --rdfs ds=schema.ttl
+sparkles query --store db --rdfs schema.ttl 'SELECT ?x { ?x a <http://example.org/Animal> }'
 ```
 
-`GET /$/rdfs/{ds}` returns `{ "enabled": true, "source": "upload" | "graph", "graph"?:
+`GET /api/v1/datasets/{ds}/settings/rdfs` returns `{ "enabled": true, "source": "upload" | "graph", "graph"?:
 string, "schema": { "classesWithSuperclasses", "propertiesWithSuperproperties",
 "propertiesWithDomains", "propertiesWithRanges", "skipped" } }`. Dataset info has the
 same `source` and `graph` under `rdfs`. A persistent dataset keeps the setting in
 `rdfs.json`, and an uploaded schema's triples in `rdfs-schema.nt`. `sparkles query
---loc`, `sparkles queries run` and the library's queries follow `rdfs.json` too.
+--store`, `sparkles graph stored run` and the library's queries follow `rdfs.json` too.
 `sparkles query --rdfs FILE` or `--rdfs-graph GRAPH` sets the schema for one query
 instead, and `--rdfs-graph` takes it from a graph of the database.
 
@@ -13297,8 +13298,8 @@ rules (`head <- body`), which materialization skips, answer this way.
 ```sh
 curl -G localhost:3030/ds/sparql --data-urlencode 'query=SELECT ?x { ?x a ex:Person }' \
   --data-urlencode reasoning=demand --data-urlencode reasoningProfile=owl-rl
-sparkles query --loc db --reasoning demand --profile owl-rl 'SELECT ?x { ?x a ex:Person }'
-sparkles query --loc db --reasoning demand --rules family.rules --explain 'SELECT ...'
+sparkles query --store db --reasoning demand --profile owl-rl 'SELECT ?x { ?x a ex:Person }'
+sparkles query --store db --reasoning demand --rules family.rules --explain 'SELECT ...'
 ```
 
 Each triple pattern that rules can give facts for becomes a demand, with the pattern's
@@ -13444,7 +13445,7 @@ curl -G localhost:3030/ds/sparql --data-urlencode 'query=ASK { ex:ann ex:teaches
   are derived the same way, with the same warning, and patterns inside `GRAPH` read the
   stored facts.
 * Axioms outside OWL 2 QL are ignored. A query's warnings count them, and `GET
-  /$/reason/{ds}/query` lists them under `owlQl` for the graphs the caller reads, with the
+  /api/v1/datasets/{ds}/settings/reason-query` lists them under `owlQl` for the graphs the caller reads, with the
   number of axioms the rewriting reads, the triples about undeclared properties or
   classes that it reads as inclusions (`untyped`), the terminology triples that map to no
   axiom (`unmapped`), and `checkedAt`, the commit whose ontology was checked. An
@@ -13513,7 +13514,7 @@ does.
 * `sparkles query --reasoning auto` takes the same `--profile`, `--rules` and
   `--max-derived` as `demand`.
 
-The dataset's query-time reasoning setting (`PUT /$/reason/{ds}/query`) names the mode of
+The dataset's query-time reasoning setting (`PUT /api/v1/datasets/{ds}/settings/reason-query`) names the mode of
 a query that gives no `reasoning` parameter, the profile and rules that derive on demand,
 the input graphs, a budget and the policy for a stale materialization:
 
@@ -13552,7 +13553,7 @@ with `requestedProfile`, `resolvedProfile`, `routerVersion`, `routeReasons`,
 fails. `DELETE` removes the setting. A persistent dataset keeps the setting in `query-reasoning.json`, with the
 version member `queryReasoningFormat`. `serve --query-reasoning NAME=PROFILE` sets a
 dataset's profile at startup, with `rules:FILE` for a Jena rules file, and
-`sparkles infer --loc DB --query-default auto` sets the default mode of a database.
+`sparkles config set reason-query --store DB --query-default auto` sets the default mode of a database.
 With `--query-only`, `infer --query-default MODE` also records `--profile` or `--rules`
 and the input graph options, `--imports` and `--location-mapping` among them, as the
 setting's profile, rules and inputs, and materializes nothing, which suits a rule set
@@ -13645,7 +13646,7 @@ schema no longer parses, checks or defines the shape map's labels is rejected wi
 and the reason in `shapesError`, in `warn` mode too. A restart reads the schema from the
 graphs again.
 
-Imports resolve as for `POST /{ds}/shex`. `file:` IRIs and relative IRIs must be inside
+Imports resolve as for `POST /api/v1/datasets/{ds}/validation/shex`. `file:` IRIs and relative IRIs must be inside
 `--load-dir`, and http(s) imports go through the outbound policy. A `PUT` takes no inline
 import bodies or externs, so an EXTERNAL shape is a `400`. Labels the schema does not
 define, START without a start shape, and SPARQL node selectors are `400` too. Node
@@ -13686,9 +13687,9 @@ the unchanged configuration entry returned by `GET`.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/$/validation/{ds}` | `{ language, config, unionDefaultGraph, status }`, or `{ config: null, unionDefaultGraph }`. `unionDefaultGraph` says whether the server serves the union of the graphs as the default graph, which a `default` data graph then validates. `status` holds the mode, the shape count, the `baseline` of the last commit with its counts by severity, counters and warnings. It also holds `lastCheck`, the last validated write, and `recentRejections`, the last ten rejected writes. Each of these has the time, the commit kind, the status, the strategy, the counts, the focus nodes validated, the fallback reason and the first result. SHACL adds `incremental`, with the number of shapes validated incrementally and the shapes validated in full on every write. ShEx adds `associations`, the size of the result map. |
-| PUT | `/$/validation/{ds}` | Replaces the guard configuration with a standalone guard or a format 4 guard list. The current data is validated under the writer lock. A `reject` configuration on data that does not pass is refused with `409` and the summary. `400` for a bad configuration, or for shapes or a schema that cannot be used. `501` for a language this binary was built without. |
-| DELETE | `/$/validation/{ds}` | Turns validation off (`204`) and removes every validation file. |
+| GET | `/api/v1/datasets/{ds}/settings/validation` | Returns `{ language, config, unionDefaultGraph, status }` (or `config: null`). `status` reports mode, shape counts, `baseline`, `lastCheck`, `recentRejections`, SHACL `incremental` counts, and ShEx `associations`. |
+| PUT | `/api/v1/datasets/{ds}/settings/validation` | Replaces the guard with a standalone or format 4 guard list, validating current data under the writer lock (`409` if `reject` fails, `400` invalid, `501` omitted feature). |
+| DELETE | `/api/v1/datasets/{ds}/settings/validation` | Turns validation off (`204`) and removes every validation file. |
 
 The dataset page's **Write-time validation** panel lets an administrator configure or
 disable the guard on a writable server. It shows both sections of a combined guard.
@@ -13744,7 +13745,7 @@ A rejected write uses no commit number. `?validationLimit=N` bounds the results 
 request. `?validate=false`, or the header `Sparkles-Validate: off`, skips validation, but
 only on a server started with `--allow-unvalidated-writes`. On other servers it gets
 `403`. The CLI has `--no-validate`. A commit made this way is flagged `unvalidated` in
-`/$/commits`, in receipts and in `sparkles log`. The flag is kept in the write-ahead log
+`/api/v1/datasets/{ds}/commits`, in receipts and in `sparkles log`. The flag is kept in the write-ahead log
 and the commit catalog, so it survives restarts. A library program that opens a validated
 database with `StoreOptions::unvalidated_writes` and installs no guard makes such commits
 too. A dataset whose `validation.json` cannot be loaded refuses writes with `501` rather
@@ -13810,11 +13811,11 @@ are validated over every node that reaches a changed one. ShEx falls back for `b
 graph, and `sparql` for a map with a SPARQL
 selector.
 
-In the CLI, `sparkles validation` sets the configuration. For SHACL it is
-`sparkles validation --loc DB --mode reject|warn [--shapes-graph IRI …] [--shapes FILE] [--data-graph …] [--threshold …] [--grandfather]`,
+In the CLI, `sparkles config show validation` sets the configuration. For SHACL it is
+`sparkles config set validation --store DB --mode reject|warn [--shapes-graph IRI …] [--shapes FILE] [--data-graph …] [--threshold …] [--grandfather]`,
 with at least one shapes graph or a shapes file.
 For ShEx it is
-`sparkles validation --loc DB [--lang shex] --schema FILE [--schema-format shexc|shexj|shexr] --shape-map MAP --mode reject|warn [--data-graph …] [--grandfather]`,
+`sparkles config set validation --store DB [--lang shex] --schema FILE [--schema-format shexc|shexj|shexr] --shape-map MAP --mode reject|warn [--data-graph …] [--grandfather]`,
 or with `--schema-graph IRI …` and `--schema-prefix PREFIX=IRI …` in place of `--schema`
 for a schema kept in ShExR graphs of the dataset.
 `--schema`, `--schema-graph` and `--shape-map` imply `--lang shex`, and imports resolve
@@ -13830,7 +13831,7 @@ from starting.
 
 A write rejected in the CLI exits with status 3, and ShEx lists
 `  <node> @ <shape>: <reason>`. `load`, `update` and `infer` end their summary line with
-the validation status. `sparkles stats` shows the configuration, as
+the validation status. `sparkles dataset stats` shows the configuration, as
 `validation      reject · 1 shape graph · 20 shapes` or
 `reject · ShEx · 3 shapes · last full 12 ms`. A reasoning task whose inferences are
 rejected fails with
@@ -13850,10 +13851,10 @@ result can be named later. The dataset page draws it as the
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET | `/$/validation/{ds}/timeline` | `read` | The recorded commits of a range, oldest first, with their results and what each introduced and resolved. |
-| GET, POST | `/$/validation/{ds}/results` | `read` | The results of a recorded commit by shape, component and path, with the commits that introduced them. |
-| POST | `/$/validation/{ds}/backfill` | `admin` | Validates readable commits before the record, as a task. |
-| POST | `/$/validation/{ds}/introduced` | `read` | Searches the commits before the record for the ones that introduced given results. |
+| GET | `/api/v1/datasets/{ds}/validation/timeline` | `read` | The recorded commits of a range, oldest first, with their results and what each introduced and resolved. |
+| GET, POST | `/api/v1/datasets/{ds}/validation/results` | `read` | The results of a recorded commit by shape, component and path, with the commits that introduced them. |
+| POST | `/api/v1/datasets/{ds}/validation/backfill` | `admin` | Validates readable commits before the record, as a task. |
+| POST | `/api/v1/datasets/{ds}/validation/introduced` | `read` | Searches the commits before the record for the ones that introduced given results. |
 
 The record tells about every graph the guard reads, so all four routes answer `403` to a
 caller whose grants cover only some graphs. `branch=` names a branch, as on the other
@@ -14108,12 +14109,12 @@ type ShaclResult = {
 };
 ```
 
-The CLI equivalent is `sparkles shacl validate --loc DB --shapes shapes.ttl
+The CLI equivalent is `sparkles graph validate shacl --store DB --shapes shapes.ttl
 [--graph default|union|IRI] [--format ttl|json|text|nt|jsonld|rdfxml] [--no-inferences]`.
 Use `--data FILE` for each input file to validate in memory. The shapes file's syntax
 comes from its name, and `.shaclc` and `.shc` files are SHACLC. Both the explicit and
-original `sparkles shacl --shapes` spellings exit with status 1 when the data does not
-conform. `sparkles shacl parse FILE… [--in SYNTAX] [--out shaclc|turtle|nt|jsonld|rdfxml]
+original `sparkles graph validate shacl --shapes` spellings exit with status 1 when the data does not
+conform. `sparkles graph validate shacl --parse-only FILE… [--in SYNTAX] [--out shaclc|turtle|nt|jsonld|rdfxml]
 [--base IRI]` checks shapes files and prints them in another syntax, like Jena's
 `shacl parse`.
 
@@ -14127,11 +14128,11 @@ drafted shapes are shown:
 | Place | SHACLC |
 |---|---|
 | `POST /{ds}/shacl` | `Content-Type: text/shaclc` |
-| `PUT /$/validation/{ds}` | `"shapes": { "inline": "…", "format": "text/shaclc" }` |
-| `GET /$/schema/{ds}/shapes` | `format=shaclc` or `Accept: text/shaclc` |
-| `sparkles shacl`, `sparkles validation` | `--shapes FILE.shaclc` or `FILE.shc` |
-| `sparkles shacl parse` | reads `FILE.shaclc` or `FILE.shc`, and writes SHACLC with `--out shaclc`, the default |
-| `sparkles schema --draft-shapes` | `--format shaclc` |
+| `PUT /api/v1/datasets/{ds}/settings/validation` | `"shapes": { "inline": "…", "format": "text/shaclc" }` |
+| `GET /api/v1/datasets/{ds}/schema/shapes` | `format=shaclc` or `Accept: text/shaclc` |
+| `sparkles graph validate shacl`, `sparkles config show validation` | `--shapes FILE.shaclc` or `FILE.shc` |
+| `sparkles graph validate shacl --parse-only` | reads `FILE.shaclc` or `FILE.shc`, and writes SHACLC with `--out shaclc`, the default |
+| `sparkles graph schema --draft-shapes` | `--format shaclc` |
 | MCP `validate_shacl` | `shapesFormat: "shaclc"` |
 | MCP `draft_shapes` | `shapesFormat: "shaclc"` |
 | Python `Dataset.validation.shacl` | `format="shaclc"` |
@@ -14174,10 +14175,10 @@ need the `shacl` cargo feature, which is on by default, and return `501` without
 
 | Route | Permission | Use |
 |---|---|---|
-| `GET /$/forms/{ds}?focus=IRI` | `read` | The form model of a resource, or with `class=IRI` the empty form of a new instance. |
-| `POST /$/forms/{ds}/check` | `write` | A dry run of a change and its validation against the form's shapes. |
-| `POST /$/forms/{ds}/save` | `write` | The commit of a change, unless another commit changed its fields. |
-| `GET /$/skos/shapes` | any caller | The built-in SKOS shapes as Turtle. |
+| `GET /api/v1/datasets/{ds}/forms?focus=IRI` | `read` | The form model of a resource, or with `class=IRI` the empty form of a new instance. |
+| `POST /api/v1/datasets/{ds}/forms/check` | `write` | A dry run of a change and its validation against the form's shapes. |
+| `POST /api/v1/datasets/{ds}/forms/save` | `write` | The commit of a change, unless another commit changed its fields. |
+| `GET /api/v1/tools/skos/shapes` | any caller | The built-in SKOS shapes as Turtle. |
 
 Checks follow shape dependencies in the base and candidate states rather than a fixed
 number of graph hops. The allowance admits 500 additional distinct targets beyond the
@@ -14198,7 +14199,7 @@ or cold index decoding.
 
 ### The form model
 
-`GET /$/forms/{ds}` takes these parameters.
+`GET /api/v1/datasets/{ds}/forms` takes these parameters.
 
 * **`focus`** is the IRI of the resource, bare or in angle brackets.
 * **`class`** asks for the form of a new instance of that class instead, built from the
@@ -14553,13 +14554,13 @@ kept in `<db>/forms.json`. Its fields are these.
 | `newIri` | `urn:uuid` | How new instances get IRIs, either `urn:uuid` or a template that holds `{uuid}`. The first save of a form for a new instance mints its IRI this way. |
 
 ```sh
-curl -X PATCH 'localhost:3030/$/settings/people/forms' \
+curl -X PATCH 'localhost:3030/api/v1/datasets/people/settings/forms' \
   -H 'content-type: application/json' -d '{"saveTo": "branch"}'
 ```
 
 ### SKOS shapes
 
-`GET /$/skos/shapes` answers the built-in SKOS shapes as Turtle. They lay out the forms of
+`GET /api/v1/tools/skos/shapes` answers the built-in SKOS shapes as Turtle. They lay out the forms of
 concept schemes, concepts, collections, ordered collections and SKOS-XL labels, and they
 check the integrity conditions of the
 [SKOS Reference](https://www.w3.org/TR/skos-reference/). The conditions are S9, S13,
@@ -14579,12 +14580,12 @@ resources an edit affects. The results of S27, S46 and the clash of two SKOS-XL 
 name the focus node without a value.
 
 Forms read the shapes with `shapes=skos`. `POST /{ds}/shacl` runs them over a graph, and
-`PUT /$/validation/{ds}` installs them as a write guard with `{"shapes": {"inline": …}}`.
+`PUT /api/v1/datasets/{ds}/settings/validation` installs them as a write guard with `{"shapes": {"inline": …}}`.
 The `forms` setting refuses `shapes: "skos"`, so a stored setting never depends on them.
 
 ## ShEx validation
 
-`POST /{ds}/shex` validates nodes of a data graph against a [ShEx 2.1 schema](specs/G02-shex/README.md) (Shape
+`POST /api/v1/datasets/{ds}/validation/shex` validates nodes of a data graph against a [ShEx 2.1 schema](specs/G02-shex/README.md) (Shape
 Expressions). Fuseki has no ShEx operation, so the parameters follow `/{ds}/shacl` where
 they overlap. The endpoint needs the `shex` cargo feature, which is on by default, and
 returns `501` without it.
@@ -14746,7 +14747,7 @@ The other formats:
   `"outbound-bytes"` means the imports exceeded the request's outbound budget (see
   [Budgets](#budgets)).
 
-The CLI equivalent is `sparkles shex validate (--loc DB | --data FILE…) --schema FILE
+The CLI equivalent is `sparkles graph validate shex (--store DB | --data FILE…) --schema FILE
 [--schema-format shexc|shexj|shexr] (--map FILE | --shape-map 'MAP' | --node TERM [--shape
 LABEL]) [--graph default|union|IRI]
 [--no-inferences] [--externs FILE] [--format text|json|shapemap|smap] [--only-nonconformant]
@@ -14756,7 +14757,7 @@ resolve against the schema file's directory. The command prints Jena's text repo
 default. It exits with 0 when every association conforms, with 1 when one does not or on
 a timeout or budget error, and with 2 for usage, parse and schema errors.
 
-`sparkles shex parse FILE… [--in shexc|shexj|shexr] [--out shexc|shexj|shexr|text] [--base IRI]`
+`sparkles graph validate shex --parse-only FILE… [--in shexc|shexj|shexr] [--out shexc|shexj|shexr|text] [--base IRI]`
 prints schemas as ShExC, ShExJ, ShExR (Turtle) or a structural dump. ShExJ output fails
 with exit status 2 for a numeric facet bound that no JSON number reads back as. That is a
 value that is neither a 64-bit integer nor a double, or a double such as `1.5e3`, whose JSON
@@ -14768,9 +14769,9 @@ does not say. SPARQL selectors on the command line have no row or memory budgets
 
 ## Formatting
 
-The [formatter](specs/X02-formatter/README.md) at `POST /$/format` accepts a SPARQL
+The [formatter](specs/X02-formatter/README.md) at `POST /api/v1/tools/format` accepts a SPARQL
 query or update, or a Turtle, TriG, N-Triples, N-Quads,
-JSON-LD or SHACL Compact Syntax (SHACLC) document. It returns the formatted text in the style of `sparkles fmt` (see
+JSON-LD or SHACL Compact Syntax (SHACLC) document. It returns the formatted text in the style of `sparkles tools fmt` (see
 [USAGE.md](USAGE.md#formatting)). It reads no dataset and no config file. The style
 options come with the request, and omitted ones take their defaults. The formatter checks
 its own output before answering. The output must parse to the same SPARQL algebra, RDF
@@ -14780,7 +14781,7 @@ fails, the request fails and nothing is returned.
 When the UI is built with the formatter's WebAssembly module, it formats in the page
 instead. `mise run ui:wasm` builds the module, and the Nix packages always include it. The
 module takes this endpoint's JSON and answers in the same shape. The UI calls
-`POST /$/format` only as a fallback, when the build has no module or the module fails to
+`POST /api/v1/tools/format` only as a fallback, when the build has no module or the module fails to
 load or run. `--format-endpoint authenticated` or `off` therefore does not stop such a UI
 from formatting. It limits only the endpoint.
 
@@ -14845,7 +14846,7 @@ with the same media type and the formatted text as the body. It carries
 
 ```sh
 curl -s --data-binary @q.rq -H 'Content-Type: application/sparql-query' \
-  'localhost:3030/$/format?lineWidth=80&operatorPosition=trailing'
+  'localhost:3030/api/v1/tools/format?lineWidth=80&operatorPosition=trailing'
 ```
 
 **Query-string options.** Every option can also be a query parameter of either body form,
@@ -14881,9 +14882,9 @@ count the route in the `query` class.
 
 ## Linting
 
-The [linter](specs/X04-linter.md) at `POST /$/lint` checks a SPARQL query or update,
+The [linter](specs/X04-linter.md) at `POST /api/v1/tools/lint` checks a SPARQL query or update,
 or a Turtle, TriG, N-Triples, N-Quads,
-JSON-LD or SHACLC document, with the rules of `sparkles lint` (see
+JSON-LD or SHACLC document, with the rules of `sparkles tools lint` (see
 [USAGE.md](USAGE.md#linting)). In Turtle, TriG and JSON-LD it also lints the SPARQL in
 the `sh:select`, `sh:ask`, `sh:construct` and `sh:update` literals of a shapes graph, and
 a finding inside such a literal has its range in the document. It reads no dataset and no
@@ -14927,7 +14928,7 @@ input, or the request fails with `422` and `code: "unsafe-fix"`. Other errors ar
 with `code: "bad-request"` for a bad body, rule, level or language name, `415` with
 `code: "unsupported-language"` for RDF/XML, named or detected, which the linter does not
 take, and `415` for a body that is not JSON. The endpoint follows `--format-endpoint`, `--format-max-mb` and
-`--format-timeout` as `POST /$/format` does, with `401`, `404`, `408` and `413` in the
+`--format-timeout` as `POST /api/v1/tools/format` does, with `401`, `404`, `408` and `413` in the
 same cases, and it shares the formatter's slots. With authentication, it needs no dataset permission, and rate limits
 count it in the `query` class.
 
@@ -15066,7 +15067,7 @@ more than 5 brackets deep, and the deepest algebra count is 29.
 
 Planning and plan description observe the request's timeout and cancellation.
 A wide plan can still produce a large JSON document because each node lists the
-variables it binds. The explanation of `/{ds}/sparql/explain` reads at most 257 levels,
+variables it binds. The explanation of `/api/v1/datasets/{ds}/ai/query-explanations` reads at most 257 levels,
 the root and 256 below it. The engine writes plan format 2 only for plans of more than
 256 levels, so the only plans in format 2 that the explanation reads have exactly 257
 levels.
@@ -15118,7 +15119,7 @@ fails the request with `507 Insufficient Storage` and a body like this:
   update receive. A compressed `LOAD` counts once decompressed. An update that exceeds
   the budget commits nothing, and `SILENT` does not hide the error. The summed time of
   these calls has a total too: `--outbound-request-timeout`, default
-  4 × `--outbound-timeout`, 240 s. The http(s) imports of one `/{ds}/shex` validation
+  4 × `--outbound-timeout`, 240 s. The http(s) imports of one `/api/v1/datasets/{ds}/validation/shex` validation
   share the same budget.
 * `validation-work` is the work of one ShEx validation. It limits the partitions tried to
   match one node's neighbourhood to a shape (100,000), and the (node, shape) pairs of the
@@ -15158,7 +15159,7 @@ The small profile caps this pool at 2048 MiB. Both profiles use the smaller of
 physical memory and the headroom of each visible Linux memory cgroup at
 startup, or 512 MiB if both are unknown. An exhausted automatic allowance refuses positive charges.
 
-`GET /$/server/memory` reports detected capacity in `detectedMemoryBytes` and
+`GET /api/v1/server/memory` reports detected capacity in `detectedMemoryBytes` and
 the fixed startup allowance in `sizingMemoryBytes`. The current estimate in
 `headroomBytes` discounts the working set at each finite limit as described in
 [memory and caches](USAGE.md#memory-and-caches). The two live readings are
@@ -15196,7 +15197,7 @@ Uploads, patches and Graph Store writes start with an empty grant and do not
 wait for the pool, because their bodies stream into the store and the memory of the load
 is not counted in the pool. A query that such a request runs grows the empty grant.
 
-`GET /$/server/memory` needs the `metrics` permission and returns the pool and the shared
+`GET /api/v1/server/memory` needs the `metrics` permission and returns the pool and the shared
 caches. With reasoning enabled, `caches.derivedTable` reports the process-wide derived
 table cache, and both `/$/stats` routes include it as `derivedTableCache` for callers
 with that permission. Its `capacityBytes` is set by `--derived-table-cache-mb`, which
@@ -15306,7 +15307,7 @@ fails with that budget too. One query reserves at most `--query-spill-mb`, and a
 may lower that with `spill-mb`. The plan of an operator that spilled counts `spilledBytes`
 and either `spillRuns` and `mergePasses` for a sort, `spillPasses` for a grouping or
 DISTINCT, `spillPartitions`, `spillLevels`, `spillChunks` and `spillMergePasses` for a
-hash join, or `spooledRuns` for a merge join. `/$/server/memory` reports the directory's use, and `/$/metrics` adds
+hash join, or `spooledRuns` for a merge join. `/api/v1/server/memory` reports the directory's use, and `/$/metrics` adds
 `sparkles_spill_capacity_bytes`, `sparkles_spill_reserved_bytes`,
 `sparkles_spill_written_bytes_total` and `sparkles_spill_queries_total`.
 
@@ -15366,9 +15367,9 @@ Like every write it is atomic, so a parse error leaves the data as it was.
 
 A persistent dataset can have a storage quota, a limit on the bytes its directory takes
 on disk. `sparkles serve --max-dataset-mb` sets the default for every persistent dataset,
-and it is off (`0`) by default. `PUT /$/quota/{ds}` gives a dataset a quota of its own,
-which can be higher or lower than the default, or unlimited. `DELETE /$/quota/{ds}`
-removes it. `sparkles quota` does the same on the command line. Changing a quota needs
+and it is off (`0`) by default. `PUT /api/v1/datasets/{ds}/settings/quota` gives a dataset a quota of its own,
+which can be higher or lower than the default, or unlimited. `DELETE /api/v1/datasets/{ds}/settings/quota`
+removes it. `sparkles config show quota` does the same on the command line. Changing a quota needs
 `server-admin`, because it limits what the dataset's own admins can store. In-memory
 datasets have `--max-mem-dataset-mb` instead.
 
@@ -15377,7 +15378,7 @@ log, the vocabulary of uncompacted terms, the commit catalog, and the full-text 
 spatial indexes. Older generations kept for named snapshots, the history retention window
 or a running backup count too. The server measures the directory at most once a second
 while a quota is set, and again after every rebuild. Between two measurements, each
-commit adds the bytes it writes to the write-ahead log. `/$/quota/{ds}`, `quota` in
+commit adds the bytes it writes to the write-ahead log. `/api/v1/datasets/{ds}/settings/quota`, `quota` in
 `/$/stats/{ds}`, the `sparkles_disk_bytes` and `sparkles_dataset_quota_bytes` metrics
 and the UI's dataset page report the usage against the quota.
 
@@ -15398,7 +15399,7 @@ dataset refuse a write. The check works this way for each kind of write:
 | Restore | A restore is never refused. A dataset restored in place keeps the quota of the dataset it replaces, and a dataset restored under a new name gets the default. A restored dataset over its quota refuses writes that add quads until it is back under. |
 
 The quota is kept in `quota.json` in the dataset directory, so it applies to local
-commands such as `sparkles load --loc` too. Backups leave it out.
+commands such as `sparkles load --store` too. Backups leave it out.
 
 ## Authentication and access control
 
@@ -15438,7 +15439,7 @@ Each request resolves to one principal. The first applicable source wins:
 
 1. **`Authorization`.** `Bearer spk_…` with an API token, `Bearer` with an access token
    (a JWT) of the OIDC provider when `oidc.api_audience` is set or the request goes to
-   `/$/mcp` as an OAuth protected resource, or `Basic` with a
+   `/mcp` as an OAuth protected resource, or `Basic` with a
    configured user and password. `Basic` also accepts a token as the password, with any
    user name, for Basic-only clients such as Jena. Invalid credentials are `401`, never
    treated as anonymous.
@@ -15535,7 +15536,7 @@ A browser presents a certificate by itself, so its unsafe requests need the CSRF
 
 A certificate can mint API tokens. Such a token never outlasts the certificate that
 minted it, and it follows the grants of `cert:NAME`. Revoking a certificate through a CRL
-does not revoke its tokens, so `DELETE /$/auth/tokens` has to follow it when a card is
+does not revoke its tokens, so `DELETE /api/v1/auth/tokens` has to follow it when a card is
 lost.
 
 ### Permissions
@@ -15545,13 +15546,13 @@ levels are `read` < `write` < `admin`.
 
 | Level | Allows |
 |---|---|
-| `read` | Queries (including full-text, vector and path search), stored-query runs, GraphQL, explain, Graph Store GET/HEAD, diffs and the change feed, SHACL and ShEx validation, `DatasetInfo`, stats, schema, prefixes, commits, reasoning status and diagnostics, the status and settings of the indexes and the other per-dataset settings, `/$/ready/{ds}` and the dataset's tasks. |
+| `read` | Queries, search, stored-query runs, GraphQL, plans, Graph Store reads, diffs, change feed, validation, `DatasetInfo`, stats, schema, prefixes, commits, reasoning status, index and dataset settings, `/api/v1/datasets/{ds}/ready`, and dataset tasks. |
 | `write` | `read`, plus SPARQL Update, Graph Store PUT/POST/DELETE, upload and RDF Patch. |
 | `admin` | `write`, plus compaction and its settings, N-Quads backups, backups to repositories (create, delete, verify, restore), reasoning and clearing inferences, the configuration of the text, spatial and vector indexes, write-time validation, RDFS on read, DESCRIBE, GraphQL and stored queries, named snapshots and retention, clearing the result cache, cloning (as the source) and deletion. |
 
 There are three server permissions:
 
-* `metrics` allows `/$/metrics` and the full `/$/ready` list.
+* `metrics` allows `/$/metrics` and the full `/api/v1/server/ready` list.
 * `federate` allows `SERVICE`, `LOAD <http…>` and [remote clones](#archive-transfer).
 * `server-admin` allows everything: `admin` on every dataset, creating datasets, every
   token, and `LOAD <file:…>`. `LOAD <file:…>` also needs `serve --load-dir` and reads only
@@ -15612,31 +15613,31 @@ without the permission is a `403` before any connection or file is opened, even 
 
 | Route | Method | Needs |
 |---|---|---|
-| `/ui/*`, `/$/ping`, `/$/ready`, `/$/openapi.json`, `/$/openapi.yaml` | GET | Nothing. Without `metrics`, `/$/ready` lists only readable datasets. |
-| `/$/whoami`, `/$/auth/config`, `/$/auth/login`, `/$/auth/oidc/*` (including the back-channel logout), `/$/auth/device`, `/$/auth/token` | | Nothing. Invalid credentials are still `401`. |
-| `/$/server`, `/$/datasets` (GET), `/$/tasks`, `/$/tasks/{id}`, `/$/stats`, `/$/backups-list`, `/$/validate/*`, `/$/auth/logout`, `/$/format` (POST), `/$/lint` (POST), `/$/geo/convert` (POST) | | Any caller. `/$/format` and `/$/lint` admit nobody under `--format-endpoint off`, and only signed-in callers under `authenticated`. Listings show readable datasets only, and server-wide tasks only to `server-admin`. `/$/stats` covers the datasets the caller may read, and `/$/backups-list` the files of the datasets it administers. Cancelling a task (DELETE) needs `admin` on its dataset. |
-| `/$/algo/{ds}/run` | POST | Read-only runs need `read` through `query`, and so do view-only runs, including background ones. Runs with `write` need `write` through `update`. The body selects the policy before dataset access. |
-| `/$/algo/{ds}/export` | POST | `read` through `query`. |
-| `/$/graphrag/{ds}/memberships` | POST | `read` through `query`, with the reports graph proven for the caller. |
-| `/$/algo/{ds}/projections[/{name}]` | GET | `read` through `info`. |
-| `/$/graph/{ds}/groups` | POST | `read` through `query`. |
-| `/$/algo/{ds}/projections/{name}` | PUT, DELETE | Dataset `admin`. |
+| `/ui/*`, `/$/ping`, `/api/v1/server/ready`, `/api/v1/openapi.json`, `/api/v1/openapi.yaml` | GET | Nothing. Without `metrics`, `/api/v1/server/ready` lists only readable datasets. |
+| `/api/v1/auth/me`, `/api/v1/auth/config`, `/api/v1/auth/login`, `/api/v1/auth/oidc/*` (including the back-channel logout), `/api/v1/auth/device`, `/api/v1/auth/token` | | Nothing. Invalid credentials are still `401`. |
+| `/api/v1/server`, `/$/server`, `/$/datasets` (GET), `/$/tasks`, `/$/stats`, `/$/backups-list`, `/$/validate/*`, `/api/v1/auth/logout`, `/api/v1/tools/*` | | Any caller (tool routes honor `--format-endpoint`; listings filter to readable datasets, server tasks need `server-admin`). Cancelling a task (`POST /api/v1/server/tasks/{id}/cancel`) needs dataset `admin`. |
+| `/api/v1/datasets/{ds}/algorithms/runs` | POST | Read-only runs need `read` through `query`, and so do view-only runs, including background ones. Runs with `write` need `write` through `update`. The body selects the policy before dataset access. |
+| `/api/v1/datasets/{ds}/algorithms/export` | POST | `read` through `query`. |
+| `/api/v1/datasets/{ds}/ai/graphrag/memberships` | POST | `read` through `query`, with the reports graph proven for the caller. |
+| `/api/v1/datasets/{ds}/algorithms/projections[/{name}]` | GET | `read` through `info`. |
+| `/api/v1/datasets/{ds}/graph/groups` | POST | `read` through `query`. |
+| `/api/v1/datasets/{ds}/algorithms/projections/{name}` | PUT, DELETE | Dataset `admin`. |
 | `/$/metrics` | GET | `metrics` |
 | `/$/datasets` | POST | `server-admin` |
-| `/$/datasets/{ds}`, `/$/stats/{ds}`, `/$/schema/{ds}…`, `/$/queries/{ds}…` (GET), `/$/prefixes/{ds}`, `/$/commits/{ds}…`, `/$/ready/{ds}`, `/$/reason/{ds}` (GET), `/$/reason/{ds}/query` (GET), `/$/reason/{ds}/diagnostics`, `/$/text/{ds}` (GET), `/$/geo/{ds}` (GET), `/$/vector/{ds}`, `/$/vector/{ds}/{name}` (GET), `/$/snapshots/{ds}…` (GET), `/$/history/{ds}` (GET), `/$/validation/{ds}` (GET), `/$/rdfs/{ds}` (GET), `/$/describe/{ds}` (GET), `/$/quota/{ds}` (GET), `/$/compaction/{ds}` (GET), `/$/tiering/{ds}` (GET), `/$/graphql/{ds}…` (GET), `/$/cypher/{ds}` (GET), `/{ds}/prefixes` (GET) | GET | `read`. `POST /$/vector/{ds}/{name}/recall` and both methods of `/$/vector/{ds}/{name}/projection` need `read` too. |
-| `/$/datasets/{ds}` (DELETE), `/$/datasets/{ds}/clone`, `/$/compact/{ds}`, `/$/backup/{ds}`, `/$/cache/clear/{ds}`, `/$/reason/{ds}` (POST, DELETE), `/$/reason/{ds}/auto`, `/$/reason/{ds}/query` (PUT, DELETE), `/$/text/{ds}` (PUT, DELETE), `/$/text/{ds}/rebuild`, `/$/geo/{ds}` (PUT, DELETE), `/$/geo/{ds}/rebuild`, `/$/vector/{ds}/{name}` (PUT, DELETE), `/$/vector/{ds}/{name}/rebuild`, `/$/vector/{ds}/{name}/reembed`, `/$/snapshots/{ds}` (POST), `/$/snapshots/{ds}/{name}` (DELETE), `/$/history/{ds}` (PUT), `/$/validation/{ds}`, `/$/rdfs/{ds}`, `/$/describe/{ds}`, `/$/compaction/{ds}` and `/$/graphql/{ds}` (PUT, DELETE), `/$/cypher/{ds}` (PUT), `/$/queries/{ds}/{name}` (PUT, DELETE) | | `admin` |
-| `/$/backups/{ds}`, `/$/backups/{ds}/{repo}/{backup}` | GET | `read`. A backup of another dataset is `404`. |
-| `/$/backups/{ds}` (POST), `/$/backups/{ds}/{repo}/{backup}` (DELETE), `…/restore`, `…/verify` | | `admin`. A restore also needs it on its target name. |
-| `/$/repositories` | GET | Any caller. `server-admin` gets the full list, callers with `admin` on some dataset get names and types, and other callers get an empty list. |
-| `/$/repositories…` (other routes), `/$/backup-policies…` | | `server-admin` |
-| `/$/quota/{ds}` | PUT, DELETE | `server-admin`. The quota limits what the dataset's own admins can store. |
-| `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/get`, `/{ds}/text`, `/{ds}/diff`, `/{ds}/changes`, `/{ds}/geo`, `/{ds}/cypher`, `/{ds}/graphql`, `/{ds}/graphql/schema`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/data` (GET, HEAD) | | `read` |
+| `/api/v1/datasets/{ds}` (and `/$/datasets/{ds}`), `stats`, `schema/*`, `stored-queries/*`, `prefixes`, `commits/*`, `ready`, `reasoning`, `reasoning/diagnostics`, `indexes/*`, `snapshots/*`, `settings/*`, `tiering`, `graphql/config/*` | GET | `read`. `POST .../indexes/vector/{name}/recall` and `/projection` also need `read`. |
+| `/api/v1/datasets/{ds}` (DELETE), `clone`, `compact`, `dumps`, `cache/evictions`, `reasoning` (POST/DELETE), `indexes/*` (PUT/DELETE/rebuild/reembed), `snapshots/*` (POST/DELETE), `settings/*` (PUT/PATCH/DELETE), `graphql/config` (PUT/DELETE), `stored-queries/{name}` (PUT/DELETE) | | `admin` |
+| `/api/v1/datasets/{ds}/backups`, `/api/v1/datasets/{ds}/backups/{repo}/{backup}` | GET | `read`. A backup of another dataset is `404`. |
+| `/api/v1/datasets/{ds}/backups` (POST), `/api/v1/datasets/{ds}/backups/{repo}/{backup}` (DELETE), `…/restore`, `…/verify` | | `admin`. A restore also needs it on its target name. |
+| `/api/v1/server/backups/repositories` | GET | Any caller. `server-admin` gets the full list, callers with `admin` on some dataset get names and types, and other callers get an empty list. |
+| `/api/v1/server/backups/repositories…` (other routes), `/api/v1/server/backups/policies…` | | `server-admin` |
+| `/api/v1/datasets/{ds}/settings/quota` | PUT, DELETE | `server-admin`. The quota limits what the dataset's own admins can store. |
+| `/{ds}/sparql`, `/{ds}/query`, `/api/v1/datasets/{ds}/stored-queries/{name}/run`, `/api/v1/datasets/{ds}/sparql/plan`, `/{ds}/get`, `/api/v1/datasets/{ds}/search/text`, `/api/v1/datasets/{ds}/diff`, `/api/v1/datasets/{ds}/change-feed`, `/api/v1/datasets/{ds}/search/geo`, `/api/v1/datasets/{ds}/cypher`, `/api/v1/datasets/{ds}/graphql`, `/api/v1/datasets/{ds}/graphql/schema`, `/{ds}/shacl`, `/api/v1/datasets/{ds}/validation/shex`, `/{ds}/data` (GET, HEAD) | | `read` |
 | `/{ds}/update`, `/{ds}/upload`, `/{ds}/patch` (POST, PATCH), `/{ds}/data` (other methods), `/{ds}/prefixes` (other methods) | | `write` |
 | `/{ds}` | any | Depends on the operation. `update=`, `application/sparql-update` and a patch need `write`, queries and GET need `read`, and other writes need `write`. |
-| `/$/mcp` | any | Any caller. Each tool call needs `read` on its dataset, and `sparql_update` needs `write`. An anonymous caller that can read no dataset gets `401`. See [HTTP endpoint](#http-endpoint-mcp). |
-| `/$/auth/tokens` (GET, POST), `/$/auth/tokens/{id}` (DELETE) | | a signed-in caller |
-| `/$/auth/tokens?owner=…` | DELETE | `server-admin` |
-| `/$/auth/device/{code}`, `…/approve`, `…/deny`, `/$/auth/cli/authorize` | | a web UI session or proxy identity |
+| `/mcp` | any | Any caller. Each tool call needs `read` on its dataset, and `sparql_update` needs `write`. An anonymous caller that can read no dataset gets `401`. See [HTTP endpoint](#http-endpoint-mcp). |
+| `/api/v1/auth/tokens` (GET, POST), `/api/v1/auth/tokens/{id}` (DELETE) | | a signed-in caller |
+| `/api/v1/auth/tokens?owner=…` | DELETE | `server-admin` |
+| `/api/v1/auth/device/{code}`, `…/approve`, `…/deny`, `/api/v1/auth/cli/authorize` | | a web UI session or proxy identity |
 | any other route | | `server-admin`. Unknown routes fail closed. |
 
 `/$/metrics` needs the `metrics` permission, because counters by dataset name would
@@ -15703,17 +15704,17 @@ server_models = true
 
 | Endpoint | Requests |
 |---|---|
-| `query` | SPARQL queries on `/{ds}/sparql`, `/{ds}/query` and `/{ds}`, stored-query runs on `/{ds}/queries/{name}`, Cypher queries on `/{ds}/cypher`, `/{ds}/explain`, `/{ds}/text`, `/{ds}/geo`, read-only algorithm runs and summaries on `POST /$/algo/{ds}/run`, projection exports on `POST /$/algo/{ds}/export`, and the MCP tools that query |
-| `update` | SPARQL Update on `/{ds}/update` and `/{ds}`, algorithm write-back on `POST /$/algo/{ds}/run`, and the MCP tool `sparql_update` |
+| `query` | SPARQL (`/{ds}/sparql`, `/{ds}/query`, `/{ds}`), stored-query runs, Cypher, `/sparql/plan`, `/search/text`, `/search/geo`, read-only `/algorithms/runs`, `/algorithms/export`, and read MCP query tools. |
+| `update` | SPARQL Update on `/{ds}/update` and `/{ds}`, algorithm write-back on `POST /api/v1/datasets/{ds}/algorithms/runs`, and the MCP tool `sparql_update` |
 | `gsp-r` | Graph Store reads (`GET` and `HEAD` on `/{ds}/data`, `/{ds}/get` and `/{ds}`) |
 | `gsp-rw` | Graph Store reads and writes |
 | `upload` | `/{ds}/upload` |
 | `patch` | RDF Patch on `/{ds}/patch` and `/{ds}` |
-| `shacl`, `shex` | `/{ds}/shacl`, `/{ds}/shex`, and the MCP validation tools |
-| `diff` | `/{ds}/diff` and the change feed `/{ds}/changes` |
-| `graphql` | `/{ds}/graphql` and `/{ds}/graphql/schema`. A grant for `query` covers them too. Mutations need `update`. |
+| `shacl`, `shex` | `/{ds}/shacl`, `/api/v1/datasets/{ds}/validation/shex`, and the MCP validation tools |
+| `diff` | `/api/v1/datasets/{ds}/diff` and the change feed `/api/v1/datasets/{ds}/change-feed` |
+| `graphql` | `/api/v1/datasets/{ds}/graphql` and `/api/v1/datasets/{ds}/graphql/schema`. A grant for `query` covers them too. Mutations need `update`. |
 | `view:{name}` | No endpoint. It declassifies the incremental view `name` for the grantee, who reads it through an endpoint another grant opens ([incremental views](#incremental-views)). |
-| `info` | The dataset's other routes that need `read` or `write`: its description, schema, prefixes, commits, index and reasoning status, snapshots, history and validation settings, and backups. MCP's `list_commits`, `describe_schema`, `draft_shapes` and resources count as `info`, and so do the stored-query definitions under `/$/queries/{ds}`. |
+| `info` | Metadata routes needing `read` or `write`: description, schema, prefixes, commits, index/reasoning status, snapshots, retention/validation settings, backups, stored-query definitions, and MCP info tools (`list_commits`, `describe_schema`, `draft_shapes`). |
 
 A request through an endpoint that no grant names gets
 `403 {"error":"the query endpoint of /wiki is not allowed"}`. The dataset stays visible to
@@ -15735,10 +15736,10 @@ one that does not exist:
   it.
 * Graph Store `GET ?graph=` of a hidden graph answers `404 no such graph`, exactly as for
   a missing graph. `GET` without a target returns the quads of the visible graphs.
-* `/$/schema/{ds}` counts the visible graphs, and `graph=` of a hidden graph is `404`.
-* `/{ds}/diff` lists, and counts, the changes of the visible graphs only, as JSON, diff
+* `/api/v1/datasets/{ds}/schema` counts the visible graphs, and `graph=` of a hidden graph is `404`.
+* `/api/v1/datasets/{ds}/diff` lists, and counts, the changes of the visible graphs only, as JSON, diff
   lines or RDF Patch.
-* The change feed `/{ds}/changes` lists every commit, each with its changes in the
+* The change feed `/api/v1/datasets/{ds}/change-feed` lists every commit, each with its changes in the
   visible graphs only, in JSON, RDF Patch and server-sent events. A commit that changed
   only hidden graphs appears with no changes. A commit too large to list has no change
   counts, and its commit has no quad counts.
@@ -15752,18 +15753,18 @@ because those come from statistics of every graph.
 
 Routes that report on the whole dataset answer `403` with
 `"… covers every graph of /wiki, and your access is limited to some graphs or triples"`. These are
-`/$/stats/{ds}`, `/$/reason/{ds}` (GET) and its diagnostics, `/$/text/{ds}`,
-`/$/geo/{ds}` and `/$/vector/{ds}…` status and recall, `/$/backups/{ds}…` (GET),
-`/$/history/{ds}` (GET), `/$/rdfs/{ds}` (GET), `/$/quota/{ds}` (GET),
-`/$/compaction/{ds}` (GET), `/$/tiering/{ds}` (GET), `/{ds}/shacl`, `/{ds}/shex` and changes to `/{ds}/prefixes`.
+`/$/stats/{ds}`, `/api/v1/datasets/{ds}/reasoning` (GET) and its diagnostics, `/api/v1/datasets/{ds}/indexes/text`,
+`/api/v1/datasets/{ds}/indexes/geo` and `/api/v1/datasets/{ds}/indexes/vector…` status and recall, `/api/v1/datasets/{ds}/backups…` (GET),
+`/api/v1/datasets/{ds}/settings/retention` (GET), `/api/v1/datasets/{ds}/settings/rdfs` (GET), `/api/v1/datasets/{ds}/settings/quota` (GET),
+`/api/v1/datasets/{ds}/settings/compaction` (GET), `/api/v1/datasets/{ds}/tiering` (GET), `/{ds}/shacl`, `/api/v1/datasets/{ds}/validation/shex` and changes to `/{ds}/prefixes`.
 Other
 responses leave out figures that count every graph:
 
 * `DatasetInfo` counts in `quads` only the quads of the visible graphs, has no index or
   inference counts, and has `graphs: "limited"`;
-* commits (`/$/commits`, snapshots, diffs, write receipts and MCP's `list_commits`) have
+* commits (`/api/v1/datasets/{ds}/commits`, snapshots, diffs, write receipts and MCP's `list_commits`) have
   no `inserted`, `deleted`, `quads`, `exact` or `digest`;
-* `/$/ready` has no `walBytes` or `deltaQuads` for the dataset;
+* `/api/v1/server/ready` has no `walBytes` or `deltaQuads` for the dataset;
 * `/$/tasks` leaves out the dataset's tasks.
 
 Commit numbers, entity tags and `Sparkles-Commit` headers are the same for every caller.
@@ -15896,7 +15897,7 @@ themselves in, so protect those triples for writing as well.
 
 Every read path sees the visible triples only: queries of every form, `EXISTS`, paths,
 aggregates and counts answered from index statistics, `DESCRIBE`, the Graph Store and
-exports, full-text, vector, hybrid and spatial search, `/{ds}/explain`, RDFS on read,
+exports, full-text, vector, hybrid and spatial search, `/api/v1/datasets/{ds}/sparql/plan`, RDFS on read,
 schema reports, VoID, drafted shapes, stored queries, the MCP tools and the dataset's
 `quads` count. `ASK` of a hidden triple answers like a missing one, and a Graph Store
 `GET ?graph=` of a graph whose every triple is hidden answers `404`.
@@ -15906,8 +15907,8 @@ A caller with protections in force is limited, as in
 whole-dataset routes refuse it, the validation endpoints refuse it, and `whoami` lists
 the dataset under `restricted` with `triples: true`. It never names the protections.
 
-`/{ds}/diff` compares the two states as the caller sees them, so a triple that became
-hidden counts as removed. The change feed `/{ds}/changes` filters each change when the
+`/api/v1/datasets/{ds}/diff` compares the two states as the caller sees them, so a triple that became
+hidden counts as removed. The change feed `/api/v1/datasets/{ds}/change-feed` filters each change when the
 protections match by predicate and graph only. With a protection by class or pattern it
 answers `403`, since it would need the caller's view of every commit.
 
@@ -15972,7 +15973,7 @@ another name gets no credentials of this server.
 
 ### whoami
 
-`GET /$/whoami` describes the caller, with `Cache-Control: no-store`. It returns `401`
+`GET /api/v1/auth/me` describes the caller, with `Cache-Control: no-store`. It returns `401`
 only for invalid credentials. `?branch=dev2` evaluates the dataset levels and
 restrictions on that branch. The default is `main`. A level describes the caller's
 grants and does not establish whether a branch exists or allows direct edits.
@@ -16001,15 +16002,15 @@ type Whoami = {
 Without auth, the response is `{"authEnabled": false, "principal": {"kind": "local"},
 "server": ["server-admin"], "datasets": {…all "admin"}}`.
 
-`GET /$/auth/config` is public and tells the UI and the CLI how to sign in. It returns
+`GET /api/v1/auth/config` is public and tells the UI and the CLI how to sign in. It returns
 `{"enabled": true, "methods": ["oidc", "token", "password", "proxy"], "oidc": {"loginUrl",
 "displayName"}, "cli": {"authorizeUrl", "deviceAuthorizationEndpoint", "tokenEndpoint",
-"deviceVerificationUri"}}`, or `{"enabled": false}`. Without auth, the other `/$/auth/*`
+"deviceVerificationUri"}}`, or `{"enabled": false}`. Without auth, the other `/api/v1/auth/*`
 routes return `404`. `token` is listed only when `session.token_login` is on.
 
 ### Web UI sign-in and sessions
 
-* `POST /$/auth/login` with `{"user", "password"}` or `{"token": "spk_…"}` returns `204`
+* `POST /api/v1/auth/login` with `{"user", "password"}` or `{"token": "spk_…"}` returns `204`
   and a session cookie. The cookie is `HttpOnly`, `SameSite=Lax` and `Secure` over https,
   with `Max-Age` = `session.ttl` (default 12 h). A token session ends with its token.
   Wrong credentials get `401`.
@@ -16018,9 +16019,9 @@ routes return `404`. `token` is listed only when `session.token_login` is on.
   `[session] token_login = true` the login page offers it. Otherwise `{"token"}` gets
   `403` before the token is looked up, and API tokens keep working as `Bearer`
   credentials.
-* `GET /$/auth/oidc/login?return_to=/ui/…` redirects (`302`) to the provider. It uses the
+* `GET /api/v1/auth/oidc/login?return_to=/ui/…` redirects (`302`) to the provider. It uses the
   authorization code flow with PKCE `S256`, a `state` bound to the browser by a login
-  cookie, and a `nonce`. The callback `GET /$/auth/oidc/callback` checks the state and
+  cookie, and a `nonce`. The callback `GET /api/v1/auth/oidc/callback` checks the state and
   redeems the code. It verifies the ID token: the JWKS signature with the configured
   algorithms, `iss`, `aud`, `azp`, `exp`, `iat` and `nonce`. It reads the name and groups,
   from UserInfo when the ID token lacks them, and checks admission. When `scopes` has
@@ -16030,15 +16031,15 @@ routes return `404`. `token` is listed only when `session.token_login` is on.
   to `return_to` with a session cookie. Failures go to
   `/ui/login?error=state|idp|idp_unavailable|not_allowed|changed`. The code `changed`
   means policy reloads kept overlapping the sign-in, and the user can sign in again.
-* `POST /$/auth/logout` returns `{"redirect": url | null}`. The URL is the provider's
+* `POST /api/v1/auth/logout` returns `{"redirect": url | null}`. The URL is the provider's
   end-session URL for OIDC sessions, and `proxy.logout_url` for proxy users, or
   `/cdn-cgi/access/logout` with `[cloudflare_access]`. When the server cannot write its
   session store, the answer is `500` and still clears the cookie. The session has ended
   on the running server, and the server removes it from the store with its next write, but
   a restart before then makes it live again.
-* `POST /$/auth/oidc/backchannel-logout` takes the provider's logout token as the form
+* `POST /api/v1/auth/oidc/backchannel-logout` takes the provider's logout token as the form
   field `logout_token` (OpenID Connect Back-Channel Logout 1.0). Register
-  `{public_url}/$/auth/oidc/backchannel-logout` at the provider. The token must be
+  `{public_url}/api/v1/auth/oidc/backchannel-logout` at the provider. The token must be
   signed with a key of the provider and name the provider as `iss` and `client_id` in
   `aud`. Its `iat` must be at most 10 minutes old, and it must carry the back-channel
   logout event, a `jti` not seen before, `sid` or `sub`, and no `nonce`. A token with
@@ -16050,10 +16051,10 @@ routes return `404`. `token` is listed only when `session.token_login` is on.
   because they belong to the account rather than the session. Sessions opened by an
   older version of the server recorded no `sid` or `sub`, so the provider cannot end
   them.
-* `GET /$/auth/oidc/frontchannel-logout?iss=…&sid=…` is the target of OpenID Connect
+* `GET /api/v1/auth/oidc/frontchannel-logout?iss=…&sid=…` is the target of OpenID Connect
   Front-Channel Logout 1.0, for a provider without back-channel logout. The provider's
   logout page embeds it in a frame. Register
-  `{public_url}/$/auth/oidc/frontchannel-logout` at the provider and turn on its option to
+  `{public_url}/api/v1/auth/oidc/frontchannel-logout` at the provider and turn on its option to
   send the session, since a request without `iss` and `sid` gets `400`. The session the
   provider opened under that `sid` ends. The answer is an empty `200` with
   `Cache-Control: no-store`, whether or not such a session existed, and only the
@@ -16095,7 +16096,7 @@ against RFC 7519:
   one of `oidc.algorithms`. `none`, HMAC algorithms, a key embedded in the token
   (`jwk`, `jku`, `x5u`, `x5c`), a `crit` header and an encrypted token are refused.
 * `iss` must be the provider's issuer, and `aud` must contain one of `api_audience`.
-  At `/$/mcp`, the endpoint's resource identifier is accepted too (see
+  At `/mcp`, the endpoint's resource identifier is accepted too (see
   [OAuth for the MCP endpoint](#oauth-for-the-mcp-endpoint)).
 * `exp` is required. `exp`, `nbf` and `iat` allow 60 seconds of clock skew.
 * Every scope of `api_scopes` must be in `scope` (space-separated) or `scp`, unless only
@@ -16108,7 +16109,7 @@ The account comes from `api_name_claim`, which defaults to `name_claim`. `client
 `oidc:{name}` with the groups of `groups_claim`. It is admitted and mapped to roles by
 `[external]` exactly like a web UI login, so the provider must put the groups claim into
 access tokens as well as ID tokens. A token that does not identify a person at the UI
-cannot mint Sparkles tokens, and `POST /$/auth/tokens` answers `403`.
+cannot mint Sparkles tokens, and `POST /api/v1/auth/tokens` answers `403`.
 
 The JWKS is fetched on first use and again after an hour. When a token names a key id that
 the cached set lacks, the set is fetched again, at most once every five minutes, so
@@ -16164,19 +16165,19 @@ their SHA-256, in `<data>/auth/tokens.json` with mode 0600. The file is format 1
 while a client certificate's token is in it, which releases without client certificates
 refuse.
 
-* `POST /$/auth/tokens` with `{"name", "datasets": {"wiki": "read"}, "server": [],
+* `POST /api/v1/auth/tokens` with `{"name", "datasets": {"wiki": "read"}, "server": [],
   "expiresIn": "30d"}` returns `201` with `token`, `id` (`tok_…`), `scope`, `created` and
   `expires`. The `token` value appears only in this response. By default a token gets all
   of the minter's access and expires after `tokens_policy.default_ttl`. It lives at most
   `tokens_policy.max_ttl`, and expires no later than a token that minted it. Static tokens
   cannot mint.
-* `GET /$/auth/tokens` returns `{"tokens": [{id, name, scope, created, expires, lastUsed,
+* `GET /api/v1/auth/tokens` returns `{"tokens": [{id, name, scope, created, expires, lastUsed,
   via, client, owner}]}` with the caller's own tokens. `?all=true` (server-admin) adds
   everyone's tokens and the static ones.
-* `DELETE /$/auth/tokens/{id}` returns `204`. The id `self` means the token in use. Only
+* `DELETE /api/v1/auth/tokens/{id}` returns `204`. The id `self` means the token in use. Only
   the owner or a server-admin can delete a token, and other callers get `404`. Tokens
   minted by a revoked token die with it.
-* `DELETE /$/auth/tokens?owner=oidc:alice@example.org` (server-admin) returns
+* `DELETE /api/v1/auth/tokens?owner=oidc:alice@example.org` (server-admin) returns
   `{"revoked": n}`.
 
 ### CLI logins
@@ -16186,12 +16187,12 @@ refuse.
 * **Browser.** This is the default on desktops, or with `--web`. The CLI listens on
   `127.0.0.1:PORT` and opens `/ui/cli/authorize?port&state&code_challenge…`. After
   approval, the browser is sent back to the CLI with a one-time code, valid for 120 s. The
-  CLI redeems the code at `POST /$/auth/token` (`grant_type=authorization_code`, `code`,
+  CLI redeems the code at `POST /api/v1/auth/token` (`grant_type=authorization_code`, `code`,
   `code_verifier`). The token never appears in a URL.
 * **Device code** (RFC 8628). This is used over SSH, without a display, or with
-  `--device`. `POST /$/auth/device` returns `{device_code, user_code: "WDJB-MJHT",
+  `--device`. `POST /api/v1/auth/device` returns `{device_code, user_code: "WDJB-MJHT",
   verification_uri, verification_uri_complete, expires_in: 600, interval: 5}`. The user
-  approves at `/ui/cli/device`. The CLI polls `POST /$/auth/token`
+  approves at `/ui/cli/device`. The CLI polls `POST /api/v1/auth/token`
   (`grant_type=urn:ietf:params:oauth:grant-type:device_code`). It gets
   `authorization_pending`, `slow_down`, `access_denied` or `expired_token`, and finally
   `{access_token, token_type: "Bearer", expires_in, token_id, principal}` once. At most
@@ -16211,7 +16212,7 @@ Approval needs a web UI session, a proxy identity or a client certificate. Beare
 ### Configuration
 
 The configuration is TOML. Unknown keys are errors, reported with line and column. Keep
-the file at mode `0600`. `sparkles auth check --config FILE` validates it, and `SIGHUP`
+the file at mode `0600`. `sparkles auth config check --config FILE` validates it, and `SIGHUP`
 reloads it. Sessions and tokens follow the new policy at their next request, and a bad
 file keeps the old policy.
 
@@ -16232,14 +16233,14 @@ server = ["server-admin"]
 
 [[users]]                                    # HTTP Basic and UI password sign-in
 name = "bob"
-password = "$argon2id$v=19$m=19456,t=2,p=1$…"  # sparkles auth hash
+password = "$argon2id$v=19$m=19456,t=2,p=1$…"  # sparkles auth config hash
 roles = ["wiki-editors"]
 datasets = { "team-*" = "read" }
 # email = "bob@example.org"                  # where watches on entities are mailed
 
 [[tokens]]                                   # static machine token
 name = "prometheus"
-hash = "sha256:…"                            # sparkles auth gen-token --name prometheus
+hash = "sha256:…"                            # sparkles auth token create --offline --name prometheus
 server = ["metrics"]
 # expires = "2027-06-30T00:00:00Z"
 
@@ -16306,15 +16307,15 @@ origins = ["https://yasgui.example.org"]     # default: none
 ```
 
 The OIDC redirect URI to register at the provider is
-`{public_url}/$/auth/oidc/callback`, and the back-channel logout URI is
-`{public_url}/$/auth/oidc/backchannel-logout`. A provider that supports only front-channel
-logout takes `{public_url}/$/auth/oidc/frontchannel-logout`.
+`{public_url}/api/v1/auth/oidc/callback`, and the back-channel logout URI is
+`{public_url}/api/v1/auth/oidc/backchannel-logout`. A provider that supports only front-channel
+logout takes `{public_url}/api/v1/auth/oidc/frontchannel-logout`.
 
 **Forward-auth proxies.** The proxy must overwrite or strip client-supplied identity
 headers on every route, including routes it lets through without authentication. Trust
 the narrowest range. The Unix socket (`--unix-socket`, mode 0660, `trusted = ["unix"]`) is
 the safest, and `tailscale serve` connects from 127.0.0.1. So that the CLI can sign in,
-let `/$/auth/config`, `/$/auth/device`, `/$/auth/token` and requests with
+let `/api/v1/auth/config`, `/api/v1/auth/device`, `/api/v1/auth/token` and requests with
 `Authorization: Bearer spk_…` through the proxy unauthenticated, or give the CLI a
 separate route. An `Authorization` header wins over proxy headers. Do not combine a
 proxy's own Basic authentication with Sparkles auth, because the proxy would forward its
@@ -16336,10 +16337,10 @@ without TLS.
 
 **Command line.** These commands handle authentication:
 
-* `sparkles auth hash` hashes a password with argon2id.
-* `sparkles auth gen-token --name N` creates a static token and prints its `[[tokens]]`
+* `sparkles auth config hash` hashes a password with argon2id.
+* `sparkles auth token create --offline --name N` creates a static token and prints its `[[tokens]]`
   entry on stderr.
-* `sparkles auth check --config FILE` validates a configuration.
+* `sparkles auth config check --config FILE` validates a configuration.
 * `sparkles auth login|logout|status` and `sparkles auth token create|list|revoke` sign
   in to a server and manage tokens.
 
@@ -16407,13 +16408,13 @@ when a token needs them. An alert on an outage should therefore use
 ## MCP server
 
 The [MCP server](specs/C11-mcp-server.md) speaks the [Model Context Protocol](https://modelcontextprotocol.io) over two
-transports that offer the same tools, resources and prompts. `sparkles mcp` speaks it on
+transports that offer the same tools, resources and prompts. `sparkles ai mcp` speaks it on
 stdin/stdout, as JSON-RPC 2.0 with one message per line, and runs as the user who starts
-it. `sparkles serve --mcp` serves it over Streamable HTTP at `/$/mcp`, where every call
+it. `sparkles serve --mcp` serves it over Streamable HTTP at `/mcp`, where every call
 runs as the HTTP request's caller (see [HTTP endpoint](#http-endpoint-mcp)).
 
 ```
-sparkles mcp (--loc [NAME=]PATH)... | (--data FILE... [--name NAME])
+sparkles ai mcp (--store [NAME=]PATH)... | (--data FILE... [--name NAME])
              [--allow-update] [--allow-service] [--model-config FILE]
              [--model-secret NAME=SOURCE]... [--timeout SECS] [--query-memory-mb N]
              [--max-rows N] [--result-max-rows N] [--max-bytes N] [--max-concurrent N]
@@ -16421,15 +16422,15 @@ sparkles mcp (--loc [NAME=]PATH)... | (--data FILE... [--name NAME])
              [--dataset NAME]... [--scratch-branch-ttl DUR]
              [--no-stored-queries] [--schema-max-entries N] [--text]
              [--schema-statistics-above QUADS|off] [--task-after-ms MS] [--no-scratch-expiry]
-sparkles mcp --url URL [--token TOKEN] [--insecure-http]
+sparkles ai mcp --url URL [--token TOKEN] [--insecure-http]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--loc [NAME=]PATH` | | A database directory (repeatable). The name defaults to the directory's name. |
+| `--store [NAME=]PATH` | | A database directory (repeatable). The name defaults to the directory's name. |
 | `--data FILE…`, `--name` | `data` | RDF files loaded into one in-memory dataset. |
-| `--text` | off | Indexes the `--data` dataset for `search_text`. A `--loc` database keeps the index it has (see `sparkles index text`). |
-| `--model-config FILE` | | Model providers and role lists as JSON, as for `sparkles serve`. Applies with `--loc` databases whose assistant is enabled (`assistant.json` with `enabled: true`); `--data` creates an in-memory dataset with the assistant disabled, and `--url` refuses this flag. |
+| `--text` | off | Indexes the `--data` dataset for `search_text`. A `--store` database keeps the index it has (see `sparkles index text`). |
+| `--model-config FILE` | | Model providers and roles JSON, as for `sparkles serve`. Applies to `--store` databases with `assistant.json` enabled; `--input` disables the assistant and `--url` refuses this flag. |
 | `--model-secret NAME=SOURCE` | | Secret source (`NAME=env:VAR` or `NAME=file:PATH`, repeatable) for API keys referenced by `--model-config`. Refused with `--url`. |
 | `--timeout SECS` | `60` | Largest `timeoutSeconds` a call may ask for. Calls default to 30. |
 | `--query-memory-mb N` | host-scaled (capped at `2048`) | Memory budget of every call's queries. `0` means unlimited. |
@@ -16449,7 +16450,7 @@ sparkles mcp --url URL [--token TOKEN] [--insecure-http]
 | `--no-stored-queries` | off | Does not offer the datasets' stored queries as tools. |
 | `--schema-statistics-above QUADS` | `10000000` | Above this many quads, the tools' schema reports come from the index statistics instead of a scan (see [Schema reports from statistics](#schema-reports-from-statistics)). `off` always scans. `serve` and `ask` take the same flag. |
 | `--task-after-ms MS` | `2000` | How long a call of a client that supports the tasks extension runs before it becomes a task (see [Tasks](#tasks)). |
-| `--url URL` | | Bridges stdio to the `/$/mcp` endpoint of a running server instead of opening databases (see [Bridge to a server](#bridge-to-a-server)). |
+| `--url URL` | | Bridges stdio to the `/mcp` endpoint of a running server instead of opening databases (see [Bridge to a server](#bridge-to-a-server)). |
 | `--token TOKEN` | | With `--url`: the API token to send, instead of `SPARKLES_TOKEN` or the saved login. |
 | `--insecure-http` | off | With `--url`: allows plain `http` to a host other than localhost. |
 
@@ -16518,7 +16519,7 @@ predicate `"object": "any"` with no datatypes or languages, because measuring ev
 predicate of a large store would cost the scan the report avoids. Name the predicates in
 the profile definition to get their kinds.
 
-`/{ds}/schema`, `sparkles schema` and the VoID export always scan, because they are asked
+`/{ds}/schema`, `sparkles graph schema` and the VoID export always scan, because they are asked
 for the report itself.
 
 **Protocol.** The server supports revision `2026-07-28` and the legacy `initialize`
@@ -16547,7 +16548,7 @@ assert_facts and dryRun first."
 
 ### Tool profiles
 
-`--profile` and `--tools` on `sparkles mcp`, and `--mcp-profile` and `--mcp-tools` on
+`--profile` and `--tools` on `sparkles ai mcp`, and `--mcp-profile` and `--mcp-tools` on
 `serve`, narrow the tools the server offers. Without them every tool is offered. The
 profiles are defined in one table of the server.
 
@@ -16572,7 +16573,7 @@ tool stops the command with an error that lists the valid names. A profile never
 access, because the write switches, the read-only server, `--disable-tool`, the caller's
 grants and each tool's own conditions still apply. Stored-query tools are not part of a
 profile and follow `--no-stored-queries`. The HTTP routes of the memory tools, such as
-`POST /{ds}/check`, ignore the selection.
+`POST /api/v1/datasets/{ds}/sparql/check`, ignore the selection.
 
 The `initialize` and `server/discover` results report the active set under
 `capabilities.experimental["io.sparkles/toolSet"]` as `{profiles, tools}`. `profiles` is
@@ -16623,7 +16624,7 @@ configured model providers. The common arguments are:
 | `diff_schema` | `from` (a commit, or `time:…` / `snapshot:…`), `to` (the head), `graph`, `reasoning`, `limit` (50, at most 500 entries per list), `timeoutSeconds` | `{dataset, from, to, graph, reasoning, counts, report: [Change], classes: {added: [iri], removed: [iri], changed: [{iri, changes: [Change]}]}, predicates: {…}, truncated, prefixes}`: the [schema diff](#schema-diffs) between two readable states. `404` for a commit beyond the head and `410` for one whose history is gone. |
 | `draft_shapes` | `graph`, `language` (`shacl`\|`shex`), `shapesFormat` (`turtle`\|`shaclc`, for SHACL), `support` (1), `classes` (IRIs), `minInstances` (1), `maxIn` (10), `maxCount` (1), `maxInverse` (10), `closed` (false), `timeoutSeconds` (30). `reasoning` defaults to false here. | `{dataset, commit, graph, support, language, totals, shapes: [{class, shape, instances, properties, constraints, excluding: [{path, component, excluded}]}], shapesFormat?, shacl? \| shex?, shapeMap?}`: the [drafted shapes](#drafted-shapes) of the caller's visible graphs, as SHACL in Turtle or SHACLC, or as ShExC with its shape map. `excluding` lists the constraints that reject existing instances. Nothing is installed. |
 | `sparql_query` | `query` (required), `format` (`table`\|`json`), `maxRows` (100), `maxBytes` (65536), `maxTermChars` (500), `offset`, `cursor`, `exactTotal` (false), `timeoutSeconds` (30), `reasoningProfile`, `maxDerived` | One text block: a table or a JSON document (below). No `structuredContent`. `reasoning` also takes the [query-time reasoning](#query-time-reasoning) modes, as the next paragraph explains. |
-| `explain_query` | `query` (required), `includeAlgebra`, `profile`, `notes`, `timeoutSeconds`, `useServerModel`, `reasoningProfile`, `maxDerived` | `{dataset, commit, queryType, estimatedRows, plan, planTruncated?, algebra?, warnings: [{code, message}]}`. `plan` has one line per operator, `<operator> <description> est=<rows> [<columns>]`, indented by depth. With `profile: "run"`, the query runs read-only under `timeoutSeconds` (30 by default), its rows are counted in `rows` without being returned, and a run that a budget stopped is explained from its partial plan with the budget in `error`. With `notes: true`, each line starts with the node id and adds `act=` and `ms=` after a run, and the result adds `nodes`, `notes` and `asks` as `POST /{ds}/sparql/explain` defines them, with `source: "template"`. The tool never calls the server's model providers unless `useServerModel` is `true`, which needs the `serverModels` permission and fails with `server-model-not-allowed` otherwise. In a dataset that has not enabled the assistant with `explain`, no provider is called and the template comes back with a `fallback` whose code is `no-assistant`. The model's prose replaces `asks` and the notes' text with `source: "model"`, and its tokens are charged to the caller. The warnings are `unknown-term` (a constant IRI or literal of a triple pattern that the dataset does not contain), `no-limit` (no top-level LIMIT, and over 10,000 rows estimated), `large-estimate` (an intermediate result over 50M rows) and `service-disabled`. For a caller whose graph grants or triple protections hide data, `unknown-term` looks terms up in the caller's view, so a term that occurs only in hidden data is reported as an absent one is. Such a caller sees no estimates, so `estimatedRows` is `null`, the plan shows `est=?`, there is no `large-estimate`, and `no-limit` applies to every query without a LIMIT. |
+| `explain_query` | `query` (required), `includeAlgebra`, `profile`, `notes`, `timeoutSeconds`, `useServerModel`, `reasoningProfile`, `maxDerived` | Returns plan, estimates, warnings, and optional `profile: "run"` counts or `notes` (matching `POST /api/v1/datasets/{ds}/ai/query-explanations`). Model prose needs `useServerModel: true` and `serverModels`; restricted callers see no estimates. |
 | `describe_resource` | `iri` (required), `direction` (`both`\|`outgoing`\|`incoming`), `maxTriples` (50 per direction, ≤ 500), `lang` (`en`), `mode` (`cbd`\|`scbd`\|`outgoing`) | `{dataset, commit, iri, exists, label?, types, outgoing?, incoming?, description?, prefixes}`. Each side is `{total, predicates: [{p, count}], predicatesTotal, triples: [{p, o, oLabel?}` or `{s, sLabel?, p}], truncated}`. Triples are sampled round-robin by predicate, so a hub's largest predicate does not hide the others. With `mode`, `description` is `{mode, triples: ["s p o"], truncated}`: the resource's [DESCRIBE](#describe) in that mode, at most `maxTriples` triples. |
 | `impact_analysis` | `source`, optional `predicates` and `limit` | The result combines breadth-first reachability with supporting shortest paths in the default graph. |
 | `recommend` | `source`, `vectorPredicate`, optional `predicates` and `limit` | Each recommendation pairs a cosine similarity hit with a path search in either direction. |
@@ -16631,7 +16632,7 @@ configured model providers. The common arguments are:
 | `find_paths` | `source` and `target` (IRIs; at least one), `predicates` (≤ 20 IRIs; default all), `algorithm` (`shortest`\|`allShortest`\|`kShortest`\|`all`), `direction` (`forward`\|`backward`\|`both`), `minLength`, `maxLength`, `k`, `limit` (10, ≤ 100), `maxVisited`, `excludePredicates` (≤ 20 IRIs, not with `predicates`), `maxDegree`, `weight` (an IRI), `defaultWeight`, `graph` (`default` or a named graph IRI), `timeoutSeconds` (30) | `{dataset, commit, algorithm, paths: [{source, target, length, cost, edges: ["s p o"]}], limited, edgesTruncated, prefixes}`: a [path search](#path-search) as `SERVICE path:search` runs it. With one end, the paths to or from every node it connects to, at most `limit`. At most 2000 edges are returned in all. A malformed search is `syntax`, with the `path:search` message. |
 | `graph_algorithm` | `algorithm` (required), `projection` (a stored projection) or `predicates` (≤ 20), `direction`, `nodeClasses` and `weight`, `params` (the algorithm's parameters by name), `limit` (20, ≤ 100), `timeoutSeconds` (30) | `{dataset, commit, algorithm, columns, rows: [[…]], limited, summary, prefixes}`: a [graph algorithm](#graph-algorithms) as `SERVICE algo:<name>` runs it, with the best `limit` rows by the algorithm's main measure and the statistics of the run. Numbers are numbers and other terms are compact strings. The tool never writes results back. |
 | `list_commits` | `limit` (10, ≤ 100), `before` | `{dataset, head, firstRetained, complete, commits: [{seq, timestamp, kind, inserted, deleted, quads}], next: {before} \| null, readable: [{from, to}], snapshots: [{name, commit}]}`. `readable` lists the commits whose state `at` and `atCommit` can read, and `snapshots` the 20 newest named snapshots. |
-| `list_changes` | `subjects`, `predicates`, `objects` and `graphs` (each ≤ 20; objects may be literals in N-Triples syntax, graphs `default` or IRIs), `from` and `to` (a commit or a selector string), `op` (`add`\|`remove`), `order` (`asc`\|`desc`), `limit` (100, ≤ `--mcp-max-rows`), `timeoutSeconds` (30) | `{dataset, head, from, to, changes: [{commit, timestamp, kind, author?, message?, op, quad}], truncated, unrecorded: [{from, to, reason}], prefixes}`: the [history query](#history-queries) of `GET /{ds}/history`, with each quad as one line of terms. It needs the grant of the `diff` endpoint and leaves out the graphs and triples the caller may not read. |
+| `list_changes` | `subjects`, `predicates`, `objects`, `graphs` (each ≤ 20), `from`, `to`, `op` (`add`\|`remove`), `order` (`asc`\|`desc`), `limit` (100), `timeoutSeconds` (30) | History query matching `GET /api/v1/datasets/{ds}/changes` with quad lines, `truncated`, `unrecorded`, and `prefixes`. Needs the `diff` grant and filters unreadable graphs and triples. |
 | `search_text` | `query` (required, ≤ 1000 characters: terms, `"phrases"`, AND/OR, `+required`, `-excluded`), `predicates` (≤ 20 IRIs), `lang`, `limit` (20, ≤ 200), `withTypes` (true) | `{dataset, commit, hits: [{s, score, text, p, label?, types?}], limited, prefixes}`: BM25-ranked matches of `text:query`. `text` is the matched literal, escaped and at most 300 characters long, and `types` has at most 3 entries. Only in builds with the `text` feature. A dataset without an index (`textSearch: false`) gives `text-disabled`. |
 | `search_semantic` | `query` (required, ≤ 1000 characters), `predicate` (an embedding predicate whose index embeds query text, by default that of the first such index by name), `limit` (10, ≤ 100), `withLabels` (true) | `{dataset, commit, predicate, ranking, hits: [{iri, score, textRank?, vectorRank?, label?}], prefixes}`. The query text is embedded with the index's provider, a local model or a remote endpoint, and its nearest entities by cosine are fused with the BM25 ranking of the query's words by reciprocal rank (k = 60), as `spk:hybridSearch` fuses them, so `ranking` is `hybrid`. Both rankings read every graph of the caller's view, 50 deep. Without a full-text index the ranking is `vector`. The index is chosen through the caller's view, so an index whose vectors the caller cannot read counts as absent. `no-embedder` when no index embeds query text, and `embedding-failed` when the provider fails. The tool is open-world (`openWorldHint: true`) because the query text goes to the index's provider, which may be remote. |
 | `similar_entities` | `predicate` (required), exactly one of `entity` (an IRI with one stored vector under `predicate`) and `vector` (1–16384 numbers), `k` (10, ≤ 100), `metric` (`cosine`\|`dot`\|`euclidean`), `excludeSelf` (true), `withLabels` (true) | `{dataset, commit, metric, higherIsBetter, hits: [{iri, score, label?}], prefixes}`: an exact `spk:vectorSearch` over the stored `spk:vector` literals. The tool never computes embeddings. `no-vectors` when the predicate has none, the dimensions differ, or the entity has no vector. |
@@ -16648,16 +16649,16 @@ configured model providers. The common arguments are:
 | `entailment_diff` | `dataset`, `from` (required), `to` (`head`), `profile`, `rules`, `inputs`, `sampleLimit` (100, 1–100 per direction), `timeoutSeconds` (30, capped by server policy) | Complete entailment counts, bounded samples and new findings between two retained states. The tool is read-only and requires the reasoning feature. |
 | `share_query` | `query` (required, ≤ 65536 characters), `question` (≤ 2000 characters), `explanation` (≤ 400 characters), `assumptions` (≤ 5), `branch`, `atCommit` | `{url, dataset, commit, ok, issues, prefixes}`. The link opens the query in a new tab of the UI's query page with the question header. The query is checked and never run. Listed only when the server knows the UI's address, which is the request's own host over HTTP and `--ui-url` over stdio. A payload over 32 KiB is refused with `too-large`, and an update with `not-a-query`. |
 | `validate_shacl` | `shapes` (required: a shapes graph in Turtle, ≤ 1 MiB), `shapesFormat` (`turtle` or `shaclc`), `graph` (`default`\|`union`\|IRI), `maxResults` (20, ≤ `--mcp-max-rows`), `timeoutSeconds` (30) | `{dataset, commit, reasoning, conforms, total, bySeverity: {violation, warning, info}, results: [{focus, path?, value?, shape, constraint, severity, message?}], truncated, prefixes}`: the validation of [`/{ds}/shacl`](#shacl-validation). The most severe results come first, then results are ordered by shape and focus node. `severity` is `Violation`, `Warning` or `Info`. SHACL 1.2 `Debug` and `Trace` count as info. A complex `path` is a SPARQL property path. Only in builds with the `shacl` feature. |
-| `validate_shex` | `schema` (required: ShExC, or ShExJ when it starts with `{`; ≤ 1 MiB), `shapeMap` (required: a compact shape map, ≤ 65536 characters), `graph`, `onlyNonconformant` (true), `maxResults` (20, ≤ `--mcp-max-rows`), `timeoutSeconds` (30) | `{dataset, commit, reasoning, conforms, counts: {conformant, nonconformant}, results: [{node, shape, status, reason?, failures?}], truncated, warnings, prefixes}`: the validation of [`/{ds}/shex`](#shex-validation), with results in shape-map order. `shape` is `START` for a START association. `failures` are the report's `appinfo.failures`, with `value` as a term and `predicate` as an IRI. Prefixed names in the map use the schema's prefixes, then the dataset's. `IMPORT` is refused with `bad-argument`, so put the imported shapes into the schema. EXTERNAL shapes have no definition (`invalid-schema`). `SPARQL """…"""` node selectors run on the data graph under the call's row and memory budgets, without SERVICE, and with only their own prefixes. A failing selector query is `invalid-schema`. Only in builds with the `shex` feature. |
-| `format` | `text` (required, ≤ 1 MiB), `language` (`sparql`\|`turtle`\|`trig`\|`ntriples`\|`nquads`\|`jsonld`\|`shaclc`; detected when left out), `options` (the camelCase style options of [`POST /$/format`](#formatting)), `timeoutSeconds` (30). It takes no `dataset`. | `{language, changed, text, warnings: [{code, message, line, column}]}`: the text formatted by the engine of `sparkles fmt`. A syntax error is `syntax`, with the line and column in the message. RDF/XML is `unsupported-language`. A result larger than `--mcp-max-bytes` is `too-large`. Only in builds with the `fmt` feature. |
-| `lint` | `text` (required, ≤ 1 MiB), `language` (as for `format`; detected when left out), `options` (rule levels with camelCase rule names, such as `{"unusedPrefix": "off", "singleUseVariable": "error"}`, each `error`, `warning`, `info`, `hint` or `off`), `fix` (false), `timeoutSeconds` (30). It takes no `dataset`. | `{language, diagnostics: [{rule, severity, message, line, column, endLine, endColumn, from, to, fix?}], total, counts: {error, warning, info, hint}, truncated?, fixed?, applied?}`: the findings of `sparkles lint` and `POST /$/lint`, in the same shape. A syntax error is a finding, not an error. With `fix` true the safe fixes are applied, `fixed` is the new text, `applied` the number of fixes, and the findings are those of the fixed text. The result is measured as its structured content serializes, escapes included. A result over `--mcp-max-bytes` lists as many findings as fit and sets `truncated`, and a result whose `fixed` text alone does not fit is `too-large`. RDF/XML is `unsupported-language`. Only in builds with the `fmt` feature. |
+| `validate_shex` | `schema` (ShExC/ShExJ, ≤ 1 MiB), `shapeMap` (≤ 65,536 chars), `graph`, `onlyNonconformant` (true), `maxResults` (20), `timeoutSeconds` (30) | Validates like [`/api/v1/datasets/{ds}/validation/shex`](#shex-validation) and returns `{conforms, counts, results, truncated, warnings, prefixes}`. Refuses `IMPORT` and `EXTERNAL`; `SPARQL` selectors run without `SERVICE`. Needs `shex` feature. |
+| `format` | `text` (required, ≤ 1 MiB), `language` (auto-detected), `options` (camelCase [`POST /api/v1/tools/format`](#formatting) style), `timeoutSeconds` (30); no `dataset` | Returns `{language, changed, text, warnings}` from `sparkles tools fmt` (`syntax`, `unsupported-language`, or `too-large` past `--mcp-max-bytes`). Needs `fmt` feature. |
+| `lint` | `text` (required, ≤ 1 MiB), `language` (auto-detected), `options` (camelCase rule severities), `fix` (false), `timeoutSeconds` (30); no `dataset` | Returns `{language, diagnostics, total, counts, truncated?, fixed?, applied?}` matching `POST /api/v1/tools/lint`, applying safe fixes when `fix` is true and truncating to `--mcp-max-bytes`. Needs `fmt` feature. |
 | `graphql_query` | `query` (a GraphQL document, ≤ 65536 characters; leave it out for the API schema), `variables`, `operationName`, `maxBytes` (65536), `timeoutSeconds` (30) | One text block: the [GraphQL](#graphql) response as JSON with the dataset and commit added, `{dataset, commit, data?, errors?, extensions?}`, or the API schema (SDL) without `query`. Mutations are refused. Listed only while a dataset the caller may query through GraphQL has a schema installed. Only in builds with the `graphql` feature. |
 | `ontology_axioms` | `graph` (`default` or graph IRIs), `imports` (true), `mode` (`lenient`\|`strict`), `inferences` (false; listing only), `type` (comma-separated axiom types), `about` (IRI or prefixed name), `assertions` (false), `limit` (100, ≤ 1000), `offset` (0), `add` and `remove` (≤ 500 axioms in functional-style syntax or JSON), `target`, `declare` (true), `message`, `source: {iri, title?}`, `agent: {name, model?}`, `provenance` (true), `dryRun`, `changes` (0–100), `ifHead`, `timeoutSeconds` (30) | Without `add` and `remove`, `{dataset, commit, graphs, axioms: [{type, ofn, graph?}], total, offset, next, inferences?, prefixes}` bounded by `--mcp-max-bytes`, with `inferences` reporting materialized freshness when `inferences` is true. With `add` or `remove` (when `--allow-update` and write grants apply), edits in one commit with PROV-O annotations on added axioms unless `provenance` is false, and refuses `inferences`. Only in builds with the `ontology` feature. |
 | `ontology_entities` | `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `inferences` (false), `kind` (comma-separated entity kinds), `limit` (100, ≤ 1000), `offset` (0), `timeoutSeconds` (30) | `{dataset, commit, mode, graphs, imports, warnings, inferences?, entities: [{kind, iri}], total, offset, next, prefixes}` in IRI order, bounded by `--mcp-max-bytes`. Only in builds with the `ontology` feature. |
-| `ontology_entity` | `iri` (required; IRI or prefixed name), `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `inferences` (false), `kind` (one entity kind), `assertions` (false), `limit` (100, ≤ 1000), `timeoutSeconds` (30) | `{dataset, commit, mode, graphs, imports, warnings, inferences?, iri, kinds, labels, annotations, class?, objectProperty?, dataProperty?, annotationProperty?, datatype?, namedIndividual?, assertions, truncated, prefixes}`, matching `GET /$/ontology/{ds}/entity`, bounded by `--mcp-max-bytes`. Only in builds with the `ontology` feature. |
-| `ontology_classify` | `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `assertions` (true), `elOnly` (false), `about`, `nodes` (false), `limit` (100, ≤ 1000), `offset` (0), `threads` (0), `partial` (false), `strict` (false), `expansion` (`cautious`\|`eager`), `projection` (`frame`), `lang`, `timeoutSeconds` (30); with updates enabled also `target`, `message`, `dryRun`, `changes` (0–100), `ifHead` | Classifies the ontology by OWL 2 EL, Horn or disjunctive rules and returns the classification JSON of `POST /$/ontology/{ds}/classify`, resolving imports through the dataset import map and vocabulary resources. With `target`, it previews or commits the inferred taxonomy to that named graph under write grants and `ifHead`, exposing the new head sequence in `written.commit`. When a committed response exceeds `--mcp-max-bytes` or hits post-commit admission or deadline limits, it falls back to a compact `truncated: true` receipt so a completed commit never returns a budget or timeout error. Without `--allow-update`, the tool is read-only and omits the write arguments. Only in builds with the `ontology` feature. |
-| `ontology_dl_query` | `expression` (required: Manchester string, functional-style string with `syntax: "functional"`, or JSON object), `syntax` (`manchester`\|`functional`), `reasoning` (`auto`\|`el`\|`rl`), `elOnly` (false), `answers`, `limit` (100, ≤ 1000), `threads` (0), `maxDerived`, `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `timeoutSeconds` (30) | Evaluates the class expression and returns `{dataset, commit, expression, reasoning, satisfiable, consistent, incremental, equivalents?, superclasses?, directSuperclasses?, subclasses?, directSubclasses?, instances?, counts, elapsedMs}` as `POST /$/ontology/{ds}/dl-query` does, respecting `--mcp-max-bytes`. Parse failures return `invalid-manchester` with UTF-16 span and candidates (truncated to fit `--mcp-max-bytes` with `candidatesTruncated`). Read-only; only in builds with the `ontology` feature. |
-| `ontology_parse` | `text` (required: Manchester syntax), `as` (`classExpression`\|`dataRange`\|`individual`\|`literal`\|`axiom`), `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `timeoutSeconds` (30) | Parses Manchester text against the ontology's vocabulary, prefixes and labels and returns `{dataset, commit, as, value, ofn, manchester}` as `POST /$/ontology/{ds}/parse` does, or `invalid-manchester` with `reason`, `start`, `end` and bounded `candidates` within `--mcp-max-bytes`. Read-only; only in builds with the `ontology` feature. |
+| `ontology_entity` | `iri` (required; IRI or prefixed name), `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `inferences` (false), `kind` (one entity kind), `assertions` (false), `limit` (100, ≤ 1000), `timeoutSeconds` (30) | `{dataset, commit, mode, graphs, imports, warnings, inferences?, iri, kinds, labels, annotations, class?, objectProperty?, dataProperty?, annotationProperty?, datatype?, namedIndividual?, assertions, truncated, prefixes}`, matching `GET /api/v1/datasets/{ds}/ontology/entity`, bounded by `--mcp-max-bytes`. Only in builds with the `ontology` feature. |
+| `ontology_classify` | `graph`, `imports`, `mode`, `assertions`, `elOnly`, `about`, `nodes`, `limit`, `offset`, `threads`, `partial`, `strict`, `expansion`, `projection`, `lang`, `timeoutSeconds`; write options with `--allow-update` | Classifies the ontology matching `POST /api/v1/datasets/{ds}/ontology/classify`. With `target` and `--allow-update`, previews or writes the taxonomy (returning a compact `truncated: true` receipt if oversized). Needs `ontology` feature. |
+| `ontology_dl_query` | `expression` (Manchester, functional, or JSON), `syntax`, `reasoning`, `elOnly`, `answers`, `limit`, `threads`, `maxDerived`, `graph`, `imports`, `mode`, `timeoutSeconds` | Evaluates the class expression matching `POST /api/v1/datasets/{ds}/ontology/dl-query` within `--mcp-max-bytes` (returns `invalid-manchester` with span and candidates on parse failure). Read-only; needs `ontology` feature. |
+| `ontology_parse` | `text` (required: Manchester syntax), `as` (`classExpression`\|`dataRange`\|`individual`\|`literal`\|`axiom`), `graph`, `imports`, `mode`, `timeoutSeconds` | Parses Manchester text matching `POST /api/v1/datasets/{ds}/ontology/parse`, returning `{as, value, ofn, manchester}` or `invalid-manchester` with bounded candidates within `--mcp-max-bytes`. Read-only; needs `ontology` feature. |
 | `sparql_update` | `update` or `patch` (one of them, ≤ 1 Mi characters), `message` (the commit message), `ifHead` (a commit), `dryRun` (preview instead of committing), `changes` (0–100, with `dryRun`), `timeoutSeconds` (30) | `{dataset, committed, commit, inserted, deleted, patch?, message?, validation?, elapsedMs}`: the receipt of the write. A patch adds `patch: {rows, aborted, prevChecked, prefixesSet, prefixesRemoved}`. A dry run adds `dryRun`, `wouldCommit`, `outcome`, `head`, `graphs`, `changes?`, `storage` and `error?` (below). Listed only when the server allows updates and the caller may write to a dataset (below). |
 | `assert_facts` | `graph` or `source: {iri, title?}` (one is required), `entities` (≤ 200 of `{key, label, types, altLabels?, distinctFrom?}`), `facts` (≤ 500 of `{s, p, o, mode?, confidence?, quote?, span?, derivedFrom?}`), `retract` (≤ 500 reifier IRIs or `{s, p, o, graph}`), `replaceScope` (`graph`\|`writable`), `message`, `idempotencyKey` (≤ 128 characters), `agent: {name, model?}`, `iriBase`, `allowUnknownIris` (false), `dryRun`, `changes` (0–100, with `dryRun`), `ifHead`, `retractStale` (a rendition IRI), `timeoutSeconds` (30) | `{dataset, branch?, graph, committed, commit?, head, alreadyApplied?, activity, minted, inserted, deleted, superseded, retracted, conflicts, warnings, validation?, dryRun?, notice?, elapsedMs, prefixes}`: facts written with their provenance as one commit, described [below](#memory-writes). `span`, `derivedFrom` and `retractStale` are described in [Ingest profiles](#ingest-profiles). Listed like `sparql_update`. |
 | `register_source` | `text` (required, ≤ 2 MiB), `iri`, `graph`, `title`, `format` (`text/plain`), `profile`, `message`, `dryRun`, `timeoutSeconds` (30) | `{dataset, branch?, graph, source, rendition, digest, length, alreadyRegistered, committed, commit?, head?, textKept?, profile?, previousRendition?, staleFacts?, chunks: [{iri, index, start, end, text?}], elapsedMs?, prefixes}`: the document's text as a source with chunks, described in [Ingest profiles](#ingest-profiles). Listed like `sparql_update`. |
@@ -16667,7 +16668,7 @@ configured model providers. The common arguments are:
 | `ingest_profile` | `name` (`default`), `timeoutSeconds` (30) | `{dataset, name, stored?, classes, predicates: [{iri, label?, object, datatypes?, languages?, ranges?}], shapes?, labelPredicate, language?, vocabulary?, keepText?, schema, prefixes}`: the vocabulary to extract in, with a JSON Schema for an extraction whose class and predicate members are enumerations. |
 | `list_branches` | none | `{dataset, branches: [{name, head, created, lastChange, upstream, from?, ahead, behind, protected, scratch, creator?, keep?, expires?, expiresSoon?, note?}]}`: the branches the caller may see, `main` first. `scratch` marks a branch made by `create_branch`, with its `creator`, `keep` for a kept branch and, when the server expires idle scratch branches, the time it will expire. `expiresSoon` marks an expiry within the dataset's `memory.scratchBranches.notifyBefore`. |
 | `create_branch` | `name` (required), `from` (`main`), `at` (a commit or selector of `from`), `note`, `keep` (false) | `{dataset, name, head, created, scratch: true, creator, keep?, from, expires?}`: a new [scratch branch](#memory-writes). With `keep: true` it never expires. |
-| `merge_branch` | `source` (required), `target` (`main`), `dryRun` (true), `expect: {source, target, sourceId?, targetId?}`, `gateOverride: {reason, checks}`, `message`, `squash`, `changes` (0–100, with `dryRun`), `timeoutSeconds` (30) | A preview as for `sparql_update` with `mergeable`, `conflicts?`, `expect` and `merge` (the fields of [`GET /$/merge/{ds}`](#merges)), or the merge's report with `committed`. |
+| `merge_branch` | `source` (required), `target` (`main`), `dryRun` (true), `expect: {source, target, sourceId?, targetId?}`, `gateOverride: {reason, checks}`, `message`, `squash`, `changes` (0–100, with `dryRun`), `timeoutSeconds` (30) | A preview as for `sparql_update` with `mergeable`, `conflicts?`, `expect` and `merge` (the fields of [`POST /api/v1/datasets/{ds}/merge` (`dryRun: true`)](#merges)), or the merge's report with `committed`. |
 | `delete_branch` | `name` (required), `force` (false) | `{dataset, deleted}`. A branch with commits its upstream does not have needs `force`. |
 
 Every tool except `sparql_query`, `read_view`, `graphql_query` and `recall` declares an
@@ -16976,7 +16977,7 @@ The update switches enable these groups of write tools, subject to the caller's 
 The switches also control stored updates, `ontology_axioms` with `add` or `remove`
 and `ontology_classify` with a `target` graph.
 
-`sparql_update` is off by default. The operator turns it on with `sparkles mcp
+`sparql_update` is off by default. The operator turns it on with `sparkles ai mcp
 --allow-update` or `sparkles serve --mcp-allow-update`, and a `--read-only` server never
 offers it. Over HTTP it is listed only for a caller with `write` on some dataset it can
 see, and a call on a dataset the caller may only read fails with `forbidden`. Its
@@ -17093,12 +17094,12 @@ creator. It needs `write` through the `branches` endpoint on the new name and `r
 `from`. A caller whose grants on the dataset are limited to some graphs may create one
 as long as it may write some graph on it through the `update` endpoint, which the HTTP
 branch routes do not allow. `merge_branch` and `delete_branch` need what
-`POST /$/merge/{ds}` and `DELETE /$/branches/{ds}/{name}` need. A graph-limited caller
+`POST /api/v1/datasets/{ds}/merge` and `DELETE /api/v1/datasets/{ds}/branches/{name}` need. A graph-limited caller
 may merge and delete only the scratch branches it created, and its merge is refused with
 `forbidden` when the branch changes any graph it may not write on the target, whoever
 made that change. A grant that leaves out the `merge` endpoint allows no merge and no
 preview. A merge with conflicts fails with `merge-conflict` (409), because conflicts are
-resolved by a person on the merge page or with `sparkles merge`. A merge with `dryRun:
+resolved by a person on the merge page or with `sparkles branch merge`. A merge with `dryRun:
 false` needs the `expect` heads of a preview and fails with `head-moved` when either
 branch moved since. The preview also returns `expect.sourceId` and
 `expect.targetId`. A target administrator with whole-branch access can supply
@@ -17136,7 +17137,7 @@ the rights of its creator over it, and it counts toward the creator's limit. A b
 table that holds a kept branch is written as format 3 of `branches.json`, which an older
 release refuses rather than expire the branch, and the table returns to the older format
 once no listed branch is kept. A caller with `admin` on a branch clears its scratch mark
-with `PATCH /$/branches/{ds}/{name}` and the body `{"scratch": false}`. The branch then
+with `PATCH /api/v1/datasets/{ds}/branches/{name}` and the body `{"scratch": false}`. The branch then
 becomes an ordinary branch that never expires and that only grants without graph
 restrictions merge or delete. Clearing the mark of a branch that has none changes
 nothing, and the expiry never deletes a branch whose mark was cleared after it chose the
@@ -17165,7 +17166,7 @@ a person can merge them or clear their mark. Without the setting nothing warns.
 A dataset with `maxPerPrincipal` or `notifyBefore` stores `memory.json` as format 3, and
 one with `ttl` alone stays format 2.
 
-`sparkles mcp --loc` opens the databases itself and has no server task. With
+`sparkles ai mcp --store` opens the databases itself and has no server task. With
 `--allow-update` it applies the datasets' `memory.scratchBranches.ttl` once when it
 opens them, before the first call, and again every ten minutes while the session lasts.
 It has no flag for a default duration, so only a dataset's setting makes branches
@@ -17179,11 +17180,11 @@ resource belongs to the session that called `watch_query`.
 
 | URI | `mimeType` | Content |
 |---|---|---|
-| `sparkles://{ds}/live/{uuid}` | `application/json` | Each read returns a page of unread events. A failed or cancelled delivery leaves that page available for retry. |
+| `sparkles://api/v1/datasets/{ds}/live/{uuid}` | `application/json` | Each read returns a page of unread events. A failed or cancelled delivery leaves that page available for retry. |
 | `sparkles://{ds}/schema` | `application/json` | The `describe_schema` summary at the head commit, for the default graph with default reasoning. |
 | `sparkles://{ds}/prefixes` | `application/sparql-query` | The dataset's prefixes as `PREFIX` lines. |
-| `sparkles://{ds}/queries/{name}` | `application/json` | The stored query: `{dataset, name, tool, version, description, query, parameters}`. |
-| `sparkles://{ds}/memory/review` | `application/json` | The [open review items](#open-review-items) of the dataset's memory inbox, the `review` member of the maintenance answer. Listed for a dataset with memory settings to a caller with `write` on it. |
+| `sparkles://api/v1/datasets/{ds}/stored-queries/{name}/run` | `application/json` | The stored query: `{dataset, name, tool, version, description, query, parameters}`. |
+| `sparkles://api/v1/datasets/{ds}/memory/review` | `application/json` | The [open review items](#open-review-items) of the dataset's memory inbox, the `review` member of the maintenance answer. Listed for a dataset with memory settings to a caller with `write` on it. |
 | `sparkles://{ds}/branches` | `application/json` | `{dataset, creator, notifyBefore?, branches: [{name, head, created, lastChange, ahead, keep?, expires?, expiresSoon?}], expiring}`: the scratch branches the caller created, and the names of those that expire within the dataset's `notifyBefore`. Listed to a caller who gets `create_branch`, which needs `--mcp-allow-update`. |
 
 `watch_query` requires stdio or a stateful HTTP session. It returns a URI directly
@@ -17274,8 +17275,8 @@ requests carry the task id as `Mcp-Name`.
 
 ### Bridge to a server
 
-`sparkles mcp --url https://host:3030` serves stdio and forwards admitted messages to
-the server's `/$/mcp` endpoint. The server's tools, limits and permissions apply
+`sparkles ai mcp --url https://host:3030` serves stdio and forwards admitted messages to
+the server's `/mcp` endpoint. The server's tools, limits and permissions apply
 alongside the bridge limits below. The bridge signs in with `--token`, else
 `SPARKLES_TOKEN`, else the token that `sparkles auth login` saved for that server.
 An answer of `401` tells the host to run `sparkles auth login`. Plain `http` is refused
@@ -17334,13 +17335,13 @@ five-second attempt.
 { "command": "sparkles", "args": ["mcp", "--url", "https://sparql.example.org"] }
 ```
 
-### HTTP endpoint `/$/mcp`
+### HTTP endpoint `/mcp`
 
-`sparkles serve --mcp` mounts the endpoint. Without the flag, `/$/mcp` is `404`.
+`sparkles serve --mcp` mounts the endpoint. Without the flag, `/mcp` is `404`.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mcp` | off | Serves the MCP tools at `/$/mcp`. |
+| `--mcp` | off | Serves the MCP tools at `/mcp`. |
 | `--mcp-allow-update` | off | Enables the [MCP write tools](#the-write-tool). A read-only server logs a warning and ignores this option. |
 | `--mcp-scratch-branch-ttl DURATION` | off | Deletes scratch branches idle for longer than the duration, in every dataset whose `memory.scratchBranches.ttl` does not say otherwise (see [Memory writes](#memory-writes)). |
 | `--mcp-allow-service` | off | Allows `SERVICE` in MCP queries. `--no-service` still wins, and with auth the caller needs `federate`. |
@@ -17394,7 +17395,7 @@ other route by HTTP Basic, an API token, a web UI session or trusted proxy heade
 
 Clients authenticate with a bearer token in the `Authorization` header. An API token
 works on any server with auth. Create one with `sparkles auth token create` or
-`POST /$/auth/tokens`, and scope it to the datasets the agent should reach. With an
+`POST /api/v1/auth/tokens`, and scope it to the datasets the agent should reach. With an
 `[oidc]` provider the endpoint is also an OAuth protected resource, and MCP clients get
 an access token from the provider by themselves (see
 [OAuth for the MCP endpoint](#oauth-for-the-mcp-endpoint)). Browser sessions and proxy
@@ -17421,24 +17422,24 @@ and `sparkles_request_duration_seconds` metrics count them under the same label.
 
 ### OAuth for the MCP endpoint
 
-A server with `--mcp`, an auth configuration and an `[oidc]` provider makes `/$/mcp` an
+A server with `--mcp`, an auth configuration and an `[oidc]` provider makes `/mcp` an
 OAuth 2.1 protected resource under the MCP authorization specification. An MCP client
 then discovers the provider, signs the user in there and calls the endpoint with the
 provider's access token. The provider is the authorization server, and Sparkles only
 checks the tokens it issues.
 
-**Resource identifier.** The identifier is `server.public_url` followed by `/$/mcp`, for
-example `https://sparql.example.org/$/mcp`. The server builds it and the metadata URL
+The resource identifier is `server.public_url` followed by `/mcp`, for
+example `https://sparql.example.org/mcp`. The server builds it and the metadata URL
 from `server.public_url` alone, which `[oidc]` requires. It never reads `Host` or
 forwarded headers for them, so the identifier stays the same behind a reverse proxy.
 
-**Metadata.** `GET /.well-known/oauth-protected-resource/$/mcp` and
+For OAuth discovery metadata, `GET /.well-known/oauth-protected-resource/mcp` and
 `GET /.well-known/oauth-protected-resource` both answer the RFC 9728 document of the
 endpoint. Both are public.
 
 ```json
 {
-  "resource": "https://sparql.example.org/$/mcp",
+  "resource": "https://sparql.example.org/mcp",
   "authorization_servers": ["https://idp.example.org/realms/main"],
   "scopes_supported": ["sparkles:read", "sparkles:update", "sparkles:admin"],
   "bearer_methods_supported": ["header"],
@@ -17449,18 +17450,18 @@ endpoint. Both are public.
 Without `--mcp`, without auth or without an `[oidc]` provider, both paths answer `404`
 with a JSON error that says so, and the endpoint's challenges name no metadata.
 
-**Challenges.** A `401` from `/$/mcp` names the metadata in its `Bearer` challenge. With
+On authentication challenges, a `401` from `/mcp` names the metadata in its `Bearer` challenge. With
 no token it also names the scope to ask for first.
 
 ```http
 HTTP/1.1 401 Unauthorized
-WWW-Authenticate: Bearer realm="sparkles", resource_metadata="https://sparql.example.org/.well-known/oauth-protected-resource/$/mcp", scope="sparkles:read"
+WWW-Authenticate: Bearer realm="sparkles", resource_metadata="https://sparql.example.org/.well-known/oauth-protected-resource/mcp", scope="sparkles:read"
 ```
 
 An invalid or expired token gets `error="invalid_token"` with the same
 `resource_metadata`. Other routes keep their challenges without it.
 
-**Audiences.** At `/$/mcp` an access token is accepted when its `aud` is the resource
+For token audiences, at `/mcp` an access token is accepted when its `aud` is the resource
 identifier, which a client gets by sending it as RFC 8707's `resource` parameter, or one
 of the `api_audience` values. Everywhere else only the `api_audience` values are accepted,
 so a token whose only audience is the resource is `401` on every other route. The
@@ -17491,7 +17492,7 @@ principal's grants allow the message and the scopes do not, the answer is `403`.
 
 ```http
 HTTP/1.1 403 Forbidden
-WWW-Authenticate: Bearer error="insufficient_scope", scope="sparkles:update", resource_metadata="https://sparql.example.org/.well-known/oauth-protected-resource/$/mcp", error_description="sparql_update on wiki needs the sparkles:update scope"
+WWW-Authenticate: Bearer error="insufficient_scope", scope="sparkles:update", resource_metadata="https://sparql.example.org/.well-known/oauth-protected-resource/mcp", error_description="sparql_update on wiki needs the sparkles:update scope"
 ```
 
 The body is the server's JSON error. The challenge names the scope without a dataset,
@@ -17554,7 +17555,7 @@ An unknown tool is a protocol error (`-32602`, "Unknown tool: NAME").
 ## Natural-language questions
 
 These routes support asking a dataset questions in plain language. The
-model pipeline runs in the server under `POST /{ds}/ask`, in `sparkles ask` and in
+model pipeline runs in the server under `POST /api/v1/datasets/{ds}/ai/asks`, in `sparkles ai ask` and in
 agents over MCP. The other routes here check and explain queries, run memory recalls,
 keep the assistant settings and the history of asked questions, and describe the model
 providers.
@@ -17562,7 +17563,7 @@ providers.
 ### Checking and explaining queries
 
 Three routes run MCP tools over plain HTTP for the UI and for scripts. Each runs the
-tool as the caller over the caller's view, with the limits of `/$/mcp` when the server
+tool as the caller over the caller's view, with the limits of `/mcp` when the server
 runs it and the server's query limits otherwise. The body is the tool's arguments
 without `dataset`, because the path names the dataset. A tool error is answered with
 the tool's HTTP status and `{error, code, hint?}`. The routes need `read` on the
@@ -17570,12 +17571,12 @@ dataset, they are rate-limited as queries, and they read the `main` branch only,
 request for another branch gets `400` with code `invalid-branch`. They exist in builds
 with the `mcp` feature.
 
-The JSON bodies of `/{ds}/check`, `/{ds}/sparql/diagnose` and `/{ds}/ask` accept
+The JSON bodies of `/api/v1/datasets/{ds}/sparql/check`, `/api/v1/datasets/{ds}/sparql/diagnose` and `/api/v1/datasets/{ds}/ai/asks` accept
 `reasoning` as a boolean or as `materialized`, `demand` or `auto`. The latter two
 accept `reasoningProfile`. The graph groups and facets routes take these controls
 as query parameters, as do SPARQL reads of a graph lens.
 
-**`POST /{ds}/check`** runs `check_query`. With `"terms": true` the answer also lists
+**`POST /api/v1/datasets/{ds}/sparql/check`** runs `check_query`. With `"terms": true` the answer also lists
 the terms of the query for the question header of the UI.
 
 ```json
@@ -17594,7 +17595,7 @@ the terms of the query for the question header of the UI.
 }
 ```
 
-**`POST /{ds}/sparql/diagnose`** runs `why_empty` for a query that returned no rows.
+**`POST /api/v1/datasets/{ds}/sparql/diagnose`** runs `why_empty` for a query that returned no rows.
 It first asks whether the query has any solution. It then cuts the required part of
 the query into steps in the order they are written. A step is a triple pattern, a
 path, a UNION as a whole, a FILTER, a BIND or a VALUES block. Every pattern is asked
@@ -17629,11 +17630,11 @@ in the view, because the data then has no answer. It is `unknown` otherwise.
 }
 ```
 
-**`POST /{ds}/memory/link`** and **`POST /{ds}/memory/template`** run
+**`POST /api/v1/datasets/{ds}/memory/link`** and **`POST /api/v1/datasets/{ds}/memory/template`** run
 `link_entities` and `shape_template` with the dataset from the path. The JSON
 body accepts the same arguments as the tool except `dataset`. An optional
 `branch` in the body selects a branch. Both routes return structured JSON.
-**`POST /{ds}/memory/timeline`** and **`POST /{ds}/memory/episode`** run
+**`POST /api/v1/datasets/{ds}/memory/timeline`** and **`POST /api/v1/datasets/{ds}/memory/episode`** run
 `entity_timeline` and `ingest_episode` in the same way. The episode route needs `write`
 and counts as an update, and the other three need `read` and count as queries.
 
@@ -17705,7 +17706,7 @@ that are kept while they are ranked.
 
 `ingest_episode` records a message, a conversation turn or another short text with the
 facts it states. It builds one batch for the operation of
-[`POST /{ds}/claims`](#evidence-proposals) and has the same grants, holds and refusals.
+[`POST /api/v1/datasets/{ds}/claims`](#evidence-proposals) and has the same grants, holds and refusals.
 The dataset needs evidence settings with a source-record graph and a proposal graph.
 
 ```json
@@ -17745,7 +17746,7 @@ trimmed. An episode whose proposal would exceed 24 MiB as JSON fails with `413` 
 code `too-large`. Each fact repeats its author, so a long author
 IRI counts once per fact.
 
-**`POST /{ds}/recall`** runs `recall` in its JSON format, for the memory browser of the
+**`POST /api/v1/datasets/{ds}/memory/recall`** runs `recall` in its JSON format, for the memory browser of the
 UI. `format` may be left out or set to `json`. The answer is the JSON form described
 under [MCP server](#mcp-server). `POST /{ds}@{branch}/recall`, the `branch` parameter or
 `branch` in the body reads that branch with the caller's grants on it. A body that names
@@ -17766,9 +17767,9 @@ A dataset's memory settings name the graphs that hold agent memory. They are kep
 }
 ```
 
-`GET /$/memory/{ds}` needs `read` and answers the effective settings of
+`GET /api/v1/datasets/{ds}/memory` needs `read` and answers the effective settings of
 [Settings](#settings), which are `{"agentGraphs": [], "agents": {}}` when nothing sets
-them. `PUT /$/settings/{ds}/memory` needs `admin` and replaces the runtime settings. `agentGraphs` holds at most 50 graph IRIs or patterns with `*`. The
+them. `PUT /api/v1/datasets/{ds}/settings/memory` needs `admin` and replaces the runtime settings. `agentGraphs` holds at most 50 graph IRIs or patterns with `*`. The
 consolidated graph must not match `agentGraphs`, and `conversationFacts` is `immediate`
 or `review`. Anything else is a `400`.
 
@@ -17801,7 +17802,7 @@ no status.
 
 ### Importing agent memory
 
-`sparkles memory import` reads [memory and instruction files](specs/C18-natural-language-questions-and-ingest/SPEC.md#810-importing-memory-from-coding-agent-harnesses)
+`sparkles ai memory import` reads [memory and instruction files](specs/C18-natural-language-questions-and-ingest/SPEC.md#810-importing-memory-from-coding-agent-harnesses)
 from coding agents and writes each file to a separate named graph. The
 [agent memory guide](USAGE.md#agent-memory) lists the commands. The memory settings name the
 prefix of every import graph in `imports`:
@@ -17822,9 +17823,9 @@ prefix of every import graph in `imports`:
 facts are unreviewed until a person promotes them. `transcripts` is off by default.
 It lets the people who opt in import their session transcripts. `extract` is
 `agent` (the default), `server` or `none`, and says who extracts facts from the prose
-of imported files. With `server`, each `sparkles memory sync` starts a server extraction
+of imported files. With `server`, each `sparkles ai memory sync` starts a server extraction
 of every new, edited or renamed file that needs one, with `source` and `mode: "memory"`
-on [`POST /$/ingest/{ds}`](#ingestion), and reports the tasks under `extractions`. A file's graph is
+on [`POST /api/v1/datasets/{ds}/ai/ingestions`](#ingestion), and reports the tasks under `extractions`. A file's graph is
 `<base><principal>/<harness>/<project>/memory/<name>`, `…/index` for Claude Code's
 `MEMORY.md`, `…/instructions/<path>`, or `…/sessions/<id>` for a transcript. The
 project is the git remote as `github.com.acme.shop`, or `user` for user-scope files.
@@ -17859,17 +17860,17 @@ keys are sorted recursively. A retry skips citations already copied to that rend
 until a fact cites a span of it through an activity that is neither a re-anchoring nor
 the import's own, whose agent is named `sparkles-import/<harness>`. With
 `needsExtraction=true` only those sources are listed, which is how the extraction skill
-of `sparkles memory setup` finds its work. The filter applies before `limit`, so a source
+of `sparkles ai memory setup` finds its work. The filter applies before `limit`, so a source
 is found however many extracted sources precede it, and `truncated` says that more match.
 
-**`POST /{ds}/facts`** runs `assert_facts` as the caller, with the same checks and
+**`POST /api/v1/datasets/{ds}/memory/facts`** runs `assert_facts` as the caller, with the same checks and
 results as the MCP tool. The body is the tool's arguments without `dataset`, and may
 name a `branch`. It needs `write` on the graphs it writes and counts against the
 `update` endpoint and rate-limit class. It grants nothing that a SPARQL update would
 not. `--mcp-allow-update` does not apply to it, because it governs only what a model may
 call.
 
-**`POST /{ds}/memory/brief`** needs `read` and renders what the graph knows for one
+**`POST /api/v1/datasets/{ds}/memory/brief`** needs `read` and renders what the graph knows for one
 scope, as plain text a session start hook can print:
 
 | Member | Meaning |
@@ -17955,12 +17956,12 @@ re-extraction retracts the facts of the graph that cite only earlier renditions 
 source and that the call does not assert again. Their reifiers keep the record with
 `prov:wasInvalidatedBy`.
 
-The ingest settings live in `<db>/ingest.json`. `GET /$/ingest/{ds}/profiles` needs
-`read` and answers `keepText` and the stored profiles. `PATCH /$/settings/{ds}/ingest`
-and `PUT /$/settings/{ds}/ingest` update the `ingest` settings of [Settings](#settings). With `{"keepText": false}` it needs `admin`, and
+The ingest settings live in `<db>/ingest.json`. `GET /api/v1/datasets/{ds}/ai/ingestions/profiles` needs
+`read` and answers `keepText` and the stored profiles. `PATCH /api/v1/datasets/{ds}/settings/ingest`
+and `PUT /api/v1/datasets/{ds}/settings/ingest` update the `ingest` settings of [Settings](#settings). With `{"keepText": false}` it needs `admin`, and
 then sources keep only their digest and
 length, `read_chunks` answers `no-text`, and a fact with a span must carry its quote
-(`quote-required`). `GET`, `PUT` and `DELETE /$/ingest/{ds}/profiles/{name}` read, store
+(`quote-required`). `GET`, `PUT` and `DELETE /api/v1/datasets/{ds}/ai/ingestions/profiles/{name}` read, store
 and remove one profile, and `PUT` and `DELETE` need `admin`:
 
 ```json
@@ -17976,7 +17977,7 @@ A profile left out lists every class and predicate of the schema report. The pro
 `default` answers `{}` until one is stored. A dataset keeps at most 50 profiles, and the
 IRIs, the language tag and the Turtle of `shapes` must parse.
 
-`PATCH /$/settings/{ds}/ingest` also takes `confirmTokens`, the estimate above which an
+`PATCH /api/v1/datasets/{ds}/settings/ingest` also takes `confirmTokens`, the estimate above which an
 ingestion waits for a confirmation (200,000 tokens by default), and `autoConfidence`, the
 confidence that `auto` mode needs of every fact (0.8 by default). Members left out keep
 their value, and `null` falls back to the value of the settings file or the default.
@@ -17989,7 +17990,7 @@ role for the facts, links their entities with `link_entities`, and writes them w
 `assert_facts`, each with the span of its quote. Every tool runs as the caller, so an
 ingestion writes nothing the caller could not write with those tools.
 
-**`GET /$/assistant/{ds}`** includes `status.ingest`, which says if server extraction
+**`GET /api/v1/datasets/{ds}/settings/assistant`** includes `status.ingest`, which says if server extraction
 is on, and `status.extract`, which lists the configured extract provider and model
 pairs before their send limits. Only pairs allowed by the installed model configuration
 appear in the list. The Web UI confirms the proposed enable patch and its document recipients. It sends
@@ -17999,16 +18000,16 @@ as `[field, currentValue, source]`, `recipients` as the proposed ordered
 `[provider, model]` pairs, and `modelRevision` from `status.modelRevision`.
 A change to the approved fields, recipients or installed model revision fails with `412`.
 
-**`POST /$/ingest/{ds}`** starts a task and answers `202` with it and a `Location`
+**`POST /api/v1/datasets/{ds}/ai/ingestions`** starts a task and answers `202` with it and a `Location`
 header. The document is the `file` part of a multipart upload, with the options as
 further fields, or JSON with `text` or a `url` that the server fetches through its
 outbound policy:
 
 ```bash
-curl -F file=@report.pdf -F mode=branch http://localhost:3030/$/ingest/org
+curl -F file=@report.pdf -F mode=branch http://localhost:3030/api/v1/datasets/org/ai/ingestions
 curl -H 'Content-Type: application/json' \
   -d '{"text": "# Stand-up\n\nAna Lima moved to the payments team.", "format": "text/markdown", "title": "Stand-up"}' \
-  http://localhost:3030/$/ingest/org
+  http://localhost:3030/api/v1/datasets/org/ai/ingestions
 ```
 
 | Option | Meaning |
@@ -18077,7 +18078,7 @@ or replacement limit, the task fails with `too-large`.
 Before any model call the task estimates the extraction's tokens from the chunks, the
 profile and the answer, and its cost from the first pair's pricing. Above the dataset's
 `confirmTokens` the task waits in `awaiting-confirmation` for
-`POST /$/ingest/{ds}/{task}/confirm`, for up to a day. A spent daily budget of the
+`POST /api/v1/datasets/{ds}/ai/ingestions/{task}/confirm`, for up to a day. A spent daily budget of the
 assistant settings fails the task with `budget-exceeded` before any call.
 
 Each chunk is one call of the `extract` role with structured output whose classes and
@@ -18092,18 +18093,18 @@ uses the first candidate and is flagged in the result, and the other verdicts de
 new entity with the candidates as `distinctFrom`. A dry run of `assert_facts` drops the
 facts it rejects before the write, and the result lists them under `failed`.
 
-**`GET /$/ingest/{ds}/{task}`** answers the task's `status` (`queued`, `converting`,
+**`GET /api/v1/datasets/{ds}/ai/ingestions/{task}`** answers the task's `status` (`queued`, `converting`,
 `registering`, `scanning`, `awaiting-confirmation`, `extracting`, `linking`, `writing`,
 `awaiting-approval`, `done`, `failed` or `cancelled`), `progress`, `estimate`, `usage`
 and `result` or `error`. `?wait=SECONDS` holds the answer until the task ends or waits
 for the caller, for at most 60 seconds. A task is visible to the principal that started
 it and to admins of the dataset, and finished tasks are kept for 7 days.
-**`GET /$/ingest/{ds}`** lists them with the server's `capabilities` (`pdf`, `ocr`).
-**`DELETE /$/ingest/{ds}/{task}`** cancels a running task, which keeps what it already
+**`GET /api/v1/datasets/{ds}/ai/ingestions`** lists them with the server's `capabilities` (`pdf`, `ocr`).
+**`DELETE /api/v1/datasets/{ds}/ai/ingestions/{task}`** cancels a running task, which keeps what it already
 wrote on its branch, or forgets one that has ended.
 
 A new `preview` task ends in `awaiting-approval` with its pending source and any proposals.
-**`POST /$/ingest/{ds}/{task}/approve`** writes the source and the facts to `main` as the
+**`POST /api/v1/datasets/{ds}/ai/ingestions/{task}/approve`** writes the source and the facts to `main` as the
 caller, and fails with `409` when `main` changed since the preview. An `auto` task
 merges its branch when no fact failed, no entity is ambiguous, the guard reported
 nothing, every fact's confidence is at least `autoConfidence` and the merge preview has
@@ -18124,17 +18125,17 @@ The review page's sources carry `pages` with each page's number and start, and
 
 [Consolidation](specs/C18-natural-language-questions-and-ingest/SPEC.md#83-consolidation)
 asserts facts shared by many agent graphs once in the consolidated graph. Retention
-deletes old session graphs. Both run in the ingestion task registry, so `GET /$/ingest/{ds}/{task}`
+deletes old session graphs. Both run in the ingestion task registry, so `GET /api/v1/datasets/{ds}/ai/ingestions/{task}`
 reports them, with `input.kind` set to `consolidation` or `retention`. They work on the
 dataset's `main` branch only.
-`sparkles memory consolidate`, `retention` and `maintenance` call these routes
+`sparkles ai memory consolidate`, `retention` and `maintenance` call these routes
 ([USAGE.md](USAGE.md#maintaining-agent-memory)).
 
 | Method | Path | Access | Meaning |
 |---|---|---|---|
-| POST | `/$/memory/{ds}/consolidate` | `read`, and `admin` for `auto` | Starts a consolidation pass and answers `202` with the task and a `Location` header. The body is `{ mode?, minSources?, dryRun?, message?, deadlineSeconds? }`, and the mode and `minSources` default to the settings. |
-| POST | `/$/memory/{ds}/retention` | `admin` | Starts a retention pass and answers `202` with the task. The body is `{ after?, graphs?, requireConsolidated?, dryRun?, deadlineSeconds? }`, and each member defaults to the settings. Without a retention setting `after` is required, or the answer is `400` with `no-retention`. |
-| GET | `/$/memory/{ds}/maintenance` | `read` | `{ dataset, consolidation, retention, review? }`. The two jobs each have the `settings`, and `lastRun`, `lastTask` and `nextRun` (a time, or `due`) once a schedule applies. `review` is described below. |
+| POST | `/api/v1/datasets/{ds}/memory/consolidate` | `read`, and `admin` for `auto` | Starts a consolidation pass and answers `202` with the task and a `Location` header. The body is `{ mode?, minSources?, dryRun?, message?, deadlineSeconds? }`, and the mode and `minSources` default to the settings. |
+| POST | `/api/v1/datasets/{ds}/memory/retention` | `admin` | Starts a retention pass (`202` task). Body `{ after?, graphs?, requireConsolidated?, dryRun?, deadlineSeconds? }` defaults from settings; without a retention setting, `after` is required (`400 no-retention`). |
+| GET | `/api/v1/datasets/{ds}/memory/maintenance` | `read` | `{ dataset, consolidation, retention, review? }`. The two jobs each have the `settings`, and `lastRun`, `lastTask` and `nextRun` (a time, or `due`) once a schedule applies. `review` is described below. |
 
 The settings live in the dataset's memory settings:
 
@@ -18236,8 +18237,8 @@ since the last one reads nothing.
 
 The same counts appear as the metrics `sparkles_memory_review_pending` and
 `sparkles_memory_review_oldest_seconds` (see [Metrics](#metrics)), in the brief of
-`POST /{ds}/memory/brief` as a `review` member and `# review:` lines, and as the MCP
-resource `sparkles://{ds}/memory/review`.
+`POST /api/v1/datasets/{ds}/memory/brief` as a `review` member and `# review:` lines, and as the MCP
+resource `sparkles://api/v1/datasets/{ds}/memory/review`.
 
 ### Review inbox
 
@@ -18245,7 +18246,7 @@ The review routes are how a person reviews what agents wrote. They need `read` o
 dataset and cover the caller's view. Each action writes through `assert_facts` or the
 guard as the caller, so the grants on the graphs and branches it touches decide.
 
-**`GET /$/memory/{ds}/inbox`** lists the unreviewed facts of the agent graphs, grouped
+**`GET /api/v1/datasets/{ds}/memory/inbox`** lists the unreviewed facts of the agent graphs, grouped
 by session graph, and the open review branches (`proposals.*`, `ingest.*` and
 `review.*`) with the facts each proposes and retracts. A fact is unreviewed when it is
 asserted only in graphs that `agentGraphs` matches. Facts without a reifier, such as
@@ -18266,26 +18267,26 @@ each `pass`, `fail`, `none` or `unchecked`:
 `passes` is true when the span, link and guard signals pass, which is what **Accept all
 that pass** selects. `limit` is 1 to 500, 200 by default.
 
-**`GET /$/memory/{ds}/review/{name}`** reviews one branch. It lists the facts the branch
+**`GET /api/v1/datasets/{ds}/memory/review/{name}`** reviews one branch. It lists the facts the branch
 asserts with reifiers that `main` does not know, the facts of `main` it retracts, the
 entities it types that `main` does not know with their possible duplicates, and the
 text of the sources the facts cite or the branch registers, up to 2 MiB. `truncated`
 says that a read limit stopped the scan of the branch, so the review may leave out
 changes.
 
-**`POST /$/memory/{ds}/promote`** takes `facts` as the inbox lists them (`s`, `p`, `o`
+**`POST /api/v1/datasets/{ds}/memory/promote`** takes `facts` as the inbox lists them (`s`, `p`, `o`
 and `graph`), an optional `target` graph (the consolidated graph by default) and an
 optional `branch`. It creates `review.{person}.{date}-{n}` unless a branch is named,
 writes the facts into the target with reifiers derived from the facts' own, and answers
 the branch for the merge page. The merge is the acceptance, and after it `recall`
-reports the facts as `reviewed`. **`POST /$/memory/{ds}/reject`** retracts `facts` on
+reports the facts as `reviewed`. **`POST /api/v1/datasets/{ds}/memory/reject`** retracts `facts` on
 `main` or on a named `branch` in one commit per graph, with the message
-`Rejected by {person}` and the optional `reason`. **`POST /$/memory/{ds}/relink`** with
+`Rejected by {person}` and the optional `reason`. **`POST /api/v1/datasets/{ds}/memory/relink`** with
 `branch`, `from` and `to` is **Use existing**: on the branch every triple and reifier
 that names `from` names `to` instead, and `from`'s own types and labels go, in one
 commit. Blank nodes around the entity keep their identity. An entity with more than
 10,000 triples or reifiers is a `422` with code `too-many-triples`, and nothing changes.
-**`POST /$/memory/{ds}/edit`** with a `fact` and a new object `o` retracts the
+**`POST /api/v1/datasets/{ds}/memory/edit`** with a `fact` and a new object `o` retracts the
 fact and asserts the new one with its reifier derived from the old.
 
 With `conversationFacts: "review"` for an agent in the memory settings, an
@@ -18367,11 +18368,11 @@ no other policy of either kind. Review and matching policies share one namespace
 names and the bound of 64. Anything else, including an unknown member, is a `400`. A `format` or
 `profile` other than 1 is a `409` with the code `unsupported-profile`.
 
-`GET /$/evidence/{ds}/settings` needs `admin` and answers the canonical settings with
+`GET /api/v1/datasets/{ds}/settings/evidence` needs `admin` and answers the canonical settings with
 `digest`, the SHA-256 digest of `evidence.json`, the `revision` of the dataset's
 managed-graph registry, the role graphs that are `managed` and those that are
 `detached`. Before the first configuration it answers the disabled defaults, a `null`
-digest and revision 0. `PUT /$/settings/{ds}/evidence` needs `admin` and records its
+digest and revision 0. `PUT /api/v1/datasets/{ds}/settings/evidence` needs `admin` and records its
 body. Enabled settings protect every graph of every role, so ordinary writes to them
 are refused with `409 profile-managed-graph`. The first configuration raises the
 dataset reader to 6, and the file holds the canonical bytes with sorted sets and keys.
@@ -18385,7 +18386,7 @@ the protection that `managed.json` records. Disabled settings
 of a dataset that was never configured are a `400` unless they equal the defaults,
 which write nothing.
 
-`POST /$/evidence/{ds}/detach` with `{"graph": IRI}` needs `admin` and stops protecting
+`POST /api/v1/datasets/{ds}/evidence/detach` with `{"graph": IRI}` needs `admin` and stops protecting
 one graph, which ordinary writes can then change. The settings keep the graph in its
 roles, and the next `PUT` protects it again. Protecting a graph does not authenticate
 what it already holds or what was written while it was detached. A graph that the
@@ -18393,7 +18394,7 @@ profile does not protect is a `404`. A detach refuses with `503 managed-unavaila
 and changes nothing when this build cannot read the recorded settings. A registry that this build cannot enforce answers
 `503 managed-unavailable` on all three routes.
 
-`POST /$/evidence/{ds}/reauthenticate` needs `admin` on the dataset and target branch, and
+`POST /api/v1/datasets/{ds}/evidence/reauthenticate` needs `admin` on the dataset and target branch, and
 requires activated configuration history (`409 configuration-history-inactive` otherwise).
 After a graph is detached and protected again under a new nonce, records of the earlier
 protection answer `422 origin-not-reproduced` and their identities refuse new proposals.
@@ -18423,7 +18424,7 @@ publication.
 With [`serve --settings`](#settings), put `evidence` under `defaults` or a named
 dataset. Lock the entire kind with `evidence`, a field such as `evidence.sourceRecords`,
 a policy such as `evidence.policies.advisories`, or a field such as
-`evidence.matchingPolicies.people.output`. `GET /$/settings/{ds}/evidence` needs
+`evidence.matchingPolicies.people.output`. `GET /api/v1/datasets/{ds}/settings/evidence` needs
 `admin` and returns the layers alongside `recorded`, which includes the canonical
 settings, digest, revision, managed and detached graphs, and the `drift` flag.
 The dataset-wide settings listing includes this kind only for dataset administrators.
@@ -18435,7 +18436,7 @@ recorded values disagree. Claims-mode ingestion and GraphRAG builds and refreshe
 with a review policy also refuse drift in their task results. A valid disabled
 declaration for a dataset that never configured evidence supplies defaults for
 future enablement and reports no drift.
-Record the effective settings with `DELETE /$/settings/{ds}/evidence` to clear runtime
+Record the effective settings with `DELETE /api/v1/datasets/{ds}/settings/evidence` to clear runtime
 overrides and apply the declared values, or use `PUT` or `PATCH` on the layered route
 to reconcile while setting permitted overrides. A `PATCH` with a named policy set to
 `null` clears its runtime override and reveals any declared policy. The complete settings endpoint also reconciles and
@@ -18459,9 +18460,9 @@ dataset keeps its holds in the process. Together a dataset's holds name at most
 
 | Method and path | Needs | Effect |
 |---|---|---|
-| `GET /$/evidence/{ds}/holds` | `admin` on the dataset | `{holds, next, heldCommits, maxCommits}`, the evidence holds by id. `?onBranch=NAME` lists the holds that name a branch, and `?after=ID&limit=N` pages them, with at most 1,000 in a page. |
-| `POST /$/evidence/{ds}/holds` | `admin` on the dataset | Acquires `{id?, commits: [{branch?, branchId?, commit}]}` and answers `201` with the hold. |
-| `DELETE /$/evidence/{ds}/holds/{id}` | `admin` on the dataset | Releases the hold, `204`, or `404` when there is none. |
+| `GET /api/v1/datasets/{ds}/evidence/holds` | `admin` on the dataset | `{holds, next, heldCommits, maxCommits}`, the evidence holds by id. `?onBranch=NAME` lists the holds that name a branch, and `?after=ID&limit=N` pages them, with at most 1,000 in a page. |
+| `POST /api/v1/datasets/{ds}/evidence/holds` | `admin` on the dataset | Acquires `{id?, commits: [{branch?, branchId?, commit}]}` and answers `201` with the hold. |
+| `DELETE /api/v1/datasets/{ds}/evidence/holds/{id}` | `admin` on the dataset | Releases the hold, `204`, or `404` when there is none. |
 
 The three routes need `admin` on every branch and graph of the dataset, because holds
 name commits of any branch and decide what history is retained. A grant without a
@@ -18498,7 +18499,7 @@ open.
 
 ### Evidence resolution
 
-`POST /{ds}/claims/resolve` verifies evidence references of the
+`POST /api/v1/datasets/{ds}/claims/resolve` verifies evidence references of the
 [evidence profile](features/agent-memory-and-graphrag.md) without writing anything. It needs
 `read` on the dataset through the query endpoint and counts as a query. See
 [references and source spans](specs/C25-evidence-and-assessments.md#3-references-and-source-spans).
@@ -18580,7 +18581,7 @@ allowance. Reads that exceed the allowance answer `incomplete-evidence`.
 
 ### Evidence proposals
 
-`POST /{ds}/claims` publishes one batch of [evidence profile](features/agent-memory-and-graphrag.md)
+`POST /api/v1/datasets/{ds}/claims` publishes one batch of [evidence profile](features/agent-memory-and-graphrag.md)
 records as one commit: source revisions, renditions and passages, evidence references,
 claim occurrences, evidence links, assessments and
 [identity proposals](#evidence-identities). Claims describe their propositions
@@ -18726,8 +18727,8 @@ commit that is publishing a reference to the hold. Publication answers
 
 ### Evidence reviews
 
-`POST /{ds}/claims/review` appends review decisions under one named review policy of
-the [evidence settings](#evidence-settings), and `POST /{ds}/claims/withdraw` withdraws
+`POST /api/v1/datasets/{ds}/claims/review` appends review decisions under one named review policy of
+the [evidence settings](#evidence-settings), and `POST /api/v1/datasets/{ds}/claims/withdraw` withdraws
 claim occurrences. A review under a matching policy decides
 [identity proposals](#evidence-identities) instead. Both need `write` on the dataset or branch through the update
 endpoint, count as updates and publish one commit of the evidence owner. Neither edits
@@ -18819,12 +18820,12 @@ results that depend on them. A replay answers the first receipt with an empty
 | `409 idempotency-conflict` | The key was used with a different payload. |
 | `422 evidence-unavailable` | A target, or evidence that an acceptance must read, is missing, unreadable or outside the policy's boundary. |
 | `422 incomplete-evidence` | The acceptances need more than 10,000 evidence records. |
-| `503 projection-unavailable` | A graph of the policy's projection was detached and protected again, so its supports no longer authenticate, or its output holds triples without a projection record. An administrator reconciles a review policy's projection through `POST /$/evidence/{ds}/projections/reconcile`. |
+| `503 projection-unavailable` | Projection graph supports failed authentication or output triples lack a projection record. Reconcile a review policy's projection via `POST /api/v1/datasets/{ds}/evidence/projections/reconcile`. |
 | `503 authority-changed` | The caller's credential or the access policy changed before the commit published. |
 
 A refusal writes nothing. `GET /$/server` lists both routes in `capabilities.claims`.
 
-`POST /$/evidence/{ds}/projections/reconcile` needs `admin` on the dataset or selected
+`POST /api/v1/datasets/{ds}/evidence/projections/reconcile` needs `admin` on the dataset or selected
 branch (`?branch=NAME`, `main` by default), update grants on the policy's supports and
 output graphs and unmasked read grants on its decisions, supports and output graphs and
 on every configured proposal graph. Its body is
@@ -18916,7 +18917,7 @@ receives `503 projection-unavailable` whenever the boundary includes an added id
 graph not yet recorded on the latest revision, so the map status never discloses
 whether a masked acceptance exists in the added graph.
 
-`POST /$/evidence/{ds}/identities/rebuild` rebuilds a matching policy's resolution map
+`POST /api/v1/datasets/{ds}/evidence/identities/rebuild` rebuilds a matching policy's resolution map
 on `main` or on a selected `?branch=NAME`. It needs unrestricted `admin` on the dataset
 or branch and refuses when the server is read-only or when declared and recorded evidence
 settings differ (`409 evidence-settings-drift`). Its body is `{"policy", "policyVersion"?,
@@ -18931,7 +18932,7 @@ where `changed` names the inserted and removed output triples and `changed.map` 
 the new revision, its predecessor, the decisions added and ended, and the entities whose
 selected representative changed. A replay with the same `idempotencyKey` and payload
 returns the first receipt with an empty `changed`. After the rebuild succeeds, reviews
-and `POST /{ds}/claims/identities` reads resume normally.
+and `POST /api/v1/datasets/{ds}/claims/identities` reads resume normally.
 
 | Status and code | Meaning |
 |---|---|
@@ -18947,7 +18948,7 @@ and `POST /{ds}/claims/identities` reads resume normally.
 | `422 incomplete-evidence` | The policy's decisions, revision chain, identifiers or output graph exceed the operation's bounds. |
 | `503 authority-changed` | The caller's credential or the access policy changed before the commit published. |
 
-`POST /{ds}/claims/identities` with `{"policy", "entities"}` reads the current map. It
+`POST /api/v1/datasets/{ds}/claims/identities` with `{"policy", "entities"}` reads the current map. It
 needs `read` on the dataset or branch through the query endpoint and read grants on the
 policy's decisions, maps and output graphs and on the identity graphs of its boundary,
 and counts as a query. The answer is `{policy, revision, number, commit, entities}`, and
@@ -18973,7 +18974,7 @@ it.
 
 ### Evidence dependents
 
-`POST /{ds}/claims/dependents` with `{"changed", "transitive"}` finds the authenticated
+`POST /api/v1/datasets/{ds}/claims/dependents` with `{"changed", "transitive"}` finds the authenticated
 assessments whose `ev:target` or `prov:used` names one of 1 to 1,000 changed record
 identities. It also finds community reports in guarded graphs when the generating
 activity recorded `prov:used` for one of those records and the caller passes the
@@ -19059,7 +19060,7 @@ dataset reader 13.
 }
 ```
 
-`GET` and `PUT /$/jobs/{ds}/settings` read and record the settings and need `admin` on
+`GET` and `PUT /api/v1/datasets/{ds}/settings/jobs` read and record the settings and need `admin` on
 the dataset. A `PUT` may carry an `expect` object beside the settings. Its `revision` is
 the `revision` of the response that the new settings were derived from, and its
 `idleAnalysis` names an analysis whose newest requested run must have ended, even when
@@ -19091,7 +19092,7 @@ hold is released. Collection removes the run,
 its attempts, publication, resolved deliveries and operation keys together. Once the
 key is released, the same submission can create a new run.
 
-`POST /$/jobs/{ds}` submits a run with `definition`, a JSON `payload`, an
+`POST /api/v1/datasets/{ds}/jobs` submits a run with `definition`, a JSON `payload`, an
 `idempotencyKey` of at most 256 bytes, an optional `checkpoint` and optional `inputs`,
 commits that a source hold pins until the run is terminal, at most 4096 of them. It needs
 `write` on the dataset through the update endpoint, and the caller's own grants must reach
@@ -19111,7 +19112,7 @@ that does not meet them is `409`, and neither is part of the request's digest. A
 definition that is not registered is `404`, or `409` when the submission carries
 `expectedRevision`.
 
-`POST /$/jobs/{ds}/claim` leases the first submitted eligible run of the caller's
+`POST /api/v1/datasets/{ds}/jobs/claim` leases the first submitted eligible run of the caller's
 permitted definitions, optionally restricted by `definitions`, and answers its payload,
 inputs, checkpoint, graphs and a bearer lease token. The token is returned once and never
 recorded, since the ledger keeps only its SHA-256 verifier. Nothing eligible is `204`. A
@@ -19125,7 +19126,7 @@ definition graph without triple protections. If the submitter loses that access,
 a claim records the failure and frees the waiting slot. A publication returns `403`
 and writes nothing.
 
-`POST /$/jobs/{ds}/{id}/renew`, `publish` and `fail` carry the token in the
+`POST /api/v1/datasets/{ds}/jobs/{id}/renew`, `publish` and `fail` carry the token in the
 `Sparkles-Job-Lease` header, which no log records, and may carry `expectedVersion`, which
 refuses another version with `412`. A token whose generation was superseded, whose lease
 expired, whose process restarted or whose run is no longer leased is `409 lease-lost`, and
@@ -19147,19 +19148,19 @@ exponential backoff and jitter and honors `retryAfterMs` within the definition's
 and horizon, or permanent, which ends the run. A `retryAfterMs` that does not fit in the
 remaining horizon ends the run too.
 
-`POST /$/jobs/{ds}/{id}/cancel` durably ends a run and fences its active attempt. Work
+`POST /api/v1/datasets/{ds}/jobs/{id}/cancel` durably ends a run and fences its active attempt. Work
 already committed stays committed, and the reason records that an external request
 already sent may still take effect. An administrator who lacks inspection rights for a
 private `analysis` run may still cancel it by UUID; the response then returns a redacted
 receipt containing only the run `id` and `state: "cancelled"` while leaving other
 required fields empty, zero or the nil UUID and omitting optional fields such as
-`analysis`, `attempt`, `checkpoint`, `publication` and `reason`. `POST /$/jobs/{ds}/{id}/retry`
+`analysis`, `attempt`, `checkpoint`, `publication` and `reason`. `POST /api/v1/datasets/{ds}/jobs/{id}/retry`
 creates a new run from a failed or cancelled one under a new key and links it to the old
-run, which stays as evidence. `GET /$/jobs/{ds}` and `GET /$/jobs/{ds}/{id}` inspect the
+run, which stays as evidence. `GET /api/v1/datasets/{ds}/jobs` and `GET /api/v1/datasets/{ds}/jobs/{id}` inspect the
 runs the caller may see, every non-private run for an administrator and the runs another
 caller submitted or works on, with `state` and `definition` filters. Only the defining
 administrator with unrestricted input access receives the `analysis` object on
-`GET /$/jobs/{ds}/{id}` or sees private `analysis` runs in `GET /$/jobs/{ds}` lists. The
+`GET /api/v1/datasets/{ds}/jobs/{id}` or sees private `analysis` runs in `GET /api/v1/datasets/{ds}/jobs` lists. The
 list returns the newest runs first and accepts a `limit` of 1 to 1000, defaulting to 100.
 Pass `nextCursor` as `cursor` with the same filters to continue below the last returned
 submission. Each page checks current visibility. The final page omits `nextCursor`. An
@@ -19174,7 +19175,7 @@ A backup holds the ledger as it was at the captured commit and requires the back
 feature `control/1`. A restored dataset pauses every restored run that had not ended
 before it admits any claim, and while it pauses them every transition answers `409
 jobs-recovering`. A restart continues the pausing where it stopped. `POST
-/$/jobs/{ds}/recover` with `{"resume": [run ids]}` then resumes selected paused runs of
+/api/v1/datasets/{ds}/jobs/recover` with `{"resume": [run ids]}` then resumes selected paused runs of
 the restored set, at most 256 per request, and needs `admin` on the dataset, since the
 operator decides which uncertain external effects may happen again. It answers the
 recovery, with the source dataset, the captured commit, its phase and the counts of
@@ -19224,8 +19225,8 @@ and unresolved payloads count toward `maxControlBytes`. The outbox uses the
 
 | Method and path | Effect |
 |---|---|
-| `GET /$/jobs/{ds}/deliveries` | Lists redacted entries in UUID order. The page starts after `after`, the previous page's last UUID. The server clamps `limit` to 1–256 and defaults it to 100. |
-| `POST /$/jobs/{ds}/deliveries/{id}` | Accepts `{"discard": false}` to resume a paused or dead-lettered event under the same UUID. Set `discard` to `true` to release any blocked stream without sending the event. |
+| `GET /api/v1/datasets/{ds}/jobs/deliveries` | Lists redacted entries in UUID order. The page starts after `after`, the previous page's last UUID. The server clamps `limit` to 1–256 and defaults it to 100. |
+| `POST /api/v1/datasets/{ds}/jobs/deliveries/{id}` | Accepts `{"discard": false}` to resume a paused or dead-lettered event under the same UUID. Set `discard` to `true` to release any blocked stream without sending the event. |
 
 Both routes require dataset admin. A restore pauses pending, retrying and leased
 deliveries until an administrator decides whether to resume or discard them. A send
@@ -19252,10 +19253,10 @@ indicates that the count exceeds the bounded scan.
 
 | Method and path | Effect |
 |---|---|
-| `GET /$/jobs/{ds}/recurring` | Lists definitions and their next slot, skipped count, pause status and last administrator in `updatedBy`. |
-| `PUT /$/jobs/{ds}/recurring/{name}` | Creates or updates the definition. Changes take effect at the next future slot. |
-| `POST /$/jobs/{ds}/recurring/{name}` | Accepts `{"paused": true}` to pause or `{"paused": false}` to resume at its next future slot. |
-| `DELETE /$/jobs/{ds}/recurring/{name}` | Deletes the schedule. Previously admitted runs keep their lifecycle. |
+| `GET /api/v1/datasets/{ds}/jobs/recurring` | Lists definitions and their next slot, skipped count, pause status and last administrator in `updatedBy`. |
+| `PUT /api/v1/datasets/{ds}/jobs/recurring/{name}` | Creates or updates the definition. Changes take effect at the next future slot. |
+| `POST /api/v1/datasets/{ds}/jobs/recurring/{name}` | Accepts `{"paused": true}` to pause or `{"paused": false}` to resume at its next future slot. |
+| `DELETE /api/v1/datasets/{ds}/jobs/recurring/{name}` | Deletes the schedule. Previously admitted runs keep their lifecycle. |
 
 These routes require dataset admin. Restored schedules report paused until resumed.
 A clone starts without schedules.
@@ -19268,11 +19269,11 @@ dataset admin reviews the suggestions. A dataset keeps at most 500 suggestions, 
 
 | Method and path | Needs | Effect |
 |---|---|---|
-| `POST /$/queries/{ds}/suggestions` | `read` | Adds `{question, query, explanation?}` and answers `201` with `{id, question, query, explanation?, by, at}`. An update is a `400` with code `not-a-query`, and a 501st suggestion a `409` with code `too-many-suggestions`. |
-| `GET /$/queries/{ds}/suggestions` | `admin` | `{dataset, suggestions}`, newest first. |
-| `DELETE /$/queries/{ds}/suggestions?id=ID` | `admin` | Removes one suggestion, `204`, or `404` with code `unknown-suggestion`. |
+| `POST /api/v1/datasets/{ds}/query-suggestions` | `read` | Adds `{question, query, explanation?}` and answers `201` with `{id, question, query, explanation?, by, at}`. An update is a `400` with code `not-a-query`, and a 501st suggestion a `409` with code `too-many-suggestions`. |
+| `GET /api/v1/datasets/{ds}/query-suggestions` | `admin` | `{dataset, suggestions}`, newest first. |
+| `DELETE /api/v1/datasets/{ds}/query-suggestions?id=ID` | `admin` | Removes one suggestion, `204`, or `404` with code `unknown-suggestion`. |
 
-Promoting a suggestion is a `PUT /$/queries/{ds}/{name}` of the stored query with the
+Promoting a suggestion is a `PUT /api/v1/datasets/{ds}/stored-queries/{name}` of the stored query with the
 question in `questions`, followed by the `DELETE`. Because these routes take the name
 `suggestions`, a stored query cannot have that name.
 
@@ -19358,7 +19359,7 @@ key, no role may name it, and vector indexes use it through their `embedding.pro
 ([Embeddings on write](#embeddings-on-write)). Each model names a snapshot of the
 model store by `repo` and a 40-character commit `revision`, or a directory by an
 absolute `path`. The store is `serve --models-dir` (`<data>/models` by default), filled
-by `sparkles models pull` or a Nix build. With `--models-download on` the server
+by `sparkles ai models pull` or a Nix build. With `--models-download on` the server
 downloads a missing pinned snapshot itself.
 
 ```json
@@ -19481,7 +19482,7 @@ refuses the parameter on every model, so leave it unset for current Claude model
 server sends `anthropic-version: 2023-06-01` unless the provider's `version` names
 another.
 
-**`GET /$/models`** (server admin) lists the providers of the effective configuration
+**`GET /api/v1/server/models`** (server admin) lists the providers of the effective configuration
 with their kind, endpoint, status and models, and the role lists. A provider's `status`
 is `secret-missing` when its secret cannot be read, and its `apiKey` names the secret
 with its `source`, which is `declared`, `runtime` or `missing`. `unverified` is true
@@ -19498,7 +19499,7 @@ source, `dtype`, `threads`, `runtime` (whether the build has the feature) and `s
 `unloaded`. A failed download adds `downloadError` and a failed load `lastError`.
 Both are fixed messages that name no files, and the server's log holds the cause.
 
-**`POST /$/models/{name}/test`** (server admin) sends a short prompt to one model of
+**`POST /api/v1/server/models/{name}/test`** (server admin) sends a short prompt to one model of
 the provider. The optional body is `{"model": ..., "timeoutSeconds": ...}`, and the
 model defaults to the first one the role lists name for that provider. The answer
 reports `ok`, the structured-output `level`, the latency and the token counts. A failed
@@ -19510,7 +19511,7 @@ server without providers answers `404` with code `no-models`.
 
 ### Asking in the server
 
-**`POST /{ds}/ask`** answers a question with the model pairs of the dataset. It needs
+**`POST /api/v1/datasets/{ds}/ai/asks`** answers a question with the model pairs of the dataset. It needs
 `read` on the dataset, it counts as a query for rate limits, and it exists in builds
 with the `mcp` feature. The pipeline grounds the question in stored examples, linked
 entities and schema terms. It then drafts a query, checks it, runs it, and repairs it
@@ -19609,7 +19610,7 @@ answers plus one per batch. When the reports are off, missing, not readable by t
 caller, or more than half stale, or when the ask reads another branch or an earlier
 state, the ask answers with a query and says why in `notes`. A caller whose access the
 guard does not prove always gets the note that the summaries are unavailable to it.
-When `reviewPolicy` is supplied, global answers select only community reports whose stored `gr:reviewPolicy` matches that policy, excluding reports built under other policies or without a policy, while enforcing the reports graph's disclosure footprint and the policy's read grants. When `matchingPolicy` is supplied, the server resolves entity identities referenced by the selected reports' findings through that matching policy's resolution map, supplies the mapped cluster links to the map step as data without rewriting source IRIs, and returns `resolution` and per-report `identities`. Unknown, wrong-kind or unauthorized policies are refused with `400` before reading reports or calling a model, inactive configuration history answers `409`, and a change to caller authority, selected reports or the resolution map before publication withholds the answer with `403`. The history keeps the reports a global answer used, and `GET /$/asks/{ds}` lists them
+When `reviewPolicy` is supplied, global answers select only community reports whose stored `gr:reviewPolicy` matches that policy, excluding reports built under other policies or without a policy, while enforcing the reports graph's disclosure footprint and the policy's read grants. When `matchingPolicy` is supplied, the server resolves entity identities referenced by the selected reports' findings through that matching policy's resolution map, supplies the mapped cluster links to the map step as data without rewriting source IRIs, and returns `resolution` and per-report `identities`. Unknown, wrong-kind or unauthorized policies are refused with `400` before reading reports or calling a model, inactive configuration history answers `409`, and a change to caller authority, selected reports or the resolution map before publication withholds the answer with `403`. The history keeps the reports a global answer used, and `GET /api/v1/datasets/{ds}/ai/asks` lists them
 only while the caller may read their graph.
 
 A local question's grounding also holds the titles and summaries of the communities of
@@ -19626,7 +19627,7 @@ the draft or the best example is complex, and `try-harder`. A role moves at most
 per ask. An empty result whose verdict is `data` ends the ask as an answer with no
 rows, without a repair.
 
-**`GET /$/models/usage?days=N`** (server admin) answers the routing counters of the
+**`GET /api/v1/server/models/usage?days=N`** (server admin) answers the routing counters of the
 last `N` days, 30 by default and at most 400, by dataset. The counters hold the asks,
 the answers by role, pair and feedback, the escalations by role and signal, the
 feedback by complexity bucket, and the tokens with their estimated cost by pair. They
@@ -19636,7 +19637,7 @@ live in memory and start again with the server. `/$/metrics` carries the same co
 
 ### Explaining a query
 
-**`POST /{ds}/sparql/explain`** explains a query from its plan. It needs `read` on the
+**`POST /api/v1/datasets/{ds}/ai/query-explanations`** explains a query from its plan. It needs `read` on the
 dataset, it counts as a query for rate limits, and it exists in builds with the `mcp`
 feature. The answer names each operator by its node id and gives notes on the operators
 that matter and a description of what the query asks. The notes and a template
@@ -19675,7 +19676,7 @@ members.
 The notes and the template description read plans of up to 256 levels and 10,000 nodes.
 A query whose plan is larger is refused with `400` and the code `bad-argument` before it
 runs, so a `run` profile does not spend its timeout on it. The `explain_query` tool
-without `notes` and the `/{ds}/explain` endpoint have no such limit. With `notes: true`
+without `notes` and the `/api/v1/datasets/{ds}/sparql/plan` endpoint have no such limit. With `notes: true`
 or `useServerModel`, the tool applies the same limits and answers `bad-argument`.
 
 The `explain_query` tool cuts the `plan` text at the size of a tool result, which
@@ -19711,14 +19712,14 @@ sentence or note that cites a node the plan lacks is dropped. A note that states
 number its node's facts do not contain, after rounding, is replaced by the
 deterministic note. When no sentence survives, the answer shows the template text with
 the reason in `fallback`. The tokens are charged to the caller and the dataset as for
-an ask, and the calls appear in `GET /$/models/usage` under the role `explain`.
+an ask, and the calls appear in `GET /api/v1/server/models/usage` under the role `explain`.
 
 ### Assistant settings
 
 A dataset's assistant settings are the `assistant` kind of [Settings](#settings). The
 fields changed at runtime are kept in `<db>/assistant.json` of a persistent dataset and
-in the process for an in-memory one. `GET /$/assistant/{ds}` needs `read` and answers
-the effective settings. `PUT /$/settings/{ds}/assistant` and `PATCH /$/settings/{ds}/assistant`
+in the process for an in-memory one. `GET /api/v1/datasets/{ds}/settings/assistant` needs `read` and answers
+the effective settings. `PUT /api/v1/datasets/{ds}/settings/assistant` and `PATCH /api/v1/datasets/{ds}/settings/assistant`
 need `admin` and update the runtime settings.
 
 ```json
@@ -19737,7 +19738,7 @@ need `admin` and update the runtime settings.
 |---|---|
 | `enabled` | Whether the dataset has an assistant. The default is `false`. |
 | `roles` | Role lists that replace the server's lists for this dataset. Each pair must name a configured provider and a model it allows. |
-| `ask` | Whether `POST /{ds}/ask` is on. The default is `true`. |
+| `ask` | Whether `POST /api/v1/datasets/{ds}/ai/asks` is on. The default is `true`. |
 | `explain`, `optimize`, `ingest` | All three default to `false`. They control [model explanations](#explaining-a-query) and [server ingestion](#ingestion), with `optimize` reserved for query rewrites. |
 | `send` | What may leave the server: `schema` (the default), `rows` for summaries, or `documents` for ingestion. |
 | `sendByProvider` | A lower `send` level for a provider. A summary only goes to a pair whose provider may receive rows. |
@@ -19762,16 +19763,16 @@ write one report per community. The reports are triples in the reports graph, wh
 `urn:x-sparkles:graphrag:reports` by default and must be named under
 `urn:x-sparkles:graphrag:`.
 
-`POST /$/graphrag/{ds}/build` and `POST /$/graphrag/{ds}/refresh` need `admin` on the
+`POST /api/v1/datasets/{ds}/ai/graphrag/build` and `POST /api/v1/datasets/{ds}/ai/graphrag/refresh` need `admin` on the
 dataset and start a task of kind `graphrag` in `/$/tasks`. A build writes a report for
 every community. A refresh keeps a report whose members did not change and whose facts
 changed by less than `refresh.minChangedFraction`, and rewrites the others. A rewritten
 report supersedes the old one with `prov:wasRevisionOf`. Without `"confirm": true` the
 task stores its estimate in its `detail` and waits for
-`POST /$/graphrag/{ds}/confirm` with `{"task": "<id>"}`, or with `"confirm": false` to
+`POST /api/v1/datasets/{ds}/ai/graphrag/confirm` with `{"task": "<id>"}`, or with `"confirm": false` to
 end it without sending anything. Only one GraphRAG task of a dataset runs at a time,
 and a second one is a `409`. A task can be cancelled between model calls with
-`DELETE /$/tasks/{id}`. The task's result counts the reports written, kept and failed,
+`POST /api/v1/server/tasks/{id}/cancel`. The task's result counts the reports written, kept and failed,
 and the communities left `pending` when the budget or an accounting anomaly stopped the
 run. A later refresh writes every pending community. The run checks its settings, its
 providers and the principal's view again after the confirmation, before each model
@@ -19807,7 +19808,7 @@ new one, and a build too large for the budget is indexed again at each due check
   "failed": 0, "pending": 0, "tokens": 48211, "requests": 12, "commits": [42, 43] }
 ```
 
-`GET /$/graphrag/{ds}` needs `read` and reports the settings in force, the current
+`GET /api/v1/datasets/{ds}/ai/graphrag` needs `read` and reports the settings in force, the current
 reports by status, the communities per level and the last build. The last build shows
 only when it wrote the configured reports graph, and to a restricted caller only while
 that build's footprint is in the graph. A dataset admin also
@@ -19818,8 +19819,8 @@ log holds the cause. A caller for whom the reports
 graph is not proven, because its access does not cover everything the build read, gets
 `"available": false` and nothing derived from the reports.
 
-`GET /$/graphrag/{ds}/communities` lists the communities with the title, status and
-rating of each one's report, and `GET /$/graphrag/{ds}/community?iri=` shows one
+`GET /api/v1/datasets/{ds}/ai/graphrag/communities` lists the communities with the title, status and
+rating of each one's report, and `GET /api/v1/datasets/{ds}/ai/graphrag/community?iri=` shows one
 community with its members, its children and its report with findings and citations.
 Both read through the caller's view, and a community the caller may not read is a
 `404`.
@@ -19848,7 +19849,7 @@ policy or a server start, it first checks privately, without a model call, commi
 task, whether a report's input changed, and starts a refresh only when one did. A report
 without a policy has none of these members.
 
-`POST /$/graphrag/{ds}/memberships` takes `{"nodes": ["<iri>", …], "level": 0}` with at
+`POST /api/v1/datasets/{ds}/ai/graphrag/memberships` takes `{"nodes": ["<iri>", …], "level": 0}` with at
 most 20,000 IRIs and answers which communities hold each node, at the given level or at
 every level when `level` is left out. Each row of `memberships` names a node, its
 community and the community's level, and `communities` gives each named community's
@@ -19857,7 +19858,7 @@ community. It needs `read` through the query endpoint and reads through the call
 view on main only. A request on a branch, or from a caller for whom the reports graph is
 not proven, gets `"available": false` with no memberships.
 
-`POST /$/graphrag/{ds}/review` needs `write` on the dataset without graph or triple
+`POST /api/v1/datasets/{ds}/ai/graphrag/review` needs `write` on the dataset without graph or triple
 restrictions, because only an unrestricted writer may write a reports graph. A caller
 for whom the reports graph is not proven gets a `404`, and a restricted writer gets a
 `403` with the code `restricted-writer`. The body `{"report": "<iri>", "status": "reviewed"}` sets a report's
@@ -19950,7 +19951,7 @@ for the default configuration, and no other one takes its place. Answers hold th
   rename or another default does not redirect it. `confirm` with a `config` that is not
   the task's is a `409` with `not-waiting`.
 
-`POST /$/graphrag/{ds}/migrate` needs `admin` and writes the single form as the named one
+`POST /api/v1/datasets/{ds}/ai/graphrag/migrate` needs `admin` and writes the single form as the named one
 with the configuration `default`. It calls no model and changes no report, build state or
 charge. It answers `"migrated": false` when the configurations are named already. A
 queued or running GraphRAG task is a `409`, and no task starts while the settings are
@@ -19958,7 +19959,7 @@ written. So are settings that the settings file declares, with
 the code `declared-settings`.
 
 In the named form, reading the `graphrag` settings needs `admin` on the dataset, and
-`GET /$/settings/{ds}` leaves the kind out for other callers. The review inbox, Ask, the
+`GET /api/v1/datasets/{ds}/settings` leaves the kind out for other callers. The review inbox, Ask, the
 MCP tools and the grouping of the Explore overview read the default configuration.
 
 The named form is `graphrag.json` format 2. A named configuration's build state is format
@@ -20020,21 +20021,21 @@ the server-wide settings, which start with `models` or `secrets`, as
 The server reads the file at start, where a file that does not validate fails the
 start, and again on SIGHUP, where such a file is logged and the previous one kept. The
 model configuration of `--model-config` is read again on the same signal, and requests
-in flight keep the configuration they started with. `sparkles settings check FILE
+in flight keep the configuration they started with. `sparkles config check FILE
 [--model-config FILE]` validates a file without a server. With the model configuration,
 it also reports a lock of `server.locked` that names a provider the configuration does
-not define or a secret that no provider uses. The other subcommands of `sparkles settings` use the routes below
+not define or a secret that no provider uses. The other subcommands of `sparkles config` use the routes below
 ([USAGE.md](USAGE.md#changing-dataset-settings-from-the-command-line)).
 
 | Method | Path | Needs | Effect |
 |---|---|---|---|
-| GET | `/$/settings` | `server-admin` | The settings file's `path`, `readAt`, the last reload `error` and `errorAt`, the `declared` dataset names, the `unmatched` names that match no dataset, the dataset-wide `kinds`, the `serverKinds`, and the same report for the model configuration under `models`. |
-| GET | `/$/settings/{ds}` | `read` | `{dataset, kinds}`, with each kind as below. |
-| GET | `/$/settings/{ds}/history` | `admin` on the whole dataset | The recorded changes of the runtime layers, as [below](#settings-history). |
-| GET | `/$/settings/{ds}/{kind}` | `read`, or `admin` for `evidence` and for `graphrag` in its [named form](#report-configurations) | The kind, with an `ETag` of its runtime layer. |
-| PATCH | `/$/settings/{ds}/{kind}` | `admin` | Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. |
-| PUT | `/$/settings/{ds}/{kind}` | `admin` | Makes the effective object equal to the body. A member the body leaves out takes its built-in default, and a locked field it leaves out keeps its value. The runtime layer keeps the fields where the body differs from the declared values and the defaults, with `null` for a declared member the body removes. |
-| DELETE | `/$/settings/{ds}/{kind}[?field=PATH]` | `admin` | Clears the runtime layer, or one field of it. |
+| GET | `/api/v1/server/settings` | `server-admin` | Reports settings file `path`, `readAt`, reload errors, `declared` and `unmatched` datasets, `kinds`, `serverKinds`, and the matching `models` report. |
+| GET | `/api/v1/datasets/{ds}/settings` | `read` | `{dataset, kinds}`, with each kind as below. |
+| GET | `/api/v1/datasets/{ds}/settings/history` | `admin` on the whole dataset | The recorded changes of the runtime layers, as [below](#settings-history). |
+| GET | `/api/v1/datasets/{ds}/settings/{kind}` | `read`, or `admin` for `evidence` and for `graphrag` in its [named form](#report-configurations) | The kind, with an `ETag` of its runtime layer. |
+| PATCH | `/api/v1/datasets/{ds}/settings/{kind}` | `admin` | Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. |
+| PUT | `/api/v1/datasets/{ds}/settings/{kind}` | `admin` | Replaces the effective object with the body (omitted unlocked fields take defaults; locked fields stay fixed). Persists runtime diffs against declared values and defaults (`null` removes a declared member). |
+| DELETE | `/api/v1/datasets/{ds}/settings/{kind}[?field=PATH]` | `admin` | Clears the runtime layer, or one field of it. |
 
 A kind answers like this:
 
@@ -20078,7 +20079,7 @@ read-only server (`serve --read-only`) refuses every settings write with `403`.
 
 #### Settings history
 
-`GET /$/settings/{ds}/history` lists the changes of a dataset's runtime settings, newest
+`GET /api/v1/datasets/{ds}/settings/history` lists the changes of a dataset's runtime settings, newest
 first. `kind` keeps one settings kind, and `limit` takes 1 to 1,000 (default 100). It
 needs `admin` on the whole dataset, because it names the authors and covers kinds such as
 `evidence` that other callers cannot read. The branches of a dataset share its history.
@@ -20117,7 +20118,7 @@ Backups and clones do not copy the history.
 
 #### Index settings
 
-`GET /$/settings/{ds}/index` reports the choices for the next generation build.
+`GET /api/v1/datasets/{ds}/settings/index` reports the choices for the next generation build.
 The `vocabCodec` field takes `front` or `fsst`, and `patterns` takes a boolean. The
 built-in choices are `front` for a new dataset and `true` for patterns. Without a configured
 codec, an existing dataset or branch inherits its current generation's codec.
@@ -20164,7 +20165,7 @@ The runtime layer is the prefixes the dataset stores, the same ones that
 `/{ds}/prefixes` reads and changes and that loaded data adds. They stay in
 `prefixes.json`. A runtime `null` removes a declared or well-known prefix. The server
 keeps the removed names in `prefixes-removed.json`, so the removal survives restarts,
-and `DELETE /$/settings/{ds}/prefixes?field=NAME` brings the declared or well-known IRI
+and `DELETE /api/v1/datasets/{ds}/settings/prefixes?field=NAME` brings the declared or well-known IRI
 back. `PUT` removes every prefix that the body leaves out. A clone or a branch does not
 copy removals.
 
@@ -20178,11 +20179,11 @@ A name is a SPARQL `PN_PREFIX` in ASCII, or the empty name, of at most 256 bytes
 IRI is absolute and at most 4096 bytes. A write that would give the dataset more than
 `--max-prefixes` prefixes besides the well-known ones, or more runtime bindings and
 removals together, is a `400`. A settings file that breaks these rules fails
-`sparkles settings check` and the start, and `settings check` takes `--max-prefixes`.
+`sparkles config check` and the start, and `settings check` takes `--max-prefixes`.
 
 A prefix whose name is well-known but whose IRI differs shadows the well-known one. The
 settings allow it and report it. The kind's answer has a `warnings` member, and
-`sparkles settings check` prints the same warnings for the file:
+`sparkles config check` prints the same warnings for the file:
 
 ```json
 "warnings": [
@@ -20195,7 +20196,7 @@ settings allow it and report it. The kind's answer has a `warnings` member, and
 ]
 ```
 
-`GET /$/prefixes/{ds}` answers the effective prefixes. Query results, Graph Store
+`GET /api/v1/datasets/{ds}/prefixes` answers the effective prefixes. Query results, Graph Store
 answers and SHACL reports are written with the declared and runtime prefixes, without
 the well-known layer. The schema summary, MCP's prefixes resource and the assistant still
 read the stored prefixes with the well-known ones.
@@ -20253,10 +20254,10 @@ and the answer lists it in `overridden`. `secrets.NAME` locks a secret, as
 
 | Method | Path | Needs | Effect |
 |---|---|---|---|
-| GET | `/$/server/settings/{kind}` | `server-admin` | The kind, with an `ETag` of its runtime layer. |
-| PATCH | `/$/server/settings/{kind}` | `server-admin` | Merges the body into the runtime layer. |
-| PUT | `/$/server/settings/{kind}` | `server-admin` | Makes the effective object equal to the body, with `null` in the runtime layer for a declared provider that the body leaves out. |
-| DELETE | `/$/server/settings/{kind}[?field=PATH]` | `server-admin` | Clears the runtime layer, or one field of it. |
+| GET | `/api/v1/server/settings/{kind}` | `server-admin` | The kind, with an `ETag` of its runtime layer. |
+| PATCH | `/api/v1/server/settings/{kind}` | `server-admin` | Merges the body into the runtime layer. |
+| PUT | `/api/v1/server/settings/{kind}` | `server-admin` | Makes the effective object equal to the body, with `null` in the runtime layer for a declared provider that the body leaves out. |
+| DELETE | `/api/v1/server/settings/{kind}[?field=PATH]` | `server-admin` | Clears the runtime layer, or one field of it. |
 
 The answer has the members of a dataset's kind, with `scope: "server"` in place of
 `dataset`. `If-Match`, `412`, `409` with `locked-by-config`, `400` with `bad-settings`
@@ -20265,7 +20266,7 @@ endpoints and secrets here, unlike a dataset's settings, but never a key's value
 `overrides` names, for example, a budget changed at runtime with the budget of
 `--model-config`, and a declared provider removed at runtime as
 `{"path": "providers.local", "declared": {...}, "runtime": null}`.
-`sparkles settings --global` and the **Models** and **Notifications** sections of the UI
+`sparkles config --global` and the **Models** and **Notifications** sections of the UI
 use these routes.
 
 The `ModelsSettings` schema of the OpenAPI description gives each member of `models` with
@@ -20344,19 +20345,19 @@ sources of `--model-secret` are read as before and never sealed. The key stays i
 locked page that core dumps leave out on Linux, and in a heap buffer that is zeroed on
 release on other platforms or when the page cannot be locked.
 
-`sparkles secrets unseal --data DIR` writes the sealed values of a stopped server back as
+`sparkles server secrets unseal --data-dir DIR` writes the sealed values of a stopped server back as
 plaintext, for a downgrade to a release that does not seal them, and
-`sparkles secrets rekey --data DIR --new-key SOURCE` seals them again under another key
+`sparkles server secrets rekey --data-dir DIR --new-key SOURCE` seals them again under another key
 and keeps a generated `secrets.key` for historical backups with any target.
 Running an interrupted `rekey` again finishes it. Both run offline and hold the data directory's
 catalog lock, and both take `--secrets-key SOURCE` for the current key.
 
 | Method | Path | Needs | Effect |
 |---|---|---|---|
-| GET | `/$/server/secrets` | `server-admin` | Lists secret names, sources, locks, timestamps and consumers with storage, key and recovery metadata. |
-| POST | `/$/server/secrets/rotate` | `server-admin` | Re-seals live values with the active primary and returns `rotated` and `staleKeyCount`. A read-only server refuses the operation. |
-| PUT | `/$/server/secrets/{name}` | `server-admin` | Stores a runtime value from `{"value": "..."}`, `204`. |
-| DELETE | `/$/server/secrets/{name}` | `server-admin` | Removes the runtime value, so the declared source applies again, `204` whether or not there was one. |
+| GET | `/api/v1/server/secrets` | `server-admin` | Lists secret names, sources, locks, timestamps and consumers with storage, key and recovery metadata. |
+| POST | `/api/v1/server/secrets/rotate` | `server-admin` | Re-seals live values with the active primary and returns `rotated` and `staleKeyCount`. A read-only server refuses the operation. |
+| PUT | `/api/v1/server/secrets/{name}` | `server-admin` | Stores a runtime value from `{"value": "..."}`, `204`. |
+| DELETE | `/api/v1/server/secrets/{name}` | `server-admin` | Removes the runtime value, so the declared source applies again, `204` whether or not there was one. |
 
 `keySource` remains `configured`, `generated` or `null`. The more specific
 `keySourceType` omits source arguments. `keyExists`, `activeKeyId` and `ringKeyIds`
@@ -20377,18 +20378,18 @@ is `409` with `locked-by-config` and `fields`. A server without a data directory
 a `PUT` with `409` and `no-data-directory`. A change rebuilds the model configuration,
 so the next request reads the new key. Each change is logged at INFO under
 `sparkles::audit` as `secret_set` or `secret_removed`, with the secret's name and the
-`principal`. `sparkles secrets list`, `set NAME` and `unset NAME` use these routes, and
+`principal`. `sparkles server secrets list`, `set NAME` and `unset NAME` use these routes, and
 `set` reads the value from standard input or a prompt that does not echo it.
 
 Notification channels name their credentials with the same secrets, and the answer of
-`GET /$/server/secrets` lists them in `channels` next to `providers`, as
+`GET /api/v1/server/secrets` lists them in `channels` next to `providers`, as
 [Notifications](#notifications) describes.
 
 ### Notifications
 
 The server can send [notifications](specs/C21-outbound-notifications.md) to a webhook,
 an ntfy topic or email addresses when an event needs attention. Configure the
-server-wide `notifications` setting at `/$/server/settings/notifications`
+server-wide `notifications` setting at `/api/v1/server/settings/notifications`
 with the routes of [Server settings](#server-settings). Its layers are the built-in
 defaults, the settings file's `server.notifications` object and the runtime layer in
 `<dataDir>/notifications.json`. Notifications are off until `enabled` is true.
@@ -20518,7 +20519,7 @@ Both durations are at least `1h`. A dataset sends no repository refresh event wi
 
 The server refreshes what it knows of a repository when it starts, when the backup
 configuration is reloaded, after each backup task into the repository whether it succeeds
-or fails, after a deletion or a GC, and when `GET /$/repositories/{repo}` reads it. It does
+or fails, after a deletion or a GC, and when `GET /api/v1/server/backups/repositories/{repo}` reads it. It does
 not refresh on a timer, and a policy run over several datasets refreshes after each of
 them, so the count is of refreshes and not of policy runs. A refresh fails when the repository cannot be opened or its
 totals or last GC cannot be read. The count starts at zero after a success and after a
@@ -20557,8 +20558,8 @@ the log.
 
 | Method | Path | Needs | Effect |
 |---|---|---|---|
-| GET | `/$/notifications` | `server-admin` | `{enabled, channels, routes, queued, active, recent}`. Each channel has its `name`, `type`, `target` without credentials, `secrets`, `lastSuccess`, `lastFailure`, `sent`, `failed`, `queued`, `inFlight` and `queueCapacity`. `active` lists the conditions that were notified, and `recent` the last 50 deliveries with their `result` (`ok`, `failed`, `refused` or `dropped`) and `attempts`. |
-| POST | `/$/notifications/test/{channel}` | `server-admin` | Sends a `notification.test` now, in one attempt. `200` with `{channel, type, result, status, id, latencyMs}`, where `status` is the HTTP status or, for email, the SMTP reply code. `404` with `unknown-channel`, or `502` with `delivery-failed` or `outbound-refused` and the error. |
+| GET | `/api/v1/server/notifications` | `server-admin` | Returns `{enabled, channels, routes, queued, active, recent}` with per-channel counters (targets omit credentials), active conditions, and the last 50 delivery results. |
+| POST | `/api/v1/server/notifications/test/{channel}` | `server-admin` | Sends one `notification.test` attempt and returns `{channel, type, result, status, id, latencyMs}` (`404 unknown-channel`, `502 delivery-failed` or `outbound-refused`). |
 
 The metrics are `sparkles_notifications_sent_total{channel,event,result}`,
 `sparkles_notifications_retries_total{channel}`,
@@ -20569,8 +20570,8 @@ The metrics are `sparkles_notifications_sent_total{channel,event,result}`,
 `sparkles_notifications_sent_total` with `result="dropped"`. A test send is logged under `sparkles::audit` as
 `notification_test` with the channel, the result and the `principal`, and each failed
 delivery is logged under `sparkles::notify` with an error that never holds a secret.
-`sparkles notify status` and `sparkles notify test CHANNEL` use these routes.
-`GET /$/notifications` also counts the watches of each dataset under `watches`, without
+`sparkles server notify status` and `sparkles server notify test CHANNEL` use these routes.
+`GET /api/v1/server/notifications` also counts the watches of each dataset under `watches`, without
 their owners or entities.
 
 ### Watches
@@ -20587,11 +20588,11 @@ limited to one dataset therefore sees nothing of another.
 
 | Method | Path | Effect |
 |---|---|---|
-| GET | `/$/watches` | The caller's watches with `unread` for each and in all, and `mail`, which says whether matches are also mailed to the caller and where. `dataset`, `entity` and `graph` (`default` for the default graph) filter them. |
-| POST | `/$/watches` | `{dataset, branch?, graph?, entity, scope?, depth?, mailOwn?}` makes a watch, `201`, or answers the same watch with `200` after setting `mailOwn` when it is given. `scope` is `entity`, `subtree` or `inferred`, and `depth` limits the last two to that many levels below the entity. |
-| DELETE | `/$/watches/{id}` | Removes the watch, `204`. |
-| GET | `/$/watches/{id}/matches` | The matched commits, newest first, with `after`, `before` and `limit` (at most 200). |
-| POST | `/$/watches/{id}/seen` | `{commit}` marks the matches up to that commit as read. A lower value than the current mark is kept as it is. |
+| GET | `/api/v1/server/watches` | The caller's watches with `unread` for each and in all, and `mail`, which says whether matches are also mailed to the caller and where. `dataset`, `entity` and `graph` (`default` for the default graph) filter them. |
+| POST | `/api/v1/server/watches` | Creates a watch from `{dataset, branch?, graph?, entity, scope?, depth?, mailOwn?}` (`201`, or `200` updating `mailOwn`). `scope` is `entity`, `subtree`, or `inferred` (bounded by `depth`). |
+| DELETE | `/api/v1/server/watches/{id}` | Removes the watch, `204`. |
+| GET | `/api/v1/server/watches/{id}/matches` | The matched commits, newest first, with `after`, `before` and `limit` (at most 200). |
+| POST | `/api/v1/server/watches/{id}/seen` | `{commit}` marks the matches up to that commit as read. A lower value than the current mark is kept as it is. |
 
 An `entity` watch matches a commit whose net changes on the branch include a quad in the
 graph that names the entity as subject, predicate or object, which is the rule of the
@@ -20725,7 +20726,7 @@ proven for the caller. An entry of a branch other than `main` lists that `branch
 
 A thread groups an ask and its follow-ups. The first ask of a thread names none, and its
 own id becomes the thread's `threadId`, which the `usage` event and the JSON answer of
-`POST /{ds}/ask` carry. A follow-up sends it back as `thread`. An entry without a
+`POST /api/v1/datasets/{ds}/ai/asks` carry. A follow-up sends it back as `thread`. An entry without a
 thread uses its own id as the thread id.
 
 `asks.json` is format 3, and formats 1 and 2 still read. Format 3 records both the Query
@@ -20739,11 +20740,11 @@ write over such a file.
 
 | Method and path | Needs | Effect |
 |---|---|---|
-| `GET /$/asks/{ds}?limit=N&thread=T` | `read` | `{dataset, historyDays, asks}`, newest first, at most `N` (100 by default). With `thread` only that thread's entries, oldest first. |
-| `DELETE /$/asks/{ds}?id=ID` | `read` | Removes the caller's entry `ID`, or all of the caller's entries without `id`, `204`. An unknown `ID` is a `404` with code `unknown-ask`. |
-| `POST /$/asks/{ds}/{id}/feedback` | `read` | Records `{outcome, note?}` for one of the caller's asks, `204`. `outcome` is `accepted`, `edited` or `rejected`, and `note` holds at most 1000 characters. |
+| `GET /api/v1/datasets/{ds}/ai/asks?limit=N&thread=T` | `read` | `{dataset, historyDays, asks}`, newest first, at most `N` (100 by default). With `thread` only that thread's entries, oldest first. |
+| `DELETE /api/v1/datasets/{ds}/ai/asks?id=ID` | `read` | Removes the caller's entry `ID`, or all of the caller's entries without `id`, `204`. An unknown `ID` is a `404` with code `unknown-ask`. |
+| `POST /api/v1/datasets/{ds}/ai/asks/{id}/feedback` | `read` | Records `{outcome, note?}` for one of the caller's asks, `204`. `outcome` is `accepted`, `edited` or `rejected`, and `note` holds at most 1000 characters. |
 
-Feedback also counts in the routing counters, so `GET /$/models/usage` shows how often
+Feedback also counts in the routing counters, so `GET /api/v1/server/models/usage` shows how often
 each pair's answers were kept. It works for the recent asks of the process when history
 is off.
 
@@ -20758,22 +20759,22 @@ with `403` and `code: "demoted"`.
 
 | Method and path | Needs | Effect |
 |---|---|---|
-| `GET /$/replication/{ds}` | `read` on `replication` | Reports role, dataset id, lineage, head commit, followers, active captures, holds, or replica lag and contact age. |
-| `GET /$/replication/{ds}/commits` | `read` on `replication` | Long-polls versioned text or binary `replication-record` envelopes chained by SHA-256 `recordHash`. Returns `409 lineage-mismatch` on promotion lineage changes and `410 history-gone` when history has expired. |
-| `POST /$/replication/{ds}/captures` | `read` on `replication` | Opens a consistent `Hold::Capture` lease and returns a format-1 `CaptureManifest`. Returns `429` with `Retry-After` when `--replication-max-captures` is reached. |
-| `GET /$/replication/{ds}/captures/{id}` | `read` on `replication` | Returns the open capture manifest. |
-| `GET /$/replication/{ds}/captures/{id}/files/{*path}?piece=K` | `read` on `replication` | Streams piece `K` of a captured file with RFC 9530 `Content-Digest: sha-256=:<base64>:`. |
-| `DELETE /$/replication/{ds}/captures/{id}` | `read` on `replication` | Releases an open capture lease early. |
-| `GET /$/replication/{ds}/settings` | `read` on `replication` | Returns followed settings on `main`—prefixes, removed prefixes, stored queries, reasoning, validation, text, geo and vector configurations—with their canonical SHA-256 `tag`. |
-| `POST /$/replication/{ds}/promote` | `server-admin` | Stops and drains the follower, mints a fresh dataset UUID, appends the predecessor lineage in `dataset.json`, switches the dataset to `primary`, and returns `forkedFrom` with `id` and `seq`. Optional `catchUpSeconds` waits for pending commits to drain. |
-| `POST /$/replication/{ds}/demote` | `server-admin` | Stops and drains any follower and switches the dataset to `demoted`. |
-| `POST /$/replication/{ds}/follow` | `server-admin` | Points a non-primary dataset at an upstream primary URL, enforcing the server outbound policy and HTTPS rules. |
-| `POST /$/replication/{ds}/pause` | `server-admin` | Pauses a replica follower without changing its role. |
-| `POST /$/replication/{ds}/resume` | `server-admin` | Resumes a paused replica follower unless it is diverged. |
-| `POST /$/replication/{ds}/reseed` | `server-admin` | Replaces a replica in place from a verified primary capture while keeping the replaced directory on disk. |
-| `GET /$/health/primary` | public | Answers `200` when at least one open dataset has role `primary`, else `503`. |
-| `GET /$/health/replica` | public | Answers `200` when at least one replica dataset is ready, else `503`. |
-| `GET /$/health/read` | public | Answers `200` when at least one non-demoted dataset is ready to serve reads, else `503`. |
+| `GET /api/v1/datasets/{ds}/replication` | `read` on `replication` | Reports role, dataset id, lineage, head commit, followers, active captures, holds, or replica lag and contact age. |
+| `GET /api/v1/datasets/{ds}/replication/commits` | `read` on `replication` | Long-polls versioned text or binary `replication-record` envelopes chained by SHA-256 `recordHash`. Returns `409 lineage-mismatch` on promotion lineage changes and `410 history-gone` when history has expired. |
+| `POST /api/v1/datasets/{ds}/replication/captures` | `read` on `replication` | Opens a consistent `Hold::Capture` lease and returns a format-1 `CaptureManifest`. Returns `429` with `Retry-After` when `--replication-max-captures` is reached. |
+| `GET /api/v1/datasets/{ds}/replication/captures/{id}` | `read` on `replication` | Returns the open capture manifest. |
+| `GET /api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}?piece=K` | `read` on `replication` | Streams piece `K` of a captured file with RFC 9530 `Content-Digest: sha-256=:<base64>:`. |
+| `DELETE /api/v1/datasets/{ds}/replication/captures/{id}` | `read` on `replication` | Releases an open capture lease early. |
+| `GET /api/v1/datasets/{ds}/settings/replication` | `read` on `replication` | Returns followed settings on `main` (prefixes, removed prefixes, stored queries, reasoning, validation, text, geo, and vector configurations) with their canonical SHA-256 `tag`. |
+| `POST /api/v1/datasets/{ds}/replication/promote` | `server-admin` | Drains the follower (optionally waiting `catchUpSeconds`), mints a fresh dataset UUID, records predecessor lineage in `dataset.json`, promotes to `primary`, and returns `forkedFrom`. |
+| `POST /api/v1/datasets/{ds}/replication/demote` | `server-admin` | Stops and drains any follower and switches the dataset to `demoted`. |
+| `POST /api/v1/datasets/{ds}/replication/follow` | `server-admin` | Points a non-primary dataset at an upstream primary URL, enforcing the server outbound policy and HTTPS rules. |
+| `POST /api/v1/datasets/{ds}/replication/pause` | `server-admin` | Pauses a replica follower without changing its role. |
+| `POST /api/v1/datasets/{ds}/replication/resume` | `server-admin` | Resumes a paused replica follower unless it is diverged. |
+| `POST /api/v1/datasets/{ds}/replication/reseed` | `server-admin` | Replaces a replica in place from a verified primary capture while keeping the replaced directory on disk. |
+| `GET /api/v1/server/health/primary` | public | Answers `200` when at least one open dataset has role `primary`, else `503`. |
+| `GET /api/v1/server/health/replica` | public | Answers `200` when at least one replica dataset is ready, else `503`. |
+| `GET /api/v1/server/health/read` | public | Answers `200` when at least one non-demoted dataset is ready to serve reads, else `503`. |
 
 Replication data routes require whole-dataset `read` permission on the `replication`
 endpoint in [access policies](#graph-level-access-control), or a verified mutual-TLS client certificate signed by
@@ -20811,7 +20812,7 @@ for unrelated datasets. A timed-out wait returns `503 commit-not-visible` with
 `Retry-After: 1` and `Sparkles-Head` naming the current head. Replica responses carry an
 RFC 9651 `Sparkles-Replication` header reporting role, state and lag.
 
-`/$/ready` and `/$/ready/{ds}` report each dataset's replication readiness and return `503`
+`/api/v1/server/ready` and `/api/v1/datasets/{ds}/ready` report each dataset's replication readiness and return `503`
 when a replica is bootstrapping, paused, diverged, stalled, uncontacted, past configured
 lag bounds, or past its monotonic `CLOCK_BOOTTIME` contact-age limit of 15 seconds or
 `max(max_lag_seconds, 15 s)`. `/$/metrics` exports the twelve `sparkles_replication_*`
@@ -20874,21 +20875,21 @@ not replace it. It holds a `remotes` object of at most 64 remotes, each with the
 
 Runs are durable jobs of the `git-import` kind. Their definitions admit only the server's
 own submitter and worker, the jobs settings refuse any other definition of the kind, no
-schedule stages their runs, and the generic `/$/jobs` routes refuse to submit, claim or
+schedule stages their runs, and the generic `/api/v1/datasets/{ds}/jobs` routes refuse to submit, claim or
 retry them. The worker runs only a run that Git sync submitted. A dispatcher runs them
 in the background, including runs accepted before a restart and retries that come due,
 and it renews the run's lease while git commands run, between git phases and before it
 creates a tracking branch. A failed renewal stops the running command and the run. A failed run records the error code and the failing
 Git subcommand, never the command's arguments or output. Remote branches appear in
-branch URLs with `/` encoded as `%2F`, as in `/$/branches/{ds}/git%2Forigin%2Fmain`.
+branch URLs with `/` encoded as `%2F`, as in `/api/v1/datasets/{ds}/branches/git%2Forigin%2Fmain`.
 
 | Method and path | Needs | Effect |
 |---|---|---|
-| `GET /$/git-sync/{ds}/config` | `admin` | Returns `git-sync.json`, which holds secret references only. |
-| `PUT /$/git-sync/{ds}/config` | `admin` on every branch and graph | Validates and saves `git-sync.json` and registers each remote's job definition. |
-| `POST /$/git-sync/{ds}/remotes/{remote}/sync` | `write`, see below | Enqueues a run for an allowed ref and answers `202` with the run's `Location`, or `200` for a repeated `idempotencyKey`. |
-| `GET /$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=` | the requester | Shows a manual run to the caller who asked for it and to admins of every branch and graph. |
-| `POST /$/git-sync/{ds}/webhook/{remote}` | HMAC signature | Verifies a GitHub or Standard Webhooks delivery and enqueues a run of the pushed ref. |
+| `GET /api/v1/datasets/{ds}/settings/git-sync` | `admin` | Returns `git-sync.json`, which holds secret references only. |
+| `PUT /api/v1/datasets/{ds}/settings/git-sync` | `admin` on every branch and graph | Validates and saves `git-sync.json` and registers each remote's job definition. |
+| `POST /api/v1/datasets/{ds}/git-sync/remotes/{remote}/sync` | `write`, see below | Enqueues a run for an allowed ref and answers `202` with the run's `Location`, or `200` for a repeated `idempotencyKey`. |
+| `GET /api/v1/datasets/{ds}/git-sync/remotes/{remote}/runs/{id}?ref=` | the requester | Shows a manual run to the caller who asked for it and to admins of every branch and graph. |
+| `POST /api/v1/datasets/{ds}/git-sync/webhook/{remote}` | HMAC signature | Verifies a GitHub or Standard Webhooks delivery and enqueues a run of the pushed ref. |
 
 A webhook run writes the tracking and target branches under Git sync's own authority, so
 configuring remotes needs `admin` on every branch and graph of the dataset. An admin

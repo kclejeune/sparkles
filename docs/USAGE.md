@@ -53,11 +53,11 @@ Linux HTTP clients use the system CA store when available. The server and CLI
 also start on [minimal images without a CA store](#images-and-variants).
 
 ```sh
-sparkles serve --data ./data --port 3030   # UI at http://localhost:3030/ui/
+sparkles serve --data-dir ./data --port 3030   # UI at http://localhost:3030/ui/
 ```
 
 Set `--port 0` to let the operating system choose the TCP port. The server logs the
-bound address on stderr during startup when INFO logging is enabled. Use `/$/ready` to check when the
+bound address on stderr during startup when INFO logging is enabled. Use `/api/v1/server/ready` to check when the
 datasets are open.
 
 The server and CLI use the [mimalloc](https://github.com/microsoft/mimalloc) allocator,
@@ -66,8 +66,8 @@ through the default `mimalloc` Cargo feature of `sparkles-server`. A build with
 `malloc_trim` instead. `sparkles serve` returns free heap memory to the operating system
 once no request has been active for one second. While requests run, mimalloc returns pages
 about 250 ms after they are freed instead of its default of one second, which holds less
-memory resident and faults more pages back in. `sparkles infer` and
-`sparkles reason run` return them at once. `MIMALLOC_PURGE_DELAY` sets another delay in
+memory resident and faults more pages back in. `sparkles graph reason run` and
+`sparkles graph reason run` return them at once. `MIMALLOC_PURGE_DELAY` sets another delay in
 milliseconds.
 
 The `sparkles` library leaves the allocator to the application that embeds it. The Python
@@ -160,7 +160,7 @@ front of it, the server can serve HTTPS itself:
 
 ```sh
 sparkles serve --host 0.0.0.0 --port 443 --auth-config /etc/sparkles/auth.toml \
-  --tls-cert /etc/sparkles/fullchain.pem --tls-key /etc/sparkles/key.pem --loc wiki=db/wiki
+  --tls-cert /etc/sparkles/fullchain.pem --tls-key /etc/sparkles/key.pem --mount wiki=db/wiki
 ```
 
 `--tls-cert` is a PEM file with the server's certificate first and its intermediates
@@ -242,7 +242,7 @@ bundle of CAs. Smart cards such as a CAC, a PIV card or a YubiKey work this way,
 sparkles serve --host 0.0.0.0 --port 443 --auth-config /etc/sparkles/auth.toml \
   --tls-cert /etc/sparkles/fullchain.pem --tls-key /etc/sparkles/key.pem \
   --tls-client-ca /etc/sparkles/client-cas.pem --tls-client-auth optional \
-  --tls-client-crl /var/lib/sparkles-crl --loc wiki=db/wiki
+  --tls-client-crl /var/lib/sparkles-crl --mount wiki=db/wiki
 ```
 
 The handshake only verifies the certificate. The `[tls]` table of the auth configuration
@@ -253,7 +253,7 @@ except the replication routes of a listed peer.
 With `--tls-client-auth optional`, a client without a certificate can still use a
 password, a token or a session. With `required`, the handshake fails without a verified
 certificate, and that includes health checks and metrics scrapes on the same port.
-`sparkles ping` presents the certificate that `--tls-identity` or `SPARKLES_TLS_IDENTITY`
+`sparkles server ready` presents the certificate that `--tls-identity` or `SPARKLES_TLS_IDENTITY`
 names, so a container's health check works once that variable is set.
 
 `--tls-client-crl` names a CRL in PEM or DER, or a directory of `.crl`, `.pem` and `.der`
@@ -280,7 +280,7 @@ minimum. The CA bundle is read once at startup, so a change to it needs a restar
 
 #### Connecting with a client certificate
 
-Every command that takes `--server`, along with `sparkles auth`, `sparkles ping` and the
+Every command that takes `--server`, along with `sparkles auth`, `sparkles server ready` and the
 MCP bridge, can present a client certificate. `--tls-identity FILE` reads a certificate
 chain and its private key from one PEM file:
 
@@ -354,7 +354,7 @@ socket.
 
 ```sh
 sparkles serve --unix-socket /run/sparkles/http.sock --rate-limit-trusted-proxy unix \
-  --auth-config /etc/sparkles/auth.toml --loc wiki=db/wiki
+  --auth-config /etc/sparkles/auth.toml --mount wiki=db/wiki
 ```
 
 When the header holds several values, the last one counts. The proxy should overwrite the
@@ -408,9 +408,9 @@ the same limits with counts of its own, so it still answers when the main listen
 A dataset `ds` has the Fuseki-style endpoints `/ds/sparql`, `/ds/update`, `/ds/data`
 (GSP), `/ds/upload` and `/ds/patch` (RDF Patch). The server also has `/$/datasets`, `/$/stats/ds`,
 `/$/compact/ds`, `/$/backup/ds` and `/$/tasks` (see [API.md](API.md)). `--mem NAME` adds
-an in-memory dataset, and `--loc NAME=PATH` serves an existing database.
+an in-memory dataset, and `--mount NAME=PATH` serves an existing database.
 
-`/$/ping` is the liveness check and `/$/ready` the readiness check. The server listens
+`/$/ping` is the liveness check and `/api/v1/server/ready` the readiness check. The server listens
 before its datasets open, so `/$/ping` answers while they open and says nothing about
 them. A dataset that fails to open leaves the others serving and the server `degraded`
 and not ready. `--ready-ignore-failed` keeps it ready and `--require-all-datasets` stops
@@ -432,10 +432,10 @@ Each health check has one purpose:
 | Check | Use it for |
 |---|---|
 | `/$/ping` | Liveness, and startup checks that only wait for the process. A server that is opening large datasets, or has one that failed to open, still answers. |
-| `/$/ready` | Deciding whether traffic reaches the server, and waiting before a script sends its first query. |
-| `/$/ready/{ds}` | Routers and monitors that depend on one dataset. It also needs the server to be ready, so another dataset that failed to open makes it answer `503` unless `--ready-ignore-failed` is set. |
+| `/api/v1/server/ready` | Deciding whether traffic reaches the server, and waiting before a script sends its first query. |
+| `/api/v1/datasets/{ds}/ready` | Routers and monitors that depend on one dataset. It also needs the server to be ready, so another dataset that failed to open makes it answer `503` unless `--ready-ignore-failed` is set. |
 
-`/$/ready` returns `503` once shutdown starts on SIGINT or SIGTERM. After `--shutdown-grace`
+`/api/v1/server/ready` returns `503` once shutdown starts on SIGINT or SIGTERM. After `--shutdown-grace`
 seconds the server cancels outstanding requests. A write already committing finishes its
 commit, so check the [shutdown rules](API.md#shutdown) and the commit history before retrying
 an interrupted write.
@@ -445,14 +445,14 @@ request is logged once under the `sparkles::access` target.
 
 ### Previewing a write
 
-Run `sparkles update --loc` with `--dry-run` to preview a SPARQL update against the head
+Run `sparkles update --store` with `--dry-run` to preview a SPARQL update against the head
 of an existing local database. Use `--branch NAME` to select an existing branch. Sparkles
 takes the normal exclusive writer locks and runs startup recovery, which can repair
 existing files and record the process ID in each lock file. The update runs through
 the same engine, validation and storage checks as a real write and rolls back its changes.
 
 ```sh
-sparkles update --loc db --dry-run --format json --changes 20 --update migration.ru
+sparkles update --store db --dry-run --format json --changes 20 --update migration.ru
 ```
 
 The default report is human-readable. `--format json` writes the preview document to
@@ -472,7 +472,7 @@ Inference previews use graph storage and cannot fetch or refresh imports.
 ```sh
 sparkles load --server http://localhost:3030 --dataset ds --dry-run people.ttl
 sparkles patch --server http://localhost:3030 --dataset ds --dry-run change.rdfp
-sparkles infer --server http://localhost:3030 --dataset ds --dry-run --profile rdfs
+sparkles graph reason run --server http://localhost:3030 --dataset ds --dry-run --profile rdfs
 ```
 
 The command first reads the server's API description and sends no data to a server that
@@ -483,7 +483,7 @@ printed. The preview of a patch that aborts itself has the outcome `no-change`. 
 inference preview on a server without `--profile` or `--rules` uses the endpoint's default
 rather than the inputs of the last run, and the server's own limit applies unless
 `--max-inferred` is given. `infer --server` only previews, and
-`POST /$/reason/{ds}` starts a materialization there. A read-only server
+`POST /api/v1/datasets/{ds}/reasoning` starts a materialization there. A read-only server
 accepts write previews only with `--allow-dry-runs`. The
 [bulk estimate](API.md#write-previews) sizes an upload before it runs.
 
@@ -535,7 +535,7 @@ Fuseki's `patch` operation is `/ds/patch`, which applies an RDF Patch in one com
 It takes `POST` and `PATCH`, the text form `application/rdf-patch`, and also the binary
 form `application/rdf-patch+thrift` that Fuseki refuses. A `POST` of a patch to `/ds`
 works too. A patch whose `prev` header names a commit of the dataset applies only while
-that commit is the head, so a chain of patches from `/ds/diff` or `/ds/changes` stops at
+that commit is the head, so a chain of patches from `/api/v1/datasets/ds/diff` or `/api/v1/datasets/ds/change-feed` stops at
 the first gap. [API.md](API.md#applying-rdf-patch) has the details.
 
 ```sh
@@ -577,16 +577,16 @@ sh sparkles/serve.sh     # extra arguments go to sparkles serve
 
 The directory holds these files:
 
-* `serve.sh` runs `sparkles serve` with the converted flags, such as `--loc`, `--mem`,
+* `serve.sh` runs `sparkles serve` with the converted flags, such as `--mount`, `--mem`,
   `--text`, `--geo`, `--rdfs`, `--timeout` and `--union-default-graph`.
 * `load.sh` moves the data. Sparkles cannot read TDB files, so for each TDB2 database it
   runs Jena's `tdb2.tdbdump` and loads the dump with `sparkles load`. It also loads the
   files that `ja:data` and `ja:externalContent` name, and materializes inferences with
-  `sparkles infer`.
+  `sparkles graph reason run`.
 * `auth.toml` is the auth configuration, written when the configuration has users or
   access rules. Users come from `shiro.ini` or from the file that `fuseki:passwd` names.
   Plain-text passwords are hashed with argon2id, and a user whose password is already
-  hashed is left commented out until you add a hash from `sparkles auth hash`. Shiro's
+  hashed is left commented out until you add a hash from `sparkles auth config hash`. Shiro's
   `[urls]` rules, `fuseki:allowedUsers` and graph access control become grants. Where
   Sparkles cannot express a rule exactly, the grant gives less access, never more.
 * `datasets/NAME/` holds a dataset's `text.json`, `geo.json`, RDFS schema and rules.
@@ -640,7 +640,7 @@ A member of `tenant-a` sees the default graph, the reference graphs and its own 
 Its queries, Graph Store reads, searches, schema pages and diffs cover those graphs only,
 and the other tenants' graphs behave as if they did not exist. Its writes may change only
 `https://example.org/tenant/a/*`. Routes that summarize the whole dataset, such as
-`/$/stats/crm`, refuse it with `403`. `sparkles auth check --config FILE` validates the
+`/$/stats/crm`, refuse it with `403`. `sparkles auth config check --config FILE` validates the
 grants. [API.md](API.md#graph-level-access-control) describes every rule and maps
 Fuseki's `access:entry` and `fuseki:allowedUsers` settings onto grants.
 
@@ -680,7 +680,7 @@ Everyone with `staff = "read"` reads the dataset without salaries and without ot
 people's expense reports. A member of `hr` also reads and writes salaries. The triples
 stay hidden in every answer, including counts, searches, schema pages, exports and diffs,
 and writing a protected triple without the protection lifted fails with `403`.
-`sparkles auth check --config FILE` validates the protections and their patterns.
+`sparkles auth config check --config FILE` validates the protections and their patterns.
 [API.md](API.md#protections-of-triples) describes the rules, the caller variables, what
 happens to materialized inferences, and the limits.
 
@@ -773,7 +773,7 @@ The watcher follows roots, includes and live references.
 A failed reload keeps the previous generation and watch set. Settings, models,
 rate limits, connections and sources reload together. Listener and dataset
 changes and changes to the paths of auth, backup and replication files need
-a restart. `GET /$/settings` lists these differences in `pendingRestartFields`.
+a restart. `GET /api/v1/server/settings` lists these differences in `pendingRestartFields`.
 Edits to the contents of the original policy files still reload live.
 
 ```json
@@ -867,7 +867,7 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | `--max-rows-produced N` | `0` | Rows that all the operators of one query produce together; `0` means unlimited. It caps the work of a query independently of the machine's speed. |
 | `--max-query-body-mb N` | `16` | Largest SPARQL query body, which also covers explain and `/shacl` shapes; `0` means unlimited. A larger body gets `413`. |
 | `--max-update-body-mb N` | `256` | Largest SPARQL update body; `0` means unlimited. Bulk data goes through the Graph Store or `/upload`. |
-| `--max-admin-body-mb N` | `16` | Largest `/$/…` or prefix-change body; `0` means unlimited. `/$/auth/*` bodies are capped at 64 KiB. |
+| `--max-admin-body-mb N` | `16` | Largest `/api/v1/…`, `/$/…`, or prefix-change body; `0` means unlimited. `/api/v1/auth/*` bodies are capped at 64 KiB. |
 | `--max-upload-mb N` | `4096` | Largest Graph Store write or upload body; `0` means unlimited. The body is streamed to a temporary file and counted after HTTP decompression. |
 
 #### Storage and background tasks
@@ -881,12 +881,12 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | `--watch-config[=BOOL]` | on (Unix, with a reloadable file) | Watch reloadable files for changes. Disable with `--watch-config=false` or `SPARKLES_WATCH_CONFIG=0`. |
 | `--max-tasks N` | CPU-scaled (`2..=8`) | Background tasks that may run at once: compaction, clones, reasoning, full-text, spatial and vector index builds, and N-Quads backups. More tasks wait as `queued`. `0` means no limit. |
 | `--max-clones N` | CPU-scaled (`1..=4`) | Clones that may run at once, within `--max-tasks`. More clones wait as `queued`, and other tasks still start in free slots. `0` leaves only the limit of `--max-tasks`. |
-| `--no-auto-compact` | | Never compact automatically. `POST /$/compact/{ds}` and `sparkles compact` still work. See [Automatic compaction](#automatic-compaction). |
+| `--no-auto-compact` | | Never compact automatically. `POST /$/compact/{ds}` and `sparkles dataset compact` still work. See [Automatic compaction](#automatic-compaction). |
 | `--backup-config FILE` | | TOML file with the backup repositories, policies, credential sources and the limits on repositories registered through the API. Also `$SPARKLES_BACKUP_CONFIG`. Re-read on SIGHUP, and read-only through the API. |
 | `--segment-tier-config FILE` | | TOML file with the S3 bucket and the local cache for the cold ranges of `partitioned` datasets. Also `$SPARKLES_SEGMENT_TIER_CONFIG`. Read at startup only. See [Segment tier](#segment-tier). |
 | `--backup-max-tasks N` | CPU-scaled (`1..=4`) | Backup, restore, verify and GC tasks that may run at once. More wait as `queued`. |
 
-Low free space returns `507`. Use `sparkles quota` or `/$/quota/{ds}` to
+Low free space returns `507`. Use `sparkles config show quota` or `/api/v1/datasets/{ds}/settings/quota` to
 override a dataset's limit. Growth beyond the quota returns `507`.
 Deletes and shrinking replacements can bring usage down if the disk has enough free space.
 
@@ -899,8 +899,8 @@ See [configuration reload](#configuration-reload) for mounted files.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--format-endpoint on\|authenticated\|off` | `on` | Allow [formatting](API.md#formatting) for all admitted callers, require authentication (`401`) or disable the route (`404`). |
-| `--format-max-mb N` | `16` | Largest `POST /$/format` body; `0` means unlimited. |
-| `--format-timeout S` | `10` | Seconds a `POST /$/format` request may take, including the wait for a free slot (one per core). A slower request gets `408`. |
+| `--format-max-mb N` | `16` | Largest `POST /api/v1/tools/format` body; `0` means unlimited. |
+| `--format-timeout S` | `10` | Seconds a `POST /api/v1/tools/format` request may take, including the wait for a free slot (one per core). A slower request gets `408`. |
 | `--vector-memory-mb N` | `4096` | Limit packed vectors and HNSW graphs per index generation. Excess builds report `over-budget` and searches return `507`. This flag is global. |
 | `--algo-threads N` | half the cores | Share these threads across graph algorithms. Waiting for threads counts against the timeout. This flag is global. |
 | `--algo-max-threads-per-call N` | `4` | Threads one graph-algorithm call may take, whatever `algo:concurrency` asks for. A global flag. |
@@ -913,7 +913,7 @@ See [configuration reload](#configuration-reload) for mounted files.
 |---|---|---|
 | `--text NAME[=FILE]` | | Enable full-text search for a dataset. `FILE` is a `text.json`-shaped configuration file. |
 | `--validate NAME[=FILE]` | | Validate the whole dataset at startup with stored settings or a [guard file](API.md#write-time-validation). |
-| `--rdfs NAME=FILE` | | Save the schema for [RDFS on read](API.md#rdfs-on-read), as with `PUT /$/rdfs/{ds}`. |
+| `--rdfs NAME=FILE` | | Save the schema for [RDFS on read](API.md#rdfs-on-read), as with `PUT /api/v1/datasets/{ds}/settings/rdfs`. |
 | `--fuseki-config PATH` | | Convert a [Fuseki configuration](#migrating-from-fuseki) at startup. CLI flags take precedence and unsupported entries stop startup. |
 | `--gsp-direct-naming[=NAME[=read\|read-write]]` | off | Interpret request URLs as graph names for all datasets or a [specific dataset](#fuseki-and-jena-clients). |
 | `--geo NAME[=FILE]` | | Enable a spatial index during startup, optionally using a `geo.json` configuration file. |
@@ -922,7 +922,7 @@ See [configuration reload](#configuration-reload) for mounted files.
 | `--geo-grids DIR` | | Load NTv2 and NADCON datum shift grids before registering CRS definitions. |
 | `--geo-crs FILE` | | Register [projected CRSs](API.md#crss-from-proj4-definitions) with a JSON map of IRIs to proj4 definitions. This global flag also reads `SPARKLES_GEO_CRS`. Unreadable files stop the command. |
 
-The `--validate` file uses the `PUT /$/validation/{ds}` request format.
+The `--validate` file uses the `PUT /api/v1/datasets/{ds}/settings/validation` request format.
 Shape and schema paths in `source` resolve relative to that file.
 With `--validate NAME=FILE`, a failed `reject` check stops startup. On success,
 the guard also checks subsequent writes. With `--validate NAME`, the server logs
@@ -1142,10 +1142,10 @@ others.
 | History cache | Materialized past states | `--history-cache-mb` |
 | Derived-table cache | Tables from demand reasoning | `--derived-table-cache-mb` |
 
-`/$/server/memory` shows the size and use of each cache. It breaks down the block, result and
+`/api/v1/server/memory` shows the size and use of each cache. It breaks down the block, result and
 SERVICE caches by dataset, and reports the history and derived-table caches for the whole
 server.
-`POST /$/cache/clear/{ds}` empties the result and SERVICE entries of one dataset.
+`POST /api/v1/datasets/{ds}/cache/evictions` empties the result and SERVICE entries of one dataset.
 
 #### Choosing a memory profile
 
@@ -1211,7 +1211,7 @@ dataset and 64 projections per process.
 The derived-table cache limits an estimate of retained table memory, not resident memory. A
 running query can keep a table alive after eviction, which reduces the allowance until the
 query ends. Operators with the metrics permission see its size, hits and misses in `/$/stats`
-and `/$/server/memory`. Other dataset readers do not receive these counters.
+and `/api/v1/server/memory`. Other dataset readers do not receive these counters.
 
 #### Warming up after a restart
 
@@ -1274,18 +1274,18 @@ eight. [API.md](API.md#disk-spill) has the details.
 ## Publishing linked data
 
 Register a vocabulary with a namespace and the datasets and graphs that hold its
-terms. Serve IRI lookups through `/$/ld` or `/$/ld/ns/{prefix}`. The
+terms. Serve IRI lookups through `/ld` or `/ld/ns/{prefix}`. The
 [resource catalog API](API.md#resource-catalog) manages the registration.
 
-Open `/$/ld/resources/{id}/doc` to browse a registered vocabulary or dataset, or
-`/$/ontology/{ds}/doc` to document the asserted ontology of a server dataset.
+Open `/ld/resources/{id}/doc` to browse a registered vocabulary or dataset, or
+`/api/v1/datasets/{ds}/ontology/doc` to document the asserted ontology of a server dataset.
 Use `download=true` to save a standalone HTML file. Exporting with an administrator's
 session includes all data that session can query, so use a caller with the intended
 reader's permissions when preparing a restricted export.
 
 ```sh
-curl -o anatomy.html 'http://localhost:3030/$/ld/resources/anatomy/doc?download=true'
-curl 'http://localhost:3030/$/ld/search?q=cardiac&ontology=anatomy&mode=prefix'
+curl -o anatomy.html 'http://localhost:3030/ld/resources/anatomy/doc?download=true'
+curl 'http://localhost:3030/ld/search?q=cardiac&ontology=anatomy&mode=prefix'
 ```
 
 Point OLS clients at `http://localhost:3030/ols4/api` for search, autocomplete,
@@ -1300,7 +1300,7 @@ arguments or [check the exit status](#cli-exit-status) when scripting.
 
 | Target | How to select it |
 |---|---|
-| A persistent database owned by the CLI | Use `--loc DIR`. Stop any server using the directory before opening it for writes. |
+| A persistent database owned by the CLI | Use `--store DIR`. Stop any server using the directory before opening it for writes. |
 | A dataset on a running server | Use `--server URL --dataset NAME` on commands that support HTTP. For other operations, use the [HTTP API](API.md). |
 | RDF files for one query | Use `sparkles query --data FILE --query QUERY.rq` to read the files in memory. |
 
@@ -1315,13 +1315,13 @@ Use one target per invocation. The command lists show alternatives. Replace
 
 ### Inspect a build
 
-`sparkles --version`, `sparkles -V` and `sparkles version` print the package version
-on one line. `sparkles version --verbose` and `sparkles --version --verbose` also
+`sparkles --version`, `sparkles -V` and `sparkles tools version` print the package version
+on one line. `sparkles tools version --verbose` and `sparkles --version --verbose` also
 show the Git commit, target triple, build profile, server features, allocator and
 available parallelism. The format list gives the reader and writer versions for
 each file kind and the version range for each settings file.
 
-`sparkles version --format json`, `sparkles --version --format json` and
+`sparkles tools version --format json`, `sparkles --version --format json` and
 `sparkles -V --format json` print the build details and the complete
 `formats` registry used by [migration checks](#upgrading-databases). It needs
 no database. A source archive without Git metadata reports `unknown` for
@@ -1351,8 +1351,8 @@ The CSV output has a `title` header and one row, `A book`.
 
 ```sh
 printf '%s\n' '<https://example.org/book> <https://example.org/title> "A book" .' > books.ttl
-sparkles load --create --loc books books.ttl
-sparkles query --loc books --results csv 'SELECT ?title { ?book <https://example.org/title> ?title }'
+sparkles load --create --store books books.ttl
+sparkles query --store books --format csv 'SELECT ?title { ?book <https://example.org/title> ?title }'
 ```
 
 For other inputs, choose a file syntax and a destination. To inspect a plan
@@ -1364,10 +1364,10 @@ error. For a query on a server, see
 [live query progress](API.md#live-query-progress).
 
 ```sh
-sparkles load    --loc db data/*.ttl.gz       # parallel bulk load (tdb2.tdbloader)
-sparkles load    --loc db data.trix data.rt   # TriX and Jena's binary syntaxes, read like the others
-sparkles load    --loc db people.csv --base http://ex.org/p/ --key id   # CSV and TSV tables, see below
-sparkles query   --loc db 'SELECT ?s { ?s ?p ?o } LIMIT 10'        # --results text|json|xml|csv|tsv, --explain, --time
+sparkles load    --store db data/*.ttl.gz       # parallel bulk load (tdb2.tdbloader)
+sparkles load    --store db data.trix data.rt   # TriX and Jena's binary syntaxes, read like the others
+sparkles load    --store db people.csv --base http://ex.org/p/ --key id   # CSV and TSV tables, see below
+sparkles query   --store db 'SELECT ?s { ?s ?p ?o } LIMIT 10'        # --format text|json|xml|csv|tsv, --explain, --time
 sparkles query   --data file.ttl --query q.rq # query files in memory (arq --data)
 ```
 
@@ -1376,7 +1376,7 @@ syntax or media type. Other files keep their own syntax. For example, both
 commands below read gzip data directly from a pipe.
 
 ```sh
-cat books.ttl.gz | sparkles load --loc books --format ttl --receipt json -
+cat books.ttl.gz | sparkles load --store books --format ttl --receipt json -
 cat books.ttl.gz | sparkles load --server http://localhost:3030 --dataset books --format ttl --receipt json -
 ```
 
@@ -1446,9 +1446,9 @@ or more on several threads, as [the API reference](API.md#compression) describes
 index building or a transactional change needs.
 
 ```sh
-sparkles load --loc db --parse-mode streaming clusters.rdf.xz
-sparkles load --loc db --parse-mode auto data.ttl.gz
-sparkles load --loc db --parse-mode streaming --jsonld-streaming ordered.jsonld.gz
+sparkles load --store db --parse-mode streaming clusters.rdf.xz
+sparkles load --store db --parse-mode auto data.ttl.gz
+sparkles load --store db --parse-mode streaming --jsonld-streaming ordered.jsonld.gz
 ```
 
 Ordinary JSON-LD allows keys in any order, so the parser may hold a large object in
@@ -1462,9 +1462,9 @@ parser is chosen and its limits.
 
 ### Query asserted or derived facts
 
-`sparkles query --loc` and `sparkles queries run` use the dataset's own settings, as the server
+`sparkles query --store` and `sparkles graph stored run` use the dataset's own settings, as the server
 does. RDFS on read follows `rdfs.json`, DESCRIBE follows `describe.json`, and the facts that
-`sparkles infer` materialized are part of the default graph while `reasoning.json` records them.
+`sparkles graph reason run` materialized are part of the default graph while `reasoning.json` records them.
 These options change the inference for one query:
 
 | Option | Effect |
@@ -1480,10 +1480,10 @@ also derives facts in this mode, and OWL 2 QL first rewrites the `WHERE` clause 
 resources. See [query-time reasoning](API.md#query-time-reasoning).
 
 ```sh
-sparkles query   --loc db --rdfs schema.ttl 'SELECT ?s { ?s ?p ?o } LIMIT 10'   # RDFS on read (--rdfs-graph IRI|default)
-sparkles query   --loc db --reasoning demand --profile owl-rl 'SELECT ?s { ?s ?p ?o } LIMIT 10'   # derive on demand (--rules FILE, --max-derived N)
-sparkles query   --loc db --describe scbd 'DESCRIBE <http://ex.org/a>'   # cbd|scbd|outgoing, --describe-labels
-sparkles query   --loc db --aggregate-errors spec 'SELECT (MIN(?v) AS ?m) { ?s ?p ?v }'   # jena (default)|sparkles|spec
+sparkles query   --store db --rdfs schema.ttl 'SELECT ?s { ?s ?p ?o } LIMIT 10'   # RDFS on read (--rdfs-graph IRI|default)
+sparkles query   --store db --reasoning demand --profile owl-rl 'SELECT ?s { ?s ?p ?o } LIMIT 10'   # derive on demand (--rules FILE, --max-derived N)
+sparkles query   --store db --describe scbd 'DESCRIBE <http://ex.org/a>'   # cbd|scbd|outgoing, --describe-labels
+sparkles query   --store db --aggregate-errors spec 'SELECT (MIN(?v) AS ?m) { ?s ?p ?v }'   # jena (default)|sparkles|spec
 ```
 
 ### Record a change
@@ -1491,8 +1491,8 @@ sparkles query   --loc db --aggregate-errors spec 'SELECT (MIN(?v) AS ?m) { ?s ?
 Apply SPARQL updates or RDF Patch files directly to a local database.
 
 ```sh
-sparkles update  --loc db 'INSERT DATA { <urn:book> <urn:title> "A book" }' # also LOAD <http…>
-sparkles patch   --loc db changes.rdfp        # apply RDF Patch files, one commit per file
+sparkles update  --store db 'INSERT DATA { <urn:book> <urn:title> "A book" }' # also LOAD <http…>
+sparkles patch   --store db changes.rdfp        # apply RDF Patch files, one commit per file
 ```
 
 `sparkles patch` applies RDF Patch files to a database, one commit per file, as the
@@ -1502,15 +1502,15 @@ form, as Jena names them, unless `--format text|binary` says otherwise. With `--
 --dataset NAME` the files go to the server's `/{ds}/patch` instead.
 
 `sparkles update`, `sparkles load` and `sparkles patch` take `--message TEXT`, which is stored with the
-commit they make and shown by `sparkles log` and `/$/commits`. With `--server`, the
+commit they make and shown by `sparkles log` and `/api/v1/datasets/{ds}/commits`. With `--server`, the
 message travels in the `Sparkles-Commit-Message` header, and each file that `load` sends
 becomes its own commit with the same message. A message is at most 1024 bytes of UTF-8
 with no control characters.
 
 ```sh
-sparkles update --loc db --message 'Add a title' 'INSERT DATA { <urn:book> <urn:title> "Second edition" }'
+sparkles update --store db --message 'Add a title' 'INSERT DATA { <urn:book> <urn:title> "Second edition" }'
 sparkles load   --server http://localhost:3030 --dataset ds --message 'Nightly import' data.ttl
-sparkles log    --loc db                      # the message follows each commit's columns
+sparkles log    --store db                      # the message follows each commit's columns
 ```
 
 A commit that skipped the dataset's write-time validation, through `--no-validate` or an
@@ -1531,49 +1531,49 @@ Pin the state before adding a second book. The current count is `2` and
 the snapshot count stays `1`. The diff shows the added title.
 
 ```sh
-sparkles snapshot create --loc books one-book
-sparkles update --loc books 'INSERT DATA { <https://example.org/second> <https://example.org/title> "Another book" }'
+sparkles branch snapshot create --store books one-book
+sparkles update --store books 'INSERT DATA { <https://example.org/second> <https://example.org/title> "Another book" }'
 count='SELECT (COUNT(*) AS ?n) { ?book <https://example.org/title> ?title }'
-sparkles query --loc books --results csv "$count"
-sparkles query --loc books --at snapshot:one-book --results csv "$count"
-sparkles diff --loc books snapshot:one-book head
+sparkles query --store books --format csv "$count"
+sparkles query --store books --at snapshot:one-book --format csv "$count"
+sparkles diff --store books snapshot:one-book head
 ```
 
 For other databases, choose a retained commit or snapshot before exporting,
 cloning or changing retention. The following commands illustrate the options.
 
 ```sh
-sparkles query    --loc db --at snapshot:release-1 'SELECT ?s { ?s ?p ?o } LIMIT 10'
-sparkles dump     --loc db --at time:2026-09-30T14:00:00Z > then.nq
-sparkles clone    --loc db --to sandbox --at commit:40
-sparkles diff     --loc db snapshot:release-1 head --graph http://ex.org/g
-sparkles diff     --loc db 40 head --format patch > changes.rdfp
-sparkles snapshot create   --loc db release-1 --note 'before the migration'
-sparkles snapshot create   --loc db tmp --expires 7d
-sparkles snapshot create   --loc db hot --at commit:40 --warm   # kept materialized
-sparkles snapshot retain   --loc db --keep-age 7d --max-bytes 20GiB
-sparkles snapshot schedule --loc db --prefix daily- --every 1d --keep-last 7
-sparkles snapshot catalog  --loc db --keep-commits 100000 --keep-age 90d
-sparkles snapshot gc       --loc db        # expire pins, make scheduled ones, collect, prune
+sparkles query    --store db --at snapshot:release-1 'SELECT ?s { ?s ?p ?o } LIMIT 10'
+sparkles dump     --store db --at time:2026-09-30T14:00:00Z > then.nq
+sparkles dataset clone    --store db --to sandbox --at commit:40
+sparkles diff     --store db snapshot:release-1 head --graph http://ex.org/g
+sparkles diff     --store db 40 head --format patch > changes.rdfp
+sparkles branch snapshot create   --store db release-1 --note 'before the migration'
+sparkles branch snapshot create   --store db tmp --expires 7d
+sparkles branch snapshot create   --store db hot --at commit:40 --warm   # kept materialized
+sparkles config set retention   --store db --keep-age 7d --max-bytes 20GiB
+sparkles config show retention --schedules --store db --prefix daily- --every 1d --keep-last 7
+sparkles config set retention --catalog  --store db --keep-commits 100000 --keep-age 90d
+sparkles branch snapshot gc       --store db        # expire pins, make scheduled ones, collect, prune
 ```
 
 A running server does the work of `snapshot gc` every minute. `snapshot catalog` sets how
 long the commit catalog keeps the metadata of commits that can no longer be read. Without
-it, every commit stays listed. Over HTTP the same features are `?at=`, `GET /{ds}/diff`,
-`/$/snapshots/{ds}` and `/$/history/{ds}`
+it, every commit stays listed. Over HTTP the same features are `?at=`, `GET /api/v1/datasets/{ds}/diff`,
+`/api/v1/datasets/{ds}/snapshots` and `/api/v1/datasets/{ds}/settings/retention`
 ([API: Point-in-time reads and snapshots](API.md#point-in-time-reads-and-snapshots)).
 
 ### Track a resource across commits
 
-`sparkles history` lists the recorded changes of a subject, predicate, object or graph
+`sparkles log --changes` lists the recorded changes of a subject, predicate, object or graph
 across commits, with each commit's time, author and message. It reads the change log,
 which keeps the changes after a compaction too
 ([API: History queries](API.md#history-queries)).
 
 ```sh
-sparkles history --loc db --subject http://example.org/alice
-sparkles history --loc db --predicate http://example.org/price --from time:2026-10-01T00:00:00Z
-sparkles history --loc db --subject http://example.org/alice --desc --limit 1   # the last change
+sparkles log --changes --store db --subject http://example.org/alice
+sparkles log --changes --store db --predicate http://example.org/price --from time:2026-10-01T00:00:00Z
+sparkles log --changes --store db --subject http://example.org/alice --desc --limit 1   # the last change
 ```
 
 With `--periods` the command lists the range of commits during which each quad held, in
@@ -1581,13 +1581,13 @@ place of its changes. An open end is printed as `now`, and a bound that the log 
 tell as `?`.
 
 ```sh
-sparkles history --loc db --subject http://example.org/alice --periods
+sparkles log --changes --store db --subject http://example.org/alice --periods
 ```
 
 The same queries run in SPARQL through `SERVICE <urn:x-sparkles:history#changes>` and
-`SERVICE <urn:x-sparkles:history#periods>`, and over HTTP as `GET /{ds}/history`.
+`SERVICE <urn:x-sparkles:history#periods>`, and over HTTP as `GET /api/v1/datasets/{ds}/changes`.
 
-A server also offers a change feed, `GET /{ds}/changes?after=N`. It lists the commits after
+A server also offers a change feed, `GET /api/v1/datasets/{ds}/change-feed?after=N`. It lists the commits after
 commit N with their changes, as JSON or as one RDF Patch per commit. With `wait=30` a
 request waits for the next commit, and with `Accept: text/event-stream` the commits arrive
 as server-sent events that resume after the last one a client saw. `graph=IRI` limits the
@@ -1595,10 +1595,10 @@ feed to the commits that touch one graph
 ([API: Change feed](API.md#change-feed)).
 
 ```sh
-curl 'http://localhost:3030/ds/changes?after=41&wait=30'
-curl -H 'Accept: application/rdf-patch' 'http://localhost:3030/ds/changes?after=41'
-curl -N -H 'Accept: text/event-stream' 'http://localhost:3030/ds/changes?after=41'
-curl 'http://localhost:3030/ds/changes?after=41&graph=http://example.org/staff'
+curl 'http://localhost:3030/api/v1/datasets/ds/change-feed?after=41&wait=30'
+curl -H 'Accept: application/rdf-patch' 'http://localhost:3030/api/v1/datasets/ds/change-feed?after=41'
+curl -N -H 'Accept: text/event-stream' 'http://localhost:3030/api/v1/datasets/ds/change-feed?after=41'
+curl 'http://localhost:3030/api/v1/datasets/ds/change-feed?after=41&graph=http://example.org/staff'
 ```
 
 The global flag `--commit-digests` makes a command record a change digest with every
@@ -1627,7 +1627,7 @@ An `--out` file replaces an existing one only after the new file is complete and
 Standard output can contain a partial dump after a failure, and the diagnostic reports the
 bytes confirmed. `--max-bytes` limits the encoded output, including any compression footer.
 
-A dump, backup, `sparkles git export` or `sparkles git write-tree` can check the licences in the
+A dump, backup, `sparkles branch git export` or `sparkles branch git write-tree` can check the licences in the
 resource catalog. `--license-policy warn`, the default, prints a warning for data whose licence
 blocks redistribution. `--license-policy enforce` refuses the export.
 
@@ -1639,43 +1639,43 @@ uses the server's policy, and can request enforcement from a Sparkles version th
 licence policy header.
 
 ```sh
-sparkles dump    --loc db > dump.nq
-sparkles dump    --loc db --out dump.nq.zst   # compression from the extension, or --compress
-sparkles dump    --loc db --out dump.trig.gz  # syntax from the extension too, or --format
-sparkles dump    --loc db --format ttl --merge   # every graph as one Turtle graph
-sparkles dump    --loc db --format nt --graph http://ex.org/g   # one graph's triples
+sparkles dump    --store db > dump.nq
+sparkles dump    --store db --out dump.nq.zst   # compression from the extension, or --compress
+sparkles dump    --store db --out dump.trig.gz  # syntax from the extension too, or --format
+sparkles dump    --store db --format ttl --merge   # every graph as one Turtle graph
+sparkles dump    --store db --format nt --graph http://ex.org/g   # one graph's triples
 sparkles dump    --server URL --dataset ds --out ds.rt   # a server's dataset, in RDF Thrift
-sparkles git write-tree --loc db --out tree/  # canonical per-graph Turtle/N-Quads tree (--branch, --at, --syntax)
-sparkles git verify     --dir tree/           # stream-verify manifest, layout, checksums and RDF (--no-checksums)
-sparkles git export     --loc db --out repo/  # export branch history to Git (--branch, --git-branch, --mode commits|squash)
-sparkles backup  --loc db --out backups/      # zstd; --compress gzip --level 9, --threads 8
-sparkles clone   --loc db --to sandbox        # independent copy with a new dataset ID
-sparkles clone   --loc db --to fork --jobs copy  # with its job records, unfinished work paused
-sparkles clone   --loc db --to part --graph default --graph 'http://ex.org/g/*'
+sparkles branch git write-tree --store db --out tree/  # canonical per-graph Turtle/N-Quads tree (--branch, --at, --syntax)
+sparkles branch git verify     --dir tree/           # stream-verify manifest, layout, checksums and RDF (--no-checksums)
+sparkles branch git export     --store db --out repo/  # export branch history to Git (--branch, --git-branch, --mode commits|squash)
+sparkles backup  --store db --out backups/      # zstd; --compress gzip --level 9, --threads 8
+sparkles dataset clone   --store db --to sandbox        # independent copy with a new dataset ID
+sparkles dataset clone   --store db --to fork --jobs copy  # with its job records, unfinished work paused
+sparkles dataset clone   --store db --to part --graph default --graph 'http://ex.org/g/*'
 ```
 
 ### Materialize and check inferences
 
-`sparkles infer run` writes derived facts. With no profile or rules file it uses
+`sparkles graph reason run` writes derived facts. With no profile or rules file it uses
 RDFS. Add `--check` to materialize first and then check consistency. To check
-the current data alone, use `sparkles infer --loc db --check` without profile,
+the current data alone, use `sparkles graph reason run --store db --check` without profile,
 rules or vocabulary options. For `infer run` and `shacl validate`, put global
 flags before the command family or after the subcommand.
 
 ```sh
-sparkles infer run --loc db --profile owl-rl    # materialize inferences, updating the last run when it can
-sparkles infer run --loc db --profile owl-rl --full   # materialize in full
-sparkles infer run --loc db --profile owl-rl --check  # materialize, then check
-sparkles infer   --loc db --status            # are the inferences up to date?
-sparkles infer   --loc db --check             # check the current data (exit 1 on violations)
-sparkles infer   --loc db --why 'ex:tom a ex:Animal'   # derivation trees of an inferred triple (exit 1 on none)
-sparkles infer run --loc db --profile owl-rl --threads 8   # evaluate the rules on 8 threads
-sparkles infer run --loc db --profile rdfs --max-inferred 200000000   # allow 200 million derived triples
-sparkles infer run --loc db --vocab geosparql --geo-default-geometry   # + GeoSPARQL axioms, default geometries
-sparkles infer run --loc db --ontology-graph http://ex.org/onto --imports fetch   # input graphs and owl:imports
+sparkles graph reason run --store db --profile owl-rl    # materialize inferences, updating the last run when it can
+sparkles graph reason run --store db --profile owl-rl --full   # materialize in full
+sparkles graph reason run --store db --profile owl-rl --check  # materialize, then check
+sparkles graph reason status   --store db             # are the inferences up to date?
+sparkles graph reason run   --store db --check             # check the current data (exit 1 on violations)
+sparkles graph reason explain   --store db --why 'ex:tom a ex:Animal'   # derivation trees of an inferred triple (exit 1 on none)
+sparkles graph reason run --store db --profile owl-rl --threads 8   # evaluate the rules on 8 threads
+sparkles graph reason run --store db --profile rdfs --max-inferred 200000000   # allow 200 million derived triples
+sparkles graph reason run --store db --vocab geosparql --geo-default-geometry   # + GeoSPARQL axioms, default geometries
+sparkles graph reason run --store db --ontology-graph http://ex.org/onto --imports fetch   # input graphs and owl:imports
 ```
 
-`sparkles infer` updates the materialization that `reasoning.json` records when its
+`sparkles graph reason run` updates the materialization that `reasoning.json` records when its
 rules are the same and monotonic and the commit diff still reaches its commit. It reads
 the previous closure from the database, removes what the removed triples no longer
 support and derives what the added triples support. It prints whether the run was
@@ -1701,16 +1701,16 @@ Use `summary`, `axioms` or `entities` for inspection. `edit` commits the
 specified changes. Examples with `ex:` assume the dataset declares that prefix.
 
 ```sh
-sparkles ontology summary  --loc db --inferences   # OWL 2 header, axiom and entity counts, unmapped triples, inference freshness
-sparkles ontology axioms   --loc db --type SubClassOf --about http://ex.org/Person   # functional-style syntax (--format json|owx|omn|obo|obographs, --inferences)
-sparkles ontology entities --loc db --kind Class --inferences   # list declared or inferred entities (--format text|json)
-sparkles ontology entity   ex:Professor --loc db --assertions --inferences   # entity report by IRI or prefixed name (--format text|json)
-sparkles ontology check    --loc db --profile el,rl --inferences   # OWL 2 profile checks (exit 1 when outside one)
-sparkles ontology check   onto.ttl --profile all     # check a file without a database
-sparkles ontology edit    --loc db --add new.json --remove old.json   # JSON axioms, in one commit
+sparkles graph ontology summary  --store db --inferences   # OWL 2 header, axiom and entity counts, unmapped triples, inference freshness
+sparkles graph ontology axioms   --store db --type SubClassOf --about http://ex.org/Person   # functional-style syntax (--format json|owx|omn|obo|obographs, --inferences)
+sparkles graph ontology entities --store db --kind Class --inferences   # list declared or inferred entities (--format text|json)
+sparkles graph ontology entity   ex:Professor --store db --assertions --inferences   # entity report by IRI or prefixed name (--format text|json)
+sparkles graph ontology check    --store db --profile el,rl --inferences   # OWL 2 profile checks (exit 1 when outside one)
+sparkles graph ontology check   onto.ttl --profile all     # check a file without a database
+sparkles graph ontology edit    --store db --add new.json --remove old.json   # JSON axioms, in one commit
 ```
 
-For OWL functional-style syntax (`.ofn`) and OWL/XML (`.owx`), `sparkles ontology`
+For OWL functional-style syntax (`.ofn`) and OWL/XML (`.owx`), `sparkles graph ontology`
 and `el_classify` require RFC 3987 IRIs by default. The `--iri-mode strict|lenient`
 option overrides `SPARKLES_IRI_MODE`. Both accept either value in any letter case.
 In lenient mode, the reader retries an invalid IRI after percent-encoding illegal
@@ -1723,28 +1723,28 @@ Classification reports a taxonomy. Check the result for unsatisfiable classes
 or partial coverage before relying on it. `--target` writes to a named graph.
 
 ```sh
-sparkles ontology classify --loc db --format text   # OWL 2 taxonomy (exit 1 when unsatisfiable)
-sparkles ontology classify --loc db --no-assertions   # the terminology alone, without the assertions
-sparkles ontology classify go.ofn > go-taxonomy.ofn  # classify a file without a database (--format ofn|owx|omn|obo|obographs)
-sparkles ontology classify go.ofn --el-only --format text   # OWL 2 EL rules alone: ELK's taxonomy
-sparkles ontology classify --loc db --target http://ex.org/taxonomy   # write the taxonomy to a graph
-sparkles ontology classify dl.ofn --timeout 10 --partial --format json   # what 10 s proved (exit 2 when partial)
-sparkles ontology dl-query "partOf some Cell" --loc db                   # DL query in Manchester syntax (--syntax functional|json, --file, --server)
-sparkles ontology parse "partOf some Cell" --loc db --format ofn         # parse Manchester syntax (--as axiom|dataRange|individual|literal)
-sparkles ontology guards --loc db > guards.ttl                           # axioms that data can break as closed-world SHACL shapes (--file, --server)
-sparkles ontology module --seed http://ex.org/Nucleus --kind bot --loc db   # the axioms that preserve every entailment over the seed (--file, --server)
-sparkles ontology module --seed http://ex.org/Nucleus --seed http://ex.org/Cell --file go.ofn --evaluate --slice retrieved.ttl   # entailments each slice keeps
+sparkles graph reason classify --store db --format text   # OWL 2 taxonomy (exit 1 when unsatisfiable)
+sparkles graph reason classify --store db --no-assertions   # the terminology alone, without the assertions
+sparkles graph reason classify go.ofn > go-taxonomy.ofn  # classify a file without a database (--format ofn|owx|omn|obo|obographs)
+sparkles graph reason classify go.ofn --el-only --format text   # OWL 2 EL rules alone: ELK's taxonomy
+sparkles graph reason classify --store db --target http://ex.org/taxonomy   # write the taxonomy to a graph
+sparkles graph reason classify dl.ofn --timeout 10 --partial --format json   # what 10 s proved (exit 2 when partial)
+sparkles graph reason dl-query "partOf some Cell" --store db                   # DL query in Manchester syntax (--syntax functional|json, --file, --server)
+sparkles graph ontology parse "partOf some Cell" --store db --format ofn         # parse Manchester syntax (--as axiom|dataRange|individual|literal)
+sparkles graph ontology guards --store db > guards.ttl                           # axioms that data can break as closed-world SHACL shapes (--file, --server)
+sparkles graph ontology module --seed http://ex.org/Nucleus --kind bot --store db   # the axioms that preserve every entailment over the seed (--file, --server)
+sparkles graph ontology module --seed http://ex.org/Nucleus --seed http://ex.org/Cell --file go.ofn --evaluate --slice retrieved.ttl   # entailments each slice keeps
 ```
 
-`sparkles ontology guards` prints the [shapes](API.md#ontology) and lists on standard error
+`sparkles graph ontology guards` prints the [shapes](API.md#ontology) and lists on standard error
 the axioms they do not enforce, with the reasons. `--severity warning` or `info` lowers
 their severity. The file is an ordinary shapes graph that a write guard takes:
 
 ```sh
-sparkles settings validation set --loc db --mode reject --shapes guards.ttl
+sparkles config set validation --store db --mode reject --shapes guards.ttl
 ```
 
-`sparkles ontology module` prints a locality module as a functional-style document, and
+`sparkles graph ontology module` prints a locality module as a functional-style document, and
 `--format json` prints the [API's answer](API.md#ontology). `--evaluate` classifies the
 ontology and its `bot`, `top` and `star` modules, the axioms that mention a seed entity,
 and the file `--slice` names. It reports how many of the subsumptions, unsatisfiable
@@ -1756,15 +1756,15 @@ For standalone files, choose the output syntax by extension. Chained
 operations pass their result to the next operation in the same process.
 
 ```sh
-sparkles ontology reason --input go.owl --output go-reasoned.ofn   # robot reason: writes .ofn, .owx, .omn, .obo, .json, .owl, .ttl or .nt (optional .gz)
-sparkles ontology reason --input go.owl --reasoner ELK --output go-elk.obo   # OWL 2 EL rules alone, writing OBO 1.4
-sparkles ontology reason --server http://localhost:3030 --dataset vocab relax reduce --output release.ofn
-sparkles ontology reduce --server http://localhost:3030 --dataset vocab --write-back
-sparkles ontology reduce --input x.owl --output y.json   # robot reduce: without the entailed subclass axioms, writing OBO Graphs JSON
-sparkles ontology relax  --input x.owl --output y.owx    # robot relax: subclass axioms from equivalences, writing OWL/XML
-sparkles ontology reason --input x.owl relax reduce --output y.omn   # a chain in one process, writing Manchester OWL syntax
-sparkles ontology materialize --input go.owl --term BFO:0000050 --output y.ofn   # robot materialize: direct part-of superclasses
-sparkles ontology materialize --input x.owl --term-file terms.txt reduce --output y.ofn   # properties from a file, then reduce
+sparkles graph ontology reason --input go.owl --output go-reasoned.ofn   # robot reason: writes .ofn, .owx, .omn, .obo, .json, .owl, .ttl or .nt (optional .gz)
+sparkles graph ontology reason --input go.owl --reasoner ELK --output go-elk.obo   # OWL 2 EL rules alone, writing OBO 1.4
+sparkles graph ontology reason --server http://localhost:3030 --dataset vocab relax reduce --output release.ofn
+sparkles graph ontology reduce --server http://localhost:3030 --dataset vocab --write-back
+sparkles graph ontology reduce --input x.owl --output y.json   # robot reduce: without the entailed subclass axioms, writing OBO Graphs JSON
+sparkles graph ontology relax  --input x.owl --output y.owx    # robot relax: subclass axioms from equivalences, writing OWL/XML
+sparkles graph ontology reason --input x.owl relax reduce --output y.omn   # a chain in one process, writing Manchester OWL syntax
+sparkles graph ontology materialize --input go.owl --term BFO:0000050 --output y.ofn   # robot materialize: direct part-of superclasses
+sparkles graph ontology materialize --input x.owl --term-file terms.txt reduce --output y.ofn   # properties from a file, then reduce
 ```
 
 ### Build and inspect search indexes
@@ -1772,13 +1772,13 @@ sparkles ontology materialize --input x.owl --term-file terms.txt reduce --outpu
 Build, inspect and manage full-text indexes, spatial indexes and CJK tokenizing dictionaries from the CLI.
 
 ```sh
-sparkles index text build --loc db --predicate http://www.w3.org/2000/01/rdf-schema#label --language en
-sparkles index text status --loc db
-sparkles index geo build --loc db --wgs84
-sparkles index geo rebuild --loc db
-sparkles index dict fetch ja-dict
-sparkles index dict install zh-dict --from dict.txt --license LICENSE
-sparkles index dict list --json
+sparkles index text build --store db --predicate http://www.w3.org/2000/01/rdf-schema#label --language en
+sparkles index text status --store db
+sparkles index geo build --store db --wgs84
+sparkles index geo rebuild --store db
+sparkles index text dict fetch ja-dict
+sparkles index text dict install zh-dict --from dict.txt --license LICENSE
+sparkles index text dict list --json
 ```
 
 The operations below apply to text and spatial indexes. `sparkles index --help` lists the other
@@ -1798,7 +1798,7 @@ standard error.
 When a persistent dataset opens with a missing or damaged text index, Sparkles rebuilds
 the index in the background. RDF queries and writes keep working. Text queries return
 `503` until the index is ready, and its state is `rebuilding` or `failed`. A disabled
-index answers `400`. `sparkles index text build --loc DB` completes a pending rebuild or
+index answers `400`. `sparkles index text build --store DB` completes a pending rebuild or
 retries a failed one.
 
 Closing the dataset, disabling text search or changing its configuration cancels the rebuild
@@ -1812,7 +1812,7 @@ the server rebuilds it when it opens the database. The `index geo` operations
 exit 2 in builds without `geo`. The `index text` operations likewise exit 2
 in builds without `text`.
 
-The `ja-dict`, `zh-dict` and `ko-dict` analyzers need dictionaries that `sparkles index dict`
+The `ja-dict`, `zh-dict` and `ko-dict` analyzers need dictionaries that `sparkles index text dict`
 installs, in a build with the `text-cjk-dict` feature. `fetch` downloads a pinned source, checks
 its SHA-256, compiles it and installs it with its license.
 
@@ -1822,7 +1822,7 @@ its SHA-256, compiles it and installs it with its license.
 | `ko-dict` | mecab-ko-dic 2.0.3, which Lucene's Nori is built from | A MeCab directory |
 | `zh-dict` | Lucene 9.11.1 SmartCN | A Lucene jar, a directory with `coredict` and `bigramdict` in `.mem` or `.txt` format, or a legacy word-frequency file |
 
-`sparkles index dict install-user ja-dict --from words.csv` installs a UTF-8 Kuromoji user
+`sparkles index text dict install-user ja-dict --from words.csv` installs a UTF-8 Kuromoji user
 dictionary. For Nori, the command takes `ko-dict` and a UTF-8 word list.
 
 An install writes `NAME.sdict`, the license and `NAME.json` to `--dir`, to `--data DATA` as
@@ -1841,13 +1841,13 @@ A text or spatial `PUT` returns `202` and a build task. Check the task before
 using the index. A configuration version the server cannot read returns `400`
 before it starts a build. Existing files remain in place.
 
-- `PUT /$/text/{ds}` accepts an unversioned object or a `text.json` object
+- `PUT /api/v1/datasets/{ds}/indexes/text` accepts an unversioned object or a `text.json` object
   with `format` equal to 1. Omitting `languages` leaves language stemming off.
   A change to this default requires measurements of stemming and rebuild costs.
-- `PUT /$/geo/{ds}` accepts `formatVersion` 1. An old `geo.json` without
+- `PUT /api/v1/datasets/{ds}/indexes/geo` accepts `formatVersion` 1. An old `geo.json` without
   `wgs84` keeps that option off on disk. Send `"wgs84": false` explicitly to
   preserve that behaviour because a new request defaults to true.
-- `PUT /$/vector/{ds}/{name}` takes one definition from the `indexes` map in
+- `PUT /api/v1/datasets/{ds}/indexes/vector/{name}` takes one definition from the `indexes` map in
   `vector.json`. Send each entry under its own name. Sending the whole file
   returns `400`. Creation returns `201` and replacement returns `200`. Both
   responses include `index` and `task`.
@@ -1861,14 +1861,14 @@ index with `--no-hnsw` takes no traversal setting.
 Create, inspect and populate named HNSW vector indexes locally or against a running server.
 
 ```sh
-sparkles index vector create --loc db --name emb --predicate http://example.org/emb   # dimension of the loaded vectors
-sparkles index vector list --loc db
+sparkles index vector create --store db --name emb --predicate http://example.org/emb   # dimension of the loaded vectors
+sparkles index vector list --store db
 sparkles index vector status --server URL --dataset NAME --name emb
-sparkles index vector create --loc db --name docs --predicate http://example.org/emb --dim 768 \
+sparkles index vector create --store db --name docs --predicate http://example.org/emb --dim 768 \
     --embed-url http://127.0.0.1:11434/v1/embeddings --embed-model nomic-embed-text \
     --embed-from http://www.w3.org/2000/01/rdf-schema#label
-sparkles index vector embed --loc db
-sparkles index vector reembed --loc db --name docs
+sparkles index vector embed --store db
+sparkles index vector reembed --store db --name docs
 ```
 
 `sparkles index vector create` saves a named index in `vector.json`, builds it and waits for the
@@ -1881,7 +1881,7 @@ in `--embed-config`, even before any vectors exist. Pass `--dim` when neither is
 local `create` without `--dim` opens only an existing database.
 
 With the `auth` build feature, `create`, `rebuild`, `drop`, `list`, `status` and `reembed`
-accept `--server URL --dataset NAME` in place of `--loc`. `embed` runs only on a local
+accept `--server URL --dataset NAME` in place of `--store`. `embed` runs only on a local
 database. See [vector indexes](API.md#vector-indexes).
 
 The web UI manages the same indexes. The dataset page has a card for each index, and an
@@ -1894,56 +1894,56 @@ search.
 ### Manage disk and server settings
 
 Inspect the store before scheduling maintenance. `sparkles log` and
-`sparkles check` can inspect a database held by a server. Run compaction
+`sparkles dataset verify` can inspect a database held by a server. Run compaction
 against a stopped database or through its server.
 
 ```sh
-sparkles stats --loc db --patterns
-sparkles log --loc db
-sparkles diff --loc db 41 42
-sparkles check --loc db
+sparkles dataset stats --store db --patterns
+sparkles log --store db
+sparkles diff --store db 41 42
+sparkles dataset verify --store db
 ```
 
-Run `sparkles compact --loc db` to merge updates into a new generation.
+Run `sparkles dataset compact --store db` to merge updates into a new generation.
 Add `--if-due` to respect the [automatic compaction policy](#automatic-compaction).
-For a disk limit, `sparkles quota --loc db` prints the quota. Set a new
+For a disk limit, `sparkles config show quota --store db` prints the quota. Set a new
 limit with `--max-mb`, use `0` for unlimited storage or restore the default
 with `--default`.
 
 ```sh
-sparkles quota --loc db --max-mb 10240
-sparkles quota --server URL --dataset db --max-mb 10240
-sparkles compaction --loc db --set deltaRatio=0.02
-sparkles describe-settings --loc db --set mode=scbd
+sparkles config set quota --store db --max-mb 10240
+sparkles config set quota --server URL --dataset db --max-mb 10240
+sparkles config set compaction --store db  deltaRatio=0.02
+sparkles config set describe --store db  mode=scbd
 ```
 
 Use `sparkles auth login` for remote queries, updates and loads.
-`sparkles ping 127.0.0.1:3030` checks `/$/ready` and exits with status 0
+`sparkles server ready 127.0.0.1:3030` checks `/api/v1/server/ready` and exits with status 0
 on HTTP `200`. For a single dataset, use [the named readiness check](#endpoints-and-operations).
 
 ### Shell completions and man pages
 
-`sparkles completions SHELL` prints a completion script for `bash`, `zsh`, `fish`,
+`sparkles tools completions SHELL` prints a completion script for `bash`, `zsh`, `fish`,
 `elvish` or `powershell`. The scripts complete subcommands, flags and the values of flags
 that take one of a fixed set, and they come from the same definition as `--help`, so they
 match the binary that printed them. Write the script where your shell looks for
 completions:
 
 ```sh
-sparkles completions bash > ~/.local/share/bash-completion/completions/sparkles
-sparkles completions zsh > ~/.zfunc/_sparkles      # a directory in $fpath
-sparkles completions fish > ~/.config/fish/completions/sparkles.fish
-sparkles completions powershell >> $PROFILE
+sparkles tools completions bash > ~/.local/share/bash-completion/completions/sparkles
+sparkles tools completions zsh > ~/.zfunc/_sparkles      # a directory in $fpath
+sparkles tools completions fish > ~/.config/fish/completions/sparkles.fish
+sparkles tools completions powershell >> $PROFILE
 ```
 
-`sparkles man --dir DIR` writes a man page for `sparkles` and one for each subcommand,
+`sparkles tools man --dir DIR` writes a man page for `sparkles` and one for each subcommand,
 such as `sparkles-serve.1` and `sparkles-auth-login.1`. Without `--dir` it prints
 `sparkles.1`. The Nix package installs the bash, zsh and fish completions and the man
 pages, so `man sparkles-serve` works after `nix profile install`.
 
-`sparkles openapi` prints the OpenAPI 3.1 description of the HTTP API, and
+`sparkles tools openapi` prints the OpenAPI 3.1 description of the HTTP API, and
 `--format yaml` prints it as YAML. A running server serves the same document at
-`/$/openapi.json` ([API.md](API.md#openapi-description)).
+`/api/v1/openapi.json` ([API.md](API.md#openapi-description)).
 
 `SPARKLES_IO_HINTS=off` maps the index and vocabulary files without access hints, so
 a page fault uses the device's normal read-ahead policy. With hints enabled, each
@@ -1958,15 +1958,15 @@ vocabulary files to the device as it writes them.
 `ui/build`, instead of the copy embedded in the binary. The Nix package sets it to its UI
 build, so that its binary needs no UI at compile time.
 
-`sparkles schema --loc db --format void` prints the schema report as a VoID description
+`sparkles graph schema --store db --format void` prints the schema report as a VoID description
 in Turtle, and `--format turtle` adds the declared RDFS/OWL schema. The server answers
-`GET /$/schema/{ds}` the same way when the request asks for Turtle or another RDF syntax
+`GET /api/v1/datasets/{ds}/schema` the same way when the request asks for Turtle or another RDF syntax
 ([API.md](API.md#schema-discovery)).
 
 ### Constraints next to the counts
 
 The schema report keeps what the data shows apart from what its SHACL shapes require.
-When a database has write-time SHACL validation, `sparkles schema` ends with the
+When a database has write-time SHACL validation, `sparkles graph schema` ends with the
 constraints of its shapes per class, and each line says whether a write that breaks the
 constraint is refused, committed with a warning, or not checked at all. `--shapes` names
 other shapes graphs to read, and `--shapes none` leaves the constraints out.
@@ -1974,14 +1974,14 @@ other shapes graphs to read, and `--shapes none` leaves the constraints out.
 triple counts:
 
 ```sh
-sparkles schema --loc db                                     # counts, then the guard's constraints
-sparkles schema --loc db --shapes http://example.org/shapes  # constraints of a shapes graph
-sparkles schema --loc db --subject-classes                   # which classes use each predicate
+sparkles graph schema --store db                                     # counts, then the guard's constraints
+sparkles graph schema --store db --shapes http://example.org/shapes  # constraints of a shapes graph
+sparkles graph schema --store db --subject-classes                   # which classes use each predicate
 ```
 
 An observed `max/subject 1` only describes the current data. A constraint such as
 `max 1  [reject-on-write]` is what stops the next write from adding a second value. The
-server gives the same layer in `GET /$/schema/{ds}` and `GET /$/schema/{ds}/constraints`,
+server gives the same layer in `GET /api/v1/datasets/{ds}/schema` and `GET /api/v1/datasets/{ds}/schema/constraints`,
 and the UI's schema browser shows it as SHACL chips next to the observed counts
 ([API](API.md#constraints-layer)).
 
@@ -1991,10 +1991,10 @@ and the UI's schema browser shows it as SHACL chips next to the observed counts
 compares the schema of two states of the database:
 
 ```sh
-sparkles schema --loc db --profiles                        # every class
-sparkles schema --loc db --profiles --class http://ex.org/Person --format json
-sparkles schema --loc db --diff 41                         # from commit 41 to the head
-sparkles schema --loc db --diff snapshot:before-import --to commit:57
+sparkles graph schema --store db --profiles                        # every class
+sparkles graph schema --store db --profiles --class http://ex.org/Person --format json
+sparkles graph schema --store db --diff 41                         # from commit 41 to the head
+sparkles graph schema --store db --diff snapshot:before-import --to commit:57
 ```
 
 A profile line such as
@@ -2005,7 +2005,7 @@ points at the class's instances. A diff prints one line per class or predicate t
 added or removed, and for a changed one each count, declaration or label that differs,
 such as `~ class http://ex.org/Person: observed.instances 2000 -> 2004`. Both states must
 still be readable, as they must be for `query --at`. The
-server offers the same as `GET /$/schema/{ds}/profiles` and `GET /$/schema/{ds}/diff`,
+server offers the same as `GET /api/v1/datasets/{ds}/schema/profiles` and `GET /api/v1/datasets/{ds}/schema/diff`,
 and the UI's schema browser shows the profile of the selected class and has a
 **Compare** dialog ([API](API.md#class-profiles)).
 
@@ -2029,7 +2029,7 @@ of a nonzero status depends on the command.
 | `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |
 | Backup and branch operations with interrupt handling | `130` | The operation was interrupted. |
 
-Use a command's documented result format for scripts. `query --results json` emits a
+Use a command's documented result format for scripts. `query --format json` emits a
 SPARQL results document, and `check --format json` emits an integrity report. Some
 commands use the same nonzero status for an operational error and a negative result.
 
@@ -2040,12 +2040,12 @@ commands use the same nonzero status for an operational error and a negative res
 CONSTRUCT and DESCRIBE.
 
 ```sh
-sparkles convert data.ttl --jsonld-mode compact                 # declare the prefixes of the data
-sparkles convert doc.jsonld --jsonld-mode expand                # expand an existing document
-sparkles dump --loc db --jsonld-mode flatten --context ctx.jsonld -o db.jsonld
-sparkles query --loc db --jsonld-mode frame --frame person.jsonld \
+sparkles tools convert data.ttl --jsonld-mode compact                 # declare the prefixes of the data
+sparkles tools convert doc.jsonld --jsonld-mode expand                # expand an existing document
+sparkles dump --store db --jsonld-mode flatten --context ctx.jsonld -o db.jsonld
+sparkles query --store db --jsonld-mode frame --frame person.jsonld \
   'CONSTRUCT WHERE { ?s ?p ?o }'
-sparkles convert doc.jsonld --jsonld-mode compact --context ctx.jsonld \
+sparkles tools convert doc.jsonld --jsonld-mode compact --context ctx.jsonld \
   --jsonld-context https://schema.org/=schema.jsonld            # supply a remote context
 ```
 
@@ -2071,30 +2071,30 @@ They match Jena's `riot`, `qparse`, `uparse`, `rdfdiff`, `rdfcompare`, `iri`, `l
 and `compare` commands also accept Jena's names as aliases.
 
 ```sh
-sparkles convert data.ttl.gz --output nt      # stream to N-Triples (default output: N-Quads)
-sparkles riot --syntax ttl --output trig < in # standard input needs --syntax, else N-Quads
-sparkles convert data.trig --output ttl --merge   # named graphs into the default graph
-sparkles convert big.nt --output nq --compress zstd > big.nq.zst   # --compress alone is gzip
-sparkles convert --count *.ttl                # triples (or quads) per file and a total
-sparkles convert --validate data.ttl          # syntax errors and term warnings, exit 1 on any
-sparkles convert --check data.ttl > out.nq    # convert, and warn about IRIs and language tags
-sparkles convert data.trix --output ttl       # Jena's TriX, RDF Thrift, RDF Protobuf and RDF/JSON too
-sparkles convert -r data/ -o all.nq.zst       # a directory tree into one file
-sparkles convert -r data/ --out-dir nt/ --format nt -j 4   # one file per input, 4 at a time
-sparkles convert -r data/ --include '*.ttl' --exclude 'drafts/**' --count
-sparkles convert people.csv --base http://ex.org/p/ --key id --output ttl   # CSV and TSV tables
-sparkles load --loc db --check --strict data.ttl   # the same checks before a load
-sparkles qparse 'SELECT ...'                  # the query, formatted
-sparkles qparse --print algebra,plan --query q.rq  # SPARQL algebra (SSE) and the physical plan
-sparkles qparse --syntax sparql --query q.rq  # strict SPARQL, without ARQ's extensions
-sparkles uparse --print algebra 'DELETE ...'  # the update as SPARQL algebra
-sparkles compare a.ttl b.nt                   # exit 0 when isomorphic, 1 with a diff, 2 on errors
-sparkles iri '<http://Example.org:80/a/../b>' # components, normal form, warnings
-sparkles langtag en-us zh-yue-HK en--ltr      # subtags, canonical case, warnings
-sparkles rsparql --service https://query.wikidata.org/sparql --query q.rq --results csv
-sparkles rupdate --service http://localhost:3030/ds/update 'INSERT DATA {...}'
-sparkles rset results.srj --results text      # JSON, XML or TSV results to another format
-sparkles rdfpatch changes.rdfp                # the rows of RDF Patch files, and their counts
+sparkles tools convert data.ttl.gz --output nt      # stream to N-Triples (default output: N-Quads)
+sparkles tools convert --syntax ttl --output trig < in # standard input needs --syntax, else N-Quads
+sparkles tools convert data.trig --output ttl --merge   # named graphs into the default graph
+sparkles tools convert big.nt --output nq --compress zstd > big.nq.zst   # --compress alone is gzip
+sparkles tools convert --count *.ttl                # triples (or quads) per file and a total
+sparkles tools convert --validate data.ttl          # syntax errors and term warnings, exit 1 on any
+sparkles tools convert --check data.ttl > out.nq    # convert, and warn about IRIs and language tags
+sparkles tools convert data.trix --output ttl       # Jena's TriX, RDF Thrift, RDF Protobuf and RDF/JSON too
+sparkles tools convert -r data/ -o all.nq.zst       # a directory tree into one file
+sparkles tools convert -r data/ --out-dir nt/ --format nt -j 4   # one file per input, 4 at a time
+sparkles tools convert -r data/ --include '*.ttl' --exclude 'drafts/**' --count
+sparkles tools convert people.csv --base http://ex.org/p/ --key id --output ttl   # CSV and TSV tables
+sparkles load --store db --check --strict data.ttl   # the same checks before a load
+sparkles tools parse-query 'SELECT ...'                  # the query, formatted
+sparkles tools parse-query --print algebra,plan --query q.rq  # SPARQL algebra (SSE) and the physical plan
+sparkles tools parse-query --syntax sparql --query q.rq  # strict SPARQL, without ARQ's extensions
+sparkles tools parse-update --print algebra 'DELETE ...'  # the update as SPARQL algebra
+sparkles tools compare a.ttl b.nt                   # exit 0 when isomorphic, 1 with a diff, 2 on errors
+sparkles tools iri '<http://Example.org:80/a/../b>' # components, normal form, warnings
+sparkles tools langtag en-us zh-yue-HK en--ltr      # subtags, canonical case, warnings
+sparkles query --endpoint --service https://query.wikidata.org/sparql --query q.rq --format csv
+sparkles update --endpoint --service http://localhost:3030/ds/update 'INSERT DATA {...}'
+sparkles tools result-set results.srj --format text      # JSON, XML or TSV results to another format
+sparkles tools patch changes.rdfp                # the rows of RDF Patch files, and their counts
 ```
 
 `convert` reads files or standard input (when no file or `-` is given), resolving syntax
@@ -2106,7 +2106,7 @@ N-Triples; Turtle-like text with `GRAPH` or `{` matches TriG and Turtle otherwis
 uniformly delimited lines match TSV or CSV. Ambiguous content (such as `{}`) errors and
 names both candidates, while unmatched stdin defaults to N-Quads.
 
-Besides the W3C syntaxes, `convert`, `load` and `query --results` support Jena's TriX
+Besides the W3C syntaxes, `convert`, `load` and `query --format` support Jena's TriX
 (`trix`), RDF Thrift (`rt`), RDF Protobuf (`rpb`) and RDF/JSON (`rj`). Compressed inputs
 are auto-detected as in `load`. Conversion streams in bounded memory, preserving input
 prefix declarations for Turtle, TriG and RDF/XML output. Quads in named graphs cannot be
@@ -2152,12 +2152,12 @@ components, the RFC 3986 normal form or the canonical case, and `--format json`.
 `qparse` uses the engine's own parser, and a syntax error exits with status 1. `--print` chooses
 the output:
 
-- The default is the query as `sparkles fmt` formats it.
+- The default is the query as `sparkles tools fmt` formats it.
 - `--print algebra` prints the SPARQL algebra in SSE, the form of Jena's
   `qparse --print=op`. The operators are close to Jena's but not the same, and generated
   names of aggregates and blank nodes print as `?.0` and `_:b0`.
 - `--print plan` prints the physical plan of `query --explain`. It is planned against an
-  empty database unless `--loc` or `--data` supplies one with real statistics.
+  empty database unless `--store` or `--data` supplies one with real statistics.
 
 Like Fuseki, `qparse` and `uparse` accept
 [Jena ARQ's syntax extensions](API.md#arq-syntax-extensions) by default.
@@ -2176,7 +2176,7 @@ Fuseki, QLever or Wikidata endpoint. For a Sparkles server, `query --server` nam
 server and dataset and sends the token of `sparkles auth login`.
 
 `rsparql` sends a query by GET, or as a POST form when it is long or `--post` is given.
-`--results text`, the default, prints result sets as a table and graphs as Turtle. The
+`--format text`, the default, prints result sets as a table and graphs as Turtle. The
 other formats are `json`, `xml`, `csv` and `tsv`, and for graphs `ttl`, `nt`, `nq`,
 `trig`, `jsonld` and `rdfxml`.
 
@@ -2193,16 +2193,16 @@ error exits with status 1 and names the line and column, or the row of a binary 
 
 ### Validating with SHACL and ShEx
 
-`sparkles shacl validate` and `sparkles shex validate` validate a database or data files
+`sparkles graph validate shacl` and `sparkles graph validate shex` validate a database or data files
 on request and exit with status 1 when the data does not conform. The original
-`sparkles shacl --shapes FILE` spelling also validates.
+`sparkles graph validate shacl --shapes FILE` spelling also validates.
 
 ```sh
-sparkles shacl validate --loc db --shapes shapes.ttl                  # a Turtle report; --format json|text
-sparkles shacl validate --data data.ttl --shapes shapes.shaclc --graph union
-sparkles shex validate --loc db --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
-sparkles shacl parse shapes.ttl > shapes.shaclc              # Turtle to SHACLC; --out turtle|nt|jsonld|rdfxml
-sparkles shex parse people.shex --out shexr > people.ttl     # ShExC to ShExR, ShExJ or ShExC
+sparkles graph validate shacl --store db --shapes shapes.ttl                  # a Turtle report; --format json|text
+sparkles graph validate shacl --data data.ttl --shapes shapes.shaclc --graph union
+sparkles graph validate shex --store db --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
+sparkles graph validate shacl --parse-only shapes.ttl > shapes.shaclc              # Turtle to SHACLC; --out turtle|nt|jsonld|rdfxml
+sparkles graph validate shex --parse-only people.shex --out shexr > people.ttl     # ShExC to ShExR, ShExJ or ShExC
 ```
 
 Both commands read the default graph unless `--graph` names another, and include the
@@ -2212,25 +2212,25 @@ shape map file (`--map`) or a single node (`--node`), and Jena's flag names as a
 
 ### Managing the write-time guard
 
-Use `sparkles settings validation` to inspect, install or disable the guard on a local
+Use `sparkles config show validation` to inspect, install or disable the guard on a local
 database. The guard validates the state each write would commit. See the
 [write-time validation API](API.md#write-time-validation) for server-managed datasets.
 
 ```sh
-sparkles settings validation status --loc db --format json
-sparkles settings validation set --loc db --mode reject --shapes shapes.ttl
-sparkles settings validation set --loc db --mode warn --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
-sparkles settings validation set --loc db --mode reject --lang combined --shapes shapes.ttl \
+sparkles config show validation --store db --format json
+sparkles config set validation --store db --mode reject --shapes shapes.ttl
+sparkles config set validation --store db --mode warn --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
+sparkles config set validation --store db --mode reject --lang combined --shapes shapes.ttl \
   --schema people.shex --schema-graph urn:schemas:shared \
   --shape-map 'PREFIX ex: <http://example.org/> {FOCUS a ex:Person}@ex:PersonShape'
-sparkles settings validation disable --loc db
+sparkles config reset validation --store db
 ```
 
-All three commands require `--loc`. The location selects the database when
+All three commands require `--store`. The location selects the database when
 `SPARKLES_SERVER` contains valid UTF-8. A non-UTF-8 value makes these nested
 commands exit with status 2 before opening the database. Explicit `--server` and `--insecure-http` are for
 remote settings. Use `--format json` on `status` for JSON output. The top-level
-`sparkles validation` command still accepts `--status`, `--mode reject|warn`, and `--off`
+`sparkles config reset validation` command still accepts `--status`, `--mode reject|warn`, and ``
 for the same operations.
 
 Both `shex validate` and `settings validation set` accept the
@@ -2242,7 +2242,7 @@ repeat `--outbound-allow` to restrict destinations.
 
 `settings validation set --lang combined` uses one mode and baseline policy for both
 guards. Use a [format 4 configuration](API.md#write-time-validation) with
-`serve --validate NAME=CONFIG.json` or `PUT /$/validation/{ds}` to set those independently.
+`serve --validate NAME=CONFIG.json` or `PUT /api/v1/datasets/{ds}/settings/validation` to set those independently.
 Local SHACL shapes files passed to `set` or a startup configuration can be up to 16 MiB.
 `--schema-graph` may accompany `--schema` or supply the whole ShEx schema. Load the
 named graph as ShExR before enabling the guard.
@@ -2261,24 +2261,24 @@ Validate panel retains its Turtle and SHACLC text editors.
 
 ### Drafting shapes from the data
 
-`sparkles schema --draft-shapes` writes SHACL shapes for the classes of a database, with
+`sparkles graph schema --draft-shapes` writes SHACL shapes for the classes of a database, with
 the cardinalities, node kinds, datatypes, classes, small value sets and languages that
 its instances have. Review the draft, then use it for write-time validation:
 
 ```sh
-sparkles schema --loc db --draft-shapes > shapes.ttl                 # the data conforms
-sparkles schema --loc db --draft-shapes --support 0.95 --closed      # rules most instances follow
-sparkles schema --loc db --draft-shapes --format shaclc > shapes.shaclc  # the SHACL Compact Syntax
-sparkles schema --loc db --draft-shapes --format shexc               # a ShEx schema and its shape map
-sparkles settings validation set --loc db --mode warn --shapes shapes.ttl
+sparkles graph schema --store db --draft-shapes > shapes.ttl                 # the data conforms
+sparkles graph schema --store db --draft-shapes --support 0.95 --closed      # rules most instances follow
+sparkles graph schema --store db --draft-shapes --format shaclc > shapes.shaclc  # the SHACL Compact Syntax
+sparkles graph schema --store db --draft-shapes --format shexc               # a ShEx schema and its shape map
+sparkles config set validation --store db --mode warn --shapes shapes.ttl
 ```
 
-Shapes files may be in any RDF syntax or in the SHACL Compact Syntax. `sparkles shacl`
-and `sparkles settings validation set` read a file ending in `.shaclc` or `.shc` as
+Shapes files may be in any RDF syntax or in the SHACL Compact Syntax. `sparkles graph validate shacl`
+and `sparkles config set validation` read a file ending in `.shaclc` or `.shc` as
 SHACLC. The database keeps write-time shapes as Turtle whatever syntax they came in
 ([API.md](API.md#shacl-compact-syntax-shaclc)).
 
-`sparkles shacl parse FILE…` converts shapes files between syntaxes, like Jena's `shacl
+`sparkles graph validate shacl --parse-only FILE…` converts shapes files between syntaxes, like Jena's `shacl
 parse`. It checks that each file is well-formed SHACL and prints it in the syntax of
 `--out`, which is `shaclc` by default and can also be `turtle`, `nt`, `jsonld` or
 `rdfxml`. Several files are printed one after another, each after a `# FILE` line. `-`
@@ -2292,7 +2292,7 @@ data conforms. With `--support 0.95`, a constraint is drafted when 95% of the in
 it applies to satisfy it. The comments in the output say how many instances each
 constraint would exclude, and list the candidates that missed the threshold. Turning the
 guard on in `warn` mode first shows what later writes would break before anything is
-rejected. The server offers the same as `GET /$/schema/{ds}/shapes`, and the UI's schema
+rejected. The server offers the same as `GET /api/v1/datasets/{ds}/schema/shapes`, and the UI's schema
 browser has a **Draft shapes** action that opens the draft in the dataset page's shapes
 editor or installs it as a guard in `warn` mode ([API](API.md#drafted-shapes)).
 
@@ -2307,27 +2307,27 @@ cat > adults.rq <<'EOF'
 PREFIX ex: <http://ex.org/>
 SELECT ?name WHERE { ?p ex:age ?age ; ex:name ?name FILTER(?age >= ?minAge) }
 EOF
-sparkles queries put --loc db adults --query adults.rq --param minAge:integer=18 \
+sparkles graph stored put --store db adults --query adults.rq --param minAge:integer=18 \
     --description "People at least minAge years old" --message "first version"
-sparkles queries run --loc db adults --set minAge=40
-sparkles queries list --loc db
-sparkles queries versions --loc db adults
+sparkles graph stored run --store db adults --set minAge=40
+sparkles graph stored list --store db
+sparkles graph stored versions --store db adults
 ```
 
-`sparkles queries run` runs the query with the database's DESCRIBE setting and RDFS on
+`sparkles graph stored run` runs the query with the database's DESCRIBE setting and RDFS on
 read, as the server does. A repeated `--set` gives a list parameter its values, and a
 stored update runs through the update engine and prints its counts and commit. `list`,
 `get` and `versions` read the stored queries without locking the database, so they also
 work while a server has it open. `put`, `delete` and `run` need the database to
-themselves when using `--loc`. Local commands use dataset-visible queries.
+themselves when using `--store`. Local commands use dataset-visible queries.
 
 All six commands accept `--server URL --dataset NAME`. The server authenticates
 the caller, resolves private definitions and enforces the dataset's access rules.
 For example, the following command requests the first version as JSON.
 
 ```sh
-sparkles queries run adults --server http://localhost:3030 --dataset people \
-    --version 1 --set minAge=40 --results json
+sparkles graph stored run adults --server http://localhost:3030 --dataset people \
+    --version 1 --set minAge=40 --format json
 ```
 
 The optional `--owner NAME` selects a private definition for a named operation.
@@ -2341,27 +2341,27 @@ The JVM equivalent is `ds.queries().update(name, params)`. Python's embedded
 catalog takes `owner=` for private definitions. JVM query parameters accept
 JSON arrays for list variables.
 
-On a server, `PUT /$/queries/{ds}/{name}` stores a definition, which needs `admin`
+On a server, `PUT /api/v1/datasets/{ds}/stored-queries/{name}` stores a definition, which needs `admin`
 unless it is a private query of the caller's own, and
-`GET /{ds}/queries/{name}?minAge=40` runs it with the caller's permissions, budgets and
+`GET /api/v1/datasets/{ds}/stored-queries/{name}/run?minAge=40` runs it with the caller's permissions, budgets and
 rate limits:
 
 ```sh
-curl -X PUT localhost:3030/$/queries/books/adults -H 'Content-Type: application/json' \
+curl -X PUT localhost:3030/api/v1/datasets/books/stored-queries/adults -H 'Content-Type: application/json' \
   -d '{"query": "PREFIX ex: <http://ex.org/> SELECT ?name WHERE { ?p ex:age ?age ; ex:name ?name FILTER(?age >= ?minAge) }",
        "parameters": {"minAge": {"type": "integer", "default": 18}}}'
-curl 'localhost:3030/books/queries/adults?minAge=40' -H 'Accept: text/csv'
+curl 'localhost:3030/api/v1/datasets/books/stored-queries/adults/run?minAge=40' -H 'Accept: text/csv'
 ```
 
 A definition with `kind: "update"` stores a SPARQL Update, which a `POST` runs through
 the write path of `/{ds}/update` with the caller's write grant:
 
 ```sh
-curl -X PUT localhost:3030/$/queries/books/finish -H 'Content-Type: application/json' \
+curl -X PUT localhost:3030/api/v1/datasets/books/stored-queries/finish -H 'Content-Type: application/json' \
   -d '{"kind": "update",
        "query": "PREFIX ex: <http://ex.org/> DELETE { ?b ex:status ?s } INSERT { ?b ex:status \"done\" } WHERE { ?b ex:status ?s FILTER(?b = ?book) }",
        "parameters": {"book": {"type": "iri"}}}'
-curl -X POST 'localhost:3030/books/queries/finish?dryRun=true' --data-urlencode 'book=<http://ex.org/b1>'
+curl -X POST 'localhost:3030/api/v1/datasets/books/stored-queries/finish/run?dryRun=true' --data-urlencode 'book=<http://ex.org/b1>'
 ```
 
 A stored update can carry `preconditions`, each an ASK query or SHACL shapes with the
@@ -2372,7 +2372,7 @@ and lets it write a branch, whose merge is the approval. `ifHead`, `ifVersion` a
 [Guarded stored updates](API.md#guarded-stored-updates) describes the rules.
 
 ```sh
-sparkles queries put finish --server http://localhost:3030 --dataset books --json finish.json
+sparkles graph stored put finish --server http://localhost:3030 --dataset books --json finish.json
 curl -X POST 'localhost:3030/books@review/queries/finish?ifVersion=1' \
   --data-urlencode 'book=<http://ex.org/b1>'
 ```
@@ -2385,9 +2385,9 @@ the run. [Governed metrics](API.md#governed-metrics) describes the definition, t
 of new versions and the refusals.
 
 ```sh
-sparkles queries put net-revenue --loc db --json net-revenue.json
-sparkles queries run net-revenue --loc db --by country
-curl 'localhost:3030/sales/queries/net-revenue?by=country'
+sparkles graph stored put net-revenue --store db --json net-revenue.json
+sparkles graph stored run net-revenue --store db --by country
+curl 'localhost:3030/api/v1/datasets/sales/stored-queries/net-revenue/run?by=country'
 ```
 
 Ask answers a question that names an approved metric or one of its aliases, such as
@@ -2411,12 +2411,12 @@ dataset costs little to keep current. A live query sends a client the same chang
 they happen.
 
 ```sh
-sparkles views put --loc db team-sizes \
+sparkles graph view put --store db team-sizes \
     'PREFIX org: <http://www.w3.org/ns/org#> SELECT ?team (COUNT(?p) AS ?n) WHERE { ?p org:memberOf ?team } GROUP BY ?team'
-sparkles views list --loc db
-sparkles views get --loc db team-sizes
-sparkles views explain --loc db 'SELECT ?p ?q WHERE { ?p <http://xmlns.com/foaf/0.1/knows>+ ?q }'
-sparkles query --loc db 'PREFIX view: <urn:x-sparkles:view#> SELECT * WHERE { SERVICE view:read { [] view:name "team-sizes" ; view:bind ?team, ?n } }'
+sparkles graph view list --store db
+sparkles graph view get --store db team-sizes
+sparkles graph view explain --store db 'SELECT ?p ?q WHERE { ?p <http://xmlns.com/foaf/0.1/knows>+ ?q }'
+sparkles query --store db 'PREFIX view: <urn:x-sparkles:view#> SELECT * WHERE { SERVICE view:read { [] view:name "team-sizes" ; view:bind ?team, ?n } }'
 ```
 
 `put` defines the view and waits for its first evaluation, and `get` shows its state, its
@@ -2431,15 +2431,15 @@ which ordinary queries read. `--graph` names the graph, and the default is
 place unless `--drop-graph` is given.
 
 ```sh
-sparkles views put --loc db colleagues --as-graph \
+sparkles graph view put --store db colleagues --as-graph \
     'PREFIX org: <http://www.w3.org/ns/org#> CONSTRUCT { ?a <urn:colleague> ?b } WHERE { ?a org:memberOf ?t . ?b org:memberOf ?t }'
-sparkles query --loc db 'SELECT * WHERE { GRAPH <urn:x-sparkles:view:colleagues> { ?a ?p ?b } }'
-sparkles views graphs --loc db
-sparkles views delete --loc db colleagues --drop-graph
+sparkles query --store db 'SELECT * WHERE { GRAPH <urn:x-sparkles:view:colleagues> { ?a ?p ?b } }'
+sparkles graph view graphs --store db
+sparkles graph view delete --store db colleagues --drop-graph
 ```
 
 A server keeps the graphs current after each commit. Commands on a local database update
-them only while `sparkles views` or a program that uses the views has it open, so the
+them only while `sparkles graph view` or a program that uses the views has it open, so the
 graph of a local database can be behind after `sparkles update`.
 
 A server whose policy restricts reads of the dataset requires `--declassify`, which
@@ -2455,12 +2455,12 @@ modes, and they stay attached.
 
 `sparkles query --live` follows a query on a server. It prints the result, then a block
 for each commit that changes it, with `+` before the rows the commit added and `-` before
-the rows it removed. `--results json` prints one JSON object per event instead.
+the rows it removed. `--format json` prints one JSON object per event instead.
 
 ```sh
 sparkles query --live --server http://localhost:3030 --dataset books \
     'SELECT ?book WHERE { ?book a <http://ex.org/Book> }'
-curl -N 'localhost:3030/books/live?query=SELECT%20%3Fb%20WHERE%20%7B%20%3Fb%20a%20%3Chttp%3A%2F%2Fex.org%2FBook%3E%20%7D'
+curl -N 'localhost:3030/api/v1/datasets/books/live?query=SELECT%20%3Fb%20WHERE%20%7B%20%3Fb%20a%20%3Chttp%3A%2F%2Fex.org%2FBook%3E%20%7D'
 ```
 
 The server counts live queries across all its datasets. `serve --max-live-queries`
@@ -2481,11 +2481,11 @@ only the resource's own triples (`outgoing`). It can also add the labels of link
 and limit the size and depth of a description:
 
 ```sh
-sparkles describe-settings --loc db                                  # print the setting
-sparkles describe-settings --loc db --set mode=scbd --set labels=true
-sparkles describe-settings --loc db --set maxTriples=10000 --set maxDepth=4
-sparkles describe-settings --loc db --default                        # back to the defaults
-sparkles describe-settings --server URL --dataset db --set mode=outgoing
+sparkles config show describe --store db                                  # print the setting
+sparkles config set describe --store db  mode=scbd --set labels=true
+sparkles config set describe --store db  maxTriples=10000 --set maxDepth=4
+sparkles config reset describe --store db                         # back to the defaults
+sparkles config set describe --server URL --dataset db  mode=outgoing
 ```
 
 The dataset page of the web UI shows the setting too. An admin of the dataset can change
@@ -2504,14 +2504,14 @@ modes and options.
 `sparkles query --server URL --dataset NAME --receipt` prints the
 [read receipt](API.md#read-receipts) of the answer as one line of JSON on standard error,
 after the answer has arrived. The receipt names the commit, the evidence, the reasoning in
-effect, the completion status and the limits. With `--results sparkles` the receipt is
+effect, the completion status and the limits. With `--format sparkles` the receipt is
 part of the answer's metadata and nothing is printed on standard error. A server without
 receipts, or a streamed answer that could still be cut, gives a message in its place.
 `--receipt` needs a server and does not apply to `--explain` or `--live`.
 
 ```sh
 sparkles query --server http://localhost:3030 --dataset books --receipt \
-  --results csv 'SELECT * { ?s ?p ?o } LIMIT 10' > rows.csv 2> receipt.json
+  --format csv 'SELECT * { ?s ?p ?o } LIMIT 10' > rows.csv 2> receipt.json
 ```
 
 The query page of the web UI asks for a receipt with every query. A badge above the
@@ -2527,7 +2527,7 @@ errors such as unbound values. `jena` is the default and gives Apache Jena's ans
 with `--server` as the request parameter `aggregate-errors`. `sparkles serve` uses it for the datasets that have
 no setting of their own, and the NixOS module's `services.sparkles.aggregateErrors`
 passes it on. [API.md](API.md#aggregate-errors) describes the readings, the per-dataset
-setting at `/$/aggregate-errors/{ds}` and the parameter, and the Python, Node.js and JVM
+setting at `/api/v1/datasets/{ds}/settings/aggregate-errors` and the parameter, and the Python, Node.js and JVM
 bindings take them as `aggregate_errors`, `aggregateErrors` and
 `Sparkles.AGGREGATE_ERRORS`, with the setting under `settings.aggregate_errors`,
 `settings.aggregateErrors` and `settings().aggregateErrors()`.
@@ -2540,11 +2540,11 @@ fields name classes and predicates. The server drafts one from the write-time gu
 SHACL shapes or from the data, and nothing is installed until someone reviews and puts it.
 
 ```sh
-sparkles graphql --loc db schema draft --source observed > schema.graphql
+sparkles graph graphql schema draft --store db --source observed > schema.graphql
 # review schema.graphql: rename types and fields, make fields lists or single values
-sparkles graphql --loc db schema put schema.graphql --message "first schema"
-echo '{ allPerson(first: 10) { nodes { name knows { name } } } }' | sparkles graphql --loc db run
-sparkles graphql --loc db schema get --api
+sparkles graph graphql schema put --store db schema.graphql --message "first schema"
+echo '{ allPerson(first: 10) { nodes { name knows { name } } } }' | sparkles graph graphql run --store db
+sparkles graph graphql schema get --store db --api
 ```
 
 A drafted type looks like this. The comments say what each decision rests on, such as a
@@ -2560,15 +2560,15 @@ type Person @rdf(iri: "ex:Person") {
 }
 ```
 
-On a server the same steps are `GET /$/graphql/{ds}/draft`, `PUT /$/graphql/{ds}` (it
-needs `admin`) and `POST /{ds}/graphql`. A GraphQL client such as GraphiQL or a code
-generator works against `/{ds}/graphql` with introspection:
+On a server the same steps are `GET /api/v1/datasets/{ds}/graphql/config/draft`, `PUT /api/v1/datasets/{ds}/graphql/config` (it
+needs `admin`) and `POST /api/v1/datasets/{ds}/graphql`. A GraphQL client such as GraphiQL or a code
+generator works against `/api/v1/datasets/{ds}/graphql` with introspection:
 
 ```sh
-curl 'localhost:3030/$/graphql/books/draft?source=observed' > schema.graphql
-curl -X PUT 'localhost:3030/$/graphql/books' -H 'Content-Type: application/graphql' \
+curl 'localhost:3030/api/v1/datasets/books/graphql/config/draft?source=observed' > schema.graphql
+curl -X PUT 'localhost:3030/api/v1/datasets/books/graphql/config' -H 'Content-Type: application/graphql' \
   --data-binary @schema.graphql
-curl localhost:3030/books/graphql -H 'Content-Type: application/json' \
+curl localhost:3030/api/v1/datasets/books/graphql -H 'Content-Type: application/json' \
   -d '{"query": "{ allPerson(first: 2, orderBy: [NAME_ASC]) { nodes { name } pageInfo { endCursor } } }"}'
 ```
 
@@ -2592,9 +2592,9 @@ A reviewed document is stored under a name and runs by that name.
 
 ```bash
 echo 'query($name: String!) { allPerson(filter: { name: { eq: $name } }) { nodes { id } } }' > named.graphql
-sparkles queries put --loc db PeopleNamed --query named.graphql --graphql --description "People with a name"
-sparkles queries run --loc db PeopleNamed --set name=Ann
-curl 'localhost:3030/books/queries/PeopleNamed?name=Ann'
+sparkles graph stored put --store db PeopleNamed --query named.graphql --graphql --description "People with a name"
+sparkles graph stored run --store db PeopleNamed --set name=Ann
+curl 'localhost:3030/api/v1/datasets/books/stored-queries/PeopleNamed/run?name=Ann'
 ```
 
 Setting `persistedOnly` to `true` in the configuration limits callers without `admin` to
@@ -2609,8 +2609,8 @@ nodes of each type:
 
 ```sh
 jq -Rs '{sdl: ., mutations: {}}' schema.graphql |
-  curl -X PUT 'localhost:3030/$/graphql/books' -H 'Content-Type: application/json' -d @-
-curl localhost:3030/books/graphql -H 'Content-Type: application/json' \
+  curl -X PUT 'localhost:3030/api/v1/datasets/books/graphql/config' -H 'Content-Type: application/json' -d @-
+curl localhost:3030/api/v1/datasets/books/graphql -H 'Content-Type: application/json' \
   -d '{"query": "mutation { createPerson(input: { name: \"Dee\" }) { id name } }"}'
 ```
 
@@ -2623,33 +2623,33 @@ and mutations, shows the generated schema, and drafts, edits and installs config
 
 ### Cypher
 
-`sparkles cypher` runs read-only openCypher queries on the same data as SPARQL, without a
+`sparkles graph cypher` runs read-only openCypher queries on the same data as SPARQL, without a
 mapping or a copy. Nodes are resources, labels are their `rdf:type` classes, properties
 are literal values, and relationships are triples between resources, whose properties come
 from RDF 1.2 reifiers.
 
 ```sh
-sparkles cypher --loc db 'MATCH (p:Person)-[:knows]->(f) RETURN p.name, f.name ORDER BY p.name'
-sparkles cypher --loc db --param min=30 --results json 'MATCH (p:Person) WHERE p.age > $min RETURN p'
-sparkles cypher --loc db --file query.cypher --at commit:12
-sparkles cypher --loc db --sparql 'MATCH (p:Person) RETURN count(p)'
-sparkles cypher --server http://localhost:3030 --dataset books 'MATCH (b:Book) RETURN b.title LIMIT 5'
+sparkles graph cypher --store db 'MATCH (p:Person)-[:knows]->(f) RETURN p.name, f.name ORDER BY p.name'
+sparkles graph cypher --store db --param min=30 --format json 'MATCH (p:Person) WHERE p.age > $min RETURN p'
+sparkles graph cypher --store db --file query.cypher --at commit:12
+sparkles graph cypher --store db --sparql 'MATCH (p:Person) RETURN count(p)'
+sparkles graph cypher --server http://localhost:3030 --dataset books 'MATCH (b:Book) RETURN b.title LIMIT 5'
 ```
 
 A bare name such as `Person` stands for the one class or predicate in use with that local
-name. `PREFIX` lines and names such as `ex::Person` select an IRI exactly. `--results`
+name. `PREFIX` lines and names such as `ex::Person` select an IRI exactly. `--format`
 takes `tsv` (the default), `csv`, `json`, `srj`, `xml` and `sparkles`, and `json` returns
 nodes and relationships with their properties. `--sparql` prints the SPARQL query that a
 Cypher query compiles to. Notifications, such as a name that nothing in the data has, go
 to standard error after the rows.
 
-On a server, `POST /{ds}/cypher` runs a query, and `PUT /$/cypher/{ds}` sets the dataset's
+On a server, `POST /api/v1/datasets/{ds}/cypher` runs a query, and `PUT /api/v1/datasets/{ds}/settings/cypher` sets the dataset's
 namespace, its names for IRIs, its language preference and its limit on path length:
 
 ```sh
-curl -X PUT 'localhost:3030/$/cypher/books' -H 'Content-Type: application/json' \
+curl -X PUT 'localhost:3030/api/v1/datasets/books/settings/cypher' -H 'Content-Type: application/json' \
   -d '{"namespace": "http://example.org/", "languages": ["en"]}'
-curl localhost:3030/books/cypher -H 'Content-Type: application/json' \
+curl localhost:3030/api/v1/datasets/books/cypher -H 'Content-Type: application/json' \
   -d '{"query": "MATCH (b:Book {title: $t}) RETURN b", "parameters": {"t": "Emma"}}'
 ```
 
@@ -2702,7 +2702,7 @@ sets the namespace of both, and `--key` names the column whose value names the r
 
 ```sh
 printf 'id,name\n7,Ann\n8,Bob\n' > people.csv
-sparkles load --loc db people.csv --base http://ex.org/p/ --key id
+sparkles load --store db people.csv --base http://ex.org/p/ --key id
 # <http://ex.org/p/7> <http://ex.org/p/name> "Ann" .   and so on
 ```
 
@@ -2712,13 +2712,13 @@ followed by `#`. Every value is a plain string, and an empty cell gives no tripl
 
 A CSVW metadata file gives the columns datatypes, null values, list separators and their
 own subjects, predicates and objects. It follows the W3C Metadata Vocabulary for Tabular
-Data, so other CSVW tools read the same files. `sparkles csv mapping` prints the default
+Data, so other CSVW tools read the same files. `sparkles tools map draft --input-format csv --format csvw` prints the default
 mapping as such a file, which is the easiest way to start one:
 
 ```sh
-sparkles csv mapping people.csv --base http://ex.org/p/ --key id > people.csv-metadata.json
+sparkles tools map draft --input-format csv --format csvw people.csv --base http://ex.org/p/ --key id > people.csv-metadata.json
 # edit it: "datatype": "integer", "propertyUrl": "schema:name", "lang": "en", ...
-sparkles load --loc db people.csv --mapping people.csv-metadata.json
+sparkles load --store db people.csv --mapping people.csv-metadata.json
 ```
 
 A file named `people.csv-metadata.json` next to `people.csv` is used without
@@ -2735,7 +2735,7 @@ PREFIX schema: <http://schema.org/>
 CONSTRUCT { ?person a schema:Person ; schema:name ?name }
 WHERE { BIND (IRI(CONCAT("http://ex.org/person/", ?id)) AS ?person) }
 EOF
-sparkles load --loc db people.csv --template people.rq
+sparkles load --store db people.csv --template people.rq
 ```
 
 With `--mapping` as well, the template sees the mapping's typed values. `LIMIT`,
@@ -2755,7 +2755,7 @@ PREFIX ex: <http://ex.org/>
 CONSTRUCT { ?person ex:country ?c }
 WHERE { BIND (IRI(CONCAT("http://ex.org/person/", ?id)) AS ?person) ?c ex:isoCode ?code }
 EOF
-sparkles load --loc db people.csv --template link.rq --lookup
+sparkles load --store db people.csv --template link.rq --lookup
 # people.csv: the template read commit 12
 ```
 
@@ -2765,7 +2765,7 @@ for `sparkles load`, uploads, Graph Store table bodies, Python and
 for each input file, and the labels of an RDF file loaded beside the tables never name a
 stored node. A server lookup reads only graphs the caller may read.
 
-CSVW processing is strict by default. With `--csvw-errors warn`, `sparkles csv`
+CSVW processing is strict by default. With `--csvw-errors warn`, `sparkles tools convert --input-format csv`
 and `sparkles load` report recoverable metadata and cell errors as warnings
 and use the CSVW defaults. An HTTP upload accepts `csvwErrors=warn` or
 `csvwErrors=strict`.
@@ -2778,7 +2778,7 @@ tables are converted in the order their foreign keys need, a duplicate key fails
 both rows, and a reference that matches no row fails with its row, column and value:
 
 ```sh
-sparkles load --loc db --mapping shop-metadata.json --csvw-mode standard
+sparkles load --store db --mapping shop-metadata.json --csvw-mode standard
 # Error: …/orders.csv: row 3, column 2 (customer): the value "2" is not among the values of column id of table customer.csv
 ```
 
@@ -2789,7 +2789,7 @@ the load with the file, row and column, and nothing is committed. The library ca
 instead follow CSVW's own processing rules with `tabular::Options.lenient`. A property or
 cell that does not conform then gives a warning and takes its default, and a cell that
 fails its datatype stays a plain string. The CLI and uploads do not offer lenient mode.
-`sparkles csv convert` writes the triples without loading them, as N-Triples, N-Quads
+`sparkles tools convert --input-format csv` writes the triples without loading them, as N-Triples, N-Quads
 (`--graph`) or Turtle.
 Its `--output` file replaces an existing file only when the conversion succeeds, and an
 input given as the output is refused.
@@ -2799,7 +2799,7 @@ triples. On a server, `POST /{ds}/upload` takes tables too
 
 ### Mappings (R2RML, RML and YARRRML)
 
-`sparkles map` and `sparkles load --mapping` run [R2RML, RML and YARRRML mappings](specs/F19-mappings-and-virtual-graphs/README.md)
+`sparkles tools map render`, `sparkles graph mapping apply`, and `sparkles load --mapping` run [R2RML, RML and YARRRML mappings](specs/F19-mappings-and-virtual-graphs/README.md)
 over CSV, TSV, JSON, JSON Lines, Parquet and SQLite sources. Sparkles detects the
 mapping language from the file contents. Use `--mapping-kind` when the language
 is ambiguous. This YARRRML mapping joins two CSV files.
@@ -2832,15 +2832,15 @@ mappings:
 ```
 
 ```sh
-sparkles map check people.yml               # triples maps, sources, joins, missing columns
-sparkles map render people.yml -o people.nq # the quads, without loading them
-sparkles load --loc db --mapping people.yml
-sparkles map convert people.yml             # the same mapping as RML-Core Turtle
+sparkles tools map check people.yml               # triples maps, sources, joins, missing columns
+sparkles tools map render people.yml -o people.nq # the quads, without loading them
+sparkles load --store db --mapping people.yml
+sparkles tools map convert people.yml             # the same mapping as RML-Core Turtle
 ```
 
 `map render FILE` takes `--format nq|nt|ttl`, `--output FILE` or `-o FILE`, and the
 input options. It reads mapping sources, including read-only SQLite connections,
-without opening a Sparkles store. It refuses `--loc`, `--server`, `--dataset`,
+without opening a Sparkles store. It refuses `--store`, `--server`, `--dataset`,
 `--insecure-http`, `--mode`, `--dry-run` and `--message` with usage status `2`.
 
 A file source resolves against the mapping file's directory, and `--source NAME=PATH`
@@ -2859,12 +2859,12 @@ R2RML logical tables and RML database sources read connections given with
 connection, or the one named `default`, and an RML source names one as
 `urn:x-sparkles:connection:NAME`. A mapping never holds a password. Two tables of one
 connection join in one SQL statement, and other joins hold the parent's rows in memory.
-`sparkles map draft` prints an R2RML mapping in the shape of the W3C Direct Mapping for
+`sparkles tools map draft` prints an R2RML mapping in the shape of the W3C Direct Mapping for
 the tables of a SQLite database, to edit:
 
 ```sh
-sparkles map draft --connection shop=sqlite:shop.sqlite --base http://ex.org/shop/ > shop.ttl
-sparkles load --loc db --mapping shop.ttl --connection shop=sqlite:shop.sqlite
+sparkles tools map draft --connection shop=sqlite:shop.sqlite --base http://ex.org/shop/ > shop.ttl
+sparkles load --store db --mapping shop.ttl --connection shop=sqlite:shop.sqlite
 ```
 
 A join condition compares the values of two references. An RML-Core mapping can also write
@@ -2875,7 +2875,7 @@ template's values as they are, where the other IRI term types encode them, and t
 fails when the result is not a valid IRI.
 
 Function maps call the GREL and IDLab functions of RML's function descriptions and
-Sparkles' own `urn:x-sparkles:fn:` functions, which `sparkles map check --functions`
+Sparkles' own `urn:x-sparkles:fn:` functions, which `sparkles tools map check --functions`
 lists. A function the list lacks fails, and a CONSTRUCT template can then do the job with
 any SPARQL function.
 
@@ -2885,48 +2885,48 @@ graphs the mapping writes in one commit, so a run over sources that did not chan
 changes nothing:
 
 ```sh
-sparkles map put people people.yml --loc db --description "People and cities"
-sparkles map list --loc db
-sparkles map apply people --loc db --mode replace --dry-run
-sparkles map apply people --loc db --mode replace
+sparkles graph mapping put people people.yml --store db --description "People and cities"
+sparkles graph mapping list --store db
+sparkles graph mapping apply people --store db --mode replace --dry-run
+sparkles graph mapping apply people --store db --mode replace
 ```
 
-With `--server URL --dataset ds` instead of `--loc`, `put`, `get`, `list`, `delete` and
+With `--server URL --dataset ds` instead of `--store`, `put`, `get`, `list`, `delete` and
 `apply` act on a server. Server targets require a build with the `auth` feature.
 `apply` sends the `--source` files. On a server, uploads take mappings as a part or by
 name, and the Graph Store protocol takes CSV bodies
 ([API](API.md#stored-mappings)).
 
-`map apply NAME` needs exactly one stored target, either `--loc DIR` or `--server URL` with
+`map apply NAME` needs exactly one stored target, either `--store DIR` or `--server URL` with
 `--dataset NAME`. A missing, partial or second target, and the file options `-o`,
 `--output`, `--format` and `--mapping-kind`, are usage errors with status `2`, and the
 command stops before it opens a database or sends a request. No `map` command reads
 `SPARKLES_SERVER` or the saved login default to choose a server, so a variable set in the
 environment never turns a render into a write. Use `--connection` and `--max-json-mb`
-with `--loc`, and `--insecure-http` with `--server`. `map apply --dry-run` requires
-`--loc`. It reports generated rows and quads without submitting a write for validation
+with `--store`, and `--insecure-http` with `--server`. `map apply --dry-run` requires
+`--store`. It reports generated rows and quads without submitting a write for validation
 or quota checks. Its counts describe the generated RDF, so some quads may already
 exist in the store. A remote dry run exits with status `2` before sending a request.
 
-`map run` renders a mapping file when neither `--loc` nor `--server` is given. With
+`map run` renders a mapping file when neither `--store` nor `--server` is given. With
 either option it runs the named stored mapping against the selected target. It accepts the options of both actions and ignores `--format`
 and `-o` on a stored run. When both spellings accept an invocation, `map render` and
 `map apply` give the same output and status as the matching `map run` invocation.
 
 ### Resource catalog commands
 
-Use `sparkles source` with a running Sparkles server. Set `SPARKLES_SERVER` or pass
+Use `sparkles dataset catalog` with a running Sparkles server. Set `SPARKLES_SERVER` or pass
 `--server` to select it. Use `source add` to register a catalog document, `source list`
 to inspect source versions, and `source harvest` to preview records from a metadata
 file. See the [example catalog records](examples/resource-catalog/README.md) for
 registered distributions and a recipe.
 
 ```sh
-sparkles source recipe w3c-vocabularies 1 > recipe.json
-sparkles source plan recipe.json
-sparkles source load my-dataset recipe.json
-sparkles source manifest my-dataset 12
-sparkles source reload my-dataset 12
+sparkles dataset catalog recipe w3c-vocabularies 1 > recipe.json
+sparkles dataset catalog plan recipe.json
+sparkles dataset catalog load my-dataset recipe.json
+sparkles dataset catalog manifest my-dataset 12
+sparkles dataset catalog reload my-dataset 12
 ```
 
 Replace `12` with the commit sequence returned by the load. The recipe declares
@@ -2938,7 +2938,7 @@ for permissions and request details.
 
 ## Formatting
 
-`sparkles fmt` formats SPARQL queries and updates (`.rq`, `.ru`, `.sparql`), Turtle
+`sparkles tools fmt` formats SPARQL queries and updates (`.rq`, `.ru`, `.sparql`), Turtle
 (`.ttl`, `.turtle`), TriG (`.trig`), N-Triples (`.nt`), N-Quads (`.nq`), JSON-LD
 (`.jsonld`) and SHACL Compact Syntax (`.shaclc`, `.shc`). It follows Prettier's modes
 and exit codes. It exits 0 when everything is formatted or was written, and 1 when
@@ -2947,13 +2947,13 @@ error, a refused output, an unreadable file or a bad option. It processes every 
 one run reports every problem, and it formats files in parallel (`--threads N`).
 
 ```sh
-sparkles fmt q.rq                    # print the formatted query (stdin to stdout without a path)
-sparkles fmt --write queries/        # rewrite in place: temporary file, fsync, rename; unchanged files keep their mtime
-sparkles fmt --check queries/        # [warn] per unformatted file on stderr; --diff adds unified diffs on stdout
-sparkles fmt -l queries/             # names of the files that would change
-sparkles fmt --stdin-filepath queries/q.rq < q.rq   # stdin named for detection, config and ignore files
-sparkles fmt --sort data.nq          # N-Triples / N-Quads sorted (external sort past --sort-memory)
-sparkles fmt --canonicalize data.nq  # RDFC-1.0 canonical form (drops comments)
+sparkles tools fmt q.rq                    # print the formatted query (stdin to stdout without a path)
+sparkles tools fmt --write queries/        # rewrite in place: temporary file, fsync, rename; unchanged files keep their mtime
+sparkles tools fmt --check queries/        # [warn] per unformatted file on stderr; --diff adds unified diffs on stdout
+sparkles tools fmt -l queries/             # names of the files that would change
+sparkles tools fmt --stdin-filepath queries/q.rq < q.rq   # stdin named for detection, config and ignore files
+sparkles tools fmt --sort data.nq          # N-Triples / N-Quads sorted (external sort past --sort-memory)
+sparkles tools fmt --canonicalize data.nq  # RDFC-1.0 canonical form (drops comments)
 ```
 
 - **Files.** Directories are walked recursively for the extensions above. The walk
@@ -3005,29 +3005,29 @@ sparkles fmt --canonicalize data.nq  # RDFC-1.0 canonical form (drops comments)
   `--sort-memory` (default `1GiB`). `--canonicalize` holds at most
   `--max-canonicalize-quads` quads (default 20,000,000).
 
-`sparkles lsp` serves the same formatting to editors over the Language Server Protocol,
+`sparkles tools lsp` serves the same formatting to editors over the Language Server Protocol,
 with syntax errors and the formatter's warnings as diagnostics. [Editor integration](features/editor-integration.md)
-has the editor setups. `POST /$/format` is the HTTP form ([API.md](API.md#formatting)).
+has the editor setups. `POST /api/v1/tools/format` is the HTTP form ([API.md](API.md#formatting)).
 The UI formats in the page when it is built with the formatter's WebAssembly module.
 
 ## Linting
 
-`sparkles lint` finds mistakes and doubtful constructs in SPARQL queries and updates
+`sparkles tools lint` finds mistakes and doubtful constructs in SPARQL queries and updates
 (`.rq`, `.ru`, `.sparql`) and in Turtle (`.ttl`), TriG (`.trig`), N-Triples (`.nt`),
 N-Quads (`.nq`), JSON-LD (`.jsonld`) and SHACL Compact Syntax (`.shaclc`, `.shc`)
-documents. It walks directories and reads ignore files and config files as `sparkles fmt`
+documents. It walks directories and reads ignore files and config files as `sparkles tools fmt`
 does. The [linter](specs/X04-linter.md) skips RDF/XML and applies only the term rules
 to line formats. It reads a whole document at once and refuses files larger than
 `--max-bytes`.
 
 ```sh
-sparkles lint queries/ shapes/            # path:line:column: severity [rule] message
-sparkles lint --fix queries/              # apply the safe fixes in place
-sparkles lint --strict --format json .    # warnings fail too; a JSON report
-sparkles lint --rule cartesian-product=error --rule single-use-variable=off q.rq
-sparkles lint --stdin-filepath q.rq < q.rq
-sparkles lint --ontology school.ttl q.rq   # patterns the ontology leaves without a match
-sparkles lint --list-rules                # every rule with its default severity
+sparkles tools lint queries/ shapes/            # path:line:column: severity [rule] message
+sparkles tools lint --fix queries/              # apply the safe fixes in place
+sparkles tools lint --strict --format json .    # warnings fail too; a JSON report
+sparkles tools lint --rule cartesian-product=error --rule single-use-variable=off q.rq
+sparkles tools lint --stdin-filepath q.rq < q.rq
+sparkles tools lint --ontology school.ttl q.rq   # patterns the ontology leaves without a match
+sparkles tools lint --list-rules                # every rule with its default severity
 ```
 
 The exit status is 0 when no finding is an error, 1 when one is (or a warning is under
@@ -3111,13 +3111,13 @@ unused-prefix = "error"
 single-use-variable = "off"
 ```
 
-`sparkles lsp` publishes the same findings in editors and offers the safe fixes as quick
+`sparkles tools lsp` publishes the same findings in editors and offers the safe fixes as quick
 fixes ([Editor integration](features/editor-integration.md)). The same file's `[prefixes]` and `[lsp]` tables give
-`sparkles lsp` the prefixes it completes and declares, and the formatter and the lint only
+`sparkles tools lsp` the prefixes it completes and declares, and the formatter and the lint only
 check them ([Editor integration](features/editor-integration.md)). The UI's query editor lints while you type, and its
 Format menu fixes the safe findings. The shapes editor on a dataset's page lints Turtle and
 SHACLC shapes the same way, and marks the findings in the queries of
-`sh:select` and the like. `POST /$/lint` is the HTTP form ([API.md](API.md#linting)), and
+`sh:select` and the like. `POST /api/v1/tools/lint` is the HTTP form ([API.md](API.md#linting)), and
 the MCP server has a `lint` tool.
 
 ## Automatic compaction
@@ -3136,11 +3136,11 @@ when one of these triggers fires:
 
 The build uses a quarter of the cores at a lower priority, and one automatic compaction
 runs on the server at a time. [API.md](API.md#automatic-compaction) describes when a due
-compaction waits and the status at `/$/compaction/{ds}`.
+compaction waits and the status at `/api/v1/datasets/{ds}/settings/compaction`.
 
 `sparkles serve` exposes `--no-auto-compact` and `--auto-compact-max-running`
 for server-wide compaction control. Per-dataset thresholds are configured through
-`sparkles compaction` or `PUT /$/compaction/{ds}`.
+`sparkles config show compaction` or `PUT /api/v1/datasets/{ds}/settings/compaction`.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -3162,15 +3162,15 @@ A dataset can override every setting but the threads, the rate and the running l
 The settings are stored in `compaction.json` in its directory:
 
 ```sh
-sparkles compaction --loc db                                  # the policy, the delta and the verdict
-sparkles compaction --loc db --set deltaRatio=0.02 --set idleSeconds=60
-sparkles compaction --loc db --set enabled=false              # off for this dataset
-sparkles compaction --loc db --default                        # back to the server's settings
-sparkles compaction --server URL --dataset db --set maxAgeSeconds=0
-curl -X PUT 'localhost:3030/$/compaction/db' -H 'Content-Type: application/json' -d '{"deltaRatio": 0.02}'
+sparkles config show compaction --store db                                  # the policy, the delta and the verdict
+sparkles config set compaction --store db  deltaRatio=0.02 --set idleSeconds=60
+sparkles config set compaction --store db  enabled=false              # off for this dataset
+sparkles config reset compaction --store db                         # back to the server's settings
+sparkles config set compaction --server URL --dataset db  maxAgeSeconds=0
+curl -X PUT 'localhost:3030/api/v1/datasets/db/settings/compaction' -H 'Content-Type: application/json' -d '{"deltaRatio": 0.02}'
 ```
 
-A database that no server holds is never compacted on its own. `sparkles compact --loc db
+A database that no server holds is never compacted on its own. `sparkles dataset compact --store db
 --if-due` compacts it only when its policy says so, which suits a cron job.
 
 A partial compaction rewrites the index blocks the delta touches and copies the
@@ -3185,8 +3185,8 @@ settings allow it. The value `off` requests a full rebuild, which also drops unu
 terms. The task message and the status field `last` report which build ran.
 
 ```sh
-sparkles compaction --loc db --set partial=off     # always rebuild this dataset's index
-sparkles compact --loc db --partial always         # request one partial compaction
+sparkles config set compaction --store db  partial=off     # always rebuild this dataset's index
+sparkles dataset compact --store db --partial always         # request one partial compaction
 ```
 
 Each compaction makes the next incremental backup upload the whole new generation, and a
@@ -3196,7 +3196,7 @@ the minimum interval for datasets where that costs too much.
 ## Replication
 
 Sparkles runs single-dataset asynchronous read replicas on `main` through `sparkles serve`
-flags, a TOML configuration file reloaded on `SIGHUP`, the `sparkles replication` CLI, or
+flags, a TOML configuration file reloaded on `SIGHUP`, the `sparkles server replication` CLI, or
 the NixOS module. See [API.md](API.md#replication) for the HTTP endpoints and headers.
 
 A replica starts against an HTTPS primary using CLI flags or a configuration file. Hold and
@@ -3204,14 +3204,14 @@ capture retention flags accept duration strings such as `1h` or `30m` as well as
 seconds.
 
 ```sh
-sparkles serve --port 3031 --data /srv/replica \
+sparkles serve --port 3031 --data-dir /srv/replica \
   --replica-of https://primary.example.org:3030 \
   --replicate catalog \
   --replication-token-file /run/secrets/replication-token \
   --replication-hold-ttl 1h \
   --replication-capture-ttl 1h
 
-sparkles serve --port 3031 --data /srv/replica \
+sparkles serve --port 3031 --data-dir /srv/replica \
   --replication-config /etc/sparkles/replication.toml
 ```
 
@@ -3223,23 +3223,23 @@ needs `--tls-client-min-rsa-bits 2048` or a new certificate. The peer roster rel
 followers re-read `token_file` on every request so bearer credentials rotate without a
 restart.
 
-`sparkles replication` manages replicas online through `--server URL --dataset DS` or
-offline through `--loc DB_PATH` for `status` and `promote`. Offline `status` inspects
+`sparkles server replication` manages replicas online through `--server URL --dataset DS` or
+offline through `--store DB_PATH` for `status` and `promote`. Offline `status` inspects
 `dataset.json`, `commits.bin`, and `replication.json` read-only without creating or
 mutating database files. Promotion returns `forkedFrom` with `id` and `seq`, and
 `--catch-up` accepts either a duration string such as `10s` or integer seconds.
 
 ```sh
-sparkles replication status --server https://replica.example.org:3031 --dataset catalog
-sparkles replication pause --server https://replica.example.org:3031 --dataset catalog
-sparkles replication resume --server https://replica.example.org:3031 --dataset catalog
-sparkles replication promote --server https://replica.example.org:3031 --dataset catalog --catch-up 10s
-sparkles replication demote --server https://primary.example.org:3030 --dataset catalog
-sparkles replication follow --server https://replica2.example.org:3031 --dataset catalog \
+sparkles server replication status --server https://replica.example.org:3031 --dataset catalog
+sparkles server replication pause --server https://replica.example.org:3031 --dataset catalog
+sparkles server replication resume --server https://replica.example.org:3031 --dataset catalog
+sparkles server replication promote --server https://replica.example.org:3031 --dataset catalog --catch-up 10s
+sparkles server replication demote --server https://primary.example.org:3030 --dataset catalog
+sparkles server replication follow --server https://replica2.example.org:3031 --dataset catalog \
   --primary https://replica.example.org:3031
-sparkles replication reseed --server https://replica2.example.org:3031 --dataset catalog
-sparkles replication status --loc /srv/replica/databases/catalog
-sparkles replication promote --loc /srv/replica/databases/catalog
+sparkles server replication reseed --server https://replica2.example.org:3031 --dataset catalog
+sparkles server replication status --mount /srv/replica/databases/catalog
+sparkles server replication promote --mount /srv/replica/databases/catalog
 ```
 
 On NixOS, `services.sparkles.replication` exposes `configFile`, `peerRosterFile`,
@@ -3253,7 +3253,7 @@ A server can keep most of each `partitioned` index in an S3 bucket and a bounded
 on local disk. The option takes a TOML file:
 
 ```sh
-sparkles serve --data /srv/sparkles --segment-tier-config tier.toml
+sparkles serve --data-dir /srv/sparkles --segment-tier-config tier.toml
 ```
 
 ```toml
@@ -3283,7 +3283,7 @@ After a compaction or a load publishes a generation, a background task uploads t
 files of every sort order but SPO, which updates read. Each upload is read back
 and compared by its SHA-256 before the local file goes. The vocabulary, SPO, the
 statistics, the log and the delta stay on local disk. [API.md](API.md#segment-tier)
-describes when a transfer waits and the status at `/$/tiering/{ds}`, which the Storage
+describes when a transfer waits and the status at `/api/v1/datasets/{ds}/tiering`, which the Storage
 page of the web UI shows.
 
 A query that needs a range which is not in the cache downloads the whole range, checks it
@@ -3327,7 +3327,7 @@ Backup repositories (see [API.md](API.md#backup-repositories)) also work offline
 stopped database. A server's own datasets are backed up through its HTTP API or UI, or by
 its policies.
 
-Use `sparkles backup repo` to manage repositories. The top-level `sparkles repo` spelling
+Use `sparkles backup repo` to manage repositories. The top-level `sparkles backup repo` spelling
 supports the same subcommands, options, and output. Both require the `backup` build
 feature, which is enabled by default.
 
@@ -3372,19 +3372,19 @@ sparkles backup repo verify local --level data    # every backup, plus orphaned 
 sparkles backup repo copy local archive [--dataset ds] [--since 2026-10-01T00:00:00Z]
 sparkles backup repo gc local --dry-run --grace 24h # report unreferenced blobs
 sparkles backup repo locks local [--break ID]
-sparkles backup create  --loc db --repo local [--name N] [--note T] [--dataset NAME] [--include-history]  # refused while a server has db open
-sparkles backup create  --data /srv/sparkles --whole-server --repo local [--dataset ds1,ds2]  # offline catalog run
+sparkles backup create  --store db --repo local [--name N] [--note T] [--dataset NAME] [--include-history]  # refused while a server has db open
+sparkles backup create  --data-dir /srv/sparkles --whole-server --repo local [--dataset ds1,ds2]  # offline catalog run
 sparkles backup create  --server https://kg.example --repo local --whole-server [--no-wait]    # remote server run using saved credentials
-sparkles backup create  --loc db --branch dev --repo local  # standalone capture of dev
+sparkles backup create  --store db --branch dev --repo local  # standalone capture of dev
 sparkles backup list    --repo file:///srv/backups/r [--dataset ds | --dataset-id UUID] [--policy P]
 sparkles backup show    --repo local b2
 sparkles backup verify  --repo local b2 --level restore   # exists | data | restore; exit 1 on failure
 sparkles backup restore --repo local b2 --to /srv/dr/ds [--replace]
-sparkles backup restore --repo local b2 --data /srv/sparkles [--as ds]  # into a stopped server
-sparkles backup restore-server nightly --repo local --data /srv/sparkles-restored  # offline server or multi-dataset run into an empty directory
+sparkles backup restore --repo local b2 --data-dir /srv/sparkles [--as ds]  # into a stopped server
+sparkles backup restore-server nightly --repo local --data-dir /srv/sparkles-restored  # offline server or multi-dataset run into an empty directory
 sparkles backup delete  --repo local b1          # blobs go at the next gc
 sparkles backup policy list | show P | history P # policies of the config file
-sparkles backup policy run P --data /srv/sparkles --backup-config backup.toml [--json]
+sparkles backup policy run P --data-dir /srv/sparkles --backup-config backup.toml [--json]
 sparkles backup policy preview '30 2 * * *' --tz Europe/Berlin [--count 5]
 ```
 
@@ -3448,7 +3448,7 @@ source's branch history.
 
 A server started with `sparkles serve --backup-config FILE` serves the file's
 repositories and policies through its API, read-only. It also accepts repositories
-registered through its API and UI (`POST /$/repositories`), within the operator's limits
+registered through its API and UI (`POST /api/v1/server/backups/repositories`), within the operator's limits
 from that file:
 
 * Their credentials can only name a source defined in the file. The caller cannot choose
@@ -3473,7 +3473,7 @@ fs_roots = ["/srv/backups"]
 To register an S3 repository through the API, first define its credential source in the
 file. Write it by hand, or run
 `sparkles backup repo add … --credentials-name minio --credentials …` on the same file.
-Start the server with the file, or send it SIGHUP. Then `POST /$/repositories` with
+Start the server with the file, or send it SIGHUP. Then `POST /api/v1/server/backups/repositories` with
 `"credentials": {"source": "named", "name": "minio"}`.
 
 ### Recover protected S3 versions
@@ -3484,9 +3484,9 @@ in a separate location that repository writers cannot change. A new export
 after an incident could record the replacement versions.
 
 ```sh
-sparkles backup export-protected --repo archive --name b1 > /safe/b1.json
-sparkles backup check-protected --repo archive --inventory /safe/b1.json --json
-sparkles backup restore-protected --repo archive --inventory /safe/b1.json --to recovered
+sparkles backup protected export --repo archive --name b1 > /safe/b1.json
+sparkles backup protected check --repo archive --inventory /safe/b1.json --json
+sparkles backup protected restore --repo archive --inventory /safe/b1.json --to recovered
 ```
 
 The inventory is JSON and may occupy up to 16 MiB. The check and
@@ -3530,7 +3530,7 @@ hex, for example from `xxd -p -c 64 key`. The existing slots keep opening.
 ```sh
 sparkles backup repo add secure --path /srv/backups/secure --encrypt \
   --key-file /run/keys/backup-online --key-file /run/keys/backup-recovery
-sparkles backup create --loc db --repo secure --name b1
+sparkles backup create --store db --repo secure --name b1
 sparkles backup repo key list --repo secure --json
 sparkles backup repo key add --repo secure --passphrase-file /run/keys/recovery-phrase --key-label offline
 sparkles backup repo key rotate-master --repo secure
@@ -3632,8 +3632,8 @@ host can use to give the identity access to a repository. The identity file hold
 private key and is needed only to restore, so it can stay offline.
 
 ```sh
-sparkles repo key generate --identity-file recovery.identity --recipient-file recovery.recipient
-sparkles repo add secure --path /srv/backups/secure --encrypt \
+sparkles backup repo key generate --identity-file recovery.identity --recipient-file recovery.recipient
+sparkles backup repo add secure --path /srv/backups/secure --encrypt \
   --key-file /run/keys/backup-online --recipient-file /etc/sparkles/recovery.recipient \
   --key-policy cnsa-2.0
 sparkles backup restore --repo secure b1 --to /srv/recovered \
@@ -3703,17 +3703,17 @@ open the backups. An intruder on the backup host who copies its keys cannot read
 stored datasets.
 
 ```sh
-sparkles repo key generate --identity-file reader.identity --recipient-file reader.recipient
-sparkles repo key generate --identity-file spare.identity --recipient-file spare.recipient
-sparkles repo add vault --path /srv/backups/vault --encrypt --write-only \
+sparkles backup repo key generate --identity-file reader.identity --recipient-file reader.recipient
+sparkles backup repo key generate --identity-file spare.identity --recipient-file spare.recipient
+sparkles backup repo add vault --path /srv/backups/vault --encrypt --write-only \
   --key-file /run/keys/writer --key-file /run/keys/writer-recovery \
   --recipient-file /etc/sparkles/reader.recipient \
   --recipient-file /etc/sparkles/spare.recipient
-sparkles backup create --loc db --repo vault --name b1
-sparkles repo verify vault                 # checks that every blob exists
+sparkles backup create --store db --repo vault --name b1
+sparkles backup repo verify vault                 # checks that every blob exists
 sparkles backup restore --repo vault b1 --to /srv/recovered \
   --repository-identity-file /media/offline/reader.identity
-sparkles repo verify vault --level data --repository-identity-file /media/offline/reader.identity
+sparkles backup repo verify vault --level data --repository-identity-file /media/offline/reader.identity
 ```
 
 Generate the key pairs on another machine and copy only the recipient files to the backup
@@ -3736,7 +3736,7 @@ replaced, the operation fails with `invalid-backup` and stores nothing. A key ro
 writes the slots of the configured recipients again.
 
 To change the recipients, edit `recipients` in the configuration and run
-`sparkles repo key rotate-master --repo vault`. Until then Sparkles keeps using the
+`sparkles backup repo key rotate-master --repo vault`. Until then Sparkles keeps using the
 repository's own recipients and logs a warning that the configuration differs. A rotation
 changes the blob ids, so the next backup uploads everything again. Earlier backups stay
 readable only to their original recipients, and a removed recipient keeps that access.
@@ -3799,11 +3799,11 @@ leave those references out.
 
 ## Checking a database
 
-`sparkles check --loc db` verifies a database directory without modifying it. It takes no
+`sparkles dataset verify --store db` verifies a database directory without modifying it. It takes no
 lock and repairs nothing, so it can run next to a server that holds the database.
 `--data DIR` checks every database in a server's data directory. It leaves out directories
 whose names start with a dot, which hold unfinished clones and the copies that
-`sparkles migrate` builds or keeps.
+`sparkles dataset migrate` builds or keeps.
 
 Each check prints one line, `ok`, `warning` or `error`, and lists the location of every
 problem below it. `--format json` prints the same report as JSON. The exit status is 0
@@ -3875,7 +3875,7 @@ quick one 20 ms (16 cores, warm page cache). The same check is a library call:
 
 This checkout reads the format versions supported by its
 [registry](../crates/sparkles-core/src/formats.rs). `GET /$/server` lists them under
-`formats`. Run `sparkles migrate --check` offline to compare a database's versions
+`formats`. Run `sparkles dataset migrate --check` offline to compare a database's versions
 with the current build before attempting an upgrade.
 
 Sparkles has no released compatibility guarantee. The [proposed release policy](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479)
@@ -3886,13 +3886,13 @@ Without `--check`, migration can replace the database directory with an upgraded
 Stop the server and verify a backup before making changes.
 
 ```sh
-sparkles migrate --data /srv/sparkles --check            # every database of a stopped server
-sparkles migrate --data /srv/sparkles --dataset books    # upgrade one dataset
-sparkles migrate --loc db --keep-old                     # one database, keeping the old files
-sparkles migrate --loc db --check --format json
+sparkles dataset migrate --data-dir /srv/sparkles --check            # every database of a stopped server
+sparkles dataset migrate --data-dir /srv/sparkles --dataset books    # upgrade one dataset
+sparkles dataset migrate --store db --keep-old                     # one database, keeping the old files
+sparkles dataset migrate --store db --check --format json
 ```
 
-`sparkles migrate` works offline. With `--data` it takes the catalog lock, so it fails
+`sparkles dataset migrate` works offline. With `--data` it takes the catalog lock, so it fails
 while a server holds the data directory, and it upgrades the persistent datasets that
 `config.json` registers, or those that `--dataset` names.
 
@@ -3904,7 +3904,7 @@ continues.
 
 The exit status is 1 when a database is outside the supported versions or has an
 interrupted migration, and 0 otherwise. An interrupted migration is reported as
-`interrupted`, and a server refuses that database until `sparkles migrate` runs without
+`interrupted`, and a server refuses that database until `sparkles dataset migrate` runs without
 `--check`. The JSON report gives `inWindow` for the formats and `opens` for whether this
 build opens the database now.
 
@@ -3921,7 +3921,7 @@ unresolvable, recover through the database's stable parent path.
 
 Without `--check`, the command copies each database that has steps to run into a sibling
 directory named `.migrate-<name>`, runs the steps on the copy, checks it as
-`sparkles check` does and swaps it in with two renames. The dataset id, commit numbers,
+`sparkles dataset verify` does and swaps it in with two renames. The dataset id, commit numbers,
 commit catalog, branches and snapshots do not change.
 
 Before a run, make sure of the following:
@@ -3943,7 +3943,7 @@ The command holds the database's own lock and a second one, `.migrate.lock-<name
 stays in place afterwards. It therefore fails with a locked error while a server or
 another process has the database open, and two migrations of one database cannot run
 together. A server refuses a database with a pending `.migrate-<name>` until
-`sparkles migrate` has run on it again. If a migration replaces the directory while a
+`sparkles dataset migrate` has run on it again. If a migration replaces the directory while a
 server is starting, the open fails with a locked error and can be retried.
 
 An interrupted or failed run is safe to repeat:
@@ -3967,7 +3967,7 @@ when the database directory is missing between the two renames. An offline resto
 checks that its lock belongs to the current database directory before it publishes, and
 refuses a stale lock with `dataset-busy`, leaving both directories intact.
 
-This build registers no format upgrade steps. `sparkles migrate` can therefore check a
+This build registers no format upgrade steps. `sparkles dataset migrate` can therefore check a
 database and finish an interrupted migration, but it cannot convert an unsupported format.
 
 A server that finds a dataset in a version it does not read leaves that dataset closed,
@@ -3980,12 +3980,12 @@ server reports itself `degraded` and not ready ([API.md](API.md#startup)). A cal
 the refused datasets it may read. Only a server administrator gets the full reason, which
 names paths.
 
-To keep the data, stop the server and run `sparkles migrate --check` to find the cause. A
+To keep the data, stop the server and run `sparkles dataset migrate --check` to find the cause. A
 refused dataset cannot be renamed through the API while it is closed.
 
 | Cause | Recovery |
 |---|---|
-| Interrupted migration | Run `sparkles migrate` without `--check`. The next start opens the dataset if its formats are supported. |
+| Interrupted migration | Run `sparkles dataset migrate` without `--check`. The next start opens the dataset if its formats are supported. |
 | Format newer than this build reads | Open the database with the build that wrote it or a later compatible one. |
 | Format older than this build reads | Run `sparkles dump` with a build that reads the database, then `sparkles load` into a fresh database with this build. |
 
@@ -4052,7 +4052,7 @@ use the errors to map internal names to addresses.
 for example to reach a local Fuseki during development:
 
 ```sh
-sparkles serve --data ./data --outbound-allow-private
+sparkles serve --data-dir ./data --outbound-allow-private
 # SELECT * { SERVICE <http://localhost:3030/ds/sparql> { ?s ?p ?o } }
 ```
 
@@ -4069,7 +4069,7 @@ are contacted. An entry is one of:
 Listing a name vouches for the name, not for the addresses it resolves to. To reach a
 name that resolves to a private or link-local address, list that address or network as
 well (`--outbound-allow fuseki.internal --outbound-allow 10.20.0.0/16`). A hijacked or
-mistyped DNS record then cannot open the metadata service. `sparkles mcp` takes the same
+mistyped DNS record then cannot open the metadata service. `sparkles ai mcp` takes the same
 flags. Library users set `QueryOptions::outbound`
 (`sparkles::outbound::OutboundPolicy`), which has the same defaults. Embedding requests
 ([Embeddings computed on write](#embeddings-computed-on-write)) follow the server's policy
@@ -4126,7 +4126,7 @@ of a loop over a slow endpoint by about as much, with the same answer.
 The cache is shared by the datasets, holds `--service-cache-mb` (64) in all, and keeps each
 caller's entries apart. An entry answers for an hour (`--service-cache-ttl`), and a
 request whose LIMIT and OFFSET lie inside an entry's solutions is answered from it.
-`cache+clear:` refreshes the entries a query reads, and `POST /$/cache/clear/{ds}` drops
+`cache+clear:` refreshes the entries a query reads, and `POST /api/v1/datasets/{ds}/cache/evictions` drops
 them all. A persistent dataset can keep its entries on disk across restarts, and
 `se:cacheLs` and `se:cacheRm` list and remove a caller's entries. `SERVICE <loop:> { … }` and
 `SERVICE <urn:x-arq:self> { … }` read the dataset itself without a request. The options
@@ -4135,7 +4135,7 @@ and the request shapes are in [API.md](API.md#service-options-loop-bulk-and-cach
 ## Running durable jobs
 
 An external worker runs a registered `quads` definition. A dataset administrator
-enables jobs through `PUT /$/jobs/{ds}/settings`. The worker claims a run and publishes
+enables jobs through `PUT /api/v1/datasets/{ds}/settings/jobs`. The worker claims a run and publishes
 its changes and checkpoint under the lease. A worker retries an interrupted
 publication with the same UUID. A committed publication returns its original receipt.
 [Durable jobs API](API.md#durable-jobs)
@@ -4183,7 +4183,7 @@ A profile 2 jobs destination references a signed webhook channel from
 definition's graphs. An event in the worker's publication commits with the data
 and reaches receivers with a stable signed webhook ID for deduplication.
 Dataset administrators inspect retry and dead-letter status at
-`GET /$/jobs/{ds}/deliveries`.
+`GET /api/v1/datasets/{ds}/jobs/deliveries`.
 
 A recurring job names a registered definition and effective principal. Its interval
 or UTC cron cursor survives restart. The default policy coalesces missed intervals
@@ -4202,15 +4202,15 @@ under new identities, and holds the unfinished ones for review as a restore does
 ### Maintained analyses
 
 A maintained analysis counts the quads of its named graphs at a pinned commit and keeps
-the result with the manifest of its inputs. `sparkles analysis` manages analyses in a
-local database with `--loc`, or on a server with `--server URL --dataset NAME`, where
+the result with the manifest of its inputs. `sparkles graph analysis` manages analyses in a
+local database with `--store`, or on a server with `--server URL --dataset NAME`, where
 they need unrestricted `admin` on the dataset.
 
 ```sh
-sparkles analysis define facts --graph https://example.org/facts --loc db
-sparkles analysis run facts --predicate https://example.org/cites --loc db
-sparkles analysis results facts --loc db
-sparkles analysis reconcile facts --loc db
+sparkles graph analysis define facts --graph https://example.org/facts --store db
+sparkles graph analysis run facts --predicate https://example.org/cites --store db
+sparkles graph analysis results facts --store db
+sparkles graph analysis reconcile facts --store db
 ```
 
 `define` registers the graphs and the administrator that owns the analysis, and keeps
@@ -4225,7 +4225,7 @@ command evaluates the run before it returns. On a server the background reconcil
 evaluates it, and `--wait SECONDS` waits up to one day for the end of the run. With
 `--wait 0` the command reports the receipt of the submission and does not ask for the
 run again. The report names the durable run and, for a server, its route
-`/$/jobs/{ds}/{run}`, which stays valid after a restart. The command exits with code 1 when the run failed or the wait ended first.
+`/api/v1/datasets/{ds}/jobs/{run}`, which stays valid after a restart. The command exits with code 1 when the run failed or the wait ended first.
 
 `results` prints the installed result with its freshness, and `status` prints the
 definition with its newest run or the run in `--run`. `reconcile` evaluates the newest
@@ -4244,7 +4244,7 @@ The configuration is the server-wide settings kind `notifications`. An operator 
 it in the settings file under `server.notifications`, and a server administrator changes
 it at runtime unless the settings file locks a field, as for the model configuration.
 A channel never holds a credential. It names a secret, which comes from
-`--model-secret NAME=file:PATH` or from a value stored with `sparkles secrets set`.
+`--model-secret NAME=file:PATH` or from a value stored with `sparkles server secrets set`.
 
 ```json
 {
@@ -4264,23 +4264,23 @@ A channel never holds a credential. It names a secret, which comes from
 ```
 
 ```sh
-sparkles serve --loc data/org --settings settings.json \
+sparkles serve --mount data/org --settings settings.json \
   --model-secret ntfy-token=file:/run/secrets/ntfy-token \
   --model-secret hook-signing=file:/run/secrets/hook-signing
-sparkles notify test phone
-sparkles notify status
+sparkles server notify test phone
+sparkles server notify status
 ```
 
-`sparkles notify test CHANNEL` sends a test notification to one channel at once, even
+`sparkles server notify test CHANNEL` sends a test notification to one channel at once, even
 while notifications are off, and prints the HTTP status the channel answered or the
-error. `sparkles notify status` prints each channel with its last success and its last
+error. `sparkles server notify status` prints each channel with its last success and its last
 failure, the routes, and the conditions that were notified. The same configuration can
 be changed from the command line:
 
 ```sh
-sparkles settings set --global notifications.enabled=true \
+sparkles config set --global notifications.enabled=true \
   'notifications.routes.*=["ops"]'
-sparkles secrets set hook-signing < hook-signing.key
+sparkles server secrets set hook-signing < hook-signing.key
 ```
 
 A server administrator can do the same on the UI's server page. Its Notifications
@@ -4316,7 +4316,7 @@ oldest open review branch, such as a scheduled consolidation's, is older than
 `notifyAfter`, and then at most once per `repeatEvery` until no review branch is open:
 
 ```sh
-sparkles settings set org memory.review.notifyAfter=2d memory.review.repeatEvery=1d
+sparkles config set org memory.review.notifyAfter=2d memory.review.repeatEvery=1d
 ```
 
 A backup policy that fails notifies once, then at most once per the kind's
@@ -4333,7 +4333,7 @@ that a policy backs the dataset up into fails this many times in a row, and then
 once per `repeatEvery` until a refresh succeeds:
 
 ```sh
-sparkles settings set org backup.refresh.notifyAfterFailures=3
+sparkles config set org backup.refresh.notifyAfterFailures=3
 ```
 
 Requests to the channels go through the
@@ -4372,11 +4372,11 @@ indexes and validation state stay separate. Reads and writes choose a branch wit
 conflict report.
 
 ```sh
-sparkles branch create --loc db dev --note "schema migration"
-sparkles update --loc db --branch dev 'INSERT DATA { <urn:a> <urn:p> 1 }'
-sparkles query --loc db --branch dev 'SELECT * { ?s ?p ?o }'
-sparkles branch list --loc db
-sparkles merge --loc db dev                    # into main; exits 2 on conflicts
+sparkles branch create --store db dev --note "schema migration"
+sparkles update --store db --branch dev 'INSERT DATA { <urn:a> <urn:p> 1 }'
+sparkles query --store db --branch dev 'SELECT * { ?s ?p ?o }'
+sparkles branch list --store db
+sparkles branch merge --store db dev                    # into main; exits 2 on conflicts
 ```
 
 `branch list` prints one line per branch, with its head, the commit it started from,
@@ -4404,8 +4404,8 @@ A persistent branch that still shares an index can move onto main's current inde
 without changing its data, UUID or commit head:
 
 ```sh
-sparkles branch relink --loc db dev
-sparkles branch relink --loc db dev --format json
+sparkles branch relink --store db dev
+sparkles branch relink --store db dev --format json
 sparkles branch relink --server http://localhost:3030 --dataset ds dev
 ```
 
@@ -4415,7 +4415,7 @@ branch's own writes are kept as a sparse overlay on main's index, and older inde
 on disk while readers or history need them. `main` and branches that already have their
 own index cannot be relinked. Progress goes to stderr, and Ctrl-C cancels the
 operation. Ordinary compaction still gives a branch an index of its own. On a running
-server, `POST /$/branches/{ds}/{name}/relink` does the same (see
+server, `POST /api/v1/datasets/{ds}/branches/{name}/relink` does the same (see
 [API: Relinking](API.md#relinking)).
 
 `merge` prints the result, or the conflicts that stopped it:
@@ -4435,7 +4435,7 @@ while `--resolve FILE.json` supplies per-graph, per-subject or per-cell resoluti
 as `[{"graph": null, "subject": "<http://ex.org/a>", "predicate": "<http://ex.org/age>",
 "take": "objects", "objects": ["33"]}]`). `--expect-source N` and `--expect-target N`
 guard against concurrent head movement, `--exempt IRI` (or dataset-wide `branch exempt
---loc db IRI…`, cleared with `--clear`) keeps both sides' changes to a predicate, and
+--store db IRI…`, cleared with `--clear`) keeps both sides' changes to a predicate, and
 `--conflicts subject` or `--conflicts quad` changes conflict granularity.
 
 `--replay` fast-forwards by replaying source commits individually with their kind, message
@@ -4449,22 +4449,22 @@ ancestors. If those ancestors' changes combine without conflicts, the merge comb
 them into a virtual merge base. Otherwise, the merge needs an explicit base. A virtual
 base is reported as `null` and is not stored as a commit. `--replay` needs a real base.
 
-`sparkles revert N` undoes commit N of the `--branch` branch, `main` by default, with
+`sparkles branch revert N` undoes commit N of the `--branch` branch, `main` by default, with
 a new commit of kind `revert`. Later changes to the same cells conflict as in a merge,
 and `revert` takes the conflict options of `merge` and exits the same way:
 
 ```sh
-sparkles revert --loc db 57                     # undo commit 57 on main
-sparkles revert --loc db --branch dev 61 --on-conflict theirs
+sparkles branch revert --store db 57                     # undo commit 57 on main
+sparkles branch revert --store db --branch dev 61 --on-conflict theirs
 ```
 
-`sparkles cherry-pick SOURCE N` applies the changes of commit N of branch SOURCE to the
+`sparkles branch cherry-pick SOURCE N` applies the changes of commit N of branch SOURCE to the
 `--branch` branch, `main` by default, as one commit of kind `cherry-pick`. It records no
 second parent, so a later merge of SOURCE still brings its other commits:
 
 ```sh
-sparkles cherry-pick --loc db dev 57             # commit 57 of dev, applied to main
-sparkles cherry-pick --loc db --branch qa dev 57
+sparkles branch cherry-pick --store db dev 57             # commit 57 of dev, applied to main
+sparkles branch cherry-pick --store db --branch qa dev 57
 ```
 
 `--branch NAME` works with `query`, `update`, `load`, `dump`, `log`, `diff`, `snapshot`,
@@ -4501,10 +4501,10 @@ earlier list, and `--clear` removes the requirement. `branch gate get` lists the
 with their state, and `branch gate runs` pages through the records of past merges:
 
 ```sh
-sparkles branch protect --loc db main
-sparkles branch gate set --loc db main urn:example:release
-sparkles branch gate get --loc db main
-sparkles branch gate runs --loc db main --limit 20 --format json
+sparkles branch protect --store db main
+sparkles branch gate set --store db main urn:example:release
+sparkles branch gate get --store db main
+sparkles branch gate runs --store db main --limit 20 --format json
 ```
 
 A merge that fails a suite writes nothing, exits with status 1 and prints the verdict. When
@@ -4531,7 +4531,7 @@ changed since it was required was not judged, and no override covers it.
 
 Each command also takes `--server URL --dataset NAME`. The server requires `read` on the
 branch to list suites and runs, and `admin` to change them or to override a gate, and the
-run record names the authenticated caller. With `--loc` the operating system's access to
+run record names the authenticated caller. With `--store` the operating system's access to
 the directory is the only check, and the record names `local:` and the login name.
 `--format json` prints the documents of the HTTP API.
 
@@ -4545,7 +4545,7 @@ lists the parameters.
 The shortest chain of `foaf:knows` between two people, edge by edge:
 
 ```sh
-sparkles query --loc ./db '
+sparkles query --store ./db '
 PREFIX path: <urn:x-sparkles:path#>
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 SELECT ?i ?s ?o WHERE {
@@ -4684,14 +4684,14 @@ To rank nodes linked by `http://ex.org/knows`, run PageRank on that
 predicate. Save a named projection to reuse the same edge selection.
 
 ```sh
-sparkles algo run --loc db pageRank --predicate http://ex.org/knows
-sparkles algo projections put --loc db people --predicate http://ex.org/knows
+sparkles graph algo run --store db pageRank --predicate http://ex.org/knows
+sparkles graph algo projections put --store db people --predicate http://ex.org/knows
 ```
 
 PageRank, betweenness, components, communities, node similarity, triangle counts,
 k-cores, breadth-first and shortest-path distances, and two kinds of node embeddings run
 inside the server on a projection of the graph. A query reaches them through
-`SERVICE algo:<name>`, and `sparkles algo` and `POST /$/algo/{ds}/run` run them without
+`SERVICE algo:<name>`, and `sparkles graph algo` and `POST /api/v1/datasets/{ds}/algorithms/runs` run them without
 writing a query. The [API reference](API.md#graph-algorithms) lists the parameters
 and outputs of each [graph algorithm](specs/F14-graph-algorithms.md).
 
@@ -4720,7 +4720,7 @@ and sampling checks only the selected source searches.
 The ten most central people of a social graph:
 
 ```sh
-sparkles query --loc ./db '
+sparkles query --store ./db '
 PREFIX algo: <urn:x-sparkles:algo#>
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 SELECT ?person ?rank WHERE {
@@ -4732,8 +4732,8 @@ The same run from the command line, and a community detection that is written ba
 graph in commits of 50,000 triples:
 
 ```sh
-sparkles algo run --loc ./db pageRank --predicate http://xmlns.com/foaf/0.1/knows --param maxIterations=30
-sparkles algo run --loc ./db leiden --predicate http://xmlns.com/foaf/0.1/knows --direction undirected \
+sparkles graph algo run --store ./db pageRank --predicate http://xmlns.com/foaf/0.1/knows --param maxIterations=30
+sparkles graph algo run --store ./db leiden --predicate http://xmlns.com/foaf/0.1/knows --direction undirected \
   --param seed=7 --write-graph http://example.org/analytics \
   --write community=http://example.org/community --write level=http://example.org/level --batch-size 50000
 ```
@@ -4773,8 +4773,8 @@ committed does not fail the run, because its record already says `complete`.
 Define a projection once under a name when several queries use it:
 
 ```sh
-sparkles algo projections put --loc ./db people --predicate http://xmlns.com/foaf/0.1/knows --direction undirected
-sparkles algo projections list --loc ./db
+sparkles graph algo projections put --store ./db people --predicate http://xmlns.com/foaf/0.1/knows --direction undirected
+sparkles graph algo projections list --store ./db
 ```
 
 A query then writes `algo:projection "people"` instead of the predicates. The server
@@ -4834,15 +4834,15 @@ parallel edges and schema metadata.
 From the command line, the tables become two files in the Arrow IPC stream format:
 
 ```sh
-sparkles algo export --loc ./db --out ./people --predicate http://xmlns.com/foaf/0.1/knows
-sparkles algo export --loc ./db --out ./people --projection people --at 42
+sparkles graph algo export --store ./db --out ./people --predicate http://xmlns.com/foaf/0.1/knows
+sparkles graph algo export --store ./db --out ./people --projection people --at 42
 ```
 
 The command writes `people/nodes.arrows` and `people/edges.arrows` and prints the commit,
 the counts and the definition as JSON. It takes the options `--direction`, `--node-class`,
 `--weight`, `--default-weight`, `--aggregate`, `--graph` and `--timeout`, which also covers
 the reading of a past state. A server streams both tables, one after the other, from
-`POST /$/algo/{ds}/export`.
+`POST /api/v1/datasets/{ds}/algorithms/export`.
 
 The numbers in the tables are valid only within one export, so the two files belong
 together. The command writes and syncs both under temporary names of its own before it
@@ -4905,8 +4905,8 @@ With Ollama on the same machine:
 
 ```sh
 ollama pull nomic-embed-text
-sparkles serve --data ./data --outbound-allow 127.0.0.1/32 --outbound-allow api.openai.com
-curl -X PUT http://localhost:3030/$/vector/ds/docs -H 'Content-Type: application/json' -d '{
+sparkles serve --data-dir ./data --outbound-allow 127.0.0.1/32 --outbound-allow api.openai.com
+curl -X PUT http://localhost:3030/api/v1/datasets/ds/indexes/vector/docs -H 'Content-Type: application/json' -d '{
   "predicate": "http://example.org/embedding", "dimension": 768,
   "embedding": {
     "url": "http://127.0.0.1:11434/v1/embeddings", "model": "nomic-embed-text",
@@ -4925,7 +4925,7 @@ With OpenAI, the key comes from a secret the operator defines. The configuration
 the secret, never the key:
 
 ```sh
-OPENAI_API_KEY=sk-… sparkles serve --data ./data --embedding-secret openai=env:OPENAI_API_KEY
+OPENAI_API_KEY=sk-… sparkles serve --data-dir ./data --embedding-secret openai=env:OPENAI_API_KEY
 # "embedding": { "url": "https://api.openai.com/v1/embeddings", "model": "text-embedding-3-small",
 #                "apiKey": {"secret": "openai"}, "predicates": ["http://www.w3.org/2000/01/rdf-schema#label"] }
 ```
@@ -4950,8 +4950,8 @@ key. Nothing else is sent, and nothing is sent for an index without an `embeddin
 object. `--no-embedding` stops all of it on a server. Search texts are sent by any
 caller who may read the dataset, which a `queryText: false` index refuses.
 
-**Local commands.** `sparkles update --loc` and the other local commands do not embed.
-The next server start, or `sparkles index vector embed --loc db`, catches up on those
+Local commands (`sparkles update --store` and peers) do not embed.
+The next server start, or `sparkles index vector embed --store db`, catches up on those
 writes and sends nothing for text that was already embedded. The local commands use the local
 outbound policy, which allows private addresses, and take `--embedding-secret` for keys
 named by a secret. The Python package does the same with
@@ -4966,13 +4966,13 @@ Custom builds that omit `embed-local` still read the configuration below and rep
 each local model with `runtime: false`.
 
 The models come from a model store, a directory of pinned snapshots that
-`sparkles models` fills from the Hugging Face Hub. Each snapshot is named by its
+`sparkles ai models` fills from the Hugging Face Hub. Each snapshot is named by its
 repository and a full commit id, and every file is checked against its hash:
 
 ```sh
-sparkles models pull sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41 --data ./data
-sparkles models list --data ./data
-sparkles models verify --data ./data
+sparkles ai models pull sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41 --data-dir ./data
+sparkles ai models list --data-dir ./data
+sparkles ai models verify --data-dir ./data
 ```
 
 `--data DIR` uses `DIR/models`, the server's default store. `--dir` names any other
@@ -4980,7 +4980,7 @@ directory, and so does `$SPARKLES_MODELS_DIR`. A branch or tag such as `main` is
 unless `--allow-unpinned` is given, and then the commit it points to is recorded. A
 snapshot already in the store is not downloaded again. `--manifest FILE` pulls a list
 of `{"repo", "revision", "files"}` entries, and `files` limits a snapshot to the files
-named. `sparkles models rm REPO@REVISION` deletes a snapshot.
+named. `sparkles ai models rm REPO@REVISION` deletes a snapshot.
 
 The model configuration then names the model under a provider of the `local` kind, and a
 vector index names that provider instead of a URL:
@@ -4991,8 +4991,8 @@ cat > models.json <<'EOF'
     "minilm": { "repo": "sentence-transformers/all-MiniLM-L6-v2",
                 "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41" } } } } }
 EOF
-sparkles serve --data ./data --model-config models.json
-curl -X PUT http://localhost:3030/$/vector/ds/docs -H 'Content-Type: application/json' -d '{
+sparkles serve --data-dir ./data --model-config models.json
+curl -X PUT http://localhost:3030/api/v1/datasets/ds/indexes/vector/docs -H 'Content-Type: application/json' -d '{
   "predicate": "http://example.org/embedding", "dimension": 384,
   "embedding": { "provider": "embed", "model": "minilm",
                  "predicates": ["http://www.w3.org/2000/01/rdf-schema#label"] }
@@ -5002,7 +5002,7 @@ curl -X PUT http://localhost:3030/$/vector/ds/docs -H 'Content-Type: application
 The server reads the store at `<data>/models` unless `--models-dir` names another one,
 which may be read-only. It makes no download of its own unless it runs with
 `--models-download on`, which fetches a missing pinned snapshot in the background
-through the outbound policy. Both `sparkles models pull` and the server read a Hub
+through the outbound policy. Both `sparkles ai models pull` and the server read a Hub
 mirror's address from `$SPARKLES_HUB_ENDPOINT` and a token for gated repositories
 from `$HF_TOKEN`, and `pull` also takes `--hub-token-file`. The weights load at the first text and are dropped after
 ten idle minutes (`idleUnloadSecs`). Each model runs on its own pool of two threads by
@@ -5010,7 +5010,7 @@ default (`threads`), at a lower priority than queries, so embedding a large back
 slows searches little. The server sets Candle's `CANDLE_NUM_THREADS` to 1 and
 `CANDLE_CPU_MASK` to the CPUs it may use at startup, which keeps Candle's work on these
 pools. It keeps either variable when the environment already sets it, so a
-`CANDLE_NUM_THREADS` above 1 starts Candle's own threads outside these pools. `GET /$/models` and the index's card show whether a model is
+`CANDLE_NUM_THREADS` above 1 starts Candle's own threads outside these pools. `GET /api/v1/server/models` and the index's card show whether a model is
 absent, present, loaded or unloaded, and how much memory its weights take.
 
 The architectures are BERT (all-MiniLM, BGE), XLM-RoBERTa (multilingual-e5), NomicBERT
@@ -5553,7 +5553,7 @@ and drawn-graph scope still works.
 Clicking a dashed edge opens **Why is this inferred?** in place of the resource details,
 and so does the **Why?** button beside an inferred value in the properties, or `W` when
 that button has focus. The panel shows a derivation tree of the edge from
-[`POST /$/reason/{ds}/explain`](API.md#explanations). Each derived node names its rule,
+[`POST /api/v1/datasets/{ds}/reasoning/explain`](API.md#explanations). Each derived node names its rule,
 such as rdfs9 or cax-sco, and each leaf names the graph that asserts it. A premise that
 appears twice is shown in full once and marked "as above" after that, and a subtree cut at
 the depth limit has an **Expand** button that asks for its own tree.
@@ -5572,7 +5572,7 @@ past commit, the panel says that it explains inferences at the latest commit onl
 of showing a tree that may not hold at that state.
 `Escape` closes the panel, and at phone width it is a full-height sheet.
 
-The same trees come from `sparkles infer --why`, which takes the triple in Turtle with the
+The same trees come from `sparkles graph reason explain --why`, which takes the triple in Turtle with the
 database's prefixes and prints the tree as text or, with `--format json`, as the route's
 answer. It exits with 1 when no derivation is found and 2 when the search runs out of its
 budget. The MCP tool `explain_inference` and the library call
@@ -5590,7 +5590,7 @@ triple, with a verified tree for each set. Blank-node placeholders stand for a f
 resource shared by those facts. A failed condition is shown with its blocking fact when
 available. The search changes no data and says when other possibilities may exist.
 
-Use `sparkles infer --loc DB --why-not '<http://ex.org/rex> a ex:Pet' --max-missing 2`
+Use `sparkles graph reason explain --store DB --why-not '<http://ex.org/rex> a ex:Pet' --max-missing 2`
 for the same answer in the CLI. `--source demand` derives from current inputs, and
 `--profile owl-rl` selects a program when none is recorded. `--source materialized`
 explains the recorded materialization at its original commit, including stale facts.
@@ -5669,8 +5669,8 @@ panel accepts neither other files nor a target graph beside it. Previews of file
 patches need a server that confirms conditional uploads.
 
 For scripts, compare two retained states with
-`sparkles infer --loc DB --diff main..feature --format json`. Use
-`sparkles infer --loc DB --check --justify --format json` for findings and their first
+`sparkles graph reason diff --store DB  main..feature --format json`. Use
+`sparkles graph reason run --store DB --check --justify --format json` for findings and their first
 minimal supports. [Entailment diffs](API.md#entailment-diffs) and
 [minimal justifications](API.md#minimal-justifications) document the HTTP and library forms.
 
@@ -5881,7 +5881,7 @@ keeps a view at head up to date by listening to the dataset's change feed.
 
 When a branch has more than 2,000 commits, the track shows buckets of commits with the
 size of their changes, and zooming narrows the range until each commit is listed. The
-buckets come from `GET /$/commits/{ds}/timeline` ([API](API.md#the-commit-timeline)).
+buckets come from `GET /api/v1/datasets/{ds}/commits/timeline` ([API](API.md#the-commit-timeline)).
 
 Compare mode also takes the head of another branch as its left side. Choose it in the
 **Compare with** menu. The query page then runs the query on both branches and the Explore
@@ -5893,7 +5893,7 @@ complete results. When a result is larger, or the row limit cut it, the page com
 counts, marks no row and says so, because a prefix of the rows says nothing about the rows
 after it. For a query that was typed in, and not for a stored query or a comparison with
 another branch, the page then offers **Compare on the server**. It calls
-`POST /{ds}/sparql/diff`, which runs the query at both states and returns the rows only
+`POST /api/v1/datasets/{ds}/sparql/diff`, which runs the query at both states and returns the rows only
 one of them has ([API](API.md#comparing-a-query-between-two-states)). The table then
 lists those rows.
 
@@ -5985,21 +5985,21 @@ the tool list.
 ### Open a dataset over stdio
 
 With the [one-book file](#load-and-query-rdf), configure the MCP host to run
-`sparkles mcp --data books.ttl --name books --profile explore` from the
+`sparkles ai mcp --data books.ttl --name books --profile explore` from the
 directory containing the file. Call `list_datasets` and check that `books`
 appears. The file loads into memory and needs no model configuration.
 
 For persistent directories or multiple inputs, choose one of these commands.
 
 ```sh
-sparkles mcp --loc /data/books                 # a database directory (name: books)
-sparkles mcp --loc books=/data/books --loc films=/data/films
-sparkles mcp --loc /data/books --model-config models.json --model-secret openai=env:OPENAI_API_KEY
-sparkles mcp --data a.ttl b.nt --name demo     # files, in one in-memory dataset
+sparkles ai mcp --store /data/books                 # a database directory (name: books)
+sparkles ai mcp --store books=/data/books --store films=/data/films
+sparkles ai mcp --store /data/books --model-config models.json --model-secret openai=env:OPENAI_API_KEY
+sparkles ai mcp --data a.ttl b.nt --name demo     # files, in one in-memory dataset
 ```
 
 To enable the `ask` tool in a standalone stdio session, open a persistent database with
-`--loc` whose `assistant.json` sets `"enabled": true`, and pass `--model-config` (with
+`--store` whose `assistant.json` sets `"enabled": true`, and pass `--model-config` (with
 any `--model-secret` sources its providers name). An in-memory `--data` dataset starts
 with its assistant disabled, and `--url` refuses `--model-config` and `--model-secret`
 because a bridged server uses its own model configuration. Without `--allow-update`, the
@@ -6007,13 +6007,13 @@ session runs read-only and keeps Ask usage and retry state in memory without wri
 `asks.json`.
 
 Configure the host in `claude_desktop_config.json`, or in a project's `.mcp.json` for
-Claude Code. For Claude Code, `claude mcp add sparkles -- sparkles mcp --loc /data/books`
+Claude Code. For Claude Code, `claude mcp add sparkles -- sparkles ai mcp --store /data/books`
 does the same:
 
 ```json
 {
   "mcpServers": {
-    "sparkles": { "command": "sparkles", "args": ["mcp", "--loc", "/data/books"] }
+    "sparkles": { "command": "sparkles", "args": ["ai", "mcp", "--store", "/data/books"] }
   }
 }
 ```
@@ -6094,7 +6094,7 @@ of queries, [reuse the reported commit](#attach-schema-and-query-resources).
   shape and reason. They do not follow imports. `validate_shacl` takes the shapes in
   Turtle, or in SHACLC with `shapesFormat: "shaclc"`.
 * `format` formats a SPARQL query or update, Turtle, TriG, N-Triples, N-Quads or JSON-LD
-  the way `sparkles fmt` does, and returns the text with any warnings. It reads no
+  the way `sparkles tools fmt` does, and returns the text with any warnings. It reads no
   dataset.
 * `sparql_update` runs SPARQL Update, or applies an RDF Patch given as `patch`. It is
   offered only with `--allow-update` (or `serve --mcp-allow-update`), never on a
@@ -6120,7 +6120,7 @@ of queries, [reuse the reported commit](#attach-schema-and-query-resources).
 
 Hosts can attach the schema summary
 (`sparkles://{ds}/schema`) and the prefixes (`sparkles://{ds}/prefixes`) of each
-dataset, and the definition of each stored query (`sparkles://{ds}/queries/{name}`).
+dataset, and the definition of each stored query (`sparkles://api/v1/datasets/{ds}/stored-queries/{name}/run`).
 The prompts `explore_dataset` and `answer_question` start a session with the tool
 workflow and the dataset's prefixes. `answer_question` points the agent to `recall`,
 `similar_queries` and `check_query` before it writes a query of its own.
@@ -6153,7 +6153,7 @@ stored query is saved, and when a subscribed resource changes.
 Limit the tools a host loads for a session. `--profile NAME` offers only the tools of a profile, and
 `--tools a,b` offers only the tools it names. Both flags repeat, and together they offer
 the tools of both. `serve` takes them as `--mcp-profile` and `--mcp-tools`, and
-`sparkles mcp` accepts those spellings too. An unknown profile or tool stops the command
+`sparkles ai mcp` accepts those spellings too. An unknown profile or tool stops the command
 with the list of valid names.
 
 | Profile | Tools |
@@ -6197,13 +6197,13 @@ stdout carries JSON-RPC only.
 
 ### Over HTTP
 
-`sparkles serve --mcp` serves the same tools at `/$/mcp` with the Streamable HTTP
+`sparkles serve --mcp` serves the same tools at `/mcp` with the Streamable HTTP
 transport, next to the SPARQL endpoints:
 
 ```sh
-sparkles serve --data ./data --mcp                       # read-only tools
-sparkles serve --data ./data --mcp --mcp-allow-update    # plus the write tools
-sparkles serve --data ./data --mcp --mcp-dataset 'wiki*' # only these datasets
+sparkles serve --data-dir ./data --mcp                       # read-only tools
+sparkles serve --data-dir ./data --mcp --mcp-allow-update    # plus the write tools
+sparkles serve --data-dir ./data --mcp --mcp-dataset 'wiki*' # only these datasets
 ```
 
 Each call runs as the HTTP request's caller. With `--auth-config`, an agent sees only
@@ -6222,7 +6222,7 @@ Then point the host at the endpoint with the token as a bearer header. In a proj
   "mcpServers": {
     "sparkles": {
       "type": "http",
-      "url": "https://sparql.example.org/$/mcp",
+      "url": "https://sparql.example.org/mcp",
       "headers": { "Authorization": "Bearer ${SPARKLES_TOKEN}" }
     }
   }
@@ -6230,22 +6230,22 @@ Then point the host at the endpoint with the token as a bearer header. In a proj
 ```
 
 The command line does the same with
-`claude mcp add --transport http sparkles 'https://sparql.example.org/$/mcp' --header
+`claude mcp add --transport http sparkles 'https://sparql.example.org/mcp' --header
 "Authorization: Bearer $SPARKLES_TOKEN"`. Other hosts take the same URL and header. A
 server without auth needs no header, and it listens on loopback only.
 
 A host that only launches stdio servers can reach the endpoint through
-`sparkles mcp --url`, which forwards each message to the server. It signs in with the
+`sparkles ai mcp --url`, which forwards each message to the server. It signs in with the
 token that `sparkles auth login` saved for that server, or with `--token` or
 `SPARKLES_TOKEN`:
 
 ```sh
 sparkles auth login --server https://sparql.example.org
-claude mcp add sparkles -- sparkles mcp --url https://sparql.example.org
+claude mcp add sparkles -- sparkles ai mcp --url https://sparql.example.org
 ```
 
 This is also the way to give a stdio host a database that a running server holds, since
-`sparkles mcp --loc` cannot open it while the server has its lock.
+`sparkles ai mcp --store` cannot open it while the server has its lock.
 
 An agent that keeps memory in a dataset needs `write` only on its own graphs. A grant
 limited to graphs such as `https://example.org/memory/*` lets it write facts there with
@@ -6258,7 +6258,7 @@ Leave the `merge` endpoint out of its grant to keep it from merging at all.
 ```toml
 [[tokens]]
 name = "agent-7"
-hash = "sha256:…"                 # sparkles auth gen-token --name agent-7
+hash = "sha256:…"                 # sparkles auth token create --offline --name agent-7
 datasets = { org = "read" }
 [[tokens.grants]]
 dataset = "org"
@@ -6271,11 +6271,11 @@ that dataset. Set `memory.scratchBranches.ttl` to a duration from `1m` to `3650d
 `off` to keep the dataset's scratch branches although the flag sets a duration:
 
 ```sh
-sparkles settings set org memory.scratchBranches.ttl=7d
+sparkles config set org memory.scratchBranches.ttl=7d
 ```
 
 The dataset's `memory.json` then has format 2, which an older release refuses with a
-message that names the newer release. `sparkles mcp --loc` applies the setting as well.
+message that names the newer release. `sparkles ai mcp --store` applies the setting as well.
 With `--allow-update` it deletes the idle scratch branches of each dataset that has the
 setting when it opens the databases and every ten minutes while the session lasts, and
 `--no-scratch-expiry` turns that off for a session. A session has no default duration,
@@ -6286,8 +6286,8 @@ the branch then never expires. A dataset can also cap the scratch branches each
 principal has and warn before a branch expires:
 
 ```sh
-sparkles settings set org memory.scratchBranches.maxPerPrincipal=20
-sparkles settings set org memory.scratchBranches.notifyBefore=1d
+sparkles config set org memory.scratchBranches.maxPerPrincipal=20
+sparkles config set org memory.scratchBranches.notifyBefore=1d
 ```
 
 With the cap, `create_branch` fails with `scratch-branch-limit` once the caller has 20
@@ -6302,7 +6302,7 @@ by clearing its scratch mark, which turns it into an ordinary branch:
 
 ```sh
 curl -X PATCH -H 'content-type: application/json' -d '{"scratch": false}' \
-  http://localhost:3030/$/branches/org/scratch-notes
+  http://localhost:3030/api/v1/datasets/org/branches/scratch-notes
 ```
 
 The two settings make the dataset's `memory.json` format 3, and a kept branch makes its
@@ -6319,15 +6319,15 @@ flags and the transport details.
 
 ### Connecting with OAuth
 
-With an OIDC provider in the auth configuration, `/$/mcp` is an OAuth protected
+With an OIDC provider in the auth configuration, `/mcp` is an OAuth protected
 resource, and an MCP host signs the user in by itself. The host calls the endpoint,
 gets a `401` that points to the server's protected-resource metadata, finds the provider
 there, opens the provider's login page in a browser and then sends the provider's access
 token with each request. Nobody copies a token by hand.
 
 The server side needs `server.public_url`, an `[oidc]` section and `--mcp`. The resource
-identifier is `server.public_url` followed by `/$/mcp`. `--mcp-require-auth` makes every
-anonymous request to `/$/mcp` answer `401`, which a host needs to start the sign-in when
+identifier is `server.public_url` followed by `/mcp`. `--mcp-require-auth` makes every
+anonymous request to `/mcp` answer `401`, which a host needs to start the sign-in when
 anonymous callers may read some dataset:
 
 ```toml
@@ -6349,7 +6349,7 @@ allowed_groups = ["sparkles"]
 ```
 
 ```sh
-sparkles serve --data ./data --auth-config auth.toml --mcp --mcp-allow-update --mcp-require-auth
+sparkles serve --data-dir ./data --auth-config auth.toml --mcp --mcp-allow-update --mcp-require-auth
 ```
 
 The provider must issue access tokens whose `aud` is the resource identifier, with the
@@ -6359,7 +6359,7 @@ scopes. In Keycloak, for the realm `main`:
 1. Create the client scopes `sparkles:read` and `sparkles:update` as optional scopes,
    and `sparkles:admin` if agents should administer datasets.
 2. Give each of them an Audience mapper whose included custom audience is
-   `https://sparql.example.org/$/mcp`, added to the access token, and a Group Membership
+   `https://sparql.example.org/mcp`, added to the access token, and a Group Membership
    mapper with the token claim name `groups`, without full group paths.
 3. Let MCP hosts register. Either allow anonymous dynamic client registration under the
    realm's client registration policies, or create a public client with standard flow
@@ -6377,7 +6377,7 @@ The host needs only the URL. In a project's `.mcp.json` for Claude Code:
   "mcpServers": {
     "sparkles": {
       "type": "http",
-      "url": "https://sparql.example.org/$/mcp"
+      "url": "https://sparql.example.org/mcp"
     }
   }
 }
@@ -6388,7 +6388,7 @@ tool then gets a `403` that names `sparkles:update`, and the host asks the user 
 for the larger scope. A scope only narrows what the user's groups allow. A user who may
 only read `wiki` cannot write it with `sparkles:update`, and `sparkles:read:wiki` keeps a
 token to `wiki` even when the user may read more. A token issued for the resource works
-only at `/$/mcp`, so a host cannot replay it against the SPARQL endpoints.
+only at `/mcp`, so a host cannot replay it against the SPARQL endpoints.
 [API.md](API.md#oauth-for-the-mcp-endpoint) has the metadata, the challenges and the
 scope rules.
 
@@ -6399,11 +6399,11 @@ the person reads the question, the agent's explanation and the terms the query u
 before running it. The `share_query` tool checks the query and returns a link to a new
 tab of the query page. The query, the question and the explanation travel in the link's
 fragment, so they never reach a server log, and the page does not run the query until
-the person presses **Run**. Over `/$/mcp` the link points at the server itself. A stdio
+the person presses **Run**. Over `/mcp` the link points at the server itself. A stdio
 server needs the UI's address:
 
 ```sh
-sparkles mcp --loc ./data/org --ui-url https://sparql.example.org
+sparkles ai mcp --store ./data/org --ui-url https://sparql.example.org
 ```
 
 The `ask_graph` prompt gives a host the steps to follow for a question, from grounding
@@ -6412,32 +6412,32 @@ nothing, `why_empty` names the first pattern, join or filter without solutions.
 
 ### Agent memory grants
 
-`sparkles auth grant --template agent` prints the grants that let an agent keep its own
+`sparkles auth config grant --template agent` prints the grants that let an agent keep its own
 memory without changing curated data on `main`. The agent reads the dataset, writes its
 own graphs on `main` and on its proposal branches, writes the curated graphs only on its
 proposal branches, and never merges:
 
 ```sh
-sparkles auth grant --template agent --agent agent-7 --dataset org \
+sparkles auth config grant --template agent --agent agent-7 --dataset org \
   --session-graphs https://example.org/memory/agents/agent-7/ \
   --curated https://example.org/hr --curated https://example.org/memory/consolidated
 ```
 
 Paste the output into the auth configuration and give the agent's token or user
 `roles = ["agent-7"]`. The proposal branches are named `proposals.agent-7.*`, because
-branch names cannot hold a slash. `PUT /$/settings/{ds}/memory` then names the agent graphs, so
+branch names cannot hold a slash. `PUT /api/v1/datasets/{ds}/settings/memory` then names the agent graphs, so
 that `recall` marks the facts found only there as unreviewed
 ([API.md](API.md#memory-settings)).
 
 Add `--import --import-base IRI` to let the agent import harness memory as well. The
-template then also grants writes on `<base><agent>/*` on `main`, where `sparkles memory
+template then also grants writes on `<base><agent>/*` on `main`, where `sparkles ai memory
 import` writes for that principal.
 
 ## Agent memory
 
 [Transcripts](#session-transcripts) · [Review](#reviewing-imported-memory-in-the-terminal) · [Export](#exporting-memory) · [Local use](#local-use-and-output) · [Ingestion](#ingesting-documents-and-reviewing-memory) · [Server ingestion](#ingesting-documents-in-the-server) · [Maintenance](#maintaining-agent-memory)
 
-`sparkles memory` imports the memory and instruction files of coding agents into a
+`sparkles ai memory` imports the memory and instruction files of coding agents into a
 dataset, keeps them current, and prints a brief of what the graph knows when a session
 starts. It reads Claude Code's memory files, its `MEMORY.md` index and its `CLAUDE.md`
 files and rules, Codex's `AGENTS.md` files and generated memories, `GEMINI.md`, Cursor
@@ -6449,7 +6449,7 @@ The commands talk to a server with the token of `sparkles auth login` or
 `SPARKLES_TOKEN`. An administrator prepares the dataset once:
 
 ```sh
-sparkles memory init --server https://sparql.example.org --dataset org \
+sparkles ai memory init --server https://sparql.example.org --dataset org \
   --import-base https://example.org/memory/import/
 ```
 
@@ -6474,35 +6474,35 @@ regex = "itk_[A-Za-z0-9]{32}"
 An absent file leaves the command-line, environment and saved login defaults in
 effect. An unreadable file stops the command with `settings-unreadable`. Invalid
 UTF-8, TOML or settings fields give `settings-invalid`. The `connection` object in
-`sparkles memory setup codex --json` reports the settings path and status, target,
-dataset and MCP arguments without connecting. A local database uses `mcp --loc`.
+`sparkles ai memory setup codex --json` reports the settings path and status, target,
+dataset and MCP arguments without connecting. A local database uses `mcp --store`.
 A server uses `mcp --url` with the server's tools and limits.
 
 The local stdio server holds the database lock for its lifetime. A Codex setup
-preview with `--loc` shows the standalone MCP entry and omits the competing hooks.
+preview with `--store` shows the standalone MCP entry and omits the competing hooks.
 A combined `--write` requires a server. Run `sparkles serve --mcp` with the database
 and point setup at it with `--server`. For a session start hook alone, use `--brief`
 without a local MCP server holding the database. Before writing local hooks, setup
-checks the harness's user and project MCP entries for a `sparkles mcp --loc` command
+checks the harness's user and project MCP entries for a `sparkles ai mcp --store` command
 that opens the same database, regardless of the server name.
 
 From a project's directory:
 
 ```sh
-sparkles memory import                    # every adapter whose files exist
-sparkles memory import claude-code --user-scope
-sparkles memory sync --dry-run            # what changed since the last import
-sparkles memory status                    # files against sources, unresolved links
-sparkles memory sources --needs-extraction
-sparkles memory brief --include-unreviewed
-sparkles memory recall --seed urn:uuid:…
-sparkles memory timeline --file timeline.json   # entity_timeline arguments
-sparkles memory episode --file episode.json     # ingest_episode arguments
-sparkles memory query --sparql q.rq --results csv
-sparkles memory inbox --kind import       # unreviewed facts with an id each
-sparkles memory review                    # promote, reject or skip one at a time
-sparkles memory export --sources --to codex --out ~/backup/shop
-sparkles memory forget --harness codex --yes
+sparkles ai memory import                    # every adapter whose files exist
+sparkles ai memory import claude-code --user-scope
+sparkles ai memory sync --dry-run            # what changed since the last import
+sparkles ai memory status                    # files against sources, unresolved links
+sparkles ai memory sources --needs-extraction
+sparkles ai memory brief --include-unreviewed
+sparkles ai memory recall --seed urn:uuid:…
+sparkles ai memory timeline --file timeline.json   # entity_timeline arguments
+sparkles ai memory episode --file episode.json     # ingest_episode arguments
+sparkles query --file q.rq --format csv
+sparkles ai memory inbox --kind import       # unreviewed facts with an id each
+sparkles ai memory review                    # promote, reject or skip one at a time
+sparkles ai memory export --sources --to codex --out ~/backup/shop
+sparkles ai memory forget --harness codex --yes
 ```
 
 The graph of a file is `<base><principal>/<harness>/<project>/memory/<name>`, `…/index`
@@ -6569,13 +6569,13 @@ subdirectory imported.
 When a new redaction pattern changes a file's key within the same project, the sync
 publishes the new key with the old key's extracted facts and then retracts the old key. A
 failed publish leaves the old facts live. When a pattern changes the project's identity,
-the old source stays under the old project, and `sparkles memory forget` removes it.
+the old source stays under the old project, and `sparkles ai memory forget` removes it.
 
 A direct registration under the import base, or in any graph when
 `redaction.everywhere` is true, fails with `secret-detected` when the server detects a
 match. Redaction coverage depends on the configured detectors.
 
-The prose of a memory becomes facts when an agent extracts them. `sparkles memory
+The prose of a memory becomes facts when an agent extracts them. `sparkles ai memory
 sources --needs-extraction` lists the files whose current text no extraction has cited
 yet, and the extraction skill that `setup` installs works through that list with the
 MCP tools. Facts an agent extracts are usable at once and unreviewed, like the import's
@@ -6589,11 +6589,11 @@ that needs one, and lists the tasks under `extractions` in its output. The facts
 the file's own graph on `main`, unreviewed. On another branch, `import` and
 `sync` reject server extraction before writing any files. Passing `--extract none`
 or `--extract agent` overrides the dataset setting. Each branch has its own
-sync cache and lock. With `--loc` the sync waits for each
+sync cache and lock. With `--store` the sync waits for each
 extraction. Against a server it reports the task ids, which
-`GET /$/ingest/{ds}/{task}` follows.
+`GET /api/v1/datasets/{ds}/ai/ingestions/{task}` follows.
 
-`sparkles memory setup claude-code` prints the hooks, the extraction skill and, for
+`sparkles ai memory setup claude-code` prints the hooks, the extraction skill and, for
 Codex, the MCP entry for [harness integration](specs/C18-natural-language-questions-and-ingest/SPEC.md#104-harness-integration).
 `--write` merges them into `~/.claude/settings.json` (or `.claude/settings.json`
 with `--scope project`) or `~/.codex/hooks.json`. Repeating setup replaces the
@@ -6611,10 +6611,10 @@ The hooks sync a memory file when
 Claude writes it, sync the project when a session ends, and print the brief when a
 session starts. A hook never fails a session, because `--if-reachable` exits 0 when the
 server cannot be reached. The session start hook has two seconds for the whole brief,
-including the probe and all reads. Running `sparkles memory brief --hook codex --diagnose`
+including the probe and all reads. Running `sparkles ai memory brief --hook codex --diagnose`
 or its `claude-code` equivalent prints the reason for a skipped brief to standard error.
 Only brief text goes to standard output. A harness without hooks can read a file that
-`sparkles memory brief --write AGENTS.sparkles.md` writes from a scheduler. The file
+`sparkles ai memory brief --write AGENTS.sparkles.md` writes from a scheduler. The file
 starts with a generated marker, so no import reads it back, and `--write` refuses to
 overwrite a file without the marker.
 
@@ -6665,7 +6665,7 @@ Markdown, or `User:` / `Assistant:` text).
 
 ### Reviewing imported memory in the terminal
 
-`sparkles memory inbox` lists the review inbox with the signals of each fact and a short
+`sparkles ai memory inbox` lists the review inbox with the signals of each fact and a short
 id per item, filtered by `--agent`, `--kind`, `--harness` and `--project`. `promote ID…`
 writes the chosen facts into the consolidated graph or `--into GRAPH` on a new review
 branch, prints the merge preview, and with `--merge` merges with the preview's heads as
@@ -6679,7 +6679,7 @@ instead, and the merge is left to a person.
 
 ### Exporting memory
 
-`sparkles memory export --sources --to HARNESS --out DIR` writes the files the import
+`sparkles ai memory export --sources --to HARNESS --out DIR` writes the files the import
 stored, as a copy, for a backup or a move to another machine or harness. It writes
 only under `--out` and refuses to overwrite a file without `--force`. Transcripts are
 not exported.
@@ -6699,7 +6699,7 @@ and its original as one source when they weigh corroboration.
 
 ### Local use and output
 
-`--loc DIR` opens a database that no server holds in the process instead, and acts as
+`--store DIR` opens a database that no server holds in the process instead, and acts as
 the operating-system user. Every command takes `--json` and prints one JSON document,
 or one line per sync with `sync --watch`. The exit status is 0 when done, 1 on an
 error, 2 on a usage error, 3 when some files failed, and 75 when the server cannot be
@@ -6775,7 +6775,7 @@ the target.
   count as support, and neither do passages of its registered renditions. A `#char=` IRI
   outside the recorded length of a rendition counts as a source of its own.
 - A named graph is dropped.
-- A claim is only previewed. `POST /{ds}/claims/withdraw` accepts an expected commit but
+- A claim is only previewed. `POST /api/v1/datasets/{ds}/claims/withdraw` accepts an expected commit but
   not an expected branch identity, so the page cannot tie the write to the preview.
 
 ![Dataset Sources tab listing graphs loaded from catalog resources, storage savings, and the commit 7 provenance manifest with reload and withdrawal controls.](images/dataset-sources.png)
@@ -6811,8 +6811,8 @@ datasets by name:
 }
 ```
 
-Without a settings file, `sparkles settings set` turns these fields on for one dataset,
-and `sparkles memory init` turns them on for the dataset it prepares. `memory init`
+Without a settings file, `sparkles config set` turns these fields on for one dataset,
+and `sparkles ai memory init` turns them on for the dataset it prepares. `memory init`
 changes only the fields that still have their built-in default, so a value from the
 settings file, a value set earlier and a locked field stay as they are. Its output lists
 the fields it changed, the fields it left alone with their source, and the providers of
@@ -6845,24 +6845,24 @@ runtime settings changes, which the settings file of `--settings` avoids.
 The localhost example below assumes a server without authentication. On an
 authenticated server, changing settings needs `admin` on the dataset, and the CLI uses
 the token of `sparkles auth login` or `SPARKLES_TOKEN`. The command sends
-`PATCH /$/settings/{dataset}/assistant`, which changes only the fields of its body. See
+`PATCH /api/v1/datasets/{dataset}/settings/assistant`, which changes only the fields of its body. See
 [Settings](API.md#settings) for the routes and access requirements.
 
 ```bash
-sparkles serve --loc org=/data/org --model-config models.json \
+sparkles serve --mount org=/data/org --model-config models.json \
   --model-secret anthropic=env:ANTHROPIC_API_KEY
-sparkles settings set org assistant.enabled=true assistant.ingest=true \
+sparkles config set org assistant.enabled=true assistant.ingest=true \
   assistant.send=documents
-curl -F file=@standup.md http://localhost:3030/$/ingest/org
+curl -F file=@standup.md http://localhost:3030/api/v1/datasets/org/ai/ingestions
 ```
 
-The last request answers with a task. `GET /$/ingest/org/{task}?wait=30` waits for it
+The last request answers with a task. `GET /api/v1/datasets/org/ai/ingestions/{task}?wait=30` waits for it
 and reports its status, the model calls it made and their estimated cost, and in the
 end the review branch, such as `ingest.standup-1`, with the number of facts proposed and
 of entities linked and created. The review page of that branch shows each fact next to
 its passage. A task whose estimate is above the dataset's `confirmTokens` waits for
-`POST /$/ingest/org/{task}/confirm`, and `mode=preview` holds the facts in the task
-until `POST /$/ingest/org/{task}/approve`. When ingestion is off, the panel asks before
+`POST /api/v1/datasets/org/ai/ingestions/{task}/confirm`, and `mode=preview` holds the facts in the task
+until `POST /api/v1/datasets/org/ai/ingestions/{task}/approve`. When ingestion is off, the panel asks before
 sending `extract: false`. The selected mode still controls where the source is written.
 Branch mode writes to the review branch. Preview requires approval to write to main.
 Automatic mode merges the source into main when the merge checks pass.
@@ -6928,13 +6928,13 @@ the candidate's IRI to the column's lookup, and run the dry run again. No cell v
 to the model or to an embedding provider while linking. Other CSVW tools ignore the
 lookup and mint the IRIs.
 
-`sparkles ingest` runs the same steps on a database directory while no server holds it,
+`sparkles ai ingest` runs the same steps on a database directory while no server holds it,
 one file after another, and prints each result:
 
 ```bash
-sparkles ingest --loc /data/org org notes/standup.md report.pdf \
+sparkles ai ingest --store /data/org org notes/standup.md report.pdf \
   --model-config models.json --pair anthropic/claude-haiku-4-5 --confirm
-sparkles ingest --loc /data/org org people.csv --json > draft.json
+sparkles ai ingest --store /data/org org people.csv --json > draft.json
 ```
 
 `--pair` replaces the dataset's `extract` list and can repeat, in escalation order.
@@ -6949,7 +6949,7 @@ precision, recall, F1, ontology conformance, hallucination and cost per sentence
 `scripts/eval-text2kg --self-test` runs it on a small benchmark of its own against a
 mock provider and needs no key.
 
-`POST /$/ingest/{ds}` with `{"source": IRI}` extracts from a source that is already
+`POST /api/v1/datasets/{ds}/ai/ingestions` with `{"source": IRI}` extracts from a source that is already
 registered, such as an imported memory file, instead of a new document. `mode: "memory"`
 writes the facts on `main` into the source's graph, which must be an agent graph, and
 the other modes work as for a document.
@@ -6975,32 +6975,32 @@ default), its newest recorded time is older than `after`, and, with
 graph with no recorded time or more than 5,000 facts is kept. Deleting a graph removes
 it from the current state only. History and backups still hold it.
 
-The schedules are memory settings, which `sparkles settings set` changes like any other
+The schedules are memory settings, which `sparkles config set` changes like any other
 field:
 
 ```bash
-sparkles settings set org \
+sparkles config set org \
   memory.consolidatedGraph=https://example.org/memory/consolidated \
   memory.consolidation.every=1d memory.consolidation.minSources=2 \
   memory.retention.after=365d
-sparkles memory consolidate --dataset org --dry-run
-sparkles memory retention --dataset org --dry-run
-sparkles memory maintenance --dataset org
+sparkles ai memory consolidate --dataset org --dry-run
+sparkles ai memory retention --dataset org --dry-run
+sparkles ai memory maintenance --dataset org
 ```
 
 The server checks every minute and starts each task whose `every` has passed, as itself.
 A scheduled consolidation writes nothing while the last one's branch waits for review.
-`sparkles memory consolidate` and `sparkles memory retention` run a pass now, wait for
+`sparkles ai memory consolidate` and `sparkles ai memory retention` run a pass now, wait for
 its task and print the result. `--dry-run` reports what the pass would do without
 writing, and `--no-wait` prints the task as soon as it starts. `consolidate` takes
 `--mode`, `--min-sources` and `--message`, and `retention` takes `--after`, `--graph`
 patterns and `--require-consolidated` or `--no-require-consolidated`, each in place of
-the memory settings for that pass. `sparkles memory maintenance` shows the settings,
+the memory settings for that pass. `sparkles ai memory maintenance` shows the settings,
 the last scheduled run of each task with its outcome, and the next run. With `--json`
 the commands print the task or the server's answer.
 
-The commands call `POST /$/memory/{ds}/consolidate`, `POST /$/memory/{ds}/retention`
-and `GET /$/memory/{ds}/maintenance`, which answer with a task under `/$/ingest/{ds}`
+The commands call `POST /api/v1/datasets/{ds}/memory/consolidate`, `POST /api/v1/datasets/{ds}/memory/retention`
+and `GET /api/v1/datasets/{ds}/memory/maintenance`, which answer with a task under `/api/v1/datasets/{ds}/ai/ingestions`
 for the two passes. [Memory maintenance](API.md#memory-maintenance) describes them.
 
 In the web UI, the memory section of the dataset's **Settings** tab sets the schedules
@@ -7025,16 +7025,16 @@ four places.
   and the age of the oldest. The kinds are `session` and `import` for unreviewed facts,
   and the kinds of review branches (`consolidation`, `ingest`, `review`, `inbox` and
   `proposal`), where a branch counts once.
-- `sparkles memory maintenance` prints the open items, how long the oldest has waited,
-  and the count of each kind. `GET /$/memory/{ds}/maintenance` has them in its `review`
+- `sparkles ai memory maintenance` prints the open items, how long the oldest has waited,
+  and the count of each kind. `GET /api/v1/datasets/{ds}/memory/maintenance` has them in its `review`
   member.
 - In the web UI, the **Memory** entry of the sidebar and the dataset page show a count
   badge while something waits. The dataset page's badge opens the inbox.
-- The brief that `sparkles memory brief` prints at a session start has a `# review:` line
+- The brief that `sparkles ai memory brief` prints at a session start has a `# review:` line
   for each open review branch and each kind of unreviewed fact, such as
   `# review: 3 consolidated facts on branch consolidation.2026-10-10-1 await review since
   2026-10-10T03:00:00.000Z`. MCP clients can read and subscribe to
-  `sparkles://{ds}/memory/review`.
+  `sparkles://api/v1/datasets/{ds}/memory/review`.
 
 Only datasets with memory settings report, and only to callers with `write` on the
 dataset. The server counts again every minute and right after the actions that change
@@ -7056,14 +7056,14 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.kind }} items in {{ $labels.dataset }} have waited for review for over 2 days"
-          description: "Run `sparkles memory inbox --dataset {{ $labels.dataset }}` or open the Memory page's Inbox."
+          description: "Run `sparkles ai memory inbox --dataset {{ $labels.dataset }}` or open the Memory page's Inbox."
 ```
 
 ## Asking questions with a model
 
 [Enable Ask](#turning-on-the-assistant-in-the-server) · [Dataset settings](#changing-dataset-settings-from-the-command-line) · [Settings tab](#the-settings-tab) · [Prefixes](#declared-prefixes) · [Models and keys](#changing-models-and-keys-at-runtime) · [Provider presets](#provider-presets) · [Certificates](#internal-certificates-and-tls-options) · [Prompt caching](#prompt-caching) · [Escalation](#escalation) · [Ask bar](#the-ask-bar) · [Measurement](#measuring-models) · [Explanations](#explaining-a-query)
 
-`sparkles ask` answers a question about a database with a language model. It grounds
+`sparkles ai ask` answers a question about a database with a language model. It grounds
 the question in the dataset's schema, its stored example queries and the entities the
 question names, asks the model for a query, checks it with `check_query`, runs it,
 repairs it at most twice from the check's issues or from `why_empty`, and asks the
@@ -7092,7 +7092,7 @@ the command reads from the environment or a file:
 ```
 
 ```sh
-sparkles ask --loc ./data/org org "Which team has the most members?" \
+sparkles ai ask --store ./data/org org "Which team has the most members?" \
   --model-config models.json --model-secret anthropic=env:ANTHROPIC_API_KEY
 ```
 
@@ -7109,12 +7109,12 @@ Each role starts with the first provider and model pair of its list and moves to
 when that pair fails, as [Escalation](#escalation) describes. `--pair ROLE=PROVIDER/MODEL`
 forces one pair for a role, such as `--pair draft=claude/claude-sonnet-5`, and
 `--try-harder N` starts the draft at the pair after position `N`. A role without a list is
-off, except `repair`, which uses the draft list. With `--loc`, the command also applies
+off, except `repair`, which uses the draft list. With `--store`, the command also applies
 the role lists and routing in the dataset's `assistant.json`.
 
 `--review-policy POLICY` and `--matching-policy POLICY` apply
 [evidence claim policies](specs/C25-evidence-and-assessments.md#recall-and-ask-with-claims)
-with the same checks and JSON output as `POST /{ds}/ask`. Both require a database whose
+with the same checks and JSON output as `POST /api/v1/datasets/{ds}/ai/asks`. Both require a database whose
 configuration history is activated. They refuse `--mode global`, unknown policies and
 wrong policy kinds before any model call.
 
@@ -7158,7 +7158,7 @@ Three more options are off by default because they did not raise accuracy measur
 Sample values from the exploration and first rows from a shape repair reach the model only
 when the dataset's `send` policy lets the draft and repair providers receive rows.
 
-Each query of an Ask runs under a memory budget of 2048 MiB, as in `sparkles mcp`, and
+Each query of an Ask runs under a memory budget of 2048 MiB, as in `sparkles ai mcp`, and
 `--query-memory-mb N` changes it, with `0` for no budget. On a database of more than ten
 million quads, the schema that grounds the question and checks the query comes from the
 index statistics, so an Ask on a billion quads starts in seconds and stays within that
@@ -7189,15 +7189,15 @@ reads with `--settings`:
 ```
 
 ```sh
-sparkles settings check settings.json --model-config models.json
-sparkles serve --data ./data --model-config models.json --settings settings.json \
+sparkles config check settings.json --model-config models.json
+sparkles serve --data-dir ./data --model-config models.json --settings settings.json \
   --model-secret anthropic=env:ANTHROPIC_API_KEY
 ```
 
 `defaults` applies to every dataset. A dataset admin can still turn the assistant off
 for one dataset, unless the file also lists `assistant.enabled` under `locked`. The
 lock in the example keeps every dataset at `send: "schema"`, so no dataset admin can
-let result rows or document text leave the server. `sparkles settings check` validates
+let result rows or document text leave the server. `sparkles config check` validates
 the file without a server, and with `--model-config` it also checks that role lists
 name configured providers and models they allow.
 
@@ -7227,7 +7227,7 @@ A change to a locked field is refused with `409` and the code `locked-by-config`
 
 SIGHUP, or `systemctl reload sparkles`, reads the settings file and the model
 configuration again. A file that does not validate is logged and the server keeps the
-previous one, while at start it fails the start. `GET /$/settings` reports when each
+previous one, while at start it fails the start. `GET /api/v1/server/settings` reports when each
 file was read and the last reload error.
 
 On NixOS, `services.sparkles.settings.defaults.assistant.enabled = true;` declares the
@@ -7236,7 +7236,7 @@ same file, and the build checks it. The section
 
 ### Changing dataset settings from the command line
 
-The remote `sparkles settings` commands read and change a dataset's settings on a
+The remote `sparkles config` commands read and change a dataset's settings on a
 running server. They find the server from `--server`, `SPARKLES_SERVER` or the saved
 login of `sparkles auth login`, and the token from `SPARKLES_TOKEN` or the credentials file.
 Reading needs `read` on the dataset, and changing needs `admin`. These commands take
@@ -7244,14 +7244,14 @@ Reading needs `read` on the dataset, and changing needs `admin`. These commands 
 [Managing the write-time guard](#managing-the-write-time-guard).
 
 ```sh
-sparkles settings get org                    # every kind, each field with its source
-sparkles settings get org assistant --layer runtime
-sparkles settings set org assistant.historyDays=7 assistant.send=documents
-sparkles settings edit org memory
-sparkles settings reset org assistant.historyDays
-sparkles settings reset org memory
-sparkles settings diff
-sparkles settings apply settings.json
+sparkles config show org                    # every kind, each field with its source
+sparkles config show org assistant --layer runtime
+sparkles config set org assistant.historyDays=7 assistant.send=documents
+sparkles config edit org memory
+sparkles config reset org assistant.historyDays
+sparkles config reset org memory
+sparkles config diff
+sparkles config apply settings.json
 ```
 
 `get` prints each field of the effective settings with its source, which is `default`,
@@ -7289,11 +7289,11 @@ With `--global`, the commands work on the server-wide `models` kind instead of a
 dataset, which needs the `server-admin` permission:
 
 ```sh
-sparkles settings get --global                 # the model configuration and its sources
-sparkles settings set --global models.providers.claude.budget.tokensPerDay=200000
-sparkles settings edit --global
-sparkles settings reset --global models.providers.claude.budget
-sparkles settings diff --global
+sparkles config show --global                 # the model configuration and its sources
+sparkles config set --global models.providers.claude.budget.tokensPerDay=200000
+sparkles config edit --global
+sparkles config reset --global models.providers.claude.budget
+sparkles config diff --global
 ```
 
 A field the settings file locks under `server.locked` is refused as it is for a dataset.
@@ -7309,9 +7309,9 @@ server's settings file locks the field, is reported, the other datasets are stil
 patched, and the exit status is 1. Datasets created later do not get the values, which
 is what the settings file of `--settings` is for.
 
-For the `index` kind, `sparkles settings diff` compares overrides with the server's
+For the `index` kind, `sparkles config diff` compares overrides with the server's
 resolved base, including the invocation flags and the current generation's codec.
-Standalone `load --loc` and `compact` report when saved index settings override an
+Standalone `load --store` and `compact` report when saved index settings override an
 invocation flag.
 
 ### The Settings tab
@@ -7367,20 +7367,20 @@ them:
 ```
 
 Every dataset then has `kclj:` and `memory:`, including datasets created later, and
-`slurp` has `notes:` as well. `GET /$/prefixes/{ds}` lists the effective prefixes, the
+`slurp` has `notes:` as well. `GET /api/v1/datasets/{ds}/prefixes` lists the effective prefixes, the
 query editor completes them, and query results and Graph Store answers are written with
 them. A query still declares the prefixes it uses, and the editor adds the `PREFIX` line
 when you complete a prefixed name.
 
-A dataset admin changes the prefixes with `sparkles settings`, the Settings tab or the
+A dataset admin changes the prefixes with `sparkles config`, the Settings tab or the
 older `/{ds}/prefixes` routes:
 
 ```sh
-sparkles settings set slurp prefixes.ex=https://example.org/
-sparkles settings set slurp prefixes.memory=null    # remove a declared prefix
-sparkles settings reset slurp prefixes.memory       # bring it back
-sparkles settings get slurp prefixes
-sparkles settings check settings.json --max-prefixes 1000
+sparkles config set slurp prefixes.ex=https://example.org/
+sparkles config set slurp prefixes.memory=null    # remove a declared prefix
+sparkles config reset slurp prefixes.memory       # bring it back
+sparkles config show slurp prefixes
+sparkles config check settings.json --max-prefixes 1000
 ```
 
 Removing a declared or well-known prefix is kept across restarts until a reset brings
@@ -7390,7 +7390,7 @@ declares, but never replaces a declared or locked prefix and never brings back a
 removed one.
 
 A declared prefix whose name is well-known but whose IRI differs, such as `mem` bound to
-`https://example.org/mem#`, is allowed. `sparkles settings check` prints a warning for
+`https://example.org/mem#`, is allowed. `sparkles config check` prints a warning for
 it, and the Settings tab shows the warning next to the prefix. The **Prefixes** section
 of the Settings tab lists every prefix with its source, which is `well-known`,
 `server config`, `changed`, `locked` or `removed`, and adds, edits, deletes and resets
@@ -7409,7 +7409,7 @@ directory, and they survive restarts and reloads. A server started without
 `--model-config` can get all of its providers this way.
 
 ```sh
-curl -X PATCH http://localhost:3030/$/server/settings/models \
+curl -X PATCH http://localhost:3030/api/v1/server/settings/models \
   -H 'Content-Type: application/json' -d '{
     "providers": {
       "gateway": {
@@ -7421,34 +7421,34 @@ curl -X PATCH http://localhost:3030/$/server/settings/models \
     "roles": { "draft": [{ "provider": "gateway", "model": "qwen3-32b" }] }
   }'
 printf '{"value": "%s"}' "$GATEWAY_KEY" | curl -X PUT \
-  http://localhost:3030/$/server/secrets/gateway \
+  http://localhost:3030/api/v1/server/secrets/gateway \
   -H 'Content-Type: application/json' --data-binary @-
 ```
 
 The next question uses the new provider. Questions already running finish with the
 configuration they started with. The key is written to `<dataDir>/secrets/gateway`
-with mode 0600, and no route ever returns it. `GET /$/server/secrets` lists each
+with mode 0600, and no route ever returns it. `GET /api/v1/server/secrets` lists each
 secret with its source and the providers that use it, and `DELETE
-/$/server/secrets/gateway` removes the stored value so that the `--model-secret`
+/api/v1/server/secrets/gateway` removes the stored value so that the `--model-secret`
 source applies again. Reading the key from standard input, as above, keeps it out of
 the shell history and the process list.
 
-The CLI does the same with `sparkles settings --global`, described in
+The CLI does the same with `sparkles config --global`, described in
 [Changing dataset settings from the command line](#changing-dataset-settings-from-the-command-line),
-and `sparkles secrets`:
+and `sparkles server secrets`:
 
 ```sh
-sparkles settings set --global models.providers.gateway.kind=openai \
+sparkles config set --global models.providers.gateway.kind=openai \
   models.providers.gateway.endpoint=https://llm.internal.example/v1 \
   models.providers.gateway.apiKey.secret=gateway
-sparkles secrets set gateway < gateway.key   # or type it at the prompt
-sparkles secrets list
-sparkles secrets unset gateway
+sparkles server secrets set gateway < gateway.key   # or type it at the prompt
+sparkles server secrets list
+sparkles server secrets unset gateway
 ```
 
-`sparkles secrets set NAME` reads the key from standard input when that is not a
+`sparkles server secrets set NAME` reads the key from standard input when that is not a
 terminal, and otherwise asks for it without echoing it. It never takes the key from an
-argument or an environment variable, and it never prints it. `sparkles secrets list`
+argument or an environment variable, and it never prints it. `sparkles server secrets list`
 prints each secret with its source, whether it is locked, when its runtime value was
 set, the providers that use it, and whether a runtime value overrides the declared
 source. `--json` prints the server's answer. When the server keeps stored values
@@ -7481,7 +7481,7 @@ Plaintext values stored before are sealed at the next start, and a start with a 
 that does not open the stored values fails with an error that names them, as
 [Model secrets](API.md#model-secrets) describes. On Linux the key is kept in a locked
 page that core dumps leave out. On other platforms, or when the page cannot be locked,
-it is kept in a heap buffer that is zeroed on release, and `GET /$/server/secrets`
+it is kept in a heap buffer that is zeroed on release, and `GET /api/v1/server/secrets`
 reports which as `keyMemory`.
 
 The server generates `secrets.key` only in a data directory that belongs to the user it
@@ -7499,11 +7499,11 @@ and preserves the key and stored values. Retry after resolving the filesystem er
 
 The first start of a release that seals by default seals the plaintext values it finds
 and generates `secrets.key` for them. An older release then refuses to start on the
-sealed values until `sparkles secrets unseal --data DIR` writes them back as plaintext.
+sealed values until `sparkles server secrets unseal --data-dir DIR` writes them back as plaintext.
 
 #### Saving a recovery kit
 
-Run `sparkles secrets recovery-kit --data-dir DIR --out FILE` on the server host.
+Run `sparkles server secrets rekey --recovery-kit --data-dir DIR --out FILE` on the server host.
 The command also accepts `--data DIR`. It reads the catalog without taking its lock
 and creates a new file outside the data directory with mode 0600. The file contains
 the dataset names, backup locations without URL credentials or queries, key source,
@@ -7522,7 +7522,7 @@ with the server while it publishes an inventory. HTTP exposes only metadata.
 
 When a generated key exists but `recoveryKit.ready` is false, check the data
 directory for permission or storage errors. After correcting them, send SIGHUP
-or call `POST /$/server/secrets/rotate` as a server administrator. Both retry
+or call `POST /api/v1/server/secrets/rotate` as a server administrator. Both retry
 inventory publication without a restart or another edit. Check that
 `recoveryKit.ready` is true, then run the recovery command.
 
@@ -7539,9 +7539,9 @@ Generated keys, systemd credentials and backup repository keys remain owner-only
 1. Atomically replace the file with the new key first and every required old key
    after it. Mount the directory so replacements remain visible. The configuration
    watcher and SIGHUP both reload sealing files. Systemd credentials need a restart.
-2. Check `GET /$/server/secrets` for the expected `activeKeyId`. A rejected key
+2. Check `GET /api/v1/server/secrets` for the expected `activeKeyId`. A rejected key
    reload leaves the previous ring active and sets `keyReloadRejected`.
-3. Send `POST /$/server/secrets/rotate` as a server administrator. Keep the full ring
+3. Send `POST /api/v1/server/secrets/rotate` as a server administrator. Keep the full ring
    in place and retry the same request after an interruption. Each replacement is
    atomic. The server verifies the result with the primary alone.
 4. A zero `staleKeyCount` covers live values only. A failed scan returns `null`.
@@ -7558,9 +7558,9 @@ would not find by itself.
 
 ```sh
 # before a downgrade to a release that does not seal: plaintext files again
-sparkles secrets unseal --data /var/lib/sparkles
+sparkles server secrets unseal --data-dir /var/lib/sparkles
 # move the values from the generated key to a key outside the data directory
-sparkles secrets rekey --data /var/lib/sparkles --new-key file:/etc/sparkles/secrets.key
+sparkles server secrets rekey --data-dir /var/lib/sparkles --new-key file:/etc/sparkles/secrets.key
 ```
 
 `unseal` leaves `secrets.key` in place, so the next start of a sealing release seals
@@ -7625,9 +7625,9 @@ config** button, and a key that exists only at runtime has **Remove runtime valu
 panel notes whether stored keys are encrypted with a configured key, encrypted with a key
 that the server generated beside the data, or kept unencrypted.
 
-`GET /$/server/settings/models` answers the effective configuration with the source of
+`GET /api/v1/server/settings/models` answers the effective configuration with the source of
 each field, as for a dataset's settings. A `PATCH` with `null` for a provider removes
-it, and `DELETE /$/server/settings/models?field=providers.NAME` brings a declared
+it, and `DELETE /api/v1/server/settings/models?field=providers.NAME` brings a declared
 provider back. A change that leaves the configuration invalid is refused with a `400`
 whose `field` names the field that fails, such as
 `providers.claude.models.claude-haiku-5-5.temperature`. Only users with `server-admin` can use these routes. Requests to a
@@ -7647,7 +7647,7 @@ for it:
 }
 ```
 
-`sparkles settings check settings.json --model-config models.json` checks these locks
+`sparkles config check settings.json --model-config models.json` checks these locks
 too, and warns about a lock that names a provider the configuration does not define or
 a secret that no provider uses. Every change is logged under the `sparkles::audit`
 target with the person who made it and the fields it changed, and a secret's change
@@ -7663,10 +7663,10 @@ settings set --global --preset NAME PROVIDER` adds the provider, and each `FIELD
 after it replaces one of the preset's fields:
 
 ```sh
-sparkles settings set --global --preset anthropic claude
-sparkles settings set --global --preset openai oai apiKey.secret=team-openai
-sparkles settings set --global --preset ollama local endpoint=http://10.0.0.5:11434
-sparkles secrets set anthropic < anthropic.key
+sparkles config set --global --preset anthropic claude
+sparkles config set --global --preset openai oai apiKey.secret=team-openai
+sparkles config set --global --preset ollama local endpoint=http://10.0.0.5:11434
+sparkles server secrets set anthropic < anthropic.key
 ```
 
 | Preset | Kind | Endpoint | Key secret | Model |
@@ -7710,14 +7710,14 @@ never written into the configuration:
 ```
 
 `{"secret": "internal-ca"}` in place of the file reads the PEM text from a
-`--model-secret` source or a value stored with `sparkles secrets set internal-ca`. The
+`--model-secret` source or a value stored with `sparkles server secrets set internal-ca`. The
 file or secret is read for each request, so a renewed certificate needs no reload.
-`GET /$/models` reports whether it can be read.
+`GET /api/v1/server/models` reports whether it can be read.
 
 `tls.insecureSkipVerify: true` turns certificate verification off for one provider.
 Anyone on the network path can then read the API key and every prompt sent to that
 provider, so use it only to diagnose a connection and prefer `caCert`. The server logs
-a warning each time it loads a configuration with it, `GET /$/models` marks the
+a warning each time it loads a configuration with it, `GET /api/v1/server/models` marks the
 provider `unverified`, and the web UI marks it too and asks for an acknowledgement
 before saving it. An operator can pin verification on by locking the field, as in
 `models.providers.internal.tls.insecureSkipVerify` under `server.locked`. Neither
@@ -7736,8 +7736,8 @@ Turn caching off for a provider, or keep prefixes for an hour at twice the write
 when asks on a dataset come more than five minutes apart:
 
 ```sh
-sparkles settings set --global models.providers.claude.promptCaching.enabled=false
-sparkles settings set --global models.providers.claude.promptCaching.ttl=1h
+sparkles config set --global models.providers.claude.promptCaching.enabled=false
+sparkles config set --global models.providers.claude.promptCaching.ttl=1h
 ```
 
 [API.md](API.md#model-providers) lists what each caller marks and how budgets count
@@ -7772,7 +7772,7 @@ dataset with its settings, which name what may leave the server and may override
 server's role lists:
 
 ```sh
-curl -X PATCH http://localhost:3030/$/settings/org/assistant \
+curl -X PATCH http://localhost:3030/api/v1/datasets/org/settings/assistant \
   -H 'Content-Type: application/json' \
   -d '{"enabled": true, "send": "rows", "sendByProvider": {"claude": "schema"}}'
 ```
@@ -7812,7 +7812,7 @@ rows** use the mode of their answer and not the selector's current one.
 
 ### Measuring models
 
-`scripts/eval-ask` runs `sparkles ask` for each pair on a question set and reports, for
+`scripts/eval-ask` runs `sparkles ai ask` for each pair on a question set and reports, for
 each pair and role, the accuracy overall and by complexity, the share of answers that
 matched the schema without a retry, the latency per call, and the tokens and estimated
 cost per question and per correct answer. With two or more pairs, it also computes a
@@ -7856,11 +7856,11 @@ panel marks the model's text as generated, and **Show template text** shows the
 computed description instead.
 
 ```sh
-curl -X PUT http://localhost:3030/$/assistant/org -H 'Content-Type: application/json' \
+curl -X PUT http://localhost:3030/api/v1/datasets/org/settings/assistant -H 'Content-Type: application/json' \
   -d '{"enabled": true, "explain": true}'
 ```
 
-Scripts and agents get the same explanation from `POST /{ds}/sparql/explain`, described
+Scripts and agents get the same explanation from `POST /api/v1/datasets/{ds}/ai/query-explanations`, described
 in [API.md](API.md#explaining-a-query), and from the MCP tool `explain_query` with
 `notes: true`. `profile: "run"` runs the query read-only and explains the executed plan.
 The MCP tool calls the server's models only with `useServerModel: true`, which needs a
@@ -7880,29 +7880,29 @@ view the build reads, and the reports are readable only by callers whose access 
 everything that view read.
 
 ```sh
-sparkles settings set org graphrag.enabled=true graphrag.principal=reports \
+sparkles config set org graphrag.enabled=true graphrag.principal=reports \
   'graphrag.projection.graphs=["urn:graph:org"]'
-sparkles settings set org assistant.send=rows
+sparkles config set org assistant.send=rows
 ```
 
 The build sends facts to the model provider, so the provider must be allowed to receive
 rows, through `assistant.send` or `assistant.sendByProvider`. The build's queries run
 under `--max-rows`, the query memory and rows-produced budgets, the spill budget and
-`--update-timeout`, which sets no limit by default. The `/$/graphrag/{ds}` read routes run
+`--update-timeout`, which sets no limit by default. The `/api/v1/datasets/{ds}/ai/graphrag` read routes run
 under `--timeout` and the same budgets.
 
 ```sh
-sparkles graphrag --dataset org build            # shows the estimate and asks
-sparkles graphrag --dataset org build --confirm  # sends without asking
-sparkles graphrag --dataset org status
-sparkles graphrag --dataset org reports --status unreviewed
-sparkles graphrag --dataset org refresh --confirm
+sparkles ai graphrag --dataset org build            # shows the estimate and asks
+sparkles ai graphrag --dataset org build --confirm  # sends without asking
+sparkles ai graphrag --dataset org status
+sparkles ai graphrag --dataset org reports --status unreviewed
+sparkles ai graphrag --dataset org refresh --confirm
 ```
 
 Before it calls a model, a build reports an upper bound of the tokens it may use, and
 it waits for a confirmation unless `--confirm` is given. Without a terminal the command
 does not send anything and asks for `--confirm`. `--no-wait` prints the task and leaves
-the confirmation to the Communities tab or to `POST /$/graphrag/{ds}/confirm`. A build
+the confirmation to the Communities tab or to `POST /api/v1/datasets/{ds}/ai/graphrag/confirm`. A build
 stops before any request whose reservation would pass `budget.tokensPerBuild` or
 `budget.tokensPerDay`, and leaves the remaining communities pending for a later run.
 `refresh` rewrites only the reports of communities whose members changed, or whose
@@ -7926,7 +7926,7 @@ when a report's input changed. A projection that names no graph reads the accept
 evidence alone.
 
 ```sh
-sparkles settings set org graphrag.reviewPolicy=main 'graphrag.projection.graphs=[]'
+sparkles config set org graphrag.reviewPolicy=main 'graphrag.projection.graphs=[]'
 ```
 
 ### Report configurations
@@ -7938,13 +7938,13 @@ dataset that has one configuration into the named form. It calls no model and ke
 reports, their reviews and the tokens used that day, under the name `default`.
 
 ```sh
-sparkles graphrag --dataset org migrate
-sparkles settings set org \
+sparkles ai graphrag --dataset org migrate
+sparkles config set org \
   graphrag.configurations.partners.principal=partner-reports \
   'graphrag.configurations.partners.projection.graphs=["urn:graph:public"]' \
   graphrag.configurations.partners.reportsGraph=urn:x-sparkles:graphrag:partners
-sparkles graphrag --dataset org --config partners build
-sparkles graphrag --dataset org --config partners reports
+sparkles ai graphrag --dataset org --config partners build
+sparkles ai graphrag --dataset org --config partners reports
 ```
 
 Without `--config`, a command uses the configuration that
@@ -7953,7 +7953,7 @@ dataset, and `budget.tokensPerDay` of a configuration caps its share, so another
 configuration adds no spending. Each configuration needs a reports graph of its own under
 `urn:x-sparkles:graphrag:`. A build or refresh with `--config` is sent only to a server
 that confirms the configuration, since an older release ignores the option. To rename a configuration, write it under the new name
-together with the `id` that `sparkles settings` shows for it. Without the `id` the new
+together with the `id` that `sparkles config` shows for it. Without the `id` the new
 name is a new configuration, and it is refused while it names a reports graph that holds
 the reports of another one. Dropping that graph discards its reports and frees it. After a
 change of `language`, the next `refresh` or `build` writes every report again. Automatic refresh, Ask, the memory tools and
@@ -7962,11 +7962,11 @@ with a single configuration only.
 
 An older release refuses a dataset's GraphRAG settings once its configurations are named.
 
-With `--loc DB` the command opens a database directory in the process and reads the
+With `--store DB` the command opens a database directory in the process and reads the
 model configuration from `--model-config`, as `serve` does.
 
 ```sh
-sparkles graphrag --loc ./org-db --dataset org --model-config models.json build --confirm
+sparkles ai graphrag --store ./org-db --dataset org --model-config models.json build --confirm
 ```
 
 The dataset page's **Communities** tab shows the state of the reports, a **Build** and
@@ -7987,11 +7987,11 @@ question is about the whole dataset, and a question that names one entity is alw
 answered with a query. A global answer shows its points and the reports they come from,
 each with the findings used and the facts those findings cite. **Answer from the data**
 asks the same question again with a query, and **Answer from summaries** does the
-opposite. `sparkles ask --mode global` and `"mode": "global"` in `POST /{ds}/ask` do the
+opposite. `sparkles ai ask --mode global` and `"mode": "global"` in `POST /api/v1/datasets/{ds}/ai/asks` do the
 same from the command line and the API. A caller who may not read the reports gets an
 answer from the data and a note that the summaries are unavailable.
 
-Agents read the reports with the MCP tool `community_reports`, which also accepts `reviewPolicy` to restrict selection to reports built under that policy and `matchingPolicy` to resolve identities referenced by their findings. Global `POST /{ds}/ask` accepts the same two options. `recall` with `"communities": true` adds the report of each seed's community after its facts. A project brief lists the best rated reports of the coarsest level.
+Agents read the reports with the MCP tool `community_reports`, which also accepts `reviewPolicy` to restrict selection to reports built under that policy and `matchingPolicy` to resolve identities referenced by their findings. Global `POST /api/v1/datasets/{ds}/ai/asks` accepts the same two options. `recall` with `"communities": true` adds the report of each seed's community after its facts. A project brief lists the best rated reports of the coarsest level.
 
 ## Embedded libraries and clients
 
@@ -8686,7 +8686,7 @@ login or `SPARKLES_TOKEN`. Remote clones wait for the clone task. Renames preser
 dataset identity and require server administration. They refuse live requests,
 reservations, and grants or active token scopes covering the old or new name, with the
 grants named in the error. `--data-dir` takes the catalog lock and requires a stopped
-server. A delete leaves alone a copy that `sparkles migrate --keep-old` kept in
+server. A delete leaves alone a copy that `sparkles dataset migrate --keep-old` kept in
 `databases/.pre-migrate-<version>-<name>`, which must be removed by hand once it is no
 longer needed.
 
