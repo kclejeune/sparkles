@@ -952,6 +952,7 @@ fn bind_exists_preserves_undef_on_fallback_error_in_mixed_batch() {
             None,
             ActiveGraph::Default,
             &FxHashMap::default(),
+            &FxHashSet::default(),
             None,
         )
         .unwrap(),

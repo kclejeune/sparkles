@@ -1354,6 +1354,7 @@ impl<'a> Planner<'a> {
                 self.view_patterns,
                 graph.clone(),
                 subst,
+                &self.scoped,
                 self.plan_charge,
             )?))
         };
@@ -1431,7 +1432,9 @@ impl<'a> Planner<'a> {
             status?;
             sort_by_prepared(&mut ids, preparation, |a, b| Ok(a.cmp(b)))?;
             ids.dedup();
-            let bound_len = ids.iter().filter(|id| subst.contains_key(id)).count();
+            let scoped = &self.scoped;
+            let substituted = super::expr::Substituted::of(ctx, p, &ids, subst, scoped);
+            let bound_len = substituted.count(&ids, subst, scoped);
             let held = ExistsSpec::reserve_checked(preparation, ids.len(), bound_len)?;
             let view_patterns = match self.view_patterns {
                 Some(vp) => vp.project_checked(p, &pattern.syntax, preparation)?.map(
@@ -1448,15 +1451,14 @@ impl<'a> Planner<'a> {
             for &id in &*ids {
                 preparation.check()?;
                 vars.push(id);
-                if let Some(value) = subst.get(&id) {
-                    bound.push((id, *value));
-                }
             }
+            substituted.fill(&vars, subst, scoped, &mut bound);
             Ok(Arc::new(ExistsSpec::new_checked(
                 pattern,
                 graph.clone(),
                 vars,
                 bound,
+                substituted.initial(),
                 view_patterns,
                 held,
             )))
@@ -11668,10 +11670,14 @@ pub fn eval_exists(ctx: &Ctx, spec: &ExistsSpec, key: &[Id], schema: &[VarId]) -
         if ctx.calls_extensions {
             p.property_inputs.extend(schema.iter().copied());
         }
+        // a sub-select hides no initial binding, and its variable can be missing in `vars`
+        p.subst.extend(spec.initial().iter().copied());
         for (v, id) in spec.vars.iter().zip(key) {
             if !id.is_undef() {
                 p.subst.insert(*v, *id);
-                p.scoped.insert(*v);
+                if !spec.is_initial(*v) {
+                    p.scoped.insert(*v);
+                }
             }
         }
         let graph = match &spec.graph {

@@ -1500,6 +1500,8 @@ fn admit_meta(
             Err("it calls a registered extension".into())
         } else if let ActiveGraph::Var(_) = spec.graph {
             Err("its active graph is a variable".into())
+        } else if spec.hides_initial() {
+            Err("a sub-select reads an initial binding".into())
         } else {
             let mut risky = VarSet::new(Some(&scratch));
             let mut steps = 0;

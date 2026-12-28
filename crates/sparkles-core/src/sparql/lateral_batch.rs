@@ -2392,6 +2392,9 @@ fn eval_exists_batch<'a>(
         let mut planner = Planner::for_exists(ctx, spec);
         for &(bv, bid) in &spec.bound {
             planner.subst.insert(bv, bid);
+            if !spec.is_initial(bv) {
+                planner.scoped.insert(bv);
+            }
         }
         let g_body = match &spec.graph {
             ActiveGraph::Var(v) => match planner.subst.get(v) {

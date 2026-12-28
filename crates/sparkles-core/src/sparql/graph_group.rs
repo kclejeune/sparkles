@@ -103,25 +103,22 @@ pub(super) fn try_plan_graph_group(
         }
         return Ok(Some(Node::empty(out_vars)));
     }
+    if !node.vars.contains(&ag) {
+        // an empty input can leave a plan without the graph's column
+        return Ok(None);
+    }
     if !self_ref {
-        debug_assert!(
-            node.vars.contains(&v),
-            "set-oriented GRAPH ?g plan must bind its graph variable"
-        );
         return Ok(Some(node));
     }
-    debug_assert!(
-        node.vars.contains(&ag),
-        "set-oriented GRAPH ?g plan must bind its hidden active-graph variable"
-    );
     Ok(Some(reconcile_graph_var(planner.ctx, node, ag, v)))
 }
 
 /// Whether a plan is empty by its shape. A pattern whose terms the store does not have is
 /// planned as an empty node, which has no graph column, and a BIND or a sub-select above
-/// it does not add one.
+/// it does not add one. A UNION of such patterns is empty too.
 fn no_rows(n: &Node) -> bool {
     n.is_empty()
+        || (matches!(n.kind, Kind::Union) && n.children.iter().all(no_rows))
         || (matches!(
             n.kind,
             Kind::Filter(_)

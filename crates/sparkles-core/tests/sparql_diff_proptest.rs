@@ -997,13 +997,19 @@ fn spill(dir: &std::path::Path) -> Arc<Spill> {
     .unwrap()
 }
 
-/// The answer under the smallest budget of a doubling series that admits the query, and
-/// the budget.
-fn tight(
-    snapshot: &Arc<Snapshot>,
-    q: &str,
-    spill: &Arc<Spill>,
-) -> Result<(u64, Vec<String>, Rows), Error> {
+/// The answer of the cursor under a tight budget.
+struct Tight {
+    budget: u64,
+    vars: Vec<String>,
+    rows: Rows,
+    /// Whether the run that gave the answer wrote to disk. The refused runs before it do
+    /// not count.
+    spilled: bool,
+}
+
+/// The answer under the smallest budget of a doubling series that admits the query. No
+/// other query may use `spill` meanwhile.
+fn tight(snapshot: &Arc<Snapshot>, q: &str, spill: &Arc<Spill>) -> Result<Tight, Error> {
     let mut budget = SMALLEST_BUDGET;
     loop {
         let opts = QueryOptions {
@@ -1011,12 +1017,23 @@ fn tight(
             spill: Some(spill.clone()),
             ..Default::default()
         };
+        let before = spill.spilled_queries();
         match streamed(snapshot, q, &opts, 3) {
             Err(Error::BudgetExceeded { .. }) if budget < 1 << 30 => budget *= 2,
-            answer => return answer.map(|(vars, rows)| (budget, vars, rows)),
+            answer => {
+                return answer.map(|(vars, rows)| Tight {
+                    budget,
+                    vars,
+                    rows,
+                    spilled: spill.spilled_queries() > before,
+                });
+            }
         }
     }
 }
+
+/// The answers of runs that spilled and finished, and that the reference confirmed.
+const SPILLED: &str = "compared after a spill";
 
 /// What the comparisons of a run established.
 #[derive(Default)]
@@ -1071,25 +1088,27 @@ fn check(case: &Case, spill: &Arc<Spill>, tally: &mut Tally) -> Result<(), Strin
         if !rows.is_empty() {
             tally.add("answers with rows");
         }
+        let compared = matches!(outcome, Outcome::Compared | Outcome::OrderUnchecked(_));
         tally.add(match outcome {
             Outcome::Compared => "compared",
             Outcome::OrderUnchecked(_) => "compared without the order",
             Outcome::Partial(_) => "compared in part",
             Outcome::Skipped(_) => "left open",
         });
-        Ok::<_, String>(())
+        Ok::<_, String>(compared)
     };
     agree("eager", eager(&snapshot, q))?;
     for batch in [1, 3, 4096] {
         let answer = streamed(&snapshot, q, &Default::default(), batch);
         agree(&format!("cursor of {batch} rows"), answer)?;
     }
-    let answer = tight(&snapshot, q, spill);
-    let budget = answer.as_ref().map_or(0, |(b, _, _)| *b);
-    agree(
-        &format!("cursor under {budget} bytes"),
-        answer.map(|(_, vars, rows)| (vars, rows)),
-    )
+    let t = tight(&snapshot, q, spill).map_err(|e| format!("cursor with spill: {e}"))?;
+    let what = format!("cursor under {} bytes", t.budget);
+    let compared = agree(&what, Ok((t.vars, t.rows)))?;
+    if t.spilled && compared {
+        tally.add(SPILLED);
+    }
+    Ok(())
 }
 
 /// Draw cases until one fails, and return the reduced failure.
@@ -1129,8 +1148,6 @@ fn random_queries_agree_with_the_reference() {
     if memory.is_dir() {
         let _ = tempfile::env::override_temp_dir(memory);
     }
-    let dir = tempfile::tempdir().unwrap();
-    let spill = spill(dir.path());
     let mut tally = Tally::default();
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..WORKERS)
@@ -1150,8 +1167,11 @@ fn random_queries_agree_with_the_reference() {
                         TestRunner::new_with_rng(config, rng)
                     }
                 };
-                let spill = &spill;
-                scope.spawn(move || run(&mut runner, spill))
+                // each worker has its own spill, whose count then tells which run spilled
+                scope.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    run(&mut runner, &spill(dir.path()))
+                })
             })
             .collect();
         for worker in workers {
@@ -1162,11 +1182,11 @@ fn random_queries_agree_with_the_reference() {
         }
     });
     let cases = (cases * WORKERS) as usize;
-    let spilled = spill.spilled_queries();
-    eprintln!("{cases} cases, {spilled} queries spilled: {:#?}", tally.0);
+    let spilled = tally.of(SPILLED);
+    eprintln!("{cases} cases: {:#?}", tally.0);
     // The test would pass without comparing much if the generator drifted outside what the
     // reference evaluates or towards queries without solutions.
-    assert!(spilled > 0, "no query spilled");
+    assert!(spilled > 0, "no answer of a spilled run was compared");
     let answers = 5 * cases;
     let compared = tally.of("compared") + tally.of("compared without the order");
     assert!(

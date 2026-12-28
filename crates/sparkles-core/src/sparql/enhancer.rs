@@ -329,21 +329,27 @@ fn term_vars(t: &TermPattern, f: &mut dyn FnMut(&Variable)) {
 /// Every variable `gp` mentions, in sub-selects, expressions and `EXISTS` too.
 pub(super) fn all_vars(gp: &GraphPattern) -> Vec<String> {
     let mut out = FxHashSet::default();
-    walk_all(gp, &mut |v| {
-        out.insert(v.as_str().to_string());
-    });
+    walk_in(
+        gp,
+        &mut |v| {
+            out.insert(v.as_str().to_string());
+        },
+        &mut || (),
+    );
     let mut v: Vec<String> = out.into_iter().collect();
     v.sort_unstable();
     v
 }
 
-fn walk_all(gp: &GraphPattern, f: &mut dyn FnMut(&Variable)) {
+/// Call `f` with each variable of `gp`, nested patterns and sub-selects included, and
+/// `sub` for each sub-select.
+pub(super) fn walk_in(gp: &GraphPattern, f: &mut dyn FnMut(&Variable), sub: &mut dyn FnMut()) {
     use GraphPattern as GP;
-    let exprs = |e: &Expression, f: &mut dyn FnMut(&Variable)| {
+    let exprs = |e: &Expression, f: &mut dyn FnMut(&Variable), sub: &mut dyn FnMut()| {
         let mut pats = Vec::new();
         expr_walk(e, f, &mut |g| pats.push(g.clone()));
         for g in &pats {
-            walk_all(g, f);
+            walk_in(g, f, sub);
         }
     };
     match gp {
@@ -368,29 +374,29 @@ fn walk_all(gp: &GraphPattern, f: &mut dyn FnMut(&Variable)) {
         | GP::Minus { left, right }
         | GP::SemiJoin { left, right }
         | GP::AntiJoin { left, right } => {
-            walk_all(left, f);
-            walk_all(right, f);
+            walk_in(left, f, sub);
+            walk_in(right, f, sub);
         }
         GP::LeftJoin {
             left,
             right,
             expression,
         } => {
-            walk_all(left, f);
-            walk_all(right, f);
+            walk_in(left, f, sub);
+            walk_in(right, f, sub);
             if let Some(e) = expression {
-                exprs(e, f);
+                exprs(e, f, sub);
             }
         }
         GP::Filter { expr, inner } => {
-            exprs(expr, f);
-            walk_all(inner, f);
+            exprs(expr, f, sub);
+            walk_in(inner, f, sub);
         }
         GP::Graph { name, inner } | GP::Service { name, inner, .. } => {
             if let NamedNodePattern::Variable(v) = name {
                 f(v);
             }
-            walk_all(inner, f);
+            walk_in(inner, f, sub);
         }
         GP::Extend {
             inner,
@@ -403,8 +409,8 @@ fn walk_all(gp: &GraphPattern, f: &mut dyn FnMut(&Variable)) {
             expression,
         } => {
             f(variable);
-            exprs(expression, f);
-            walk_all(inner, f);
+            exprs(expression, f, sub);
+            walk_in(inner, f, sub);
         }
         GP::Unfold {
             inner,
@@ -416,23 +422,24 @@ fn walk_all(gp: &GraphPattern, f: &mut dyn FnMut(&Variable)) {
             if let Some(s) = second {
                 f(s);
             }
-            exprs(expression, f);
-            walk_all(inner, f);
+            exprs(expression, f, sub);
+            walk_in(inner, f, sub);
         }
         GP::Values { variables, .. } => variables.iter().for_each(&mut *f),
         GP::OrderBy { inner, expression } => {
             for o in expression {
                 let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
-                exprs(e, f);
+                exprs(e, f, sub);
             }
-            walk_all(inner, f);
+            walk_in(inner, f, sub);
         }
         GP::Project { inner, variables } => {
+            sub();
             variables.iter().for_each(&mut *f);
-            walk_all(inner, f);
+            walk_in(inner, f, sub);
         }
         GP::Distinct { inner } | GP::Reduced { inner } | GP::Slice { inner, .. } => {
-            walk_all(inner, f)
+            walk_in(inner, f, sub)
         }
         GP::Group {
             inner,
@@ -444,27 +451,27 @@ fn walk_all(gp: &GraphPattern, f: &mut dyn FnMut(&Variable)) {
                 f(v);
                 match a {
                     AggregateExpression::CountSolutions { .. } => {}
-                    AggregateExpression::FunctionCall { expr, .. } => exprs(expr, f),
+                    AggregateExpression::FunctionCall { expr, .. } => exprs(expr, f, sub),
                     AggregateExpression::Call { args, .. } => {
                         for arg in args {
-                            exprs(arg, f);
+                            exprs(arg, f, sub);
                         }
                     }
                     AggregateExpression::Fold {
                         expr, value, order, ..
                     } => {
-                        exprs(expr, f);
+                        exprs(expr, f, sub);
                         if let Some(v) = value {
-                            exprs(v, f);
+                            exprs(v, f, sub);
                         }
                         for o in order {
                             let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
-                            exprs(e, f);
+                            exprs(e, f, sub);
                         }
                     }
                 }
             }
-            walk_all(inner, f);
+            walk_in(inner, f, sub);
         }
     }
 }

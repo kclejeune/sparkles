@@ -8420,7 +8420,8 @@ returned no row before.
 A variable of a sub-select inside `EXISTS` that the sub-select does not project is no
 longer replaced by the outer variable of the same name when the rest of the `EXISTS` group
 reads the outer one. `?x :p ?y FILTER EXISTS { { SELECT ?z { ?z :p ?x } } BIND(?x AS ?w) }`
-now keeps each `?x` for which the sub-select has any solution.
+now keeps each `?x` for which the sub-select has any solution. An initial binding of the
+request still replaces its variable everywhere, also inside the sub-select.
 
 `=`, `!=`, `IN` and `NOT IN` no longer find the `NaN` of `xsd:double` or `xsd:float` equal
 to itself, as XPath's `op:numeric-equal` defines it. `sameTerm`, joins, `DISTINCT` and

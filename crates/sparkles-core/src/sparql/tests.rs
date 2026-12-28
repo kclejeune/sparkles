@@ -2913,6 +2913,60 @@ mod generator_divergences {
         check(&s, &cases);
     }
 
+    // An initial binding replaces its variable everywhere, so it reaches the ?x that the
+    // sub-select hides from an outer solution. `:none` has no `:p`, and `:b` has one.
+    #[test]
+    fn an_initial_binding_reaches_the_hidden_variables_of_a_sub_select() {
+        let many: String = (0..40).map(|i| format!(":s{i} :p :b . ")).collect();
+        for data in [":a :p :b .".to_string(), many] {
+            let s = store_with(&format!("{data} :c :q :c ."));
+            let all = rows(&s, "SELECT ?s { ?s :p ?o }");
+            let with = |body: &str, x: &str| {
+                let opts = QueryOptions::default().with_initial_bindings(vec![(
+                    "x".into(),
+                    oxrdf::NamedNode::new_unchecked(format!("http://ex/{x}")).into(),
+                )]);
+                let text = format!("PREFIX : <http://ex/> SELECT ?s {{ {body} }}");
+                strs(&query(s.snapshot(), &text, &opts).unwrap())
+            };
+            let hidden = "{ SELECT ?z { ?z :p ?x } }";
+            let nested = "?q :p ?r FILTER EXISTS { { SELECT ?z { ?z :p ?x } } }";
+            for group in [
+                hidden.to_string(),
+                format!("{hidden} BIND(?s AS ?w)"),
+                format!("{hidden} FILTER(?s = ?s)"),
+                format!("{hidden} FILTER(BOUND(?x))"),
+                nested.to_string(),
+                format!("{nested} BIND(?s AS ?w)"),
+            ] {
+                // the binding decides whether the sub-select has a solution
+                let body = format!("?s :p ?o FILTER EXISTS {{ {group} }}");
+                assert_eq!(with(&body, "b"), all, "{body}");
+                assert_eq!(with(&body, "none"), Vec::<String>::new(), "{body}");
+                // the same ?x bound by each outer solution does not
+                let outer = format!("?s :p ?o BIND(:none AS ?x) FILTER EXISTS {{ {group} }}");
+                assert_eq!(
+                    rows(&s, &format!("SELECT ?s {{ {outer} }}")),
+                    all,
+                    "{outer}"
+                );
+                let equal = format!(
+                    "?s :p ?o . VALUES ?x {{ :none :c }} FILTER(?x = :none) FILTER EXISTS {{ {group} }}"
+                );
+                assert_eq!(
+                    rows(&s, &format!("SELECT ?s {{ {equal} }}")),
+                    all,
+                    "{equal}"
+                );
+            }
+            // ?x is also a variable of the group itself, which a key set could correlate on
+            let both = "?s :p ?o FILTER EXISTS { ?s :p ?x { SELECT ?z { ?z :q ?x } } }";
+            assert_eq!(with(both, "b"), Vec::<String>::new());
+            let outer = both.replacen("?o", "?x", 1);
+            assert_eq!(rows(&s, &format!("SELECT ?s {{ {outer} }}")), all);
+        }
+    }
+
     // The join of the FILTER's group with the UNION is planned in each branch, where the
     // path is one input of two patterns. The planner estimates its join on ?c from the
     // pair of patterns that the path's middle links, and has to reach the same estimate
@@ -2952,6 +3006,12 @@ mod generator_divergences {
             "{ :none :p ?g } UNION { ?g :none ?g } BIND(?g AS ?x)",
             ":none :p ?y BIND(?y AS ?x)",
             "{ SELECT ?x { :none :p ?y BIND(?y AS ?x) } }",
+            "{ { :none :p ?y } UNION { ?y :none :b } BIND(?y AS ?x) } UNION \
+             { { :none :q ?y } UNION { ?y :none :c } BIND(?y AS ?x) }",
+            "{ { :none :p ?g } UNION { ?g :none :b } BIND(?g AS ?x) } UNION \
+             { { :none :q ?y } UNION { ?y :none :c } BIND(?y AS ?x) }",
+            "{ :none :p ?y BIND(?y AS ?x) } UNION { { SELECT ?x { ?x :none :c } } }",
+            "{ :none :p ?y BIND(1 AS ?x) } { :none :q ?y BIND(1 AS ?x) }",
         ]
         .into_iter()
         .map(|group| {

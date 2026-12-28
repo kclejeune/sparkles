@@ -4966,6 +4966,7 @@ fn checked_exists_rebinding_retains_projected_view_patterns_credit() {
         super::plan::ActiveGraph::Default,
         vec![0],
         Vec::new(),
+        Default::default(),
         Some(retained_vp),
         spec_held,
     );

@@ -27,8 +27,10 @@ pub struct ExistsSpec {
     pub vars: Vec<VarId>,
     /// constants already substituted for some of `vars` where the EXISTS appears
     /// (initial bindings, filter equalities, the row of an enclosing EXISTS): the outer
-    /// table no longer holds them as columns, but they are part of the outer solution
+    /// table no longer holds them as columns, but they are part of the outer solution.
+    /// The request's own bindings come first
     pub bound: Vec<(VarId, Id)>,
+    initial: Initial,
     pub memo: Mutex<FxHashMap<Vec<Id>, bool>>,
     /// The answer for a row that binds none of `vars`, which is the same for every such
     /// row. It is kept apart from `memo` because it costs no memory worth charging, so a
@@ -99,6 +101,94 @@ impl RetainedViewPatterns {
     }
 }
 
+/// The substitutions that a planner made where an EXISTS appears.
+pub(super) struct Substituted {
+    /// The request's own bindings that the pattern reads anywhere. They replace their
+    /// variable everywhere in the query, also where a sub-select hides it.
+    initial: Vec<(VarId, Id)>,
+    /// Whether some of `initial` can stand where the pattern's own variables do not show
+    /// them, so that only a plan with the substitution answers the EXISTS.
+    hidden: bool,
+}
+
+impl Substituted {
+    /// `vars` are the variables of `pattern` that an outer solution can substitute, and
+    /// `scoped` those of `subst` whose value comes from an outer solution.
+    pub(super) fn of(
+        ctx: &Ctx,
+        pattern: &GraphPattern,
+        vars: &[VarId],
+        subst: &FxHashMap<VarId, Id>,
+        scoped: &FxHashSet<VarId>,
+    ) -> Self {
+        let mut named: Vec<(String, VarId, Id, bool)> = subst
+            .iter()
+            .filter(|(v, _)| !scoped.contains(v))
+            .map(|(v, id)| (ctx.var_name(*v), *v, *id, false))
+            .collect();
+        let mut hidden = false;
+        if !named.is_empty() {
+            named.sort_unstable_by_key(|n| n.1);
+            super::enhancer::walk_in(
+                pattern,
+                &mut |v| {
+                    if let Some(n) = named.iter_mut().find(|n| n.0 == v.as_str()) {
+                        n.3 = true;
+                    }
+                },
+                &mut || hidden = true,
+            );
+        }
+        let initial: Vec<(VarId, Id)> = named
+            .into_iter()
+            .filter(|n| n.3)
+            .map(|n| (n.1, n.2))
+            .collect();
+        hidden = !initial.is_empty() && (hidden || initial.iter().any(|b| !vars.contains(&b.0)));
+        Substituted { initial, hidden }
+    }
+
+    /// The number of substitutions of an EXISTS with the variables `vars`.
+    pub(super) fn count(
+        &self,
+        vars: &[VarId],
+        subst: &FxHashMap<VarId, Id>,
+        scoped: &FxHashSet<VarId>,
+    ) -> usize {
+        let outer = |v: &&VarId| scoped.contains(v) && subst.contains_key(v);
+        self.initial.len() + vars.iter().filter(outer).count()
+    }
+
+    /// Fill `bound` with the initial bindings and then the values of outer solutions.
+    pub(super) fn fill(
+        &self,
+        vars: &[VarId],
+        subst: &FxHashMap<VarId, Id>,
+        scoped: &FxHashSet<VarId>,
+        bound: &mut Vec<(VarId, Id)>,
+    ) {
+        bound.extend_from_slice(&self.initial);
+        let outer = vars.iter().filter(|v| scoped.contains(v));
+        bound.extend(outer.filter_map(|v| subst.get(v).map(|id| (*v, *id))));
+    }
+
+    pub(super) fn initial(&self) -> Initial {
+        Initial {
+            count: self.initial.len(),
+            hidden: self.hidden,
+        }
+    }
+}
+
+/// The request's own bindings among the substitutions of an [`ExistsSpec`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct Initial {
+    /// They are the first `count` of [`ExistsSpec::bound`].
+    count: usize,
+    /// See [`Substituted::hidden`].
+    hidden: bool,
+}
+
 enum ExistsPattern {
     // Arc-pinned so moving or sharing ExistsSpec keeps the root GraphPattern address stable.
     Ordinary(Arc<OrdinaryPattern>),
@@ -135,6 +225,7 @@ impl ExistsSpec {
             graph,
             vars,
             bound,
+            Initial::default(),
             None,
             BackingCredit::None,
         )
@@ -207,6 +298,7 @@ impl ExistsSpec {
             graph,
             vars,
             bound,
+            Initial::default(),
             projected,
             spec_charge.map_or(BackingCredit::None, BackingCredit::Retained),
         ))
@@ -220,6 +312,7 @@ impl ExistsSpec {
         view_patterns: Option<&super::viewsvc::ViewPatterns>,
         graph: super::plan::ActiveGraph,
         subst: &FxHashMap<VarId, Id>,
+        scoped: &FxHashSet<VarId>,
         admission: Option<&super::ctx::Charge<'_>>,
     ) -> Result<ExistsSpec> {
         ctx.check()?;
@@ -249,7 +342,10 @@ impl ExistsSpec {
             seen.insert(ctx.var(name))
         })?;
         let vars_len = seen.ids.len();
-        let bound_len = seen.ids.iter().filter(|v| subst.contains_key(v)).count();
+        let mut vars = Vec::with_capacity(vars_len);
+        vars.extend(seen.ids.iter().copied());
+        let substituted = Substituted::of(ctx, pattern, &vars, subst, scoped);
+        let bound_len = substituted.count(&vars, subst, scoped);
         let spec_bytes = Self::spec_bytes(vars_len, bound_len);
         let spec_charge = ctx.retained_charge(spec_bytes)?;
         let spec_admission = if spec_charge.is_none()
@@ -261,16 +357,11 @@ impl ExistsSpec {
         } else {
             None
         };
-        let mut vars = Vec::with_capacity(vars_len);
-        vars.extend(seen.ids.iter().copied());
         drop(seen);
         vars.sort_unstable();
         let mut bound = Vec::with_capacity(bound_len);
-        for &v in &vars {
-            if let Some(&id) = subst.get(&v) {
-                bound.push((v, id));
-            }
-        }
+        substituted.fill(&vars, subst, scoped, &mut bound);
+        let initial = substituted.initial();
         drop(scratch);
         let actual_spec_bytes = Self::spec_bytes(vars.capacity(), bound.capacity());
         if actual_spec_bytes > spec_bytes {
@@ -284,6 +375,7 @@ impl ExistsSpec {
                     graph,
                     vars,
                     bound,
+                    initial,
                     admission,
                     pattern_bytes,
                     pattern_charge,
@@ -302,6 +394,7 @@ impl ExistsSpec {
             graph,
             vars,
             bound,
+            initial,
             admission,
             pattern_bytes,
             pattern_charge,
@@ -319,6 +412,7 @@ impl ExistsSpec {
         graph: super::plan::ActiveGraph,
         vars: Vec<VarId>,
         bound: Vec<(VarId, Id)>,
+        initial: Initial,
         admission: Option<&super::ctx::Charge<'_>>,
         pattern_bytes: u64,
         pattern_charge: Option<super::ctx::RetainedCharge>,
@@ -356,17 +450,20 @@ impl ExistsSpec {
             graph,
             vars,
             bound,
+            initial,
             projected,
             spec_charge.map_or(BackingCredit::None, BackingCredit::Retained),
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_pattern(
         pattern: ExistsPattern,
         calls_service: bool,
         graph: super::plan::ActiveGraph,
         vars: Vec<VarId>,
         bound: Vec<(VarId, Id)>,
+        initial: Initial,
         view_patterns: Option<Arc<RetainedViewPatterns>>,
         held: BackingCredit,
     ) -> Self {
@@ -376,6 +473,7 @@ impl ExistsSpec {
             graph,
             vars,
             bound,
+            initial,
             memo: Mutex::new(FxHashMap::default()),
             unbound: Default::default(),
             memo_charge: Mutex::new(None),
@@ -391,6 +489,7 @@ impl ExistsSpec {
         graph: super::plan::ActiveGraph,
         vars: Vec<VarId>,
         bound: Vec<(VarId, Id)>,
+        initial: Initial,
         view_patterns: Option<Arc<RetainedViewPatterns>>,
         held: Reservation,
     ) -> Self {
@@ -401,6 +500,7 @@ impl ExistsSpec {
             graph,
             vars,
             bound,
+            initial,
             view_patterns,
             BackingCredit::Reservation(held),
         )
@@ -523,6 +623,7 @@ impl ExistsSpec {
             self.graph.clone(),
             vars,
             bound,
+            self.initial,
             self.view_patterns.clone(),
             BackingCredit::None,
         )
@@ -557,6 +658,7 @@ impl ExistsSpec {
                     self.graph.clone(),
                     vars,
                     bound,
+                    self.initial,
                     self.view_patterns.clone(),
                     held,
                 ))
@@ -585,11 +687,27 @@ impl ExistsSpec {
                     self.graph.clone(),
                     vars,
                     bound,
+                    self.initial,
                     self.view_patterns.clone(),
                     credit,
                 ))
             }
         }
+    }
+
+    /// Whether `v` is one of the request's own bindings, which a sub-select does not hide.
+    pub(super) fn is_initial(&self, v: VarId) -> bool {
+        self.initial().iter().any(|b| b.0 == v)
+    }
+
+    pub(super) fn initial(&self) -> &[(VarId, Id)] {
+        &self.bound[..self.initial.count]
+    }
+
+    /// Whether the pattern reads one of [`Self::initial`] where [`Self::vars`] does not
+    /// show it, so that a plan without the substitutions gives other answers.
+    pub(super) fn hides_initial(&self) -> bool {
+        self.initial.hidden
     }
 
     /// The value of `v` in the outer solution of `row`: its column, else the constant
@@ -4584,6 +4702,7 @@ mod exists_admission_tests {
                 None,
                 super::super::plan::ActiveGraph::Default,
                 &FxHashMap::default(),
+                &FxHashSet::default(),
                 Some(&admission),
             );
             assert!(matches!(spec, Err(crate::error::Error::BudgetExceeded(_))));
