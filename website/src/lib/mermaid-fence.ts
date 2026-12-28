@@ -109,7 +109,7 @@ const summaries = new Map([
   ["Reifier (ops:review-42)", "An RDF 1.2 reifier node links through rdf:reifies to a quoted triple term and carries provenance source and verification date properties."],
   ["1. Open-world reasoner (OWL)", "Open-world OWL reasoning derives new types from the asserted graph before closed-world SHACL or ShEx validation accepts or rejects the commit."],
   ["Open-World Assumption (OWL)", "OWL treats a missing triple as unknown under the Open-World Assumption and allows two IRIs to denote the same entity unless separated with owl:differentFrom."],
-  ["Generically Dependent Continuant", "Basic Formal Ontology splits bfo:Entity into disjoint Continuant and Occurrent branches, placing support ticket records (fin:Incident) under generically dependent continuants and live outages (ops:Incident) under processes so naive equivalence triggers an immediate contradiction."],
+  ["Generically Dependent Continuant", "Basic Formal Ontology splits bfo:Entity into disjoint Continuant and Occurrent branches, placing support ticket records (fin:Incident) under generically dependent continuants and live outages (ops:Incident) under processes, so under naive equivalence both incident classes become unsatisfiable."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.
