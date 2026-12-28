@@ -1,5 +1,6 @@
 mod commit_visibility;
 mod cursors;
+mod ontology;
 mod previews;
 mod progress;
 mod rate_limits;

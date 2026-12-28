@@ -113,6 +113,7 @@ mod error;
 mod history;
 mod input;
 mod merge;
+pub mod ontology;
 mod operations;
 mod pace;
 mod progress;

@@ -26,6 +26,7 @@ use crate::admin_types::{
     VectorIndexStatus, VectorStatus,
 };
 use crate::error::{Error, Result};
+use crate::ontology;
 use crate::{
     AdminOptions, At, BranchDeleteOptions, ChangesOptions, CommitList, CommitsOptions, DatasetInfo,
     DatasetType, DiffOptions, Graph, HistoryOptions, MergePreviewOptions, PickPreviewOptions,
@@ -84,6 +85,11 @@ impl Client {
 
     fn wait<T>(&self, f: impl Future<Output = T>) -> T {
         self.rt.block_on(f)
+    }
+
+    /// Read-only ontology operations on the client's private runtime.
+    pub fn ontology(&self) -> Ontology<'_> {
+        Ontology(self)
     }
 
     /// A dataset of the server.
@@ -827,4 +833,46 @@ mirror! {
     fn set_compaction(body: &CompactionPolicy, options: &AdminOptions) -> CompactionStatus;
     fn clear_compaction(options: &AdminOptions) -> CompactionStatus;
     fn tiering(options: &AdminOptions) -> TieringStatus;
+}
+
+/// The blocking form of [`ontology::Ontology`].
+pub struct Ontology<'a>(&'a Client);
+
+impl Ontology<'_> {
+    pub fn search(
+        &self,
+        dataset: &str,
+        query: &ontology::SearchRequest,
+    ) -> Result<ontology::SearchResponse> {
+        self.0.wait(self.0.inner.ontology().search(dataset, query))
+    }
+    pub fn diff(
+        &self,
+        dataset: &str,
+        query: &ontology::DiffRequest,
+    ) -> Result<ontology::DiffResponse> {
+        self.0.wait(self.0.inner.ontology().diff(dataset, query))
+    }
+    pub fn classify(
+        &self,
+        dataset: &str,
+        query: &ontology::ClassifyRequest,
+    ) -> Result<ontology::OntologyClassification> {
+        self.0
+            .wait(self.0.inner.ontology().classify(dataset, query))
+    }
+    pub fn justify(
+        &self,
+        dataset: &str,
+        query: &ontology::JustifyRequest,
+    ) -> Result<ontology::JustificationReport> {
+        self.0.wait(self.0.inner.ontology().justify(dataset, query))
+    }
+    pub fn module(
+        &self,
+        dataset: &str,
+        query: &ontology::ModuleRequest,
+    ) -> Result<ontology::ModuleResponse> {
+        self.0.wait(self.0.inner.ontology().module(dataset, query))
+    }
 }

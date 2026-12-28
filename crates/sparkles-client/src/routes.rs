@@ -34,8 +34,16 @@ impl Op {
                 &["update"]
             }
             "runStoredQueryPost" => &["query", "update"],
-            "sparqlQueryPost" | "explainPost" | "nativeShacl" | "shex" | "explainInference"
-            | "linkEntities" | "recallFacts" => &[],
+            "sparqlQueryPost"
+            | "explainPost"
+            | "nativeShacl"
+            | "shex"
+            | "explainInference"
+            | "linkEntities"
+            | "recallFacts"
+            | "classifyOntology"
+            | "justifyFinding"
+            | "extractOntologyModule" => &[],
             _ => &["admin"],
         }
     }
@@ -747,6 +755,74 @@ op!(PING, "nativePing", GET, "/api/v1/server/live");
 op!(SERVER, "nativeGetServer", GET, "/api/v1/server");
 op!(WHOAMI, "whoami", GET, "/api/v1/auth/me");
 
+// Read-only ontology operations.
+op!(
+    ONTOLOGY_SEARCH,
+    "searchOntology",
+    GET,
+    "/api/v1/datasets/{ds}/ontology/search",
+    &[
+        "q",
+        "graph",
+        "imports",
+        "mode",
+        "at",
+        "inferences",
+        "lang",
+        "kind",
+        "fuzzy",
+        "definitions",
+        "limit",
+        "offset"
+    ]
+);
+op!(
+    ONTOLOGY_DIFF,
+    "diffOntology",
+    GET,
+    "/api/v1/datasets/{ds}/ontology/diff",
+    &[
+        "from",
+        "to",
+        "graph",
+        "imports",
+        "mode",
+        "fromBranch",
+        "toBranch",
+        "entity",
+        "assertions",
+        "semantic",
+        "limit"
+    ]
+);
+op!(
+    ONTOLOGY_CLASSIFY,
+    "classifyOntology",
+    POST,
+    "/api/v1/datasets/{ds}/ontology/classify",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    JUSTIFY,
+    "justifyFinding",
+    POST,
+    "/api/v1/datasets/{ds}/reasoning/justify",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    ONTOLOGY_MODULE,
+    "extractOntologyModule",
+    POST,
+    "/api/v1/datasets/{ds}/ontology/module",
+    &[],
+    &[],
+    JSON_BODY
+);
+
 /// Every operation above, for the contract test.
 #[cfg(test)]
 pub const ALL: &[&Op] = &[
@@ -826,6 +902,11 @@ pub const ALL: &[&Op] = &[
     &PATCH_SETTINGS,
     &RESET_SETTINGS,
     &GET_TIERING,
+    &ONTOLOGY_SEARCH,
+    &ONTOLOGY_DIFF,
+    &ONTOLOGY_CLASSIFY,
+    &JUSTIFY,
+    &ONTOLOGY_MODULE,
 ];
 
 /// Characters escaped in a path segment: everything but RFC 3986's unreserved ones.
@@ -902,7 +983,15 @@ mod tests {
             assert_eq!(op.write_limit_classes(), ["admin"], "{}", op.id);
         }
         // reads, by GET or POST
-        for op in [&SPARQL_POST, &SHACL, &RECALL, &EXPLAIN_INFERENCE] {
+        for op in [
+            &SPARQL_POST,
+            &SHACL,
+            &RECALL,
+            &EXPLAIN_INFERENCE,
+            &ONTOLOGY_CLASSIFY,
+            &JUSTIFY,
+            &ONTOLOGY_MODULE,
+        ] {
             assert!(op.write_limit_classes().is_empty(), "{}", op.id);
         }
         assert_eq!(RUN_STORED.write_limit_classes(), ["query", "update"]);
@@ -1176,6 +1265,7 @@ mod tests {
     fn typed_operations_answer_the_typed_schemas() {
         let doc = openapi();
         for (op, schema) in [
+            (&JUSTIFY, "JustificationReport"),
             (&GET_COMMIT, "CommitResponse"),
             (&LIST_COMMITS, "CommitList"),
             (&COMPACT, "Task"),
@@ -1337,6 +1427,7 @@ mod tests {
     fn typed_requests_send_the_described_bodies() {
         let doc = openapi();
         for (op, schema) in [
+            (&JUSTIFY, "JustifyRequest"),
             (&CLONE_DATASET, "CloneRequest"),
             (&UPDATE_BRANCH, "BranchPatch"),
             (&UPDATE_BRANCH_SETTINGS, "BranchSettings"),

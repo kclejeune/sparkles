@@ -30,6 +30,7 @@ ROOTS = (
     "ValidationStatus", "ValidationConfigRequest", "ShexReport",
     "DatasetSettings", "SettingsKind",
     "DatasetQuota", "QuotaRequest", "CompactionStatus", "CompactionPolicy", "TieringStatus",
+    "OntologyClassification", "JustificationReport",
 )
 
 # Request models with required members, which get a `new` that takes only those.
