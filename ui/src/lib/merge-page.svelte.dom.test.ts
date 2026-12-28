@@ -287,3 +287,39 @@ test('a merge needs write access to its target, and not to main', async () => {
   expect(server.merges).toEqual(['dev for alice']);
   await close();
 });
+
+test('grants on a branch that stay refused are not asked for in a loop', async () => {
+  const close = await open();
+  /** Answer every read of the caller, which each refusal asks for, as the same caller. */
+  const confirm = async (times: number) => {
+    for (let i = 0; i < times; i++) {
+      server.answerRead();
+      await settle(server);
+    }
+  };
+  server.refusesBranches = true;
+  await takeOver('server-admin', 'alice');
+  const before = server.branchReads;
+  await settle(server);
+  await confirm(8);
+  expect(server.branchReads - before, 'while the clock stands still').toBeLessThanOrEqual(2);
+  expect(mergeButton()?.disabled ?? true).toBe(true);
+  for (let i = 0; i < 60; i++) {
+    vi.advanceTimersByTime(1000);
+    await settle(server);
+    await confirm(1);
+  }
+  const refused = server.branchReads - before;
+  expect(refused, 'in a minute').toBeGreaterThan(2);
+  expect(refused, 'in a minute').toBeLessThanOrEqual(10);
+  // the page goes on by itself once the server answers again
+  server.refusesBranches = false;
+  for (let i = 0; i < 70; i++) {
+    vi.advanceTimersByTime(1000);
+    await settle(server);
+    await confirm(1);
+  }
+  await reviewed();
+  expect(mergeButton()?.disabled).toBe(false);
+  await close();
+});

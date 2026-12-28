@@ -42,6 +42,9 @@ export abstract class SimServer {
   requests = 0;
   /** The caller's grants on the branches where they differ from those on main. */
   branches: Record<string, Grant> = {};
+  /** The times the grants on a branch were asked for, and whether each of them is refused. */
+  branchReads = 0;
+  refusesBranches = false;
   /** What arrived although the test forbids it. */
   faults: string[] = [];
 
@@ -93,6 +96,8 @@ export abstract class SimServer {
 
   /** What the caller may do on `branch`, as `?branch=` asks. */
   #onBranch(branch: string) {
+    this.branchReads++;
+    if (this.refusesBranches) return reply({ error: 'sign in' }, 401);
     const grant = this.branches[branch] ?? this.caller.grant;
     return reply({ ...this.#identity({ ...this.caller, grant }, this.reads.length), branch });
   }

@@ -29,6 +29,9 @@ export function branchAccess(
     // A different caller or branch must wait for its own answer.
     const previous = untrack(() => result);
     if (previous?.caller !== key || previous.branch !== b) result = undefined;
+    // a refusal here has the caller read again, so a branch that stays refused is asked for
+    // at the pace of `auth.reader`, and not for each answer about the caller
+    if (auth.reader === null) return;
     const ctl = new AbortController();
     void json<Whoami & { branch?: string }>(`/$/whoami?${new URLSearchParams({ branch: b })}`, {
       cache: 'no-store',
