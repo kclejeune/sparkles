@@ -14,15 +14,15 @@ test('the Memory tab lists facts with citations, badges and history', async ({ p
   ).toHaveAttribute('aria-pressed', 'true');
   const memory = page.getByLabel('Memory', { exact: true });
   const facts = memory.getByRole('region', { name: /Facts about/ });
-  await expect(facts).toContainText('ex:memberOf');
+  await expect(facts).toContainText('member of');
   await expect(facts).toContainText('res:payments');
   await expect(facts).toContainText('ana@example.org');
   await expect(facts.getByText('unreviewed').first()).toBeVisible();
   await expect(facts.getByText('reviewed', { exact: true }).first()).toBeVisible();
   // a conflict shows both values with their citations
   const conflict = facts.getByRole('note').filter({ hasText: 'Conflict' });
-  await expect(conflict).toContainText('2025-11-14');
-  await expect(conflict).toContainText('2025-11-17');
+  await expect(conflict).toContainText('Nov 14, 2025');
+  await expect(conflict).toContainText('Nov 17, 2025');
 
   // a citation expands to its graph, source, quote, time, principal and confidence
   const row = facts.getByRole('article', { name: 'ex:memberOf' });
@@ -30,6 +30,10 @@ test('the Memory tab lists facts with citations, badges and history', async ({ p
   await expect(row).toContainText('agent-7');
   await expect(row).toContainText('Ana moved to the payments team this week.');
   await expect(row).toContainText('confidence 0.90');
+  // the reifier waits behind its disclosure
+  await expect(row).not.toContainText('rdf:reifies');
+  await row.getByText('Inspect RDF & provenance').click();
+  await expect(row).toContainText('rdf:reifies <<( res:ana ex:memberOf res:payments )>>');
   await row.getByRole('button', { name: /^\[\d+\]$/ }).click();
   const citation = memory.getByRole('definition').filter({ hasText: 'quote' });
   await expect(citation).toContainText('https://example.org/notes/2026-10-08');
@@ -66,7 +70,7 @@ test('the Memory page shows agents, sources, activity, branches and settings', a
   );
   const activity = page.getByRole('region', { name: 'Recent activity' });
   await expect(activity.getByRole('listitem').first()).toContainText(
-    '"Stand-up notes of 2026-10-08"',
+    'Stand-up notes of 2026-10-08',
   );
   await expect(page.getByRole('region', { name: 'Review branches' })).toContainText('scratch-s2');
   await expect(page.getByRole('region', { name: 'Memory settings' })).toContainText(
@@ -79,7 +83,7 @@ test('the Memory page shows agents, sources, activity, branches and settings', a
     .fill('payments team');
   await page.keyboard.press('Enter');
   const search = page.getByRole('region', { name: 'Memory search results' });
-  await expect(search).toContainText('"Payments team"');
+  await expect(search).toContainText('Payments team');
   await expect(search.getByRole('region', { name: /Facts about/ }).first()).toBeVisible();
 });
 

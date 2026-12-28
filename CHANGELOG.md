@@ -9,6 +9,10 @@
   RDF 1.2 syntax and is saved in the browser.
 - Query results also name resources by `schema:name` when they have no `rdfs:label` or
   `skos:prefLabel`, and a long IRI without a prefix is cut in the middle.
+- Memory cards state each fact in words with its confidence, source, time and state. The
+  reifier, the source and both time intervals open behind **Inspect RDF & provenance**.
+- **Entity matches** on the Memory page reviews the possible matches of a matching policy,
+  with a comparison of the entities' attributes and Merge, Keep separate and Defer.
 
 ### Upstream conformance suites of the bindings
 

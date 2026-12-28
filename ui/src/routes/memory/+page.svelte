@@ -23,12 +23,14 @@
     LISTING_LIMIT,
     listed,
     principalName,
+    recordedAt,
     SOURCES_QUERY,
   } from '$lib/memory';
   import { reviewHref } from '$lib/review';
   import * as reviewApi from '$lib/review-api';
   import { LatestRun } from '$lib/supersede';
   import Icon from '$components/Icon.svelte';
+  import EntityMatches from '$components/EntityMatches.svelte';
   import InboxPanel from '$components/InboxPanel.svelte';
   import SourceWithdrawalExplorer from '$components/SourceWithdrawalExplorer.svelte';
   import type { WithdrawalTarget } from '$lib/source-withdrawal';
@@ -44,7 +46,11 @@
   import TermView from '$components/TermView.svelte';
 
   const ds = $derived(app.current);
-  const tab = $derived(page.url.searchParams.get('tab') === 'inbox' ? 'inbox' : 'overview');
+  type Tab = 'overview' | 'inbox' | 'matches';
+  const tab = $derived.by<Tab>(() => {
+    const t = page.url.searchParams.get('tab');
+    return t === 'inbox' || t === 'matches' ? t : 'overview';
+  });
   const at = $derived(page.url.searchParams.get('at') || undefined);
   const graph = $derived(page.url.searchParams.get('graph') || undefined);
   const target = $derived(ds ? onBranch(ds, branchParam(page.url.searchParams.get('branch'))) : '');
@@ -57,9 +63,9 @@
   /** The target of the withdrawal explorer, with the dataset target it was opened for. */
   let withdrawal = $state.raw<{ ds: string; target: WithdrawalTarget } | null>(null);
 
-  function showTab(t: 'overview' | 'inbox') {
+  function showTab(t: Tab) {
     const q = new URLSearchParams(page.url.search);
-    if (t === 'inbox') q.set('tab', 'inbox');
+    if (t !== 'overview') q.set('tab', t);
     else q.delete('tab');
     const qs = q.toString();
     return goto(`${resolve('/memory')}${qs ? `?${qs}` : ''}`, {
@@ -294,13 +300,14 @@
   /** The text of a term (empty for none or a triple term). */
   const v = (t: Term | undefined) => (t && t.type !== 'triple' ? t.value : '');
   const n = (t: Term | undefined) => Number(v(t)) || 0;
-  const when = (t: Term | undefined) => v(t).slice(0, 16).replace('T', ' ');
+  const when = (t: Term | undefined) => (v(t) ? recordedAt(v(t)) : '');
   import { useCommands, useSearchField } from '$lib/launcher.svelte';
   useSearchField('input[aria-label="Search memory"]', () =>
-    tab === 'inbox' ? showTab('overview') : undefined,
+    tab !== 'overview' ? showTab('overview') : undefined,
   );
   useCommands(() => [
     { id: 'memory.inbox', label: 'Open review inbox', run: () => showTab('inbox') },
+    { id: 'memory.matches', label: 'Open entity matches', run: () => showTab('matches') },
     { id: 'memory.overview', label: 'Open memory overview', run: () => showTab('overview') },
   ]);
 </script>
@@ -340,6 +347,12 @@
         onclick={() => showTab('inbox')}
         >Inbox{#if inboxCount != null}
           <span class="count">{fmtInt(inboxCount)}</span>{/if}</button
+      >
+      <button
+        class="tab"
+        role="tab"
+        aria-selected={tab === 'matches'}
+        onclick={() => showTab('matches')}>Entity matches</button
       >
     </div>
     {#if tab === 'inbox'}
@@ -383,6 +396,10 @@
             inboxCount = n;
           }}
         />
+      {/key}
+    {:else if tab === 'matches'}
+      {#key target}
+        <EntityMatches ds={target} {prefixes} canWrite={auth.can(ds, 'write')} onopen={openIri} />
       {/key}
     {:else}
       <StatChips items={chips} label="Memory counts" />
@@ -522,10 +539,10 @@
                 {#each activities as r (v(r.act))}
                   <li style:--dot="var(--spark)">
                     <div class="act-head">
-                      <span class="small mono faint">{when(r.time)}</span>
+                      <span class="small faint">{when(r.time)}</span>
                       <span class="who">{principalName(v(r.agent))}</span>
                     </div>
-                    {#if r.label}<div>"{v(r.label)}"</div>{/if}
+                    {#if r.label}<div>{v(r.label)}</div>{/if}
                     <div class="faint small mono">{v(r.g)}</div>
                   </li>
                 {/each}

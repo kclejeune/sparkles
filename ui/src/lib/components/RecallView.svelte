@@ -7,14 +7,21 @@
     conflictsOf,
     confidence,
     citationPasses,
-    replacements,
+    FACT_STATE,
     filterFacts,
     groupByPredicate,
+    pastState,
+    predicateWords,
     principalName,
+    recordedAt,
+    type FactState,
     type MemoryFilter,
   } from '$lib/memory';
+  import { iriForm } from '$lib/iri-form.svelte';
+  import type { Lit } from '$lib/ontology';
   import type { PrefixMap } from '$lib/rdf';
   import type { Signal } from '$lib/retrieval';
+  import FactProvenance from './FactProvenance.svelte';
   import HitAttribution from './HitAttribution.svelte';
   import TermView from './TermView.svelte';
 
@@ -43,6 +50,16 @@
 
   const all = $derived({ ...prefixes, ...result.prefixes });
   const term = (s: string) => parseCompact(s, all);
+  /** The labels the result carries, so that a fact names what it is about. */
+  const labels = $derived(
+    new Map<string, Lit[]>(
+      result.entities.flatMap((e) => {
+        const t = parseCompact(e.iri, all);
+        return e.label && t.type === 'uri' ? [[t.value, [{ '@value': e.label }]]] : [];
+      }),
+    ),
+  );
+  const readable = $derived(iriForm.mode === 'label' && !iriForm.raw);
   const byId = $derived(new Map(result.citations.map((c) => [String(c.id), c])));
   /** Citations expanded under the facts, in the order they were opened. */
   let open = $state<string[]>([]);
@@ -64,6 +81,28 @@
   });
 </script>
 
+{#snippet state(s: FactState)}
+  <span class="badge {FACT_STATE[s].tone}" title={FACT_STATE[s].title}>{FACT_STATE[s].label}</span>
+{/snippet}
+
+{#snippet predicate(p: string)}
+  <h5 class="pred">
+    {#if readable}<span title={p}>{predicateWords(p, all)}</span>{:else}<span class="mono"
+        ><TermView term={term(p)} prefixes={all} /></span
+      >{/if}
+  </h5>
+{/snippet}
+
+{#snippet past(h: RecallSuperseded)}
+  <div class="val gone">
+    <div class="vline">
+      <span class="vo"><TermView term={term(h.o)} prefixes={all} {labels} /></span>
+      {@render state(pastState(h))}
+    </div>
+    <FactProvenance fact={h} record={h} prefixes={all} {onopen} />
+  </div>
+{/snippet}
+
 {#snippet marker(id: number | string)}
   <button
     class="cite"
@@ -82,8 +121,8 @@
     <section class="entity" aria-label="Facts about {e.label ?? e.iri}">
       {#if showHeader}
         <h4 class="ehead">
-          <span class="mono"><TermView term={term(e.iri)} prefixes={all} {onopen} /></span>
-          {#if e.label}<span>"{e.label}"</span>{/if}
+          <TermView term={term(e.iri)} prefixes={all} {labels} {onopen} />
+          {#if e.label && !readable}<span>{e.label}</span>{/if}
           {#each e.types as t (t)}<span class="badge iri">{t}</span>{/each}
           <span class="faint small"
             >{e.seed != null ? `seed ${e.seed}` : ''}{e.hop ? ` · hop ${e.hop}` : ''}</span
@@ -106,14 +145,17 @@
             ) ?? []}
           {@const clash = alternatives.length > 1}
           <article class="fact" class:clash={!!clash} aria-label={g.p}>
-            <h5 class="pred">
-              <span class="mono"><TermView term={term(g.p)} prefixes={all} /></span>
-            </h5>
+            {@render predicate(g.p)}
             {#each g.values as v (v.o)}
               <div class="val" data-status={v.status ?? ''}>
                 <div class="vline">
-                  <span class="mono vo"><TermView term={term(v.o)} prefixes={all} {onopen} /></span>
+                  <span class="vo"
+                    ><TermView term={term(v.o)} prefixes={all} {labels} {onopen} /></span
+                  >
                   <span class="chips">
+                    {@render state(
+                      clash && alternatives.some((a) => a.o === v.o) ? 'disputed' : 'active',
+                    )}
                     {#if v.status}<span class="badge status {v.status}">{v.status}</span>{/if}
                   </span>
                 </div>
@@ -121,29 +163,35 @@
                   {@const c = byId.get(String(id))}
                   <p class="prov">
                     {@render marker(id)}
-                    <span class="badge">confidence {confidence(c?.confidence)}</span>
+                    {#if confidence(c?.confidence) !== 'unknown'}<span class="badge"
+                        >confidence {confidence(c?.confidence)}</span
+                      >{/if}
                     {#if c?.by}<span class="by" title={c.by}>{principalName(c.by)}</span>{/if}
-                    {#if c?.source}<span class="src mono"
+                    {#if c?.at}<time datetime={c.at} title="Recorded {c.at}"
+                        >{recordedAt(c.at)}</time
+                      >{/if}
+                    {#if c?.source}<span class="src"
                         ><TermView term={term(c.source)} prefixes={all} {onopen} /></span
                       >{/if}
                     {#if c?.quote}<q class="quote">{c.quote}</q>{/if}
                   </p>
+                  <FactProvenance
+                    fact={{ s: e.iri, p: g.p, o: v.o }}
+                    record={c}
+                    prefixes={all}
+                    {onopen}
+                  />
                 {/each}
               </div>
             {/each}
             {#each hist as h (h.reifier)}
-              <div class="val gone">
-                <div class="vline">
-                  <span class="mono vo"><TermView term={term(h.o)} prefixes={all} /></span>
-                  <span class="badge">{replacements(h).length ? 'superseded' : 'retracted'}</span>
-                </div>
-              </div>
+              {@render past(h)}
             {/each}
             {#if clash}
               <p class="conflict small" role="note">
                 <strong>Conflict</strong>
                 {#each alternatives as v, i (i)}{#if i}<span class="faint"> · </span>{/if}<span
-                    class="mono"><TermView term={term(v.o)} prefixes={all} /></span
+                    ><TermView term={term(v.o)} prefixes={all} {labels} /></span
                   >
                   {@render marker(v.citation)}{/each}
               </p>
@@ -152,15 +200,8 @@
         {/each}
         {#each gone.filter((h) => !groups.some((g) => g.p === h.p)) as h (h.reifier)}
           <article class="fact" aria-label={h.p}>
-            <h5 class="pred">
-              <span class="mono"><TermView term={term(h.p)} prefixes={all} /></span>
-            </h5>
-            <div class="val gone">
-              <div class="vline">
-                <span class="mono vo"><TermView term={term(h.o)} prefixes={all} /></span>
-                <span class="badge">{replacements(h).length ? 'superseded' : 'retracted'}</span>
-              </div>
-            </div>
+            {@render predicate(h.p)}
+            {@render past(h)}
           </article>
         {/each}
       </div>
@@ -293,6 +334,9 @@
     border-color: color-mix(in srgb, var(--warn) 55%, var(--border));
     box-shadow: inset 3px 0 0 var(--warn);
   }
+  .prov time {
+    font-variant-numeric: tabular-nums;
+  }
   .pred {
     margin: 0;
     color: var(--text-2);
@@ -319,6 +363,7 @@
   }
   .vo {
     min-width: 0;
+    font-size: var(--fs);
     color: var(--text);
   }
   .chips {
@@ -351,7 +396,7 @@
     overflow: hidden;
     font-style: italic;
   }
-  .val.gone {
+  .val.gone .vo {
     text-decoration: line-through;
     color: var(--text-3);
   }

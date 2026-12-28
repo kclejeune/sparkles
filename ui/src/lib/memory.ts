@@ -10,6 +10,9 @@ import type {
   RecallResult,
   RecallSuperseded,
 } from './ask-api';
+import { parseCompact } from './compact';
+import { localName, usedPrefixes, WELL_KNOWN, type PrefixMap } from './rdf';
+import { humanTime } from './term-format';
 
 /** One value of a predicate, with the citations of every fact that states it. */
 export type FactValue = { o: string; citations: (number | string)[]; status?: FactStatus };
@@ -208,6 +211,99 @@ export function graphPrefixes(graphs: string[]): string[] {
     out.add(m ? m[1] : g);
   }
   return [...out].sort();
+}
+
+// --- memory cards ---------------------------------------------------------------------
+
+/** Where a remembered value stands: in use, contested by another value, or replaced. */
+export type FactState = 'active' | 'disputed' | 'superseded' | 'retracted';
+
+export const FACT_STATE: Record<FactState, { label: string; tone: string; title: string }> = {
+  active: { label: 'active', tone: 'ok', title: 'No later fact replaces this value.' },
+  disputed: {
+    label: 'disputed',
+    tone: 'warn',
+    title: 'Another current fact states a different value.',
+  },
+  superseded: { label: 'superseded', tone: '', title: 'A later fact replaced this value.' },
+  retracted: {
+    label: 'retracted',
+    tone: 'danger',
+    title: 'This value was withdrawn and nothing replaced it.',
+  },
+};
+
+/** The state of a fact that the current memory no longer holds. */
+export const pastState = (h: RecallSuperseded): FactState =>
+  replacements(h).length ? 'superseded' : 'retracted';
+
+/** A predicate as words: `ex:memberOf` reads `member of`. */
+export function predicateWords(predicate: string, prefixes: PrefixMap): string {
+  const t = parseCompact(predicate, prefixes);
+  if (t.type !== 'uri') return predicate;
+  const words = localName(t.value)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  // an opaque identifier such as P31 stays as it is written
+  return /^[A-Z]+\d+$/.test(words) ? words : words.toLowerCase();
+}
+
+/** A recorded instant for a chip, or its text when it is no date-time. */
+export const recordedAt = (at: string): string =>
+  humanTime(at, 'dateTime') ?? humanTime(at, 'date') ?? at;
+
+const literal = (value: string, type?: string) =>
+  `${JSON.stringify(value)}${type ? `^^xsd:${type}` : ''}`;
+/** A term of a recall result in Turtle: `ex:a` for a known prefix, and `<…>` for a bare IRI. */
+const node = (term: string, prefixes: PrefixMap) => {
+  const prefix = /^([\w.-]*):/.exec(term)?.[1];
+  const written = /^(<|_:)/.test(term) || (prefix != null && Object.hasOwn(prefixes, prefix));
+  return written ? term : `<${term}>`;
+};
+
+/**
+ * The RDF 1.2 statements behind a remembered fact: its reifier, the source it was derived
+ * from and its times. It holds only what the recall result returned, so a missing property
+ * may still exist in the store.
+ */
+export function factRdf(
+  fact: { s: string; p: string; o: string },
+  record: RecallCitation | RecallSuperseded | undefined,
+  prefixes: PrefixMap,
+): string {
+  const triple = `${fact.s} ${fact.p} ${fact.o}`;
+  const lines: string[] = [];
+  const reifier = record?.reifier;
+  if (record && reifier) {
+    const about = [`rdf:reifies <<( ${triple} )>>`];
+    if (record.source) about.push(`prov:wasDerivedFrom ${node(record.source, prefixes)}`);
+    if (record.at) about.push(`prov:generatedAtTime ${literal(record.at, 'dateTime')}`);
+    if ('invalidatedAt' in record && record.invalidatedAt)
+      about.push(`prov:invalidatedAtTime ${literal(record.invalidatedAt, 'dateTime')}`);
+    if ('confidence' in record && confidence(record.confidence) !== 'unknown')
+      about.push(`spk:confidence ${literal(String(record.confidence), 'decimal')}`);
+    if ('quote' in record && record.quote) about.push(`spk:quote ${literal(record.quote)}`);
+    lines.push(`${node(reifier, prefixes)} ${about.join(' ;\n  ')} .`);
+    if ('invalidatedAt' in record || 'replacedBy' in record)
+      for (const by of replacements(record as RecallSuperseded))
+        lines.push(`${node(by, prefixes)} prov:wasRevisionOf ${node(reifier, prefixes)} .`);
+  } else {
+    lines.push(`${triple} .`);
+  }
+  const body = lines.join('\n');
+  const known: PrefixMap = { ...WELL_KNOWN, spk: 'urn:x-sparkles:', ...prefixes };
+  const header = [...usedPrefixes(body)]
+    .filter((p) => known[p] != null)
+    .sort()
+    .map((p) => `PREFIX ${p}: <${known[p]}>`);
+  return `${header.join('\n')}${header.length ? '\n\n' : ''}${body}`;
+}
+
+/** An interval in words, open at a side the record does not give. */
+export function interval(from: string | undefined, to: string | undefined): string {
+  if (!from && !to) return 'not recorded';
+  return `${from ? recordedAt(from) : 'unknown start'} → ${to ? recordedAt(to) : 'open'}`;
 }
 
 // --- the Memory page's queries ------------------------------------------------------

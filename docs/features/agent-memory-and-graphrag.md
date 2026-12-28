@@ -50,6 +50,14 @@ The same operations run natively over MCP (`memory` profile) and embedded librar
 
 Dataset memory configuration isolates unreviewed assertions from `reviewedOnly` Ask queries and surfaces pending items in `/ui/memory` and `/api/v1/datasets/{ds}/memory/inbox` for promotion, rejection, relinking, or edits. Consolidation promotes corroborated facts and flags conflicts, retention prunes reviewed graphs, and recall decays older facts by recency.
 
+The Memory views show each fact as a card with its predicate in words, its value, its confidence, author, source and time, and whether it is **active**, **disputed**, **superseded** or **retracted**. **Inspect RDF & provenance** opens the RDF 1.2 reifier behind a fact, the source it was derived from, and the intervals in which it held in the world and in the store. The Turtle is written from the recall result, so properties that recall does not return are missing from it.
+
+### Entity matches
+
+**Entity matches** on `/ui/memory` lists the possible matches that wait for a decision under a [matching policy](../API.md#evidence-identities). Each card names the entity that would stand for the others, lists the other names as aliases, compares the entities attribute by attribute, and counts the shared attributes that agree. The count compares values without regard to case or language and is not a probability. **Merge** accepts the match, **Keep separate** rejects it, and **Defer** records that it needs more evidence. A decision names the commit, policy version and record digest that the reviewer saw, and a later decision supersedes it without editing it. **Underlying RDF links & evidence** shows the proposal and any `owl:sameAs` or `skos:exactMatch` statement that already links the entities. Merging never asserts `owl:sameAs`.
+
+Listing the matching policies needs `admin` on the dataset, and one page lists at most 50 matches.
+
 For local developer workflows, `ai memory import` and `ai memory sync` synchronize Claude Code, Codex, Gemini CLI, Cursor, and Copilot files with redacted episodes into a store.
 
 ![Explore Memory tab showing cited facts, review status, quotes, and supersession timeline](../images/memory-facts.png)

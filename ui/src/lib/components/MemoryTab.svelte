@@ -8,10 +8,14 @@
   import { parseCompact } from '$lib/compact';
   import {
     citationPasses,
+    FACT_STATE,
     factChanges,
     fateLine,
     filterFacts,
     historyOf,
+    pastState,
+    predicateWords,
+    recordedAt,
     replacements,
     uncertainChange,
     type MemoryFilter,
@@ -22,6 +26,8 @@
   import Icon from './Icon.svelte';
   import { resolve } from '$app/paths';
   import { splitTarget } from '$lib/branches';
+  import FactProvenance from './FactProvenance.svelte';
+  import { iriForm } from '$lib/iri-form.svelte';
   import MemoryFilters from './MemoryFilters.svelte';
   import RecallView from './RecallView.svelte';
   import TermView from './TermView.svelte';
@@ -178,7 +184,8 @@
       ? undefined
       : entity?.facts.find((f) => String(f.citation) === String(id) && f.p === h.p)?.o;
   };
-  const day = (t: string | undefined) => (t ? t.slice(0, 10) : '?');
+  const day = (t: string | undefined) => (t ? recordedAt(t.slice(0, 10)) : '?');
+  const readable = $derived(iriForm.mode === 'label' && !iriForm.raw);
 </script>
 
 <div class="memory" aria-label="Memory">
@@ -315,21 +322,23 @@
             style:--dot={refs.length ? 'var(--warn)' : 'var(--removed)'}
           >
             <div class="step-head">
-              <span class="when mono small">{day(h.at)} → {day(h.invalidatedAt)}</span>
-              <span class="badge" class:danger={!refs.length}
-                >{refs.length ? 'superseded' : 'retracted'}</span
+              <span class="when small">{day(h.at)} → {day(h.invalidatedAt)}</span>
+              <span
+                class="badge {FACT_STATE[pastState(h)].tone}"
+                title={FACT_STATE[pastState(h)].title}>{FACT_STATE[pastState(h)].label}</span
               >
             </div>
             <div class="pair">
-              <span class="mono pred"
-                ><TermView term={parseCompact(h.p, all)} prefixes={all} /></span
-              >
-              <span class="mono old"
+              {#if readable}<span class="pred" title={h.p}>{predicateWords(h.p, all)}</span
+                >{:else}<span class="mono pred"
+                  ><TermView term={parseCompact(h.p, all)} prefixes={all} /></span
+                >{/if}
+              <span class="old"
                 ><TermView term={parseCompact(h.o, all)} prefixes={all} {onopen} /></span
               >
               {#if now}
                 <span class="arrow" aria-label="replaced by">→</span>
-                <span class="mono new"
+                <span class="new"
                   ><TermView term={parseCompact(now, all)} prefixes={all} {onopen} /></span
                 >
               {/if}
@@ -339,6 +348,7 @@
               {#if !h.invalidatedAt || !h.at || refs.some((ref) => citationOf(ref) == null)}
                 · Incomplete history{/if}
             </div>
+            <FactProvenance fact={h} record={h} prefixes={all} {onopen} />
           </li>
         {/each}
       </ol>
