@@ -214,6 +214,10 @@ Read the [provenance record](X03-openapi-and-completions.md#provenance).
 
 Read the [provenance record](P03-query-extensions.md#provenance).
 
+## Custom SPARQL scalar and property functions
+
+Read the [design provenance](P07-custom-sparql-udfs-and-property-functions/SPEC.md#provenance).
+
 ## Streaming query execution
 
 Read the [provenance record](X05-streaming-query-execution.md#provenance).
@@ -461,6 +465,10 @@ Read the [design provenance](C34-audit-and-erasure/SPEC.md#provenance).
 ## Read receipts
 
 Read the [design provenance](C35-read-receipts/SPEC.md#provenance).
+
+## Change-data-capture and external index sync connectors
+
+Read the [design provenance](C36-cdc-and-external-index-sync/SPEC.md#provenance).
 
 ## Extension decision records
 
