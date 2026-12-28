@@ -18,7 +18,7 @@
 #   `sparkles-core`.
 # - `coreCrates`: only `sparkles-core`.
 # - `engineCrates`: the satellites of `sparkles-core` and the `sparkles` facade.
-# - `serverCrates`: the server/CLI binary crate (`sparkles-server`).
+# - `serverCrates`: the server stack, CLI library and executable.
 # - `unitTestCrates`: transitive default-feature and dev-dependency closure of
 #   `cargo test -p sparkles-core -p sparkles --lib` (`checks.sparkles-tests`).
 # - `bindingDepCrates`: transitive workspace closure shared by `sparkles-py`,
@@ -284,6 +284,7 @@ let
     "sparkles-http"
     "sparkles-mcp"
     "sparkles-assist"
+    "sparkles-cli"
     "sparkles-server"
   ];
 

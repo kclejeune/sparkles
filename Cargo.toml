@@ -41,6 +41,7 @@ sparkles-incremental = { path = "crates/sparkles-incremental" }
 sparkles-backup = { path = "crates/sparkles-backup" }
 sparkles-fmt = { path = "crates/sparkles-fmt" }
 sparkles-tls = { path = "crates/sparkles-tls" }
+sparkles-cli = { path = "crates/sparkles-cli", default-features = false }
 sparkles-client = { path = "crates/sparkles-client", default-features = false }
 sparkles-graphql = { path = "crates/sparkles-graphql" }
 sparkles-cypher = { path = "crates/sparkles-cypher" }
@@ -258,7 +259,7 @@ debug = false
 # execute with basic optimization while keeping debug assertions and overflow checks. Cargo's
 # per-package override applies to all targets of these crates, including their test harnesses;
 # mbx caches their `.rlib` artifacts across builds, while every other workspace crate —
-# including the split server stack (`sparkles-server`, `sparkles-runtime`, `sparkles-http`,
+# including the split server stack (`sparkles-server`, `sparkles-cli`, `sparkles-runtime`, `sparkles-http`,
 # `sparkles-mcp`, `sparkles-assist`, `sparkles-openapi`, `sparkles-lsp`) and their test binaries — stays at `[profile.dev]`
 # (`opt-level = 0`).
 [profile.dev.package.sparkles-core]

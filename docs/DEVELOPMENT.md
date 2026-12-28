@@ -45,7 +45,8 @@ between commits without a migration path.
 | `crates/sparkles-io` | RDF/SPARQL syntax registry, compression codecs, nesting guards, Jena binary/XML formats and parallel/streaming RDF I/O | jena-arq RIOT |
 | `crates/sparkles` | Application library: `Dataset`, `Catalog`, admin handles, transport-free `AgentMemory`, `TxnWorker`, canonical `ErrorCategory` and query builder | jena-querybuilder, in-process RDFConnection |
 | `crates/sparkles-binding-support` | Shared exports, live events and services for Python, JVM and Node.js bindings | — |
-| `crates/sparkles-server` | `sparkles` CLI, web UI embedding and full HTTP router assembly | jena-fuseki2, jena-cmds |
+| `crates/sparkles-cli` | Command parsing, dispatch and server startup | jena-cmds |
+| `crates/sparkles-server` | `sparkles` executable, allocator, build identity and web UI embedding | jena-fuseki2, jena-cmds |
 | `crates/sparkles-http` | HTTP router, middleware, SPARQL Protocol, Graph Store Protocol and Fuseki admin endpoints | jena-fuseki2 |
 | `crates/sparkles-runtime` | Core server runtime state, auth, replication, backup, settings and observability | jena-fuseki2 |
 | `crates/sparkles-mcp` | MCP server, tool adapters, wire schemas and memory CLI | — |
@@ -321,7 +322,7 @@ so backtraces have file and line numbers but a debugger cannot show variables. S
 
 The default development and inherited test profile uses optimization level 0 so
 `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`,
-`sparkles-assist`, `sparkles-server`, `sparkles`, `sparkles-backup` and the other
+`sparkles-assist`, `sparkles-cli`, `sparkles-server`, `sparkles`, `sparkles-backup` and the other
 non-engine crates compile their libraries and test harnesses without optimization
 overhead. Eleven compute-heavy engine and formatter crates (`sparkles-core`, `sparkles-owl`,
 `sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`, `sparkles-incremental`,
@@ -346,8 +347,10 @@ authentication, replication, backup, settings and observability), `sparkles-http
 (the HTTP router, middleware, SPARQL/GSP/Fuseki handlers and domain routes),
 `sparkles-mcp` (MCP protocol, tool adapters, wire schemas and memory CLI),
 `sparkles-assist` (document ingestion, GraphRAG, Ask and Explain), `sparkles-openapi`,
-`sparkles-lsp`, and `sparkles-server` (the CLI, embedded web UI and the thin `sparkles`
-executable at `src/main.rs` with `test = false`). Locally, `mise run test` runs
+`sparkles-lsp`, `sparkles-cli` and `sparkles-server`. The executable in `sparkles-server`
+passes its build identity and UI routes to `sparkles-cli`, which parses commands and starts
+the server. A new Git revision or embedded UI rebuilds the executable without changing the
+CLI library's inputs. Locally, `mise run test` runs
 `mbx test --workspace --no-run --lib` before invoking nextest so ordinary upstream
 libraries and library `cfg(test)` unit-test harnesses build ahead of integration tests and
 binary targets. The Linux CI job invokes nextest directly so Cargo can overlap small

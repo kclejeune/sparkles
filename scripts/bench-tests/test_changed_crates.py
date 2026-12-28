@@ -179,6 +179,17 @@ class ChangedCrates(unittest.TestCase):
         )
         self.assertEqual(self.choose("ui/src/lib/x.svelte"), ["sparkles-fmt-wasm", "sparkles-server"])
 
+    def test_cli_and_server_inputs(self):
+        packages = {
+            "sparkles-cli": ("crates/sparkles-cli", set()),
+            "sparkles-server": ("crates/sparkles-server", {"sparkles-cli"}),
+        }
+        with mock.patch.object(cc, "workspace", return_value=packages):
+            for path in ("crates/sparkles-cli/src/lib.rs", "scripts/api-compat.py"):
+                self.assertEqual(cc.choose("base", files=[path])[0], sorted(packages))
+            for path in ("crates/sparkles-server/build.rs", "ui/build/index.html"):
+                self.assertEqual(cc.choose("base", files=[path])[0], ["sparkles-server"])
+
     def test_binding_sources_that_the_parity_test_reads(self):
         self.assertEqual(self.choose("js/engine/src/index.ts"), ["sparkles", "sparkles-server"])
         self.assertEqual(self.choose("jvm/sparkles-jena/src/main/kotlin/A.kt"), ["sparkles", "sparkles-server"])

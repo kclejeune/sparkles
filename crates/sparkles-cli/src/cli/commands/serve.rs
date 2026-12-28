@@ -958,6 +958,7 @@ impl ServeArgs {
 }
 
 pub struct ServeContext<'a> {
+    pub app: crate::Application,
     pub memory_profile: server_memory::Profile,
     pub cache_sizes: sparkles::store::caches::CacheSizes,
     pub derived_table_cache_bytes: u64,
@@ -976,6 +977,7 @@ fn watch_config_enabled(flag: Option<bool>, any_file: bool) -> bool {
 
 pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     let ServeContext {
+        app,
         memory_profile: cli_memory_profile,
         cache_sizes: cli_cache_sizes,
         derived_table_cache_bytes: cli_derived_table_cache_bytes,
@@ -1945,7 +1947,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         *startup_slot.lock() = Some(opening);
         #[cfg(feature = "mcp")]
         let st2 = st.clone();
-        let app = http::router(st.clone());
+        let app = app.router(st.clone());
         let (draining_tx, draining) = tokio::sync::oneshot::channel();
         let shutdown = async move {
             tokio::select! {

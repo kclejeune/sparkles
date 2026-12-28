@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 
@@ -29,6 +29,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 use crate::state::AppState;
+use sparkles_cli::map_style_origin;
 
 #[cfg(not(sparkles_ui_built))]
 const PLACEHOLDER_INDEX_HTML: &[u8] = b"<!doctype html><title>Sparkles</title><p>The UI has not been built. Run <code>pnpm -C ui install &amp;&amp; pnpm -C ui build</code> and rebuild the server.</p>";
@@ -210,27 +211,6 @@ pub fn worker_csp(map_origin: Option<&str>) -> String {
         "default-src 'none'; script-src 'self'; connect-src 'self'{map}; \
          img-src 'self' data: blob:{map}; frame-ancestors 'none'"
     )
-}
-
-/// The origin (`scheme://host[:port]`, lower case) of a `serve --map-style-url`, which
-/// the pages' policy allows ([`page_csp`]): MapLibre fetches the style there, and the
-/// tiles, glyphs and sprites the style names must come from the same origin. An error
-/// for anything but an absolute `http` or `https` URL without credentials.
-pub fn map_style_origin(url: &str) -> anyhow::Result<String> {
-    let bad = || anyhow::anyhow!("--map-style-url: {url:?} is not an absolute http(s) URL");
-    let uri: Uri = url.parse().map_err(|_| bad())?;
-    let scheme = uri.scheme_str().ok_or_else(bad)?.to_ascii_lowercase();
-    let authority = uri.authority().ok_or_else(bad)?;
-    if !matches!(scheme.as_str(), "http" | "https")
-        || authority.as_str().contains('@')
-        || authority.host().is_empty()
-    {
-        return Err(bad());
-    }
-    Ok(format!(
-        "{scheme}://{}",
-        authority.as_str().to_ascii_lowercase()
-    ))
 }
 
 /// The origin the pages' policy allows for the maps, when the server has a style URL.

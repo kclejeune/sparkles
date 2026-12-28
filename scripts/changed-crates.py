@@ -76,8 +76,8 @@ READ_BY = [
     ("ui/*", ["sparkles-server", "sparkles-fmt-wasm"]),
     ("ui/src/lib/provider-presets.json", ["sparkles-runtime"]),
     ("scripts/client-types.py", ["sparkles-client"]),
-    ("scripts/api-compat.py", ["sparkles-server"]),
-    ("scripts/api-compat-tests/*", ["sparkles-server"]),
+    ("scripts/api-compat.py", ["sparkles-cli", "sparkles-server"]),
+    ("scripts/api-compat-tests/*", ["sparkles-cli", "sparkles-server"]),
     ("scripts/bench-lubm/*", ["sparkles-reasoner"]),
     # tests/integration/parity.rs checks that the named bindings exist in these sources
     ("js/engine/src/*", ["sparkles"]),

@@ -846,12 +846,6 @@ fn gone_commit_is_optional_and_never_a_nullable_or_sentinel_sequence() {
     );
 }
 
-/// A real generated description must preserve the selected baseline contract.
-#[test]
-fn compatible_with_api_baseline() {
-    crate::cli_docs::compatibility::compare_current("http", &doc());
-}
-
 #[test]
 fn rename_response_uses_a_media_type_and_preserves_its_wire_members() {
     let built = doc();

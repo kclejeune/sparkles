@@ -363,7 +363,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
-**Delivered.** All of §3 and §4 landed on 2026-10-02 in `crates/sparkles-server/src/tools/`,
+**Delivered.** All of §3 and §4 landed on 2026-10-02 in `crates/sparkles-cli/src/tools/`,
 with the commands flattened into `sparkles`' own through one variant of the CLI enum:
 - `convert` (alias `riot`) with `--syntax`, `--output` (alias `--out`), `--count`,
   `--sink` (alias `--null`), `--validate`, `--check`, `--strict`, `--lenient`, `--base`,

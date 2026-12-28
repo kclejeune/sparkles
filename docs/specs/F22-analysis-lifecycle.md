@@ -442,7 +442,7 @@ Automatic analyses refresh under a new pin, and manual analyses require a new
 submission. The reader rejects unknown manifest versions.
 
 Item 901 (`bda913505`) added `sparkles analysis define|run|status|results|reconcile`
-(`crates/sparkles-server/src/cli/commands/analysis.rs`) for a local database and for a
+(`crates/sparkles-cli/src/cli/commands/analysis.rs`) for a local database and for a
 server. It uses the jobs settings and run routes, so the `/$/analyses` routes of §8 were
 not added. The differences from §8 are these:
 

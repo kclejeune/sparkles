@@ -1972,7 +1972,7 @@ leaves the existing value unchanged, as
 **Remote relink from the CLI, cross-server clones and archive transfer** (item 45,
 Tier 5, [ROADMAP](../ROADMAP.md)).
 
-* **`sparkles branch relink --server` (landed).** `crates/sparkles-server/src/cli/commands/branch.rs`
+* **`sparkles branch relink --server` (landed).** `crates/sparkles-cli/src/cli/commands/branch.rs`
   supports `--server URL --dataset DS` (with `--loc` taking precedence when both are
   passed) using `SPARKLES_TOKEN` or saved credentials, dispatches
   `POST /$/branches/{ds}/{name}/relink` with `Prefer: respond-async`, follows the

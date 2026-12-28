@@ -526,7 +526,7 @@ above.
 
 * **What is missing today.** `sparkles completions` takes bash, zsh, fish, elvish and
   powershell and prints a static script with `clap_complete::generate`
-  (`crates/sparkles-server/src/cli_docs.rs`), so dataset, branch, stored query and
+  (`crates/sparkles-cli/src/cli_docs.rs`), so dataset, branch, stored query and
   repository names are not completed. There is no Nushell script. The UI links the
   description from the Server page but has no page to send requests from it. The
   inline answers listed under Phase 2 (drafted shapes as JSON, class profiles, schema
