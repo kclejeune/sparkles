@@ -60,7 +60,7 @@ An OWL 2 classifier immediately marks both incident classes **unsatisfiable** (e
 
 Even without explicit disjointness, careless `owl:sameAs` links trigger cascading merges across datasets. Equating a running database cluster with its billing line item merges server CPU metrics with invoice approval dates, and transitivity spreads that conflation to every third dataset linked to either IRI.
 
-Property reuse can trigger collisions without any equivalence axiom at all. In RDFS and OWL, multiple `rdfs:domain` or `rdfs:range` declarations on the same property intersect instead of taking a union, inferring membership in every declared class:
+Property reuse can trigger collisions without any equivalence axiom at all. In RDFS and OWL, multiple domain or range declarations on the same property intersect instead of taking a union, inferring membership in every declared class. Suppose both teams reuse one assignment property (`ops:assignedTo`): operations declares it from events to on-call teams, finance declares it from documents to billing accounts, and an operations graph assigns incident `ops:inc-77` to team `ops:team-alpha`:
 
 ```turtle
 ops:assignedTo rdfs:domain ops:Event ;
@@ -71,7 +71,7 @@ ops:assignedTo rdfs:domain ops:Document ;
 ops:inc-77 ops:assignedTo ops:team-alpha .
 ```
 
-Asserting that single triple infers `ops:inc-77` as both an `ops:Event` and an `ops:Document`, while inferring `ops:team-alpha` as both an on-call team and a billing account. Because events and documents are disjoint, the merged graph becomes inconsistent immediately.
+Asserting that single triple infers `ops:inc-77` as both an event and a document, while inferring `ops:team-alpha` as both an on-call team and a billing account. RDFS alone derives those intersecting types silently; once paired with the earlier OWL disjointness axiom between `ops:Event` and `ops:Document`, an OWL classifier marks the merged graph inconsistent immediately.
 
 ## Upper ontologies and BFO
 
@@ -181,7 +181,7 @@ ops:Incident	skos:relatedMatch	fin:Incident	semapv:ManualMappingCuration	0.95	or
 ops:PiiStore	skos:closeMatch	reg:RegulatedDataRepository	semapv:LexicalMatching	0.78	orcid:0000-0002-1825-0097	2026-10-01
 ```
 
-Because SSSOM stores justification and confidence beside every link, downstream pipelines can use unreviewed lexical matches for search expansion while promoting only manually curated, high-confidence rows into logical bridge axioms.
+Because SSSOM stores mapping justification beside every link, along with confidence when supplied, downstream pipelines can use unreviewed lexical matches for search expansion while promoting only manually curated, high-confidence rows into logical bridge axioms.
 
 ### One-way bridging with subclass axioms
 
@@ -198,7 +198,7 @@ ops:PiiStore rdfs:subClassOf reg:RegulatedDataRepository .
 ops:Incident rdfs:subClassOf bfo:BFO_0000015 .
 ```
 
-One-way subclass bridging is directional: every `ops:PiiStore` inherits all compliance axioms attached to `reg:RegulatedDataRepository`, while instances of `reg:RegulatedDataRepository` in other departments do not inherit operations-specific constraints. Directionality prevents reverse entailments, yet it does **not** guarantee conservativity. Suppose a source ontology asserts *A* ⊑ *C*, a target ontology asserts *B* ⊑ *D*, a shared upper ontology declares *C* ⊓ *D* ⊑ ⊥, and a one-way bridge adds *A* ⊑ *B*. The bridge entails *A* ⊑ *C* ⊓ *D*, making *A* unsatisfiable even without an equivalence axiom. Subclass bridges therefore require the same classification and conservativity checks as equivalence bridges.
+One-way subclass bridging is directional: asserting *A* ⊑ *B* alone does not entail *B* ⊑ *A*, so every `ops:PiiStore` inherits compliance axioms attached to `reg:RegulatedDataRepository` without imposing operations-specific constraints on unrelated compliance classes. That single axiom does not introduce a reverse entailment by itself, yet it does **not** guarantee conservativity (and other axioms can still entail the reverse inclusion). Suppose a source ontology asserts *A* ⊑ *C*, a target ontology asserts *B* ⊑ *D*, a shared upper ontology declares *C* ⊓ *D* ⊑ ⊥, and a one-way bridge adds *A* ⊑ *B*. The bridge entails *A* ⊑ *C* ⊓ *D*, making *A* unsatisfiable even without an equivalence axiom. Subclass bridges therefore require the same classification and conservativity checks as equivalence bridges.
 
 ### Strict equivalence and classification checks
 
@@ -326,11 +326,11 @@ Sparkles supports ontology imports, locality module extraction, unsatisfiability
 - **Formats, import maps, and OASIS catalogs:** load OWL 2 ontologies in Turtle, Functional-Style Syntax, Manchester Syntax, OWL/XML, OBO 1.4, and OBO Graphs JSON. Datasets maintain a shared import map, accept OASIS XML catalog uploads, and refresh remote imports under the server's outbound URL policy.
 - **SLME locality modules:** extract `star`, `bot`, or `top` locality modules over a seed signature from the CLI or HTTP API, or pass `--evaluate` to compare entailment recall against other slicing strategies.
 
-Against a local store, `sparkles ontology module` reads the default graph and its dataset imports unless `--graph` selects named graphs, while `--file` slices a standalone ontology file directly:
+Against a standalone ontology file containing the alignment axioms (or against a local store's default graph with `--loc`, using `--graph` when axioms live in named graphs), extract a bottom-locality module to keep the seed class and its upward superclass definitions:
 
 ```sh
-sparkles ontology module --loc ./ops-book \
-  --seed https://ops.example/Incident --kind star --annotations > incident-module.ofn
+sparkles ontology module --file ./ops-alignment.ttl \
+  --seed https://ops.example/Incident --kind bot --annotations > incident-module.ofn
 ```
 
 - **Strict classification and unsatisfiability debugging:** pass `--strict` to `sparkles ontology classify` so any run that would omit or partially apply an axiom fails with an error instead of returning an incomplete taxonomy, write the bottom-locality module of unsatisfiable classes with `--dump-unsatisfiable` on `sparkles ontology reason`, and inspect checked minimal supports via the classification justification query or **Why?** in the browser Ontology Workbench.
