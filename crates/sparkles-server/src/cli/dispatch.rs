@@ -91,7 +91,7 @@ fn resolve(
     let input = has("--input");
     let dir = has("--data-dir");
     let offline = has("--offline");
-    let local = store || dir || input && path != "dataset archive import" || offline || endpoint;
+    let local = store || dir || input || offline || endpoint;
     if (super::native::supports(path) || path.starts_with("graph reason "))
         && local
         && (has("--server") || has("--dataset") && !dir)
@@ -607,6 +607,7 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
                 && matches!(
                     key,
                     "--data-dir"
+                        | "--break"
                         | "--store"
                         | "--dataset"
                         | "--server"
@@ -850,7 +851,9 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
     let mut guard = None;
     if let Some(CatalogTarget { dir, name, acquire }) = catalog {
         use clap::FromArgMatches;
-        Cli::from_arg_matches(&matches)?;
+        if let super::Cmd::Load(load) = Cli::from_arg_matches(&matches)?.cmd {
+            load.validate_inputs()?;
+        }
         ensure!(dir.is_dir(), "no such catalog {}", dir.display());
         if acquire {
             guard = Some(sparkles::Catalog::open_deferred(&dir, Default::default())?.0);

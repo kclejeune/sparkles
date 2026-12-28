@@ -102,7 +102,14 @@ impl Native {
             "dataset stats" => ("GET", "stats".into()),
             "dataset compact" => ("POST", "compact".into()),
             "dataset archive import" => {
-                archive = Some(take(&mut args, "--input")?.context("missing --input ARCHIVE")?);
+                archive = Some(take(&mut args, "--file")?.context("missing --file FILE|-")?);
+                let name = option(&mut args, "--to")?.context("missing --to NAME")?;
+                ensure!(
+                    sparkles::catalog::valid_name(&name),
+                    "invalid destination dataset name"
+                );
+                sparkles::catalog::check_new_name(&name)?;
+                query.push(("name".into(), name));
                 ("POST", "clone".into())
             }
             "graph schema" => {
@@ -125,7 +132,7 @@ impl Native {
                 ("GET", action.into())
             }
             "branch snapshot list" => ("GET", "snapshots".into()),
-            "branch snapshot history" => ("GET", "settings/history".into()),
+            "branch snapshot history" => ("GET", "settings/retention".into()),
             "branch snapshot create" => {
                 let mut request = json!({"warm":switch(&mut args,"--warm")});
                 for field in ["note", "at", "expires"] {
@@ -312,9 +319,14 @@ impl Native {
             let remote = crate::remote::Remote::open(Some(&self.server), self.insecure_http)?;
             let mut req = remote.req(reqwest::Method::from_bytes(method.as_bytes())?, &url);
             if let Some(file) = archive {
+                let payload = if file == "-" {
+                    reqwest::blocking::Body::new(std::io::stdin())
+                } else {
+                    std::fs::File::open(file)?.into()
+                };
                 req = req
-                    .header("content-type", "application/vnd.sparkles.export")
-                    .body(std::fs::File::open(file)?);
+                    .header("content-type", sparkles::cloning::ARCHIVE_MEDIA_TYPE)
+                    .body(payload);
             } else if let Some(json) = body {
                 req = req
                     .header("content-type", "application/json")

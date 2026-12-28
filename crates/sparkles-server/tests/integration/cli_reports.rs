@@ -1345,3 +1345,194 @@ fn offline_variants_ignore_remote_environment_and_errors_are_structured() {
         }
     }
 }
+
+#[cfg(feature = "backup")]
+#[test]
+fn breaking_a_repository_lock_requires_confirmation_in_both_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    for flags in [&["--break", "ID"][..], &["--break=ID"]] {
+        let args = [
+            &["--non-interactive", "backup", "repo", "locks", "repo"][..],
+            flags,
+        ]
+        .concat();
+        let out = run(dir.path(), None, &args);
+        assert!(expect(&out, 1).contains("confirmation required"), "{out:?}");
+    }
+}
+
+#[test]
+fn missing_load_inputs_leave_catalog_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        dir.path(),
+        None,
+        &["load", "--data-dir", ".", "--dataset", "books"],
+    );
+    assert!(expect(&out, 1).contains("no files given"), "{out:?}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn owl_ql_json_errors_have_no_prose_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        dir.path(),
+        None,
+        &[
+            "graph",
+            "reason",
+            "run",
+            "--profile",
+            "owl-ql",
+            "--file",
+            "missing.ofn",
+            "--format",
+            "json",
+        ],
+    );
+    let error: Value = serde_json::from_str(expect(&out, 1)).unwrap();
+    assert!(error["error"].as_str().unwrap().contains("missing.ofn"));
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn remote_archive_import_streams_file_or_stdin_to_named_destination() {
+    use super::cli_update_support::HttpProbe;
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = b"archive\x00\xff";
+    fs::write(dir.path().join("data.archive"), bytes).unwrap();
+    for file in ["data.archive", "-"] {
+        let server = HttpProbe::new(Some(("202 Accepted", r#"{"id":"job"}"#)));
+        let args = [
+            "dataset",
+            "archive",
+            "import",
+            "--server",
+            &server.url,
+            "--dataset",
+            "books",
+            "--file",
+            file,
+            "--to",
+            "copy",
+        ];
+        let out = if file == "-" {
+            super::common::run_stdin_in(dir.path(), &args, bytes)
+        } else {
+            run(dir.path(), None, &args)
+        };
+        expect(&out, 0);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(
+            request.line.trim(),
+            "POST /api/v1/datasets/books/clone?name=copy HTTP/1.1"
+        );
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|h| h == "content-type: application/vnd.sparkles.export")
+        );
+        assert_eq!(request.body, bytes);
+    }
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn remote_snapshot_history_reads_retention_settings() {
+    use super::cli_update_support::HttpProbe;
+    let dir = tempfile::tempdir().unwrap();
+    let server = HttpProbe::new(Some(("200 OK", "{}")));
+    ok(
+        dir.path(),
+        &[
+            "branch",
+            "snapshot",
+            "history",
+            "--server",
+            &server.url,
+            "--dataset",
+            "books",
+        ],
+    );
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].line.trim(),
+        "GET /api/v1/datasets/books/settings/retention HTTP/1.1"
+    );
+}
+
+#[cfg(all(feature = "auth", feature = "reasoning"))]
+#[test]
+fn remote_diagnostics_preserve_scope_and_result_status() {
+    use super::cli_update_support::HttpProbe;
+    let dir = tempfile::tempdir().unwrap();
+    for (body, code) in [
+        (r#"{"status":"none-found"}"#, 0),
+        (r#"{"status":"violations-found"}"#, 1),
+        (r#"{"status":"incomplete"}"#, 2),
+        (
+            r#"{"status":"violations-found","justificationsComplete":false}"#,
+            2,
+        ),
+    ] {
+        let server = HttpProbe::new(Some(("200 OK", body)));
+        let out = run(
+            dir.path(),
+            None,
+            &[
+                "graph",
+                "reason",
+                "diagnostics",
+                "--server",
+                &server.url,
+                "--dataset",
+                "books",
+                "--format",
+                "json",
+                "--checks",
+                "disjoint-classes,nothing-member",
+                "--limit",
+                "3",
+                "--graph",
+                "default",
+                "--graph",
+                "urn:g&x",
+                "--closure",
+                "none",
+                "--no-inferences",
+                "--justify",
+                "--max-checks",
+                "12",
+                "--timeout",
+                "0.5",
+            ],
+        );
+        expect(&out, code);
+        assert_eq!(doc(&out), serde_json::from_str::<Value>(body).unwrap());
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        let path = requests[0].line.split_whitespace().nth(1).unwrap();
+        let url = reqwest::Url::parse(&format!("http://localhost{path}")).unwrap();
+        assert_eq!(url.path(), "/api/v1/datasets/books/reasoning/diagnostics");
+        let pairs: Vec<_> = url.query_pairs().collect();
+        for (key, value) in [
+            ("checks", "disjoint-classes,nothing-member"),
+            ("limit", "3"),
+            ("graph", "default"),
+            ("graph", "urn:g&x"),
+            ("closure", "none"),
+            ("reasoning", "false"),
+            ("justify", "true"),
+            ("maxChecks", "12"),
+            ("timeout", "0.5"),
+        ] {
+            assert!(pairs.contains(&(key.into(), value.into())), "{pairs:?}");
+        }
+    }
+}

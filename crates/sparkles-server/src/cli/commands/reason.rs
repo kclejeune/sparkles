@@ -388,9 +388,11 @@ impl OwlOptions {
             iri_mode: self.iri_mode,
         };
         let cmd = if run.profile.as_deref() == Some("owl-ql") {
-            eprintln!(
-                "OWL 2 QL runs at query time with `sparkles reason query --profile owl-ql`. Checking profile conformance without materializing."
-            );
+            if run.format != "json" {
+                eprintln!(
+                    "OWL 2 QL runs at query time with `sparkles reason query --profile owl-ql`. Checking profile conformance without materializing."
+                );
+            }
             OntologyCmd::Check {
                 file,
                 at,

@@ -176,23 +176,19 @@ fn ontology_file_profiles_and_dl_query() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     std::fs::write(dir.join("data.ttl"), DATA).unwrap();
-    let ql = run(
-        dir,
-        &[
-            "graph",
-            "reason",
-            "run",
-            "--profile",
-            "ql",
-            "--file",
-            "data.ttl",
-            "--format",
-            "json",
-        ],
-        0,
-    );
-    assert!(stderr(&ql).contains("reason query --profile owl-ql"));
+    let args = [
+        "graph",
+        "reason",
+        "run",
+        "--profile",
+        "ql",
+        "--file",
+        "data.ttl",
+    ];
+    let ql = run(dir, &[&args[..], &["--format", "json"]].concat(), 0);
+    assert!(ql.stderr.is_empty(), "{}", stderr(&ql));
     assert_eq!(json(ql)["conforms"], true);
+    assert!(stderr(&run(dir, &args, 0)).contains("OWL 2 QL runs at query time"));
     for (command, profile) in [("run", "el"), ("classify", "dl")] {
         let args = [
             "graph",

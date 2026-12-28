@@ -87,6 +87,21 @@ pub struct LoadArgs {
     pub quiet: bool,
 }
 
+impl LoadArgs {
+    pub(crate) fn validate_inputs(&self) -> Result<()> {
+        ensure!(
+            !self.files.is_empty() || self.csv.mapping.is_some(),
+            "no files given"
+        );
+        crate::cli::common::single_stdin(
+            self.files
+                .iter()
+                .chain(&self.csv.mapping)
+                .chain(&self.csv.template),
+        )
+    }
+}
+
 pub fn run(
     args: LoadArgs,
     opts: StoreOptions,
@@ -94,6 +109,7 @@ pub fn run(
     vocab_codec: Option<sparkles::builder::VocabCodec>,
     no_patterns: bool,
 ) -> Result<()> {
+    args.validate_inputs()?;
     let LoadArgs {
         loc,
         create,
@@ -117,10 +133,6 @@ pub fn run(
         insecure_http,
         quiet,
     } = args;
-    crate::cli::common::single_stdin(files.iter().chain(&csv.mapping).chain(&csv.template))?;
-    if files.is_empty() && csv.mapping.is_none() {
-        bail!("no files given");
-    }
     let stdin = files.iter().position(|p| p.as_os_str() == "-");
     input.check(stdin.is_some())?;
     let syntax = match (stdin, format.as_deref()) {

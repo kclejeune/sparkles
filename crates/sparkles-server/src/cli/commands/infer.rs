@@ -436,6 +436,15 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             } else if clear {
                 ("DELETE", "")
             } else if check {
+                if !checks.is_empty() {
+                    query.push(("checks".into(), checks.join(",")));
+                }
+                query.push(("limit".into(), limit.to_string()));
+                query.extend(graphs.into_iter().map(|graph| ("graph".into(), graph)));
+                query.push(("closure".into(), closure));
+                if no_inferences {
+                    query.push(("reasoning".into(), "false".into()));
+                }
                 query.push(("justify".into(), justify.to_string()));
                 query.push(("maxChecks".into(), max_checks.to_string()));
                 ("GET", "/diagnostics")
@@ -462,7 +471,17 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 |ds| format!("/api/v1/datasets/{ds}/reasoning{suffix}?{q}"),
                 None,
             )?;
-            return crate::cli::report::line(&mut std::io::stdout().lock(), &value);
+            crate::cli::report::line(&mut std::io::stdout().lock(), &value)?;
+            if check {
+                std::process::exit(match value["status"].as_str() {
+                    _ if value["justificationsComplete"] == false => 2,
+                    Some("none-found") => 0,
+                    Some("violations-found") => 1,
+                    Some("incomplete") => 2,
+                    _ => bail!("missing or invalid diagnostics status"),
+                });
+            }
+            return Ok(());
         }
 
         if no_validate {

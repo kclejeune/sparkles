@@ -423,6 +423,39 @@ fn port_boundaries_and_conditional_targets() {
             });
             for (args, valid) in [
                 (&["serve", "--port", "0"][..], true),
+                #[cfg(feature = "shacl")]
+                (
+                    &[
+                        "graph",
+                        "validate",
+                        "shacl",
+                        "--parse-only",
+                        "--file",
+                        "shapes.ttl",
+                    ],
+                    true,
+                ),
+                #[cfg(feature = "shacl")]
+                (&["graph", "validate", "shacl", "--store", "db"], false),
+                #[cfg(feature = "shex")]
+                (
+                    &[
+                        "graph",
+                        "validate",
+                        "shex",
+                        "--parse-only",
+                        "--file",
+                        "schema.shex",
+                    ],
+                    true,
+                ),
+                #[cfg(feature = "shex")]
+                (
+                    &[
+                        "graph", "validate", "shex", "--store", "db", "--node", "<urn:x>",
+                    ],
+                    false,
+                ),
                 (&["serve", "--port", "65535"], true),
                 (&["serve", "--port", "65536"], false),
                 (&["dump", "--store", "db"], true),
@@ -468,4 +501,14 @@ fn port_boundaries_and_conditional_targets() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[cfg(all(feature = "shacl", feature = "shex"))]
+#[test]
+fn parse_only_schema_flags_are_not_unconditionally_required() {
+    let capture = tree();
+    let validators = &capture["command"]["commands"]["graph"]["commands"]["validate"]["commands"];
+    for (name, flag) in [("shacl", "--shapes"), ("shex", "--schema")] {
+        assert_eq!(validators[name]["flags"][flag]["required"], false);
+    }
 }

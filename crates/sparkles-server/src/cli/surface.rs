@@ -243,6 +243,11 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
             "Edit local compaction, describe or quota settings",
         )],
         "config set" | "config reset" => &[("store", "DIR", "Change local settings")],
+        "dataset archive import" => &[(
+            "file",
+            "FILE|-",
+            "Archive to upload to --server as --to NAME",
+        )],
         "dataset clone" => &[("store", "DIR", "Clone a local database to --to DIR")],
         "dump" => &[(
             "output-dir",
@@ -316,10 +321,23 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
             ))
         }
         "graph validate shacl" | "graph validate shex" => {
-            cmd = cmd.arg(flag(
-                "parse-only",
-                "Parse schemas without opening a dataset",
-            ))
+            let schema = if path.ends_with("shacl") {
+                "shapes"
+            } else {
+                cmd = cmd.mut_group("selection", |g| g.arg("parse-only"));
+                "schema"
+            };
+            cmd = cmd
+                .arg(
+                    flag("parse-only", "Parse schemas without opening a dataset")
+                        .requires("file")
+                        .conflicts_with(schema),
+                )
+                .mut_arg("file", |a| a.requires("parse-only"))
+                .mut_group("source", |g| g.arg("parse-only"))
+                .mut_arg(schema, |a| {
+                    a.required(false).required_unless_present("parse-only")
+                })
         }
         "auth token create" => cmd = cmd.arg(flag("offline", "Generate a static token offline")),
         "server live" => cmd = cmd.about("Check server liveness"),
