@@ -815,7 +815,8 @@ async fn the_server_caps_the_time() {
         c.reset().await;
         let began = Instant::now();
         c.run_with(ENDLESS, NONE, extra()).await.success();
-        assert_eq!(c.pull(-1).await.1.code(), "TransactionTimedOut");
+        let end = c.pull(-1).await.1;
+        assert_eq!(end.code(), "TransactionTimedOut", "{end:?}");
         assert!(began.elapsed() >= Duration::from_millis(790));
         c.reset().await;
     }

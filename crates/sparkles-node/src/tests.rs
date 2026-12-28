@@ -3,6 +3,7 @@ use super::*;
 #[cfg(test)]
 mod history_error_tests {
     use super::*;
+    use crate::result_cursor::{SavedJson, SelectCursor, close_cursor_for_wire_error};
 
     #[test]
     fn busy_timeout_and_cancellation_are_distinct() {

@@ -234,6 +234,7 @@ jobs:
           key: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       - uses: jdx/mr-boxington-action@v1.10.2
+        id: boxington
         with:
           backend: local
           version: 2.5.1
@@ -340,8 +341,16 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           done
+      # The mounted volume persists across refs and failed builds. Leave room
+      # for the separately mounted target, Cargo and the toolchain.
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
+        run: mbx gc
       - name: Collect the mbx store to its size limit
-        if: github.ref == 'refs/heads/main'
+        if: env.SPARKLES_NVME == '' && github.ref == 'refs/heads/main'
         run: mbx gc
       - uses: actions/cache/save@v4
         if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && steps.mbx-store.outputs.cache-hit != 'true'

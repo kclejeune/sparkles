@@ -762,15 +762,17 @@ fn a_forced_branch_deletion_during_a_stage_does_not_recreate_the_branch() {
 fn the_quota_leaves_other_unpublished_stages_out_of_a_rebuild_check() {
     let dir = tempfile::tempdir().unwrap();
     let store = seeded(dir.path());
-    store.quota.invalidate();
-    let used = store.quota.used();
-    store.set_quota(Some(used + (600 << 10))).unwrap();
+    // Finish the seed's background log writes and include quota.json in both walks.
+    store.flush_change_log().unwrap();
+    let limit = store.quota.fresh_used() + (600 << 10);
+    store.set_quota(Some(limit)).unwrap();
+    let used = store.quota.fresh_used();
     // another load's candidate, larger than what the quota has left
     let other = staged_load::StageDir::create(&store).unwrap();
     std::fs::write(other.path.join("spo.idx"), vec![1u8; 1 << 20]).unwrap();
-    store.quota.invalidate();
-    assert!(
-        store.quota.used() < used + (64 << 10),
+    assert_eq!(
+        store.quota.fresh_used(),
+        used,
         "an unpublished stage is not dataset data"
     );
     // this load's candidate fits on its own

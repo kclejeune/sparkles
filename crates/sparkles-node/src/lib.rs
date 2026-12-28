@@ -21,9 +21,7 @@ mod result_cursor;
 mod tests;
 mod txn;
 pub use result_cursor::NativeResult;
-pub(crate) use result_cursor::{
-    Cursor, Rows, SavedJson, SelectCursor, close_cursor_for_wire_error, pull, resume_deadline,
-};
+pub(crate) use result_cursor::{Cursor, Rows, pull, resume_deadline};
 pub use txn::NativeTransaction;
 mod streams;
 mod terms;

@@ -1141,7 +1141,8 @@ fn a_projection_file_is_read_only_for_its_own_state() {
     refused(&good[..10]);
     refused(&[good.as_slice(), &[0]].concat());
 
-    // the next projection replaces a file that cannot be used
+    // Recomputing the projection needs the index that reopen builds in the background.
+    s.wait_vector_index("emb").unwrap();
     assert!(s.save_vector_projection(&projection(&s)).unwrap());
     assert!(
         s.load_vector_projection("emb", pca, &none, &go)
