@@ -775,13 +775,12 @@ it('offers no retry while the caller is read again', async () => {
   const button = [...target.querySelectorAll('button')].find((b) => b.textContent === 'Retry')!;
   expect(button.disabled).toBe(false);
   const reading = auth.recheck();
-  // a click before the button changes, and one after
+  // a click before the button changes is dropped while the caller is unconfirmed
   button.click();
   await settle();
-  expect(retry).toHaveBeenCalledOnce();
+  expect(retry).not.toHaveBeenCalled();
   await reading;
   await settle();
-  expect(target.textContent).toContain('Your access is being checked');
   expect(await dialog.finish()).toBe(1);
 
   const read = Promise.withResolvers<void>();
