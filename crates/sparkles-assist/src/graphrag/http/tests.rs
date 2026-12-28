@@ -1103,6 +1103,54 @@ async fn a_refresh_rewrites_reports_of_another_language() {
     assert_eq!(f.mock.requests().len(), sent);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn migration_obeys_a_lock_installed_after_request_admission() {
+    use sparkles_runtime::{
+        config::{Candidate, Inline},
+        http::probe::{CURRENT, Gate, Probe, Release},
+        reload::Sources,
+    };
+    use std::sync::Arc;
+
+    let f = fixture(4);
+    enable(&f.app).await;
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    let runtime = || crate::settings::runtime(&f.st, &ds, &crate::settings::GRAPHRAG).unwrap();
+    let initial = runtime();
+    // Hold the first blocking read after the middleware pinned its generation.
+    let gate = Arc::new(Gate::default());
+    let probe = Probe {
+        blocking: Some(gate.clone()),
+        ..Default::default()
+    };
+    let app = f.app.clone();
+    let request = tokio::spawn(CURRENT.scope(probe, async move {
+        call(&app, "POST", "/$/graphrag/org/migrate", None).await
+    }));
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let _release = Release(gate.clone());
+    let sources = Arc::new(Sources {
+        root: Some(Arc::new(|| {
+            Ok(Candidate {
+                inline: Inline {
+                    settings: Some(json!({"defaults":{"locked":["graphrag.configurations"]}})),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        })),
+        ..Default::default()
+    });
+    sources.reload(f.st.clone()).await.unwrap();
+    gate.release();
+    let (status, body) = request.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "locked-by-config", "{body}");
+    assert_eq!(runtime(), initial);
+}
+
 /// A build that was admitted first refuses the migration, and one that was asked for
 /// first and admitted after it runs under the named configuration.
 #[tokio::test(flavor = "multi_thread")]

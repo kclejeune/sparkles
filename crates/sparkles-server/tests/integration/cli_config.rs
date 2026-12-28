@@ -525,39 +525,52 @@ fn source_roots_are_checked_only_during_preflight() {
 }
 
 #[test]
-fn configured_distributions_never_echo_credentials() {
+fn configured_source_urls_never_echo_credentials() {
     use serde_json::json;
     let d = tempfile::tempdir().unwrap();
     let stamp = json!({"by":"admin","at":"2025-01-01T00:00:00Z"});
-    for (url, ok) in [
-        ("https://example.org/data.ttl", true),
-        ("https://user:do-not-echo@example.org/data.ttl", false),
-        ("s3://user:do-not-echo@example/data.ttl", false),
-        ("https://example.org/data.ttl?token=do-not-echo", false),
+    for field in [
+        "/homepage",
+        "/licenseUrl",
+        "/versions/0/licenseUrl",
+        "/versions/0/distributions/0/url",
     ] {
-        let catalog = json!({"format":1,"resources":[{
-            "id":"demo","title":"Demo","kind":"source","created":stamp,"modified":stamp,
-            "versions":[{"version":"v1","added":stamp,"distributions":[{"url":url}]}]
-        }]});
-        std::fs::write(
-            d.path().join("root.json"),
-            json!({"version":1,"sources":catalog}).to_string(),
-        )
-        .unwrap();
-        for verb in [["show", "--effective"], ["check", "--no-preflight"]] {
-            let result = run(
-                d.path(),
-                &["config", verb[0], verb[1], "--config", "root.json"],
-            );
-            assert!(!out(&result).contains("do-not-echo") && !err(&result).contains("do-not-echo"));
-            assert_eq!(result.status.success(), ok, "{}", err(&result));
-            if !ok {
-                assert!(out(&result).is_empty());
-                assert!(
-                    err(&result).contains("distribution URL"),
-                    "{}",
-                    err(&result)
+        for (url, ok) in [
+            ("https://example.org/data.ttl", true),
+            ("https://user:do-not-echo@example.org/data.ttl", false),
+            ("s3://user:do-not-echo@example/data.ttl", false),
+            ("https://example.org/data.ttl?token=do-not-echo", false),
+            ("https://example.org/data.ttl#do-not-echo", false),
+        ] {
+            let mut resource = json!({
+                "id":"demo","title":"Demo","kind":"source","created":stamp,"modified":stamp,
+                "homepage":null,"licenseUrl":null,
+                "versions":[{"version":"v1","added":stamp,"licenseUrl":null,"distributions":[{"url":"https://example.org/demo.ttl"}]}]
+            });
+            *resource.pointer_mut(field).unwrap() = json!(url);
+            let catalog = json!({"format":1,"resources":[resource]});
+            std::fs::write(
+                d.path().join("root.json"),
+                json!({"version":1,"sources":catalog}).to_string(),
+            )
+            .unwrap();
+            for verb in [["show", "--effective"], ["check", "--no-preflight"]] {
+                let result = run(
+                    d.path(),
+                    &["config", verb[0], verb[1], "--config", "root.json"],
                 );
+                assert!(
+                    !out(&result).contains("do-not-echo") && !err(&result).contains("do-not-echo")
+                );
+                assert_eq!(result.status.success(), ok, "{field}: {}", err(&result));
+                if !ok {
+                    assert!(out(&result).is_empty());
+                    assert!(
+                        err(&result).contains("invalid configured"),
+                        "{}",
+                        err(&result)
+                    );
+                }
             }
         }
     }

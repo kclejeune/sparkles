@@ -374,9 +374,13 @@ pub fn apply(
         .as_ref()
         .map(|_| st.settings.write_lock("", &super::MODELS));
     let _model_guard = model_lock.as_ref().map(|lock| lock.lock());
-    let models = st.models();
+    // A migration can call apply from an older request snapshot. Revalidate
+    // against live policy and prevent reload from installing a lock between
+    // this check and the durable settings write.
+    let _declarations = st.settings.declaration_guard.read_recursive();
+    let models = st.models.load_full();
     let providers = Providers::Checked(models.as_deref());
-    let declared = st.settings.declared();
+    let declared = st.settings.live_declared();
     let rt = runtime(st, ds, kind).map_err(internal)?;
     let current = super::index::current_codec(kind, ds);
     let cur = resolve_with_index_codec(kind, &declared, &ds.name, rt, providers, current);

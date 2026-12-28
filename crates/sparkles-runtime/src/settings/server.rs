@@ -19,7 +19,6 @@ use crate::http::{ApiResult, err, errors::blocking_live};
 use crate::models::{ModelArgs, Models, ModelsConfig, PROVIDER_MEMBERS, Role, TLS_MEMBERS};
 use crate::state::AppState;
 use axum::http::{HeaderMap, StatusCode};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use sparkles::vector::embed::SecretSource;
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,20 +162,20 @@ pub fn lock_warnings(d: &Declared, cfg: &ModelsConfig) -> Vec<String> {
 
 // ---------------------------------------------------------------- the layers ------
 
-/// The declared and runtime layers of `models` and the declared secret sources
-/// (`Settings::server`).
+/// One immutable set of server layers. A request keeps this pointer together
+/// with the declarations and the model providers built from these values.
+#[derive(Clone, Default)]
+pub(crate) struct ServerValues {
+    declared: Option<Arc<Value>>,
+    sources: BTreeMap<String, SecretSource>,
+    runtime: BTreeMap<&'static str, Arc<Value>>,
+}
+
 #[derive(Default)]
 pub struct ServerLayers {
     /// File edits can change effective secret sources without changing either JSON layer.
     secret_revision: std::sync::atomic::AtomicU64,
-    /// the configuration of `--model-config` in its bare form (`None` without one)
-    declared: arc_swap::ArcSwapOption<Value>,
-    /// the sources of `--model-secret`
-    sources: Mutex<BTreeMap<String, SecretSource>>,
-    /// the runtime layer, as kept in `<dataDir>/models.json`
-    runtime: Mutex<Value>,
-    /// the runtime layers of the other server-wide kinds (`notifications`), by kind
-    others: Mutex<BTreeMap<&'static str, Value>>,
+    values: arc_swap::ArcSwap<ServerValues>,
     /// the data directory (`None`: the runtime layer lives in the process, and no
     /// secret can be stored)
     dir: Option<PathBuf>,
@@ -196,21 +195,26 @@ impl ServerLayers {
         self.dir = (!dir.as_os_str().is_empty()).then(|| dir.to_path_buf());
     }
 
-    pub(crate) fn live_declared(&self) -> Option<Arc<Value>> {
-        self.declared.load_full()
+    pub(crate) fn live_values(&self) -> Arc<ServerValues> {
+        self.values.load_full()
+    }
+
+    fn values(&self) -> Arc<ServerValues> {
+        crate::reload::request_server_values(self).unwrap_or_else(|| self.live_values())
     }
 
     /// The sources of `--model-secret`.
     pub fn secret_sources(&self) -> BTreeMap<String, SecretSource> {
-        self.sources.lock().clone()
+        self.values().sources.clone()
     }
 
-    /// The runtime layer (an empty object before one is read).
-    fn runtime(&self) -> Value {
-        match &*self.runtime.lock() {
-            Value::Null => Value::Object(Map::new()),
-            v => v.clone(),
-        }
+    /// The runtime layer of any server kind, empty before the file is read.
+    pub fn runtime_of(&self, kind: &Kind) -> Value {
+        self.values()
+            .runtime
+            .get(kind.name)
+            .map(|v| v.as_ref().clone())
+            .unwrap_or_else(|| Value::Object(Map::new()))
     }
 
     /// `<dataDir>/secrets`, where runtime values are kept.
@@ -218,10 +222,6 @@ impl ServerLayers {
         self.dir
             .as_ref()
             .map(|d| d.join(super::secrets::SECRETS_DIR))
-    }
-
-    fn runtime_path(&self) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(MODELS_FILE))
     }
 
     /// Read `--model-config` and `--model-secret`. The configuration must be valid by
@@ -241,68 +241,22 @@ impl ServerLayers {
             (None, None) => None,
             _ => anyhow::bail!("conflicting models declarations"),
         };
-        self.declared.store(declared.map(Arc::new));
-        *self.sources.lock() = sources;
+        self.values.store(Arc::new(ServerValues {
+            declared: declared.map(Arc::new),
+            sources,
+            ..Default::default()
+        }));
         Ok(())
     }
 
-    /// Read the runtime layer from its file (an empty layer without one).
+    /// Stage every runtime override before publishing any of them.
     fn load_runtime(&self) -> anyhow::Result<()> {
-        use anyhow::Context;
-        let Some(path) = self.runtime_path() else {
-            return Ok(());
-        };
-        let v = match std::fs::read(&path) {
-            Ok(b) => read_layer(&path, &b)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        if !v.is_object() {
-            anyhow::bail!("{} is not a JSON object", path.display());
-        }
-        *self.runtime.lock() = v;
-        Ok(())
-    }
-
-    /// Replace the runtime layer, in its file first. An empty layer removes the file.
-    fn store_runtime(&self, v: &Value) -> std::io::Result<()> {
-        if let Some(path) = self.runtime_path() {
-            if v.as_object().is_none_or(Map::is_empty) {
-                match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
-            } else {
-                let bytes = layer_bytes(&path, v);
-                super::secrets::write_atomic(&path, &bytes, 0o644)?;
-            }
-        }
-        *self.runtime.lock() = v.clone();
-        Ok(())
-    }
-
-    /// The runtime layer of a server-wide kind other than `models` (an empty object
-    /// before one is read).
-    pub fn runtime_of(&self, kind: &Kind) -> Value {
-        self.others
-            .lock()
-            .get(kind.name)
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Map::new()))
-    }
-
-    /// Read the runtime layers of the server-wide kinds other than `models` from their
-    /// files. A file that does not read is reported, and its kind keeps the layer it
-    /// had.
-    fn load_others(&self) -> anyhow::Result<()> {
         use anyhow::Context;
         let Some(dir) = &self.dir else {
             return Ok(());
         };
+        let mut next = (*self.live_values()).clone();
         for kind in super::SERVER_KINDS {
-            if kind.name == MODELS.name {
-                continue;
-            }
             let path = dir.join(kind.file);
             let v = match std::fs::read(&path) {
                 Ok(b) => read_layer(&path, &b)?,
@@ -312,14 +266,15 @@ impl ServerLayers {
             if !v.is_object() {
                 anyhow::bail!("{} is not a JSON object", path.display());
             }
-            self.others.lock().insert(kind.name, v);
+            next.runtime.insert(kind.name, Arc::new(v));
         }
+        self.values.store(Arc::new(next));
         Ok(())
     }
 
-    /// Replace the runtime layer of a server-wide kind other than `models`, in its file
-    /// first. An empty layer removes the file.
-    fn store_other(&self, kind: &'static Kind, v: &Value) -> std::io::Result<()> {
+    /// Called under the server publication lock. Preserve the values held by
+    /// admitted requests and publish only after the file operation succeeds.
+    fn store_runtime(&self, kind: &'static Kind, v: &Value) -> std::io::Result<()> {
         if let Some(dir) = &self.dir {
             let path = dir.join(kind.file);
             if v.as_object().is_none_or(Map::is_empty) {
@@ -332,21 +287,22 @@ impl ServerLayers {
                 super::secrets::write_atomic(&path, &bytes, 0o644)?;
             }
         }
-        self.others.lock().insert(kind.name, v.clone());
+        let mut next = (*self.live_values()).clone();
+        next.runtime.insert(kind.name, Arc::new(v.clone()));
+        self.values.store(Arc::new(next));
         Ok(())
     }
 
     /// Whether anything configures models: `--model-config` or a runtime layer.
     fn configured(&self, runtime: &Value) -> bool {
-        self.declared.load().is_some() || runtime.as_object().is_some_and(|m| !m.is_empty())
+        self.values().declared.is_some() || runtime.as_object().is_some_and(|m| !m.is_empty())
     }
 }
 
 /// The layers of `models` with the locks of `d`.
 fn resolve_models(server: &ServerLayers, d: &Declared, runtime: Value) -> Resolved {
-    let declared =
-        crate::reload::request_model_layer(server).unwrap_or_else(|| server.live_declared());
-    let layers: Vec<&Value> = declared.as_deref().into_iter().collect();
+    let values = server.values();
+    let layers: Vec<&Value> = values.declared.as_deref().into_iter().collect();
     resolve_layers(
         &MODELS,
         &layers,
@@ -378,18 +334,14 @@ fn resolve_kind(st: &AppState, kind: &'static Kind, d: &Declared, runtime: Value
     }
 }
 
-/// The runtime layer of the server-wide `kind`.
-fn runtime_kind(st: &AppState, kind: &Kind) -> Value {
-    if kind.name == MODELS.name {
-        st.settings.server.runtime()
-    } else {
-        st.settings.server.runtime_of(kind)
-    }
-}
-
 /// The server-wide `kind` as it stands, for `GET /$/server/settings/{kind}`.
 pub fn resolved_kind(st: &AppState, kind: &'static Kind) -> Resolved {
-    resolve_kind(st, kind, &st.settings.declared(), runtime_kind(st, kind))
+    resolve_kind(
+        st,
+        kind,
+        &st.settings.declared(),
+        st.settings.server.runtime_of(kind),
+    )
 }
 
 /// The secret sources in force: the declared ones, with each runtime value that `d`
@@ -441,7 +393,7 @@ fn candidate(
 
 /// Serve the effective model configuration with the locks of `d`.
 pub fn apply_with(st: &AppState, d: &Declared) -> Result<(), String> {
-    build(st, d, st.settings.server.runtime())
+    build(st, d, st.settings.server.runtime_of(&MODELS))
 }
 
 /// Serve the effective model configuration.
@@ -514,7 +466,6 @@ pub fn preview_with(
     }
     if !no_preflight {
         layers.load_runtime()?;
-        layers.load_others()?;
     }
     let resolve = |runtime| -> anyhow::Result<Option<Models>> {
         if !layers.configured(&runtime) {
@@ -530,7 +481,8 @@ pub fn preview_with(
         )))
     };
     // Startup falls back to declared providers for a stale runtime override.
-    let models = resolve(layers.runtime()).or_else(|_| resolve(Value::Object(Map::new())))?;
+    let models =
+        resolve(layers.runtime_of(&MODELS)).or_else(|_| resolve(Value::Object(Map::new())))?;
     d.validate(if no_preflight && args.model_config.is_some() {
         Providers::Unchecked
     } else {
@@ -573,7 +525,6 @@ pub fn start_with(
     }
     s.server.load_declared(args, inline)?;
     s.server.load_runtime()?;
-    s.server.load_others()?;
     s.set_models_file(args.model_config.clone());
     st.resources.set_declared(inline.sources.clone());
     st.settings = s;
@@ -602,14 +553,12 @@ pub(crate) fn unchanged_since_now(st: &AppState) -> impl FnOnce() -> bool + '_ {
             .load(std::sync::atomic::Ordering::Acquire)
     };
     let before = secret_revision();
-    let declared = s.declared();
-    let runtime = s.server.runtime();
-    let others = s.server.others.lock().clone();
+    let declared = s.live_declared();
+    let values = s.server.live_values();
     move || {
         before == secret_revision()
-            && Arc::ptr_eq(&declared, &s.declared())
-            && runtime == s.server.runtime()
-            && others == *s.server.others.lock()
+            && Arc::ptr_eq(&declared, &s.live_declared())
+            && Arc::ptr_eq(&values, &s.server.live_values())
     }
 }
 
@@ -633,9 +582,6 @@ pub(crate) fn prepare<'a>(
         .map_err(|e| rejected("invalid declared models", e))?;
     layers
         .load_runtime()
-        .map_err(|e| rejected("invalid runtime models", e))?;
-    layers
-        .load_others()
         .map_err(|e| rejected("invalid runtime settings", e))?;
     // Only failures of the declared settings belong in the file report. Record
     // them after redaction and leave readAt unchanged until publication.
@@ -662,7 +608,7 @@ pub(crate) fn prepare<'a>(
     } else {
         settings.declared()
     };
-    let models = candidate(st, &layers, &d, layers.runtime())
+    let models = candidate(st, &layers, &d, layers.runtime_of(&MODELS))
         .map_err(|_| anyhow::anyhow!("model provider validation failed"))?;
     d.validate(Providers::Checked(models.as_deref()))
         .map_err(|_| anyhow::anyhow!("settings provider validation failed"))
@@ -673,10 +619,7 @@ pub(crate) fn prepare<'a>(
             .map_err(|e| rejected("model manifest verification failed", e))?;
     }
     Ok(move |declarations: Option<&super::DeclarationUpdate<'_>>| {
-        settings.server.declared.store(layers.declared.into_inner());
-        *settings.server.sources.lock() = layers.sources.into_inner();
-        *settings.server.runtime.lock() = layers.runtime.into_inner();
-        *settings.server.others.lock() = layers.others.into_inner();
+        settings.server.values.store(layers.values.into_inner());
         st.set_models(models);
         if let Some(guard) = declarations {
             settings.publish_declared(d, guard);
@@ -743,10 +686,11 @@ pub async fn write(
         Op::Delete(_) => "delete",
     };
     blocking_live(move || {
-        let lock = st.settings.write_lock("", kind);
+        // All server kinds share one snapshot with reload and model edits.
+        let lock = st.settings.write_lock("", &MODELS);
         let _g = lock.lock();
-        let d = st.settings.declared();
-        let cur = resolve_kind(&st, kind, &d, runtime_kind(&st, kind));
+        let d = st.settings.live_declared();
+        let cur = resolve_kind(&st, kind, &d, st.settings.server.runtime_of(kind));
         let new = plan(&cur, op, if_match.as_deref(), "the server")?;
         let r = resolve_kind(&st, kind, &d, new);
         if let Err(e) = &r.status {
@@ -755,11 +699,7 @@ pub async fn write(
         if r.runtime == cur.runtime {
             return Ok(r);
         }
-        let stored = if kind.name == MODELS.name {
-            st.settings.server.store_runtime(&r.runtime)
-        } else {
-            st.settings.server.store_other(kind, &r.runtime)
-        };
+        let stored = st.settings.server.store_runtime(kind, &r.runtime);
         stored.map_err(|e| {
             err(
                 StatusCode::INTERNAL_SERVER_ERROR,

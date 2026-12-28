@@ -960,6 +960,22 @@ impl Resources {
     /// Apply the catalog's format gates and invariants to a declaration.
     pub fn configured(mut raw: serde_json::Value) -> anyhow::Result<Arc<CatalogFile>> {
         use anyhow::ensure;
+        // Check the raw values before decoding. Neither parser errors nor
+        // effective configuration output may echo URL credentials.
+        fn url(value: &serde_json::Value, field: &str) -> anyhow::Result<()> {
+            let raw = value.as_str().unwrap_or_default();
+            ensure!(
+                load::Location::parse(raw).is_ok() && !raw.contains('?'),
+                "invalid configured {field} URL"
+            );
+            Ok(())
+        }
+        fn metadata_url(record: &serde_json::Value, field: &str) -> anyhow::Result<()> {
+            if !record[field].is_null() {
+                url(&record[field], field)?;
+            }
+            Ok(())
+        }
         let known = |v: &serde_json::Value, fields: &[&str], extra: &[&str]| {
             v.as_object().is_some_and(|m| {
                 m.keys()
@@ -994,19 +1010,16 @@ impl Resources {
                 ),
                 "unknown resource field"
             );
+            metadata_url(record, "homepage")?;
+            metadata_url(record, "licenseUrl")?;
             for version in record["versions"].as_array().into_iter().flatten() {
                 ensure!(
                     known(version, http::VERSION_MEMBERS, &["added", "retired"]),
                     "unknown resource version field"
                 );
-                // Validate before decoding the catalog. Parser errors and
-                // effective output must never echo credentials from a URL.
+                metadata_url(version, "licenseUrl")?;
                 for distribution in version["distributions"].as_array().into_iter().flatten() {
-                    let url = distribution["url"].as_str().unwrap_or_default();
-                    ensure!(
-                        load::Location::parse(url).is_ok() && !url.contains('?'),
-                        "invalid configured distribution URL"
-                    );
+                    url(&distribution["url"], "distribution")?;
                 }
             }
         }

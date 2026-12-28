@@ -29,7 +29,7 @@ struct Policies {
     models: Option<Arc<models::Models>>,
     limits: Option<Arc<ratelimit::Inner>>,
     declarations: Arc<settings::Declared>,
-    model_layer: Option<Arc<serde_json::Value>>,
+    server: Arc<settings::server::ServerValues>,
     catalog: Option<Arc<resources::CatalogFile>>,
 }
 
@@ -37,7 +37,7 @@ impl Policies {
     fn read(st: &AppState) -> Self {
         Self {
             declarations: st.settings.live_declared(),
-            model_layer: st.settings.server.live_declared(),
+            server: st.settings.server.live_values(),
             catalog: st.resources.live_catalog(),
             models: st.models.load_full(),
             limits: st.rate_limit.as_ref().map(|rl| rl.inner.load_full()),
@@ -103,13 +103,13 @@ pub(crate) fn request_declarations(
         .flatten()
 }
 
-pub(crate) fn request_model_layer(
+pub(crate) fn request_server_values(
     server: &settings::server::ServerLayers,
-) -> Option<Option<Arc<serde_json::Value>>> {
+) -> Option<Arc<settings::server::ServerValues>> {
     REQUEST
         .try_with(|s| {
             let owner = s.owner.upgrade()?;
-            std::ptr::eq(&owner.settings.server, server).then(|| s.policies.model_layer.clone())
+            std::ptr::eq(&owner.settings.server, server).then(|| s.policies.server.clone())
         })
         .ok()
         .flatten()
@@ -752,7 +752,21 @@ mod tests {
                 ..Default::default()
             }
         }
+        fn overrides(dir: &std::path::Path, name: &str) {
+            fs::write(
+                dir.join("models.json"),
+                json!({"providers":{"p":{"allowedModels":[name]}}}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("connections.json"),
+                json!({"connections":{"db":{"kind":"sqlite","path":format!("/{name}.db")}}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
         let root = tempfile::tempdir().unwrap();
+        overrides(root.path(), "before");
         let mut st =
             AppState::new(root.path(), Default::default(), Duration::from_secs(1)).unwrap();
         st.rate_limit = Some(Arc::new(
@@ -772,6 +786,16 @@ mod tests {
             ..Default::default()
         });
         let check = |name: &str| {
+            let models = settings::server::resolved_kind(&st, &settings::MODELS);
+            assert_eq!(
+                models.effective["providers"]["p"]["allowedModels"],
+                json!([name])
+            );
+            let connections = settings::server::resolved_kind(&st, &settings::CONNECTIONS);
+            assert_eq!(
+                connections.effective["connections"]["db"]["path"],
+                format!("/{name}.db")
+            );
             assert_eq!(st.models().unwrap().pairs(Role::Draft)[0].model, name);
             assert_eq!(st.settings.status_json(&st)["declared"], json!([name]));
             assert_eq!(st.resources.read().unwrap().resources[0].id, name);
@@ -792,6 +816,10 @@ mod tests {
                 crate::http::blocking(move || {
                     let models = settings::server::resolved_kind(&worker, &settings::MODELS);
                     assert_eq!(models.effective["roles"]["draft"][0]["model"], "before");
+                    assert_eq!(
+                        models.runtime["providers"]["p"]["allowedModels"],
+                        json!(["before"])
+                    );
                     assert_eq!(
                         worker.models().unwrap().pairs(Role::Draft)[0].model,
                         "before"
@@ -824,6 +852,7 @@ mod tests {
             );
         });
         let publisher = async {
+            overrides(root.path(), "after");
             assert_eq!(sources.reload(st.clone()).await.unwrap(), 1);
             REQUEST
                 .scope(snapshot(&st), async {

@@ -758,10 +758,11 @@ accounts and containers, or HTTP endpoints. Optional `auth.secret` names a
 secret. Declaring metadata does not install a transfer client. Source loads
 still use the existing HTTP, file and S3 access rules. The sources section
 uses the versioned `resources.json` catalog. A declared catalog serves reads
-and refuses edits while leaving the runtime file intact. Configured distribution
-URLs must use HTTP, HTTPS, file or S3 and omit credentials, query strings and
-fragments. The optional `sources.registries` map names OBO Foundry endpoints
-for metadata previews. Declaring a registry does not fetch it or import entries.
+and refuses edits while leaving the runtime file intact. Configured homepages,
+license URLs and distribution URLs must use HTTP, HTTPS, file or S3 and omit
+credentials, query strings and fragments. The optional `sources.registries` map
+names OBO Foundry endpoints for metadata previews. Declaring a registry does
+not fetch it or import entries.
 
 The plan prints server values, their `provenance`, domain `owners` and the
 computed memory budgets. Sources identify the default, file, environment

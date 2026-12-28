@@ -327,7 +327,7 @@ pub async fn fuseki_write(
     author: String,
 ) -> crate::http::ApiResult<bool> {
     use super::http::{Write, write};
-    let declared = st.settings.declared();
+    let declared = st.settings.live_declared();
     let main = ds.main();
     let target = main.clone().unwrap_or_else(|| ds.clone());
     let body = match &w {
