@@ -102,7 +102,7 @@ const summaries = new Map([
   ["Evaluate guards and quota on candidate", "A dry-run preview evaluates write guards and quotas on the candidate state and rolls back, while normal writes sync to the WAL before advancing the head."],
   ["participant Comp as Compactor", "Compaction pins a snapshot and catch-up log while readers continue unblocked, builds a replacement generation, catches up new writes, and switches generations atomically."],
   ["1. RDF 1.2 Graphs and Provenance", "Four Semantic Web layers connect RDF 1.2 graphs and RDFS or OWL vocabularies through deterministic reasoning into SPARQL queries and SHACL or ShEx shape validation."],
-  ["Transaction time (store commits)", "Transaction time advances monotonically with store commits, while valid time records real-world intervals that can be corrected retroactively."],
+  ["TBox: Schema & Policy Axioms", "Two-layer operations graph pairing ABox service and database instances with TBox class hierarchies, an existential approval rule, and a disjointness constraint."],
   ["(?service, ops:dependsOn, ?dep)", "Evaluating a basic graph pattern finds every homomorphism mapping query variables to matching triples in the graph."],
   ["Subject (Node)", "An RDF triple connects a subject node through a directed predicate IRI to an object node or literal value."],
   ["[eq-rep-o]<br/>refund-worker<br/>dependsOn billing-api", "A five-rule proof tree combines asserted dependencies, an owl:sameAs alias, transitivity, an existential restriction, and subclass axioms to derive that refund-worker requires human approval."],

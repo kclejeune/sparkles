@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 420" width="680" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">Interpretations, models, entailment, monotonicity, and inconsistency</title>
+  <desc id="desc">Two-panel logic diagram for K = {PiiStore subclass of SensitiveStore, ledger-db type PiiStore}. The left panel shows three concrete interpretations: I1 and I2 satisfy K and both make ledger-db a SensitiveStore, while I3 violates the subclass axiom because SensitiveStore is empty. The right panel shows concentric sets in interpretation space: All Interpretations contains Models(K), which shrinks monotonically to Models(K') when axioms are added (preserving K entails alpha), down to the empty model set for an inconsistent ontology where everything follows vacuously.</desc>
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-fg: #181818;
+      --sp-muted-fg: #595959;
+      --sp-border: #e2e2e2;
+      --sp-border-strong: #c4c4c4;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-ok: #146c43;
+      --sp-ok-wash: #edf7f1;
+      --sp-info: #1d4ed8;
+      --sp-info-wash: #eff6ff;
+      --sp-danger: #c10007;
+      --sp-danger-wash: #fdf2f2;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #161616;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a8a8a8;
+        --sp-border: #2b2b2b;
+        --sp-border-strong: #474747;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #292112;
+        --sp-ok: #4ade80;
+        --sp-ok-wash: #0f291c;
+        --sp-info: #60a5fa;
+        --sp-info-wash: #11223a;
+        --sp-danger: #ff6467;
+        --sp-danger-wash: #2d1416;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <!-- Outer frame -->
+  <rect x="6" y="6" width="668" height="408" rx="14" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- Header -->
+  <text x="22" y="34" fill="var(--sp-fg)" font-size="14.5" font-weight="700">Models, Entailment (⊨), and Monotonicity</text>
+  <text x="658" y="34" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">K = { Pii ⊑ Sens, db : Pii }</text>
+
+  <!-- ================= LEFT PANEL: Concrete interpretations ================= -->
+  <rect x="20" y="52" width="314" height="318" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="34" y="76" fill="var(--sp-fg)" font-size="13.5" font-weight="700">1. Concrete interpretations of K</text>
+
+  <!-- I1 -->
+  <rect x="34" y="90" width="286" height="72" rx="8" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.5" />
+  <text x="46" y="111" fill="var(--sp-fg)" font-size="13.5" font-weight="700" class="mono">I₁</text>
+  <text x="308" y="111" text-anchor="end" fill="var(--sp-ok)" font-size="12" font-weight="700">✓ Model (I₁ ⊨ K)</text>
+  <text x="46" y="132" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁} · Pii = {d₁} ⊆ Sens = {d₁}</text>
+  <text x="46" y="151" fill="var(--sp-muted-fg)" font-size="12">ledger-db ↦ d₁ ∈ Sens (satisfies α)</text>
+
+  <!-- I2 -->
+  <rect x="34" y="172" width="286" height="72" rx="8" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.5" />
+  <text x="46" y="193" fill="var(--sp-fg)" font-size="13.5" font-weight="700" class="mono">I₂</text>
+  <text x="308" y="193" text-anchor="end" fill="var(--sp-ok)" font-size="12" font-weight="700">✓ Model (I₂ ⊨ K)</text>
+  <text x="46" y="214" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁,d₂} · Pii={d₁} ⊆ Sens={d₁,d₂}</text>
+  <text x="46" y="233" fill="var(--sp-muted-fg)" font-size="12">ledger-db ↦ d₁ ∈ Sens (satisfies α)</text>
+
+  <!-- I3 -->
+  <rect x="34" y="254" width="286" height="72" rx="8" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="5 3" />
+  <text x="46" y="275" fill="var(--sp-fg)" font-size="13.5" font-weight="700" class="mono">I₃</text>
+  <text x="308" y="275" text-anchor="end" fill="var(--sp-danger)" font-size="12" font-weight="700">✗ Not a model (I₃ ⊭ K)</text>
+  <text x="46" y="296" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁} · Pii = {d₁} ⊈ Sens = ∅</text>
+  <text x="46" y="315" fill="var(--sp-muted-fg)" font-size="12">Violates Pii ⊑ Sens — excluded</text>
+
+  <text x="177" y="352" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="700">Holds in every model ⇒ K ⊨ ledger-db : Sens</text>
+
+  <!-- ================= RIGHT PANEL: Interpretation space ================= -->
+  <rect x="346" y="52" width="314" height="318" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="360" y="76" fill="var(--sp-fg)" font-size="13.5" font-weight="700">2. Interpretation space &amp; monotonicity</text>
+
+  <!-- All interpretations -->
+  <rect x="360" y="90" width="286" height="236" rx="14" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
+  <text x="374" y="111" fill="var(--sp-muted-fg)" font-size="12" font-weight="600">All Interpretations (I)</text>
+  <circle cx="592" cy="107" r="4" fill="var(--sp-danger)" />
+  <text x="602" y="111" fill="var(--sp-danger)" font-size="12" font-weight="700" class="mono">I₃ ✗</text>
+
+  <!-- Models(K) -->
+  <rect x="374" y="122" width="258" height="192" rx="20" fill="var(--sp-info-wash)" stroke="var(--sp-info)" stroke-width="1.6" />
+  <text x="388" y="144" fill="var(--sp-info)" font-size="12.5" font-weight="700">Models(K)</text>
+  <text x="536" y="144" fill="var(--sp-ok)" font-size="12" font-weight="700" class="mono">I₁ ✓  I₂ ✓</text>
+  <text x="388" y="162" fill="var(--sp-muted-fg)" font-size="12">Every point satisfies K ⊨ α</text>
+
+  <!-- Models(K') where K' supseteq K -->
+  <rect x="390" y="174" width="226" height="128" rx="18" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.6" />
+  <text x="404" y="196" fill="var(--sp-brand)" font-size="12.5" font-weight="700">Models(K′)  (K′ ⊇ K)</text>
+  <text x="404" y="214" fill="var(--sp-fg)" font-size="12">More axioms shrink model set;</text>
+  <text x="404" y="231" fill="var(--sp-muted-fg)" font-size="12">prior K′ ⊨ α stays true.</text>
+
+  <!-- Empty set: Inconsistency / explosion -->
+  <rect x="399" y="244" width="208" height="46" rx="14" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="5 3" />
+  <text x="503" y="264" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="700">∅ Inconsistent (0 models)</text>
+  <text x="503" y="281" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">K ⊨ anything (explosion)</text>
+
+  <text x="503" y="352" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">OWA: unasserted facts split Models(K)</text>
+
+  <!-- Footer -->
+  <text x="340" y="396" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Adding axioms never creates a counter-model; reaching zero models triggers logical explosion.</text>
+</svg>

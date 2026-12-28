@@ -28,6 +28,8 @@ An interpretation *I* **satisfies** an axiom α (written *I* ⊨ α) when its se
 
 Consider a minimal knowledge base *K* containing two statements: `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` and `ops:ledger-db a ops:PiiStore`. One model *I*₁ maps the ledger database to *d*₁ with *PiiStore*ᴵ¹ = {*d*₁} and *SensitiveStore*ᴵ¹ = {*d*₁}. A second model *I*₂ keeps those assignments while extending the domain with an extra element *d*₂ in *SensitiveStore*ᴵ² = {*d*₁, *d*₂}. An interpretation *I*₃ with *ledger-db*ᴵ³ = *d*₁, *PiiStore*ᴵ³ = {*d*₁}, and *SensitiveStore*ᴵ³ = ∅ violates the subclass inclusion and is not a model of *K*.
 
+![Two-panel diagram showing interpretations I1, I2, and I3 of K beside concentric interpretation sets illustrating entailment, monotonic model shrinking, and zero-model inconsistency](../images/learn-model-entailment.svg)
+
 ### Entailment vs. derivation
 
 Model theory separates mathematical truth from mechanical computation:
@@ -87,6 +89,8 @@ Four algorithmic thresholds govern the Semantic Web stack:
   3. **Qualified cardinality (≥ *n P*.*C*, ≤ *n P*.*C*) and nominals (`owl:oneOf`) add combinatorial counting:** enforcing exact counts of distinct individuals under No-UNA forces guessing which targets merge via `owl:sameAs` and which stay separate via `owl:differentFrom`.
 
 Because `N2ExpTime` is intractable on arbitrary inputs, W3C standardized **three tractable OWL 2 profiles** (EL, QL, and RL) beside RDFS and full OWL 2 DL. Each profile deletes the exact constructs that trigger intractability for its target workload.
+
+![Expressivity lattice showing RDFS branching into OWL 2 QL, RL, and EL before converging into OWL 2 DL below the decidability ceiling of OWL 2 Full](../images/learn-owl-complexity-lattice.svg)
 
 ## Tractable profiles and OWL 2 DL
 

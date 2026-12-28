@@ -164,6 +164,8 @@ Description Logic builds anonymous class expressions by restricting what an indi
 - **Existential restriction (∃*P*.*C*, `owl:someValuesFrom`):** denotes the set of all individuals having **at least one** *P* edge pointing to an instance of *C*. Declaring `∃ops:dependsOn.ops:SensitiveStore` as a subclass of `ops:RequiresHumanApproval` captures every component with at least one sensitive dependency.
 - **Universal restriction (∀*P*.*C*, `owl:allValuesFrom`):** denotes the set of all individuals whose *P* edges, **if any exist at all**, point **only** to instances of *C*.
 
+![Comparison grid of existential and universal OWL restrictions under the Open-World Assumption across three service graphs, showing why unasserted edges leave universal restrictions unknown without a range or closure axiom](../images/learn-owa-quantifiers.svg)
+
 Two sharp logical consequences distinguish ∀*P*.*C* from ∃*P*.*C* under the Open-World Assumption:
 
 1. **Vacuous truth versus missing triples:** within a specific mathematical interpretation where an individual has *zero* `ops:dependsOn` successors, that individual satisfies ∀*dependsOn*.*ApprovedService* vacuously (no counterexample successor exists) and fails ∃*dependsOn*.*ApprovedService* (no witness successor exists). However, merely having zero *asserted* triples in an OWL graph entails neither universal satisfaction nor existential failure under OWA, because the ontology still admits models with additional unasserted dependencies. An OWL reasoner entails `∀ops:dependsOn.ops:ApprovedService` when axioms guarantee every possible target belongs to `ops:ApprovedService`, for example via a range axiom (`ops:dependsOn rdfs:range ops:ApprovedService`), or via a closure axiom or max-0 cardinality on a simple (non-transitive) property.
@@ -216,6 +218,25 @@ ops:RequiresHumanApproval a owl:Class .
 # Mutual exclusion for contradiction detection
 ops:AutoDeployEligible a owl:Class ;
     owl:disjointWith ops:RequiresHumanApproval .
+```
+
+```mermaid
+flowchart TD
+    subgraph abox["ABox: Operations Instances"]
+        direction TB
+        rw["ops:refund-worker"] -->|"ops:dependsOn"| pg["ops:payments-gateway"]
+        pg <-->|"owl:sameAs"| ba["ops:billing-api"]
+        ba -->|"ops:dependsOn"| ldb["ops:ledger-db"]
+    end
+    subgraph tbox["TBox: Schema & Policy Axioms"]
+        direction TB
+        piiC["ops:PiiStore"] -->|"rdfs:subClassOf"| sensC["ops:SensitiveStore"]
+        sensC -->|"rdfs:subClassOf"| dsC["ops:DataStore"]
+        restr["∃dependsOn.<br/>SensitiveStore"] -->|"rdfs:subClassOf"| rha["RequiresHuman<br/>Approval"]
+        rha -. "owl:disjointWith" .-> ade["AutoDeploy<br/>Eligible"]
+    end
+    ldb -->|"rdf:type"| piiC
+    sensC -->|"fills"| restr
 ```
 
 Writing the approval rule as a one-way subclass inclusion (`∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval`) instead of `owl:equivalentClass` keeps the TBox inside the tractable OWL 2 RL profile, which allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside equivalence axioms. Nothing in those triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they logically entail every indirect exposure and flag any conflicting auto-deploy tag. Combining the TBox above with the ABox catalog from Chapter 1 completes the formal model that Chapter 5 feeds into a reasoner.

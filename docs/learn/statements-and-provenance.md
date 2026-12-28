@@ -153,15 +153,7 @@ Consider an ownership transfer that took effect on Monday morning (`2026-09-07T0
 - **Audit question (transaction time):** "Who did the deployment gate believe owned `ops:billing-api` on Monday at noon?" Answer: `ops:team-core`, because the Tuesday commit had not happened yet.
 - **Domain question (valid time):** "Given everything known today, who owned `ops:billing-api` on Monday at noon?" Answer: `ops:team-payments`, because the backdated valid-time interval starts on Monday.
 
-```mermaid
-flowchart LR
-    subgraph tx["Transaction time (store commits)"]
-        c1["Commit 1 (Mon): team-core"] --> c2["Commit 2 (Tue): correction recorded"]
-    end
-    subgraph vt["Valid time (real-world intervals)"]
-        v1["[2026-01-01, 2026-09-07): team-core"] --> v2["[2026-09-07, unbounded): team-payments"]
-    end
-```
+![Two-dimensional bitemporal plane plotting valid time against transaction time, showing Monday noon queries returning team-core at Commit 1 and team-payments after Commit 2 backdates the change](../images/learn-bitemporal-plane.svg)
 
 Modeling valid time in RDF attaches explicit start and end timestamps to claim reifiers using **half-open intervals** `[validFrom, validUntil)` with explicit UTC offsets. Half-open intervals prevent boundary ambiguity when consecutive states meet at the exact transition instant (`2026-09-07T00:00:00Z` belongs solely to the new interval). For domains requiring structured temporal entities and Allen interval relations such as overlap or containment, the W3C [Time Ontology in OWL (OWL-Time)](https://www.w3.org/TR/owl-time/) provides standard classes and properties for instants, intervals, and durations.
 

@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 440" width="680" height="440" role="img" aria-labelledby="title desc">
+  <title id="title">Existential versus universal OWL restrictions under the Open-World Assumption</title>
+  <desc id="desc">Three-column comparison grid evaluating existential (someValuesFrom) and universal (allValuesFrom) restrictions along ops:dependsOn to ops:ApprovedService across three service graphs. Service A has two Approved edges plus an unasserted OWA possibility (existential entailed, universal unknown). Service B has one Approved edge and one disjoint Legacy edge (existential entailed, universal falsified). Service C has zero asserted edges plus an unasserted OWA possibility (both unknown). A bottom banner explains that adding rdfs:range ops:ApprovedService flips universal restriction to entailed for services A and C.</desc>
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-fg: #181818;
+      --sp-muted-fg: #595959;
+      --sp-border: #e2e2e2;
+      --sp-border-strong: #c4c4c4;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-ok: #146c43;
+      --sp-ok-wash: #edf7f1;
+      --sp-danger: #c10007;
+      --sp-danger-wash: #fdf2f2;
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #161616;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a8a8a8;
+        --sp-border: #2b2b2b;
+        --sp-border-strong: #474747;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #292112;
+        --sp-ok: #4ade80;
+        --sp-ok-wash: #0f291c;
+        --sp-danger: #ff6467;
+        --sp-danger-wash: #2d1416;
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+
+  <!-- Outer frame -->
+  <rect x="6" y="6" width="668" height="428" rx="14" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- Header -->
+  <text x="22" y="34" fill="var(--sp-fg)" font-size="14.5" font-weight="700">Existential (∃) vs. Universal (∀) under OWA</text>
+  <text x="658" y="34" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">P = dependsOn · C = Approved</text>
+
+  <!-- Top Row: Asserted Service Graphs -->
+  <rect x="20" y="50" width="170" height="132" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <text x="32" y="76" fill="var(--sp-fg)" font-size="13.5" font-weight="700">Asserted graph</text>
+  <text x="32" y="98" fill="var(--sp-muted-fg)" font-size="12">Solid edges are</text>
+  <text x="32" y="116" fill="var(--sp-muted-fg)" font-size="12">asserted triples.</text>
+  <text x="32" y="142" fill="var(--sp-muted-fg)" font-size="12">Dashed edges show</text>
+  <text x="32" y="160" fill="var(--sp-muted-fg)" font-size="12">unseen OWA links.</text>
+
+  <!-- Column 1: svc-A -->
+  <rect x="198" y="50" width="150" height="132" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <rect x="241" y="60" width="64" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
+  <text x="273" y="76" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">svc-A</text>
+  <line x1="258" y1="84" x2="236" y2="108" stroke="var(--sp-ok)" stroke-width="1.6" />
+  <line x1="288" y1="84" x2="310" y2="108" stroke="var(--sp-ok)" stroke-width="1.6" />
+  <line x1="273" y1="84" x2="273" y2="146" stroke="var(--sp-brand)" stroke-width="1.5" stroke-dasharray="4 3" />
+  <rect x="206" y="108" width="62" height="22" rx="5" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.2" />
+  <text x="237" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="600">Approved</text>
+  <rect x="278" y="108" width="62" height="22" rx="5" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.2" />
+  <text x="309" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="600">Approved</text>
+  <rect x="228" y="148" width="90" height="24" rx="5" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.2" stroke-dasharray="4 3" />
+  <text x="273" y="164" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600">? unseen</text>
+
+  <!-- Column 2: svc-B -->
+  <rect x="356" y="50" width="150" height="132" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <rect x="399" y="60" width="64" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
+  <text x="431" y="76" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">svc-B</text>
+  <line x1="416" y1="84" x2="394" y2="108" stroke="var(--sp-ok)" stroke-width="1.6" />
+  <line x1="446" y1="84" x2="468" y2="108" stroke="var(--sp-danger)" stroke-width="1.6" />
+  <rect x="364" y="108" width="62" height="22" rx="5" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.2" />
+  <text x="395" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="600">Approved</text>
+  <rect x="438" y="108" width="60" height="22" rx="5" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.2" />
+  <text x="468" y="123" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="600">Legacy</text>
+  <text x="431" y="162" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="600" class="mono">Legacy ⊥ Approved</text>
+
+  <!-- Column 3: svc-C -->
+  <rect x="514" y="50" width="150" height="132" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
+  <rect x="557" y="60" width="64" height="24" rx="6" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.3" />
+  <text x="589" y="76" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">svc-C</text>
+  <text x="589" y="110" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">0 asserted edges</text>
+  <line x1="589" y1="118" x2="589" y2="146" stroke="var(--sp-brand)" stroke-width="1.5" stroke-dasharray="4 3" />
+  <rect x="544" y="148" width="90" height="24" rx="5" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.2" stroke-dasharray="4 3" />
+  <text x="589" y="164" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600">? unseen</text>
+
+  <!-- Row 1: Existential restriction -->
+  <rect x="20" y="192" width="170" height="82" rx="10" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.2" />
+  <text x="32" y="216" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">∃dependsOn.C</text>
+  <text x="32" y="236" fill="var(--sp-muted-fg)" font-size="12" class="mono">owl:someValuesFrom</text>
+  <text x="32" y="258" fill="var(--sp-muted-fg)" font-size="12">At least one edge in C</text>
+
+  <rect x="198" y="192" width="150" height="82" rx="10" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.5" />
+  <text x="273" y="227" text-anchor="middle" fill="var(--sp-ok)" font-size="14.5" font-weight="700">✓ Entailed</text>
+  <text x="273" y="250" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Witness exists</text>
+
+  <rect x="356" y="192" width="150" height="82" rx="10" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.5" />
+  <text x="431" y="227" text-anchor="middle" fill="var(--sp-ok)" font-size="14.5" font-weight="700">✓ Entailed</text>
+  <text x="431" y="250" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Approved witness</text>
+
+  <rect x="514" y="192" width="150" height="82" rx="10" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.4" stroke-dasharray="5 3" />
+  <text x="589" y="227" text-anchor="middle" fill="var(--sp-brand)" font-size="14.5" font-weight="700">? Unknown</text>
+  <text x="589" y="250" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">No witness asserted</text>
+
+  <!-- Row 2: Universal restriction -->
+  <rect x="20" y="284" width="170" height="82" rx="10" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1.2" />
+  <text x="32" y="308" fill="var(--sp-fg)" font-size="12.5" font-weight="700" class="mono">∀dependsOn.C</text>
+  <text x="32" y="328" fill="var(--sp-muted-fg)" font-size="12" class="mono">owl:allValuesFrom</text>
+  <text x="32" y="350" fill="var(--sp-muted-fg)" font-size="12">Every edge, if any, in C</text>
+
+  <rect x="198" y="284" width="150" height="82" rx="10" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.4" stroke-dasharray="5 3" />
+  <text x="273" y="319" text-anchor="middle" fill="var(--sp-brand)" font-size="14.5" font-weight="700">? Unknown</text>
+  <text x="273" y="342" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Unseen edge may fail</text>
+
+  <rect x="356" y="284" width="150" height="82" rx="10" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" />
+  <text x="431" y="319" text-anchor="middle" fill="var(--sp-danger)" font-size="14.5" font-weight="700">✗ Falsified</text>
+  <text x="431" y="342" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">Legacy violates ∀</text>
+
+  <rect x="514" y="284" width="150" height="82" rx="10" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.4" stroke-dasharray="5 3" />
+  <text x="589" y="319" text-anchor="middle" fill="var(--sp-brand)" font-size="14.5" font-weight="700">? Unknown</text>
+  <text x="589" y="342" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12">0 triples ≠ 0 edges</text>
+
+  <!-- Bottom axiom-flip callout -->
+  <rect x="20" y="378" width="644" height="44" rx="10" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.3" />
+  <text x="34" y="397" fill="var(--sp-fg)" font-size="12.5" font-weight="700">Axiom flip:</text>
+  <text x="108" y="397" fill="var(--sp-fg)" font-size="12">adding rdfs:range ops:ApprovedService (or a simple-property closure axiom)</text>
+  <text x="34" y="414" fill="var(--sp-muted-fg)" font-size="12">guarantees every target is Approved, flipping ∀ to ✓ Entailed for svc-A and svc-C.</text>
+</svg>

@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 420" width="640" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">Bitemporal plane: Valid Time versus Transaction Time</title>
+  <desc id="desc">Two-dimensional Cartesian plane plotting Valid Time horizontally against Transaction Time vertically for ops:billing-api ownership. Commit 1 records ops:team-core from Jan 1 onward. Commit 2 on Tuesday at 14:00 backdates ops:team-payments to Monday 00:00 using half-open intervals. Two queries at Monday 12:00 return different owners: Pin A at Commit 1 lands in ops:team-core, while Pin B at Commit 2 lands in ops:team-payments.</desc>
+  <style>
+    :root {
+      --sp-card: #ffffff;
+      --sp-muted: #f7f7f7;
+      --sp-fg: #181818;
+      --sp-muted-fg: #595959;
+      --sp-border: #e2e2e2;
+      --sp-border-strong: #c4c4c4;
+      --sp-brand: #985c00;
+      --sp-brand-wash: #fdf6ea;
+      --sp-info: #1d4ed8;
+      --sp-info-wash: #eff6ff;
+      --sp-hatch: rgba(29, 78, 216, 0.12);
+      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sp-card: #0f0f0f;
+        --sp-muted: #161616;
+        --sp-fg: #f5f5f5;
+        --sp-muted-fg: #a8a8a8;
+        --sp-border: #2b2b2b;
+        --sp-border-strong: #474747;
+        --sp-brand: #f5c761;
+        --sp-brand-wash: #292112;
+        --sp-info: #60a5fa;
+        --sp-info-wash: #11223a;
+        --sp-hatch: rgba(96, 165, 250, 0.16);
+      }
+    }
+    text { font-family: var(--sp-sans); }
+    .mono { font-family: var(--sp-mono); }
+  </style>
+  <defs>
+    <pattern id="hatch-core" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="var(--sp-hatch)" stroke-width="2" />
+    </pattern>
+  </defs>
+
+  <!-- Outer card frame -->
+  <rect x="6" y="6" width="628" height="408" rx="14" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
+
+  <!-- Header -->
+  <text x="24" y="34" fill="var(--sp-fg)" font-size="15.5" font-weight="700">Bitemporal plane: Valid Time × Transaction Time</text>
+  <text x="616" y="34" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">ops:billing-api ops:owner ?team</text>
+
+  <!-- Backdating annotation above Commit 2 -->
+  <line x1="492" y1="76" x2="286" y2="76" stroke="var(--sp-brand)" stroke-width="1.6" stroke-dasharray="5 3" />
+  <polygon points="288,71 278,76 288,81" fill="var(--sp-brand)" />
+  <circle cx="492" cy="76" r="3.5" fill="var(--sp-brand)" />
+  <text x="386" y="66" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">Commit 2 backdates validFrom ← Mon 00:00</text>
+
+  <!-- Axes -->
+  <line x1="128" y1="330" x2="128" y2="66" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+  <polygon points="123,70 128,58 133,70" fill="var(--sp-border-strong)" />
+  <line x1="128" y1="330" x2="604" y2="330" stroke="var(--sp-border-strong)" stroke-width="1.8" />
+  <polygon points="600,325 612,330 600,335" fill="var(--sp-border-strong)" />
+
+  <!-- Subtle horizontal divider between commits -->
+  <line x1="128" y1="214" x2="594" y2="214" stroke="var(--sp-border)" stroke-width="1" stroke-dasharray="4 4" />
+
+  <!-- Region 1: ops:team-core (L-shaped: Commit 1 all valid time + Commit 2 [Jan 1, Mon 00:00)) -->
+  <path d="M 148 90 H 274 V 216 H 592 V 324 H 148 Z" fill="var(--sp-info-wash)" />
+  <path d="M 148 90 H 274 V 216 H 592 V 324 H 148 Z" fill="url(#hatch-core)" stroke="var(--sp-info)" stroke-width="1.6" />
+
+  <text x="211" y="138" text-anchor="middle" fill="var(--sp-info)" font-size="12.5" font-weight="700">ops:team-core</text>
+  <text x="211" y="156" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">[Jan 1, Mon)</text>
+
+  <text x="164" y="254" fill="var(--sp-info)" font-size="13.5" font-weight="700">ops:team-core</text>
+  <text x="164" y="274" fill="var(--sp-muted-fg)" font-size="12" class="mono">[Jan 1, ∞) recorded at Commit 1</text>
+
+  <!-- Region 2: ops:team-payments (Commit 2, [Mon 00:00, ∞)) -->
+  <rect x="278" y="90" width="314" height="122" rx="4" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.8" />
+  <text x="292" y="114" fill="var(--sp-brand)" font-size="13.5" font-weight="700">ops:team-payments</text>
+  <text x="434" y="114" fill="var(--sp-muted-fg)" font-size="12" class="mono">[Mon 00:00, ∞)</text>
+
+  <!-- Half-open boundary markers at Mon 00:00 -->
+  <circle cx="271" cy="186" r="4.5" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="2" />
+  <circle cx="283" cy="186" r="4.5" fill="var(--sp-brand)" />
+
+  <!-- Vertical query line at X = Mon 12:00 -->
+  <line x1="380" y1="84" x2="380" y2="330" stroke="var(--sp-fg)" stroke-width="1.6" stroke-dasharray="4 3" />
+
+  <!-- Pin B: Commit 2 at Mon 12:00 -->
+  <circle cx="380" cy="156" r="6.5" fill="var(--sp-brand)" stroke="var(--sp-card)" stroke-width="2" />
+  <rect x="396" y="132" width="186" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.4" />
+  <text x="408" y="152" fill="var(--sp-fg)" font-size="12.5" font-weight="700">Pin B · Domain query</text>
+  <text x="408" y="170" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">→ ops:team-payments</text>
+
+  <!-- Pin A: Commit 1 at Mon 12:00 -->
+  <circle cx="380" cy="272" r="6.5" fill="var(--sp-info)" stroke="var(--sp-card)" stroke-width="2" />
+  <rect x="396" y="248" width="186" height="48" rx="8" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.4" />
+  <text x="408" y="268" fill="var(--sp-fg)" font-size="12.5" font-weight="700">Pin A · Deploy audit</text>
+  <text x="408" y="286" fill="var(--sp-info)" font-size="12" font-weight="600" class="mono">→ ops:team-core</text>
+
+  <!-- Y-axis labels (Transaction Time) -->
+  <text x="118" y="148" text-anchor="end" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Commit 2</text>
+  <text x="118" y="165" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">Tue 14:00</text>
+
+  <text x="118" y="266" text-anchor="end" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Commit 1</text>
+  <text x="118" y="283" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">Mon</text>
+
+  <text x="26" y="204" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12.5" font-weight="600" transform="rotate(-90 26 204)">Transaction Time (append-only) →</text>
+
+  <!-- X-axis ticks & labels (Valid Time) -->
+  <line x1="148" y1="330" x2="148" y2="336" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="148" y="352" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Jan 1</text>
+
+  <line x1="278" y1="330" x2="278" y2="336" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="278" y="352" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Mon 00:00</text>
+
+  <line x1="380" y1="330" x2="380" y2="336" stroke="var(--sp-fg)" stroke-width="1.8" />
+  <text x="380" y="352" text-anchor="middle" fill="var(--sp-fg)" font-size="12" font-weight="700" class="mono">Mon 12:00</text>
+
+  <line x1="492" y1="330" x2="492" y2="336" stroke="var(--sp-border-strong)" stroke-width="1.5" />
+  <text x="492" y="352" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">Tue 14:00</text>
+
+  <text x="580" y="352" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" class="mono">∞</text>
+
+  <text x="366" y="376" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12.5" font-weight="600">Valid Time — half-open intervals [validFrom, validUntil)</text>
+
+  <!-- Bottom legend -->
+  <circle cx="96" cy="398" r="4" fill="var(--sp-card)" stroke="var(--sp-info)" stroke-width="1.8" />
+  <text x="106" y="402" fill="var(--sp-muted-fg)" font-size="12">excluded end )</text>
+  <circle cx="212" cy="398" r="4" fill="var(--sp-brand)" />
+  <text x="222" y="402" fill="var(--sp-muted-fg)" font-size="12">included start [</text>
+  <text x="332" y="402" fill="var(--sp-muted-fg)" font-size="12">·  Pin A and Pin B share X = Mon 12:00</text>
+</svg>
