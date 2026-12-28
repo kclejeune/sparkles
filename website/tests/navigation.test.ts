@@ -12,11 +12,11 @@ test("primary destinations match the sidebar and identify nested pages without p
   const links = primaryNavigation("/");
   assert.deepEqual(links.map((link) => [link.label, link.href]), [
     ["Get started", "/get-started/"],
+    ["Learn", "/learn/"],
     ["Features", "/features/"],
     ["Deploy", "/deploy/"],
     ["Reference", "/reference/"],
     ["Benchmarks", "/benchmarks/"],
-    ["Learn", "/learn/"],
   ]);
   assert.ok(!links.some((link) => link.active));
   const flattenRoutes = (items: ReturnType<typeof sidebarItems>): string[] =>
@@ -45,7 +45,7 @@ test("primary destinations match the sidebar and identify nested pages without p
 });
 
 test("the sidebar includes all six top-level sections", () => {
-  const allSections = ["Get Started", "Features", "Deployment & Configuration", "Reference", "Benchmarks", "Learn"];
+  const allSections = ["Get Started", "Learn", "Features", "Deployment & Configuration", "Reference", "Benchmarks"];
   assert.deepEqual(DOC_SECTIONS.map(({ label }) => label), allSections);
   assert.deepEqual(
     sidebarItems().map((item) => (typeof item === "string" ? item : item.label)),

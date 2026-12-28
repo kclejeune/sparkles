@@ -338,11 +338,11 @@ const LEARN: TopSection = {
  */
 export const DESTINATIONS: readonly Destination[] = [
   { label: "Get started", sections: [GET_STARTED] },
+  { label: "Learn", sections: [LEARN] },
   { label: "Features", sections: [FEATURES] },
   { label: "Deploy", sections: [DEPLOY] },
   { label: "Reference", sections: [REFERENCE] },
   { label: "Benchmarks", sections: [BENCHMARKS] },
-  { label: "Learn", sections: [LEARN] },
 ];
 
 /** Every top-level section, in reading order. */
