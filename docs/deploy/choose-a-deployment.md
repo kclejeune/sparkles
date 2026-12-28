@@ -16,7 +16,7 @@ target that matches your host and secret manager.
 | Standalone binary | Bare-metal Linux, macOS, or Windows CLI | Host filesystem and systemd files | Manual service supervision and updates |
 | Docker and Compose | Single-host services and CI stacks | Named volumes and read-only mounts | Mount auth files owned by UID `10001` |
 | Kubernetes Helm | Cluster deployments with Ingress or Gateway | Single-replica `StatefulSet` and `ReadWriteOnce` PVC | One pod per data claim; chart validates auth |
-| NixOS and Home Manager | Declarative Linux servers and workstations | `/var/lib/sparkles` and systemd `LoadCredential` | Home Manager installs CLI only, no server |
+| NixOS and Home Manager | Declarative Linux servers and workstations | `/var/lib/sparkles` and systemd `LoadCredential` | Home Manager runs no background service |
 
 Linux is the primary production platform. For language library setup, see
 [Libraries](../reference/libraries/README.md).
@@ -86,6 +86,13 @@ capabilities, and no mounted Kubernetes API token. Enable `ocr.enabled=true` wit
 claim or image volume for scanned PDFs, and choose local embedding delivery through
 `models.delivery` (direct download, init-container pull, or OCI image volumes). The chart
 also wires Ingress or Gateway API HTTPRoute hosts straight into `--public-host`.
+
+## Kubernetes with Kustomize
+
+The [Kustomize base and overlays](../../deploy/README.md#kustomize) use the
+same image, probes and storage layout as Helm. The base requires an auth
+Secret. The production overlay also requires a sealing key ring. The
+development overlay uses ephemeral storage and allows unauthenticated access.
 
 ## NixOS, Home Manager, and release archives
 

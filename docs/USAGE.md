@@ -10321,6 +10321,11 @@ check runs `sparkles ping` on port 3030 directly, and `SPARKLES_HEALTHCHECK_PORT
 
 ### Compose profiles
 
+Both server profiles mount `sparkles-data` at `/var/lib/sparkles` and store
+mutable state in its `catalog` child. The read-only `--config` directory
+defaults to `./deploy/config`. Follow the [migration instructions](../deploy/README.md#container-storage-and-upgrades)
+before upgrading an existing volume.
+
 `compose.yaml` has two services that only run when their profile is named, so
 `docker compose up` is unchanged.
 
@@ -10387,11 +10392,12 @@ Then mount the file, pass `--auth-config` and remove `SPARKLES_ALLOW_OPEN_NETWOR
 reads:
 
 ```yaml
-    command: [serve, --data, /data, --host, 0.0.0.0, --port, "3030",
+    command: [serve, --data, /var/lib/sparkles/catalog, --host, 0.0.0.0, --port, "3030",
               --log-format, "${SPARKLES_LOG_FORMAT:-text}",
-              --auth-config, /etc/sparkles/auth.toml]
+              --config, /etc/sparkles/config/sparkles.json, --auth-config, /etc/sparkles/auth.toml]
     volumes:
-      - sparkles-data:/data
+      - sparkles-data:/var/lib/sparkles
+      - ./deploy/config:/etc/sparkles/config:ro
       - ./auth.toml:/etc/sparkles/auth.toml:ro
 ```
 
@@ -10495,7 +10501,8 @@ path = "/backups"
     environment:
       SPARKLES_BACKUP_CONFIG: /etc/sparkles/backup.toml
     volumes:
-      - sparkles-data:/data
+      - sparkles-data:/var/lib/sparkles
+      - ./deploy/config:/etc/sparkles/config:ro
       - ./backups:/backups
       - ./backup.toml:/etc/sparkles/backup.toml:ro
 ```
@@ -10828,9 +10835,19 @@ certificate from `security.acme`, add the user to the certificate's group, for e
 `users.users.sparkles.extraGroups = [ "acme" ]`. With `nginx.enable` as well, nginx
 connects to the server over https. The key file must lie outside the Nix store.
 
-For backup repositories, `backup.configFile` passes `--backup-config`. Like
-`auth.configFile`, it stays out of the Nix store, and `systemctl reload sparkles`
-re-reads it. `backup.maxTasks` passes `--backup-max-tasks`. `backup.fsRoots` lists the
+`services.sparkles.config` renders a public version 1 JSON document in the Nix
+store. Alternatively, `configFile` names a JSONC or YAML document. `configFiles`
+appends disjoint documents in order. `lockConfig` passes `--lock-config`.
+`secretsKey` accepts `file:/run/secrets/key` or `ring-file:/run/secrets/ring`
+instead of the activation-time systemd credential `secretsKeyFile`. Only
+references belong in Nix expressions.
+
+`backup.settings` and `replication.settings` generate TOML in the Nix store.
+Each accepts `configFile` instead of inline settings. Use credential references
+in those files and keep token and key files outside the store.
+`systemctl reload sparkles` reads the policies again.
+
+`backup.maxTasks` passes `--backup-max-tasks`. `backup.fsRoots` lists the
 directories of `fs` repositories. The module creates them for the service user and makes
 them writable, while the service sees the rest of the file system read-only:
 
@@ -11159,6 +11176,12 @@ for one user and writes its configuration files. It is the client-side companion
 NixOS module, and the package defaults to the flake's build for the host. The output
 follows Home Manager's own name, `homeModules`. The flake has no home-manager input, so
 importing the module adds nothing to your lock file.
+
+The same `config`, `configFile`, `configFiles`, `lockConfig` and `secretsKey`
+options as on NixOS install a `sparkles-serve` launcher when set. It starts
+only on invocation and accepts additional arguments such as `--data DIR`.
+`backup` and `replication` each accept `settings` or `configFile` for the
+launcher. The ordinary `sparkles` command keeps its client defaults.
 
 ```nix
 {

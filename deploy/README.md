@@ -30,7 +30,7 @@ from explicit overrides. Secret values and secret source names stay out of the
 plan. The server resolves the credentials it needs at runtime.
 
 Each dataset has a unique `name` and either `"storage": "memory"` or
-`"storage": {"persistent": "/data/example"}`. Optional `text`, `geo` and `guard`
+`"storage": {"persistent": "/var/lib/sparkles/catalog/example"}`. Optional `text`, `geo` and `guard`
 fields take `"default"` or `{"file": "/etc/sparkles/plan/example.json"}`.
 A default guard checks an existing guard at startup. Fuseki conversion contributes
 datasets to the same plan. Conflicting definitions and duplicate writer paths
@@ -86,14 +86,14 @@ helm template example deploy/helm/sparkles -f values.json
 Compose publishes only on loopback and mounts the adjacent `plan` directory.
 Select the desired server variant with `--image`. A single service owns the
 data volume. The catalog lock also excludes another writer across restarts.
-Helm expects an existing Secret named `sparkles-plan` containing
+Helm expects an existing ConfigMap named `sparkles-plan` containing
 `deployment.json` and its referenced configuration files. NixOS imports
 `nix/module.nix` and sets `services.sparkles = builtins.fromJSON (builtins.readFile
 ./service.json);`. The NixOS readiness check runs with
 `systemctl start sparkles-ready.service`.
 
 Portable deployments use one TCP listener on `0.0.0.0` with a fixed port, whole
-seconds for the timeout and shutdown grace, and `/data` for persistent storage.
+seconds for the timeout and shutdown grace, and `/var/lib/sparkles/catalog` for persistent storage.
 Mount the deployment and configuration files under `/etc/sparkles/plan` on
 each target. For authenticated service, set `authConfig` to
 `/etc/sparkles/auth/auth.toml` and omit `--allow-open-network`. Compose mounts
@@ -106,3 +106,55 @@ Run `python3 deploy/test-parity.py --sparkles /path/to/sparkles` with Helm, yq
 and Nixpkgs available to check the rendered packages. Listener changes require
 a fresh render and restart. The watch setting controls reloads of the referenced
 policy files. A failed generation leaves the previous policies in effect.
+
+## Container storage and upgrades
+
+The [Compose stack](../compose.yaml), [Helm chart](helm/sparkles/README.md) and
+[Kustomize base](kustomize/base/kustomization.yaml) mount the data volume at
+`/var/lib/sparkles`. Sparkles writes its registry and databases in the `catalog`
+child. Whole-server restore needs an absent target and a writable parent on the
+same filesystem so the final rename is atomic. Stop the writer before restoring.
+Leave filesystem entries such as `lost+found` at the volume root.
+
+**Before upgrading an old volume**, stop the writer, snapshot the volume and
+check its root for the previous catalog. A fresh child can otherwise look like
+an empty server. Copy the old catalog, including hidden files and any generated
+`secrets.key`, into `catalog` on a fresh volume. Preserve ownership and file
+modes, update absolute paths in declarations and verify the datasets before
+retiring the old volume. Compose refuses a volume with an old root registry,
+database directory or generated key. Check the PVC before a Helm rollout.
+
+The Compose initializer grants UID and GID 10001 ownership of the volume root.
+The server runs with a read-only root filesystem and a writable `/tmp`.
+`SPARKLES_CONFIG_DIR` selects a directory mounted read-only at
+`/etc/sparkles/config`. `SPARKLES_CONFIG_NAME` selects its JSONC or YAML entry
+point. The [default document](config/sparkles.json) declares only a version.
+For private inputs, mount a separate directory such as
+`./keys:/run/secrets/sparkles:ro` and pass
+`--secrets-key file:/run/secrets/sparkles/key`. Provision the host key for UID
+10001 with mode `0400`. Directory mounts preserve atomic file replacements.
+
+## Kustomize
+
+The base targets the `default` namespace and expects the `auth.toml` key of
+the `sparkles-auth` Secret. It includes the chart's startup, readiness and
+liveness probes, service account, headless and client Services, and retained
+single-writer claim. The public `sparkles.json` lives in the `sparkles`
+ConfigMap. Keep credentials outside that map.
+
+```sh
+kubectl kustomize deploy/kustomize/base
+kubectl kustomize deploy/kustomize/overlays/dev
+kubectl kustomize deploy/kustomize/overlays/prod-locked
+```
+
+The `dev` overlay grants every reachable client administrative access and uses
+ephemeral storage. Use it only in an isolated environment. `prod-locked` keeps
+authentication and persistence, adds `--lock-config` and reads `ring.json` from
+the `sparkles-ring` Secret. It requires a server image with configuration
+locking and `ring-file:` support. Provision both Secrets before deployment.
+
+`deploy/kustomize/generate.sh` regenerates the base from Helm with authentication
+enabled and an empty version 1 document. Run `python3 deploy/test-packaging.py`
+with Helm, yq, kubectl and Docker Compose to check drift, overlays, key delivery,
+the catalog mount and rejection of invalid values.

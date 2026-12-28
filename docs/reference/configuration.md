@@ -187,6 +187,10 @@ The root `Dockerfile` packages Debian 13 (`trixie-slim`) running as unprivileged
 
 ### Kubernetes (Helm)
 
+[Helm and Kustomize](../../deploy/README.md#container-storage-and-upgrades) mount
+the writable volume at `/var/lib/sparkles`. Both use the same `catalog` child
+as Compose. A volume with an existing catalog at its root needs migration.
+
 `deploy/helm/sparkles` deploys a single-replica `StatefulSet` with a `ReadWriteOnce` PVC
 and hardened pod security (`runAsNonRoot: true`, uid/gid `10001`,
 `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`).
@@ -200,7 +204,10 @@ and hardened pod security (`runAsNonRoot: true`, uid/gid `10001`,
 | `server.watchConfig`, `restartOnConfigChange` | `true`, `false` | Live reload via `--watch-config` or checksum pod rollout. |
 | `auth.*`, `backup.*` | disabled | Configures `--auth-config` and `--backup-config` via inline Secret or existing Secret/ConfigMap. |
 | `settings`, `rateLimits`, `models.*`, `ocr.*` | empty / disabled | Renders ConfigMaps/Secrets for `--settings`, `--rate-limit-config`, model delivery, and OCR image switching. |
-| `persistence.*`, `resources`, `tmp` | `20Gi` RWO `Retain`, `500m`/`1Gi` req, `4Gi` limit | Persistent `/data` PVC, compute limits, and `/tmp` emptyDir spool. |
+| `config`, `existingConfigMap`, `configKeys` | unset | The chart renders public JSON or selects external files for the unified document, settings, models and rate limits. |
+| `secretsKey`, `backup.repositoryKeys` | unset | A Secret supplies the sealing key file. Repository keys reach the server through environment variables. |
+| `server.lockConfig`, `server.readOnly`, `server.outboundAllow`, `bolt.enabled` | disabled | The chart exposes configuration locking, read-only mode, outbound destinations and a separate Bolt port. |
+| `persistence.*`, `resources`, `tmp` | `20Gi` RWO `Retain`, `500m`/`1Gi` requested | The server writes to its PVC and a temporary `emptyDir`. |
 | `probes.startup`, `probes.readiness`, `probes.liveness` | `/$/ping` (5 s), `/$/ready` (10 s), `/$/ping` (30 s) | Health probes; set `probes.scheme: HTTPS` when `--tls-cert` is enabled. |
 
 ### NixOS and Home Manager
@@ -210,6 +217,11 @@ and hardened pod security (`runAsNonRoot: true`, uid/gid `10001`,
 
 | Module option | Default | Behaviour |
 |---|---|---|
+| `config`, `configFile`, `configFiles`, `lockConfig`, `secretsKey` | unset | Both modules accept unified declarations and external key references. Home Manager supplies an optional `sparkles-serve` launcher. |
+| `services.sparkles.boltBind` | `null` | A non-loopback Bolt address requires authentication or explicit consent. `openFirewall` includes that port. |
+| `services.sparkles.gitSyncRoot`, `gitSyncDatasetRoot`, `spillDir` | unset | Git fetches and spill files have writable paths under systemd. The module creates the spill directory. |
+| `services.sparkles.textDicts`, `sourceFileRoot`, `geoGrids`, `geoCrs`, `segmentTierConfig` | unset | The service mounts dictionary, source, geospatial and tiering inputs read-only. |
+| `services.sparkles.pdfOcrModels`, `pdfiumLib`, `onnxruntimeLib` | unset | OCR uses read-only model and library paths and a 4096 MiB conversion limit. |
 | `services.sparkles.enable`, `installCli` | `false`, `true` | Runs the hardened systemd unit and installs `sparkles` on PATH. |
 | `services.sparkles.listenAddress`, `port`, `openFirewall`, `unixSocket` | `127.0.0.1`, `3030`, `false`, `null` | Non-loopback bind asserts `auth.configFile` or `allowOpenNetwork = true`. |
 | `services.sparkles.datasets.<name>` | `{}` | Declares persistent, `mem`, or `path` datasets (`409 declared-dataset` on HTTP delete). |
