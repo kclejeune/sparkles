@@ -559,7 +559,7 @@ impl Catalog {
             }
         };
         let databases = delete::open_databases(&catalog_dir)?;
-        rename::recover(&dir)?;
+        rename::recover(&catalog_dir, &databases)?;
         let restore_conflicts = delete::restore_conflicts(&databases, &registry, &intents)?;
         restore::recover(&catalog_dir, &databases, &registry, &restore_conflicts)?;
         let delete_refusals = delete::recover(
@@ -2206,7 +2206,7 @@ impl Catalog {
             return Err(self.roll_back_rename(from, to, original, e, &mut observe));
         }
         rename::crash_point(3)?;
-        rename::finish(dir)?;
+        rename::finish(&RecoveryDir::open(dir)?)?;
         Ok(self.get(to).expect("renamed"))
     }
     /// Put a failed persistent rename back as `config.json` records it. When the store
@@ -2227,7 +2227,8 @@ impl Catalog {
                 .find(|e| e.name == from || e.name == to)
         });
         let reopened = (|| {
-            rename::recover(dir)?;
+            let databases = self.inner.databases.as_ref().expect("persistent catalog");
+            rename::recover(&RecoveryDir::open(dir)?, databases)?;
             let registration = registered
                 .as_ref()
                 .ok_or_else(|| Error::Corrupt("renamed dataset is unregistered".into()))?;

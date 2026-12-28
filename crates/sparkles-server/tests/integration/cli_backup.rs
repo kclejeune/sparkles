@@ -2003,6 +2003,65 @@ fn offline_policy_runs_apply_the_licence_gate_to_each_capture() {
 
 #[cfg(unix)]
 #[test]
+fn offline_policy_run_refuses_links_during_interrupted_rename_recovery() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("catalog");
+    let cfg = h.join("backup.toml");
+    let repo = h.join("repo");
+    let id = {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        catalog
+            .create("before", &Default::default())
+            .unwrap()
+            .dataset_id()
+    };
+    fs::write(&cfg, format!(
+        "version=1\n[repositories.local]\ntype='fs'\npath='{}'\n[policies.manual]\nrepository='local'\ndatasets=['before']\nschedule='every 1h'\n",
+        repo.display(),
+    )).unwrap();
+    let args = policy_args(&cfg, &data);
+
+    // The directory moved before the registry commit. Recovery must verify
+    // the intent and the moved dataset before putting it back under /before.
+    let intent = data.join("rename.json");
+    let bytes =
+        serde_json::to_vec(&serde_json::json!({"from":"before", "to":"after", "id":id})).unwrap();
+    fs::write(&intent, &bytes).unwrap();
+    let before = data.join("databases/before");
+    let after = data.join("databases/after");
+    fs::rename(&before, &after).unwrap();
+    let outside = h.join("outside");
+    for path in [&intent, &after.join("dataset.json"), &after] {
+        fs::rename(path, &outside).unwrap();
+        symlink(&outside, path).unwrap();
+        expect(h, &args, 1);
+        assert_eq!(fs::read_link(path).unwrap(), outside);
+        fs::remove_file(path).unwrap();
+        fs::rename(&outside, path).unwrap();
+        assert_eq!(fs::read(&intent).unwrap(), bytes);
+        assert!(!before.exists() && after.is_dir());
+        assert!(!repo.exists());
+    }
+    // A dangling link at the registered alias must not be overwritten.
+    symlink(&outside, &before).unwrap();
+    expect(h, &args, 1);
+    assert_eq!(fs::read_link(&before).unwrap(), outside);
+    assert_eq!(fs::read(&intent).unwrap(), bytes);
+    assert!(!repo.exists());
+    fs::remove_file(&before).unwrap();
+
+    let report = json_of(&expect(h, &args, 0));
+    assert_eq!(report["result"], "ok");
+    assert_eq!(report["datasets"][0]["dataset"], "before");
+    assert!(before.is_dir() && !after.exists() && !intent.exists());
+    assert_eq!(sparkles::Catalog::inspect(&data).unwrap()[0].id, id);
+}
+
+#[cfg(unix)]
+#[test]
 fn offline_policy_run_refuses_links_before_opening_any_dataset() {
     use std::{fs, os::unix::fs::symlink};
 

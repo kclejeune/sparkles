@@ -2,9 +2,11 @@
 //! selects the committed alias; the intent identifies the directory's dataset.
 #[cfg(test)]
 use super::read_registry;
-use super::{DatasetKind, check_name, sync_dir, write_file_atomic};
+use super::{DatasetKind, RecoveryDir, check_name, delete, sync_dir, write_file_atomic};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -18,12 +20,17 @@ struct Intent {
 }
 
 pub(super) fn check_prepare(dir: &Path, from: &str) -> Result<()> {
-    if dir.join(INTENT).exists() {
-        return Err(Error::Conflict(
-            "an unfinished dataset rename needs recovery".into(),
-        ));
+    let catalog = RecoveryDir::open(dir)?;
+    match catalog.entry(OsStr::new(INTENT)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => {
+            return Err(Error::Conflict(
+                "an unfinished dataset rename needs recovery".into(),
+            ));
+        }
     }
-    if !super::read_registry_identities(&super::RecoveryDir::open(dir)?)?
+    if !super::read_registry_identities(&catalog)?
         .unwrap_or_default()
         .datasets
         .iter()
@@ -48,15 +55,19 @@ pub(super) fn prepare(dir: &Path, from: &str, to: &str, id: Uuid) -> Result<()> 
     )
 }
 
-pub(super) fn finish(dir: &Path) -> Result<()> {
-    std::fs::remove_file(dir.join(INTENT))?;
-    sync_dir(dir)
+pub(super) fn finish(catalog: &RecoveryDir) -> Result<()> {
+    catalog.remove_file(OsStr::new(INTENT))?;
+    catalog.sync()
 }
 
-pub(super) fn recover(dir: &Path) -> Result<()> {
-    let bytes = match std::fs::read(dir.join(INTENT)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+pub(super) fn recover(catalog: &RecoveryDir, databases: &RecoveryDir) -> Result<()> {
+    let mut bytes = Vec::new();
+    match catalog.open_file(OsStr::new(INTENT), false) {
+        Ok(mut file) => file.read_to_end(&mut bytes)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            return Err(Error::Corrupt(format!("{INTENT}: {e}")));
+        }
         Err(e) => return Err(e.into()),
     };
     let intent: Intent =
@@ -66,7 +77,7 @@ pub(super) fn recover(dir: &Path) -> Result<()> {
     if intent.from == intent.to {
         return Err(Error::Corrupt("rename aliases are identical".into()));
     }
-    let reg = super::read_registry_identities(&super::RecoveryDir::open(dir)?)?.unwrap_or_default();
+    let reg = super::read_registry_identities(catalog)?.unwrap_or_default();
     let aliases: Vec<_> = reg
         .datasets
         .iter()
@@ -77,34 +88,35 @@ pub(super) fn recover(dir: &Path) -> Result<()> {
             "rename intent disagrees with the dataset registry".into(),
         ));
     }
-    let databases = dir.join("databases");
-    let from = databases.join(&intent.from);
-    let to = databases.join(&intent.to);
-    let existing = match (from.exists(), to.exists()) {
-        (true, false) => &from,
-        (false, true) => &to,
+    // Recovery precedes store preflight. Only an absent alias is a valid
+    // destination, and only a real directory can supply the dataset identity.
+    let from = OsStr::new(&intent.from);
+    let to = OsStr::new(&intent.to);
+    let (name, mut existing) = match (
+        delete::child_if_present(databases, from)?,
+        delete::child_if_present(databases, to)?,
+    ) {
+        (Some(dir), None) => (from, dir),
+        (None, Some(dir)) => (to, dir),
         _ => {
             return Err(Error::Corrupt(
                 "rename needs exactly one dataset directory".into(),
             ));
         }
     };
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(existing.join("dataset.json"))?)
-            .map_err(|e| Error::Corrupt(format!("rename dataset metadata: {e}")))?;
-    let id: Uuid = serde_json::from_value(metadata["id"].clone())
-        .map_err(|e| Error::Corrupt(format!("rename dataset identity: {e}")))?;
-    if id != intent.id {
+    if delete::dataset_id(&existing)? != Some(intent.id) {
         return Err(Error::Corrupt(
-            "rename directory has another dataset identity".into(),
+            "rename directory does not match the intended dataset identity".into(),
         ));
     }
-    let registered = databases.join(&aliases[0].name);
-    if existing != &registered {
-        std::fs::rename(existing, registered)?;
+    let registered = OsStr::new(&aliases[0].name);
+    if name != registered {
+        databases.rename_child(&mut existing, registered)?;
+    } else {
+        databases.verify_child(name, &existing)?;
     }
-    sync_dir(&databases)?;
-    finish(dir)
+    databases.sync()?;
+    finish(catalog)
 }
 
 pub(super) fn sync_registry(dir: &Path) -> Result<()> {
@@ -220,6 +232,21 @@ mod tests {
         ds.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
         let id = ds.dataset_id();
         (dir, cat, id)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_intent_blocks_rename_preparation() {
+        let (dir, cat, id) = renamed_fixture();
+        let path = dir.path().join(INTENT);
+        let missing = dir.path().join("missing");
+        std::os::unix::fs::symlink(&missing, &path).unwrap();
+        assert!(matches!(
+            cat.rename("before", "after"),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(std::fs::read_link(path).unwrap(), missing);
+        assert_eq!(cat.get("before").unwrap().dataset_id(), id);
     }
 
     #[test]
