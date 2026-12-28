@@ -21,6 +21,7 @@ use sparkles::sparql::progress::Outcome;
 use sparkles_budget::{MemoryLease, ParentRefused, Scope};
 use sparkles_runtime::linked_data::MemoryCharge;
 use sparkles_runtime::state::running::Rewrite;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -37,8 +38,24 @@ pub(super) struct ResponseLimits {
     pub(super) timeout: Duration,
 }
 
+/// The processor installs its cancellation hook before the answer starts.
+/// Start its timeout once, when the first quad or the empty answer arrives.
+#[derive(Default)]
+struct ConversionClock(OnceLock<Instant>);
+
+impl ConversionClock {
+    fn start(&self, timeout: Duration) {
+        self.0.get_or_init(|| Instant::now() + timeout);
+    }
+
+    fn expired(&self) -> bool {
+        self.0.get().is_some_and(|end| Instant::now() >= *end)
+    }
+}
+
 /// The memory of a conversion, which its algorithms charge as they go.
 struct Workspace {
+    clock: Arc<ConversionClock>,
     memory: MemoryCharge,
     /// What the algorithms have charged.
     used: u64,
@@ -53,9 +70,10 @@ impl Workspace {
         loader: Arc<jsonld::MapLoader>,
         cancel: Arc<AtomicBool>,
         cancelled: Option<Arc<AtomicBool>>,
-        deadline: Instant,
+        clock: Arc<ConversionClock>,
     ) -> (Arc<Mutex<Self>>, Options) {
         let workspace = Arc::new(Mutex::new(Workspace {
+            clock: clock.clone(),
             memory,
             used: 0,
             refused: None,
@@ -68,7 +86,7 @@ impl Workspace {
                     || cancelled
                         .as_ref()
                         .is_some_and(|c| c.load(Ordering::Relaxed))
-                    || Instant::now() >= deadline
+                    || clock.expired()
             })),
             memory: Some(Arc::new({
                 let workspace = workspace.clone();
@@ -79,12 +97,12 @@ impl Workspace {
         (workspace, options)
     }
 
-    fn finish(&mut self, converted: Result<J, JsonLdError>, deadline: Instant) -> Document {
+    fn finish(&mut self, converted: Result<J, JsonLdError>) -> Document {
         let refused = self.refused.take();
         let document = converted.map_err(|e| match (e, refused) {
             // the budget of the request, rather than a limit of the algorithms
             (JsonLdError::Limit { .. }, Some(refused)) => refused.into(),
-            (e, _) => jsonld_error(e, Instant::now() >= deadline),
+            (e, _) => jsonld_error(e, self.clock.expired()),
         })?;
         let retained = jsonld::estimated_size(&document);
         if retained > self.used {
@@ -101,7 +119,7 @@ impl Workspace {
         Ok(Converted {
             document,
             memory,
-            _credit: self.cursor.take(),
+            credit: self.cursor.take(),
         })
     }
 
@@ -375,7 +393,7 @@ fn document(st: &AppState, params: &Params, name: &str) -> ApiResult<Option<Arc<
 struct Converted {
     document: J,
     memory: MemoryCharge,
-    _credit: Option<MemoryLease>,
+    credit: Option<MemoryLease>,
 }
 
 type Document = ApiResult<Converted>;
@@ -518,12 +536,11 @@ impl Direct {
             result,
             ..
         } = self.request;
-        // Reading and converting the answer gets a fresh timeout. Producing
-        // quads still has to finish within the original query deadline.
-        let conversion = Instant::now() + limits.timeout;
-        let deadline = deadline.unwrap_or(conversion);
+        // Production remains bounded even while waiting for the first batch.
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + limits.timeout);
+        let clock = Arc::new(ConversionClock::default());
         let (workspace, options) =
-            Workspace::start(self.memory, loader, cancel.clone(), None, conversion);
+            Workspace::start(self.memory, loader, cancel.clone(), None, clock.clone());
         if let Some(cursor) = cursor {
             // The child shares the live ledger in both directions, including the
             // next batch. It retains neither the cursor nor its query deadline.
@@ -551,6 +568,9 @@ impl Direct {
                         if rows.is_multiple_of(1024) && Instant::now() >= deadline {
                             return Err(Error::Timeout);
                         }
+                        if rows == 0 {
+                            clock.start(limits.timeout);
+                        }
                         rows += 1;
                         if cancel.load(Ordering::Relaxed) {
                             failure = Some(JsonLdError::Cancelled);
@@ -576,6 +596,9 @@ impl Direct {
                     if Instant::now() >= deadline {
                         return Err(Failure::Source(Error::Timeout));
                     }
+                    if rows == 0 {
+                        clock.start(limits.timeout);
+                    }
                     workspace.lock().release(scratch.held);
                     // Keep the old admission threshold even without the intermediate Vec.
                     take(&options, counter.written().saturating_mul(BODY_CHARGE))?;
@@ -590,7 +613,7 @@ impl Direct {
             Err(Failure::Source(e)) => return Err(e),
             Err(Failure::Form(e)) => Err(e),
         };
-        *result.lock() = Some(workspace.lock().finish(converted, conversion));
+        *result.lock() = Some(workspace.lock().finish(converted));
         Ok(())
     }
 }
@@ -729,10 +752,8 @@ async fn rewrite(
         return Ok(Response::from_parts(parts, axum::body::Body::empty()));
     }
     let deadline = Instant::now() + limits.timeout;
-    let mut memory = MemoryCharge::new(
-        sparkles_runtime::server_memory::current_grant(),
-        limits.memory_bytes,
-    );
+    let grant = sparkles_runtime::server_memory::current_grant();
+    let mut memory = MemoryCharge::new(grant.clone(), limits.memory_bytes);
     let limit = limits.result_bytes;
     let mut body = body.into_data_stream();
     let text = read_whole(&mut body, limit, &mut memory)
@@ -747,21 +768,28 @@ async fn rewrite(
         let mut converted = match direct {
             Some(result) => result?,
             None => {
+                let clock = Arc::new(ConversionClock(OnceLock::from(deadline)));
                 let (workspace, options) =
-                    Workspace::start(memory, loader, cancel, cancelled, deadline);
+                    Workspace::start(memory, loader, cancel, cancelled, clock);
                 let converted = convert(&text, selection, &options);
-                workspace.lock().finish(converted, deadline)?
+                workspace.lock().finish(converted)?
             }
         };
         converted
             .memory
             .release((text.len() as u64).saturating_mul(BODY_CHARGE));
         drop(text);
-        Ok(super::buffered::json(
-            &converted.document,
-            converted.memory,
-            limit,
-        )?)
+        let bytes = super::buffered::json(&converted.document, converted.memory, limit)?;
+        // The encoder trimmed while the cursor lease still covered the document.
+        // Release both before trimming the grant kept by a slow receiver.
+        drop(converted.document);
+        if let Some(credit) = converted.credit {
+            drop(credit);
+            if let Some(grant) = grant {
+                grant.trim_to_used();
+            }
+        }
+        Ok(bytes)
     })
     .await?;
     if let Some(report) = parts.extensions.get_mut::<RequestReport>() {
@@ -967,7 +995,7 @@ mod tests {
                 let retained = jsonld::estimated_size(&converted.document);
                 // The cursor ledger reserves pool credit in steps. Only the
                 // document lease counts as live workspace during encoding.
-                assert_eq!(converted._credit.as_ref().unwrap().bytes(), retained);
+                assert_eq!(converted.credit.as_ref().unwrap().bytes(), retained);
                 assert!(grant.used() >= retained);
                 assert_eq!(
                     converted.memory.engine_budget().unwrap(),
@@ -997,25 +1025,43 @@ mod tests {
             }
         }
 
-        let deadline = Instant::now() + Duration::from_millis(100);
-        let mut form = direct(8 << 20);
-        form.request.selection.mode = Mode::Compacted;
-        form.request.selection.context = Some(Arc::new(J::from("http://example.org/context")));
-        form.request.loader =
-            Arc::new(jsonld::MapLoader::new().with_fallback(Arc::new(LateContext(deadline))));
-        let result = form.request.result.clone();
-        form.run(Default::default(), Some(deadline), None, None, |_| Ok(()))
+        let timeout = Duration::from_millis(400);
+        for empty in [false, true] {
+            let mut form = direct(8 << 20);
+            form.request.limits.timeout = timeout;
+            form.request.selection.mode = Mode::Compacted;
+            form.request.selection.context = Some(Arc::new(J::from("http://example.org/context")));
+            let deadline = Instant::now() + timeout;
+            let loaded = deadline + timeout / 4;
+            form.request.loader =
+                Arc::new(jsonld::MapLoader::new().with_fallback(Arc::new(LateContext(loaded))));
+            let result = form.request.result.clone();
+            form.run(Default::default(), Some(deadline), None, None, |push| {
+                // The first batch uses half the query timeout. Conversion
+                // needs three quarters of the same timeout after that.
+                std::thread::sleep(timeout / 2);
+                if !empty {
+                    push(&oxrdf::Quad::new(
+                        oxrdf::NamedNode::new("urn:s").unwrap(),
+                        oxrdf::NamedNode::new("urn:p").unwrap(),
+                        oxrdf::Literal::new_simple_literal("x"),
+                        oxrdf::GraphName::DefaultGraph,
+                    ))?;
+                }
+                Ok(())
+            })
             .unwrap();
-        result
-            .lock()
-            .take()
-            .unwrap()
-            .unwrap_or_else(|e| panic!("{}", e.1));
-        assert!(Instant::now() >= deadline);
-        assert!(matches!(
-            direct(8 << 20).run(Default::default(), Some(deadline), None, None, |_| Ok(())),
-            Err(Error::Timeout)
-        ));
+            result
+                .lock()
+                .take()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("empty={empty} {}", e.1));
+            assert!(Instant::now() >= loaded);
+            assert!(matches!(
+                direct(8 << 20).run(Default::default(), Some(deadline), None, None, |_| Ok(())),
+                Err(Error::Timeout)
+            ));
+        }
     }
 
     #[test]

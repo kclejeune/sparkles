@@ -476,3 +476,39 @@ async fn force_accept_keeps_the_plain_jsonld_body() {
         assert_eq!(form.body, plain.body, "{execution}");
     }
 }
+
+#[tokio::test]
+async fn a_held_form_retains_only_the_encoded_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::with_memory(
+        dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+        Some(64 << 20),
+    )
+    .unwrap();
+    // This bounds even the spare capacity of the encoded buffer.
+    state.limits.max_result_bytes = Some(256);
+    let state = Arc::new(state);
+    state.attach("ds", DbType::Mem, None).unwrap();
+    let pool = state.catalog.pool().unwrap();
+    let request = req(
+        "POST",
+        "/ds/sparql?execution=streaming&jsonld=expand",
+        Some("application/sparql-query"),
+        SMALL,
+    );
+    let response = router(state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let held = pool.granted();
+    let bytes = axum::body::to_bytes(response.into_body(), 256)
+        .await
+        .unwrap();
+    assert!(!bytes.is_empty());
+    assert!(
+        (bytes.len() as u64..=256).contains(&held),
+        "held {held} bytes"
+    );
+    drop(bytes);
+    assert_eq!(pool.granted(), 0);
+}
