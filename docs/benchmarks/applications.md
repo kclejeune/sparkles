@@ -14,7 +14,8 @@ joins favor Sparkles. `export-500k` verifies row counts only.
 ## Natural-language questions
 
 The [provider comparison](natural-language/RESULTS.md#ask-across-providers) measures
-accuracy and cost on 150 held-out QALD-9-plus questions about DBpedia. The QALD test
-set and Text2SPARQL’25 serve as regression checks. See [how answers are scored](natural-language/README.md).
+accuracy and cost on 150 held-out QALD-9-plus questions about DBpedia. Regression checks
+use the QALD test set and Text2SPARQL’25; scoring rules live in
+[natural-language methodology](natural-language/README.md).
 
 [Comparison methods](reference/README.md) · [All benchmarks](../BENCHMARKS.md)

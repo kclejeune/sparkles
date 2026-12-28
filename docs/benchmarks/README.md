@@ -55,7 +55,7 @@ the application replays, embedded and HTTP startup and ontology previews.
   unless marked generated. Claims lacking revision, host, durability or answer checks need
   a fresh run.
 - Immutable `RUNS.json` catalogs index raw runs by SHA-256 of the record bytes. Legacy
-  records remain in place; new runs live under `<workload>/runs/<run-id>/record.json`.
+  records stay in place; new runs live under `<workload>/runs/<run-id>/record.json`.
 - Generated [synthetic record tables](synthetic/RECORDS.md) and charts cite explicit hashes
   and carried-over numbers in [report.json](synthetic/report.json) without replacing
   manual reports.

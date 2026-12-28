@@ -32,9 +32,9 @@ The recorded checks in `summary.json` cover thread determinism, regression parit
 - All 591 completed 4-thread taxonomies (588 strict including `ore_ont_1194.owl`, plus 3 lenient) match the recorded `fae32d79b` outputs byte-for-byte by SHA-256.
 - Across the 580 common strict completed ontologies against Konclude 0.7.0-1138, the carried-over oracle checks record exact agreement on 575 against Konclude and 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl` and `ore_ont_9540.owl`) against HermiT 1.4.5.519. The remaining 1 of 580 common completions is not covered by the recorded oracle summary.
 
-## Hard-ontology spotlight
+## Representative hard ontologies
 
-Representative hard ontologies from the `forge` ORE 2015 DL run show where Sparkles finishes ahead of Konclude, where Konclude hits memory or time limits, and where Konclude remains faster.
+This selection from the `forge` ORE 2015 DL run covers Sparkles wins, Konclude timeouts and out-of-memory failures, and two cases where Konclude finishes faster.
 
 | Ontology | Sparkles 4T (ms) | Konclude 4T (ms) | Konclude status | Sparkles 1T (ms) |
 |---|---:|---:|---|---:|

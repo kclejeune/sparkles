@@ -8,7 +8,7 @@ description: Bulk loading, memory footprint, disk spill, compaction and durable 
 needed to turn RDF files into a queryable database. Only Sparkles, QLever and
 Fluree ran on the full English DBpedia dataset.
 
-## Size a deployment
+## Sizing and write workloads
 
 - [English DBpedia](dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) tests 1.24 billion input lines under a 14 GiB cap where the index exceeds RAM.
 - [Memory and disk](memory/RESULTS.md#memory-and-the-speed-it-buys) separates block-cache budgets, index sizes, streaming execution and disk spill.

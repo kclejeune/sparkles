@@ -6,7 +6,7 @@ description: Published OWL 2 EL classification results on GO, ChEBI lite and ORE
 
 OWL 2 EL classification computes the full subclass and equivalence hierarchy of ontologies written in the polynomial-time EL profile, using the Gene Ontology, ChEBI lite, and the 298-ontology ORE 2015 EL corpus. Sparkles classifies OWL 2 EL ontologies in memory with a parallel saturation engine, and every comparison below ran on the quiet Intel `forge` benchmark host unless noted otherwise.
 
-On `forge` at 8 threads (post-parse), Sparkles classifies GO in 77 ms (ELK 579 ms, Konclude 1.32 s) and ChEBI lite in 393 ms (ELK 2,591 ms, Konclude 4.16 s), and completes all 298 ORE 2015 EL ontologies in 73.84 s at 4 threads with zero timeouts. ELK remains faster on large structural removals in incremental edit benchmarks, while Konclude and HermiT also derive seven extra direct edges on GO from its single inverse-property axiom.
+On `forge` at 8 threads (post-parse), Sparkles classifies GO in 77 ms (ELK 579 ms, Konclude 1.32 s) and ChEBI lite in 393 ms (ELK 2,591 ms, Konclude 4.16 s), and completes all 298 ORE 2015 EL ontologies in 73.84 s at 4 threads with zero timeouts. ELK is faster on large structural removals in incremental edit benchmarks, while Konclude and HermiT also derive seven extra direct edges on GO from its single inverse-property axiom.
 
 [Comparison methods](reference/README.md) · [Full EL and DL report](el-classification/RESULTS.md) · [Methodology](el-classification/README.md)
 
@@ -57,6 +57,6 @@ All rows are 3-run `forge` medians from RDF/XML input to functional-style output
 
 ## Incremental EL edits and restart reload
 
-Sparkles tracks inter-context dependencies so small ontology edits clear only affected contexts instead of reclassifying the full hierarchy. Large structural removals remain faster in ELK. Persisted classifications reload with SHA-256 verification instead of re-running saturation on startup.
+Sparkles tracks inter-context dependencies so small ontology edits clear only affected contexts instead of reclassifying the full hierarchy. ELK is faster on large structural removals. Persisted classifications reload with SHA-256 verification instead of re-running saturation on startup.
 
 See [incremental classification against ELK](el-classification/RESULTS.md#incremental-classification-against-elk), [kept classification reload](el-classification/RESULTS.md#kept-classification-reload) and [ROBOT workflows](el-classification/RESULTS.md#robot) for the complete tables and provenance records.

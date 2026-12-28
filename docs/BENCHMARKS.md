@@ -28,7 +28,7 @@ Omitted points cover Fluree's `count-all` (recovered separately), Fluree's `opti
 
 ### Reasoning and ontologies
 
-- **OWL 2 EL (Forge):** 8-thread post-parse classification takes 77 ms on GO (ELK 579 ms) and 393 ms on ChEBI lite (ELK 2,591 ms), with all 298 ORE 2015 EL ontologies finishing in 73.84 s at 4 threads; ELK remains faster on large structural removals ([OWL 2 EL](benchmarks/owl-el.md)).
+- **OWL 2 EL (Forge):** 8-thread post-parse classification takes 77 ms on GO (ELK 579 ms) and 393 ms on ChEBI lite (ELK 2,591 ms), with all 298 ORE 2015 EL ontologies finishing in 73.84 s at 4 threads; ELK is faster on large structural removals ([OWL 2 EL](benchmarks/owl-el.md)).
 - **OWL 2 DL (Forge, 4T, 120 s / 10 GiB caps):** all 591 ORE 2015 DL ontologies finish in 292.37 s (zero timeouts or OOMs), beating Konclude 0.7.0-1138 across 580 common strict files at 184.26 versus 904.27 s (552/580 wins); 1 of 580 lacks a carried-over oracle entry ([OWL 2 DL](benchmarks/owl-dl.md)).
 - **OWL 2 RL and QL (Forge):** LUBM(100) RL closure finishes in 21.08 s at 20T versus 305.34 s total for single-threaded Nemo 0.10.1, and QL rewriting beats Ontop 5.5.0 on verified LUBM (14/14, 25.58x geomean) and NPD (26/31 exact bags, 71.35x geomean); OWL2Bench `q20` is excluded for extra reflexive rows ([OWL 2 RL and QL](benchmarks/owl-rl-ql.md)).
 
