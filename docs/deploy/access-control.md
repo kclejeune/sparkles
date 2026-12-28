@@ -1,25 +1,26 @@
 ---
-description: Require authentication, terminate TLS, and enforce dataset, graph, branch, endpoint and triple grants before exposing Sparkles.
+description: Require authentication, terminate TLS, enforce dataset, graph, and triple grants, and restrict outbound network requests.
 ---
 
-# Access control
+# Access control and security
 
-Sparkles binds loopback with full local access by default and refuses non-loopback binds
-without authentication or `--allow-open-network`. Configure auth and grants before
-exposing the server beyond loopback.
+Sparkles listens on loopback (`127.0.0.1:3030`) with full local access by default and
+refuses to bind a non-loopback address unless authentication is configured or
+`--allow-open-network` is passed explicitly. Configure authentication, terminate TLS, and
+verify effective grants before exposing a server beyond loopback.
 
 ```mermaid
 flowchart TD
     req["Caller request"] --> auth["Auth (Basic, Bearer, OIDC, mTLS)"]
     auth --> acl["Unioned grants (dataset, graph, triple)"]
-    acl --> guard["Policy and outbound guards"]
+    acl --> guard["Host, CORS, and outbound guards"]
     guard --> eng["Query and write engine"]
 ```
 
-## Enabling authentication
+## Authentication and TLS
 
-With an auth TOML file, anonymous callers keep only `[anonymous]` grants (none by default)
-and invalid credentials return `401`.
+Starting the server with an auth TOML file denies anonymous access by default (keeping
+only explicit `[anonymous]` grants) and returns `401` on invalid credentials.
 
 ```sh
 sparkles serve --host 0.0.0.0 --port 3030 \
@@ -27,81 +28,117 @@ sparkles serve --host 0.0.0.0 --port 3030 \
   --auth-config /etc/sparkles/auth.toml
 ```
 
-Sparkles supports HTTP Basic, scoped bearer tokens, OIDC JWTs, Cloudflare Access headers,
-trusted proxy headers and [client certificates](../API.md#client-certificates) over
-hot-reloading TLS ([principals](../API.md#principals-and-credentials),
-[TLS](../USAGE.md#tls)).
+Sparkles authenticates callers through HTTP Basic, scoped bearer tokens, OIDC JWTs,
+Cloudflare Access headers, trusted proxy headers, or mutual TLS client certificates.
+Native TLS (`--tls-cert` and `--tls-key`) checks PEM files once a minute and reloads on
+`SIGHUP` without dropping the listener, keeping the active certificate pair if a renewed
+file fails validation.
 
-## Grant evaluation
+Manage sessions, scoped API tokens, and effective caller permissions over HTTP or in
+**Admin > Tokens** (`/ui/admin/tokens`):
 
-User and role grants combine by union, so a narrower grant never revokes wider role
-access. Token scopes narrow an owner's effective rights.
+```http
+GET    /$/whoami
+POST   /$/auth/login
+POST   /$/auth/logout
+GET    /$/auth/tokens
+POST   /$/auth/tokens
+DELETE /$/auth/tokens/{id}
+```
 
-- **Anonymous without grant:** receives a `401` challenge.
-- **Signed-in without dataset grant:** receives `404` to hide dataset existence.
-- **Read-only on update:** receives `403`.
-- **Dataset admin creating dataset:** receives `403`, since creation requires
+Inspect effective permissions for a bearer token before rolling out policy changes:
+
+```sh
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  https://sparql.example.org/$/whoami
+```
+
+Revoking a token or session closes its active streams immediately.
+
+## Grants and union semantics
+
+User and role grants combine strictly by union, with no deny rules: a narrower grant never
+revokes wider access granted by another role. Token scopes narrow an owner's effective
+rights.
+
+- **Anonymous without grant:** receives `401` with an authentication challenge.
+- **Signed-in without dataset grant:** receives `404` so unauthorized callers cannot
+  enumerate dataset names.
+- **Read-only caller on write:** receives `403`.
+- **Dataset admin creating a dataset:** receives `403`, because dataset creation requires
   `server-admin`.
-- **Read-only server:** rejects every write, including admin writes.
+- **Read-only server:** rejects every write and admin mutation globally (dry runs can be
+  admitted separately with `--allow-dry-runs`).
 
-Revoking a credential closes its active streams. Audit effective rights via the
-[permissions route](../API.md#permissions) before rolling out changes.
+### Dataset, graph, and triple scopes
 
-## Scoped protections
-
-### Graph and triple grants
-
-Named-graph grants exclude the default graph unless listed explicitly.
+Named-graph grants exclude the default graph unless listed explicitly. This `auth.toml`
+snippet grants a reader access to one public graph and allows whole-dataset replication:
 
 ```toml
+version = 1
+
+[[users]]
+name = "catalog-reader"
+password_hash = "argon2id$..."
+
 [[users.grants]]
 dataset = "books"
 level = "read"
 graphs = ["urn:catalog:public"]
 endpoints = ["query", "gsp-r"]
-```
 
-Triple protections filter further by predicate, subject class, graph or caller-bound
-pattern, though visible triples can still reference IRIs from hidden facts. Restricted
-readers get `403` on dataset validation routes to avoid leaking hidden shapes or counts.
-
-### Replication grants
-
-Replicas need whole-dataset read access on `replication` (graph-restricted grants cannot
-replicate), or mutual TLS peer certificates in `--peer-roster-file` or `[[peers]]`.
-
-```toml
 [[users.grants]]
 dataset = "books"
 level = "read"
 endpoints = ["replication"]
 ```
 
-### Views, MCP and metrics
+Triple protections filter further by predicate, subject class, graph, or caller-bound
+pattern, though visible triples can still reference IRIs that also appear in hidden facts.
+Restricted readers receive `403` on dataset validation routes so shapes and violation
+counts cannot reveal hidden triples.
 
-Incremental view grants still require query endpoint access. A protection or a grant
-limited to some graphs also restricts [graph views](../querying/incremental-views.md#read-restrictions-and-declassification):
-administrators alone read a graph that a view wrote without declassification. Metrics scraping and outbound
-federation (`SERVICE`, HTTP `LOAD`) use separate `metrics` and `federate` grants.
+### Views, replication, metrics, and MCP
 
-HTTP MCP filters tools by caller profile and requires `--mcp-allow-update` plus write
-grants for mutations ([MCP over HTTP](../USAGE.md#over-http),
-[agent memory grants](../USAGE.md#agent-memory-grants)).
+Replicas need whole-dataset read access on the `replication` endpoint (graph-restricted
+grants cannot replicate) or mutual TLS peer certificates in `--peer-roster-file`.
 
-## Network and outbound policy
+Incremental view queries still require query endpoint access, and any graph restriction or
+triple protection blocks non-admin reads on graphs written by a view without explicit
+declassification ([Incremental views](../features/incremental-views.md)). Prometheus
+scraping and outbound federation use separate `metrics` and `federate` server permissions.
 
-- **Host allowlist:** open servers reject unknown `Host` headers with `421` unless listed
-  in `--public-host`.
-- **CORS:** open servers reject cross-origin writes with `403` unless explicitly allowed.
-- **Outbound requests:** private IPs are blocked by default. `--outbound-allow` is an
-  exclusive allowlist (hostnames resolving to private IPs need the IP or CIDR allowed
-  too). `--no-service` blocks `SERVICE` only, not HTTP `LOAD`
-  ([outbound policy](../USAGE.md#outbound-requests-service-and-load)).
-- **Rate limits:** protect shared endpoints with `--rate-limit` or a config file; trust
-  forwarded IPs only from listed proxy CIDRs.
+HTTP MCP filters tools by caller profile, advertises RFC 9728 OAuth protected-resource
+metadata when OIDC is enabled, and requires `--mcp-allow-update` plus write grants for
+mutations ([MCP server and grounded Ask](../features/mcp-and-ask.md)).
 
-## Next steps
+## Network, CORS, and outbound guards
 
-- [Access control and protocols](../server/README.md) details SPARQL, GraphQL, stored
-  queries, the resource catalog and linked-data publishing.
-- [Backup and restore](backup-and-restore.md) protects data before going live.
+Exposed servers enforce browser and outbound SSRF protections by default:
+
+- **Host allowlist:** open servers answer only IP literals, `localhost`, `--host`, and
+  `--public-host` names, rejecting any other Host header with status 421 to stop DNS
+  rebinding.
+- **Cross-origin writes:** browsers receive no CORS headers by default, and open servers
+  reject cross-origin writes with status 403 unless the origin is listed in
+  `--cors-origin` or `cors.origins`.
+- **Outbound `SERVICE` and `LOAD`:** servers block loopback, private, shared, and
+  unique-local addresses by default. Link-local addresses (such as cloud metadata
+  endpoints) always require an explicit address or CIDR entry in `--outbound-allow`, which
+  turns it into an exclusive allowlist; hostnames resolving to private IPs need that IP or
+  CIDR allowed too.
+- **Disabling federation:** passing `--no-service` disables federated `SERVICE` calls only
+  and does not block HTTP `LOAD`.
+- **Rate limits and proxies:** protect shared endpoints with `--rate-limit` or
+  `--rate-limit-config`, and trust forwarded client IPs only from listed proxy CIDRs or
+  `unix`.
+
+## Reference and next steps
+
+- **Full auth schema and flags:** [Config, flags, and environment](../reference/configuration.md)
+  documents all `auth.toml`, TLS, OIDC, and rate-limit options.
+- **Auth endpoints and headers:** [HTTP and protocol API](../reference/http-api.md) covers
+  OIDC callbacks, device flow, and token endpoints.
+- **Data protection:** [Backup, restore, and replication](backup-and-replication.md)
+  configures encrypted backups and authenticated read replicas.
