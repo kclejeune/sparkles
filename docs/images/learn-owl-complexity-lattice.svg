@@ -92,8 +92,8 @@
   <text x="84" y="293" fill="var(--sp-fg)" font-size="12">DL-Lite_R · query rewrite</text>
   <text x="84" y="310" fill="var(--sp-muted-fg)" font-size="12">Zero materialization</text>
   <rect x="82" y="320" width="168" height="36" rx="6" fill="var(--sp-muted)" />
-  <text x="90" y="334" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">No chains, sameAs,</text>
-  <text x="90" y="350" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">transitivity, or LHS ⊓</text>
+  <text x="90" y="334" fill="var(--sp-muted-fg)" font-size="12" class="mono">No chains, sameAs,</text>
+  <text x="90" y="350" fill="var(--sp-muted-fg)" font-size="12" class="mono">transitivity, or LHS ⊓</text>
 
   <!-- Tier 2: OWL 2 RL (center) -->
   <rect x="272" y="250" width="188" height="114" rx="10" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.6" />
@@ -110,7 +110,7 @@
   <rect x="472" y="250" width="188" height="114" rx="10" fill="var(--sp-card)" stroke="var(--sp-ok)" stroke-width="1.6" />
   <text x="484" y="272" fill="var(--sp-fg)" font-size="14" font-weight="700">OWL 2 EL</text>
   <rect x="562" y="257" width="92" height="21" rx="10" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1" />
-  <text x="608" y="271" text-anchor="middle" fill="var(--sp-ok)" font-size="11.5" font-weight="700" class="mono">PTIME comb.</text>
+  <text x="608" y="271" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="700" class="mono">PTIME comb.</text>
   <text x="484" y="293" fill="var(--sp-fg)" font-size="12">EL++ · TBox classify</text>
   <text x="484" y="310" fill="var(--sp-muted-fg)" font-size="12">Huge ∃ hierarchies</text>
   <rect x="482" y="320" width="168" height="36" rx="6" fill="var(--sp-muted)" />

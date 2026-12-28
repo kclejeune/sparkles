@@ -61,9 +61,9 @@
   <line x1="288" y1="84" x2="310" y2="108" stroke="var(--sp-ok)" stroke-width="1.6" />
   <line x1="273" y1="84" x2="273" y2="146" stroke="var(--sp-brand)" stroke-width="1.5" stroke-dasharray="4 3" />
   <rect x="203" y="108" width="68" height="22" rx="5" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.2" />
-  <text x="237" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="11.5" font-weight="600">Approved</text>
+  <text x="237" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="600">Approved</text>
   <rect x="275" y="108" width="68" height="22" rx="5" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.2" />
-  <text x="309" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="11.5" font-weight="600">Approved</text>
+  <text x="309" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="600">Approved</text>
   <rect x="228" y="148" width="90" height="24" rx="5" fill="var(--sp-card)" stroke="var(--sp-brand)" stroke-width="1.2" stroke-dasharray="4 3" />
   <text x="273" y="164" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600">? unseen</text>
 
@@ -74,9 +74,9 @@
   <line x1="416" y1="84" x2="394" y2="108" stroke="var(--sp-ok)" stroke-width="1.6" />
   <line x1="446" y1="84" x2="468" y2="108" stroke="var(--sp-danger)" stroke-width="1.6" />
   <rect x="361" y="108" width="68" height="22" rx="5" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.2" />
-  <text x="395" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="11.5" font-weight="600">Approved</text>
+  <text x="395" y="123" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="600">Approved</text>
   <rect x="438" y="108" width="60" height="22" rx="5" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.2" />
-  <text x="468" y="123" text-anchor="middle" fill="var(--sp-danger)" font-size="11.5" font-weight="600">Legacy</text>
+  <text x="468" y="123" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="600">Legacy</text>
   <text x="431" y="162" text-anchor="middle" fill="var(--sp-danger)" font-size="12" font-weight="600" class="mono">Legacy ⊥ Approved</text>
 
   <!-- Column 3: svc-C -->

@@ -175,7 +175,7 @@ flowchart TD
     q3 -->|"Yes (individuals)"| r5["owl:sameAs<br/>+ strict gate"]
     q3 -->|"No"| q4{"One class subsumes<br/>the other (A ⊑ B)?"}
     q4 -->|"Yes"| r3["One-way rdfs:subClassOf<br/>bridge + classify"]
-    q4 -->|"No (overlap only)"| r6["SSSOM + skos:closeMatch<br/>(non-entailing)"]
+    q4 -->|"No (overlap only)"| r6["SSSOM + skos:closeMatch<br/>(no class subsumption)"]
 ```
 
 ### Soft mappings with SSSOM and SKOS
