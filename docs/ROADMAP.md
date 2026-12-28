@@ -74,8 +74,8 @@ F and C queries).
 ### Wave F. Bindings parity, web UI and operational completion
 
 Remaining Wave F work closes narrow F1 and F2 follow-ups (MCP and web UI
-analysis workflows, sorted batch probe timing, Phase 1 mapping gaps,
-writers that wait behind `DESCRIBE` callbacks and parallel `LATERAL` measurements),
+analysis workflows, sorted batch probe timing, writers that wait behind
+`DESCRIBE` callbacks and parallel `LATERAL` measurements),
 verifies hosted package and server publications including the `windows-storage` CI job
 (58, 59), completes post-publication compatibility
 checks (60), reruns multi-dataset recovery and Demos 2.1 and 2.4 against
@@ -89,20 +89,13 @@ grants and paged thesaurus trees.
 
 ### Pre-0.1.0 expanded release queue
 
-Before tagging 0.1.0, Sparkles completes six additional release streams
+Before tagging 0.1.0, Sparkles completes five additional release streams
 combining newly scoped operational work with items promoted from later tiers.
 
 - **Named storage formats and default switch:** confirm the `partitioned` default
   of new datasets against `flat` on quiet Intel hardware under item 1772, together
   with items 14, 1490, 847 and 1097, before the release. Items 1780 and 1781 track
   the `lsm` promotion blockers and the remaining `partitioned` build paths.
-- **Progress, ETA and live observability:** add bulk-load progress, ETA and
-  per-file multi-bar reporting across core, the `/$/tasks` endpoint, CLI
-  standard error in normal and quiet mode, and the Web UI (1773). Expose live
-  in-flight query telemetry alongside `sparkles running` and `sparkles tasks`
-  CLI subcommands (1774). Unify progress, ETA and quiet-mode bars across
-  indexing, compaction, reasoning, OWL classification, backup, snapshot, clone,
-  dump, graph algorithms and view builds (1775).
 - **Benchmark gap closures:** close the OWL 2 RL reasoning RAM gap against Nemo
   0.10.1 (845, 862, 864) and reduce 16-reader resident memory below QLever (40,
   88). Close the Node.js 500k export gap against N3.js with Comunica and tiny
@@ -113,20 +106,36 @@ combining newly scoped operational work with items promoted from later tiers.
   QLever (572, 1776), and ship executor fast paths for filter-only hash join
   key sets, ID-decided `FILTER` comparisons, first-rows inner hash joins and
   parallel partitioned grouping (852, 855, 947, 1066).
-- **Operational completeness and polish:** close narrow operational fixes
-  (1758, 1759, 1760, 1761, 1765, 1165) and browser E2E CI coverage (1158), and
-  expose branch and component rank detail for citations (1770). Ship
-  multi-threaded RDF/XML loading (669), and typed `sparkles-client` admin routes
-  with opt-in proactive rate-limit pacing from the `RateLimit` header (47). Close
-  the remaining JSON-LD 1.1 processing and framing gaps (1782).
+- **Operational completeness and polish:** confirm quiet Intel timing for shared
+  view worker-pool concurrency and key-probe filtered target preflight (1760,
+  1765), add browser E2E CI coverage (1158), complete remaining multi-threaded
+  RDF/XML loading (669), finish typed `sparkles-client` admin routes with opt-in
+  proactive rate-limit pacing (47), and close remaining JSON-LD 1.1 processing
+  and framing gaps (1782).
 - **Product, AI, ontology and web workbench:** measure the overhead of live query
   profiling and ship verified rewrites (27), compiled agent memory briefs (1332)
   and locality modules for grounding (1731).
 - **Security, authentication and tiered operations:** record PKCS#11 acceptance
-  on CAC, PIV and YubiKey hardware (63). Finish the encryption phases beyond repository key
-  wrapping with CNSA 2.0-aligned defaults (65).
+  on CAC, PIV and YubiKey hardware (63). Finish remaining encrypted backup
+  repository key workflows (API, UI, NixOS, recovery export, Vault/cloud KMS and
+  scheme-2 measurements) with CNSA 2.0-aligned defaults (65 Phases 1–2).
 
 [Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
+
+### Release 0.2.0
+
+The 0.2.0 release extends Sparkles with automatic primary failover, cross-language
+SPARQL UDFs, first-class CDC connectors and encryption at rest for live datasets
+and derived indexes.
+
+| Item | Capability | Scope | Spec |
+|---|---|---|---|
+| `1821` | **Lease-based automatic primary failover** | Opt-in automatic failover for `main` using CAS external leases, fencing epochs, `PrimaryFailover.tla`, bounded-RPO backpressure and optional zero-RPO semi-sync receipts. | [F30](specs/F30-lease-based-automatic-failover/README.md) |
+| `1822` | **Custom SPARQL scalar and property functions** | Cross-language UDF and ARQ-style property function hooks across Rust, Python, Node.js and JVM preserving C29 budgets, cancellation and ACL isolation. | [P07](specs/P07-custom-sparql-udfs-and-property-functions/README.md) |
+| `1823` | **CDC and external index sync connectors** | Durable cursor-checkpointed RDF delta streams with asynchronous webhook, Kafka, NATS, Elasticsearch/OpenSearch and Qdrant sinks preserving MVCC and ACL isolation. | [C36](specs/C36-cdc-and-external-index-sync/README.md) |
+| `65` (Phases 3–4) | **Encryption at rest for live datasets and indexes** | Sealed dataset generations, WAL frames and decrypted-page caches (Phase 3), followed by encrypted Tantivy, vector and spatial indexes (Phase 4). | [F11](specs/F11-encryption-at-rest.md#7-encryption-at-rest-phases-3-and-4) |
+
+[Release 0.2.0 details](ROADMAP-DETAILS.md#release-020)
 
 ### Wave G. Evidence-gated breadth and distributed operation
 
