@@ -297,7 +297,7 @@ async fn declared_entries_apply_to_new_datasets() {
     .unwrap();
     let st = state(&dir.path().join("data"), Some(&f));
     let app = crate::router(st.clone());
-    let (s, v, _) = send(&app, req("GET", "/$/settings", None)).await;
+    let (s, v, _) = send(&app, req("GET", "/api/v1/server/settings", None)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["unmatched"], json!(["scratch", "slurp"]));
     for (name, kind) in [("slurp", "tdb2"), ("scratch", "mem")] {
@@ -312,13 +312,21 @@ async fn declared_entries_apply_to_new_datasets() {
         .await;
         assert!(s.is_success(), "{s} {v}");
     }
-    let (s, v, etag) = send(&app, req("GET", "/$/settings/slurp/assistant", None)).await;
+    let (s, v, etag) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/assistant", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["effective"]["enabled"], true);
     assert_eq!(v["sources"]["enabled"], "declared");
     assert_eq!(v["runtime"], json!({}));
     assert_eq!(etag.as_deref(), v["etag"].as_str());
-    let (_, v, _) = send(&app, req("GET", "/$/settings/scratch/memory", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/scratch/settings/memory", None),
+    )
+    .await;
     assert_eq!(
         v["effective"]["agentGraphs"],
         json!(["urn:x-sparkles:agents/*"])
@@ -333,12 +341,16 @@ async fn declared_entries_apply_to_new_datasets() {
     let (_, v, _) = send(&app, req("GET", "/$/assistant/slurp", None)).await;
     assert_eq!(v["enabled"], true);
     assert!(v["status"].is_object());
-    let (_, v, _) = send(&app, req("GET", "/$/settings", None)).await;
+    let (_, v, _) = send(&app, req("GET", "/api/v1/server/settings", None)).await;
     assert_eq!(v["unmatched"], json!([]));
-    let (s, v, _) = send(&app, req("GET", "/$/settings/slurp", None)).await;
+    let (s, v, _) = send(&app, req("GET", "/api/v1/datasets/slurp/settings", None)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["kinds"]["ingest"]["effective"], json!({"keepText": true}));
-    let (s, v, _) = send(&app, req("GET", "/$/settings/slurp/other", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/other", None),
+    )
+    .await;
     assert_eq!(
         (s, v["code"].as_str()),
         (StatusCode::NOT_FOUND, Some("unknown-kind"))
@@ -365,7 +377,7 @@ async fn runtime_values_persist_and_reset() {
             &app,
             req(
                 "PATCH",
-                "/$/settings/slurp/assistant",
+                "/api/v1/datasets/slurp/settings/assistant",
                 Some(json!({"historyDays": 7})),
             ),
         )
@@ -383,7 +395,11 @@ async fn runtime_values_persist_and_reset() {
     // a restart
     let st = state(&data, Some(&f));
     let app = crate::router(st.clone());
-    let (_, v, _) = send(&app, req("GET", "/$/settings/slurp/assistant", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/assistant", None),
+    )
+    .await;
     assert_eq!(v["effective"]["historyDays"], 7);
     assert_eq!(v["sources"]["historyDays"], "runtime");
     // a reload with a changed file
@@ -394,14 +410,18 @@ async fn runtime_values_persist_and_reset() {
     )
     .unwrap();
     st.settings.reload(None).unwrap();
-    let (_, v, _) = send(&app, req("GET", "/$/settings/slurp/assistant", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/assistant", None),
+    )
+    .await;
     assert_eq!(v["effective"]["historyDays"], 7);
     assert_eq!(v["effective"]["explain"], true);
     let (s, v, _) = send(
         &app,
         req(
             "DELETE",
-            "/$/settings/slurp/assistant?field=historyDays",
+            "/api/v1/datasets/slurp/settings/assistant?field=historyDays",
             None,
         ),
     )
@@ -423,9 +443,13 @@ async fn runtime_values_persist_and_reset() {
     )
     .unwrap();
     assert!(st.settings.reload(None).is_err());
-    let (_, v, _) = send(&app, req("GET", "/$/settings/slurp/assistant", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/assistant", None),
+    )
+    .await;
     assert_eq!(v["effective"]["historyDays"], 40);
-    let (_, v, _) = send(&app, req("GET", "/$/settings", None)).await;
+    let (_, v, _) = send(&app, req("GET", "/api/v1/server/settings", None)).await;
     assert!(v["error"].as_str().unwrap().contains("everything"), "{v}");
     assert!(v["readAt"].is_string());
 }
@@ -450,7 +474,7 @@ async fn a_lock_on_an_implied_default_accepts_restating_it() {
     let st = state(&dir.path().join("data"), Some(&f));
     st.create("slurp", DbType::Persistent).unwrap();
     let app = crate::router(st.clone());
-    let u = "/$/settings/slurp/memory";
+    let u = "/api/v1/datasets/slurp/settings/memory";
     let (_, v, _) = send(&app, req("GET", u, None)).await;
     assert_eq!(
         v["effective"]["retention"]["requireConsolidated"], true,
@@ -483,7 +507,7 @@ async fn locks_preconditions_and_put() {
     let st = state(&dir.path().join("data"), Some(&f));
     st.create("slurp", DbType::Persistent).unwrap();
     let app = crate::router(st.clone());
-    let u = "/$/settings/slurp/assistant";
+    let u = "/api/v1/datasets/slurp/settings/assistant";
     let (s, v, _) = send(&app, req("PATCH", u, Some(json!({"send": "documents"})))).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert_eq!(v["code"], "locked-by-config");
@@ -602,7 +626,7 @@ async fn a_new_lock_overrides_a_runtime_value() {
     let st = state(&dir.path().join("data"), Some(&f));
     st.create("slurp", DbType::Persistent).unwrap();
     let app = crate::router(st.clone());
-    let u = "/$/settings/slurp/assistant";
+    let u = "/api/v1/datasets/slurp/settings/assistant";
     let (s, _, _) = send(&app, req("PATCH", u, Some(json!({"send": "rows"})))).await;
     assert_eq!(s, StatusCode::OK);
     std::fs::write(
@@ -752,7 +776,11 @@ async fn path_finder_defaults_are_a_dataset_setting() {
     st.create("dbp", DbType::Persistent).unwrap();
     st.create("plain", DbType::Persistent).unwrap();
     let app = crate::router(st.clone());
-    let (s, v, _) = send(&app, req("GET", "/$/settings/plain/paths", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/plain/settings/paths", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v["effective"]["excludedPredicates"],
@@ -762,7 +790,11 @@ async fn path_finder_defaults_are_a_dataset_setting() {
         ])
     );
     assert_eq!(v["sources"]["excludedPredicates"], "default");
-    let (_, v, _) = send(&app, req("GET", "/$/settings/dbp/paths", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/dbp/settings/paths", None),
+    )
+    .await;
     assert_eq!(v["effective"]["excludedPredicates"], json!([subject]));
     assert_eq!(v["sources"]["excludedPredicates"], "declared");
     // a runtime change, kept in paths.json with its format member
@@ -771,7 +803,7 @@ async fn path_finder_defaults_are_a_dataset_setting() {
         &app,
         req(
             "PATCH",
-            "/$/settings/dbp/paths",
+            "/api/v1/datasets/dbp/settings/paths",
             Some(json!({"excludedPredicates": both})),
         ),
     )
@@ -789,7 +821,7 @@ async fn path_finder_defaults_are_a_dataset_setting() {
         &app,
         req(
             "PATCH",
-            "/$/settings/dbp/paths",
+            "/api/v1/datasets/dbp/settings/paths",
             Some(json!({"excludedPredicates": ["dc subject"]})),
         ),
     )
@@ -817,7 +849,11 @@ async fn the_refresh_threshold_is_a_dataset_setting() {
     st.create("wiki", DbType::Persistent).unwrap();
     st.create("fixed", DbType::Persistent).unwrap();
     let app = crate::router(st.clone());
-    let (s, v, _) = send(&app, req("GET", "/$/settings/wiki/backup", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/wiki/settings/backup", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v["effective"],
@@ -827,7 +863,7 @@ async fn the_refresh_threshold_is_a_dataset_setting() {
     let patch = |ds: &str, n: Value| {
         req(
             "PATCH",
-            &format!("/$/settings/{ds}/backup"),
+            &format!("/api/v1/datasets/{ds}/settings/backup"),
             Some(json!({"refresh": {"notifyAfterFailures": n}})),
         )
     };
@@ -853,13 +889,21 @@ async fn the_refresh_threshold_is_a_dataset_setting() {
             let body = json!({ "refresh": bad });
             let (s, v, _) = send(
                 &app,
-                req(method, "/$/settings/wiki/backup", Some(body.clone())),
+                req(
+                    method,
+                    "/api/v1/datasets/wiki/settings/backup",
+                    Some(body.clone()),
+                ),
             )
             .await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{method} {body}: {v}");
         }
     }
-    let (_, v, _) = send(&app, req("GET", "/$/settings/wiki/backup", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/wiki/settings/backup", None),
+    )
+    .await;
     assert_eq!(v["effective"]["refresh"]["notifyAfterFailures"], 2, "{v}");
     for declared in [
         json!({"defaults": {"backup": {"refresh": [3]}}}),
@@ -892,10 +936,18 @@ async fn scratch_branch_ttl_is_a_dataset_setting() {
     st.create("wiki", DbType::Persistent).unwrap();
     st.create("plain", DbType::Persistent).unwrap();
     let app = crate::router(st.clone());
-    let (_, v, _) = send(&app, req("GET", "/$/settings/wiki/memory", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/wiki/settings/memory", None),
+    )
+    .await;
     assert_eq!(v["effective"]["scratchBranches"]["ttl"], "12h", "{v}");
     assert_eq!(v["sources"]["scratchBranches.ttl"], "declared", "{v}");
-    let (_, v, _) = send(&app, req("GET", "/$/settings/plain/memory", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/plain/settings/memory", None),
+    )
+    .await;
     assert!(v["effective"].get("scratchBranches").is_none(), "{v}");
     // values out of range, in the wrong unit or not durations are refused
     for bad in ["", "0s", "30s", "3651d", "abc", "-1h", "1.5", "12 parsecs"] {
@@ -903,7 +955,7 @@ async fn scratch_branch_ttl_is_a_dataset_setting() {
             &app,
             req(
                 "PATCH",
-                "/$/settings/plain/memory",
+                "/api/v1/datasets/plain/settings/memory",
                 Some(json!({"scratchBranches": {"ttl": bad}})),
             ),
         )
@@ -918,7 +970,7 @@ async fn scratch_branch_ttl_is_a_dataset_setting() {
         &app,
         req(
             "PATCH",
-            "/$/settings/plain/memory",
+            "/api/v1/datasets/plain/settings/memory",
             Some(json!({"scratchBranches": {"ttl": 3600}})),
         ),
     )
@@ -928,7 +980,7 @@ async fn scratch_branch_ttl_is_a_dataset_setting() {
         &app,
         req(
             "PATCH",
-            "/$/settings/plain/memory",
+            "/api/v1/datasets/plain/settings/memory",
             Some(json!({"scratchBranches": {"limit": "1h"}})),
         ),
     )
@@ -943,7 +995,7 @@ async fn scratch_branch_ttl_is_a_dataset_setting() {
             &app,
             req(
                 "PATCH",
-                "/$/settings/plain/memory",
+                "/api/v1/datasets/plain/settings/memory",
                 Some(json!({"scratchBranches": {"ttl": ok}})),
             ),
         )
@@ -963,7 +1015,7 @@ async fn scratch_branch_ttl_is_a_dataset_setting() {
         &app,
         req(
             "PATCH",
-            "/$/settings/plain/memory",
+            "/api/v1/datasets/plain/settings/memory",
             Some(json!({"scratchBranches": null, "agentGraphs": ["urn:x:a/*"]})),
         ),
     )
@@ -994,7 +1046,7 @@ async fn scratch_branch_limits_are_layered_settings() {
     let st = state(&dir.path().join("data"), Some(&f));
     st.create("wiki", DbType::Persistent).unwrap();
     let app = crate::router(st.clone());
-    let u = "/$/settings/wiki/memory";
+    let u = "/api/v1/datasets/wiki/settings/memory";
     let (_, v, _) = send(&app, req("GET", u, None)).await;
     assert_eq!(
         v["effective"]["scratchBranches"]["maxPerPrincipal"], 5,
@@ -1163,22 +1215,26 @@ async fn settings_changes_are_recorded() {
         let st = state(&data, None);
         st.create("slurp", DbType::Persistent).unwrap();
         let app = crate::router(st);
-        let (s, v, _) = send(&app, req("GET", "/$/settings/slurp/history", None)).await;
+        let (s, v, _) = send(
+            &app,
+            req("GET", "/api/v1/datasets/slurp/settings/history", None),
+        )
+        .await;
         assert_eq!((s, &v["entries"]), (StatusCode::OK, &json!([])), "{v}");
         for (method, uri, body) in [
             (
                 "PATCH",
-                "/$/settings/slurp/assistant",
+                "/api/v1/datasets/slurp/settings/assistant",
                 json!({"historyDays": 7}),
             ),
             (
                 "PATCH",
-                "/$/settings/slurp/assistant",
+                "/api/v1/datasets/slurp/settings/assistant",
                 json!({"historyDays": 7}),
             ),
             (
                 "PATCH",
-                "/$/settings/slurp/assistant",
+                "/api/v1/datasets/slurp/settings/assistant",
                 json!({"historyDays": 9, "send": "rows"}),
             ),
             (
@@ -1205,7 +1261,7 @@ async fn settings_changes_are_recorded() {
             &app,
             req(
                 "PATCH",
-                "/$/settings/slurp/assistant",
+                "/api/v1/datasets/slurp/settings/assistant",
                 Some(json!({"send": "everything"})),
             ),
         )
@@ -1214,7 +1270,11 @@ async fn settings_changes_are_recorded() {
     }
     let st = state(&data, None);
     let app = crate::router(st.clone());
-    let (_, v, _) = send(&app, req("GET", "/$/settings/slurp/history", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/history", None),
+    )
+    .await;
     let entries = v["entries"].as_array().unwrap();
     let kinds: Vec<_> = entries
         .iter()
@@ -1248,7 +1308,7 @@ async fn settings_changes_are_recorded() {
         &app,
         req(
             "GET",
-            "/$/settings/slurp/history?kind=assistant&limit=1",
+            "/api/v1/datasets/slurp/settings/history?kind=assistant&limit=1",
             None,
         ),
     )
@@ -1258,7 +1318,11 @@ async fn settings_changes_are_recorded() {
     for bad in ["limit=0", "limit=1001", "kind=nope", "other=1"] {
         let (s, _, _) = send(
             &app,
-            req("GET", &format!("/$/settings/slurp/history?{bad}"), None),
+            req(
+                "GET",
+                &format!("/api/v1/datasets/slurp/settings/history?{bad}"),
+                None,
+            ),
         )
         .await;
         assert!(s.is_client_error(), "{bad}: {s}");
@@ -1268,7 +1332,11 @@ async fn settings_changes_are_recorded() {
     let ds = st.get("slurp").unwrap();
     let file = ds.store.root().unwrap().join("settings-log.jsonl");
     std::fs::write(&file, "{\"format\":2}\n").unwrap();
-    let (s, v, _) = send(&app, req("GET", "/$/settings/slurp/history", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/history", None),
+    )
+    .await;
     assert!(s.is_server_error(), "{s} {v}");
     assert!(
         v["error"].as_str().unwrap().contains("newer release"),
@@ -1278,13 +1346,17 @@ async fn settings_changes_are_recorded() {
         &app,
         req(
             "PATCH",
-            "/$/settings/slurp/assistant",
+            "/api/v1/datasets/slurp/settings/assistant",
             Some(json!({"historyDays": 1})),
         ),
     )
     .await;
     assert!(!s.is_success(), "{v}");
-    let (_, v, _) = send(&app, req("GET", "/$/settings/slurp/assistant", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/assistant", None),
+    )
+    .await;
     assert_eq!(v["effective"]["historyDays"], 9);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"format\":2}\n");
 }
@@ -1302,14 +1374,18 @@ async fn the_settings_history_redacts_user_information_in_names() {
             &app,
             req(
                 "PUT",
-                "/$/settings/slurp/memory",
+                "/api/v1/datasets/slurp/settings/memory",
                 Some(json!({"agents": {agent: {"sparqlUpdates": "review"}}})),
             ),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{v}");
     }
-    let (s, v, _) = send(&app, req("GET", "/$/settings/slurp/history", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/history", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["entries"].as_array().unwrap().len(), 2, "{v}");
     let ds = st.get("slurp").unwrap();
@@ -1335,12 +1411,16 @@ async fn an_in_memory_dataset_has_a_settings_history() {
         &app,
         req(
             "PATCH",
-            "/$/settings/m/assistant",
+            "/api/v1/datasets/m/settings/assistant",
             Some(json!({"historyDays": 3})),
         ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (_, v, _) = send(&app, req("GET", "/$/settings/m/history", None)).await;
+    let (_, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/m/settings/history", None),
+    )
+    .await;
     assert_eq!(v["entries"][0]["changes"][0]["new"], 3, "{v}");
 }

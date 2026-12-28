@@ -1208,7 +1208,7 @@ impl Auth {
     ///
     /// `admission`: the request's standing under the pre-authentication limit, charged
     /// before a password is verified; `client`: the network of the client, whose
-    /// password verifications are capped; `resource`: the identifier of `/$/mcp` when
+    /// password verifications are capped; `resource`: the identifier of `/mcp` when
     /// the request goes there and the endpoint is an OAuth protected resource, which
     /// OIDC access tokens may then name as their audience.
     pub async fn authenticate(
@@ -1557,7 +1557,7 @@ impl Auth {
 
     /// An access token of the OIDC provider on the API: an `oidc:` principal with the
     /// token's groups, admitted and mapped to roles like a UI login. Its `sparkles:`
-    /// scopes bound its grants when it carries any, and always when only the `/$/mcp`
+    /// scopes bound its grants when it carries any, and always when only the `/mcp`
     /// resource accepted it (a token for the resource without such scopes gets nothing).
     async fn access_token_principal(
         &self,

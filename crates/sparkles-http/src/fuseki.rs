@@ -21,7 +21,7 @@ mod validate;
 
 /// The routes, merged into `http::router` before its layers.
 pub(super) fn routes() -> Router<Arc<AppState>> {
-    let r = Router::new()
+    Router::new()
         .route("/$/stats", get(stats_all).post(stats_all))
         .route("/$/backups-list", get(backups_list).post(backups_list))
         .route(
@@ -38,12 +38,8 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/$/validate/langtag",
             get(validate::langtag).post(validate::langtag),
         )
-        .route("/{ds}/{*graph}", any(direct));
-    // Fuseki's alias of `/$/backup/{ds}`; with the `backup` feature the repository
-    // routes answer it (`backup::http::create_backup_or_dump`)
-    #[cfg(not(feature = "backup"))]
-    let r = r.route("/$/backups/{ds}", axum::routing::post(super::backup));
-    r
+        .route("/{ds}/{*graph}", any(direct))
+        .route("/$/backups/{ds}", axum::routing::post(super::backup))
 }
 
 // ------------------------------------------------------- dataset descriptions ------
@@ -230,6 +226,91 @@ fn backup_dataset<'a>(file: &str, names: &'a [String]) -> Option<&'a str> {
 
 // ------------------------------------------------------------ direct naming ------
 
+/// Normalize only dataset protocol spellings before Axum selects a route. Direct
+/// graph names otherwise retain their original encoding and trailing slashes.
+pub(super) fn normalize_protocol(uri: &mut Uri) -> ApiResult<()> {
+    let Some((dataset, suffix)) = uri.path().strip_prefix('/').and_then(|p| p.split_once('/'))
+    else {
+        return Ok(());
+    };
+    if !sparkles_runtime::state::valid_name(
+        &percent_encoding::percent_decode_str(dataset).decode_utf8_lossy(),
+    ) {
+        return Ok(());
+    }
+    let decoded = percent_encoding::percent_decode_str(suffix).decode_utf8_lossy();
+    let canonical = match decoded.trim_end_matches('/') {
+        "query" | "sparql" => "sparql",
+        service @ ("" | "get" | "data" | "update" | "upload" | "patch" | "prefixes") => service,
+        _ => return Ok(()),
+    };
+    if suffix == canonical && !canonical.is_empty() {
+        return Ok(());
+    }
+    let mut target = format!("/{dataset}");
+    if !canonical.is_empty() {
+        target.push('/');
+        target.push_str(canonical);
+    }
+    if let Some(query) = uri.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    let invalid = || err(StatusCode::BAD_REQUEST, "invalid dataset protocol URI");
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(target.parse().map_err(|_| invalid())?);
+    *uri = Uri::from_parts(parts).map_err(|_| invalid())?;
+    Ok(())
+}
+
+/// A former native operation must not become a direct graph when its route
+/// moves or its feature is absent. Axum has decoded the wildcard exactly once.
+fn native_suffix(graph: &str) -> bool {
+    let graph = graph.trim_matches('/');
+    matches!(
+        graph,
+        "live"
+            | "live/ws"
+            | "explain"
+            | "check"
+            | "recall"
+            | "memory/link"
+            | "memory/template"
+            | "memory/timeline"
+            | "memory/episode"
+            | "memory/brief"
+            | "sparql/diff"
+            | "sparql/diagnose"
+            | "sparql/explain"
+            | "ask"
+            | "facts"
+            | "claims/resolve"
+            | "claims/review"
+            | "claims/withdraw"
+            | "claims/identities"
+            | "claims/dependents"
+            | "claims"
+            | "temporal/select"
+            | "sources"
+            | "text"
+            | "diff"
+            | "changes"
+            | "history"
+            | "shacl"
+            | "shex"
+            | "geo"
+            | "graphql"
+            | "graphql/schema"
+            | "cypher"
+    ) || graph
+        .strip_prefix("queries/")
+        .is_some_and(|name| !name.contains('/'))
+        || graph
+            .strip_prefix("mappings/")
+            .and_then(|rest| rest.strip_suffix("/run"))
+            .is_some_and(|name| !name.contains('/'))
+}
+
 /// `/{ds}/{path}` with `serve --gsp-direct-naming` (Fuseki's direct naming): the Graph
 /// Store Protocol on the graph whose IRI is the request URL without its query string.
 /// `?graph=` and `?default` do not apply. Other parameters, such as `timeout` and
@@ -237,14 +318,17 @@ fn backup_dataset<'a>(file: &str, names: &'a [String]) -> Option<&'a str> {
 #[allow(clippy::too_many_arguments)]
 async fn direct(
     st: St,
-    Path((name, _)): Path<(String, String)>,
+    Path((name, graph)): Path<(String, String)>,
     p: Extension<Principal>,
     method: axum::http::Method,
     uri: Uri,
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> ApiResult {
-    let Some(mode) = st.gsp_direct_naming.mode(&name).filter(|_| name != "$") else {
+    if !sparkles_runtime::state::valid_name(&name) || native_suffix(&graph) {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let Some(mode) = st.gsp_direct_naming.mode(&name) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     // a read-only endpoint (`fuseki:gsp-direct-r`) takes no write, whoever asks

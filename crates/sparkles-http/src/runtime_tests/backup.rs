@@ -294,7 +294,7 @@ async fn without_backups_the_routes_are_not_implemented() {
     let app = router(st);
     let r = get(&app, "/$/repositories").await;
     expect(&r, StatusCode::NOT_IMPLEMENTED, "not-implemented");
-    let r = get(&app, "/$/backups/ds").await;
+    let r = get(&app, "/api/v1/datasets/ds/backups").await;
     expect(&r, StatusCode::NOT_IMPLEMENTED, "not-implemented");
 }
 
@@ -452,9 +452,9 @@ async fn malformed_bodies_are_invalid_requests() {
         ("POST", "/$/repositories/local/protected/good/restore"),
         ("POST", "/$/repositories/local/verify"),
         ("POST", "/$/repositories/local/gc"),
-        ("POST", "/$/backups/ds"),
-        ("POST", "/$/backups/ds/local/b1/restore"),
-        ("POST", "/$/backups/ds/local/b1/verify"),
+        ("POST", "/api/v1/datasets/ds/backups"),
+        ("POST", "/api/v1/datasets/ds/backups/local/b1/restore"),
+        ("POST", "/api/v1/datasets/ds/backups/local/b1/verify"),
         ("POST", "/$/backup-policies"),
         ("POST", "/$/backup-policies/preview"),
     ] {
@@ -487,7 +487,11 @@ async fn a_read_only_server_changes_no_registration_and_restores_nothing() {
         ("POST", "/$/repositories", fs_repo("other", "/srv/o")),
         ("PUT", "/$/repositories/local", fs_repo("local", "/srv/r")),
         ("DELETE", "/$/repositories/local", J::Null),
-        ("POST", "/$/backups/ds/local/b1/restore", json!({})),
+        (
+            "POST",
+            "/api/v1/datasets/ds/backups/local/b1/restore",
+            json!({}),
+        ),
         (
             "POST",
             "/$/repositories/local/protected/b1/restore",
@@ -495,12 +499,12 @@ async fn a_read_only_server_changes_no_registration_and_restores_nothing() {
         ),
     ] {
         let r = call(&s.app, m, uri, None, body).await;
-        expect(&r, StatusCode::FORBIDDEN, "server-read-only");
+        expect(&r, StatusCode::CONFLICT, "server-read-only");
     }
     // the others pass the server check (in-memory datasets too)
     let r = post(
         &s.app,
-        "/$/backups/mem",
+        "/api/v1/datasets/mem/backups",
         json!({"repository": "local", "name": "no spaces"}),
     )
     .await;
@@ -608,17 +612,32 @@ async fn backup_requests_are_checked_in_order() {
         ],
         ..Default::default()
     });
-    let r = post(&s.app, "/$/backups/none", json!({"repository": "local"})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/none/backups",
+        json!({"repository": "local"}),
+    )
+    .await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-dataset");
-    let r = post(&s.app, "/$/backups/ds", json!({"repository": "nope"})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/ds/backups",
+        json!({"repository": "nope"}),
+    )
+    .await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-repository");
-    let r = post(&s.app, "/$/backups/ds", json!({})).await;
+    let r = post(&s.app, "/api/v1/datasets/ds/backups", json!({})).await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-repository");
-    let r = post(&s.app, "/$/backups/ds", json!({"repository": "ro"})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/ds/backups",
+        json!({"repository": "ro"}),
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-read-only");
     let r = post(
         &s.app,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "no spaces"}),
     )
     .await;
@@ -633,7 +652,12 @@ async fn backup_requests_are_checked_in_order() {
             },
         )
         .unwrap();
-    let r = post(&s.app, "/$/backups/ds", json!({"repository": "local"})).await;
+    let r = post(
+        &s.app,
+        "/api/v1/datasets/ds/backups",
+        json!({"repository": "local"}),
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "backup-in-progress");
     assert_eq!(r.body["task"], "17");
     // GC and lock breaking write: not on read-only repositories
@@ -648,7 +672,14 @@ async fn backup_requests_are_checked_in_order() {
     )
     .await;
     expect(&r, StatusCode::CONFLICT, "repository-read-only");
-    let r = call(&s.app, "DELETE", "/$/backups/ds/ro/b1", None, J::Null).await;
+    let r = call(
+        &s.app,
+        "DELETE",
+        "/api/v1/datasets/ds/backups/ro/b1",
+        None,
+        J::Null,
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-read-only");
     let r = post(
         &s.app,
@@ -672,17 +703,17 @@ async fn dataset_listings_skip_unreachable_repositories() {
         repos: vec![fs_repo("local", "/srv/r")],
         ..Default::default()
     });
-    let r = get(&s.app, "/$/backups/ds").await;
+    let r = get(&s.app, "/api/v1/datasets/ds/backups").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["dataset"], "ds");
     let id = s.st.get("ds").unwrap().store.dataset_id().to_string();
     assert_eq!(r.body["datasetId"], id.as_str());
     assert_eq!(r.body["backups"], json!([]));
     // a dataset that is not here (disaster recovery) has no live id
-    let r = get(&s.app, "/$/backups/gone").await;
+    let r = get(&s.app, "/api/v1/datasets/gone/backups").await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body["datasetId"].is_null());
-    let r = get(&s.app, "/$/backups/ds?repository=nope").await;
+    let r = get(&s.app, "/api/v1/datasets/ds/backups?repository=nope").await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-repository");
 }
 
@@ -889,7 +920,7 @@ async fn a_polling_client_never_sees_the_dataset_missing_during_a_swap() {
     for uri in [
         "/ds/sparql?query=SELECT%20(COUNT(*)%20AS%20%3Fn)%20%7B%3Fs%20%3Fp%20%3Fo%7D",
         "/$/datasets/ds",
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
     ] {
         let app = s.app.clone();
         let stop = stop.clone();
@@ -1042,18 +1073,32 @@ async fn permissions_follow_the_route_table_and_the_handlers() {
     // dave reads wiki: no repositories, but wiki's backups
     let r = call(app, "GET", "/$/repositories", Some("dave"), J::Null).await;
     assert_eq!(r.body["repositories"], json!([]));
-    let r = call(app, "GET", "/$/backups/wiki", Some("dave"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/datasets/wiki/backups",
+        Some("dave"),
+        J::Null,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let r = call(
         app,
         "POST",
-        "/$/backups/wiki",
+        "/api/v1/datasets/wiki/backups",
         Some("dave"),
         json!({"repository": "local"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = call(app, "GET", "/$/backups/secret", Some("dave"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/datasets/secret/backups",
+        Some("dave"),
+        J::Null,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // alice sees everything
     let r = call(app, "GET", "/$/repositories", Some("alice"), J::Null).await;
@@ -1160,12 +1205,15 @@ async fn e2e_backup_restore_delete_and_metrics() {
     // first backup
     let r = post(
         &s.app,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b1"}),
     )
     .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
-    assert_eq!(r.headers.get("location").unwrap(), "/$/backups/ds/local/b1");
+    assert_eq!(
+        r.headers.get("location").unwrap(),
+        "/api/v1/datasets/ds/backups/local/b1"
+    );
     let t = wait_task(&s.st, r.body["id"].as_str().unwrap()).await;
     assert_eq!(t.state, "done", "{:?}", t.message);
     let d = t.detail.unwrap();
@@ -1176,7 +1224,7 @@ async fn e2e_backup_restore_delete_and_metrics() {
         d["logicalBytes"].as_u64().unwrap(),
     );
     assert!(added > logical / 2 && added <= logical + 4096, "{d}");
-    let r = get(&s.app, "/$/backups/ds/local/b1").await;
+    let r = get(&s.app, "/api/v1/datasets/ds/backups/local/b1").await;
     assert_eq!(r.body["dataset"]["id"], ds_id.to_string().as_str());
     let files: Vec<&str> = r.body["files"]
         .as_array()
@@ -1206,7 +1254,7 @@ async fn e2e_backup_restore_delete_and_metrics() {
     update(&s, "ds", "INSERT DATA { <urn:c> <urn:p> 3 }");
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b2"}),
     )
     .await;
@@ -1215,7 +1263,9 @@ async fn e2e_backup_restore_delete_and_metrics() {
     let d = t.detail.unwrap();
     assert_eq!(d["commit"]["seq"], 4);
     assert!(d["addedBytes"].as_u64().unwrap() < 10_000, "{d}");
-    let b2 = get(&s.app, "/$/backups/ds/local/b2").await.body;
+    let b2 = get(&s.app, "/api/v1/datasets/ds/backups/local/b2")
+        .await
+        .body;
     assert!(
         b2["stats"]["newBlobs"].as_u64().unwrap() <= 5,
         "{}",
@@ -1223,7 +1273,7 @@ async fn e2e_backup_restore_delete_and_metrics() {
     );
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"target": "ds-r"}),
     )
     .await;
@@ -1257,14 +1307,14 @@ async fn e2e_backup_restore_delete_and_metrics() {
     // conflicts
     let r = post(
         &s.app,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"target": "ds-r"}),
     )
     .await;
     expect(&r, StatusCode::CONFLICT, "dataset-exists");
-    let r = post(&s.app, "/$/backups/wiki/local/b1", J::Null).await;
+    let r = post(&s.app, "/api/v1/datasets/wiki/backups/local/b1", J::Null).await;
     assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
-    let r = get(&s.app, "/$/backups/wiki/local/b1").await;
+    let r = get(&s.app, "/api/v1/datasets/wiki/backups/local/b1").await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-backup");
     // in place: head 6 → 3, a new id
     for u in [
@@ -1275,14 +1325,14 @@ async fn e2e_backup_restore_delete_and_metrics() {
     }
     let r = post(
         &s.app,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"replace": true, "identity": "keep"}),
     )
     .await;
     expect(&r, StatusCode::CONFLICT, "duplicate-dataset-id");
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"replace": true}),
     )
     .await;
@@ -1307,12 +1357,19 @@ async fn e2e_backup_restore_delete_and_metrics() {
                 .starts_with(".replaced-"))
     );
     // delete, verify, re-create
-    let r = call(&s.app, "DELETE", "/$/backups/ds/local/b1", None, J::Null).await;
+    let r = call(
+        &s.app,
+        "DELETE",
+        "/api/v1/datasets/ds/backups/local/b1",
+        None,
+        J::Null,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
     assert!(!repo.path().join("backups").join("b1.json").exists());
     let t = run(
         &s,
-        "/$/backups/ds/local/b2/verify",
+        "/api/v1/datasets/ds/backups/local/b2/verify",
         json!({"level": "data"}),
     )
     .await;
@@ -1322,12 +1379,12 @@ async fn e2e_backup_restore_delete_and_metrics() {
     // the name can be used again
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b1"}),
     )
     .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
-    let r = get(&s.app, "/$/backups/ds/local/b1").await;
+    let r = get(&s.app, "/api/v1/datasets/ds/backups/local/b1").await;
     assert_eq!(r.body["dataset"]["id"], new_id.as_str());
     // metrics
     let r = get(&s.app, "/$/metrics").await;
@@ -1389,14 +1446,16 @@ async fn repository_backup_applies_licence_policy_before_upload() {
         );
         let backup = post(
             &s.app,
-            "/$/backups/ds",
+            "/api/v1/datasets/ds/backups",
             json!({"repository": "local", "name": "b1"}),
         )
         .await;
         if policy == Policy::Enforce && terms == "CC-BY-NC-4.0" {
             expect(&backup, StatusCode::FORBIDDEN, REFUSED_CODE);
             assert_eq!(
-                get(&s.app, "/$/backups/ds/local/b1").await.status,
+                get(&s.app, "/api/v1/datasets/ds/backups/local/b1")
+                    .await
+                    .status,
                 StatusCode::NOT_FOUND
             );
         } else {
@@ -1446,7 +1505,7 @@ async fn e2e_in_memory_datasets_back_up_and_restore() {
     let head = mem.store.head_commit().seq;
     let t = run(
         &s,
-        "/$/backups/mem",
+        "/api/v1/datasets/mem/backups",
         json!({"repository": "local", "name": "m1"}),
     )
     .await;
@@ -1455,7 +1514,9 @@ async fn e2e_in_memory_datasets_back_up_and_restore() {
     assert_eq!(d["commit"]["seq"], head);
     assert_eq!(d["commit"]["quads"], 40);
     assert_eq!(d["dataset"]["id"], mem.store.dataset_id().to_string());
-    let m = get(&s.app, "/$/backups/mem/local/m1").await.body;
+    let m = get(&s.app, "/api/v1/datasets/mem/backups/local/m1")
+        .await
+        .body;
     assert_eq!(m["dataset"]["type"], "mem");
     let files: Vec<&str> = m["files"]
         .as_array()
@@ -1480,11 +1541,11 @@ async fn e2e_in_memory_datasets_back_up_and_restore() {
         .unwrap_or_default();
     assert!(left.is_empty(), "{left:?}");
     // listed under the dataset
-    let r = get(&s.app, "/$/backups/mem").await;
+    let r = get(&s.app, "/api/v1/datasets/mem/backups").await;
     assert_eq!(r.body["backups"][0]["name"], "m1", "{}", r.body);
     let t = run(
         &s,
-        "/$/backups/mem/local/m1/verify",
+        "/api/v1/datasets/mem/backups/local/m1/verify",
         json!({"level": "restore"}),
     )
     .await;
@@ -1492,7 +1553,7 @@ async fn e2e_in_memory_datasets_back_up_and_restore() {
     // the in-memory dataset cannot be replaced
     let r = post(
         &s.app,
-        "/$/backups/mem/local/m1/restore",
+        "/api/v1/datasets/mem/backups/local/m1/restore",
         json!({"target": "mem", "replace": true}),
     )
     .await;
@@ -1500,7 +1561,7 @@ async fn e2e_in_memory_datasets_back_up_and_restore() {
     // a new persistent dataset; the live dataset has the id, so the copy gets a new one
     let t = run(
         &s,
-        "/$/backups/mem/local/m1/restore",
+        "/api/v1/datasets/mem/backups/local/m1/restore",
         json!({"target": "mem-r"}),
     )
     .await;
@@ -1529,7 +1590,7 @@ async fn e2e_in_memory_datasets_back_up_and_restore() {
     // a second, unchanged backup reuses the pieces of the first
     let t = run(
         &s,
-        "/$/backups/mem",
+        "/api/v1/datasets/mem/backups",
         json!({"repository": "local", "name": "m2"}),
     )
     .await;
@@ -1569,14 +1630,14 @@ async fn e2e_cancel_and_conflicts() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let r = post(
         &s.app,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b3"}),
     )
     .await;
     let id = r.body["id"].as_str().unwrap().to_string();
     let again = post(
         &s.app,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b4"}),
     )
     .await;
@@ -1596,19 +1657,19 @@ async fn e2e_cancel_and_conflicts() {
     let r = call(&s.app, "DELETE", &format!("/$/tasks/{id}"), None, J::Null).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
     assert_eq!(wait_task(&s.st, &id).await.state, "cancelled");
-    let r = get(&s.app, "/$/backups/ds/local/b3").await;
+    let r = get(&s.app, "/api/v1/datasets/ds/backups/local/b3").await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-backup");
-    let r = get(&s.app, "/$/backups/ds").await;
+    let r = get(&s.app, "/api/v1/datasets/ds/backups").await;
     assert_eq!(r.body["backups"], json!([]), "{}", r.body);
     // the second attempt reuses what the first uploaded
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b3"}),
     )
     .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
-    let r = get(&s.app, "/$/backups/ds/local/b3").await;
+    let r = get(&s.app, "/api/v1/datasets/ds/backups/local/b3").await;
     assert!(
         r.body["stats"]["reusedBlobs"].as_u64().unwrap() > 0,
         "{}",
@@ -1623,7 +1684,7 @@ async fn e2e_disaster_recovery_from_a_read_only_repository() {
     assert_eq!(
         run(
             &a,
-            "/$/backups/ds",
+            "/api/v1/datasets/ds/backups",
             json!({"repository": "local", "name": "b1"})
         )
         .await
@@ -1634,7 +1695,7 @@ async fn e2e_disaster_recovery_from_a_read_only_repository() {
     assert_eq!(
         run(
             &a,
-            "/$/backups/ds",
+            "/api/v1/datasets/ds/backups",
             json!({"repository": "local", "name": "b2"})
         )
         .await
@@ -1657,12 +1718,22 @@ async fn e2e_disaster_recovery_from_a_read_only_repository() {
         .map(|x| x["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["b2", "b1"]);
-    let t = run(&b, "/$/backups/ds/local/b2/restore", json!({})).await;
+    let t = run(
+        &b,
+        "/api/v1/datasets/ds/backups/local/b2/restore",
+        json!({}),
+    )
+    .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
     let r = get(&b.app, "/$/datasets/ds").await;
     assert_eq!(r.body["id"], id.to_string().as_str());
     assert_eq!(r.body["head"], 4);
-    let r = post(&b.app, "/$/backups/ds", json!({"repository": "local"})).await;
+    let r = post(
+        &b.app,
+        "/api/v1/datasets/ds/backups",
+        json!({"repository": "local"}),
+    )
+    .await;
     expect(&r, StatusCode::CONFLICT, "repository-read-only");
     let locks_after = std::fs::read_dir(repo.path().join("locks")).map_or(0, |d| d.count());
     assert_eq!(locks_before, locks_after);
@@ -1670,7 +1741,7 @@ async fn e2e_disaster_recovery_from_a_read_only_repository() {
 
 /// The blob file of the first piece of `path` in backup `name` of `ds`.
 async fn blob_file(s: &Srv, repo: &std::path::Path, name: &str, path: &str) -> (String, PathBuf) {
-    let m = get(&s.app, &format!("/$/backups/ds/local/{name}"))
+    let m = get(&s.app, &format!("/api/v1/datasets/ds/backups/local/{name}"))
         .await
         .body;
     let id = m["files"]
@@ -1690,7 +1761,7 @@ async fn blob_file(s: &Srv, repo: &std::path::Path, name: &str, path: &str) -> (
 async fn backup_ds(s: &Srv, name: &str) {
     let t = run(
         s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": name}),
     )
     .await;
@@ -1701,7 +1772,7 @@ async fn delete_ds_backup(s: &Srv, name: &str) {
     let r = call(
         &s.app,
         "DELETE",
-        &format!("/$/backups/ds/local/{name}"),
+        &format!("/api/v1/datasets/ds/backups/local/{name}"),
         None,
         J::Null,
     )
@@ -1721,7 +1792,7 @@ async fn e2e_damaged_blobs_fail_verifications_and_restores() {
     std::fs::remove_file(&file).unwrap();
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "exists"}),
     )
     .await;
@@ -1751,21 +1822,26 @@ async fn e2e_damaged_blobs_fail_verifications_and_restores() {
     std::fs::write(&file, &bad).unwrap();
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "exists"}),
     )
     .await;
     assert_eq!(t.detail.unwrap()["status"], "ok");
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "data"}),
     )
     .await;
     let d = t.detail.unwrap();
     assert_eq!(d["backups"][0]["corrupt"], json!([id]), "{d}");
     // a restore of it fails and leaves nothing behind
-    let t = run(&s, "/$/backups/ds/local/b1/restore", json!({"target": "x"})).await;
+    let t = run(
+        &s,
+        "/api/v1/datasets/ds/backups/local/b1/restore",
+        json!({"target": "x"}),
+    )
+    .await;
     assert_eq!(t.state, "failed");
     let msg = t.message.unwrap_or_default();
     assert!(msg.contains(&id), "{msg}");
@@ -1782,7 +1858,7 @@ async fn e2e_damaged_blobs_fail_verifications_and_restores() {
     std::fs::write(&file, &saved).unwrap();
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "restore"}),
     )
     .await;
@@ -1803,7 +1879,7 @@ async fn e2e_restore_mismatches_redact_the_storage_failure() {
     ds.store.compact().unwrap();
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b1", "includeHistory": true}),
     )
     .await;
@@ -1817,7 +1893,12 @@ async fn e2e_restore_mismatches_redact_the_storage_failure() {
     assert_eq!(files.len(), n - 1);
     std::fs::write(&file, serde_json::to_vec(&m).unwrap()).unwrap();
 
-    let t = run(&s, "/$/backups/ds/local/b1/restore", json!({"target": "x"})).await;
+    let t = run(
+        &s,
+        "/api/v1/datasets/ds/backups/local/b1/restore",
+        json!({"target": "x"}),
+    )
+    .await;
     assert_eq!(t.state, "failed");
     let msg = t.message.unwrap_or_default();
     assert!(msg.starts_with("restore-mismatch: "), "{msg}");
@@ -1827,7 +1908,7 @@ async fn e2e_restore_mismatches_redact_the_storage_failure() {
 
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "restore"}),
     )
     .await;
@@ -1847,7 +1928,9 @@ async fn e2e_gc_collects_the_blobs_of_deleted_backups() {
     // after a compaction, a backup of the new generation; then nothing needs gen-0001
     s.st.get("ds").unwrap().store.compact().unwrap();
     backup_ds(&s, "b4").await;
-    let b4 = get(&s.app, "/$/backups/ds/local/b4").await.body;
+    let b4 = get(&s.app, "/api/v1/datasets/ds/backups/local/b4")
+        .await
+        .body;
     assert_eq!(b4["generation"], "gen-0002");
     delete_ds_backup(&s, "b2").await;
     let t = run(
@@ -1870,7 +1953,7 @@ async fn e2e_gc_collects_the_blobs_of_deleted_backups() {
     assert_eq!(r.body["lastGc"]["deleted"], real["deleted"], "{}", r.body);
     let t = run(
         &s,
-        "/$/backups/ds/local/b4/verify",
+        "/api/v1/datasets/ds/backups/local/b4/verify",
         json!({"level": "data"}),
     )
     .await;
@@ -1878,7 +1961,7 @@ async fn e2e_gc_collects_the_blobs_of_deleted_backups() {
     // (a backup taken right after a compaction restores too)
     let t = run(
         &s,
-        "/$/backups/ds/local/b4/verify",
+        "/api/v1/datasets/ds/backups/local/b4/verify",
         json!({"level": "restore"}),
     )
     .await;
@@ -2118,7 +2201,12 @@ async fn backups_and_restores_keep_the_disk_reserve() {
         ..Default::default()
     });
     start(&full.st, &Handle::current());
-    let r = post(&full.app, "/$/backups/ds", json!({"repository": "local"})).await;
+    let r = post(
+        &full.app,
+        "/api/v1/datasets/ds/backups",
+        json!({"repository": "local"}),
+    )
+    .await;
     expect(&r, StatusCode::INSUFFICIENT_STORAGE, "insufficient-storage");
     assert!(
         r.body["error"]
@@ -2130,7 +2218,7 @@ async fn backups_and_restores_keep_the_disk_reserve() {
     );
     let r = post(
         &full.app,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"target": "copy"}),
     )
     .await;
@@ -2159,7 +2247,10 @@ async fn backup_tasks_beyond_the_queue_are_refused() {
         .collect();
     assert_eq!(b.admit().err().unwrap().code(), Code::TooManyTasks);
     for (uri, body) in [
-        ("/$/backups/ds", json!({"repository": "local"})),
+        (
+            "/api/v1/datasets/ds/backups",
+            json!({"repository": "local"}),
+        ),
         ("/$/repositories/local/gc", json!({})),
         ("/$/repositories/local/verify", json!({})),
     ] {
@@ -2228,7 +2319,7 @@ async fn e2e_permissions_and_lineage() {
     let t = run_as(
         &s,
         "alice",
-        "/$/backups/secret",
+        "/api/v1/datasets/secret/backups",
         json!({"repository": "local", "name": "s1"}),
     )
     .await;
@@ -2236,20 +2327,27 @@ async fn e2e_permissions_and_lineage() {
     let t = run_as(
         &s,
         "carol",
-        "/$/backups/wiki",
+        "/api/v1/datasets/wiki/backups",
         json!({"repository": "local", "name": "w1"}),
     )
     .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
     // the backup of secret is not reachable through wiki
     for m in ["GET", "DELETE"] {
-        let r = call(app, m, "/$/backups/wiki/local/s1", Some("carol"), J::Null).await;
+        let r = call(
+            app,
+            m,
+            "/api/v1/datasets/wiki/backups/local/s1",
+            Some("carol"),
+            J::Null,
+        )
+        .await;
         expect(&r, StatusCode::NOT_FOUND, "no-such-backup");
     }
     let r = call(
         app,
         "POST",
-        "/$/backups/wiki/local/s1/restore",
+        "/api/v1/datasets/wiki/backups/local/s1/restore",
         Some("carol"),
         json!({"target": "wiki-s"}),
     )
@@ -2259,7 +2357,7 @@ async fn e2e_permissions_and_lineage() {
     let r = call(
         app,
         "POST",
-        "/$/backups/wiki/local/w1/restore",
+        "/api/v1/datasets/wiki/backups/local/w1/restore",
         Some("carol"),
         json!({"target": "secret2"}),
     )
@@ -2267,12 +2365,19 @@ async fn e2e_permissions_and_lineage() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     assert!(r.body.to_string().contains("/secret2"), "{}", r.body);
     // dave reads wiki: its backups, but no changes, and not carol's tasks
-    let r = call(app, "GET", "/$/backups/wiki", Some("dave"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/datasets/wiki/backups",
+        Some("dave"),
+        J::Null,
+    )
+    .await;
     assert_eq!(names(&r), ["w1"]);
     let r = call(
         app,
         "POST",
-        "/$/backups/wiki",
+        "/api/v1/datasets/wiki/backups",
         Some("dave"),
         json!({"repository": "local"}),
     )
@@ -2281,7 +2386,7 @@ async fn e2e_permissions_and_lineage() {
     let slow = call(
         app,
         "POST",
-        "/$/backups/wiki/local/w1/verify",
+        "/api/v1/datasets/wiki/backups/local/w1/verify",
         Some("carol"),
         json!({"level": "restore"}),
     )
@@ -2307,24 +2412,38 @@ async fn e2e_permissions_and_lineage() {
     let t = run_as(
         &s,
         "carol",
-        "/$/backups/wiki/local/w1/restore",
+        "/api/v1/datasets/wiki/backups/local/w1/restore",
         json!({"replace": true}),
     )
     .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
-    let r = call(app, "GET", "/$/backups/wiki", Some("carol"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/datasets/wiki/backups",
+        Some("carol"),
+        J::Null,
+    )
+    .await;
     assert_eq!(names(&r), ["w1"]);
     assert_eq!(r.body["backups"][0]["sameLineage"], true);
     // a new dataset under an old name does not inherit the old one's backups
     assert!(s.st.delete("wiki").unwrap());
     s.st.create("wiki", DbType::Persistent).unwrap();
-    let r = call(app, "GET", "/$/backups/wiki", Some("carol"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/datasets/wiki/backups",
+        Some("carol"),
+        J::Null,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(names(&r).is_empty(), "{}", r.body);
     let r = call(
         app,
         "GET",
-        "/$/backups/wiki/local/w1",
+        "/api/v1/datasets/wiki/backups/local/w1",
         Some("carol"),
         J::Null,
     )
@@ -2333,23 +2452,50 @@ async fn e2e_permissions_and_lineage() {
     let r = call(
         app,
         "POST",
-        "/$/backups/wiki/local/w1/restore",
+        "/api/v1/datasets/wiki/backups/local/w1/restore",
         Some("carol"),
         json!({"target": "wiki-old"}),
     )
     .await;
     expect(&r, StatusCode::NOT_FOUND, "no-such-backup");
     // a server admin still finds them by name, marked as another lineage
-    let r = call(app, "GET", "/$/backups/wiki", Some("alice"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/datasets/wiki/backups",
+        Some("alice"),
+        J::Null,
+    )
+    .await;
     assert_eq!(names(&r), ["w1"]);
     assert_eq!(r.body["backups"][0]["sameLineage"], false);
     // backups of a dataset that is gone: server admins only
     assert!(s.st.delete("wiki").unwrap());
-    let r = call(app, "GET", "/$/backups/wiki", Some("carol"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/datasets/wiki/backups",
+        Some("carol"),
+        J::Null,
+    )
+    .await;
     assert!(names(&r).is_empty(), "{}", r.body);
-    let r = call(app, "GET", "/$/backups/wiki", Some("alice"), J::Null).await;
+    let r = call(
+        app,
+        "GET",
+        "/api/v1/datasets/wiki/backups",
+        Some("alice"),
+        J::Null,
+    )
+    .await;
     assert_eq!(names(&r), ["w1"]);
-    let t = run_as(&s, "alice", "/$/backups/wiki/local/w1/restore", json!({})).await;
+    let t = run_as(
+        &s,
+        "alice",
+        "/api/v1/datasets/wiki/backups/local/w1/restore",
+        json!({}),
+    )
+    .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
 }
 
@@ -2378,7 +2524,7 @@ async fn dataset_admins_see_no_absolute_paths() {
     let r = call(
         app,
         "GET",
-        "/$/backups/wiki/gone/b1",
+        "/api/v1/datasets/wiki/backups/gone/b1",
         Some("alice"),
         J::Null,
     )
@@ -2392,7 +2538,7 @@ async fn dataset_admins_see_no_absolute_paths() {
     let r = call(
         app,
         "GET",
-        "/$/backups/wiki/gone/b1",
+        "/api/v1/datasets/wiki/backups/gone/b1",
         Some("carol"),
         J::Null,
     )
@@ -2470,25 +2616,35 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let created = call(
         &s.app,
         "POST",
-        "/$/backups/wiki?branch=work",
+        "/api/v1/datasets/wiki/backups?branch=work",
         Some("carol"),
         json!({"repository":"local", "name":"branch"}),
     )
     .await;
     assert_eq!(created.status, StatusCode::ACCEPTED);
     let location = created.headers.get("location").unwrap().to_str().unwrap();
-    assert_eq!(location, "/$/backups/wiki/local/branch?branch=work");
+    assert_eq!(
+        location,
+        "/api/v1/datasets/wiki/backups/local/branch?branch=work"
+    );
     let t = wait_task(&s.st, created.body["id"].as_str().unwrap()).await;
     assert_eq!(t.state, "done", "{:?}", t.message);
     let located = call(&s.app, "GET", location, Some("carol"), J::Null).await;
     assert_eq!(located.status, StatusCode::OK);
-    let main = call(&s.app, "GET", "/$/backups/wiki", Some("alice"), J::Null).await;
+    let main = call(
+        &s.app,
+        "GET",
+        "/api/v1/datasets/wiki/backups",
+        Some("alice"),
+        J::Null,
+    )
+    .await;
     assert!(names(&main).is_empty());
     ds.dataset.rename_branch("work", "renamed").unwrap();
     let listing = call(
         &s.app,
         "GET",
-        "/$/backups/wiki?branch=renamed",
+        "/api/v1/datasets/wiki/backups?branch=renamed",
         Some("carol"),
         J::Null,
     )
@@ -2497,7 +2653,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let scoped = call(
         &s.app,
         "GET",
-        "/$/backups/wiki/local/branch?branch=renamed",
+        "/api/v1/datasets/wiki/backups/local/branch?branch=renamed",
         Some("carol"),
         J::Null,
     )
@@ -2507,7 +2663,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let hidden = call(
         &s.app,
         "GET",
-        "/$/backups/wiki/local/branch",
+        "/api/v1/datasets/wiki/backups/local/branch",
         Some("carol"),
         J::Null,
     )
@@ -2516,7 +2672,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let admin = call(
         &s.app,
         "GET",
-        "/$/backups/wiki/local/branch",
+        "/api/v1/datasets/wiki/backups/local/branch",
         Some("alice"),
         J::Null,
     )
@@ -2525,7 +2681,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let unrelated = call(
         &s.app,
         "GET",
-        "/$/backups/unrelated/local/branch",
+        "/api/v1/datasets/unrelated/backups/local/branch",
         Some("alice"),
         J::Null,
     )
@@ -2534,7 +2690,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let denied = call(
         &s.app,
         "POST",
-        "/$/backups/wiki?branch=renamed",
+        "/api/v1/datasets/wiki/backups?branch=renamed",
         Some("dave"),
         json!({"repository":"local","name":"denied"}),
     )
@@ -2543,7 +2699,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let restored = run_as(
         &s,
         "alice",
-        "/$/backups/wiki/local/branch/restore",
+        "/api/v1/datasets/wiki/backups/local/branch/restore",
         json!({"target":"copy"}),
     )
     .await;
@@ -2563,7 +2719,7 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
         ("verify", json!({})),
         ("restore", json!({"target":"again"})),
     ] {
-        let uri = format!("/$/backups/wiki/local/branch/{action}");
+        let uri = format!("/api/v1/datasets/wiki/backups/local/branch/{action}");
         let task = run_as(&s, "alice", &uri, body).await;
         assert_eq!(task.state, "done", "{:?}", task.message);
         assert_eq!(task.dataset_id, Some(owner));
@@ -2690,7 +2846,7 @@ async fn a_failed_manual_backup_notifies() {
     }
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b2"}),
     )
     .await;
@@ -2751,7 +2907,7 @@ async fn notify_after(s: &Srv, ds: &str, n: J) {
     let r = call(
         &s.app,
         "PATCH",
-        &format!("/$/settings/{ds}/backup"),
+        &format!("/api/v1/datasets/{ds}/settings/backup"),
         None,
         json!({"refresh": {"notifyAfterFailures": n}}),
     )
@@ -3095,7 +3251,7 @@ async fn a_failed_verification_notifies() {
     std::fs::write(&file, &bad).unwrap();
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "data"}),
     )
     .await;
@@ -3115,7 +3271,7 @@ async fn a_failed_verification_notifies() {
     std::fs::write(&file, &saved).unwrap();
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "data"}),
     )
     .await;
@@ -3126,7 +3282,7 @@ async fn a_failed_verification_notifies() {
     std::fs::remove_file(&file).unwrap();
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "exists"}),
     )
     .await;
@@ -3235,7 +3391,7 @@ async fn verification_conditions_follow_scope_and_deletion() {
             condition(&s.st, key, true).await;
             let _ = run(
                 &s,
-                "/$/backups/ds/local/b1/verify",
+                "/api/v1/datasets/ds/backups/local/b1/verify",
                 json!({"level": "exists"}),
             )
             .await;
@@ -3264,7 +3420,7 @@ async fn verification_conditions_follow_scope_and_deletion() {
     std::fs::write(&file, &bad).unwrap();
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/verify",
+        "/api/v1/datasets/ds/backups/local/b1/verify",
         json!({"level": "restore"}),
     )
     .await;
@@ -3324,7 +3480,7 @@ async fn in_place_restore_enforces_kept_governance_and_forgets_replaced_identity
     drop(ds);
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b1"}),
     )
     .await;
@@ -3334,7 +3490,7 @@ async fn in_place_restore_enforces_kept_governance_and_forgets_replaced_identity
     // enforces protection and the change-request requirement before publication.
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"replace": true, "identity": "keep"}),
     )
     .await;
@@ -3349,7 +3505,7 @@ async fn in_place_restore_enforces_kept_governance_and_forgets_replaced_identity
     // New-identity in-place restore retires the old dataset identity and drops its records.
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"replace": true, "identity": "new"}),
     )
     .await;
@@ -3424,7 +3580,7 @@ async fn interrupted_new_identity_restore_replays_governance_forget_on_startup_a
 
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b1"}),
     )
     .await;
@@ -3435,7 +3591,7 @@ async fn interrupted_new_identity_restore_replays_governance_forget_on_startup_a
     s.st.governance.set_skip_forget_after_swap(true);
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"replace": true, "identity": "new"}),
     )
     .await;
@@ -3626,7 +3782,7 @@ async fn interrupted_new_identity_restore_with_keep_replaced_replays_governance_
 
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b1"}),
     )
     .await;
@@ -3635,7 +3791,7 @@ async fn interrupted_new_identity_restore_with_keep_replaced_replays_governance_
     s.st.governance.set_skip_forget_after_swap(true);
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"replace": true, "identity": "new", "keepReplaced": true}),
     )
     .await;
@@ -3694,7 +3850,7 @@ async fn indeterminate_registry_commit_retains_journal_and_replays_forget_when_r
 
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b1"}),
     )
     .await;
@@ -3705,7 +3861,7 @@ async fn indeterminate_registry_commit_retains_journal_and_replays_forget_when_r
     s.st.catalog.fail_next_restore_registry_sync();
     let t = run(
         &s,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"replace": true, "identity": "new"}),
     )
     .await;
@@ -3798,7 +3954,7 @@ async fn replay_pending_forgets_preserves_live_uuid_during_rename_and_in_flight_
     // dataset is in flight (reserved/draining), and cleans it up once the swap completes.
     let t = run(
         &s,
-        "/$/backups/ds",
+        "/api/v1/datasets/ds/backups",
         json!({"repository": "local", "name": "b1"}),
     )
     .await;
@@ -3814,7 +3970,7 @@ async fn replay_pending_forgets_preserves_live_uuid_during_rename_and_in_flight_
 
     let r = post(
         &s.app,
-        "/$/backups/ds/local/b1/restore",
+        "/api/v1/datasets/ds/backups/local/b1/restore",
         json!({"replace": true, "identity": "new"}),
     )
     .await;

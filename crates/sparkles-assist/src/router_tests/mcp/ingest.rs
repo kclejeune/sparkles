@@ -1,4 +1,4 @@
-//! C18 Phase 3 through `/$/mcp` and the review routes: `register_source`,
+//! C18 Phase 3 through `/mcp` and the review routes: `register_source`,
 //! `read_chunks`, `list_sources`, `ingest_profile` and spans on `assert_facts` (A7–A9,
 //! A11), the branch review with **Use existing** and the merge (A10), the inbox with its
 //! signals, promotion and rejection (A29, A32), the `review` policy (A31), and the
@@ -230,7 +230,7 @@ async fn ingest_settings_and_read_tools() {
         &s.app,
         req(
             "PATCH",
-            "/$/settings/mem/ingest",
+            "/api/v1/datasets/mem/settings/ingest",
             Some(json!({"keepText": false})),
         ),
     )
@@ -594,7 +594,14 @@ datasets = {{ mem = "read" }}
         if let (Some(m), Some(e)) = (v.as_object_mut(), extra.as_object()) {
             m.extend(e.clone());
         }
-        let r = http(s, "owner", "PUT", "/$/settings/mem/memory", Some(v)).await;
+        let r = http(
+            s,
+            "owner",
+            "PUT",
+            "/api/v1/datasets/mem/settings/memory",
+            Some(v),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     }
 

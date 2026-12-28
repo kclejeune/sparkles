@@ -6,7 +6,7 @@
 //! * Content negotiation (`Vary: Accept`) between escaped HTML for browsers (`text/html`)
 //!   and bounded `DESCRIBE` RDF (`text/turtle`, `application/ld+json`,
 //!   `application/rdf+xml`, `application/n-triples`) for semantic-web agents.
-//! * HTTP `303 See Other` redirects from slash IRIs to their document URL (`/$/ld/doc`),
+//! * HTTP `303 See Other` redirects from slash IRIs to their document URL (`/ld/doc`),
 //!   while hash IRIs and hash namespace documents answer `200 OK` directly.
 //! * Version IRI resolution to pinned snapshots or commits configured on catalog
 //!   versions (`versionIri` and `snapshot`).
@@ -332,7 +332,7 @@ fn has_forbidden_iri_char(s: &str) -> bool {
         .any(|c| c.is_control() || matches!(c, '<' | '>' | '{' | '}' | '"' | '`' | '\\' | ' '))
 }
 
-/// Validate a local path suffix on `/$/ld/ns/{prefix}/{*local}` before catalog lookup
+/// Validate a local path suffix on `/ld/ns/{prefix}/{*local}` before catalog lookup
 /// so malformed paths return `400 invalid-iri` independent of prefix existence.
 pub fn valid_local_part(local: &str) -> bool {
     !local.is_empty() && local.len() <= 4096 && !has_forbidden_iri_char(local)
@@ -1054,7 +1054,7 @@ pub enum LookupOutcome {
         iri: String,
         license_warning: Warning,
     },
-    /// Direct `200 OK` representation (hash IRI, hash namespace document, or `/$/ld/doc`).
+    /// Direct `200 OK` representation (hash IRI, hash namespace document, or `/ld/doc`).
     Document(Box<Description>),
 }
 
@@ -1672,7 +1672,7 @@ fn resolve_and_describe_inner(
         (None, req_at) => req_at,
     };
 
-    // For slash IRIs on redirecting endpoints (/$/ld, /$/ld/ns/...), verify at least one
+    // For slash IRIs on redirecting endpoints (/ld, /ld/ns/...), verify at least one
     // readable triple exists via a 1-triple probe rather than running a full DESCRIBE.
     if redirect_slash && !resolved_target.is_hash {
         return match probe_any_readable(

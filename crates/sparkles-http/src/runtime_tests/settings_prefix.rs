@@ -112,7 +112,11 @@ async fn declared_prefixes_layer_and_removals_persist() {
             "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
         );
         assert_eq!(v["prefixes"]["mem"], "urn:x-sparkles:mem:");
-        let (s, v) = send(&app, req("GET", "/$/settings/slurp/prefixes", None)).await;
+        let (s, v) = send(
+            &app,
+            req("GET", "/api/v1/datasets/slurp/settings/prefixes", None),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["sources"]["kclj"], "declared");
         assert_eq!(v["sources"]["rdf"], "default");
@@ -125,7 +129,7 @@ async fn declared_prefixes_layer_and_removals_persist() {
             &app,
             req(
                 "PATCH",
-                "/$/settings/slurp/prefixes",
+                "/api/v1/datasets/slurp/settings/prefixes",
                 Some(json!({"kclj": "https://kclj.io/x/", "notes": null, "ex": "http://ex.org/"})),
             ),
         )
@@ -163,7 +167,7 @@ async fn declared_prefixes_layer_and_removals_persist() {
             &app,
             req(
                 "DELETE",
-                &format!("/$/settings/slurp/prefixes?field={f}"),
+                &format!("/api/v1/datasets/slurp/settings/prefixes?field={f}"),
                 None,
             ),
         )
@@ -204,7 +208,7 @@ async fn locked_prefixes_refuse_writes() {
         &app,
         req(
             "PATCH",
-            "/$/settings/slurp/prefixes",
+            "/api/v1/datasets/slurp/settings/prefixes",
             Some(json!({"locked": null})),
         ),
     )
@@ -242,7 +246,11 @@ async fn locked_prefixes_refuse_writes() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    let (_, v) = send(&app, req("GET", "/$/settings/slurp/prefixes", None)).await;
+    let (_, v) = send(
+        &app,
+        req("GET", "/api/v1/datasets/slurp/settings/prefixes", None),
+    )
+    .await;
     assert_eq!(v["runtime"], json!({"kclj": "https://kclj.io/y/"}));
     // a whole-kind lock fixes every prefix
     let f = settings_file(
@@ -262,7 +270,11 @@ async fn locked_prefixes_refuse_writes() {
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    let (s, v) = send(&app, req("GET", "/$/settings/other/prefixes", None)).await;
+    let (s, v) = send(
+        &app,
+        req("GET", "/api/v1/datasets/other/settings/prefixes", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["locked"], json!([""]));
     assert_eq!(v["sources"]["kclj"], "locked");
@@ -356,14 +368,22 @@ async fn shadowing_warns_and_bad_prefixes_fail() {
     let st = state(&dir.path().join("data"), &f);
     let app = crate::router(st.clone());
     send(&app, req("POST", "/$/datasets?dbName=ds&dbType=mem", None)).await;
-    let (_, v) = send(&app, req("GET", "/$/settings/ds/prefixes", None)).await;
+    let (_, v) = send(
+        &app,
+        req("GET", "/api/v1/datasets/ds/settings/prefixes", None),
+    )
+    .await;
     assert_eq!(v["warnings"][0]["prefix"], "mem");
     assert_eq!(v["warnings"][0]["wellKnown"], "urn:x-sparkles:mem:");
     // a write with a bad name or IRI is a 400
     for body in [json!({"bad name": KCLJ}), json!({"x": "rel"})] {
         let (s, v) = send(
             &app,
-            req("PATCH", "/$/settings/ds/prefixes", Some(body.clone())),
+            req(
+                "PATCH",
+                "/api/v1/datasets/ds/settings/prefixes",
+                Some(body.clone()),
+            ),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {v}");

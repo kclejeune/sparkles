@@ -171,7 +171,10 @@ async fn configured_encrypted_server_create_policy_branch_restore_verify_gc_and_
     let s = Fixture::new();
     start(&s.st, &Handle::current());
     let created = s
-        .run("/$/backups/ds", json!({"repository":"enc", "name":"main"}))
+        .run(
+            "/api/v1/datasets/ds/backups",
+            json!({"repository":"enc", "name":"main"}),
+        )
         .await;
     assert_eq!(created.state, "done", "{:?}", created.message);
     let ds = s.st.get("ds").unwrap();
@@ -185,7 +188,7 @@ async fn configured_encrypted_server_create_policy_branch_restore_verify_gc_and_
         .unwrap();
     let branch = s
         .run(
-            "/$/backups/ds?branch=work",
+            "/api/v1/datasets/ds/backups?branch=work",
             json!({"repository":"enc", "name":"branch"}),
         )
         .await;
@@ -203,12 +206,18 @@ async fn configured_encrypted_server_create_policy_branch_restore_verify_gc_and_
     assert_eq!(status, StatusCode::OK, "{listing}");
     assert_eq!(listing["backups"].as_array().unwrap().len(), 3);
     let verify = s
-        .run("/$/backups/ds/enc/main/verify", json!({"level":"data"}))
+        .run(
+            "/api/v1/datasets/ds/backups/enc/main/verify",
+            json!({"level":"data"}),
+        )
         .await;
     assert_eq!(verify.state, "done", "{:?}", verify.message);
     assert_eq!(verify.detail.unwrap()["status"], "ok");
     let restore = s
-        .run("/$/backups/ds/enc/branch/restore", json!({"target":"copy"}))
+        .run(
+            "/api/v1/datasets/ds/backups/enc/branch/restore",
+            json!({"target":"copy"}),
+        )
         .await;
     assert_eq!(restore.state, "done", "{:?}", restore.message);
     assert_eq!(s.st.get("copy").unwrap().store.snapshot().len(), 2);
@@ -1036,7 +1045,7 @@ async fn a_write_only_server_backs_up_and_answers_403_to_every_read() {
     start(&s.st, &Handle::current());
     let created = s
         .run(
-            "/$/backups/ds",
+            "/api/v1/datasets/ds/backups",
             json!({"repository":"enc", "name":"sealed"}),
         )
         .await;
@@ -1048,10 +1057,16 @@ async fn a_write_only_server_backs_up_and_answers_403_to_every_read() {
         .await;
     assert_eq!(verify.state, "done", "{:?}", verify.message);
     for (uri, body) in [
-        ("/$/backups/ds/enc/sealed/restore", json!({"target":"copy"})),
-        ("/$/backups/ds/enc/sealed/verify", json!({"level":"data"})),
         (
-            "/$/backups/ds/enc/sealed/verify",
+            "/api/v1/datasets/ds/backups/enc/sealed/restore",
+            json!({"target":"copy"}),
+        ),
+        (
+            "/api/v1/datasets/ds/backups/enc/sealed/verify",
+            json!({"level":"data"}),
+        ),
+        (
+            "/api/v1/datasets/ds/backups/enc/sealed/verify",
             json!({"level":"restore"}),
         ),
         ("/$/repositories/enc/verify", json!({"level":"data"})),
@@ -1074,11 +1089,17 @@ async fn a_write_only_server_backs_up_and_answers_403_to_every_read() {
     });
     s.reload(Some(writer));
     let verify = s
-        .run("/$/backups/ds/enc/sealed/verify", json!({"level":"data"}))
+        .run(
+            "/api/v1/datasets/ds/backups/enc/sealed/verify",
+            json!({"level":"data"}),
+        )
         .await;
     assert_eq!(verify.detail.unwrap()["status"], "ok");
     let restore = s
-        .run("/$/backups/ds/enc/sealed/restore", json!({"target":"copy"}))
+        .run(
+            "/api/v1/datasets/ds/backups/enc/sealed/restore",
+            json!({"target":"copy"}),
+        )
         .await;
     assert_eq!(restore.state, "done", "{:?}", restore.message);
     assert_eq!(s.st.get("copy").unwrap().store.snapshot().len(), 1);

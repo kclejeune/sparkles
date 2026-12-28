@@ -837,7 +837,7 @@ impl From<BackupError> for StartError {
 /// `target` the policy). `scheduled_for` is the instant a scheduled or catch-up run is
 /// for (`{time}` of the names; the start time for a manual run). The run is admitted
 /// like any backup task (`503 too-many-tasks` beyond the queue) and holds the admission
-/// until it ends; a `--read-only` server runs no policies (`403 server-read-only`).
+/// until it ends; a `--read-only` server runs no policies (`409 server-read-only`).
 pub fn start_run(
     st: &Arc<AppState>,
     name: String,
@@ -1567,7 +1567,7 @@ fn remove_policy_entry(b: &BackupState, name: String) -> Res {
 
 /// `POST /$/backup-policies/{policy}/run` → `202` task `backup-policy` (server-scoped),
 /// `detail: PolicyRun`; the schedule does not move. `409 policy-running` (with `task`),
-/// `503 too-many-tasks`, `403 server-read-only`
+/// `503 too-many-tasks`, `409 server-read-only`
 async fn run_policy(State(st): St, Path(name): Path<String>) -> Res {
     let b = backups(&st)?;
     writable(&st)?;

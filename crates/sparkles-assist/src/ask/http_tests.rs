@@ -128,7 +128,11 @@ fn req(method: &str, uri: &str, body: Value) -> Request<Body> {
 }
 
 async fn put_settings(app: &Router, s: Value) -> (StatusCode, Value) {
-    let (st, b) = send(app, req("PUT", "/$/settings/org/assistant", s)).await;
+    let (st, b) = send(
+        app,
+        req("PUT", "/api/v1/datasets/org/settings/assistant", s),
+    )
+    .await;
     let v: Value = serde_json::from_str(&b).unwrap_or(Value::Null);
     if st.is_success() {
         (st, v.get("effective").cloned().unwrap_or(v))
@@ -442,8 +446,8 @@ async fn a19_settings_refusals() {
     let ok = json!({ "enabled": true, "roles": { "draft": [{ "provider": "cheap", "model": "m2" }] }, "historyDays": 7 });
     let (s, v) = put_settings(&app, ok).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    // GET /$/assistant/org exposes status alongside settings; GET /$/settings/org/assistant
-    // effective settings round-trip cleanly through PUT /$/settings/org/assistant.
+    // GET /$/assistant/org exposes status alongside settings; GET /api/v1/datasets/org/settings/assistant
+    // effective settings round-trip cleanly through PUT /api/v1/datasets/org/settings/assistant.
     let (s, body) = send(
         &app,
         Request::get("/$/assistant/org")
@@ -457,7 +461,7 @@ async fn a19_settings_refusals() {
     assert_eq!(got["status"]["historyDays"], 7);
     let (s, settings_body) = send(
         &app,
-        Request::get("/$/settings/org/assistant")
+        Request::get("/api/v1/datasets/org/settings/assistant")
             .body(Body::empty())
             .unwrap(),
     )
@@ -663,7 +667,7 @@ async fn a28_reviewed_only() {
         &app,
         req(
             "PATCH",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "agentGraphs": ["https://example.org/memory/agents/*"] }),
         ),
     )

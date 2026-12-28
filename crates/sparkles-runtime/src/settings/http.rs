@@ -1,19 +1,19 @@
 //! The routes of spec C19 §6.
 //!
-//! - `GET /$/settings` reports the settings file, its reads and the declared names that
+//! - `GET /api/v1/server/settings` reports the settings file, its reads and the declared names that
 //!   match no dataset (server `admin`).
-//! - `GET /$/settings/{ds}` answers every kind of a dataset, and
-//!   `GET /$/settings/{ds}/{kind}` one kind with its layers, sources and locks and an
+//! - `GET /api/v1/datasets/{ds}/settings` answers every kind of a dataset, and
+//!   `GET /api/v1/datasets/{ds}/settings/{kind}` one kind with its layers, sources and locks and an
 //!   `ETag` of its runtime layer (`read`).
-//! - `GET /$/settings/{ds}/history` lists the recorded changes of the runtime layers
+//! - `GET /api/v1/datasets/{ds}/settings/history` lists the recorded changes of the runtime layers
 //!   (`admin`), newest first ([`super::log`]).
-//! - `PATCH`, `PUT` and `DELETE /$/settings/{ds}/{kind}` change the runtime layer
+//! - `PATCH`, `PUT` and `DELETE /api/v1/datasets/{ds}/settings/{kind}` change the runtime layer
 //!   (`admin`). They take `If-Match`, and writes to one kind of one dataset are
 //!   serialized.
 //!
 //! The server-wide kinds of §11.3 have the same four methods at
-//! `/$/server/settings/{kind}` (server `admin`), through [`super::server::write`], and
-//! the runtime secrets of §11.2 are at `/$/server/secrets` ([`super::secrets`]).
+//! `/api/v1/server/settings/{kind}` (server `admin`), through [`super::server::write`], and
+//! the runtime secrets of §11.2 are at `/api/v1/server/secrets` ([`super::secrets`]).
 
 use super::merge::{
     at, diff, forbidden_member, merged, parse_path, path_string, prune, remove_at, set_at,
@@ -41,18 +41,18 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/settings", get(status))
-        .route("/$/settings/{ds}", get(get_all))
-        .route("/$/settings/{ds}/history", get(get_history))
+        .route("/api/v1/server/settings", get(status))
+        .route("/api/v1/datasets/{ds}/settings", get(get_all))
+        .route("/api/v1/datasets/{ds}/settings/history", get(get_history))
         .route(
-            "/$/settings/{ds}/{kind}",
+            "/api/v1/datasets/{ds}/settings/{kind}",
             get(get_kind)
                 .put(put_kind)
                 .patch(patch_kind)
                 .delete(delete_kind),
         )
         .route(
-            "/$/server/settings/{kind}",
+            "/api/v1/server/settings/{kind}",
             get(get_server)
                 .put(put_server)
                 .patch(patch_server)
@@ -697,7 +697,7 @@ async fn get_kind(
     .await
 }
 
-/// The changes `GET /$/settings/{ds}/history` lists without `limit`.
+/// The changes `GET /api/v1/datasets/{ds}/settings/history` lists without `limit`.
 const HISTORY_LIMIT: usize = 100;
 
 #[derive(Deserialize)]
@@ -711,7 +711,7 @@ struct HistoryParams {
     branch: Option<String>,
 }
 
-/// `GET /$/settings/{ds}/history`: the recorded changes, newest first. They name the
+/// `GET /api/v1/datasets/{ds}/settings/history`: the recorded changes, newest first. They name the
 /// authors and cover every kind, so they are for an administrator of the whole dataset.
 async fn get_history(
     State(st): St,

@@ -1,4 +1,4 @@
-//! `/$/mcp` (`serve --mcp`): the Streamable HTTP transport through the whole router, and
+//! `/mcp` (`serve --mcp`): the Streamable HTTP transport through the whole router, and
 //! the MCP tools as each caller sees them (permissions, hidden datasets, rate limits,
 //! budgets and the write tool's gate).
 
@@ -99,7 +99,7 @@ impl Reply {
 async fn http(app: &Router, method: &str, headers: &[(&str, &str)], body: &str) -> Reply {
     let mut req = Request::builder()
         .method(method)
-        .uri("/$/mcp")
+        .uri("/mcp")
         .extension(ConnectInfo(Peer::Tcp("127.0.0.2:1".parse().unwrap())));
     for (k, v) in headers {
         req = req.header(*k, *v);
@@ -239,7 +239,7 @@ async fn subscriptions_stream_over_http() {
         "params": {"_meta": m(), "notifications": {"toolsListChanged": true}}});
     let mut req = Request::builder()
         .method("POST")
-        .uri("/$/mcp")
+        .uri("/mcp")
         .extension(ConnectInfo(Peer::Tcp("127.0.0.2:1".parse().unwrap())));
     for (k, v) in [
         ACCEPT,

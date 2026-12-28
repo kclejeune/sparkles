@@ -128,7 +128,7 @@ fn mcp_http_router(
 ) -> Router {
     let route = route_with_session_config(&state, session_config, task_ttl).unwrap();
     Router::new()
-        .route("/$/mcp", route)
+        .route("/mcp", route)
         .layer(axum::middleware::from_fn(
             |mut req: Request<Body>, next: axum::middleware::Next| async move {
                 req.extensions_mut().insert(Principal::local());
@@ -141,7 +141,7 @@ fn mcp_http_router(
 fn http_req(method: &str, headers: &[(&str, &str)], body: &str) -> Request<Body> {
     let mut req = Request::builder()
         .method(method)
-        .uri("/$/mcp")
+        .uri("/mcp")
         .extension(ConnectInfo(Peer::Tcp("127.0.0.2:1".parse().unwrap())));
     for (k, v) in headers {
         req = req.header(*k, *v);
@@ -577,7 +577,7 @@ async fn http_legacy_session_replay_holds_credit_and_releases_on_delivery_ttl_an
     };
 
     // 2. Disconnect after priming, verify credit stays held in replay cache, then replay via
-    //    `GET /$/mcp` with `Last-Event-ID` and verify credit returns to 0 after delivery.
+    //    `GET /mcp` with `Last-Event-ID` and verify credit returns to 0 after delivery.
     let priming_id = start_and_disconnect(&app, post_large(41)).await;
     assert!(
         wait_for(Duration::from_secs(15), || {
@@ -645,7 +645,7 @@ async fn http_legacy_session_replay_holds_credit_and_releases_on_delivery_ttl_an
         pool.granted()
     );
 
-    // 4. Disconnect with NO reconnect -> `DELETE /$/mcp` closes session and releases credit
+    // 4. Disconnect with NO reconnect -> `DELETE /mcp` closes session and releases credit
     //    immediately.
     let _ = start_and_disconnect(&app, post_large(43)).await;
     assert!(
@@ -1454,7 +1454,7 @@ async fn stdio_cancelling_queued_task_creation_retires_detached_task() {
 /// - Mid-write disconnect after Hyper polls the terminal SSE frame to EOF stays replayable;
 /// - Explicit `Last-Event-ID` ack past the terminal frame evicts replay credit immediately;
 /// - Post-cache `notifications/cancelled` evicts replay credit AND discards unread body queues;
-/// - `DELETE /$/mcp` releases credit even while a stalled SSE body sits unread;
+/// - `DELETE /mcp` releases credit even while a stalled SSE body sits unread;
 /// - Duplicate in-flight `RequestId` in a legacy session returns `-32600` without breaking
 ///   the original request;
 /// - `HttpConf.shutdown.cancel()` releases disconnected replay caches AND retained completed

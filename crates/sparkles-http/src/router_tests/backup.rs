@@ -1,4 +1,4 @@
-//! Backup repository routes (`/$/repositories`, `/$/backups/{ds}`,
+//! Backup repository routes (`/$/repositories`, `/api/v1/datasets/{ds}/backups`,
 //! `/$/backup-policies`).
 
 use super::*;
@@ -18,12 +18,12 @@ async fn backup_routes_are_registered() {
         ("POST", "/$/repositories/local/gc"),
         ("GET", "/$/repositories/local/locks"),
         ("DELETE", "/$/repositories/local/locks/x"),
-        ("GET", "/$/backups/ds"),
-        ("POST", "/$/backups/ds"),
-        ("GET", "/$/backups/ds/local/b1"),
-        ("DELETE", "/$/backups/ds/local/b1"),
-        ("POST", "/$/backups/ds/local/b1/restore"),
-        ("POST", "/$/backups/ds/local/b1/verify"),
+        ("GET", "/api/v1/datasets/ds/backups"),
+        ("POST", "/api/v1/datasets/ds/backups"),
+        ("GET", "/api/v1/datasets/ds/backups/local/b1"),
+        ("DELETE", "/api/v1/datasets/ds/backups/local/b1"),
+        ("POST", "/api/v1/datasets/ds/backups/local/b1/restore"),
+        ("POST", "/api/v1/datasets/ds/backups/local/b1/verify"),
         ("GET", "/$/backup-policies"),
         ("POST", "/$/backup-policies"),
         ("POST", "/$/backup-policies/preview"),
@@ -34,7 +34,6 @@ async fn backup_routes_are_registered() {
         ("POST", "/$/backup-policies/nightly/retention"),
         ("GET", "/$/backup-policies/nightly/runs"),
     ] {
-        // a JSON body: `POST /$/backups/{ds}` without one is Fuseki's N-Quads dump
         let r = send(
             &s.app,
             Request::builder()

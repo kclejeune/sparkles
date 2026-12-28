@@ -1,4 +1,4 @@
-//! The model configuration that `/$/server/settings/models` holds (spec C18 §3.4 and
+//! The model configuration that `/api/v1/server/settings/models` holds (spec C18 §3.4 and
 //! spec C19 §11), member by member. The web UI builds the form of the Models section from
 //! these schemas, so each member carries a `title` for its label and a `description`
 //! for its help, with the bounds that the server checks. Five extensions say what JSON
@@ -82,7 +82,7 @@ fn ordered(order: &[&str], props: J) -> J {
     closed(&[], props).extra("x-sparkles-order", json!(order))
 }
 
-/// A secret's name, as `--model-secret NAME=…` and `PUT /$/server/secrets/{name}` use it.
+/// A secret's name, as `--model-secret NAME=…` and `PUT /api/v1/server/secrets/{name}` use it.
 fn secret_name(title: &str, description: &str) -> J {
     titled(string(), title, description)
         .pattern("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
@@ -319,6 +319,6 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     .title("Model configuration");
     put(
         "ModelsSettings",
-        settings.doc("The model configuration of `--model-config` and of the `models` kind of `/$/server/settings/models`: providers, role lists and routing. The web UI builds its form from this schema.", "server-settings"),
+        settings.doc("The model configuration of `--model-config` and of the `models` kind of `/api/v1/server/settings/models`: providers, role lists and routing. The web UI builds its form from this schema.", "server-settings"),
     );
 }

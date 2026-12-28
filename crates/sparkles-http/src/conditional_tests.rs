@@ -508,7 +508,7 @@ async fn cors_allows_the_conditional_headers() {
     let r = call(
         &app,
         "OPTIONS",
-        "/$/settings/h/assistant",
+        "/api/v1/datasets/h/settings/assistant",
         &[
             ("origin", "https://app.example"),
             ("access-control-request-method", "PATCH"),

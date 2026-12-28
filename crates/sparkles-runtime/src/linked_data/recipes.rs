@@ -2,7 +2,7 @@
 //!
 //! Generates Apache `.htaccess` rules (for `w3id.org` pull requests or self-hosted
 //! reverse proxies) and PURL redirection recipes that forward canonical vocabulary IRIs
-//! and version IRIs to Sparkles's `/$/ld` linked-data front end. Representation
+//! and version IRIs to Sparkles's `/ld` linked-data front end. Representation
 //! negotiation (`Accept`, `q`-values, `Vary: Accept`) is delegated to Sparkles rather
 //! than approximated with `RewriteCond` regexes.
 
@@ -251,7 +251,7 @@ pub fn generate(
         } else {
             "slash"
         };
-        let target_url = format!("{base}/$/ld/ns/{}", percent_encode(&ns.prefix));
+        let target_url = format!("{base}/ld/ns/{}", percent_encode(&ns.prefix));
         namespaces.push(NamespaceRecipe {
             prefix: ns.prefix.clone(),
             iri: ns.iri.clone(),
@@ -264,7 +264,7 @@ pub fn generate(
     for v in &r.versions {
         if let Some(vi) = &v.input.version_iri {
             validate_recipe_iri(vi, &format!("version '{}'", v.input.version))?;
-            let target_url = format!("{base}/$/ld?iri={}", percent_encode(vi));
+            let target_url = format!("{base}/ld?iri={}", percent_encode(vi));
             versions.push(VersionRecipe {
                 version: v.input.version.clone(),
                 version_iri: vi.clone(),
@@ -365,7 +365,7 @@ fn write_dynamic_slash_rule(
     let _ = writeln!(out, "RewriteCond %{{ENV:SPARKLES_LD}} ={tag}q3");
     let _ = writeln!(
         out,
-        "RewriteRule ^__sparkles_ld_f__/(.*)$ {subst_base}/$/ld/doc?iri={subst_iri}%{{ENV:SPARKLES_LD_P}}\\%3F$1 [B,QSD,R=303,L,NE]"
+        "RewriteRule ^__sparkles_ld_f__/(.*)$ {subst_base}/ld/doc?iri={subst_iri}%{{ENV:SPARKLES_LD_P}}\\%3F$1 [B,QSD,R=303,L,NE]"
     );
 
     // 2. Explicitly reject requests whose query contains an additional literal `?`
@@ -386,7 +386,7 @@ fn write_dynamic_slash_rule(
     let _ = writeln!(out, "RewriteCond %{{ENV:SPARKLES_LD}} ={tag}");
     let _ = writeln!(
         out,
-        "RewriteRule ^__sparkles_ld__/(.+)$ {subst_base}/$/ld/doc?iri={subst_iri}$1 [B,QSD,R=303,L,NE]"
+        "RewriteRule ^__sparkles_ld__/(.+)$ {subst_base}/ld/doc?iri={subst_iri}$1 [B,QSD,R=303,L,NE]"
     );
 }
 
@@ -494,7 +494,7 @@ fn render_htaccess(
             let _ = writeln!(out, "RewriteCond %{{THE_REQUEST}} {exact_pat}");
             let _ = writeln!(
                 out,
-                "RewriteRule ^ {subst_base}/$/ld/doc?iri={subst_vi} [QSD,R=303,L,NE]"
+                "RewriteRule ^ {subst_base}/ld/doc?iri={subst_vi} [QSD,R=303,L,NE]"
             );
             if v.version_iri.ends_with('/') || v.version_iri.ends_with(':') {
                 write_dynamic_slash_rule(
@@ -537,7 +537,7 @@ fn render_htaccess(
             let _ = writeln!(out, "RewriteCond %{{THE_REQUEST}} {root_pat}");
             let _ = writeln!(
                 out,
-                "RewriteRule ^ {subst_base}/$/ld/ns/{subst_prefix} [QSD,R=303,L,NE]"
+                "RewriteRule ^ {subst_base}/ld/ns/{subst_prefix} [QSD,R=303,L,NE]"
             );
         } else {
             if ns.iri.ends_with('/') || ns.iri.ends_with(':') {
@@ -553,7 +553,7 @@ fn render_htaccess(
             let _ = writeln!(out, "RewriteCond %{{THE_REQUEST}} {root_pat}");
             let _ = writeln!(
                 out,
-                "RewriteRule ^ {subst_base}/$/ld/doc?iri={subst_ns} [QSD,R=303,L,NE]"
+                "RewriteRule ^ {subst_base}/ld/doc?iri={subst_ns} [QSD,R=303,L,NE]"
             );
         }
         let _ = writeln!(out);
@@ -597,7 +597,7 @@ fn render_purl(
         } else {
             let _ = writeln!(
                 out,
-                "partial {} -> {}/ # slash namespace '{}' (PURL partial sends 302; Sparkles serves both /$/ld/ns/{}/ and /$/ld/ns/{}/<term> with 303 See Other to /$/ld/doc)",
+                "partial {} -> {}/ # slash namespace '{}' (PURL partial sends 302; Sparkles serves both /ld/ns/{}/ and /ld/ns/{}/<term> with 303 See Other to /ld/doc)",
                 ns.iri, ns.target_url, ns.prefix, ns.prefix, ns.prefix
             );
         }

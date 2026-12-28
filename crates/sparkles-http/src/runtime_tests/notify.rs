@@ -169,11 +169,11 @@ impl Fixture {
     }
 
     async fn patch(&self, body: Value) -> (StatusCode, Value) {
-        self.send("PATCH", "/$/server/settings/notifications", Some(body))
+        self.send("PATCH", "/api/v1/server/settings/notifications", Some(body))
             .await
     }
 
-    /// Store a runtime secret, as `PUT /$/server/secrets/{name}` does.
+    /// Store a runtime secret, as `PUT /api/v1/server/secrets/{name}` does.
     fn secret(&self, name: &str, value: &str) {
         let dir = self.st.settings.server.secrets_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
@@ -267,7 +267,7 @@ async fn test_send_signs_the_webhook() {
     // A10: no answer holds the secret's value
     let (_, v) = f.send("GET", "/$/notifications", None).await;
     assert!(!v.to_string().contains("MfKQ9r8"), "{v}");
-    let (_, v) = f.send("GET", "/$/server/secrets", None).await;
+    let (_, v) = f.send("GET", "/api/v1/server/secrets", None).await;
     assert_eq!(v["secrets"][0]["channels"], json!(["hook"]), "{v}");
 }
 
@@ -433,7 +433,7 @@ async fn memory_review_notifies_then_repeats() {
     let (s, v) = f
         .send(
             "PATCH",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             Some(json!({"review": {"notifyAfter": "2d", "repeatEvery": "1d"}})),
         )
         .await;
@@ -441,7 +441,7 @@ async fn memory_review_notifies_then_repeats() {
     let (s, v) = f
         .send(
             "PATCH",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             Some(json!({"review": {"notifyAfter": "5s"}})),
         )
         .await;
@@ -601,14 +601,14 @@ async fn a_put_switches_a_declared_webhook_to_a_url_secret() {
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     let (_, v) = f
-        .send("GET", "/$/server/settings/notifications", None)
+        .send("GET", "/api/v1/server/settings/notifications", None)
         .await;
     let mut body = v["effective"].clone();
     let ops = body["channels"]["ops"].as_object_mut().unwrap();
     ops.remove("url");
     ops.insert("urlSecret".into(), json!({"secret": "hook-url"}));
     let (s, v) = f
-        .send("PUT", "/$/server/settings/notifications", Some(body))
+        .send("PUT", "/api/v1/server/settings/notifications", Some(body))
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
@@ -637,7 +637,7 @@ async fn the_settings_kind_has_layers_and_locks() {
         true,
     );
     let (s, v) = f
-        .send("GET", "/$/server/settings/notifications", None)
+        .send("GET", "/api/v1/server/settings/notifications", None)
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["effective"]["channels"]["phone"]["topic"], "ops");
@@ -678,7 +678,7 @@ async fn the_settings_kind_has_layers_and_locks() {
     // the runtime layer survives in its file
     let saved = std::fs::read_to_string(f.st.data_dir.join(config::NOTIFICATIONS_FILE)).unwrap();
     assert!(saved.contains("hooks.example.org"), "{saved}");
-    let (_, v) = f.send("GET", "/$/settings", None).await;
+    let (_, v) = f.send("GET", "/api/v1/server/settings", None).await;
     assert_eq!(
         v["serverKinds"],
         json!(["models", "notifications", "connections"])
@@ -1388,7 +1388,7 @@ async fn email_is_submitted_over_starttls() {
     let (_, v) = f.send("GET", "/$/notifications", None).await;
     assert!(!v.to_string().contains("s3cret-smtp-pass"), "{v}");
     let (_, v) = f
-        .send("GET", "/$/server/settings/notifications", None)
+        .send("GET", "/api/v1/server/settings/notifications", None)
         .await;
     assert!(!v.to_string().contains("s3cret-smtp-pass"), "{v}");
 }

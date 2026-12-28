@@ -929,12 +929,12 @@ fn protocol(p: &mut Paths) {
 
 fn openapi(p: &mut Paths) {
     routes! { p, tag = "OpenAPI", see = "openapi-description" => {
-        GET "/$/openapi.json" => "openapiJson", "This description as JSON"
+        GET "/api/v1/openapi.json" => "openapiJson", "This description as JSON"
             .param("ifNoneMatch")
             .ok_obj("The OpenAPI 3.1 document.")
             .resp("304", "Not modified.", None);
 
-        GET "/$/openapi.yaml" => "openapiYaml", "This description as YAML"
+        GET "/api/v1/openapi.yaml" => "openapiYaml", "This description as YAML"
             .param("ifNoneMatch")
             .resp("200", "The OpenAPI 3.1 document.", Some(media_content([("application/yaml", string())])))
             .resp("304", "Not modified.", None);

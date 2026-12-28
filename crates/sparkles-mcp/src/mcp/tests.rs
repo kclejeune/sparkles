@@ -3002,7 +3002,7 @@ async fn existing_server_and_adapter_reflect_late_assist_hooks() {
         .oneshot(
             Request::builder()
                 .method("PATCH")
-                .uri("/$/settings/t/assistant")
+                .uri("/api/v1/datasets/t/settings/assistant")
                 .header("content-type", "application/json")
                 .body(Body::from(json!({"enabled": true}).to_string()))
                 .unwrap(),

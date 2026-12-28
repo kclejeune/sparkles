@@ -24,10 +24,22 @@ type Item = Path<(String, Uuid)>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/merge-requests/{ds}", get(list).post(create))
-        .route("/$/merge-requests/{ds}/{id}", get(read).patch(patch))
-        .route("/$/merge-requests/{ds}/{id}/reviews", post(review))
-        .route("/$/merge-requests/{ds}/{id}/merge", post(merge))
+        .route(
+            "/api/v1/datasets/{ds}/merge-requests",
+            get(list).post(create),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/merge-requests/{id}",
+            get(read).patch(patch),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/merge-requests/{id}/reviews",
+            post(review),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/merge-requests/{id}/merge",
+            post(merge),
+        )
 }
 
 fn missing() -> ApiError {

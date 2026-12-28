@@ -1,4 +1,4 @@
-//! The `notifications` kind that `/$/server/settings/notifications` holds (spec C21 §5),
+//! The `notifications` kind that `/api/v1/server/settings/notifications` holds (spec C21 §5),
 //! member by member. The web UI builds the form of the Notifications section from these
 //! schemas, as it builds the Models section from those of [`super::model_settings`], and
 //! uses the same extensions. A channel's members carry `x-sparkles-kinds` with the channel
@@ -164,6 +164,6 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J), notify: &crate::NotifySpec) 
     .title("Notification configuration");
     put(
         "NotificationsSettings",
-        settings.doc("The `notifications` kind of `/$/server/settings/notifications` and of the settings file's `server.notifications`: whether events are delivered, the channels, the routes from event types to channels, the repeat interval and the retries. The web UI builds its form from this schema.", "notifications"),
+        settings.doc("The `notifications` kind of `/api/v1/server/settings/notifications` and of the settings file's `server.notifications`: whether events are delivered, the channels, the routes from event types to channels, the repeat interval and the retries. The web UI builds its form from this schema.", "notifications"),
     );
 }

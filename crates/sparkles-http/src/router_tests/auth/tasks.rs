@@ -97,16 +97,19 @@ async fn backup_routes_are_authorized() {
         assert_eq!(status(m, uri, "alice").await, passed, "{m} {uri}");
     }
     // per-dataset routes: read to list and show, admin for the rest
-    assert_eq!(status("GET", "/$/backups/wiki", "bob").await, passed);
     assert_eq!(
-        status("POST", "/$/backups/wiki", "bob").await,
+        status("GET", "/api/v1/datasets/wiki/backups", "bob").await,
+        passed
+    );
+    assert_eq!(
+        status("POST", "/api/v1/datasets/wiki/backups", "bob").await,
         StatusCode::FORBIDDEN
     );
-    // a JSON body is the repository API; without one it is Fuseki's N-Quads dump
+    // The Fuseki dump and the repository API have separate handlers.
     let json = call(
         &s.app,
         "POST",
-        "/$/backups/wiki",
+        "/api/v1/datasets/wiki/backups",
         &[
             ("authorization", &b("carol")),
             ("content-type", "application/json"),
@@ -120,16 +123,21 @@ async fn backup_routes_are_authorized() {
         StatusCode::ACCEPTED
     );
     assert_eq!(
-        status("POST", "/$/backups/wiki/local/b1/restore", "bob").await,
+        status(
+            "POST",
+            "/api/v1/datasets/wiki/backups/local/b1/restore",
+            "bob"
+        )
+        .await,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        status("DELETE", "/$/backups/wiki/local/b1", "carol").await,
+        status("DELETE", "/api/v1/datasets/wiki/backups/local/b1", "carol").await,
         passed
     );
     // a dataset carol cannot see stays hidden
     assert_eq!(
-        status("GET", "/$/backups/secret/local/b1", "carol").await,
+        status("GET", "/api/v1/datasets/secret/backups/local/b1", "carol").await,
         StatusCode::NOT_FOUND
     );
 }

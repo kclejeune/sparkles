@@ -46,7 +46,7 @@ async fn enable(app: &axum::Router) {
         "minCommunitySize": 2
     });
     assert_eq!(
-        patch(app, "/$/settings/org/graphrag", s).await,
+        patch(app, "/api/v1/datasets/org/settings/graphrag", s).await,
         StatusCode::OK
     );
 }
@@ -350,7 +350,7 @@ async fn the_last_run_shows_only_for_its_own_graph() {
     assert_eq!(
         patch(
             &f.app,
-            "/$/settings/org/graphrag",
+            "/api/v1/datasets/org/settings/graphrag",
             json!({ "reportsGraph": "urn:x-sparkles:graphrag:other" })
         )
         .await,
@@ -475,7 +475,7 @@ async fn the_overview_groups_the_dataset_by_a_built_hierarchy() {
     assert_eq!(
         patch(
             &f.app,
-            "/$/settings/org/graphrag",
+            "/api/v1/datasets/org/settings/graphrag",
             json!({ "reportsGraph": "urn:x-sparkles:graphrag:other" })
         )
         .await,
@@ -651,7 +651,13 @@ fn two(budget: Value, internal: Value) -> Value {
 }
 
 async fn put(app: &axum::Router, v: Value) -> (StatusCode, Value) {
-    call(app, "PUT", "/$/settings/org/graphrag", Some(v)).await
+    call(
+        app,
+        "PUT",
+        "/api/v1/datasets/org/settings/graphrag",
+        Some(v),
+    )
+    .await
 }
 
 async fn build(app: &axum::Router, query: &str) -> Value {

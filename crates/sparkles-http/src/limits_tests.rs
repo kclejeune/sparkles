@@ -559,7 +559,7 @@ async fn mapping_output_keeps_free_disk_space() {
     let conns = serde_json::json!({"connections": {"shop": {"kind": "sqlite", "path": db.to_str().unwrap()}}});
     let r = send(
         &app,
-        Request::patch("/$/server/settings/connections")
+        Request::patch("/api/v1/server/settings/connections")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(conns.to_string()))
             .unwrap(),

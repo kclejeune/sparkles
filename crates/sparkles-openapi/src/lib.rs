@@ -1,5 +1,5 @@
-//! The OpenAPI 3.1 description of the HTTP API (spec X03), served at `/$/openapi.json`
-//! and `/$/openapi.yaml` and printed by `sparkles openapi`.
+//! The OpenAPI 3.1 description of the HTTP API (spec X03), served at `/api/v1/openapi.json`
+//! and `/api/v1/openapi.yaml` and printed by `sparkles openapi`.
 //!
 //! The document is built from Rust: `paths` lists the operations of each route template
 //! of `auth::ROUTES`, `schemas` the bodies. Each operation's security and
@@ -474,6 +474,12 @@ impl Paths {
             mut params,
             mut responses,
         } = o;
+        if route
+            .split('/')
+            .any(|part| matches!(part, "change-requests" | "merge-requests"))
+        {
+            obj.insert("x-sparkles-experimental".into(), true.into());
+        }
         let need = (self.need_of)(route, &method);
         // the path's parameters come first, in template order
         let mut path_params: Vec<J> = route
@@ -1225,6 +1231,28 @@ fn tags() -> J {
 pub fn build(inputs: &DocumentInputs<'_>) -> J {
     let mut paths = Paths::new(inputs.need_of, inputs.default_server_admin);
     paths::add_all(&mut paths);
+    let mut schemas = schemas::schemas(inputs);
+    // Only schemas private to the two review workflows inherit their stability.
+    // MergeRequest itself is the body of a direct branch merge.
+    for name in [
+        "ChangeRequest",
+        "ChangeRequestApprovals",
+        "ChangeRequestCreate",
+        "ChangeRequestEvent",
+        "ChangeRequestList",
+        "ChangeRequestMerge",
+        "ChangeRequestPatch",
+        "ChangeRequestReview",
+        "MergePreview",
+        "MergeProposal",
+        "MergeProposalCreate",
+        "MergeProposalList",
+        "MergeProposalPublish",
+        "MergeProposalReview",
+        "MergeProposalUpdate",
+    ] {
+        schemas.get_mut(name).expect("review schema")["x-sparkles-experimental"] = true.into();
+    }
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -1239,7 +1267,7 @@ pub fn build(inputs: &DocumentInputs<'_>) -> J {
         "security": default_security(),
         "paths": J::Object(paths.entries),
         "components": {
-            "schemas": J::Object(schemas::schemas(inputs)),
+            "schemas": J::Object(schemas),
             "parameters": J::Object(parameters(inputs.setting_kinds)),
             "responses": J::Object({
                 let mut r = error_responses();

@@ -57,35 +57,35 @@ pub(super) fn branches(p: &mut Paths) {
             .ok("The relink.", "RelinkResult")
             .errors(&[400, 403, 404, 409, 503]);
 
-        GET "/$/merge-requests/{ds}" => "listMergeRequests", "List visible merge requests"
+        GET "/api/v1/datasets/{ds}/merge-requests" => "listMergeRequests", "List visible merge requests"
             .see("merge-requests")
             .ok("List visible merge requests.", "MergeProposalList")
             .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
 
-        POST "/$/merge-requests/{ds}" => "createMergeRequest", "Preview a protected merge and open a request"
+        POST "/api/v1/datasets/{ds}/merge-requests" => "createMergeRequest", "Preview a protected merge and open a request"
             .see("merge-requests")
             .json_req("MergeProposalCreate")
             .created("Preview a protected merge and open a request.", "MergeProposal")
             .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
 
-        GET "/$/merge-requests/{ds}/{id}" => "getMergeRequest", "Read a proposal with its gate verdict and reviews"
+        GET "/api/v1/datasets/{ds}/merge-requests/{id}" => "getMergeRequest", "Read a proposal with its gate verdict and reviews"
             .see("merge-requests")
             .ok("Read a proposal with its gate verdict and reviews.", "MergeProposal")
             .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
 
-        PATCH "/$/merge-requests/{ds}/{id}" => "updateMergeRequest", "Submit, withdraw or reject a proposal"
+        PATCH "/api/v1/datasets/{ds}/merge-requests/{id}" => "updateMergeRequest", "Submit, withdraw or reject a proposal"
             .see("merge-requests")
             .json_req("MergeProposalUpdate")
             .ok("Submit, withdraw or reject a proposal.", "MergeProposal")
             .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
 
-        POST "/$/merge-requests/{ds}/{id}/reviews" => "reviewMergeRequest", "Review the pinned proposal"
+        POST "/api/v1/datasets/{ds}/merge-requests/{id}/reviews" => "reviewMergeRequest", "Review the pinned proposal"
             .see("merge-requests")
             .json_req("MergeProposalReview")
             .ok("Review the pinned proposal.", "MergeProposal")
             .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
 
-        POST "/$/merge-requests/{ds}/{id}/merge" => "mergeMergeRequest", "Merge an approved revision subject to current protections"
+        POST "/api/v1/datasets/{ds}/merge-requests/{id}/merge" => "mergeMergeRequest", "Merge an approved revision subject to current protections"
             .see("merge-requests")
             .json_req("MergeProposalPublish")
             .ok("Merge an approved revision subject to current protections.", "MergeResult")
@@ -108,7 +108,7 @@ pub(super) fn branches(p: &mut Paths) {
             .errors(&[400, 404, 409, 410, 507]);
 
         POST "/$/merge/{ds}" => "merge", "Merge a branch"
-            .doc("A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` also returns the verdict on a complete candidate. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
+            .doc("A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /api/v1/datasets/{ds}/change-requests/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` also returns the verdict on a complete candidate. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
             .see("merges")
             .hdr_str("Prefer", prefer_async)
             .accepted("Started as a task (`Prefer: respond-async`).", "Task")
@@ -733,7 +733,7 @@ pub(super) fn format_and_mcp(p: &mut Paths) {
             .errors(&[400, 413, 415]),
     );
     let mcp = |m: Method, id: &str, summary: &str, d: &str| {
-        op(m, "/$/mcp", id, "MCP", summary)
+        op(m, "/mcp", id, "MCP", summary)
             .doc(d)
             .see("http-endpoint-mcp")
             .hdr_str("MCP-Protocol-Version", "The protocol revision.")
@@ -869,30 +869,30 @@ pub(super) fn backups(p: &mut Paths) {
             .task()
             .errors(&[400, 409]);
 
-        GET "/$/backups/{ds}" => "listDatasetBackups", "List a dataset's backups"
+        GET "/api/v1/datasets/{ds}/backups" => "listDatasetBackups", "List a dataset's backups"
             .doc("In every repository, or in `repository` only, newest first.")
             .param("branch")
             .q_str("repository", "One repository.")
             .ok("The backups.", "BackupList");
 
-        POST "/$/backups/{ds}" => "createBackup", "Back up a dataset"
-            .doc("A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias. The licence policy can refuse the backup with `403 license-policy-refused`.")
+        POST "/api/v1/datasets/{ds}/backups" => "createBackup", "Back up a dataset"
+            .doc("A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. The licence policy can refuse the backup with `403 license-policy-refused`.")
             .param("branch")
-            .json_opt("BackupRequest")
+            .json_req("BackupRequest")
             .errors(&[400, 409])
             .pipe(license_task);
 
-        GET "/$/backups/{ds}/{repo}/{backup}" => "getBackup", "Get a backup"
+        GET "/api/v1/datasets/{ds}/backups/{repo}/{backup}" => "getBackup", "Get a backup"
             .param("branch")
             .ok("The backup.", "Backup");
 
-        DELETE "/$/backups/{ds}/{repo}/{backup}" => "deleteBackup", "Delete a backup"
+        DELETE "/api/v1/datasets/{ds}/backups/{repo}/{backup}" => "deleteBackup", "Delete a backup"
             .doc("Deletes the manifest. Its blobs go at the next GC.")
             .param("branch")
             .no_content("Deleted.")
             .errors(&[409]);
 
-        POST "/$/backups/{ds}/{repo}/{backup}/restore" => "restoreBackup", "Restore a backup"
+        POST "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore" => "restoreBackup", "Restore a backup"
             .doc("Needs `admin` on the target too. Whole runs require an offline restore. A write-only repository without a configured recovery identity answers `403 read-capability-required`.")
             .param("branch")
             .see("restore")
@@ -900,7 +900,7 @@ pub(super) fn backups(p: &mut Paths) {
             .task()
             .errors(&[400, 409]);
 
-        POST "/$/backups/{ds}/{repo}/{backup}/verify" => "verifyBackup", "Verify a backup"
+        POST "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify" => "verifyBackup", "Verify a backup"
             .param("branch")
             .json_opt("VerifyRequest")
             .task();

@@ -220,7 +220,7 @@ mod integration_hook_tests {
         assert_eq!(s, StatusCode::OK);
         let (s, v) = send(
             "PATCH",
-            "/$/settings/slurp/ingest",
+            "/api/v1/datasets/slurp/settings/ingest",
             Some(json!({"keepText": false})),
         )
         .await;
@@ -238,7 +238,7 @@ mod integration_hook_tests {
             file,
             json!({"format": 1, "keepText": false, "profiles": {"notes": {"language": "en"}}})
         );
-        let (_, v) = send("GET", "/$/settings/slurp/ingest", None).await;
+        let (_, v) = send("GET", "/api/v1/datasets/slurp/settings/ingest", None).await;
         assert_eq!(v["runtime"], json!({"keepText": false}));
         assert_eq!(v["sources"]["confirmTokens"], "declared");
         let s = crate::mcp::memory::ingest::ingest_settings(&st, &ds);
@@ -247,7 +247,7 @@ mod integration_hook_tests {
         assert!(s.profiles.contains_key("notes"));
         let (_, v) = send(
             "PATCH",
-            "/$/settings/slurp/ingest",
+            "/api/v1/datasets/slurp/settings/ingest",
             Some(json!({"confirmTokens": 5, "keepText": null})),
         )
         .await;
@@ -255,7 +255,7 @@ mod integration_hook_tests {
             v["effective"],
             json!({"keepText": true, "confirmTokens": 5})
         );
-        let (s, _) = send("DELETE", "/$/settings/slurp/ingest", None).await;
+        let (s, _) = send("DELETE", "/api/v1/datasets/slurp/settings/ingest", None).await;
         assert_eq!(s, StatusCode::OK);
         let file: Value = serde_json::from_slice(
             &std::fs::read(ds.store.root().unwrap().join("ingest.json")).unwrap(),
@@ -284,16 +284,17 @@ mod integration_hook_tests {
         let app = crate::router(st);
         let req = Request::builder()
             .method("PUT")
-            .uri("/$/settings/org/ingest")
+            .uri("/api/v1/datasets/org/settings/ingest")
             .header("content-type", "application/json")
             .body(Body::from(json!({"keepText": false}).to_string()))
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], "server-read-only", "{v}");
         assert_eq!(v["error"], "server is read-only", "{v}");
     }
 
@@ -380,7 +381,7 @@ mod integration_hook_tests {
             };
             let req = Request::builder()
                 .method("PATCH")
-                .uri("/$/settings/org/assistant")
+                .uri("/api/v1/datasets/org/settings/assistant")
                 .header("content-type", "application/json")
                 .body(Body::from(json!({"enabled": true}).to_string()))
                 .unwrap();

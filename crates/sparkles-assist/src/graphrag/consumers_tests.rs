@@ -563,7 +563,7 @@ async fn the_project_brief_adds_the_coarsest_reports() {
     assert_eq!(
         super::build::tests::patch(
             &f.app,
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "agentGraphs": ["urn:x-sparkles:import/*"], "imports": { "base": "urn:x-sparkles:import/" } })
         )
         .await,
@@ -621,7 +621,7 @@ async fn the_brief_reports_fit_max_chars() {
     assert_eq!(
         super::build::tests::patch(
             &f.app,
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "agentGraphs": ["urn:x-sparkles:import/*"], "imports": { "base": "urn:x-sparkles:import/" } })
         )
         .await,

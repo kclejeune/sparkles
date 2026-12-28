@@ -71,7 +71,7 @@ pub fn is_allowed_followed_settings_path(rel: &str) -> bool {
     false
 }
 
-/// Payload returned by `GET /$/replication/{ds}/settings`.
+/// Payload returned by `GET /api/v1/datasets/{ds}/settings/replication`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowedSettingsPayload {
@@ -360,7 +360,7 @@ fn open_dataset(st: &AppState, ds: &str) -> Result<Arc<crate::state::Dataset>, A
     }
 }
 
-/// `GET /$/replication/{ds}` — primary or replica replication status (spec F10 §2.3.1, §2.4).
+/// `GET /api/v1/datasets/{ds}/replication` — primary or replica replication status (spec F10 §2.3.1, §2.4).
 pub async fn status(
     State(st): State<Arc<AppState>>,
     Path(ds): Path<String>,
@@ -579,7 +579,7 @@ fn validate_follower_name(raw: Option<&str>) -> Result<Option<&str>, ApiError> {
     Ok(Some(name))
 }
 
-/// `GET /$/replication/{ds}/commits` — long-poll replication commit stream (spec F10 §2.3.1, §4.1).
+/// `GET /api/v1/datasets/{ds}/replication/commits` — long-poll replication commit stream (spec F10 §2.3.1, §4.1).
 pub async fn commits(
     State(st): State<Arc<AppState>>,
     Path(ds): Path<String>,
@@ -1055,7 +1055,7 @@ pub async fn commits(
     }
 }
 
-/// `POST /$/replication/{ds}/captures` — create a consistent snapshot capture for bootstrap
+/// `POST /api/v1/datasets/{ds}/replication/captures` — create a consistent snapshot capture for bootstrap
 /// or catch-up (spec F10 §2.3.2).
 pub async fn create_capture(
     State(st): State<Arc<AppState>>,
@@ -1222,7 +1222,7 @@ pub async fn create_capture(
     }
 }
 
-/// `GET /$/replication/{ds}/captures/{id}` — inspect an open capture manifest.
+/// `GET /api/v1/datasets/{ds}/replication/captures/{id}` — inspect an open capture manifest.
 pub async fn get_capture(
     State(st): State<Arc<AppState>>,
     Path((ds, id)): Path<(String, String)>,
@@ -1234,7 +1234,7 @@ pub async fn get_capture(
     Ok((StatusCode::OK, Json(cap.manifest.clone())).into_response())
 }
 
-/// `DELETE /$/replication/{ds}/captures/{id}` — release a capture lease early.
+/// `DELETE /api/v1/datasets/{ds}/replication/captures/{id}` — release a capture lease early.
 pub async fn delete_capture(
     State(st): State<Arc<AppState>>,
     Path((ds, id)): Path<(String, String)>,
@@ -1253,7 +1253,7 @@ pub struct PieceQuery {
     pub piece: u64,
 }
 
-/// `GET /$/replication/{ds}/captures/{id}/files/{*path}?piece=K` — download one piece of a
+/// `GET /api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}?piece=K` — download one piece of a
 /// captured file with RFC 9530 `Content-Digest: sha-256=:<base64>:` (spec F10 §2.3.2).
 pub async fn download_piece(
     State(st): State<Arc<AppState>>,
@@ -1325,7 +1325,7 @@ pub async fn download_piece(
     Ok(resp)
 }
 
-/// `GET /$/replication/{ds}/settings` — return followed settings on `main` and their SHA-256 tag
+/// `GET /api/v1/datasets/{ds}/settings/replication` — return followed settings on `main` and their SHA-256 tag
 /// (spec F10 §2.9, R14a).
 pub async fn settings(
     State(st): State<Arc<AppState>>,

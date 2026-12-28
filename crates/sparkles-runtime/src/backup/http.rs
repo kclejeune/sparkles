@@ -3,7 +3,7 @@
 //! Authorization (the route table in `auth/routes.rs`): `/$/repositories*` needs
 //! `server-admin`, except `GET /$/repositories`, open to every caller and filtered here
 //! (full entries for `server-admin`, `{name, type, readonly, reachable}` for callers
-//! with `admin` on some dataset, `[]` otherwise). `/$/backups/{ds}…` needs `read` (GET)
+//! with `admin` on some dataset, `[]` otherwise). `/api/v1/datasets/{ds}/backups…` needs `read` (GET)
 //! or `admin` on `{ds}`; the handlers also check that the backup belongs to `{ds}`
 //! ([`Lineage`]), answering `404` otherwise, and a restore needs `admin` on its target
 //! too. Errors are `{error, code}`
@@ -12,7 +12,7 @@
 //!
 //! `--read-only` servers: backups can be created, verified and deleted, repositories
 //! tested, collected and their locks broken (on writable repositories); restores and
-//! changes to the registry answer `403 server-read-only`.
+//! changes to the registry answer `409 server-read-only`.
 //!
 //! Repositories registered here are held to what the backup config file allows
 //! (`BackupState::check_api`: named credential sources only, `fs` roots) and connect
@@ -48,16 +48,7 @@ use uuid::Uuid;
 type St = State<Arc<AppState>>;
 
 /// The routes, merged into `sparkles_http::router` before its layers.
-///
-/// `dump_fallback` handles `POST /$/backups/{ds}` when the request is not a JSON repository
-/// backup (Fuseki's alias for `POST /$/backup/{ds}`). Accepting it as a callback keeps
-/// `sparkles-runtime` decoupled from `sparkles-http` instead of calling back into the
-/// downstream HTTP handler crate.
-pub fn routes<F, Fut>(dump_fallback: F) -> Router<Arc<AppState>>
-where
-    F: Fn(St, Path<String>, Uri) -> Fut + Clone + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Response> + Send + 'static,
-{
+pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/$/repositories",
@@ -98,34 +89,19 @@ where
         .merge(
             Router::new()
                 .route(
-                    "/$/backups/{ds}",
-                    get(dataset_backups).post(
-                        move |st: St,
-                              ds: Path<String>,
-                              uri: Uri,
-                              headers: axum::http::HeaderMap,
-                              body: Bytes| {
-                            let dump_fallback = dump_fallback.clone();
-                            async move {
-                                if repository_request(&headers, &body) {
-                                    create_backup(st, ds, body).await.into_response()
-                                } else {
-                                    dump_fallback(st, ds, uri).await
-                                }
-                            }
-                        },
-                    ),
+                    "/api/v1/datasets/{ds}/backups",
+                    get(dataset_backups).post(create_backup),
                 )
                 .route(
-                    "/$/backups/{ds}/{repo}/{backup}",
+                    "/api/v1/datasets/{ds}/backups/{repo}/{backup}",
                     get(get_backup).delete(delete_backup),
                 )
                 .route(
-                    "/$/backups/{ds}/{repo}/{backup}/restore",
+                    "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore",
                     post(restore_backup),
                 )
                 .route(
-                    "/$/backups/{ds}/{repo}/{backup}/verify",
+                    "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify",
                     post(verify_backup),
                 )
                 .route_layer(axum::middleware::from_fn(paths_for_caller)),
@@ -203,7 +179,7 @@ fn backups(st: &AppState) -> Result<Arc<BackupState>, Fail> {
     Ok(ops::backup_state(st)?)
 }
 
-/// `403 server-read-only` on a `--read-only` server.
+/// `409 server-read-only` on a `--read-only` server.
 fn writable_server(st: &AppState) -> Result<(), Fail> {
     if st.read_only {
         return Err(BackupError::new(Code::ServerReadOnly, "server is read-only").into());
@@ -901,7 +877,7 @@ async fn break_lock(
 
 // ---------------------------------------------------------------- backups ------
 
-/// Which backups belong to `/$/backups/{ds}` for a caller. By dataset id, not by name
+/// Which backups belong to `/api/v1/datasets/{ds}/backups` for a caller. By dataset id, not by name
 /// alone: a dataset that reuses the name of a deleted one must not reach the backups
 /// of the old one (another tenant's data, perhaps).
 /// * the backups of the live dataset `ds` (its id);
@@ -1005,7 +981,7 @@ async fn find_backup(
     Ok((r, m))
 }
 
-/// `GET /$/backups/{ds}[?repository=]` → `DatasetBackups`, newest first, with
+/// `GET /api/v1/datasets/{ds}/backups[?repository=]` → `DatasetBackups`, newest first, with
 /// `sameLineage`
 async fn dataset_backups(
     State(st): St,
@@ -1070,22 +1046,8 @@ async fn dataset_backups(
     .into_response())
 }
 
-/// Whether a `POST /$/backups/{ds}` is for the repository API.
-fn repository_request(headers: &axum::http::HeaderMap, body: &[u8]) -> bool {
-    let json_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"));
-    json_type
-        || body
-            .iter()
-            .find(|b| !b.is_ascii_whitespace())
-            .is_some_and(|b| *b == b'{')
-}
-
-/// `POST /$/backups/{ds}` (body `CreateBackupRequest`) → `202` task `backup-create` +
-/// `Location: /$/backups/{ds}/{repo}/{name}`, `detail: BackupSummary`
+/// `POST /api/v1/datasets/{ds}/backups` (body `CreateBackupRequest`) → `202` task `backup-create` +
+/// `Location: /api/v1/datasets/{ds}/backups/{repo}/{name}`, `detail: BackupSummary`
 async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) -> Res {
     use crate::resources::export;
     let b = backups(&st)?;
@@ -1189,7 +1151,7 @@ async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) 
             ))
         },
     );
-    let mut location = format!("/$/backups/{ds_name}/{repo}/{name}");
+    let mut location = format!("/api/v1/datasets/{ds_name}/backups/{repo}/{name}");
     if let Some(branch) = crate::http::branches::current().filter(|b| b != "main") {
         let query = form_urlencoded::Serializer::new(String::new())
             .append_pair("branch", &branch)
@@ -1200,7 +1162,7 @@ async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) 
     Ok(warning.response(accepted(started_task(&st, task, rx).await, Some(location))))
 }
 
-/// `GET /$/backups/{ds}/{repo}/{backup}` → `Backup`
+/// `GET /api/v1/datasets/{ds}/backups/{repo}/{backup}` → `Backup`
 async fn get_backup(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -1213,7 +1175,7 @@ async fn get_backup(
     Ok(Json(view).into_response())
 }
 
-/// `DELETE /$/backups/{ds}/{repo}/{backup}` → `204`; `409 backup-busy`
+/// `DELETE /api/v1/datasets/{ds}/backups/{repo}/{backup}` → `204`; `409 backup-busy`
 async fn delete_backup(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -1226,7 +1188,7 @@ async fn delete_backup(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `POST /$/backups/{ds}/{repo}/{backup}/restore` (body `RestoreRequest`) → `202` task
+/// `POST /api/v1/datasets/{ds}/backups/{repo}/{backup}/restore` (body `RestoreRequest`) → `202` task
 /// `backup-restore` + `Location: /$/datasets/{target}`
 async fn restore_backup(
     State(st): St,
@@ -1460,7 +1422,7 @@ fn manifest_scope(st: &AppState, ds: &str, m: &Manifest) -> Option<BranchScope> 
     })
 }
 
-/// `POST /$/backups/{ds}/{repo}/{backup}/verify` (body `VerifyRequest`) → `202` task
+/// `POST /api/v1/datasets/{ds}/backups/{repo}/{backup}/verify` (body `VerifyRequest`) → `202` task
 /// `backup-verify`, `detail: VerifyReport`
 async fn verify_backup(
     State(st): St,

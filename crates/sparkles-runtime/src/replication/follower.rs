@@ -4,7 +4,7 @@
 #[cfg(feature = "backup")]
 use super::config::BootstrapSource;
 use super::config::{
-    BulkMode, ReplicaSpec, build_replication_url, read_token_file, validate_primary_url,
+    BulkMode, ReplicaSpec, read_token_file, replication_url, settings_url, validate_primary_url,
 };
 #[cfg(feature = "backup")]
 use super::primary::resolve_canonical_hash;
@@ -241,8 +241,7 @@ pub async fn download_capture_to_dir(
     local_ds: &str,
 ) -> Result<(StagingGuard, CaptureManifest)> {
     let pds = spec.primary_dataset(local_ds);
-    let create_url =
-        build_replication_url(&spec.primary, &["$", "replication", pds, "captures"], &[])?;
+    let create_url = replication_url(&spec.primary, pds, &["captures"], &[])?;
 
     let resp = client
         .post(create_url.clone())
@@ -320,17 +319,14 @@ pub async fn download_capture_to_dir(
                 };
 
                 let mut segs: Vec<&str> = vec![
-                    "$",
-                    "replication",
-                    pds,
                     "captures",
                     &manifest.id,
                     "files",
                 ];
                 segs.extend(entry.path.split('/'));
-                let piece_url = build_replication_url(
+                let piece_url = replication_url(
                     &spec.primary,
-                    &segs,
+                    pds, &segs,
                     &[("piece", piece_idx.to_string())],
                 )?;
 
@@ -478,11 +474,7 @@ pub async fn download_capture_to_dir(
 
     // Best-effort release of primary capture lease while `download_res` holds the armed guard.
     if can_delete_lease
-        && let Ok(del_url) = build_replication_url(
-            &spec.primary,
-            &["$", "replication", pds, "captures", &manifest.id],
-            &[],
-        )
+        && let Ok(del_url) = replication_url(&spec.primary, pds, &["captures", &manifest.id], &[])
         && let Ok(hdrs) = auth_headers(spec)
     {
         let _ = client.delete(del_url).headers(hdrs).send().await;
@@ -593,7 +585,7 @@ async fn bootstrap_from_f05_backup(
     fh: &Arc<FollowerHandle>,
 ) -> Result<(Arc<Dataset>, u64)> {
     let pds = spec.primary_dataset(local_ds);
-    let status_url = build_replication_url(&spec.primary, &["$", "replication", pds], &[])?;
+    let status_url = replication_url(&spec.primary, pds, &[], &[])?;
     let resp = client
         .get(status_url.clone())
         .headers(auth_headers(spec)?)
@@ -796,7 +788,7 @@ async fn bootstrap_from_f05_backup(
     Ok((ds, primary_head))
 }
 
-/// Apply followed settings received from `GET /$/replication/{ds}/settings` atomically,
+/// Apply followed settings received from `GET /api/v1/datasets/{ds}/settings/replication` atomically,
 /// validating the allowlist, SHA-256 tag, and typed settings files BEFORE touching live
 /// prefixes or live files, clearing the persisted `settingsTag` before mutation so an
 /// interrupted install is always self-healing, and recording `settingsTag` only after live
@@ -971,7 +963,7 @@ async fn sync_settings_if_changed(
         return Ok(());
     }
     let pds = spec.primary_dataset(local_ds);
-    let url = build_replication_url(&spec.primary, &["$", "replication", pds, "settings"], &[])?;
+    let url = settings_url(&spec.primary, pds)?;
     let resp = client
         .get(url.clone())
         .headers(auth_headers(spec)?)
@@ -1016,7 +1008,7 @@ async fn fetch_and_apply_settings(
     fh: Option<&Arc<FollowerHandle>>,
 ) -> Result<()> {
     let pds = spec.primary_dataset(local_ds);
-    let url = build_replication_url(&spec.primary, &["$", "replication", pds, "settings"], &[])?;
+    let url = settings_url(&spec.primary, pds)?;
     let resp = client
         .get(url.clone())
         .headers(auth_headers(spec)?)
@@ -1436,8 +1428,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     let local_head = d.store.head_commit().seq;
                     let local_id = d.store.dataset_id();
                     let pds = spec.primary_dataset(&ds);
-                    if let Ok(status_url) =
-                        build_replication_url(&spec.primary, &["$", "replication", pds], &[])
+                    if let Ok(status_url) = replication_url(&spec.primary, pds, &[], &[])
                         && let Ok(hdrs) = auth_headers(&spec)
                     {
                         let mut wake_fut = std::pin::pin!(fh.wake.notified());
@@ -1592,9 +1583,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         let rep_file = dataset.store.replication_file();
         let pds = spec.primary_dataset(&ds);
         let bulk_changes = spec.bulk == BulkMode::Stream;
-        let url = match build_replication_url(
+        let url = match replication_url(
             &spec.primary,
-            &["$", "replication", pds, "commits"],
+            pds,
+            &["commits"],
             &[
                 ("after", local_head.to_string()),
                 ("wait", spec.wait_seconds.to_string()),

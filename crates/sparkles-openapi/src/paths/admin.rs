@@ -33,7 +33,7 @@ pub(super) fn server(p: &mut Paths) {
     );
 
     let resource_metadata = obj_schema! {
-        *"resource": uri() => "The resource identifier of `/$/mcp`: `server.public_url` followed by `/$/mcp`.",
+        *"resource": uri() => "The resource identifier of `/mcp`: `server.public_url` followed by `/mcp`.",
         *"authorization_servers": array(uri()) => "The issuer of the `[oidc]` provider.",
         *"scopes_supported": strings(),
         *"bearer_methods_supported": array(string_enum(&["header"])),
@@ -46,23 +46,28 @@ pub(super) fn server(p: &mut Paths) {
             "Protected-resource metadata of the MCP endpoint",
         ),
         (
-            "/.well-known/oauth-protected-resource/$/mcp",
+            "/.well-known/oauth-protected-resource/mcp",
             "oauthProtectedResourceMcp",
             "Protected-resource metadata of the MCP endpoint (path-suffixed)",
         ),
     ] {
         p.add(
             op(GET, path, id, "MCP", summary)
-                .doc("RFC 9728 metadata that tells MCP clients which authorization server issues tokens for `/$/mcp` and which scopes it takes. Both paths answer the same document. `404` unless the server runs with `--mcp`, an auth configuration and an `[oidc]` provider.")
+                .doc("RFC 9728 metadata that tells MCP clients which authorization server issues tokens for `/mcp` and which scopes it takes. Both paths answer the same document. `404` unless the server runs with `--mcp`, an auth configuration and an `[oidc]` provider.")
                 .see("oauth-for-the-mcp-endpoint")
                 .ok_inline("The metadata.", resource_metadata.clone())
                 .errors(&[404]),
         );
     }
 
-    for (m, id) in [(GET, "getServer"), (POST, "getServerPost")] {
+    for (m, path, id) in [
+        (GET, "/$/server", "getServer"),
+        (POST, "/$/server", "getServerPost"),
+        (GET, "/$/status", "getStatus"),
+        (POST, "/$/status", "getStatusPost"),
+    ] {
         p.add(
-            op(m, "/$/server", id, "Server", "Server information")
+            op(m, path, id, "Server", "Server information")
                 .doc("The version, uptime, datasets and limits. Anonymous callers get no `version` or `limits` when auth is on.")
                 .see("server")
                 .ok("The server.", "ServerInfo"),
@@ -117,12 +122,12 @@ pub(super) fn server(p: &mut Paths) {
 
 pub(super) fn replication(p: &mut Paths) {
     routes! { p, tag = "Replication", see = "replication" => {
-        GET "/$/replication/{ds}" => "getReplicationStatus", "Get replication status for a dataset"
+        GET "/api/v1/datasets/{ds}/replication" => "getReplicationStatus", "Get replication status for a dataset"
             .doc("Returns replication role, lineage, known followers or lag state for the dataset.")
             .ok("Replication status.", "ReplicationStatus")
             .errors(&[503]);
 
-        GET "/$/replication/{ds}/commits" => "streamReplicationCommits", "Long-poll replication commit stream"
+        GET "/api/v1/datasets/{ds}/replication/commits" => "streamReplicationCommits", "Long-poll replication commit stream"
             .doc("Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch, cursor ahead of head, or while a view wrote a graph that nobody declassified (`declassify-required`), and `410` when history is no longer retained.")
             .q_int("after", "Last commit sequence applied by the follower.")
             .q_int("wait", "Long-poll wait in seconds (0 to 60).")
@@ -142,20 +147,20 @@ pub(super) fn replication(p: &mut Paths) {
             })
             .errors(&[400, 409, 410, 503]);
 
-        POST "/$/replication/{ds}/captures" => "createReplicationCapture", "Create a consistent replication capture"
+        POST "/api/v1/datasets/{ds}/replication/captures" => "createReplicationCapture", "Create a consistent replication capture"
             .doc("Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `409 declassify-required` while a view wrote a graph that nobody declassified, and `429` with `Retry-After` when active captures reach the per-dataset limit.")
             .created("Capture manifest.", "CaptureManifest")
             .errors(&[409, 429, 503]);
 
-        GET "/$/replication/{ds}/captures/{id}" => "getReplicationCapture", "Inspect an open replication capture"
+        GET "/api/v1/datasets/{ds}/replication/captures/{id}" => "getReplicationCapture", "Inspect an open replication capture"
             .ok("Capture manifest.", "CaptureManifest")
             .errors(&[503]);
 
-        DELETE "/$/replication/{ds}/captures/{id}" => "deleteReplicationCapture", "Release a replication capture lease"
+        DELETE "/api/v1/datasets/{ds}/replication/captures/{id}" => "deleteReplicationCapture", "Release a replication capture lease"
             .no_content("Capture lease released.")
             .errors(&[503]);
 
-        GET "/$/replication/{ds}/captures/{id}/files/{*path}" => "downloadReplicationCapturePiece", "Download one piece of a captured file"
+        GET "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}" => "downloadReplicationCapturePiece", "Download one piece of a captured file"
             .doc("Downloads one piece of a file listed in the capture manifest, accompanied by an RFC 9530 `Content-Digest` SHA-256 header.")
             .q_int("piece", "Zero-based piece index.")
             .resp_h("200", "Raw bytes of the requested piece.", Some(props! {
@@ -165,39 +170,39 @@ pub(super) fn replication(p: &mut Paths) {
             })
             .errors(&[400, 503]);
 
-        GET "/$/replication/{ds}/settings" => "getReplicationSettings", "Get followed dataset settings snapshot"
+        GET "/api/v1/datasets/{ds}/settings/replication" => "getReplicationSettings", "Get followed dataset settings snapshot"
             .doc("Returns the primary's followed settings on `main` and their SHA-256 tag.")
             .json_h("200", "Followed settings payload.", "ReplicationSettingsPayload", headers! {
                 "Sparkles-Settings-Tag" => "SHA-256 tag of followed settings.",
             })
             .errors(&[503]);
 
-        POST "/$/replication/{ds}/promote" => "promoteReplica", "Promote a replica to a writable primary"
+        POST "/api/v1/datasets/{ds}/replication/promote" => "promoteReplica", "Promote a replica to a writable primary"
             .doc("Stops and drains the follower, appends the previous identity to `lineage`, assigns a new dataset UUID and switches the role to `primary`.")
             .q_int("catchUp", "Seconds to wait for replica catch-up before promoting (0 to 60).")
             .json_opt("ReplicationPromoteRequest")
             .ok("Promoted dataset identity and lineage.", "ReplicationPromoteResponse")
             .errors(&[400, 409, 503]);
 
-        POST "/$/replication/{ds}/demote" => "demoteDataset", "Demote a dataset so it refuses writes"
+        POST "/api/v1/datasets/{ds}/replication/demote" => "demoteDataset", "Demote a dataset so it refuses writes"
             .doc("Stops any follower and sets the dataset's durable role to `demoted`.")
             .ok("Demoted dataset status.", "ReplicationDemoteResponse")
             .errors(&[503]);
 
-        POST "/$/replication/{ds}/follow" => "followPrimary", "Point a replica or demoted dataset at an upstream primary"
+        POST "/api/v1/datasets/{ds}/replication/follow" => "followPrimary", "Point a replica or demoted dataset at an upstream primary"
             .doc("Configures or retargets a follower against an upstream primary URL. Refuses writable primaries with `409` and enforces the server's outbound URL policy with `403`.")
             .json_req("ReplicationFollowRequest")
             .ok("Updated follower target.", "ReplicationFollowResponse")
             .errors(&[400, 409, 503]);
 
-        POST "/$/replication/{ds}/pause" => "pauseReplica", "Pause a replica follower"
+        POST "/api/v1/datasets/{ds}/replication/pause" => "pauseReplica", "Pause a replica follower"
             .ok("Follower paused.", "ReplicationStateResponse");
 
-        POST "/$/replication/{ds}/resume" => "resumeReplica", "Resume a paused replica follower"
+        POST "/api/v1/datasets/{ds}/replication/resume" => "resumeReplica", "Resume a paused replica follower"
             .ok("Follower resumed.", "ReplicationStateResponse")
             .errors(&[409]);
 
-        POST "/$/replication/{ds}/reseed" => "reseedReplica", "Reseed a replica from a fresh verified capture"
+        POST "/api/v1/datasets/{ds}/replication/reseed" => "reseedReplica", "Reseed a replica from a fresh verified capture"
             .doc("Downloads a verified capture from the primary, replaces the dataset in place while preserving `.kept-*`, clears `diverged` and resumes following.")
             .ok("Reseeded head commit.", "ReplicationReseedResponse")
             .errors(&[503]);
@@ -547,15 +552,19 @@ pub(super) fn admin(p: &mut Paths) {
         .task()
         .errors(&[409]),
     );
-    p.add(
-        op(POST, "/$/backup/{ds}", "backupNquads", "Backups", "Write an N-Quads backup file")
+    for (path, id) in [
+        ("/$/backup/{ds}", "backupNquads"),
+        ("/$/backups/{ds}", "backupNquadsAlias"),
+    ] {
+        p.add(
+        op(POST, path, id, "Backups", "Write an N-Quads backup file")
             .doc("Writes a compressed N-Quads dump to `<data>/backups`. The licence policy can refuse the dump with `403 license-policy-refused`.")
             .see("datasets-admin")
             .q_enum("compression", &["gzip", "xz", "bzip2", "zstd", "brotli", "lz4", "none"], "The codec.")
             .q_int("level", "The codec's level.")
             .pipe(license_task),
     );
-
+    }
     routes! { p, tag = "Reasoning" => {
         GET "/$/reason/{ds}" => "getReasoning", "Reasoning status"
             .doc("The materialized inferences and whether they are current, or `{reasoning: null, head}`.")

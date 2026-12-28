@@ -1,4 +1,4 @@
-//! MCP server (`/$/mcp`, `sparkles mcp`), MCP REST/review routes, tool adapters and wire
+//! MCP server (`/mcp`, `sparkles mcp`), MCP REST/review routes, tool adapters and wire
 //! schemas, and agent memory import CLI (`sparkles memory`).
 
 // The proof that a request extension holding the server's state is `Send` descends through
@@ -46,7 +46,7 @@ use sparkles_runtime::state::{AppState, McpHooks};
 use std::sync::Arc;
 
 /// All HTTP routes provided by `sparkles-mcp` (MCP REST/review/streamable-HTTP), together
-/// with whether `/$/mcp` was mounted.
+/// with whether `/mcp` was mounted.
 pub fn routes(state: &Arc<AppState>) -> sparkles_http::ExtraRoutes {
     install_hooks(state);
     let app = Router::new()
@@ -54,7 +54,7 @@ pub fn routes(state: &Arc<AppState>) -> sparkles_http::ExtraRoutes {
         .merge(mcp::review_http::routes());
     match mcp::http::route(state) {
         Some(r) => sparkles_http::ExtraRoutes {
-            router: app.route("/$/mcp", r),
+            router: app.route("/mcp", r),
             mcp_mounted: true,
         },
         None => sparkles_http::ExtraRoutes::new(app),
@@ -142,7 +142,7 @@ mod integration_hook_tests {
         let app = crate::router(st.clone());
         let enable_req = Request::builder()
             .method("PATCH")
-            .uri("/$/server/settings/notifications")
+            .uri("/api/v1/server/settings/notifications")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -184,7 +184,7 @@ mod integration_hook_tests {
         assert_eq!(events::scratch_expiring(&st, "org", now), None);
         let req = Request::builder()
             .method("PATCH")
-            .uri("/$/settings/org/memory")
+            .uri("/api/v1/datasets/org/settings/memory")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({"scratchBranches": {"ttl": "10h", "notifyBefore": "2h"}}).to_string(),

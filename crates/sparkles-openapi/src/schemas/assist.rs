@@ -1053,7 +1053,7 @@ fn models(put: &mut dyn FnMut(&str, J)) {
         *"models": array(model),
         "apiKey": obj_schema! {
             *"secret": string(),
-            *"source": string_enum(&["declared", "runtime", "missing"]) => "Where the key comes from: `--model-secret`, a value stored through `PUT /$/server/secrets/{name}`, or nowhere.",
+            *"source": string_enum(&["declared", "runtime", "missing"]) => "Where the key comes from: `--model-secret`, a value stored through `PUT /api/v1/server/secrets/{name}`, or nowhere.",
         } => "The name of the secret that holds the key and its source. The key itself is never returned.",
         "allowedModels": strings(),
         "requestsPerMinute": int(),
@@ -1196,7 +1196,7 @@ fn settings(put: &mut dyn FnMut(&str, J)) {
         *"declared": strings() => "The dataset names of the settings file.",
         *"unmatched": strings() => "Declared names that match no dataset. Their entries apply when such a dataset is created.",
         *"kinds": strings(),
-        *"serverKinds": strings() => "The server-wide kinds of `/$/server/settings/{kind}`.",
+        *"serverKinds": strings() => "The server-wide kinds of `/api/v1/server/settings/{kind}`.",
         *"models": file => "The model configuration of `--model-config`, which SIGHUP reads again too.",
     }};
 }

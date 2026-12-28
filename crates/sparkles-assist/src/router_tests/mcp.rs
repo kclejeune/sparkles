@@ -57,7 +57,7 @@ impl Reply {
 async fn http(app: &Router, method: &str, headers: &[(&str, &str)], body: &str) -> Reply {
     let mut req = Request::builder()
         .method(method)
-        .uri("/$/mcp")
+        .uri("/mcp")
         .extension(ConnectInfo(Peer::Tcp("127.0.0.2:1".parse().unwrap())));
     for (k, v) in headers {
         req = req.header(*k, *v);

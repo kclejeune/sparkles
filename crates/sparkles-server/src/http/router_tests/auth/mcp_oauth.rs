@@ -1,5 +1,5 @@
-//! `/$/mcp` as an OAuth protected resource (C11, item 67): RFC 9728 metadata, the
-//! resource identifier as an audience accepted at `/$/mcp` only, and the scope
+//! `/mcp` as an OAuth protected resource (C11, item 67): RFC 9728 metadata, the
+//! resource identifier as an audience accepted at `/mcp` only, and the scope
 //! challenges of tool calls.
 
 use super::oidc::{Mock, PUBLIC, start_mock};
@@ -7,8 +7,8 @@ use super::*;
 use serde_json::json;
 
 const API_AUD: &str = "https://sparql.example.org/api";
-const RESOURCE: &str = "https://sparql.example.org/$/mcp";
-const METADATA: &str = "https://sparql.example.org/.well-known/oauth-protected-resource/$/mcp";
+const RESOURCE: &str = "https://sparql.example.org/mcp";
+const METADATA: &str = "https://sparql.example.org/.well-known/oauth-protected-resource/mcp";
 
 fn now() -> i64 {
     jsonwebtoken::get_current_timestamp() as i64
@@ -109,7 +109,7 @@ async fn mcp(s: &AuthServer, auth: Option<&str>, method: &str, mut params: J) ->
     if let Some(a) = auth {
         h.push(("authorization", a));
     }
-    call(&s.app, "POST", "/$/mcp", &h, &rpc(method, params)).await
+    call(&s.app, "POST", "/mcp", &h, &rpc(method, params)).await
 }
 
 /// A tool call's JSON-RPC result.
@@ -165,7 +165,7 @@ async fn metadata_names_the_resource_and_the_provider() {
     let (s, m) = server(Some(vec![]), true).await;
     for path in [
         "/.well-known/oauth-protected-resource",
-        "/.well-known/oauth-protected-resource/$/mcp",
+        "/.well-known/oauth-protected-resource/mcp",
     ] {
         let r = get_as(&s.app, path, None).await;
         assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
@@ -185,12 +185,12 @@ async fn metadata_names_the_resource_and_the_provider() {
 }
 
 /// Without an `[oidc]` provider, without `--mcp`, or without auth, there is no
-/// protected resource: both paths answer `404`, and `/$/mcp`'s `401` names no metadata.
+/// protected resource: both paths answer `404`, and `/mcp`'s `401` names no metadata.
 #[tokio::test]
 async fn metadata_is_404_unless_the_endpoint_is_a_protected_resource() {
     let paths = [
         "/.well-known/oauth-protected-resource",
-        "/.well-known/oauth-protected-resource/$/mcp",
+        "/.well-known/oauth-protected-resource/mcp",
     ];
     let (no_oidc, _) = server(Some(vec!["--mcp-require-auth"]), false).await;
     let (no_mcp, _) = server(None, true).await;
@@ -215,7 +215,7 @@ async fn metadata_is_404_unless_the_endpoint_is_a_protected_resource() {
 /// OAuth discovery derives from the router composition serving the request rather than
 /// shared `AppState`: a core-only HTTP router (`sparkles_http::router`) must
 /// answer `404` on both metadata paths even when the same `AppState` has a bound `HttpConf`
-/// and a composed MCP router (`s.app`) serving `/$/mcp`.
+/// and a composed MCP router (`s.app`) serving `/mcp`.
 #[tokio::test]
 async fn core_only_router_does_not_advertise_mcp_on_shared_state() {
     let (s, m) = server(Some(vec![]), true).await;
@@ -225,7 +225,7 @@ async fn core_only_router_does_not_advertise_mcp_on_shared_state() {
 
     for path in [
         "/.well-known/oauth-protected-resource",
-        "/.well-known/oauth-protected-resource/$/mcp",
+        "/.well-known/oauth-protected-resource/mcp",
     ] {
         let r = get_as(&core_only, path, None).await;
         assert_eq!(
@@ -247,19 +247,19 @@ async fn core_only_router_does_not_advertise_mcp_on_shared_state() {
         assert_eq!(j["authorization_servers"], json!([m.issuer]));
     }
 
-    // Unauthenticated `/$/mcp` on the core-only router must not advertise resource_metadata,
+    // Unauthenticated `/mcp` on the core-only router must not advertise resource_metadata,
     // and an authenticated admin request confirms the route is absent (`404`).
-    let unauth = get_as(&core_only, "/$/mcp", None).await;
+    let unauth = get_as(&core_only, "/mcp", None).await;
     assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{}", unauth.text());
     let challenge = unauth.all("www-authenticate").join(" | ");
     assert!(!challenge.contains("resource_metadata"), "{challenge}");
 
     let admin_hdr = b("alice");
-    let absent = get_as(&core_only, "/$/mcp", Some(&admin_hdr)).await;
+    let absent = get_as(&core_only, "/mcp", Some(&admin_hdr)).await;
     assert_eq!(absent.status, StatusCode::NOT_FOUND, "{}", absent.text());
 }
 
-/// The `401`s of `/$/mcp` name the metadata: with no token (and the scope to ask for
+/// The `401`s of `/mcp` name the metadata: with no token (and the scope to ask for
 /// first), and with an invalid or expired one. Other routes' `401`s do not.
 #[tokio::test]
 async fn unauthorized_answers_name_the_metadata() {
@@ -319,7 +319,7 @@ fn bearer_of(t: &str) -> String {
     format!("Bearer {t}")
 }
 
-/// A token for the resource works at `/$/mcp` and nowhere else; one for another
+/// A token for the resource works at `/mcp` and nowhere else; one for another
 /// audience works nowhere; one for the API audience keeps working everywhere.
 #[tokio::test]
 async fn the_resource_is_an_audience_of_the_mcp_endpoint_only() {
@@ -347,7 +347,7 @@ async fn the_resource_is_an_audience_of_the_mcp_endpoint_only() {
     // the wrong audience, at the endpoint and elsewhere
     let wrong = bearer_of(&token(
         &m,
-        json!("https://other.example.org/$/mcp"),
+        json!("https://other.example.org/mcp"),
         "sparkles:read",
     ));
     let r = mcp(&s, Some(&wrong), "tools/list", json!({})).await;
@@ -360,7 +360,7 @@ async fn the_resource_is_an_audience_of_the_mcp_endpoint_only() {
     // a resource on another path of this server is not this resource
     let near = bearer_of(&token(
         &m,
-        json!("https://sparql.example.org/$/mcp/x"),
+        json!("https://sparql.example.org/mcp/x"),
         "sparkles:read",
     ));
     assert_eq!(
@@ -554,7 +554,7 @@ async fn a_missing_scope_is_challenged() {
     let r = call(
         &s.app,
         "POST",
-        "/$/mcp",
+        "/mcp",
         &[
             ("accept", "application/json, text/event-stream"),
             ("content-type", "application/json"),

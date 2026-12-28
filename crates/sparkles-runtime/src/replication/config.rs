@@ -617,11 +617,52 @@ pub fn validate_primary_url(raw: &str, allow_http: bool) -> Result<url::Url> {
     }
 }
 
+/// Replication control and transfer resources share a dataset base. The peer
+/// settings snapshot is a separate, authenticated settings resource.
+pub fn replication_url(
+    base: &str,
+    dataset: &str,
+    suffix: &[&str],
+    query: &[(&str, String)],
+) -> Result<url::Url> {
+    dataset_url(
+        base,
+        dataset,
+        std::iter::once("replication").chain(suffix.iter().copied()),
+        query,
+    )
+}
+
+pub(super) fn settings_url(base: &str, dataset: &str) -> Result<url::Url> {
+    dataset_url(base, dataset, ["settings", "replication"], &[])
+}
+
+fn dataset_url<'a>(
+    base: &str,
+    dataset: &'a str,
+    suffix: impl IntoIterator<Item = &'a str>,
+    query: &[(&str, String)],
+) -> Result<url::Url> {
+    url_from_segments(
+        base,
+        ["api", "v1", "datasets", dataset].into_iter().chain(suffix),
+        query,
+    )
+}
+
 /// Build an upstream replication URL from a validated base URL, appending percent-encoded
 /// path segments and query parameters safely (never via raw string concatenation).
 pub fn build_replication_url(
     base: &str,
     segments: &[&str],
+    query: &[(&str, String)],
+) -> Result<url::Url> {
+    url_from_segments(base, segments.iter().copied(), query)
+}
+
+fn url_from_segments<'a>(
+    base: &str,
+    segments: impl IntoIterator<Item = &'a str>,
     query: &[(&str, String)],
 ) -> Result<url::Url> {
     let mut url =
@@ -631,7 +672,7 @@ pub fn build_replication_url(
             anyhow::anyhow!("replication base URL '{base}' cannot carry path segments")
         })?;
         segs.pop_if_empty();
-        for &seg in segments {
+        for seg in segments {
             segs.push(seg);
         }
     }

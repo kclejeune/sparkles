@@ -477,7 +477,7 @@ pub(super) fn response(
             ontology: &entry.resource.id,
             kind: entry.kind(),
             documentation: format!(
-                "/$/ld/resources/{}/doc?iri={}",
+                "/ld/resources/{}/doc?iri={}",
                 entry.resource.id,
                 super::html::percent_encode_param(entry.iri)
             ),

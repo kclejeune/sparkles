@@ -198,7 +198,7 @@ pub enum Endpoint {
     Branches,
     /// merges and merge previews (`/$/merge/{ds}`)
     Merge,
-    /// replication stream, captures, settings and status (`/$/replication/{ds}/…`, spec F10 §4.8)
+    /// replication stream, captures, settings and status (`/api/v1/datasets/{ds}/replication/…`, spec F10 §4.8)
     Replication,
 }
 
@@ -810,7 +810,7 @@ pub struct PrincipalInfo {
     /// digest of the session id (sessions only)
     pub session: Option<[u8; 32]>,
     /// the `sparkles:` scopes of an OIDC access token that limit it (the last entry of
-    /// its access's scopes), for the scope challenges of `/$/mcp`; `None` when the
+    /// its access's scopes), for the scope challenges of `/mcp`; `None` when the
     /// token is not limited by scopes
     pub oauth_scopes: Option<Vec<String>>,
     /// the client certificate in use, which revocation or expiry can end before the

@@ -160,7 +160,7 @@ async fn piped_eof_drains_calls_and_silent_acknowledgements() {
     let release = CancellationToken::new();
     let (seen, mut requests) = mpsc::unbounded_channel();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let release = release.clone();
             move |Json(msg): Json<Value>| {
@@ -210,7 +210,7 @@ async fn piped_eof_drains_calls_and_silent_acknowledgements() {
 #[tokio::test]
 async fn json_requires_a_matching_terminal_reply() {
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post(|Json(msg): Json<Value>| async move {
             match msg["id"].as_str().unwrap() {
                 "empty" => StatusCode::ACCEPTED.into_response(),
@@ -313,7 +313,7 @@ fn sse_response(body: Body) -> Response {
 #[tokio::test]
 async fn sse_forwards_messages_then_stops_after_its_own_terminal_reply() {
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post(|Json(msg): Json<Value>| async move {
             let progress = b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
             let final_reply = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
@@ -404,7 +404,7 @@ async fn cancellation_keeps_control_capacity_when_ordinary_posts_are_full() {
     let release = CancellationToken::new();
     let release_cancel = CancellationToken::new();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let release = release.clone();
             let release_cancel = release_cancel.clone();
@@ -517,7 +517,7 @@ async fn cancellation_keeps_control_capacity_when_ordinary_posts_are_full() {
 async fn eof_deadline_reports_a_hung_request_with_unknown_commit_state() {
     let started = CancellationToken::new();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let started = started.clone();
             move || async move {
@@ -542,7 +542,7 @@ async fn eof_deadline_reports_a_hung_request_with_unknown_commit_state() {
 #[tokio::test]
 async fn blocked_stdout_drain_never_appends_to_a_partial_line() {
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post(|Json(msg): Json<Value>| async move { Json(result(&msg["id"])) }),
     ))
     .await;
@@ -581,7 +581,7 @@ async fn blocked_stdout_drain_never_appends_to_a_partial_line() {
 async fn post_deadline_reports_an_absent_reply_while_input_is_open() {
     let started = CancellationToken::new();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let started = started.clone();
             move || async move {
@@ -656,7 +656,7 @@ async fn cancellation_passes_an_overload_reply_while_stdout_is_gated() {
     let release = CancellationToken::new();
     let (seen, mut requests) = mpsc::unbounded_channel();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let dropped = dropped.clone();
             let release = release.clone();
@@ -749,7 +749,7 @@ async fn a_buffered_overload_burst_waits_for_stdout_then_processes_cancellation(
     let dropped = CancellationToken::new();
     let (seen, mut requests) = mpsc::unbounded_channel();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let (release, dropped) = (release.clone(), dropped.clone());
             move |Json(msg): Json<Value>| {
@@ -828,7 +828,7 @@ async fn cancellation_releases_sse_with_a_started_frame_and_keeps_that_frame_who
     let progress =
         json!({"jsonrpc":"2.0", "method":"notifications/progress", "params":{"progress":1}});
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let dropped = dropped.clone();
             let progress = event(&progress);
@@ -861,7 +861,7 @@ async fn cancellation_releases_sse_with_a_started_frame_and_keeps_that_frame_who
 async fn cancellation_does_not_release_an_id_with_a_started_terminal_line() {
     let (seen, mut requests) = mpsc::unbounded_channel();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post(move |Json(msg): Json<Value>| {
             let seen = seen.clone();
             async move {
@@ -902,7 +902,7 @@ async fn legacy_sse_cancels_when_the_control_slot_and_stdout_are_both_gated() {
     let (seen, mut notices) = mpsc::unbounded_channel();
     let server = Server::start(
         Router::new().route(
-            "/$/mcp",
+            "/mcp",
             post({
                 let (dropped, release) = (dropped.clone(), release.clone());
                 move |headers: HeaderMap, Json(msg): Json<Value>| {
@@ -979,7 +979,7 @@ fn watch_change() -> Value {
 async fn watches_outlive_the_finite_deadline_and_leave_slots_for_calls() {
     let (open, mut watches) = mpsc::unbounded_channel();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post(move |Json(msg): Json<Value>| {
             let open = open.clone();
             async move {
@@ -1064,7 +1064,7 @@ async fn watch_acknowledgement_deadline_requires_a_matching_notification() {
     prefix.extend_from_slice(&event(&request));
     let prefix = Bytes::from(prefix);
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let dropped = dropped.clone();
             move || {
@@ -1104,7 +1104,7 @@ async fn gated_sse(
     dropped: &CancellationToken,
 ) -> Server {
     Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let (opened, release, dropped) = (opened.clone(), release.clone(), dropped.clone());
             move |Json(msg): Json<Value>| {
@@ -1228,7 +1228,7 @@ async fn finite_post_forwards_a_buffered_terminal_after_its_http_timeout() {
 async fn eof_releases_a_watch_before_its_started_frame_finishes() {
     let dropped = CancellationToken::new();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let dropped = dropped.clone();
             move |Json(msg): Json<Value>| {
@@ -1256,7 +1256,7 @@ async fn eof_releases_a_watch_before_its_started_frame_finishes() {
 async fn oversize_stdin_closes_before_waiting_for_a_newline_or_forwarding_a_prefix() {
     let seen = CancellationToken::new();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let seen = seen.clone();
             move || {
@@ -1295,7 +1295,7 @@ async fn oversize_stdin_reports_an_undelivered_call_and_discards_following_input
     let dropped = CancellationToken::new();
     let (seen, mut requests) = mpsc::unbounded_channel();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let dropped = dropped.clone();
             move |Json(msg): Json<Value>| {
@@ -1357,7 +1357,7 @@ async fn near_limit_request_id_fits_a_local_error_and_larger_server_replies_fit(
     let server = Server::start(
         Router::new()
             .route(
-                "/$/mcp",
+                "/mcp",
                 post(|Json(msg): Json<Value>| async move {
                     if msg["id"] == "large-result" {
                         Json(json!({"jsonrpc":"2.0", "id":"large-result", "result":"x".repeat(MAX_BODY_BYTES)}))
@@ -1405,7 +1405,7 @@ async fn queued_watch_expiry_before_the_timer_tick_releases_the_id() {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let dropped = CancellationToken::new();
     let server = Server::start(Router::new().route(
-        "/$/mcp",
+        "/mcp",
         post({
             let dropped = dropped.clone();
             move |Json(msg): Json<Value>| {

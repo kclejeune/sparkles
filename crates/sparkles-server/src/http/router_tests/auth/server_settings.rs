@@ -38,12 +38,12 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     let secret = format!(r#"{{"value": "{KEY}"}}"#);
     // a dataset admin gets 403 on both routes, and reads nothing
     for (method, uri, body) in [
-        ("PATCH", "/$/server/settings/models", patch.as_str()),
-        ("GET", "/$/server/settings/models", ""),
-        ("PUT", "/$/server/secrets/gw-key", secret.as_str()),
-        ("DELETE", "/$/server/secrets/gw-key", ""),
-        ("POST", "/$/server/secrets/rotate", ""),
-        ("GET", "/$/server/secrets", ""),
+        ("PATCH", "/api/v1/server/settings/models", patch.as_str()),
+        ("GET", "/api/v1/server/settings/models", ""),
+        ("PUT", "/api/v1/server/secrets/gw-key", secret.as_str()),
+        ("DELETE", "/api/v1/server/secrets/gw-key", ""),
+        ("POST", "/api/v1/server/secrets/rotate", ""),
+        ("GET", "/api/v1/server/secrets", ""),
     ] {
         let r = call_json_auth(&s.app, method, uri, Some(&carol), body).await;
         assert_eq!(
@@ -58,7 +58,7 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     let r = call_json_auth(
         &s.app,
         "PATCH",
-        "/$/server/settings/models",
+        "/api/v1/server/settings/models",
         Some(&alice),
         &patch,
     )
@@ -67,7 +67,7 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     let r = call_json_auth(
         &s.app,
         "PUT",
-        "/$/server/secrets/gw-key",
+        "/api/v1/server/secrets/gw-key",
         Some(&alice),
         &secret,
     )
@@ -77,7 +77,7 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     let r = call_json_auth(
         &s.app,
         "PATCH",
-        "/$/settings/wiki/assistant",
+        "/api/v1/datasets/wiki/settings/assistant",
         Some(&carol),
         r#"{"enabled": true}"#,
     )
@@ -108,16 +108,16 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     }
     // A12: no answer carries the key
     for uri in [
-        "/$/server/secrets",
-        "/$/server/settings/models",
+        "/api/v1/server/secrets",
+        "/api/v1/server/settings/models",
         "/$/models",
-        "/$/settings",
+        "/api/v1/server/settings",
     ] {
         let r = get_as(&s.app, uri, Some(&alice)).await;
         assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
         assert!(!r.text().contains(KEY), "{uri}: {}", r.text());
     }
-    let list = get_as(&s.app, "/$/server/secrets", Some(&alice))
+    let list = get_as(&s.app, "/api/v1/server/secrets", Some(&alice))
         .await
         .json();
     assert_eq!(list["secrets"][0]["name"], "gw-key");
@@ -127,7 +127,7 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     let r = call_json_auth(
         &s.app,
         "PATCH",
-        "/$/settings/wiki/assistant",
+        "/api/v1/datasets/wiki/settings/assistant",
         Some(&carol),
         r#"{"roles": {"draft": [{"provider": "gw", "model": "m", "endpoint": "http://x"}]}}"#,
     )

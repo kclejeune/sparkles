@@ -387,7 +387,7 @@ impl Oidc {
     /// Validate an access token presented as `Authorization: Bearer` (RFC 7519 §7.2,
     /// shaped by RFC 9068): the signature, `iss`, `exp` and `nbf` with leeway, and an
     /// accepted audience. An `api_audience` value is accepted on every route when the
-    /// token grants every `api_scopes` value. `resource`, the identifier of `/$/mcp`
+    /// token grants every `api_scopes` value. `resource`, the identifier of `/mcp`
     /// when the request goes there, is accepted there too, whatever the `api_scopes`
     /// (RFC 8707: a token requested for the resource works at the resource).
     pub async fn verify_access_token(
@@ -528,7 +528,7 @@ pub struct LogoutToken {
 pub struct AccessToken {
     pub claims: Map<String, J>,
     /// accepted through `api_audience` (with every `api_scopes` value), which is valid
-    /// on every route; otherwise only through the `/$/mcp` resource
+    /// on every route; otherwise only through the `/mcp` resource
     pub api: bool,
     /// the scopes it grants (`scope` or `scp`)
     pub scopes: Vec<String>,

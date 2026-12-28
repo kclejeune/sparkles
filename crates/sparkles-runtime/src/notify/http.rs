@@ -1,7 +1,7 @@
 //! The routes of spec C21 §8: `GET /$/notifications` and
 //! `POST /$/notifications/test/{channel}`, both for server administrators. The
 //! configuration is the server-wide settings kind at
-//! `/$/server/settings/notifications`.
+//! `/api/v1/server/settings/notifications`.
 
 use crate::auth::Principal;
 use crate::http::{ApiResult, blocking, err_code};

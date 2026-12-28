@@ -133,7 +133,7 @@ fn target(r: &Run, req: &Request) -> Result<Target, Failed> {
             "unsupported-profile",
             409,
             format!(
-                "dataset {} has no enabled evidence settings: configure them with PUT /$/settings/{}/evidence",
+                "dataset {} has no enabled evidence settings: configure them with PUT /api/v1/datasets/{}/settings/evidence",
                 main.name, main.name
             ),
         ));

@@ -668,7 +668,7 @@ pub(super) fn assist(p: &mut Paths) {
     }}
 
     p.add(
-        op(GET, "/$/settings", "getSettingsStatus", "Server", "Read the settings file's status")
+        op(GET, "/api/v1/server/settings", "getSettingsStatus", "Server", "Read the settings file's status")
             .doc("The path of `serve --settings`, when it and the model configuration were last read, the last reload error, and the declared dataset names that match no dataset. Needs server `admin`.")
             .see("settings")
             .ok("The status.", "SettingsStatus"),
@@ -689,34 +689,34 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[400, 409, 412, 503])
     };
     routes! { p, tag = "Datasets", see = "settings" => {
-        GET "/$/settings/{ds}" => "getDatasetSettings", "Get every settings kind"
+        GET "/api/v1/datasets/{ds}/settings" => "getDatasetSettings", "Get every settings kind"
             .doc("Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset, and so is the `graphrag` kind when it names report configurations.")
             .ok("The kinds.", "DatasetSettings")
             .errors(&[503]);
 
-        GET "/$/settings/{ds}/history" => "getSettingsHistory", "List the settings changes"
+        GET "/api/v1/datasets/{ds}/settings/history" => "getSettingsHistory", "List the settings changes"
             .doc("The recorded changes of the dataset's runtime layers, newest first, each with its time, its author and the old and new value of every field it changed. Values named as secrets are redacted. The newest 1,000 changes are kept. Changes made through the settings file are not listed. Needs `admin` on the whole dataset.")
             .q_str("kind", "Only the changes of this settings kind.")
             .query("limit", int_range(1, 1000).default_val(100), "The most changes listed.")
             .ok("The changes.", "SettingsHistory")
             .errors(&[400, 403, 404]);
 
-        GET "/$/settings/{ds}/{kind}" => "getSettings", "Get a settings kind"
+        GET "/api/v1/datasets/{ds}/settings/{kind}" => "getSettings", "Get a settings kind"
             .doc("The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. So does the `graphrag` kind when it names report configurations. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.")
             .ok("The kind.", "SettingsKind")
             .errors(&[401, 403, 404, 503])
             .pipe(index_branch);
 
-        PATCH "/$/settings/{ds}/{kind}" => "patchSettings", "Change settings fields"
+        PATCH "/api/v1/datasets/{ds}/settings/{kind}" => "patchSettings", "Change settings fields"
             .doc("Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin` on the whole dataset for `gate` and `index`, including when `?branch=NAME` selects a branch.")
             .hdr_str("If-Ingest-Confirmation", "For an assistant ingestion enable patch, percent-encoded JSON naming the approved settings fields, document recipients, and the modelRevision from assistant status. A changed proposal returns 412.")
             .pipe(kind_body);
 
-        PUT "/$/settings/{ds}/{kind}" => "putSettings", "Set a settings kind"
+        PUT "/api/v1/datasets/{ds}/settings/{kind}" => "putSettings", "Set a settings kind"
             .doc("Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. For `index`, explicit values including equal ones are stored, and omitted or null fields inherit the resolved base. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `?branch=NAME` and requires `admin` on the whole dataset.")
             .pipe(kind_body);
 
-        DELETE "/$/settings/{ds}/{kind}" => "resetSettings", "Reset settings"
+        DELETE "/api/v1/datasets/{ds}/settings/{kind}" => "resetSettings", "Reset settings"
             .doc("Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin` on the whole dataset for `gate` and `index`, including when `?branch=NAME` selects a branch.")
             .q_str("field", "A dotted field such as `historyDays` or `budget.perRequest`.")
             .hdr_str("If-Match", "The `etag` of the runtime layer the change is based on.")
@@ -736,23 +736,23 @@ pub(super) fn assist(p: &mut Paths) {
         .errors(&[400, 404, 409, 412])
     };
     routes! { p, tag = "Server" => {
-        GET "/$/server/settings/{kind}" => "getServerSettings", "Get a server settings kind"
+        GET "/api/v1/server/settings/{kind}" => "getServerSettings", "Get a server settings kind"
             .doc("The model configuration (`models`) or the notifications (`notifications`): the effective object, the declared layer (`--model-config`, or the settings file's `server.notifications`), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.")
             .see("server-settings")
             .ok("The kind.", "ServerSettingsKind")
             .errors(&[404]);
 
-        PATCH "/$/server/settings/{kind}" => "patchServerSettings", "Change server settings fields"
+        PATCH "/api/v1/server/settings/{kind}" => "patchServerSettings", "Change server settings fields"
             .doc("Merges the body into the runtime layer as RFC 7396 says. Providers merge member by member, and `null` for a declared provider removes it. A role list is one field. Headers that carry credentials and endpoints with credentials, a query or a fragment are refused. A change to a locked field is a `409` with `locked-by-config`. A change that leaves the model configuration invalid is a `400` with `bad-settings`, and its `field` names the field that fails as a dotted path, such as `providers.claude.models.m.temperature`, when the check names one. Requests that start after the change use it. Needs server `admin`.")
             .see("server-settings")
             .pipe(server_body);
 
-        PUT "/$/server/settings/{kind}" => "putServerSettings", "Set a server settings kind"
+        PUT "/api/v1/server/settings/{kind}" => "putServerSettings", "Set a server settings kind"
             .doc("Makes the effective model configuration equal to the body. The runtime layer keeps the fields where the body differs from the declared configuration, with `null` for a declared provider the body leaves out. Needs server `admin`.")
             .see("server-settings")
             .pipe(server_body);
 
-        DELETE "/$/server/settings/{kind}" => "resetServerSettings", "Reset server settings"
+        DELETE "/api/v1/server/settings/{kind}" => "resetServerSettings", "Reset server settings"
             .doc("Clears the runtime layer, or with `field` one field of it, so the declared configuration applies. Needs server `admin`.")
             .see("server-settings")
             .q_str("field", "A dotted field such as `providers.claude` or `roles.draft`.")
@@ -760,38 +760,38 @@ pub(super) fn assist(p: &mut Paths) {
             .ok("The kind after the change.", "ServerSettingsKind")
             .errors(&[400, 404, 409, 412]);
 
-        GET "/$/server/secrets" => "listSecrets", "List model secrets"
+        GET "/api/v1/server/secrets" => "listSecrets", "List model secrets"
             .doc("Each secret that `--model-secret`, a stored value, a provider or a lock names, with its source, whether it is locked, when a runtime value was stored and the providers that use it, and whether stored values are sealed and with which key. Values are never returned. Needs server `admin`.")
             .see("model-secrets")
             .ok("The secrets.", "SecretList");
 
-        POST "/$/server/secrets/rotate" => "rotateSecrets", "Re-seal runtime secrets"
+        POST "/api/v1/server/secrets/rotate" => "rotateSecrets", "Re-seal runtime secrets"
             .doc("Re-seals live values under the active primary and verifies them. Retain historical keys for older backups. Needs server `admin`.")
             .see("model-secrets")
             .ok("Verified rotation.", "SecretRotation")
             .errors(&[409]);
 
-        PUT "/$/server/secrets/rotate" => "putRotateSecret", "Store a secret named rotate"
+        PUT "/api/v1/server/secrets/rotate" => "putRotateSecret", "Store a secret named rotate"
             .doc("The putSecret operation for the literal name `rotate`. Needs server `admin`.")
             .see("model-secrets")
             .json_req("SecretValue")
             .no_content("Stored.")
             .errors(&[400, 409]);
 
-        DELETE "/$/server/secrets/rotate" => "deleteRotateSecret", "Remove a secret named rotate"
+        DELETE "/api/v1/server/secrets/rotate" => "deleteRotateSecret", "Remove a secret named rotate"
             .doc("The deleteSecret operation for the literal name `rotate`. Needs server `admin`.")
             .see("model-secrets")
             .no_content("Removed, or there was no runtime value.")
             .errors(&[400]);
 
-        PUT "/$/server/secrets/{name}" => "putSecret", "Store a model secret"
+        PUT "/api/v1/server/secrets/{name}" => "putSecret", "Store a model secret"
             .doc("Stores a runtime value for the secret in the data directory with mode 0600. Builds with the default `backup` feature seal values unless the server runs with `--secrets-key none`. Builds without it keep plaintext. When sealing is enabled, the first value stored without a configured key generates `<dataDir>/secrets.key`. It overrides the `--model-secret` source, and requests that start after it use it. A secret that `server.locked` locks is a `409` with `locked-by-config`. Needs server `admin`.")
             .see("model-secrets")
             .json_req("SecretValue")
             .no_content("Stored.")
             .errors(&[400, 409]);
 
-        DELETE "/$/server/secrets/{name}" => "deleteSecret", "Remove a model secret's runtime value"
+        DELETE "/api/v1/server/secrets/{name}" => "deleteSecret", "Remove a model secret's runtime value"
             .doc("Removes the runtime value, so the `--model-secret` source applies again. Needs server `admin`.")
             .see("model-secrets")
             .no_content("Removed, or there was no runtime value.")
@@ -832,7 +832,7 @@ pub(super) fn assist(p: &mut Paths) {
             .no_content("Removed.")
             .errors(&[403, 404, 409, 503]);
 
-        GET "/$/change-requests/{ds}" => "listChangeRequests", "List change requests"
+        GET "/api/v1/datasets/{ds}/change-requests" => "listChangeRequests", "List change requests"
             .doc("The change requests of the dataset whose source and release branches the caller can read, newest first and without their events. A page stops early at its time or scan budget with `partial` and a `next` that continues after the last request it scanned. A request whose branch cannot be read is listed with `unreadable` and its stored status.")
             .q_str("vocabulary", "Only the requests of this vocabulary.")
             .q_enum("state", &["draft", "review", "approved", "merged", "rejected", "open"], "Only the requests in this state. `open` is draft, review and approved.")
@@ -841,30 +841,30 @@ pub(super) fn assist(p: &mut Paths) {
             .ok("The requests.", "ChangeRequestList")
             .errors(&[400, 404, 503]);
 
-        POST "/$/change-requests/{ds}" => "createChangeRequest", "Open a change request"
+        POST "/api/v1/datasets/{ds}/change-requests" => "createChangeRequest", "Open a change request"
             .doc("Proposes the edits of a source branch to a vocabulary's release branch. Needs the editor role, write on the whole source branch through the branch routes and read on the release branch. A read-only token or grant only reads requests. A source branch has at most one open request per vocabulary (`409 change-request-exists`).")
             .json_req("ChangeRequestCreate")
             .created("The new request.", "ChangeRequest")
             .errors(&[400, 403, 404, 409, 503]);
 
-        GET "/$/change-requests/{ds}/{id}" => "getChangeRequest", "Get a change request"
+        GET "/api/v1/datasets/{ds}/change-requests/{id}" => "getChangeRequest", "Get a change request"
             .doc("A change request with its history and its approvals at the source's current head.")
             .ok("The request.", "ChangeRequest")
             .errors(&[404, 503]);
 
-        PATCH "/$/change-requests/{ds}/{id}" => "updateChangeRequest", "Edit or move a change request"
+        PATCH "/api/v1/datasets/{ds}/change-requests/{id}" => "updateChangeRequest", "Edit or move a change request"
             .doc("The author, while an editor, changes the title and description and moves the request between `draft` and `review`, which needs write on the whole source branch. The author withdraws a request and an approver rejects one with `rejected`, which closes it. An approver's rejection needs write on the whole release branch through the merge route. A request merges only through its merge route.")
             .json_req("ChangeRequestPatch")
             .ok("The request.", "ChangeRequest")
             .errors(&[400, 403, 404, 409, 503]);
 
-        POST "/$/change-requests/{ds}/{id}/reviews" => "reviewChangeRequest", "Review a change request"
+        POST "/api/v1/datasets/{ds}/change-requests/{id}/reviews" => "reviewChangeRequest", "Review a change request"
             .doc("Records a comment, an approval or a request for changes at the source's current head. An approval or a request for changes needs the reviewer or approver role and a request in review, and an approval names the head it approves. An approval or a request for changes needs write on the whole release branch through the merge route, and a comment needs write on the source or the release branch. Only an approver's approval counts, and never the author's. An approval through a `group:` or `role:` entry counts only while that membership can be read again, which holds for the caller and for configured users and not for other OIDC or proxy accounts. A request for changes blocks the merge until the same reviewer approves. A new source commit dismisses earlier approvals.")
             .json_req("ChangeRequestReview")
             .ok("The request.", "ChangeRequest")
             .errors(&[400, 403, 404, 409, 503]);
 
-        POST "/$/change-requests/{ds}/{id}/merge" => "mergeChangeRequest", "Merge an approved change request"
+        POST "/api/v1/datasets/{ds}/change-requests/{id}/merge" => "mergeChangeRequest", "Merge an approved change request"
             .doc("Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. A `dryRun` value that is neither a boolean nor `null` answers `400 invalid-merge`. The answer is a `MergeResult` for a real merge or an already-up-to-date dry run (`upToDate: true`), and a `MergePreview` with the merge report under `merge` when `dryRun` is `true` and changes would be merged.")
             .json_opt("ChangeRequestMerge")
             .ok_inline("A `MergeResult` for a real merge or an already-up-to-date dry run, or a `MergePreview` when `dryRun` is `true` and changes would be merged.", one_of([sref("MergeResult"), sref("MergePreview")]))

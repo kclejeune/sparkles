@@ -289,8 +289,8 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
     let id = ds.store.dataset_id();
     let app = crate::router(st.clone());
 
-    // GET /$/settings lists "evidence" among dataset kinds.
-    let (s, v, _) = send(&app, req("GET", "/$/settings", None)).await;
+    // GET /api/v1/server/settings lists "evidence" among dataset kinds.
+    let (s, v, _) = send(&app, req("GET", "/api/v1/server/settings", None)).await;
     assert_eq!(s, StatusCode::OK);
     assert!(
         v["kinds"]
@@ -301,8 +301,12 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
         "{v}"
     );
 
-    // Before reconciliation, GET /$/settings/ev/evidence reports drift: true.
-    let (s, v, _) = send(&app, req("GET", "/$/settings/ev/evidence", None)).await;
+    // Before reconciliation, GET /api/v1/datasets/ev/settings/evidence reports drift: true.
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["kind"], "evidence");
     assert_eq!(v["effective"]["enabled"], true);
@@ -362,10 +366,18 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
         assert!(!err_msg.contains("advisories"), "{path}: {err_msg}");
     }
 
-    // Reconcile via PUT /$/settings/ev/evidence (with reversed projection order to check canonicalization).
+    // Reconcile via PUT /api/v1/datasets/ev/settings/evidence (with reversed projection order to check canonicalization).
     let mut put_body = full_settings();
     put_body["projections"] = json!(["urn:ev:people", "urn:ev:accepted"]);
-    let (s, v, _) = send(&app, req("PUT", "/$/settings/ev/evidence", Some(put_body))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/v1/datasets/ev/settings/evidence",
+            Some(put_body),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["revision"], 1);
     assert_eq!(v["recorded"]["managed"].as_array().unwrap().len(), 7);
@@ -377,8 +389,12 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
             .is_none()
     );
 
-    // GET /$/settings/ev/evidence now reports drift: false.
-    let (s, v, _) = send(&app, req("GET", "/$/settings/ev/evidence", None)).await;
+    // GET /api/v1/datasets/ev/settings/evidence now reports drift: false.
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["drift"], false);
     assert!(v["recorded"]["digest"].is_string());
@@ -506,33 +522,53 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
     // Reconcile to declared settings.
     let (s, v, _) = send(
         &app,
-        req("PUT", "/$/settings/ev/evidence", Some(full_settings())),
+        req(
+            "PUT",
+            "/api/v1/datasets/ev/settings/evidence",
+            Some(full_settings()),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
 
-    // PUT /$/settings/ev/evidence changing locked sourceRecords -> 409 locked-by-config.
+    // PUT /api/v1/datasets/ev/settings/evidence changing locked sourceRecords -> 409 locked-by-config.
     let mut bad_src = full_settings();
     bad_src["sourceRecords"] = json!(["urn:ev:sources", "urn:ev:extra"]);
-    let (s, v, _) = send(&app, req("PUT", "/$/settings/ev/evidence", Some(bad_src))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/v1/datasets/ev/settings/evidence",
+            Some(bad_src),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "locked-by-config");
     assert_eq!(v["fields"], json!(["sourceRecords"]));
 
-    // PUT /$/settings/ev/evidence changing locked policy field -> 409 locked-by-config.
+    // PUT /api/v1/datasets/ev/settings/evidence changing locked policy field -> 409 locked-by-config.
     let mut bad_pol = full_settings();
     bad_pol["policies"]["advisories"]["conflicts"] = json!("admitLabelled");
-    let (s, v, _) = send(&app, req("PUT", "/$/settings/ev/evidence", Some(bad_pol))).await;
+    let (s, v, _) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/v1/datasets/ev/settings/evidence",
+            Some(bad_pol),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "locked-by-config");
     assert_eq!(v["fields"], json!(["policies.advisories.conflicts"]));
 
-    // PATCH /$/settings/ev/evidence changing locked enabled -> 409 locked-by-config.
+    // PATCH /api/v1/datasets/ev/settings/evidence changing locked enabled -> 409 locked-by-config.
     let (s, v, _) = send(
         &app,
         req(
             "PATCH",
-            "/$/settings/ev/evidence",
+            "/api/v1/datasets/ev/settings/evidence",
             Some(json!({"enabled": false})),
         ),
     )
@@ -555,12 +591,16 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
     assert_eq!(v["code"], "locked-by-config");
     assert_eq!(v["fields"], json!(["sourceRecords"]));
 
-    // Unlocked mutation via PUT /$/settings/ev/evidence succeeds and keeps drift == false.
+    // Unlocked mutation via PUT /api/v1/datasets/ev/settings/evidence succeeds and keeps drift == false.
     let mut extra_prop = full_settings();
     extra_prop["proposals"] = json!(["urn:ev:claims", "urn:ev:claims2"]);
     let (s, v, _) = send(
         &app,
-        req("PUT", "/$/settings/ev/evidence", Some(extra_prop)),
+        req(
+            "PUT",
+            "/api/v1/datasets/ev/settings/evidence",
+            Some(extra_prop),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -572,7 +612,11 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
             .any(|g| g == "urn:ev:claims2")
     );
 
-    let (s, v, etag) = send(&app, req("GET", "/$/settings/ev/evidence", None)).await;
+    let (s, v, etag) = send(
+        &app,
+        req("GET", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let etag = etag.unwrap();
     assert_eq!(v["recorded"]["drift"], false);
@@ -599,12 +643,12 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
     let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(prop))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
 
-    // Stale If-Match on PATCH /$/settings/ev/evidence returns 412 precondition-failed.
+    // Stale If-Match on PATCH /api/v1/datasets/ev/settings/evidence returns 412 precondition-failed.
     let (s, v, _) = send(
         &app,
         req_if_match(
             "PATCH",
-            "/$/settings/ev/evidence",
+            "/api/v1/datasets/ev/settings/evidence",
             "\"stale\"",
             Some(json!({"identity": ["urn:ev:identity", "urn:ev:identity2"]})),
         ),
@@ -618,7 +662,7 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
         &app,
         req_if_match(
             "PATCH",
-            "/$/settings/ev/evidence",
+            "/api/v1/datasets/ev/settings/evidence",
             &etag,
             Some(json!({"identity": ["urn:ev:identity", "urn:ev:identity2"]})),
         ),
@@ -656,8 +700,12 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
     let ds = st.attach("ev", DbType::Persistent, None).unwrap();
     let app = crate::router(st.clone());
 
-    // Reconcile fresh dataset via DELETE /$/settings/ev/evidence (resets to declared and records).
-    let (s, v, _) = send(&app, req("DELETE", "/$/settings/ev/evidence", None)).await;
+    // Reconcile fresh dataset via DELETE /api/v1/datasets/ev/settings/evidence (resets to declared and records).
+    let (s, v, _) = send(
+        &app,
+        req("DELETE", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["drift"], false);
     assert_eq!(
@@ -705,7 +753,11 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
     }
 
     // Drift is detected and typed operations are refused.
-    let (s, v, _) = send(&app, req("GET", "/$/settings/ev/evidence", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["drift"], true);
     let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(sample_proposal()))).await;
@@ -736,7 +788,7 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
         &app,
         req(
             "PUT",
-            "/$/settings/ev/evidence",
+            "/api/v1/datasets/ev/settings/evidence",
             Some(narrowed_body.clone()),
         ),
     )
@@ -746,7 +798,11 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
         v["error"].as_str().unwrap().contains("detach it first"),
         "{v}"
     );
-    let (s, v, _) = send(&app, req("DELETE", "/$/settings/ev/evidence", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("DELETE", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert!(
         v["error"].as_str().unwrap().contains("detach it first"),
@@ -781,14 +837,22 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
 
     let (s, v, _) = send(
         &app,
-        req("PUT", "/$/settings/ev/evidence", Some(narrowed_body)),
+        req(
+            "PUT",
+            "/api/v1/datasets/ev/settings/evidence",
+            Some(narrowed_body),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["managed"], json!(["urn:ev:p1", "urn:ev:s1"]));
 
     // Drift is cleared and typed operations resume.
-    let (s, v, _) = send(&app, req("GET", "/$/settings/ev/evidence", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["drift"], false);
     let (s, v, _) = send(&app, req("POST", "/ev/claims", Some(sample_proposal()))).await;
@@ -821,12 +885,12 @@ async fn unlocked_reload_and_rust_api_divergence_cause_drift_including_in_memory
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "evidence-settings-drift");
 
-    // Reconcile via PUT /$/settings/mem/evidence (omitting format/profile to verify C19 defaults).
+    // Reconcile via PUT /api/v1/datasets/mem/settings/evidence (omitting format/profile to verify C19 defaults).
     let (s, v, _) = send(
         &app,
         req(
             "PUT",
-            "/$/settings/mem/evidence",
+            "/api/v1/datasets/mem/settings/evidence",
             Some(json!({
                 "enabled": true,
                 "sourceRecords": ["urn:ev:s1"],
@@ -861,7 +925,11 @@ async fn unlocked_reload_and_rust_api_divergence_cause_drift_including_in_memory
     assert_eq!(v["code"], "evidence-settings-drift");
 
     // Reconcile to v2.
-    let (s, v, _) = send(&app, req("DELETE", "/$/settings/mem/evidence", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("DELETE", "/api/v1/datasets/mem/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["recorded"]["drift"], false);
 
@@ -895,7 +963,7 @@ async fn invalid_runtime_can_detach_a_retired_locked_graph() {
     let st = state_with_settings(&dir.path().join("data"), Some(&f));
     st.attach("ev", DbType::Memory, None).unwrap();
     let app = crate::router(st.clone());
-    let put = "/$/settings/ev/evidence";
+    let put = "/api/v1/datasets/ev/settings/evidence";
     let (s, v, _) = send(&app, req("DELETE", put, None)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let patch = json!({"projections":["urn:ev:accepted", "urn:ev:people"]});
@@ -943,7 +1011,7 @@ async fn disabled_declared_template_needs_no_recording() {
     }
     let app = crate::router(st);
     for name in ["ev", "other"] {
-        let path = format!("/$/settings/{name}/evidence");
+        let path = format!("/api/v1/datasets/{name}/settings/evidence");
         for method in ["GET", "DELETE"] {
             let (s, v, _) = send(&app, req(method, &path, None)).await;
             assert_eq!(s, StatusCode::OK, "{v}");
@@ -963,7 +1031,7 @@ async fn unconfigured_disabled_template_refuses_nonempty_runtime_overrides() {
     let st = state_with_settings(&dir.path().join("data"), Some(&f));
     st.attach("ev", DbType::Memory, None).unwrap();
     let app = crate::router(st);
-    let path = "/$/settings/ev/evidence";
+    let path = "/api/v1/datasets/ev/settings/evidence";
     let (s, before, etag) = send(&app, req("GET", path, None)).await;
     assert_eq!(s, StatusCode::OK, "{before}");
     let etag = etag.unwrap();
@@ -1008,7 +1076,7 @@ async fn policy_null_resets_to_declaration() {
     let st = state_with_settings(&dir.path().join("data"), Some(&f));
     st.attach("ev", DbType::Memory, None).unwrap();
     let app = crate::router(st);
-    let path = "/$/settings/ev/evidence";
+    let path = "/api/v1/datasets/ev/settings/evidence";
     let patch = json!({"policies":{"advisories":{"admittedKinds":["reported", "observation"]}}});
     let (s, v, _) = send(&app, req("PATCH", path, Some(patch))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -1036,7 +1104,7 @@ async fn version_and_nested_policy_lock_refusals() {
     let st = state_with_settings(&dir.path().join("data"), Some(&f));
     st.attach("ev", DbType::Memory, None).unwrap();
     let app = crate::router(st);
-    let path = "/$/settings/ev/evidence";
+    let path = "/api/v1/datasets/ev/settings/evidence";
     for field in ["format", "profile"] {
         for method in ["PUT", "PATCH"] {
             let mut body = full_settings();
@@ -1079,7 +1147,7 @@ async fn put_with_overlapping_policy_locks(ancestor: &str, mut body: Value) {
     let st = state_with_settings(&dir.path().join("data"), Some(&f));
     st.attach("ev", DbType::Memory, None).unwrap();
     let app = crate::router(st);
-    let path = "/$/settings/ev/evidence";
+    let path = "/api/v1/datasets/ev/settings/evidence";
     let (s, v, _) = send(&app, req("PUT", path, Some(body.clone()))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["runtime"], json!({}));
@@ -1123,7 +1191,7 @@ async fn restore_with_overrides(kind: DbType) {
     let st = state_with_settings(&dir.path().join("data"), Some(&f));
     let ds = st.attach("ev", kind, None).unwrap();
     let app = crate::router(st);
-    let path = "/$/settings/ev/evidence";
+    let path = "/api/v1/datasets/ev/settings/evidence";
     let patch = json!({"proposals":["urn:ev:claims","urn:ev:extra"]});
     let (s, v, _) = send(&app, req("PATCH", path, Some(patch))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -1180,7 +1248,11 @@ async fn interruption_after_registry_commit_and_reset_survive_reopen() {
         let st = state_with_settings(&data, Some(&f));
         let ds = st.attach("ev", DbType::Persistent, None).unwrap();
         let app = crate::router(st.clone());
-        let (s, v, _) = send(&app, req("DELETE", "/$/settings/ev/evidence", None)).await;
+        let (s, v, _) = send(
+            &app,
+            req("DELETE", "/api/v1/datasets/ev/settings/evidence", None),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK, "{v}");
         ds.store.set_failpoint(
             "managed-published",
@@ -1190,7 +1262,15 @@ async fn interruption_after_registry_commit_and_reset_survive_reopen() {
         );
         let mut changed = full_settings();
         changed["policies"]["advisories"]["admittedKinds"] = json!(["reported", "observation"]);
-        let (s, v, _) = send(&app, req("PUT", "/$/settings/ev/evidence", Some(changed))).await;
+        let (s, v, _) = send(
+            &app,
+            req(
+                "PUT",
+                "/api/v1/datasets/ev/settings/evidence",
+                Some(changed),
+            ),
+        )
+        .await;
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     }
 
@@ -1198,7 +1278,7 @@ async fn interruption_after_registry_commit_and_reset_survive_reopen() {
         let st = state_with_settings(&data, Some(&f));
         st.attach("ev", DbType::Persistent, None).unwrap();
         let app = crate::router(st);
-        let path = "/$/settings/ev/evidence";
+        let path = "/api/v1/datasets/ev/settings/evidence";
         let (_, v, _) = send(&app, req("GET", path, None)).await;
         assert_eq!(v["recorded"]["drift"], false, "{v}");
         assert_eq!(v["effective"], v["recorded"]["settings"]);
@@ -1243,7 +1323,11 @@ async fn proposal_refuses_recording_after_admission(proposal: Value, replay: boo
     let st = state_with_settings(&dir.path().join("data"), Some(&f));
     let ds = st.attach("ev", DbType::Memory, None).unwrap();
     let app = crate::router(st.clone());
-    let (s, v, _) = send(&app, req("DELETE", "/$/settings/ev/evidence", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("DELETE", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     if replay {
         for field in ["committed", "replayed"] {
@@ -1288,7 +1372,7 @@ async fn the_override_envelope_has_its_own_version() {
             &app,
             req(
                 "PATCH",
-                "/$/settings/ev/evidence",
+                "/api/v1/datasets/ev/settings/evidence",
                 Some(json!({"format":1})),
             ),
         )
@@ -1307,7 +1391,11 @@ async fn the_override_envelope_has_its_own_version() {
     let st = state_with_settings(&data, Some(&f));
     st.attach("ev", DbType::Persistent, None).unwrap();
     let app = crate::router(st);
-    let (s, v, _) = send(&app, req("GET", "/$/settings/ev/evidence", None)).await;
+    let (s, v, _) = send(
+        &app,
+        req("GET", "/api/v1/datasets/ev/settings/evidence", None),
+    )
+    .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert_eq!(v["code"], "managed-unavailable");
     assert!(

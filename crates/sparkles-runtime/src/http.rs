@@ -37,6 +37,7 @@ pub mod dry_run_ctx;
 pub mod errors;
 pub mod history_ctx;
 pub mod params;
+pub mod policy;
 #[cfg(any(test, feature = "failpoints"))]
 pub mod probe;
 pub mod queries_ctx;

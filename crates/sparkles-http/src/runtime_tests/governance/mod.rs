@@ -222,7 +222,7 @@ impl Srv {
         let (code, j) = self
             .call(
                 "POST",
-                "/$/change-requests/ds",
+                "/api/v1/datasets/ds/change-requests",
                 user,
                 json!({ "vocabulary": "onto", "source": "dev", "title": "Add C", "review": true }),
             )
@@ -244,7 +244,7 @@ impl Srv {
         }
         self.call(
             "POST",
-            &format!("/$/change-requests/ds/{id}/reviews"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}/reviews"),
             user,
             b,
         )
@@ -253,7 +253,12 @@ impl Srv {
 
     async fn state(&self, id: &str, user: &str) -> String {
         let (code, j) = self
-            .call("GET", &format!("/$/change-requests/ds/{id}"), user, J::Null)
+            .call(
+                "GET",
+                &format!("/api/v1/datasets/ds/change-requests/{id}"),
+                user,
+                J::Null,
+            )
             .await;
         assert_eq!(code, StatusCode::OK, "{j}");
         j["state"].as_str().unwrap().to_string()
@@ -345,7 +350,7 @@ async fn an_approved_request_merges_once_at_its_reviewed_head() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "out",
             json!({ "vocabulary": "onto", "source": "dev", "title": "x" }),
         )
@@ -372,7 +377,7 @@ async fn an_approved_request_merges_once_at_its_reviewed_head() {
     // a later commit on the source dismisses the approval
     s.edit("ed", "dev", "urn:d").await;
     assert_eq!(s.state(&id, "ed").await, "review");
-    let merge = format!("/$/change-requests/ds/{id}/merge");
+    let merge = format!("/api/v1/datasets/ds/change-requests/{id}/merge");
     let (code, j) = s.call("POST", &merge, "app1", J::Null).await;
     assert_eq!(code, StatusCode::CONFLICT, "{j}");
     assert_eq!(j["code"], "not-approved");
@@ -404,7 +409,7 @@ async fn an_approved_request_merges_once_at_its_reviewed_head() {
     let (_, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{id}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
             "rev",
             J::Null,
         )
@@ -463,7 +468,7 @@ async fn transitions_belong_to_the_author_and_approvers() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev", "title": "Draft" }),
         )
@@ -475,13 +480,13 @@ async fn transitions_belong_to_the_author_and_approvers() {
     let (code, _) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed2",
             json!({ "vocabulary": "onto", "source": "dev", "title": "Again" }),
         )
         .await;
     assert_eq!(code, StatusCode::CONFLICT);
-    let uri = format!("/$/change-requests/ds/{id}");
+    let uri = format!("/api/v1/datasets/ds/change-requests/{id}");
     let (code, _) = s.review(&id, "app1", "approve", Some(s.head("dev"))).await;
     assert_eq!(code, StatusCode::CONFLICT, "a draft is not reviewed");
     let (code, _) = s
@@ -518,14 +523,19 @@ async fn transitions_belong_to_the_author_and_approvers() {
     let (_, j) = s
         .call(
             "GET",
-            "/$/change-requests/ds?state=rejected",
+            "/api/v1/datasets/ds/change-requests?state=rejected",
             "rev",
             J::Null,
         )
         .await;
     assert_eq!(j["changeRequests"].as_array().unwrap().len(), 1);
     let (_, j) = s
-        .call("GET", "/$/change-requests/ds?state=open", "rev", J::Null)
+        .call(
+            "GET",
+            "/api/v1/datasets/ds/change-requests?state=open",
+            "rev",
+            J::Null,
+        )
         .await;
     assert_eq!(j["changeRequests"].as_array().unwrap().len(), 0);
     let (code, _) = s.call("GET", &uri, "nobody", J::Null).await;
@@ -544,7 +554,7 @@ async fn removing_a_vocabulary_needs_closed_requests_and_reopens_plain_merges() 
     assert_eq!(code, StatusCode::CONFLICT, "{j}");
     s.call(
         "PATCH",
-        &format!("/$/change-requests/ds/{id}"),
+        &format!("/api/v1/datasets/ds/change-requests/{id}"),
         "ed",
         json!({ "status": "rejected" }),
     )
@@ -592,7 +602,7 @@ async fn a_refused_file_answers_unavailable_and_merges_stay_refused() {
     let (code, _) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev", "title": "x" }),
         )
@@ -726,7 +736,7 @@ async fn mutations_need_write_and_tokens_act_for_their_owner() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "reader",
             json!({ "vocabulary": "onto", "source": "dev", "title": "x" }),
         )
@@ -736,7 +746,12 @@ async fn mutations_need_write_and_tokens_act_for_their_owner() {
     let ed = s.token("ed", json!({ "ds": "write" })).await;
     let id = s.open(&ed).await;
     let (_, j) = s
-        .call("GET", &format!("/$/change-requests/ds/{id}"), "ed", J::Null)
+        .call(
+            "GET",
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
+            "ed",
+            J::Null,
+        )
         .await;
     assert_eq!(j["author"], "user:ed");
     let head = s.head("dev");
@@ -748,7 +763,7 @@ async fn mutations_need_write_and_tokens_act_for_their_owner() {
         let (code, j) = s.review(&id, who, verdict, Some(head)).await;
         assert_eq!(code, StatusCode::FORBIDDEN, "{verdict}: {j}");
     }
-    let uri = format!("/$/change-requests/ds/{id}");
+    let uri = format!("/api/v1/datasets/ds/change-requests/{id}");
     let (code, _) = s
         .call("PATCH", &uri, "reader", json!({ "status": "rejected" }))
         .await;
@@ -758,7 +773,9 @@ async fn mutations_need_write_and_tokens_act_for_their_owner() {
     let (code, j) = s.call("GET", &uri, &ro, J::Null).await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["yourRoles"], json!(["reviewer", "approver"]));
-    let (code, _) = s.call("GET", "/$/change-requests/ds", &ro, J::Null).await;
+    let (code, _) = s
+        .call("GET", "/api/v1/datasets/ds/change-requests", &ro, J::Null)
+        .await;
     assert_eq!(code, StatusCode::OK);
     let (code, j) = s.review(&id, &ro, "approve", Some(head)).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "{j}");
@@ -771,7 +788,7 @@ async fn mutations_need_write_and_tokens_act_for_their_owner() {
     let (code, j) = s.review(&id, &rw, "approve", Some(head)).await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["approvals"]["approvedBy"], json!(["user:app1"]));
-    let merge = format!("/$/change-requests/ds/{id}/merge");
+    let merge = format!("/api/v1/datasets/ds/change-requests/{id}/merge");
     let (code, j) = s.call("POST", &merge, &ro, J::Null).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "{j}");
     assert!(!s.has("urn:c").await);
@@ -795,7 +812,7 @@ async fn records_follow_a_rename_and_a_new_dataset_starts_empty() {
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds2/{id}"),
+            &format!("/api/v1/datasets/ds2/change-requests/{id}"),
             "alice",
             J::Null,
         )
@@ -809,7 +826,7 @@ async fn records_follow_a_rename_and_a_new_dataset_starts_empty() {
     let (code, _) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{id}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
             "alice",
             J::Null,
         )
@@ -843,7 +860,7 @@ async fn a_recreated_source_branch_is_another_branch() {
     let (_, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{id}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
             "app1",
             J::Null,
         )
@@ -853,7 +870,7 @@ async fn a_recreated_source_branch_is_another_branch() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{id}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}/merge"),
             "app1",
             J::Null,
         )
@@ -875,7 +892,7 @@ async fn concurrent_merges_of_one_request_merge_once() {
     let id = s.open("ed").await;
     let head = s.head("dev");
     s.review(&id, "app1", "approve", Some(head)).await;
-    let merge = format!("/$/change-requests/ds/{id}/merge");
+    let merge = format!("/api/v1/datasets/ds/change-requests/{id}/merge");
     let main = s.head("main");
     let (a, b) = tokio::join!(
         s.call("POST", &merge, "app1", J::Null),
@@ -892,7 +909,7 @@ async fn concurrent_merges_of_one_request_merge_once() {
     let (_, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{id}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
             "app1",
             J::Null,
         )
@@ -1125,7 +1142,7 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     let (code, proposal) = s
         .call(
             "POST",
-            "/$/merge-requests/ds",
+            "/api/v1/datasets/ds/merge-requests",
             "ed",
             json!({"title":"Bad","source":"work"}),
         )
@@ -1136,7 +1153,7 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "work", "title": "Bad", "review": true }),
         )
@@ -1145,7 +1162,7 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     let id = j["id"].as_str().unwrap().to_string();
     let head = s.head("work");
     s.review(&id, "app1", "approve", Some(head)).await;
-    let merge = format!("/$/change-requests/ds/{id}/merge");
+    let merge = format!("/api/v1/datasets/ds/change-requests/{id}/merge");
     let main = s.head("main");
     let (code, j) = s.call("POST", &merge, "app1", J::Null).await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{j}");
@@ -1154,7 +1171,7 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     let (_, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{id}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
             "app1",
             J::Null,
         )
@@ -1186,7 +1203,7 @@ mod tests_r3;
 #[tokio::test]
 async fn protected_merge_requests_bind_the_approval_and_check_branch_access() {
     let s = server();
-    let path = "/$/merge-requests/ds";
+    let path = "/api/v1/datasets/ds/merge-requests";
     s.edit("ed", "dev", "urn:New").await;
     let create = json!({"title":"Class","source":"dev","review":true});
     assert_eq!(
@@ -1236,7 +1253,7 @@ async fn merge_request_http_completion_survives_concurrent_recovery_and_pruning(
     for prune in [false, true] {
         let s = server_with_kind(DbType::Mem);
         s.edit("ed", "dev", "urn:New").await;
-        let path = "/$/merge-requests/ds";
+        let path = "/api/v1/datasets/ds/merge-requests";
         let (code, proposal) = s
             .call(
                 "POST",
@@ -1322,12 +1339,15 @@ async fn merge_requests_refuse_a_new_source_head() {
     let (_, r) = s
         .call(
             "POST",
-            "/$/merge-requests/ds",
+            "/api/v1/datasets/ds/merge-requests",
             "ed",
             json!({"title":"Class","source":"dev","review":true}),
         )
         .await;
-    let path = format!("/$/merge-requests/ds/{}", r["id"].as_str().unwrap());
+    let path = format!(
+        "/api/v1/datasets/ds/merge-requests/{}",
+        r["id"].as_str().unwrap()
+    );
     let (code, r) = s
         .call(
             "POST",
@@ -1368,7 +1388,7 @@ async fn merge_requests_hidden_on_the_source_are_absent_from_a_clone() {
     let (code, r) = s
         .call(
             "POST",
-            "/$/merge-requests/ds",
+            "/api/v1/datasets/ds/merge-requests",
             "ed",
             json!({"title":"Private","source":"dev","review":true}),
         )
@@ -1423,13 +1443,13 @@ async fn merge_request_recovery_requires_a_trusted_marker_and_the_reviewed_sourc
         let (_, r) = s
             .call(
                 "POST",
-                "/$/merge-requests/ds",
+                "/api/v1/datasets/ds/merge-requests",
                 "ed",
                 json!({"title":"Class","source":"dev","review":true}),
             )
             .await;
         let id = r["id"].as_str().unwrap();
-        let path = format!("/$/merge-requests/ds/{id}");
+        let path = format!("/api/v1/datasets/ds/merge-requests/{id}");
         let (code, r) = s
             .call(
                 "POST",
@@ -1503,13 +1523,16 @@ async fn merge_request_abandoned_draft_can_be_closed_by_dataset_admin_only() {
     let (code, r) = s
         .call(
             "POST",
-            "/$/merge-requests/ds",
+            "/api/v1/datasets/ds/merge-requests",
             "ed",
             json!({"title":"Draft","source":"dev"}),
         )
         .await;
     assert_eq!(code, StatusCode::CREATED, "{r}");
-    let path = format!("/$/merge-requests/ds/{}", r["id"].as_str().unwrap());
+    let path = format!(
+        "/api/v1/datasets/ds/merge-requests/{}",
+        r["id"].as_str().unwrap()
+    );
     let close = json!({"revision":1,"status":"rejected"});
     assert_eq!(
         s.call("PATCH", &path, "rev", close.clone()).await.0,

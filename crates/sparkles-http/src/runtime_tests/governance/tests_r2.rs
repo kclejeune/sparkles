@@ -76,7 +76,7 @@ async fn a_full_history_still_merges_rejects_and_reads() {
     let (code, j) = s.review(&id, "rev", "comment", None).await;
     assert_eq!(code, StatusCode::CONFLICT, "{j}");
     assert_eq!(j["code"], "governance-limit", "{j}");
-    let merge = format!("/$/change-requests/ds/{id}/merge");
+    let merge = format!("/api/v1/datasets/ds/change-requests/{id}/merge");
     let (code, j) = s.call("POST", &merge, "app1", J::Null).await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(s.state(&id, "rev").await, "merged");
@@ -87,7 +87,7 @@ async fn a_full_history_still_merges_rejects_and_reads() {
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{id2}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id2}"),
             "app1",
             json!({ "status": "rejected" }),
         )
@@ -107,7 +107,7 @@ async fn a_full_history_still_merges_rejects_and_reads() {
 async fn a_refused_merge_of_an_up_to_date_source_stays_in_review() {
     let s = server();
     let (id, _) = approved(&s).await;
-    let merge = format!("/$/change-requests/ds/{id}/merge");
+    let merge = format!("/api/v1/datasets/ds/change-requests/{id}/merge");
     let (code, j) = s.call("POST", &merge, "app1", J::Null).await;
     assert_eq!(code, StatusCode::OK, "{j}");
     // a second request from the same, already merged source
@@ -119,7 +119,7 @@ async fn a_refused_merge_of_an_up_to_date_source_stays_in_review() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{id2}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{id2}/merge"),
             "app1",
             json!({ "expect": { "target": main + 100 } }),
         )
@@ -128,7 +128,7 @@ async fn a_refused_merge_of_an_up_to_date_source_stays_in_review() {
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{id2}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id2}"),
             "app1",
             J::Null,
         )
@@ -174,7 +174,7 @@ async fn a_merge_is_recovered_after_the_source_moves_or_goes() {
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{id2}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id2}"),
             "app1",
             J::Null,
         )
@@ -193,7 +193,7 @@ async fn a_malformed_dry_run_never_merges() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{id}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}/merge"),
             "app1",
             json!({ "dryRun": "yes" }),
         )
@@ -227,7 +227,7 @@ async fn history_stays_private_after_the_source_goes() {
     s.govern(&["user:app1"]).await;
     s.edit("ed", "dev", "urn:c").await;
     let id = s.open("ed").await;
-    let uri = format!("/$/change-requests/ds/{id}");
+    let uri = format!("/api/v1/datasets/ds/change-requests/{id}");
     let (code, _) = s.call("GET", &uri, "mainr", J::Null).await;
     assert_eq!(code, StatusCode::NOT_FOUND);
     s.st.get("ds")
@@ -238,7 +238,12 @@ async fn history_stays_private_after_the_source_goes() {
     let (code, j) = s.call("GET", &uri, "mainr", J::Null).await;
     assert_eq!(code, StatusCode::NOT_FOUND, "{j}");
     let (code, j) = s
-        .call("GET", "/$/change-requests/ds", "mainr", J::Null)
+        .call(
+            "GET",
+            "/api/v1/datasets/ds/change-requests",
+            "mainr",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["changeRequests"].as_array().unwrap().len(), 0, "{j}");
@@ -258,7 +263,7 @@ async fn requests_bind_their_vocabulary() {
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{id}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
             "ed",
             json!({ "status": "rejected" }),
         )
@@ -283,7 +288,12 @@ async fn requests_bind_their_vocabulary() {
         .await;
     assert!(code.is_success(), "{code} {j}");
     let (code, j) = s
-        .call("GET", &format!("/$/change-requests/ds/{id}"), "ed", J::Null)
+        .call(
+            "GET",
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
+            "ed",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["yourRoles"], json!([]), "{j}");
@@ -297,7 +307,7 @@ async fn patch_fields_are_authorized_one_by_one() {
     s.govern(&["user:app1"]).await;
     s.edit("ed", "dev", "urn:c").await;
     let id = s.open("ed").await;
-    let uri = format!("/$/change-requests/ds/{id}");
+    let uri = format!("/api/v1/datasets/ds/change-requests/{id}");
     let (code, j) = s.call("PATCH", &uri, "reader", json!({})).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "{j}");
     let (code, j) = s
@@ -381,14 +391,19 @@ async fn a_release_writer_without_main_uses_the_routes() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "relw",
             json!({ "vocabulary": "onto", "source": "feat", "title": "Feat" }),
         )
         .await;
     assert_eq!(code, StatusCode::CREATED, "{j}");
     let (code, j) = s
-        .call("GET", "/$/change-requests/ds", "relw", J::Null)
+        .call(
+            "GET",
+            "/api/v1/datasets/ds/change-requests",
+            "relw",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["changeRequests"].as_array().unwrap().len(), 1, "{j}");
@@ -500,7 +515,7 @@ async fn dry_run_merge_returns_preview_with_nested_merge_report() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{id}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}/merge"),
             "app1",
             json!({ "dryRun": true }),
         )
@@ -519,7 +534,7 @@ async fn dry_run_merge_returns_preview_with_nested_merge_report() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{id}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}/merge"),
             "app1",
             json!({ "dryRun": null }),
         )
@@ -537,7 +552,7 @@ async fn dry_run_merge_returns_preview_with_nested_merge_report() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{id2}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{id2}/merge"),
             "app1",
             json!({ "dryRun": true }),
         )
@@ -559,7 +574,7 @@ async fn combined_patch_checks_each_field_independently() {
     s.govern(&["user:app1"]).await;
     s.edit("ed", "dev", "urn:c").await;
     let id = s.open("ed").await;
-    let uri = format!("/$/change-requests/ds/{id}");
+    let uri = format!("/api/v1/datasets/ds/change-requests/{id}");
     let (code, j) = s
         .call(
             "PATCH",
@@ -604,7 +619,7 @@ async fn unreadable_release_branch_marks_request_unreadable() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "vrel", "source": "feat", "title": "Rel CR", "review": true }),
         )
@@ -631,7 +646,7 @@ async fn unreadable_release_branch_marks_request_unreadable() {
     let (code, j) = s
         .call(
             "GET",
-            "/$/change-requests/ds?vocabulary=vrel",
+            "/api/v1/datasets/ds/change-requests?vocabulary=vrel",
             "app1",
             J::Null,
         )

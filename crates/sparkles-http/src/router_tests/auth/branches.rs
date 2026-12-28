@@ -935,9 +935,9 @@ async fn index_settings_require_whole_dataset_admin() {
         for branch in [None, Some("work")] {
             let app = router(grants.clone(), branch);
             let uri = if branch.is_some() {
-                "/$/settings/br/index?branch=work"
+                "/api/v1/datasets/br/settings/index?branch=work"
             } else {
-                "/$/settings/br/index"
+                "/api/v1/datasets/br/settings/index"
             };
             if branch.is_some() {
                 let r = call(&app, "GET", uri, &headers, "").await;
@@ -970,7 +970,7 @@ async fn index_settings_require_whole_dataset_admin() {
     let r = call(
         &app,
         "PATCH",
-        "/$/settings/br/index?branch=work",
+        "/api/v1/datasets/br/settings/index?branch=work",
         &headers,
         r#"{"patterns":false}"#,
     )
@@ -1016,13 +1016,20 @@ async fn settings_history_requires_whole_dataset_admin() {
     let r = call(
         &admin,
         "PATCH",
-        "/$/settings/br/assistant",
+        "/api/v1/datasets/br/settings/assistant",
         &headers,
         r#"{"historyDays":3}"#,
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = call(&admin, "GET", "/$/settings/br/history", &[], "").await;
+    let r = call(
+        &admin,
+        "GET",
+        "/api/v1/datasets/br/settings/history",
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["entries"][0]["author"], "user:test");
     for grants in [
@@ -1031,7 +1038,14 @@ async fn settings_history_requires_whole_dataset_admin() {
         limited(Some(vec!["work".into()]), None),
         limited(None, Some(vec!["http://example.org/allowed".into()])),
     ] {
-        let r = call(&app(grants), "GET", "/$/settings/br/history", &[], "").await;
+        let r = call(
+            &app(grants),
+            "GET",
+            "/api/v1/datasets/br/settings/history",
+            &[],
+            "",
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     }
 }

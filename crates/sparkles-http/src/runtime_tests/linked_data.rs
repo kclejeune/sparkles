@@ -153,23 +153,19 @@ async fn licence_policy_covers_negotiation_rdf_html_and_static_documentation() {
         let term = enc("https://example.org/closed/Term");
         for (uri, media, success) in [
             (
-                "/$/ld/ns/closed/Term".into(),
+                "/ld/ns/closed/Term".into(),
                 "text/html",
                 StatusCode::SEE_OTHER,
             ),
             (
-                "/$/ld/ns/mixed/Term".into(),
+                "/ld/ns/mixed/Term".into(),
                 "text/html",
                 StatusCode::SEE_OTHER,
             ),
+            (format!("/ld/doc?iri={term}"), "text/turtle", StatusCode::OK),
+            (format!("/ld/doc?iri={term}"), "text/html", StatusCode::OK),
             (
-                format!("/$/ld/doc?iri={term}"),
-                "text/turtle",
-                StatusCode::OK,
-            ),
-            (format!("/$/ld/doc?iri={term}"), "text/html", StatusCode::OK),
-            (
-                format!("/$/ld/resources/closed/doc?download=true&iri={term}"),
+                format!("/ld/resources/closed/doc?download=true&iri={term}"),
                 "text/html",
                 StatusCode::OK,
             ),
@@ -195,7 +191,7 @@ async fn licence_policy_covers_negotiation_rdf_html_and_static_documentation() {
             }
         }
         for uri in [
-            "/$/ld/ns/open/Term".to_owned(),
+            "/ld/ns/open/Term".to_owned(),
             format!(
                 "/$/ontology/vocab/doc?iri={}",
                 enc("https://example.org/open/Term")
@@ -209,7 +205,7 @@ async fn licence_policy_covers_negotiation_rdf_html_and_static_documentation() {
             );
             assert_eq!(response.header(WARNING_HEADER), None);
         }
-        let missing = send(&app, get_req("/$/ld/ns/closed/Missing", None, None)).await;
+        let missing = send(&app, get_req("/ld/ns/closed/Missing", None, None)).await;
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
         assert_eq!(missing.header(WARNING_HEADER), None);
     }
@@ -253,10 +249,10 @@ fn content_negotiation_follows_rfc_9110() {
 #[test]
 fn linked_data_routes_classify_as_queries_for_rate_limiting() {
     for (route, uri) in [
-        ("/$/ld", "/$/ld?iri=http://ex/a"),
-        ("/$/ld/doc", "/$/ld/doc?iri=http://ex/a"),
-        ("/$/ld/search", "/$/ld/search?q=anatomy"),
-        ("/$/ld/resources/{id}/doc", "/$/ld/resources/anatomy/doc"),
+        ("/ld", "/ld?iri=http://ex/a"),
+        ("/ld/doc", "/ld/doc?iri=http://ex/a"),
+        ("/ld/search", "/ld/search?q=anatomy"),
+        ("/ld/resources/{id}/doc", "/ld/resources/anatomy/doc"),
         ("/$/ontology/{ds}/doc", "/$/ontology/anatomy/doc"),
         ("/ols4/api/search", "/ols4/api/search?q=anatomy"),
         (
@@ -267,9 +263,9 @@ fn linked_data_routes_classify_as_queries_for_rate_limiting() {
             "/ols4/api/ontologies/{id}/terms/{iri}/{relation}",
             "/ols4/api/ontologies/anatomy/terms/urn%253Aexample/parents",
         ),
-        ("/$/ld/ns/{prefix}", "/$/ld/ns/ex"),
-        ("/$/ld/ns/{prefix}/", "/$/ld/ns/ex/"),
-        ("/$/ld/ns/{prefix}/{*local}", "/$/ld/ns/ex/Person"),
+        ("/ld/ns/{prefix}", "/ld/ns/ex"),
+        ("/ld/ns/{prefix}/", "/ld/ns/ex/"),
+        ("/ld/ns/{prefix}/{*local}", "/ld/ns/ex/Person"),
     ] {
         let c = sparkles_runtime::ratelimit::classify(
             Some(route),
@@ -365,7 +361,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     let r = send(
         &app,
         get_req(
-            &format!("/$/ld?iri={}", enc(iri)),
+            &format!("/ld?iri={}", enc(iri)),
             Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
             None,
         ),
@@ -374,7 +370,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
     assert_eq!(r.header("vary"), Some("Accept"));
     let loc = r.header("location").expect("303 location").to_string();
-    assert!(loc.starts_with("/$/ld/doc?"), "{loc}");
+    assert!(loc.starts_with("/ld/doc?"), "{loc}");
     assert!(loc.contains("format=html"), "{loc}");
 
     // Follow 303 -> 200 OK HTML with Vary: Accept, Link alternates, and content.
@@ -388,7 +384,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     assert!(body.contains("A human individual."), "{body}");
     assert!(body.contains("CC-BY-4.0"), "{body}");
 
-    // 2. Slash IRI via prefix route /$/ld/ns/slash/Person -> 303 See Other for RDF agents.
+    // 2. Slash IRI via prefix route /ld/ns/slash/Person -> 303 See Other for RDF agents.
     for (accept, want_fmt, want_ct, rdf_fmt) in [
         (
             "text/turtle",
@@ -417,7 +413,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
             RdfFormat::NTriples,
         ),
     ] {
-        let r = send(&app, get_req("/$/ld/ns/slash/Person", Some(accept), None)).await;
+        let r = send(&app, get_req("/ld/ns/slash/Person", Some(accept), None)).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{accept}: {}", r.text());
         assert_eq!(r.header("vary"), Some("Accept"));
         let loc = r.header("location").unwrap().to_string();
@@ -447,7 +443,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     let html_r = send(
         &app,
         get_req(
-            &format!("/$/ld?iri={}", enc(hash_iri)),
+            &format!("/ld?iri={}", enc(hash_iri)),
             Some("text/html"),
             None,
         ),
@@ -464,7 +460,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     let ttl_r = send(
         &app,
         get_req(
-            &format!("/$/ld?iri={}", enc(hash_iri)),
+            &format!("/ld?iri={}", enc(hash_iri)),
             Some("text/turtle"),
             None,
         ),
@@ -478,8 +474,8 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     );
     assert!(ttl_r.text().contains("Core Concept"));
 
-    // 4. Bare hash namespace document (/$/ld/ns/hash) answers 200 OK directly with its terms.
-    let ns_r = send(&app, get_req("/$/ld/ns/hash", Some("text/turtle"), None)).await;
+    // 4. Bare hash namespace document (/ld/ns/hash) answers 200 OK directly with its terms.
+    let ns_r = send(&app, get_req("/ld/ns/hash", Some("text/turtle"), None)).await;
     assert_eq!(ns_r.status, StatusCode::OK, "{}", ns_r.text());
     assert_eq!(ns_r.header("vary"), Some("Accept"));
     let ns_body = ns_r.text();
@@ -490,7 +486,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     let unacc = send(
         &app,
         get_req(
-            &format!("/$/ld?iri={}", enc(hash_iri)),
+            &format!("/ld?iri={}", enc(hash_iri)),
             Some("image/png"),
             None,
         ),
@@ -503,7 +499,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     let trunc = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}&describe-max-triples=1", enc(iri)),
+            &format!("/ld/doc?iri={}&describe-max-triples=1", enc(iri)),
             Some("application/n-triples"),
             None,
         ),
@@ -522,7 +518,7 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
     let trunc_html = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}&describe-max-triples=1", enc(iri)),
+            &format!("/ld/doc?iri={}&describe-max-triples=1", enc(iri)),
             Some("text/html"),
             None,
         ),
@@ -665,7 +661,7 @@ async fn version_iri_resolves_to_pinned_snapshot() {
     let v1_redir = send(
         &app,
         get_req(
-            &format!("/$/ld?iri={}", enc("http://example.org/ver/1.0")),
+            &format!("/ld?iri={}", enc("http://example.org/ver/1.0")),
             Some("text/turtle"),
             None,
         ),
@@ -698,7 +694,7 @@ async fn version_iri_resolves_to_pinned_snapshot() {
         &app,
         get_req(
             &format!(
-                "/$/ld/doc?iri={}&version=1.0",
+                "/ld/doc?iri={}&version=1.0",
                 enc("http://example.org/ver/Term")
             ),
             Some("text/turtle"),
@@ -714,7 +710,7 @@ async fn version_iri_resolves_to_pinned_snapshot() {
     let term_live = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/ver/Term")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/ver/Term")),
             Some("text/turtle"),
             None,
         ),
@@ -774,7 +770,7 @@ async fn html_escapes_xss_payloads_and_blocks_unsafe_href_schemes() {
     let resp = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/xss/Term")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/xss/Term")),
             Some("text/html"),
             None,
         ),
@@ -898,24 +894,24 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
     assert!(!text.contains("RewriteCond %{HTTP_ACCEPT}"), "{text}");
     assert!(
         text.contains(
-            "RewriteRule ^ https://rdf.example.org/$/ld/doc?iri=https\\%3A\\%2F\\%2Fw3id.org\\%2Fmyorg\\%2Fmv\\%2F1.0 [QSD,R=303,L,NE]"
+            "RewriteRule ^ https://rdf.example.org/ld/doc?iri=https\\%3A\\%2F\\%2Fw3id.org\\%2Fmyorg\\%2Fmv\\%2F1.0 [QSD,R=303,L,NE]"
         ),
         "{text}"
     );
     assert!(
         text.contains(
-            "RewriteRule ^__sparkles_ld__/(.+)$ https://rdf.example.org/$/ld/doc?iri=https\\%3A\\%2F\\%2Fw3id.org\\%2Fmyorg\\%2Fmv\\%2F$1 [B,QSD,R=303,L,NE]"
+            "RewriteRule ^__sparkles_ld__/(.+)$ https://rdf.example.org/ld/doc?iri=https\\%3A\\%2F\\%2Fw3id.org\\%2Fmyorg\\%2Fmv\\%2F$1 [B,QSD,R=303,L,NE]"
         ),
         "{text}"
     );
     assert!(
-        text.contains("RewriteRule ^ https://rdf.example.org/$/ld/ns/mvh [QSD,R=303,L,NE]"),
+        text.contains("RewriteRule ^ https://rdf.example.org/ld/ns/mvh [QSD,R=303,L,NE]"),
         "{text}"
     );
 
     // PURL recipe JSON output uses PURL's supported `partial` type, strips `#` from
     // hash-terminated version IRIs, and its slash partial target works for both the
-    // empty-suffix root (`/$/ld/ns/mv/`) and subterms (`/$/ld/ns/mv/Person`).
+    // empty-suffix root (`/ld/ns/mv/`) and subterms (`/ld/ns/mv/Person`).
     let purl_json = send(
         &app,
         get_req(
@@ -933,7 +929,7 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
     let purl_content = j["content"].as_str().unwrap();
     assert!(
         purl_content
-            .contains("partial https://w3id.org/myorg/mv/ -> https://rdf.example.org/$/ld/ns/mv/"),
+            .contains("partial https://w3id.org/myorg/mv/ -> https://rdf.example.org/ld/ns/mv/"),
         "{purl_content}"
     );
     assert!(
@@ -947,8 +943,8 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
     assert!(!purl_content.contains("303 partial"), "{purl_content}");
 
     // Follow exported PURL targets directly against Sparkles's router:
-    // 1. Slash partial with empty suffix (`/$/ld/ns/mv/`) resolves identically to `/$/ld/ns/mv`.
-    let slash_root = send(&app, get_req("/$/ld/ns/mv/", Some("text/turtle"), None)).await;
+    // 1. Slash partial with empty suffix (`/ld/ns/mv/`) resolves identically to `/ld/ns/mv`.
+    let slash_root = send(&app, get_req("/ld/ns/mv/", Some("text/turtle"), None)).await;
     assert_eq!(
         slash_root.status,
         StatusCode::SEE_OTHER,
@@ -976,12 +972,8 @@ async fn purl_and_w3id_recipe_export_covers_namespaces_and_versions() {
         slash_root_doc.text()
     );
 
-    // 2. Slash partial with term suffix (`/$/ld/ns/mv/Person`).
-    let slash_term = send(
-        &app,
-        get_req("/$/ld/ns/mv/Person", Some("text/turtle"), None),
-    )
-    .await;
+    // 2. Slash partial with term suffix (`/ld/ns/mv/Person`).
+    let slash_term = send(&app, get_req("/ld/ns/mv/Person", Some("text/turtle"), None)).await;
     assert_eq!(
         slash_term.status,
         StatusCode::SEE_OTHER,
@@ -1206,11 +1198,11 @@ datasets = {{ other_ds = "read" }}
     // 1. Anonymous and outsider get 404 (never 303, never leaking vocabulary title/existence).
     for caller in [None, Some(out_auth.as_str())] {
         for uri in [
-            format!("/$/ld?iri={}", enc(pub_iri)),
-            format!("/$/ld/doc?iri={}", enc(pub_iri)),
-            "/$/ld/ns/acl/PublicTerm".to_string(),
-            format!("/$/ld?iri={}", enc(priv_iri)),
-            "/$/ld/ns/acl/PrivateTerm".to_string(),
+            format!("/ld?iri={}", enc(pub_iri)),
+            format!("/ld/doc?iri={}", enc(pub_iri)),
+            "/ld/ns/acl/PublicTerm".to_string(),
+            format!("/ld?iri={}", enc(priv_iri)),
+            "/ld/ns/acl/PrivateTerm".to_string(),
         ] {
             let r = send(&app, get_req(&uri, Some("text/html"), caller)).await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text());
@@ -1226,7 +1218,7 @@ datasets = {{ other_ds = "read" }}
     let r = send(
         &app,
         get_req(
-            &format!("/$/ld?iri={}", enc(pub_iri)),
+            &format!("/ld?iri={}", enc(pub_iri)),
             Some("text/html"),
             Some(&pub_auth),
         ),
@@ -1246,7 +1238,7 @@ datasets = {{ other_ds = "read" }}
     let ttl_doc = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc(pub_iri)),
+            &format!("/ld/doc?iri={}", enc(pub_iri)),
             Some("text/turtle"),
             Some(&pub_auth),
         ),
@@ -1263,9 +1255,9 @@ datasets = {{ other_ds = "read" }}
     // 3. pub_reader CANNOT read PrivateTerm (in g/private) even though it shares namespace acl:
     //    gets 404 Not Found with NO 303 redirect!
     for uri in [
-        format!("/$/ld?iri={}", enc(priv_iri)),
-        format!("/$/ld/doc?iri={}", enc(priv_iri)),
-        "/$/ld/ns/acl/PrivateTerm".to_string(),
+        format!("/ld?iri={}", enc(priv_iri)),
+        format!("/ld/doc?iri={}", enc(priv_iri)),
+        "/ld/ns/acl/PrivateTerm".to_string(),
     ] {
         let r = send(&app, get_req(&uri, Some("text/turtle"), Some(&pub_auth))).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text());
@@ -1277,7 +1269,7 @@ datasets = {{ other_ds = "read" }}
     let admin_priv = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc(priv_iri)),
+            &format!("/ld/doc?iri={}", enc(priv_iri)),
             Some("text/turtle"),
             Some(&admin_auth),
         ),
@@ -1289,7 +1281,7 @@ datasets = {{ other_ds = "read" }}
     let admin_pub = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc(pub_iri)),
+            &format!("/ld/doc?iri={}", enc(pub_iri)),
             Some("text/turtle"),
             Some(&admin_auth),
         ),
@@ -1328,16 +1320,8 @@ datasets = {{ other_ds = "read" }}
         ),
         ("/bad%20local", Some("text/turtle"), StatusCode::BAD_REQUEST),
     ] {
-        let priv_r = send(
-            &app,
-            get_req(&format!("/$/ld/ns/acl{suffix}"), accept, None),
-        )
-        .await;
-        let miss_r = send(
-            &app,
-            get_req(&format!("/$/ld/ns/nope{suffix}"), accept, None),
-        )
-        .await;
+        let priv_r = send(&app, get_req(&format!("/ld/ns/acl{suffix}"), accept, None)).await;
+        let miss_r = send(&app, get_req(&format!("/ld/ns/nope{suffix}"), accept, None)).await;
         assert_eq!(priv_r.status, expected, "acl{suffix}: {}", priv_r.text());
         assert_eq!(
             priv_r.status, miss_r.status,
@@ -1381,14 +1365,14 @@ datasets = {{ other_ds = "read" }}
     // pub_reader cannot read any triple of acl/v1 -> 404 even with conflicting ?version= or ?at=.
     for uri in [
         format!(
-            "/$/ld/doc?iri={}&version=2.0",
+            "/ld/doc?iri={}&version=2.0",
             enc("http://example.org/acl/v1")
         ),
         format!(
-            "/$/ld/doc?iri={}&at=commit:999",
+            "/ld/doc?iri={}&at=commit:999",
             enc("http://example.org/acl/v1")
         ),
-        format!("/$/ld/doc?iri={}&at=commit:999", enc(pub_iri)),
+        format!("/ld/doc?iri={}&at=commit:999", enc(pub_iri)),
     ] {
         let r = send(&app, get_req(&uri, Some("text/turtle"), Some(&pub_auth))).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text());
@@ -1403,7 +1387,7 @@ datasets = {{ other_ds = "read" }}
         &app,
         get_req(
             &format!(
-                "/$/ld/doc?iri={}&version=2.0",
+                "/ld/doc?iri={}&version=2.0",
                 enc("http://example.org/acl/v1")
             ),
             Some("text/turtle"),
@@ -1418,7 +1402,7 @@ datasets = {{ other_ds = "read" }}
         &app,
         get_req(
             &format!(
-                "/$/ld/doc?iri={}&at=commit:999",
+                "/ld/doc?iri={}&at=commit:999",
                 enc("http://example.org/acl/v1")
             ),
             Some("text/turtle"),
@@ -1476,14 +1460,14 @@ datasets = {{ other_ds = "read" }}
     assert_eq!(reg_hv.status, StatusCode::CREATED, "{}", reg_hv.text());
 
     for uri in [
-        format!("/$/ld?iri={}", enc("http://example.org/aclh/v1")),
-        format!("/$/ld?iri={}", enc("http://example.org/aclh/v1#")),
+        format!("/ld?iri={}", enc("http://example.org/aclh/v1")),
+        format!("/ld?iri={}", enc("http://example.org/aclh/v1#")),
         format!(
-            "/$/ld/doc?iri={}&version=2.0",
+            "/ld/doc?iri={}&version=2.0",
             enc("http://example.org/aclh/v1")
         ),
         format!(
-            "/$/ld/doc?iri={}&at=commit:999",
+            "/ld/doc?iri={}&at=commit:999",
             enc("http://example.org/aclh/v1#")
         ),
     ] {
@@ -1503,7 +1487,7 @@ datasets = {{ other_ds = "read" }}
     let adm_hv = send(
         &app,
         get_req(
-            &format!("/$/ld?iri={}", enc("http://example.org/aclh/v1")),
+            &format!("/ld?iri={}", enc("http://example.org/aclh/v1")),
             Some("text/turtle"),
             Some(&admin_auth),
         ),
@@ -1524,7 +1508,7 @@ datasets = {{ other_ds = "read" }}
         &app,
         get_req(
             &format!(
-                "/$/ld/doc?iri={}&version=2.0",
+                "/ld/doc?iri={}&version=2.0",
                 enc("http://example.org/aclh/v1")
             ),
             Some("text/turtle"),
@@ -1675,14 +1659,14 @@ graphs = ["http://example.org/cold/g"]
     }
 
     let hidden_uris = [
-        format!("/$/ld?iri={}", enc("http://example.org/cold/v1")),
-        format!("/$/ld/doc?iri={}", enc("http://example.org/cold/v1")),
+        format!("/ld?iri={}", enc("http://example.org/cold/v1")),
+        format!("/ld/doc?iri={}", enc("http://example.org/cold/v1")),
         format!(
-            "/$/ld/doc?iri={}&version=2.0",
+            "/ld/doc?iri={}&version=2.0",
             enc("http://example.org/cold/v1")
         ),
         format!(
-            "/$/ld/doc?iri={}&at=commit:999",
+            "/ld/doc?iri={}&at=commit:999",
             enc("http://example.org/cold/v1")
         ),
     ];
@@ -1732,7 +1716,7 @@ graphs = ["http://example.org/cold/g"]
         let live = send(
             &app,
             get_req(
-                &format!("/$/ld?iri={}", enc("http://example.org/cold/PublicTerm")),
+                &format!("/ld?iri={}", enc("http://example.org/cold/PublicTerm")),
                 Some("text/turtle"),
                 Some(&pub_auth),
             ),
@@ -1744,7 +1728,7 @@ graphs = ["http://example.org/cold/g"]
             &app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}&at=snapshot:cold",
+                    "/ld/doc?iri={}&at=snapshot:cold",
                     enc("http://example.org/cold/PublicTerm")
                 ),
                 Some("text/turtle"),
@@ -1963,7 +1947,7 @@ graphs = ["http://example.org/cold/g"]
             &app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}&at=snapshot:cold",
+                    "/ld/doc?iri={}&at=snapshot:cold",
                     enc("http://example.org/cold/PublicTerm")
                 ),
                 Some("text/turtle"),
@@ -2399,7 +2383,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
                 &app,
                 get_req(
                     &format!(
-                        "/$/ld/doc?iri={}&at=snapshot:v1",
+                        "/ld/doc?iri={}&at=snapshot:v1",
                         enc("http://example.org/mdef/Shared")
                     ),
                     Some("text/turtle"),
@@ -2486,7 +2470,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
             &app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}&at=snapshot:v1",
+                    "/ld/doc?iri={}&at=snapshot:v1",
                     enc("http://example.org/mdef/Shared")
                 ),
                 Some("text/turtle"),
@@ -2507,7 +2491,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
             &app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}&at=snapshot:v1",
+                    "/ld/doc?iri={}&at=snapshot:v1",
                     enc("http://example.org/mdef/OnlyInFailing")
                 ),
                 Some("text/turtle"),
@@ -2651,7 +2635,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
             &setup_app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}&at=snapshot:v1",
+                    "/ld/doc?iri={}&at=snapshot:v1",
                     enc("http://example.org/mdefm/Shared")
                 ),
                 Some("text/turtle"),
@@ -2740,7 +2724,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
             &app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}&at=snapshot:v1",
+                    "/ld/doc?iri={}&at=snapshot:v1",
                     enc("http://example.org/mdefm/Shared")
                 ),
                 Some("text/turtle"),
@@ -2759,7 +2743,7 @@ async fn multi_dataset_historical_deferred_error_propagates_in_both_dataset_orde
             &app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}&at=snapshot:v1",
+                    "/ld/doc?iri={}&at=snapshot:v1",
                     enc("http://example.org/mdefm/OnlyInFailing")
                 ),
                 Some("text/turtle"),
@@ -2823,7 +2807,7 @@ async fn linked_data_enforces_query_memory_pool_grant_across_blocking() {
     let r = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/pool/Big")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/pool/Big")),
             Some("text/turtle"),
             None,
         ),
@@ -2880,7 +2864,7 @@ async fn html_rendering_enforces_max_result_bytes_during_construction() {
     let small_r = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/h/Small")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/h/Small")),
             Some("text/html"),
             None,
         ),
@@ -2891,7 +2875,7 @@ async fn html_rendering_enforces_max_result_bytes_during_construction() {
     let r = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/h/Big")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/h/Big")),
             Some("text/html"),
             None,
         ),
@@ -2956,7 +2940,7 @@ async fn html_escaping_expansion_and_response_body_charge_shared_memory_account(
     let raw_ttl = app
         .clone()
         .oneshot(get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/esc/Expand")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/esc/Expand")),
             Some("text/turtle"),
             None,
         ))
@@ -3001,7 +2985,7 @@ async fn html_escaping_expansion_and_response_body_charge_shared_memory_account(
     let html_r = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/esc/Expand")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/esc/Expand")),
             Some("text/html"),
             None,
         ),
@@ -3210,7 +3194,7 @@ async fn historical_snapshot_charge_persists_through_rendering_and_writers_charg
             &app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}&at=snapshot:h1",
+                    "/ld/doc?iri={}&at=snapshot:h1",
                     enc("http://example.org/sh/Big")
                 ),
                 Some("text/html"),
@@ -3255,7 +3239,7 @@ async fn historical_snapshot_charge_persists_through_rendering_and_writers_charg
         &app,
         get_req(
             &format!(
-                "/$/ld/doc?iri={}&at=snapshot:h1",
+                "/ld/doc?iri={}&at=snapshot:h1",
                 enc("http://example.org/sh/Big")
             ),
             Some("text/html"),
@@ -3289,7 +3273,7 @@ async fn historical_snapshot_charge_persists_through_rendering_and_writers_charg
         &app_ok,
         get_req(
             &format!(
-                "/$/ld/doc?iri={}&at=snapshot:h1",
+                "/ld/doc?iri={}&at=snapshot:h1",
                 enc("http://example.org/sh/Big")
             ),
             Some("text/html"),
@@ -3377,7 +3361,7 @@ async fn accept_negotiation_combines_headers_checks_params_and_emits_only_offere
     )
     .await;
 
-    let req = Request::get(format!("/$/ld/doc?iri={}", enc("http://example.org/acc/T")))
+    let req = Request::get(format!("/ld/doc?iri={}", enc("http://example.org/acc/T")))
         .header(header::ACCEPT, "image/png")
         .header(header::ACCEPT, "text/turtle")
         .body(Body::empty())
@@ -3455,11 +3439,7 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
     ] {
         let r = send(
             &app,
-            get_req(
-                &format!("/$/ld?iri={}", enc(iri)),
-                Some("text/turtle"),
-                None,
-            ),
+            get_req(&format!("/ld?iri={}", enc(iri)), Some("text/turtle"), None),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{iri}: {}", r.text());
@@ -3534,7 +3514,7 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
             &app,
             get_req(
                 &format!(
-                    "/$/ld/doc?iri={}{suffix}",
+                    "/ld/doc?iri={}{suffix}",
                     enc("http://example.org/sver/1.0/Item")
                 ),
                 Some("text/turtle"),
@@ -3584,7 +3564,7 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
         ),
     )
     .await;
-    let r200 = send(&app, get_req("/$/ld/ns/lim", Some("text/turtle"), None)).await;
+    let r200 = send(&app, get_req("/ld/ns/lim", Some("text/turtle"), None)).await;
     assert_eq!(r200.status, StatusCode::OK, "{}", r200.text());
     assert!(
         r200.header("sparkles-describe-truncated").is_none(),
@@ -3601,7 +3581,7 @@ async fn hash_terminated_version_iri_resolves_with_and_without_fragment() {
     )
     .await;
     assert!(post_201.status.is_success(), "{}", post_201.text());
-    let r201 = send(&app, get_req("/$/ld/ns/lim", Some("text/turtle"), None)).await;
+    let r201 = send(&app, get_req("/ld/ns/lim", Some("text/turtle"), None)).await;
     assert_eq!(r201.status, StatusCode::OK, "{}", r201.text());
     assert_eq!(
         r201.header("sparkles-describe-truncated"),
@@ -3680,7 +3660,7 @@ async fn multi_dataset_global_cap_enforces_strictest_limit_in_both_orders_and_hi
     let r1 = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/multi/Term")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/multi/Term")),
             Some("application/n-triples"),
             None,
         ),
@@ -3708,7 +3688,7 @@ async fn multi_dataset_global_cap_enforces_strictest_limit_in_both_orders_and_hi
     let r2 = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/multi/Term")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/multi/Term")),
             Some("application/n-triples"),
             None,
         ),
@@ -3736,7 +3716,7 @@ async fn multi_dataset_global_cap_enforces_strictest_limit_in_both_orders_and_hi
         &app,
         get_req(
             &format!(
-                "/$/ld/doc?iri={}&at=commit:1",
+                "/ld/doc?iri={}&at=commit:1",
                 enc("http://example.org/multi/Term")
             ),
             Some("application/n-triples"),
@@ -3859,10 +3839,7 @@ async fn cross_vocabulary_html_links_do_not_propagate_version_param() {
     let resp = send(
         &app,
         get_req(
-            &format!(
-                "/$/ld/doc?iri={}&version=1.0",
-                enc("http://example.org/v1/A")
-            ),
+            &format!("/ld/doc?iri={}&version=1.0", enc("http://example.org/v1/A")),
             Some("text/html"),
             None,
         ),
@@ -3873,22 +3850,16 @@ async fn cross_vocabulary_html_links_do_not_propagate_version_param() {
     let link = resp.header("link").unwrap_or("");
     assert!(
         link.contains(&format!(
-            "</$/ld/doc?iri={}>; rel=\"original\"",
+            "</ld/doc?iri={}>; rel=\"original\"",
             enc("http://example.org/v1/A")
         )),
         "expected live rel=\"original\" without version=1.0: {link}"
     );
 
     let html = resp.text();
-    let same_link = format!(
-        "/$/ld?iri={}&amp;version=1.0",
-        enc("http://example.org/v1/B")
-    );
-    let cross_link = format!("/$/ld?iri={}\"", enc("http://example.org/v2/Other"));
-    let nested_link = format!(
-        "/$/ld?iri={}\"",
-        enc("http://example.org/v1/nested/SubTerm")
-    );
+    let same_link = format!("/ld?iri={}&amp;version=1.0", enc("http://example.org/v1/B"));
+    let cross_link = format!("/ld?iri={}\"", enc("http://example.org/v2/Other"));
+    let nested_link = format!("/ld?iri={}\"", enc("http://example.org/v1/nested/SubTerm"));
     assert!(
         html.contains(&same_link),
         "missing same-vocab version link:\n{html}"
@@ -4415,7 +4386,7 @@ async fn apache_recipe_round_trips_encoded_version_iri_and_dynamic_encoded_terms
         eval_htaccess_request(&root_text, "/"),
         Some((
             303,
-            Some("https://rdf.example.org/$/ld/doc?iri=https%3A%2F%2Fexample.org%2F".to_string())
+            Some("https://rdf.example.org/ld/doc?iri=https%3A%2F%2Fexample.org%2F".to_string())
         ))
     );
     assert_eq!(
@@ -4423,7 +4394,7 @@ async fn apache_recipe_round_trips_encoded_version_iri_and_dynamic_encoded_terms
         Some((
             303,
             Some(
-                "https://rdf.example.org/$/ld/doc?iri=https%3A%2F%2Fexample.org%2Fcode%253Bpart"
+                "https://rdf.example.org/ld/doc?iri=https%3A%2F%2Fexample.org%2Fcode%253Bpart"
                     .to_string()
             )
         ))
@@ -4433,7 +4404,7 @@ async fn apache_recipe_round_trips_encoded_version_iri_and_dynamic_encoded_terms
         Some((
             303,
             Some(
-                "https://rdf.example.org/$/ld/doc?iri=https%3A%2F%2Fexample.org%2FTerm%3Fedition%3D1"
+                "https://rdf.example.org/ld/doc?iri=https%3A%2F%2Fexample.org%2FTerm%3Fedition%3D1"
                     .to_string()
             )
         ))
@@ -4561,12 +4532,12 @@ graphs = ["http://example.org/ds/public"]
     assert_eq!(reg_d.status, StatusCode::CREATED, "{}", reg_d.text());
 
     // pub_reader has dataset-level read on `ds_acl` restricted to `public`:
-    // HTML must mark `v1-pub` as hosted (`/$/ld?iri=...`) and render `v2-priv` as an
+    // HTML must mark `v1-pub` as hosted (`/ld?iri=...`) and render `v2-priv` as an
     // external link indistinguishable from `unregistered`.
     let pub_html = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/pubv/Term")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/pubv/Term")),
             Some("text/html"),
             Some(&pub_auth),
         ),
@@ -4574,11 +4545,8 @@ graphs = ["http://example.org/ds/public"]
     .await;
     assert_eq!(pub_html.status, StatusCode::OK, "{}", pub_html.text());
     let body = pub_html.text();
-    let local_pub = format!("href=\"/$/ld?iri={}\"", enc("http://example.org/ds/v1-pub"));
-    let local_priv = format!(
-        "href=\"/$/ld?iri={}\"",
-        enc("http://example.org/ds/v2-priv")
-    );
+    let local_pub = format!("href=\"/ld?iri={}\"", enc("http://example.org/ds/v1-pub"));
+    let local_priv = format!("href=\"/ld?iri={}\"", enc("http://example.org/ds/v2-priv"));
     let ext_priv = "href=\"http://example.org/ds/v2-priv\" rel=\"noopener noreferrer\"";
     let ext_unreg = "href=\"http://example.org/ds/unregistered\" rel=\"noopener noreferrer\"";
     assert!(
@@ -4599,7 +4567,7 @@ graphs = ["http://example.org/ds/public"]
     let priv_lookup = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/ds/v2-priv")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/ds/v2-priv")),
             Some("text/turtle"),
             Some(&pub_auth),
         ),
@@ -4611,7 +4579,7 @@ graphs = ["http://example.org/ds/public"]
     let adm_html = send(
         &app,
         get_req(
-            &format!("/$/ld/doc?iri={}", enc("http://example.org/pubv/Term")),
+            &format!("/ld/doc?iri={}", enc("http://example.org/pubv/Term")),
             Some("text/html"),
             Some(&admin_auth),
         ),
@@ -4746,7 +4714,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
         let app = crate::router(st);
         register(&app, None).await;
 
-        let live = get(&app, "/$/ld/resources/anatomy/doc", None).await;
+        let live = get(&app, "/ld/resources/anatomy/doc", None).await;
         assert_eq!(live.status, StatusCode::OK, "{}", live.text());
         assert_eq!(
             live.header("content-type"),
@@ -4784,7 +4752,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
             .unwrap();
         assert!(text.contains(&format!("id=\"{first_anchor}\"")));
 
-        let export = get(&app, "/$/ld/resources/anatomy/doc?download=true", None).await;
+        let export = get(&app, "/ld/resources/anatomy/doc?download=true", None).await;
         assert_eq!(export.status, StatusCode::OK, "{}", export.text());
         assert_eq!(
             export.header("content-disposition"),
@@ -4793,7 +4761,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
         assert_eq!(export.body, live.body);
         let focused = get(
             &app,
-            &format!("/$/ld/resources/anatomy/doc?iri={}", enc(CHILD)),
+            &format!("/ld/resources/anatomy/doc?iri={}", enc(CHILD)),
             None,
         )
         .await;
@@ -4802,10 +4770,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
         assert!(focused.text().contains("href=\"?iri="));
         let focused_static = get(
             &app,
-            &format!(
-                "/$/ld/resources/anatomy/doc?iri={}&download=true",
-                enc(CHILD)
-            ),
+            &format!("/ld/resources/anatomy/doc?iri={}&download=true", enc(CHILD)),
             None,
         )
         .await;
@@ -4825,7 +4790,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
         let hosted = send(
             &app,
             get_req(
-                &format!("/$/ld/doc?iri={}", enc(CHILD)),
+                &format!("/ld/doc?iri={}", enc(CHILD)),
                 Some("text/html"),
                 None,
             ),
@@ -4845,7 +4810,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
         let app = crate::router(st);
         register(&app, None).await;
 
-        let search = get(&app, "/$/ld/search?q=cardiac&mode=lexical&limit=1", None).await;
+        let search = get(&app, "/ld/search?q=cardiac&mode=lexical&limit=1", None).await;
         assert_eq!(search.status, StatusCode::OK, "{}", search.text());
         assert_eq!(search.header("cache-control"), Some("private, no-store"));
         let results = search.json();
@@ -4866,7 +4831,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
         ] {
             let response = get(
                 &app,
-                &format!("/$/ld/search?q={}&mode={mode}&ontology=anatomy", enc(q)),
+                &format!("/ld/search?q={}&mode={mode}&ontology=anatomy", enc(q)),
                 None,
             )
             .await;
@@ -4919,7 +4884,7 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
             assert_eq!(result.json()["page"]["totalElements"], 1);
             assert_eq!(result.json()["_embedded"]["terms"][0]["iri"], PARENT);
         }
-        let invalid = get(&app, "/$/ld/search?q=cardiac&offset=10000", None).await;
+        let invalid = get(&app, "/ld/search?q=cardiac&offset=10000", None).await;
         assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
     }
 
@@ -5004,9 +4969,9 @@ endpoints = ["gsp-r"]
         // restricted body, counts or navigation.
         for uri in [
             "/$/ontology/vocabulary/doc?download=true",
-            "/$/ld/resources/anatomy/doc",
+            "/ld/resources/anatomy/doc",
             "/ols4/api/search?q=hidden+myocardium&queryFields=description",
-            "/$/ld/search?q=cardiac&mode=lexical",
+            "/ld/search?q=cardiac&mode=lexical",
             "/ols4/api/ontologies",
         ] {
             let privileged = get(&app, uri, Some(&admin)).await;
@@ -5018,7 +4983,7 @@ endpoints = ["gsp-r"]
                 uri,
                 "/$/ontology/vocabulary/doc?download=true"
                     | "/ols4/api/ontologies"
-                    | "/$/ld/search?q=cardiac&mode=lexical"
+                    | "/ld/search?q=cardiac&mode=lexical"
             ) {
                 assert_eq!(
                     privileged.header(export::WARNING_HEADER),
@@ -5048,8 +5013,8 @@ endpoints = ["gsp-r"]
 
         for (hidden, missing) in [
             (
-                "/$/ld/resources/secret/doc".to_string(),
-                "/$/ld/resources/missing/doc".to_string(),
+                "/ld/resources/secret/doc".to_string(),
+                "/ld/resources/missing/doc".to_string(),
             ),
             (
                 "/ols4/api/ontologies/secret".to_string(),
@@ -5057,11 +5022,11 @@ endpoints = ["gsp-r"]
             ),
             (
                 format!(
-                    "/$/ld/resources/anatomy/doc?iri={}",
+                    "/ld/resources/anatomy/doc?iri={}",
                     enc(&format!("{ROOT}Masked"))
                 ),
                 format!(
-                    "/$/ld/resources/anatomy/doc?iri={}",
+                    "/ld/resources/anatomy/doc?iri={}",
                     enc(&format!("{ROOT}Nonexistent"))
                 ),
             ),
@@ -5088,7 +5053,7 @@ endpoints = ["gsp-r"]
             let doc = get(&app, "/$/ontology/vocabulary/doc", auth).await;
             assert_eq!(doc.status, StatusCode::NOT_FOUND, "{}", doc.text());
         }
-        let response = get(&app, "/$/ld/search?q=cardiac&mode=lexical", Some(&reader)).await;
+        let response = get(&app, "/ld/search?q=cardiac&mode=lexical", Some(&reader)).await;
         assert_eq!(
             response.json()["facets"],
             json!({"all-data": 2, "anatomy": 2})
@@ -5108,7 +5073,7 @@ endpoints = ["gsp-r"]
         assert_eq!(term.json()["description"], json!(["Contractile tissue"]));
         let search = get(
             &app,
-            "/$/ld/search?q=private+cardiac&mode=lexical&ontology=secret",
+            "/ld/search?q=private+cardiac&mode=lexical&ontology=secret",
             Some(&reader),
         )
         .await;
@@ -5128,8 +5093,8 @@ endpoints = ["gsp-r"]
             let private = enc(&enc(&format!("{ROOT}Private")));
             let child = enc(&enc(CHILD));
             for uri in [
-                "/$/ld/search?q=private&mode=lexical&ontology=all-data",
-                "/$/ld/search?q=private&mode=lexical&offset=10",
+                "/ld/search?q=private&mode=lexical&ontology=all-data",
+                "/ld/search?q=private&mode=lexical&offset=10",
                 "/ols4/api/search?q=private",
                 "/ols4/api/select?q=private",
                 "/ols4/api/suggest?q=private",
@@ -5162,7 +5127,7 @@ endpoints = ["gsp-r"]
                 }
             }
             for uri in [
-                "/$/ld/search?q=contractile&mode=lexical&ontology=all-data",
+                "/ld/search?q=contractile&mode=lexical&ontology=all-data",
                 "/ols4/api/search?q=contractile&ontology=all-data",
                 "/ols4/api/suggest?q=missing",
                 "/ols4/api/ontologies/all-data/terms?short_form=A_002",
@@ -5211,7 +5176,7 @@ endpoints = ["gsp-r"]
         for uri in [
             "/$/ontology/vocabulary/doc?download=true",
             "/ols4/api/ontologies",
-            "/$/ld/search?q=cardiac",
+            "/ld/search?q=cardiac",
         ] {
             let result = get(&app, uri, None).await;
             assert_eq!(

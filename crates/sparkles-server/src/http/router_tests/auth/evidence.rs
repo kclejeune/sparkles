@@ -415,7 +415,7 @@ async fn enable_assistant_rows(app: &Router, ds: &str) {
     let r = patch_json_user(
         app,
         "alice",
-        &format!("/$/settings/{ds}/assistant"),
+        &format!("/api/v1/datasets/{ds}/settings/assistant"),
         &serde_json::json!({ "enabled": true, "send": "rows" }).to_string(),
     )
     .await;
@@ -814,13 +814,13 @@ graphs = ["http://ex.org/src/*"]
     };
     for ds in ["wiki", "team-a"] {
         let r = patch(
-            format!("/$/settings/{ds}/assistant"),
+            format!("/api/v1/datasets/{ds}/settings/assistant"),
             serde_json::json!({ "enabled": true, "ingest": true, "send": "documents" }),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let r = patch(
-            format!("/$/settings/{ds}/evidence"),
+            format!("/api/v1/datasets/{ds}/settings/evidence"),
             serde_json::json!({"format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": ["urn:ev:sources"], "proposals": ["urn:ev:claims"]}),
         )
@@ -900,22 +900,27 @@ async fn evidence_settings_require_admin_and_drift_does_not_disclose() {
     let evw = b("evw");
     let alice = b("alice");
 
-    // Non-admin writer cannot read GET /$/settings/ev/evidence (C25 decision 7).
-    let r = get_as(&s.app, "/$/settings/ev/evidence", Some(&evw)).await;
+    // Non-admin writer cannot read GET /api/v1/datasets/ev/settings/evidence (C25 decision 7).
+    let r = get_as(&s.app, "/api/v1/datasets/ev/settings/evidence", Some(&evw)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 
-    // Non-admin GET /$/settings/ev omits the evidence kind.
-    let r = get_as(&s.app, "/$/settings/ev", Some(&evw)).await;
+    // Non-admin GET /api/v1/datasets/ev/settings omits the evidence kind.
+    let r = get_as(&s.app, "/api/v1/datasets/ev/settings", Some(&evw)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.json()["kinds"].get("evidence").is_none(), "{}", r.text());
 
-    // Admin alice reads GET /$/settings/ev/evidence and sees drift: true.
-    let r = get_as(&s.app, "/$/settings/ev/evidence", Some(&alice)).await;
+    // Admin alice reads GET /api/v1/datasets/ev/settings/evidence and sees drift: true.
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/ev/settings/evidence",
+        Some(&alice),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["recorded"]["drift"], true);
 
-    // Admin GET /$/settings/ev includes evidence.
-    let r = get_as(&s.app, "/$/settings/ev", Some(&alice)).await;
+    // Admin GET /api/v1/datasets/ev/settings includes evidence.
+    let r = get_as(&s.app, "/api/v1/datasets/ev/settings", Some(&alice)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.json()["kinds"].get("evidence").is_some(), "{}", r.text());
 
@@ -945,8 +950,8 @@ async fn evidence_settings_reads_use_admin_middleware() {
     let admin = b("alice");
     let reader = bearer(&tok('R'));
     for path in [
-        "/$/settings/public/evidence",
-        "/$/settings/public/%65vidence",
+        "/api/v1/datasets/public/settings/evidence",
+        "/api/v1/datasets/public/settings/%65vidence",
     ] {
         for method in ["GET", "HEAD"] {
             let r = call(&s.app, method, path, &[], "").await;
@@ -981,7 +986,7 @@ async fn identity_map_rebuild_requires_admin() {
     let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/settings/ev/evidence",
+        "/api/v1/datasets/ev/settings/evidence",
         &identity_policy_settings_json(),
     )
     .await;
@@ -1046,7 +1051,7 @@ async fn identity_map_rebuild_enforces_restricted_branch_and_read_only_admin() {
     let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/settings/ev/evidence",
+        "/api/v1/datasets/ev/settings/evidence",
         &identity_policy_settings_json(),
     )
     .await;
@@ -1230,7 +1235,7 @@ level = "admin"
     let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/settings/ev/evidence",
+        "/api/v1/datasets/ev/settings/evidence",
         &serde_json::json!({
             "format": 1,
             "profile": 1,
@@ -3256,7 +3261,7 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/settings/ev/evidence",
+        "/api/v1/datasets/ev/settings/evidence",
         &settings.to_string(),
     )
     .await;
@@ -3318,7 +3323,7 @@ async fn projection_reconciliation_requires_admin_and_respects_drift() {
     assert_eq!(r.json()["code"], "evidence-settings-drift");
 
     // Reconcile the declared settings, then admin projection reconciliation succeeds.
-    let r = delete_as(&s.app, "/$/settings/ev/evidence", &b("alice")).await;
+    let r = delete_as(&s.app, "/api/v1/datasets/ev/settings/evidence", &b("alice")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 
     let r = post_json_user(
@@ -3342,7 +3347,7 @@ async fn projection_reconciliation_branch_admin_and_authority_changed() {
     let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/settings/ev/evidence",
+        "/api/v1/datasets/ev/settings/evidence",
         &settings.to_string(),
     )
     .await;

@@ -319,28 +319,28 @@ pub(super) fn resources(p: &mut Paths) {
     };
 
     routes! { p, tag = "Catalog" => {
-        GET "/$/ld" => "resolveLinkedData", "Resolve a hosted IRI with content negotiation"
-            .doc("Resolves an IRI under a hosted vocabulary namespace or configured version IRI. Slash IRIs answer `303 See Other` with `Vary: Accept` to `/$/ld/doc`; hash IRIs answer `200 OK` directly. Shows only data the caller is permitted to read.")
+        GET "/ld" => "resolveLinkedData", "Resolve a hosted IRI with content negotiation"
+            .doc("Resolves an IRI under a hosted vocabulary namespace or configured version IRI. Slash IRIs answer `303 See Other` with `Vary: Accept` to `/ld/doc`; hash IRIs answer `200 OK` directly. Shows only data the caller is permitted to read.")
             .q_req_str("iri", "The absolute IRI to resolve.")
             .resp_h("303", "Redirect from a slash IRI to its negotiated document representation.", None, ld_redirect_headers.clone())
             .pipe(ld_common);
 
-        GET "/$/ld/doc" => "getLinkedDataDocument", "Get the document representation of a hosted IRI"
+        GET "/ld/doc" => "getLinkedDataDocument", "Get the document representation of a hosted IRI"
             .doc("Returns the negotiated HTML or bounded `DESCRIBE` RDF representation of a hosted IRI directly with `200 OK` and `Vary: Accept`. Shows only data the caller is permitted to read.")
             .q_req_str("iri", "The absolute IRI to describe.")
             .pipe(ld_common);
 
-        GET "/$/ld/ns/{prefix}" => "resolveHostedNamespace", "Resolve a hosted namespace root by prefix"
+        GET "/ld/ns/{prefix}" => "resolveHostedNamespace", "Resolve a hosted namespace root by prefix"
             .doc("Resolves the namespace IRI owned by `prefix`. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.")
             .resp_h("303", "Redirect from a slash namespace IRI to its negotiated document representation.", None, ld_redirect_headers.clone())
             .pipe(ld_common);
 
-        GET "/$/ld/ns/{prefix}/" => "resolveHostedNamespaceSlash", "Resolve a hosted namespace root by prefix with a trailing slash"
+        GET "/ld/ns/{prefix}/" => "resolveHostedNamespaceSlash", "Resolve a hosted namespace root by prefix with a trailing slash"
             .doc("Resolves the namespace IRI owned by `prefix`, matching PURL partial redirects with an empty suffix. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.")
             .resp_h("303", "Redirect from a slash namespace IRI to its negotiated document representation.", None, ld_redirect_headers.clone())
             .pipe(ld_common);
 
-        GET "/$/ld/ns/{prefix}/{*local}" => "resolveHostedTerm", "Resolve a term under a hosted namespace prefix"
+        GET "/ld/ns/{prefix}/{*local}" => "resolveHostedTerm", "Resolve a term under a hosted namespace prefix"
             .doc("Resolves `<namespace_iri><local>` for the hosted namespace owned by `prefix`. Slash IRIs answer `303 See Other` with `Vary: Accept`; hash IRIs answer `200 OK` directly.")
             .resp_h("303", "Redirect from a slash IRI to its negotiated document representation.", None, ld_redirect_headers)
             .pipe(ld_common);
@@ -372,7 +372,7 @@ fn publication(p: &mut Paths) {
             "Get dataset ontology documentation",
         ),
         (
-            "/$/ld/resources/{id}/doc",
+            "/ld/resources/{id}/doc",
             "getCatalogDocumentation",
             "Get catalog resource documentation",
         ),
@@ -399,7 +399,7 @@ fn publication(p: &mut Paths) {
         *"facets": map_of(int()),
     };
     p.add(
-        begin("/$/ld/search", "searchCatalogTerms", "Search published terms")
+        begin("/ld/search", "searchCatalogTerms", "Search published terms")
             .doc("Searches the caller's readable catalog terms. Facets count every match in each ontology before paging.")
             .q_req_str("q", "The search text, at most 1000 bytes.")
             .q_enum("mode", &["hybrid", "lexical", "vector", "prefix"], "Ranking or autocomplete mode. The default is hybrid.")

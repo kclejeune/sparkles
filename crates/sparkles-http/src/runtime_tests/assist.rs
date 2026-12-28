@@ -52,7 +52,11 @@ async fn memory_settings_round_trip() {
         "consolidatedGraph": "https://example.org/memory/consolidated",
         "agents": {"agent-7": {"conversationFacts": "immediate"}}
     });
-    let (s, v) = send(&app, json_req("PUT", "/$/settings/org/memory", set.clone())).await;
+    let (s, v) = send(
+        &app,
+        json_req("PUT", "/api/v1/datasets/org/settings/memory", set.clone()),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["effective"], set);
     let (legacy_s, _) = send(&app, json_req("PUT", "/$/memory/org", set.clone())).await;
@@ -75,7 +79,11 @@ async fn memory_settings_round_trip() {
         json!({"redaction": {"allow": ["[invalid"]}}),
         json!({"redaction": {"serverIngest": "ignore"}}),
     ] {
-        let (s, _) = send(&app, json_req("PUT", "/$/settings/org/memory", bad.clone())).await;
+        let (s, _) = send(
+            &app,
+            json_req("PUT", "/api/v1/datasets/org/settings/memory", bad.clone()),
+        )
+        .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
     }
     // Without `redaction`, memory.json stays at format 1 for older releases.
@@ -96,7 +104,11 @@ async fn memory_settings_round_trip() {
             "serverIngest": "refuse"
         }
     });
-    let (s, v) = send(&app, json_req("PUT", "/$/settings/org/memory", with_red)).await;
+    let (s, v) = send(
+        &app,
+        json_req("PUT", "/api/v1/datasets/org/settings/memory", with_red),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["effective"]["redaction"]["serverIngest"], "refuse", "{v}");
     let disk: Value =
@@ -109,7 +121,11 @@ async fn memory_settings_round_trip() {
     });
     let (s, v) = send(
         &app,
-        json_req("PUT", "/$/settings/org/memory", with_review_updates),
+        json_req(
+            "PUT",
+            "/api/v1/datasets/org/settings/memory",
+            with_review_updates,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -129,7 +145,7 @@ async fn memory_settings_round_trip() {
             &app,
             json_req(
                 "PUT",
-                "/$/settings/org/memory",
+                "/api/v1/datasets/org/settings/memory",
                 json!({
                     "redaction": { "entropy": entropy }
                 }),

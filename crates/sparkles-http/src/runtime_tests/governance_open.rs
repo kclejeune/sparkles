@@ -68,7 +68,7 @@ async fn an_open_server_governs_no_branch() {
     let (code, j) = call(&app, "GET", "/$/vocabularies/ds", J::Null).await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["vocabularies"], json!([]));
-    let (code, j) = call(&app, "GET", "/$/change-requests/ds", J::Null).await;
+    let (code, j) = call(&app, "GET", "/api/v1/datasets/ds/change-requests", J::Null).await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(j["changeRequests"], json!([]));
     // plain merges into the protected branch work as before

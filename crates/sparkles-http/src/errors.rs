@@ -81,7 +81,7 @@ pub(crate) async fn restoring_guard(
     // request cannot retain its handle. The catalog checks reservations and live handles
     // atomically.
     if route == Some("/$/datasets/{ds}/rename")
-        || route == Some("/$/replication/{ds}/reseed")
+        || route == Some("/api/v1/datasets/{ds}/replication/reseed")
         || (route == Some("/$/datasets/{ds}") && req.method() == axum::http::Method::DELETE)
     {
         // A dataset that is opening cannot be renamed or deleted, and one that failed to

@@ -566,7 +566,14 @@ async fn rejected_saves_and_request_checks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_forms_settings_kind_chooses_shapes_and_saves() {
     let (_d, st, app) = server().await;
-    let r = send(&app, "GET", "/$/settings/people/forms", "", "").await;
+    let r = send(
+        &app,
+        "GET",
+        "/api/v1/datasets/people/settings/forms",
+        "",
+        "",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.json()["effective"]["saveTo"], "auto");
     // shapes from a graph of the dataset
@@ -597,7 +604,7 @@ async fn the_forms_settings_kind_chooses_shapes_and_saves() {
     let r = send(
         &app,
         "PATCH",
-        "/$/settings/people/forms",
+        "/api/v1/datasets/people/settings/forms",
         "application/json",
         &s.to_string(),
     )
@@ -627,7 +634,7 @@ async fn the_forms_settings_kind_chooses_shapes_and_saves() {
     let r = send(
         &app,
         "PATCH",
-        "/$/settings/people/forms",
+        "/api/v1/datasets/people/settings/forms",
         "application/json",
         r#"{"targetGraph":"nope"}"#,
     )
@@ -1050,7 +1057,7 @@ async fn the_built_in_skos_shapes_over_http() {
     let r = send(
         &app,
         "PATCH",
-        "/$/settings/thes/forms",
+        "/api/v1/datasets/thes/settings/forms",
         "application/json",
         r#"{"shapes": "skos"}"#,
     )

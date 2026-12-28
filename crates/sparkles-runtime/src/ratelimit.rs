@@ -142,7 +142,7 @@ pub fn classify(
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
     let r = route?;
-    // the protected-resource metadata of `/$/mcp`: a small constant document, like
+    // the protected-resource metadata of `/mcp`: a small constant document, like
     // `/$/ping` (the pre-authentication limit still applies)
     if r.starts_with("/.well-known/") {
         return None;
@@ -152,12 +152,14 @@ pub fn classify(
     if r == "/$/algo/{ds}/run" && *method == Method::POST {
         return None;
     }
-    if r.starts_with("/ols4/api/") {
+    if r == "/ld" || r.starts_with("/ld/") || r.starts_with("/ols4/api/") {
         return Some(Class::Query);
     }
+    if r.starts_with("/api/v1/") {
+        return (!read && *method != Method::OPTIONS).then_some(Class::Admin);
+    }
     if let Some(admin) = r.strip_prefix("/$/") {
-        // MCP charges each message by its tool and dataset (`mcp::http`)
-        if admin == "ping" || admin == "metrics" || admin.starts_with("ready") || admin == "mcp" {
+        if admin == "ping" || admin == "metrics" || admin.starts_with("ready") {
             return None;
         }
         // reads that run queries over a dataset, and formatting and linting (cheap,
@@ -188,9 +190,6 @@ pub fn classify(
             // a vocabulary header reads graphs of the datasets that hold it
             || admin == "resources/{id}/header"
             || admin == "sources/{ds}/manifests/{commit}"
-            // linked-data publishing runs bounded DESCRIBE queries over readable graphs
-            || admin == "ld"
-            || admin.starts_with("ld/")
             // a listing of the kept classification's axioms charges its rows to the
             // query memory pool
             || (admin == "ontology/{ds}/axioms"

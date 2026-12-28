@@ -1,6 +1,6 @@
 //! Model Context Protocol server: tools that let LLM agents discover datasets, learn
 //! their schema and query them with bounded, compact results. `sparkles mcp` serves it
-//! over stdio, and `sparkles serve --mcp` over Streamable HTTP at `/$/mcp`.
+//! over stdio, and `sparkles serve --mcp` over Streamable HTTP at `/mcp`.
 //!
 //! The tool logic here is transport-neutral ([`McpServer::call`]); `adapter.rs` and
 //! `http.rs` are the only files that know the MCP SDK. Every call runs as a
@@ -116,7 +116,7 @@ pub struct McpArgs {
     /// RDF files loaded into one in-memory dataset
     #[arg(long, value_name = "FILE", num_args = 1..)]
     pub data: Vec<PathBuf>,
-    /// Bridge stdio to the MCP endpoint (/$/mcp) of a running `sparkles serve --mcp` at
+    /// Bridge stdio to the MCP endpoint (/mcp) of a running `sparkles serve --mcp` at
     /// this URL instead of opening databases. The server's tools, limits and permissions
     /// apply, and the bridge signs in with --token, SPARKLES_TOKEN or the saved
     /// `sparkles auth login` of that server

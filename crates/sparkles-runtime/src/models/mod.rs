@@ -17,8 +17,8 @@
 //! Keys are read from their secrets for each request. They never appear in a response,
 //! a log line or an error message. The configuration is the `models` settings kind of
 //! spec C19 §11: the operator's `--model-config` with the changes that server
-//! administrators make through `/$/server/settings/models`, and a secret's runtime value
-//! stored through `/$/server/secrets/{name}` overrides its `--model-secret` source
+//! administrators make through `/api/v1/server/settings/models`, and a secret's runtime value
+//! stored through `/api/v1/server/secrets/{name}` overrides its `--model-secret` source
 //! (`crate::settings::server`).
 
 pub mod admission;

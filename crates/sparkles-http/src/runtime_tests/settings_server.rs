@@ -122,7 +122,7 @@ async fn send(
     (s, serde_json::from_slice(&b).unwrap_or(Value::Null), etag)
 }
 
-const MODELS_URI: &str = "/$/server/settings/models";
+const MODELS_URI: &str = "/api/v1/server/settings/models";
 
 #[test]
 fn locks_of_server_settings_are_checked() {
@@ -315,11 +315,11 @@ async fn models_layers_and_routes() {
     assert!(!file.exists());
     assert!(f.st.models().unwrap().provider("claude").is_some());
     // unknown kinds
-    let (s, v, _) = send(&f.app, "GET", "/$/server/settings/assistant", None).await;
+    let (s, v, _) = send(&f.app, "GET", "/api/v1/server/settings/assistant", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_eq!(v["code"], "unknown-kind");
     // the status lists the server-wide kinds
-    let (_, v, _) = send(&f.app, "GET", "/$/settings", None).await;
+    let (_, v, _) = send(&f.app, "GET", "/api/v1/server/settings", None).await;
     assert_eq!(
         v["serverKinds"],
         json!(["models", "notifications", "connections"])
@@ -665,7 +665,7 @@ async fn a_removed_provider_shows_in_the_dataset_status() {
     let (s, v, _) = send(
         &f.app,
         "PATCH",
-        "/$/settings/org/assistant",
+        "/api/v1/datasets/org/settings/assistant",
         Some(json!({"enabled": true, "roles": {"draft": [{"provider": "claude", "model": "c"}]}})),
     )
     .await;
@@ -678,7 +678,13 @@ async fn a_removed_provider_shows_in_the_dataset_status() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (s, v, _) = send(&f.app, "GET", "/$/settings/org/assistant", None).await;
+    let (s, v, _) = send(
+        &f.app,
+        "GET",
+        "/api/v1/datasets/org/settings/assistant",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"]["valid"], false, "{v}");
     assert!(
@@ -748,14 +754,14 @@ async fn a14_runtime_secrets() {
     let (s, v, _) = send(
         &app,
         "PUT",
-        "/$/server/secrets/gw",
+        "/api/v1/server/secrets/gw",
         Some(json!({"value": "runtime-key-456"})),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
     test().await;
     assert_eq!(bearer(&m).as_deref(), Some("Bearer runtime-key-456"));
-    let (s, v, _) = send(&app, "GET", "/$/server/secrets", None).await;
+    let (s, v, _) = send(&app, "GET", "/api/v1/server/secrets", None).await;
     assert_eq!(s, StatusCode::OK);
     let text = v.to_string();
     assert!(
@@ -822,7 +828,7 @@ async fn a14_runtime_secrets() {
     .await;
     assert_eq!(bearer(&m).as_deref(), Some("Bearer runtime-key-456"));
     // DELETE brings back the declared file
-    let (s, _, _) = send(&app, "DELETE", "/$/server/secrets/gw", None).await;
+    let (s, _, _) = send(&app, "DELETE", "/api/v1/server/secrets/gw", None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     send(
         &app,
@@ -832,13 +838,13 @@ async fn a14_runtime_secrets() {
     )
     .await;
     assert_eq!(bearer(&m).as_deref(), Some("Bearer declared-key-123"));
-    let (s, _, _) = send(&app, "DELETE", "/$/server/secrets/gw", None).await;
+    let (s, _, _) = send(&app, "DELETE", "/api/v1/server/secrets/gw", None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     // names and bodies
     let (s, v, _) = send(
         &app,
         "PUT",
-        "/$/server/secrets/..%2Fx",
+        "/api/v1/server/secrets/..%2Fx",
         Some(json!({"value": "k"})),
     )
     .await;
@@ -847,7 +853,7 @@ async fn a14_runtime_secrets() {
     let (s, v, _) = send(
         &app,
         "PUT",
-        "/$/server/secrets/gw",
+        "/api/v1/server/secrets/gw",
         Some(json!({"valu": "sk-oops-789"})),
     )
     .await;
@@ -861,7 +867,7 @@ async fn a14_runtime_secrets() {
     let (s, v, _) = send(
         &app,
         "PUT",
-        "/$/server/secrets/gw",
+        "/api/v1/server/secrets/gw",
         Some(json!({"value": "runtime-key-456"})),
     )
     .await;
@@ -879,7 +885,7 @@ async fn a14_runtime_secrets() {
     )
     .await;
     assert_eq!(bearer(&m).as_deref(), Some("Bearer declared-key-123"));
-    let (_, v, _) = send(&app, "GET", "/$/server/secrets", None).await;
+    let (_, v, _) = send(&app, "GET", "/api/v1/server/secrets", None).await;
     let gw = v["secrets"]
         .as_array()
         .unwrap()
@@ -962,7 +968,7 @@ async fn restarts_keep_the_runtime_layer() {
     );
     let (_, v, _) = send(&app, "GET", MODELS_URI, None).await;
     assert_eq!(v["status"]["valid"], false, "{v}");
-    let (_, v, _) = send(&app, "GET", "/$/settings", None).await;
+    let (_, v, _) = send(&app, "GET", "/api/v1/server/settings", None).await;
     assert!(
         v["models"]["error"].as_str().unwrap().contains("claude"),
         "{v}"
@@ -981,7 +987,7 @@ async fn restarts_keep_the_runtime_layer() {
             .len(),
         1
     );
-    let (_, v, _) = send(&app, "GET", "/$/settings", None).await;
+    let (_, v, _) = send(&app, "GET", "/api/v1/server/settings", None).await;
     assert!(v["models"]["error"].is_null(), "{v}");
 }
 
@@ -1032,21 +1038,34 @@ async fn a_read_only_server_refuses_settings_writes() {
     let app = crate::router(st.clone());
     let body = Some(json!({}));
     for (method, uri, body) in [
-        ("PATCH", "/$/settings/org/assistant", body.clone()),
-        ("PUT", "/$/settings/org/memory", body.clone()),
-        ("DELETE", "/$/settings/org/ingest", None),
+        (
+            "PATCH",
+            "/api/v1/datasets/org/settings/assistant",
+            body.clone(),
+        ),
+        ("PUT", "/api/v1/datasets/org/settings/memory", body.clone()),
+        ("DELETE", "/api/v1/datasets/org/settings/ingest", None),
         ("PATCH", MODELS_URI, body.clone()),
         ("PUT", MODELS_URI, body.clone()),
         ("DELETE", MODELS_URI, None),
-        ("PUT", "/$/server/secrets/gw", Some(json!({"value": "k"}))),
-        ("DELETE", "/$/server/secrets/gw", None),
-        ("POST", "/$/server/secrets/rotate", None),
+        (
+            "PUT",
+            "/api/v1/server/secrets/gw",
+            Some(json!({"value": "k"})),
+        ),
+        ("DELETE", "/api/v1/server/secrets/gw", None),
+        ("POST", "/api/v1/server/secrets/rotate", None),
     ] {
         let (s, v, _) = send(&app, method, uri, body).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}: {v}");
+        assert_eq!(s, StatusCode::CONFLICT, "{method} {uri}: {v}");
+        assert_eq!(v["code"], "server-read-only", "{method} {uri}: {v}");
         assert_eq!(v["error"], "server is read-only", "{method} {uri}: {v}");
     }
-    for uri in ["/$/settings/org/assistant", MODELS_URI, "/$/server/secrets"] {
+    for uri in [
+        "/api/v1/datasets/org/settings/assistant",
+        MODELS_URI,
+        "/api/v1/server/secrets",
+    ] {
         let (s, v, _) = send(&app, "GET", uri, None).await;
         assert_eq!(s, StatusCode::OK, "{uri}: {v}");
     }
@@ -1121,13 +1140,13 @@ async fn sealed_runtime_secrets() {
     let (s, _, _) = send(
         &app,
         "PUT",
-        "/$/server/secrets/gw",
+        "/api/v1/server/secrets/gw",
         Some(json!({"value": "runtime-key-456"})),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert_eq!(std::fs::read_to_string(&gw).unwrap(), "runtime-key-456");
-    let (_, v, _) = send(&app, "GET", "/$/server/secrets", None).await;
+    let (_, v, _) = send(&app, "GET", "/api/v1/server/secrets", None).await;
     assert_eq!(v["storage"], "plaintext", "{v}");
     assert_eq!(v["keySource"], Value::Null, "{v}");
     assert_eq!(v["keyMemory"], Value::Null, "{v}");
@@ -1143,7 +1162,7 @@ async fn sealed_runtime_secrets() {
         std::fs::metadata(&gw).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let (_, v, _) = send(&app, "GET", "/$/server/secrets", None).await;
+    let (_, v, _) = send(&app, "GET", "/api/v1/server/secrets", None).await;
     assert_eq!(v["storage"], "sealed", "{v}");
     assert_eq!(v["keySource"], "configured", "{v}");
     assert!(
@@ -1157,7 +1176,7 @@ async fn sealed_runtime_secrets() {
     send(
         &app,
         "PUT",
-        "/$/server/secrets/gw",
+        "/api/v1/server/secrets/gw",
         Some(json!({"value": "runtime-key-789"})),
     )
     .await;
@@ -1169,7 +1188,7 @@ async fn sealed_runtime_secrets() {
     let (s, v, _) = send(
         &app,
         "PUT",
-        "/$/server/secrets/gw",
+        "/api/v1/server/secrets/gw",
         Some(json!({"value": sealed.trim()})),
     )
     .await;
@@ -1249,7 +1268,7 @@ async fn generated_secrets_key() {
     let key = dir.path().join("data/secrets.key");
     let gw = dir.path().join("data/secrets/gw");
     let (st, app) = open_sealed(dir.path(), &models, None).unwrap();
-    let (_, v, _) = send(&app, "GET", "/$/server/secrets", None).await;
+    let (_, v, _) = send(&app, "GET", "/api/v1/server/secrets", None).await;
     assert_eq!(v["storage"], "sealed", "{v}");
     assert_eq!(v["keySource"], "generated", "{v}");
     assert_eq!(v["keyMemory"], Value::Null, "{v}");
@@ -1257,7 +1276,7 @@ async fn generated_secrets_key() {
     let (s, _, _) = send(
         &app,
         "PUT",
-        "/$/server/secrets/gw",
+        "/api/v1/server/secrets/gw",
         Some(json!({"value": "runtime-key-456"})),
     )
     .await;
@@ -1268,7 +1287,7 @@ async fn generated_secrets_key() {
     let sealed = std::fs::read_to_string(&gw).unwrap();
     assert!(sealed.starts_with("sparkles-sealed-secret/1 "), "{sealed}");
     assert!(!sealed.contains("runtime-key-456"));
-    let (_, v, _) = send(&app, "GET", "/$/server/secrets", None).await;
+    let (_, v, _) = send(&app, "GET", "/api/v1/server/secrets", None).await;
     assert!(
         ["locked", "heap"].contains(&v["keyMemory"].as_str().unwrap()),
         "{v}"
@@ -1279,7 +1298,7 @@ async fn generated_secrets_key() {
     send(
         &app,
         "PUT",
-        "/$/server/secrets/other",
+        "/api/v1/server/secrets/other",
         Some(json!({"value": "other-key"})),
     )
     .await;
@@ -1349,7 +1368,7 @@ async fn unseal_and_rekey() {
     send(
         &app,
         "PUT",
-        "/$/server/secrets/gw",
+        "/api/v1/server/secrets/gw",
         Some(json!({"value": "runtime-key-456"})),
     )
     .await;
@@ -1433,7 +1452,7 @@ async fn rekey_resumes_after_a_failed_write() {
         let (s, _, _) = send(
             &app,
             "PUT",
-            &format!("/$/server/secrets/{name}"),
+            &format!("/api/v1/server/secrets/{name}"),
             Some(json!({"value": value})),
         )
         .await;
@@ -1486,5 +1505,61 @@ async fn rekey_resumes_after_a_failed_write() {
         .join()
         .unwrap();
         assert_eq!(got, value);
+    }
+}
+
+#[tokio::test]
+async fn replication_incident_actions_and_settings_have_distinct_locks() {
+    for read_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(
+            dir.path(),
+            Default::default(),
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        state.read_only = read_only;
+        state.config_registry.lock_config = true;
+        state.attach("org", DbType::Mem, None).unwrap();
+        let app = crate::router(Arc::new(state));
+        for action in ["promote", "demote", "pause", "resume", "reseed"] {
+            // A missing dataset cannot change roles, but admission must reach the handler.
+            let uri = format!("/api/v1/datasets/missing/replication/{action}");
+            let (status, body, _) = send(&app, "POST", &uri, None).await;
+            if read_only {
+                assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+                assert_eq!(body["code"], "server-read-only", "{uri}: {body}");
+            } else {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+                assert!(
+                    body["error"].as_str().unwrap().contains("/missing"),
+                    "{uri}: {body}"
+                );
+            }
+        }
+        for (method, uri, domain) in [
+            (
+                "POST",
+                "/api/v1/datasets/org/replication/follow",
+                "replication",
+            ),
+            (
+                "PATCH",
+                "/api/v1/datasets/org/settings/assistant",
+                "settings",
+            ),
+            ("PUT", "/api/v1/server/settings/%6dodels", "models"),
+            ("PUT", "/api/v1/server/settings/connections", "connections"),
+            ("DELETE", "/api/v1/server/secrets/example", "secrets"),
+        ] {
+            let (status, body, _) = send(&app, method, uri, None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+            if read_only {
+                assert_eq!(body["code"], "server-read-only");
+            } else {
+                assert_eq!(body["code"], "locked-by-config");
+                assert_eq!(body["scope"], domain);
+            }
+        }
     }
 }

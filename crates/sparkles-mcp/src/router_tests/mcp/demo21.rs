@@ -255,7 +255,7 @@ async fn configure_evidence_from_manifest(s: &AuthServer) {
     let denied = http_json(
         s,
         "PUT",
-        &format!("/$/settings/{DS}/evidence"),
+        &format!("/api/v1/datasets/{DS}/settings/evidence"),
         "agent-ingester",
         Some(settings),
     )
@@ -265,7 +265,7 @@ async fn configure_evidence_from_manifest(s: &AuthServer) {
     let ok = http_json(
         s,
         "PUT",
-        &format!("/$/settings/{DS}/evidence"),
+        &format!("/api/v1/datasets/{DS}/settings/evidence"),
         "reviewer-claire",
         Some(settings),
     )
@@ -1135,7 +1135,7 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
     let mem_put = http_json(
         &s,
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         "reviewer-claire",
         Some(&json!({
             "agents": {
@@ -1853,7 +1853,7 @@ async fn demo21_r1_p1_1_self_approval_refused_across_mcp_and_http() {
     let mem_put = http_json(
         &s,
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         "reviewer-claire",
         Some(&json!({
             "agents": {
@@ -3061,7 +3061,7 @@ roles = ["writers"]
     let put = http_json(
         &s,
         "PUT",
-        "/$/settings/qds/memory",
+        "/api/v1/datasets/qds/settings/memory",
         "admin",
         Some(&json!({
             "agents": {
@@ -3474,7 +3474,7 @@ branches = ["main", "proposals.worker-race.*"]
     let put = http_json(
         &s,
         "PUT",
-        "/$/settings/qrace/memory",
+        "/api/v1/datasets/qrace/settings/memory",
         "admin",
         Some(&json!({
             "agents": { "worker-race": { "sparqlUpdates": "review" } }
@@ -3609,7 +3609,7 @@ datasets = {{ "qiso" = "write" }}
     let put = http_json(
         &s,
         "PUT",
-        "/$/settings/qiso/memory",
+        "/api/v1/datasets/qiso/settings/memory",
         "qadmin",
         Some(&json!({
             "agents": {
@@ -4074,7 +4074,7 @@ async fn demo21_r3_p2_3_subscription_route_cancellation_recovers_slot() {
     });
     let mut req = Request::builder()
         .method("POST")
-        .uri("/$/mcp")
+        .uri("/mcp")
         .extension(ConnectInfo(Peer::Tcp("127.0.0.2:1".parse().unwrap())));
     for (k, v) in [
         ACCEPT,
@@ -5379,7 +5379,7 @@ roles = ["{long_role}"]
     // Configure memory settings with `conversationFacts: "review"` for the 39-byte role.
     let patch_mem = send(
         &app,
-        axum::http::Request::patch("/$/settings/r5inbox/memory")
+        axum::http::Request::patch("/api/v1/datasets/r5inbox/settings/memory")
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .header("authorization", &reviewer_hdr)
             .body(axum::body::Body::from(
@@ -6146,7 +6146,7 @@ async fn demo21_e4_template_review_and_visibility() {
     let settings = http_json(
         &s,
         "PUT",
-        &format!("/$/settings/{DS}/memory"),
+        &format!("/api/v1/datasets/{DS}/settings/memory"),
         admin,
         Some(&json!({
             "agents":{"agent-ingester":{"conversationFacts":"review"}}
@@ -6270,7 +6270,7 @@ async fn demo21_e4_template_review_and_visibility() {
             let reset = http_json(
                 &s,
                 "PUT",
-                &format!("/$/settings/{DS}/memory"),
+                &format!("/api/v1/datasets/{DS}/settings/memory"),
                 admin,
                 Some(&json!({"agents":{}})),
             )

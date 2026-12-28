@@ -533,7 +533,7 @@ fn init(
     }
     if changed {
         conn.put_json(
-            &format!("/$/settings/{}/memory", enc(&conn.dataset)),
+            &format!("/api/v1/datasets/{}/settings/memory", enc(&conn.dataset)),
             &settings,
         )?;
     }
@@ -582,7 +582,7 @@ fn ingest_fields() -> [(&'static str, Value); 3] {
 }
 
 /// The PATCH body to turn on server-side ingestion for an assistant settings document
-/// (`GET /$/settings/{ds}/assistant`), setting only the fields of [`ingest_fields`] whose
+/// (`GET /api/v1/datasets/{ds}/settings/assistant`), setting only the fields of [`ingest_fields`] whose
 /// source is `default` (spec C19 §8.1).
 pub fn plan_enable_ingest(cur: &Value) -> Value {
     let mut patch = json!({});
@@ -599,7 +599,7 @@ pub fn plan_enable_ingest(cur: &Value) -> Value {
 /// lists what changed, what stayed with its source, and the providers of the effective
 /// `extract` role. A failure is reported in the answer and does not fail `init`.
 fn enable_ingest(conn: &Conn) -> Value {
-    let path = format!("/$/settings/{}/assistant", enc(&conn.dataset));
+    let path = format!("/api/v1/datasets/{}/settings/assistant", enc(&conn.dataset));
     let failed = |e: CmdError| json!({ "status": "failed", "error": e.message, "code": e.code });
     // a write between the read and the PATCH is a 412: read again
     let mut tries = 0;

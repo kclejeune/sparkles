@@ -586,7 +586,7 @@ async fn r2rml_mappings_read_the_servers_connections() {
         &s.app,
         req(
             "PATCH",
-            "/$/server/settings/connections",
+            "/api/v1/server/settings/connections",
             Some("application/json"),
             bad.to_string(),
         ),
@@ -598,7 +598,7 @@ async fn r2rml_mappings_read_the_servers_connections() {
         &s.app,
         req(
             "PATCH",
-            "/$/server/settings/connections",
+            "/api/v1/server/settings/connections",
             Some("application/json"),
             ok.to_string(),
         ),

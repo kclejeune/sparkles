@@ -192,7 +192,7 @@ async fn evidence_settings_are_configured_and_detached_over_http() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &settings.to_string(),
     )
@@ -231,7 +231,7 @@ async fn evidence_settings_are_configured_and_detached_over_http() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &fewer.to_string(),
     )
@@ -251,7 +251,7 @@ async fn evidence_settings_are_configured_and_detached_over_http() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &fewer.to_string(),
     )
@@ -270,13 +270,13 @@ async fn evidence_settings_are_configured_and_detached_over_http() {
     // invalid requests
     for (uri, body, expected, code) in [
         (
-            "/$/settings/d/evidence",
+            "/api/v1/datasets/d/settings/evidence",
             r#"{"format":1,"profile":2,"enabled":false}"#,
             StatusCode::CONFLICT,
             Some("unsupported-profile"),
         ),
         (
-            "/$/settings/d/evidence",
+            "/api/v1/datasets/d/settings/evidence",
             r#"{"format":1,"profile":1,"enabled":true,"sourceRecords":["urn:a"],"proposals":["urn:p"],"future":1}"#,
             StatusCode::BAD_REQUEST,
             None,
@@ -511,7 +511,7 @@ async fn evidence_references_are_resolved_over_http() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         r#"{"format":1,"profile":1,"enabled":true,"sourceRecords":["urn:ev:sources"],"proposals":["urn:ev:claims"]}"#,
     )
@@ -709,7 +709,7 @@ async fn claims_are_proposed_over_http() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         r#"{"format":1,"profile":1,"enabled":true,"sourceRecords":["urn:ev:sources"],"proposals":["urn:ev:claims"]}"#,
     )
@@ -897,7 +897,7 @@ async fn claims_are_reviewed_and_withdrawn_over_http() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &json!({"format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": ["urn:ev:sources"], "proposals": ["urn:ev:claims"],
@@ -1062,7 +1062,7 @@ async fn identities_are_proposed_reviewed_and_resolved_over_http() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &json!({"format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": ["urn:ev:sources"], "proposals": ["urn:ev:claims"],
@@ -1240,7 +1240,7 @@ async fn cross_dataset_claims_proposal_holds_referenced_dataset_over_http() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/ev/evidence",
+        "/api/v1/datasets/ev/settings/evidence",
         Some("application/json"),
         &json!({
             "format": 1,
@@ -1546,7 +1546,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         let (status, j) = call(
             &app,
             "PUT",
-            "/$/settings/d/evidence",
+            "/api/v1/datasets/d/settings/evidence",
             Some("application/json"),
             &settings_json(&["urn:ev:identity", "urn:ev:identity2", "urn:ev:claims"]).to_string(),
         )
@@ -1609,7 +1609,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         let (s, j) = call(
             &app,
             "PUT",
-            "/$/settings/d/evidence",
+            "/api/v1/datasets/d/settings/evidence",
             Some("application/json"),
             &settings_json(&["urn:ev:identity", "urn:ev:claims"]).to_string(),
         )
@@ -1719,7 +1719,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         let (s, j) = call(
             &app,
             "PUT",
-            "/$/settings/d/evidence",
+            "/api/v1/datasets/d/settings/evidence",
             Some("application/json"),
             &bumped.to_string(),
         )
@@ -1749,7 +1749,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         let (s, j) = call(
             &app,
             "PUT",
-            "/$/settings/d/evidence",
+            "/api/v1/datasets/d/settings/evidence",
             Some("application/json"),
             &settings_json(&["urn:ev:identity", "urn:ev:claims"]).to_string(),
         )
@@ -1790,7 +1790,7 @@ async fn identity_map_rebuild_over_http_restores_reviews_reads_and_persists() {
         let (s, _) = call(
             &app,
             "PUT",
-            "/$/settings/d/evidence",
+            "/api/v1/datasets/d/settings/evidence",
             Some("application/json"),
             &settings_json(&["urn:ev:identity", "urn:ev:claims"]).to_string(),
         )
@@ -1939,7 +1939,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &settings.to_string(),
     )
@@ -1988,7 +1988,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &settings.to_string(),
     )
@@ -2090,7 +2090,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &settings.to_string(),
     )
@@ -2108,7 +2108,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/$/settings/legacy/evidence",
+        "/api/v1/datasets/legacy/settings/evidence",
         Some("application/json"),
         &settings.to_string(),
     )
@@ -2233,7 +2233,7 @@ async fn evidence_reauthenticate_http_route_and_openapi_contract() {
         let (status, _) = call(
             &app,
             "PUT",
-            "/$/settings/d/evidence",
+            "/api/v1/datasets/d/settings/evidence",
             Some("application/json"),
             &settings.to_string(),
         )
@@ -2264,7 +2264,7 @@ async fn evidence_source_revision_predecessors_over_http() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         r#"{"format":1,"profile":1,"enabled":true,"sourceRecords":["urn:ev:sources"],"proposals":["urn:ev:claims"]}"#,
     )
@@ -2452,7 +2452,7 @@ async fn projection_reconciliation_over_http() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &settings.to_string(),
     )
@@ -2531,7 +2531,7 @@ async fn projection_reconciliation_over_http() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &settings.to_string(),
     )
@@ -2653,7 +2653,7 @@ async fn projection_reconciliation_over_http() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &settings.to_string(),
     )
@@ -2774,7 +2774,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )
@@ -2806,7 +2806,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )
@@ -2922,7 +2922,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
     let (status, j) = call(
         &small_app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )
@@ -2944,7 +2944,7 @@ async fn projection_reconciliation_participates_in_query_memory_pool() {
     let (status, j) = call(
         &small_app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )
@@ -3009,7 +3009,7 @@ async fn projection_reconciliation_emitted_frames_retain_pool_charge_after_body_
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )
@@ -3044,7 +3044,7 @@ async fn projection_reconciliation_emitted_frames_retain_pool_charge_after_body_
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )
@@ -3105,7 +3105,7 @@ async fn projection_reconciliation_emitted_frames_retain_pool_charge_after_body_
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )
@@ -3185,7 +3185,7 @@ async fn projection_reconciliation_delivers_committed_receipt_after_deadline_exp
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )
@@ -3210,7 +3210,7 @@ async fn projection_reconciliation_delivers_committed_receipt_after_deadline_exp
     let (status, j) = call(
         &app,
         "PUT",
-        "/$/settings/d/evidence",
+        "/api/v1/datasets/d/settings/evidence",
         Some("application/json"),
         &ev_settings.to_string(),
     )

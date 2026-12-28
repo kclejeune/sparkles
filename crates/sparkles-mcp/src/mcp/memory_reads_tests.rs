@@ -178,7 +178,7 @@ async fn agent_graph_patterns_are_literal_but_for_the_star() {
     let (s, v) = send(
         &app,
         "PUT",
-        "/$/settings/org/memory",
+        "/api/v1/datasets/org/settings/memory",
         &json!({"agentGraphs": ["http://e.org/a.b/x+y/*?q=(z)", "http://e.org/exact"]}).to_string(),
     )
     .await;
@@ -646,7 +646,7 @@ async fn the_guard_signal_of_a_blank_node_is_unchecked() {
     let (s, v) = send(
         &app,
         "PUT",
-        "/$/settings/org/memory",
+        "/api/v1/datasets/org/settings/memory",
         &json!({"agentGraphs": [format!("{BASE}*")], "consolidatedGraph": "urn:consolidated"})
             .to_string(),
     )

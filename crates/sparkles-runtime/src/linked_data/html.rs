@@ -1,7 +1,7 @@
 //! Safe, escaped HTML5 renderer for linked-data resource descriptions.
 //!
 //! All dynamic text, IRIs, language tags, datatypes and attribute values are strictly
-//! HTML-escaped. Only `http://`, `https://` and relative `/$/ld...` URLs are rendered
+//! HTML-escaped. Only `http://`, `https://` and relative `/ld...` URLs are rendered
 //! as clickable `href` links; any other IRI scheme (such as `javascript:` or `data:`)
 //! is rendered as plain escaped text. Output is bounded against `max_result_bytes` as
 //! chunks are written so oversized pages abort without allocating past the limit.
@@ -35,7 +35,7 @@ pub(super) fn percent_encode_param(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// Build a `/$/ld/doc` link for `iri` and `format`, preserving optional `version` and `at`.
+/// Build a `/ld/doc` link for `iri` and `format`, preserving optional `version` and `at`.
 pub fn doc_url(
     iri: &str,
     format: Format,
@@ -44,7 +44,7 @@ pub fn doc_url(
     extra_describe: &[(String, String)],
 ) -> String {
     let mut url = format!(
-        "/$/ld/doc?iri={}&format={}",
+        "/ld/doc?iri={}&format={}",
         percent_encode_param(iri),
         format.param_name()
     );
@@ -216,7 +216,7 @@ fn write_iri(
     at: Option<&str>,
 ) -> sparkles::Result<()> {
     if let Some(hit) = super::classify_hosted_link(iri, readable_targets) {
-        let mut href = format!("/$/ld?iri={}", percent_encode_param(iri));
+        let mut href = format!("/ld?iri={}", percent_encode_param(iri));
         if hit.same_resource && !hit.is_version_iri {
             if let Some(v) = version {
                 let _ = write!(href, "&version={}", percent_encode_param(v));

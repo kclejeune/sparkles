@@ -1,7 +1,7 @@
 //! The model configuration of spec C18 §3.4 and §3.7: named providers with their
 //! endpoint, key reference and limits, and the ordered provider and model pairs of each
 //! role. The operator declares it with `--model-config FILE`, and server administrators
-//! may change it through `/$/server/settings/models` (spec C19 §11) unless the settings
+//! may change it through `/api/v1/server/settings/models` (spec C19 §11) unless the settings
 //! file locks the fields. Users with `admin` on a dataset only choose among the providers
 //! by name, so they cannot point a configured key at an endpoint of their choice.
 
@@ -738,7 +738,7 @@ fn key_references(cfg: &serde_json::Value) -> Result<()> {
             if !ok {
                 fail!(
                     ["providers", name, "apiKey"],
-                    "provider {name}: apiKey must be {{\"secret\": NAME}}; a key's value is stored with PUT /$/server/secrets/{{name}} or --model-secret"
+                    "provider {name}: apiKey must be {{\"secret\": NAME}}; a key's value is stored with PUT /api/v1/server/secrets/{{name}} or --model-secret"
                 );
             }
         }

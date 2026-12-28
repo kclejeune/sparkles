@@ -1,4 +1,4 @@
-//! `assert_facts` and the branch tools of C17 Phases 1b and 1c through `/$/mcp`: the
+//! `assert_facts` and the branch tools of C17 Phases 1b and 1c through `/mcp`: the
 //! acceptance examples A6–A10, A14, A16 and A19, the checks of §5.6, and the access
 //! rules of §5.7 and §6 for each caller, including the agent grants of C18 §8.6.
 

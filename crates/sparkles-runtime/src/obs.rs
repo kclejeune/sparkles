@@ -344,7 +344,7 @@ pub enum Op {
     Shex,
     Explain,
     Admin,
-    /// a message to the MCP endpoint (`/$/mcp`)
+    /// a message to the MCP endpoint (`/mcp`)
     Mcp,
     /// a GraphQL request (`/{ds}/graphql`)
     Graphql,
@@ -516,10 +516,10 @@ fn quiet(route: Option<&str>) -> bool {
 /// content type (a form body is refined by the handler's report).
 fn route_op(route: Option<&str>, req: &Request) -> Op {
     let Some(r) = route else { return Op::Other };
-    if r == "/$/mcp" {
+    if r == "/mcp" {
         return Op::Mcp;
     }
-    if r.starts_with("/$/") {
+    if r.starts_with("/$/") || r.starts_with("/api/v1/") || r == "/ld" || r.starts_with("/ld/") {
         return Op::Admin;
     }
     match r {

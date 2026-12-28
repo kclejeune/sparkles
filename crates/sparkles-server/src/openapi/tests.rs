@@ -261,7 +261,7 @@ fn security_follows_the_need() {
             .contains(&json!({ "apiToken": [] }))
     );
     assert_eq!(
-        op("/$/openapi.json", "get")["x-sparkles-permission"],
+        op("/api/v1/openapi.json", "get")["x-sparkles-permission"],
         "public"
     );
     assert_eq!(

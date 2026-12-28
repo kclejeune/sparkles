@@ -1,4 +1,4 @@
-//! `/$/mcp`: the MCP tools over the Streamable HTTP transport (`sparkles serve --mcp`).
+//! `/mcp`: the MCP tools over the Streamable HTTP transport (`sparkles serve --mcp`).
 //!
 //! rmcp's `StreamableHttpService` speaks the transport: one JSON-RPC message per POST,
 //! answered with `application/json` (or an SSE stream when a legacy session needs one),
@@ -57,11 +57,11 @@ const SESSION_HEADER: &str = "mcp-session-id";
 /// `sparkles serve` flags of the MCP endpoint.
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
-    /// Serve the MCP tools over Streamable HTTP at /$/mcp. Each call runs as the
+    /// Serve the MCP tools over Streamable HTTP at /mcp. Each call runs as the
     /// request's caller and sees only the datasets it may read
     #[arg(long)]
     pub mcp: bool,
-    /// Offer the write tools at /$/mcp (sparql_update, assert_facts and the branch tools
+    /// Offer the write tools at /mcp (sparql_update, assert_facts and the branch tools
     /// that write) to callers that may write to a dataset (ignored, with a warning, on a
     /// --read-only server)
     #[arg(long)]
@@ -71,7 +71,7 @@ pub struct ServeArgs {
     /// `7d`; off by default)
     #[arg(long, value_name = "DURATION")]
     pub mcp_scratch_branch_ttl: Option<String>,
-    /// Do not offer the datasets' stored queries as tools at /$/mcp
+    /// Do not offer the datasets' stored queries as tools at /mcp
     #[arg(long)]
     pub mcp_no_stored_queries: bool,
     /// Allow federated SERVICE calls in MCP queries (--no-service still wins, and with
@@ -114,7 +114,7 @@ pub struct ServeArgs {
     /// a task that the client polls, in milliseconds
     #[arg(long, value_name = "MS", default_value_t = 2000)]
     pub mcp_task_after_ms: u64,
-    /// With auth, answer every anonymous request to /$/mcp with 401, even when anonymous
+    /// With auth, answer every anonymous request to /mcp with 401, even when anonymous
     /// callers may read a dataset, so that MCP clients sign in (with an [oidc] provider,
     /// through OAuth discovery)
     #[arg(long)]
@@ -269,7 +269,7 @@ fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
         })
 }
 
-/// The `/$/mcp` route, or `None` when the endpoint is off.
+/// The `/mcp` route, or `None` when the endpoint is off.
 pub fn route(state: &Arc<AppState>) -> Option<MethodRouter<Arc<AppState>>> {
     route_inner(state, SessionConfig::default(), None)
 }

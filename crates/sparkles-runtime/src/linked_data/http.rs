@@ -1,12 +1,12 @@
 //! HTTP routes for C32 server-local linked-data publishing.
 //!
 //! Routes:
-//! * `GET /$/ld` — IRI lookup and content negotiation (`?iri=...`). Slash IRIs answer
-//!   `303 See Other` to `/$/ld/doc` with `Vary: Accept`; hash IRIs answer `200 OK` directly.
-//! * `GET /$/ld/doc` — Direct representation endpoint (`?iri=...&format=...`), always
+//! * `GET /ld` — IRI lookup and content negotiation (`?iri=...`). Slash IRIs answer
+//!   `303 See Other` to `/ld/doc` with `Vary: Accept`; hash IRIs answer `200 OK` directly.
+//! * `GET /ld/doc` — Direct representation endpoint (`?iri=...&format=...`), always
 //!   answering `200 OK` with `Vary: Accept`, `Link` alternates and bounded HTML or RDF.
-//! * `GET /$/ld/ns/{prefix}` and `GET /$/ld/ns/{prefix}/{*local}` — Path-based resolution
-//!   under a hosted namespace prefix, applying the same 303/200 and ACL rules as `/$/ld`.
+//! * `GET /ld/ns/{prefix}` and `GET /ld/ns/{prefix}/{*local}` — Path-based resolution
+//!   under a hosted namespace prefix, applying the same 303/200 and ACL rules as `/ld`.
 //! * `GET /$/resources/{id}/recipes` (wired in `resources::http`) — Server-admin export
 //!   of PURL / w3id Apache `.htaccess` redirection recipes.
 
@@ -37,10 +37,10 @@ tokio::task_local! {
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/ld", get(resolve_query))
-        .route("/$/ld/doc", get(document))
-        .route("/$/ld/search", get(catalog_search))
-        .route("/$/ld/resources/{id}/doc", get(resource_document))
+        .route("/ld", get(resolve_query))
+        .route("/ld/doc", get(document))
+        .route("/ld/search", get(catalog_search))
+        .route("/ld/resources/{id}/doc", get(resource_document))
         .route("/$/ontology/{ds}/doc", get(ontology_document))
         .route("/ols4/api", get(ols_root))
         .route("/ols4/api/search", get(ols_search))
@@ -54,9 +54,9 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/ols4/api/ontologies/{id}/terms/{iri}/{relation}",
             get(ols_related),
         )
-        .route("/$/ld/ns/{prefix}", get(resolve_ns_root))
-        .route("/$/ld/ns/{prefix}/", get(resolve_ns_root))
-        .route("/$/ld/ns/{prefix}/{*local}", get(resolve_ns_local))
+        .route("/ld/ns/{prefix}", get(resolve_ns_root))
+        .route("/ld/ns/{prefix}/", get(resolve_ns_root))
+        .route("/ld/ns/{prefix}/{*local}", get(resolve_ns_local))
 }
 
 /// The parameters that a redirect and the links to other representations keep: those of
@@ -454,7 +454,7 @@ async fn handle_lookup(
     }
 }
 
-/// `GET /$/ld?iri=...`: content-negotiated IRI lookup with 303 for slash IRIs.
+/// `GET /ld?iri=...`: content-negotiated IRI lookup with 303 for slash IRIs.
 async fn resolve_query(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -472,7 +472,7 @@ async fn resolve_query(
     handle_lookup(st, p, uri, headers, LookupTarget::Iri(iri), true).await
 }
 
-/// `GET /$/ld/doc?iri=...`: direct representation endpoint (200 OK, never 303).
+/// `GET /ld/doc?iri=...`: direct representation endpoint (200 OK, never 303).
 async fn document(
     State(st): St,
     Extension(p): Extension<Principal>,
@@ -490,7 +490,7 @@ async fn document(
     handle_lookup(st, p, uri, headers, LookupTarget::Iri(iri), false).await
 }
 
-/// `GET /$/ld/ns/{prefix}`: resolve the namespace root for hosted `prefix`.
+/// `GET /ld/ns/{prefix}`: resolve the namespace root for hosted `prefix`.
 async fn resolve_ns_root(
     State(st): St,
     Path(prefix): Path<String>,
@@ -512,7 +512,7 @@ async fn resolve_ns_root(
     .await
 }
 
-/// `GET /$/ld/ns/{prefix}/{*local}`: resolve `<namespace_iri><local>` for hosted `prefix`.
+/// `GET /ld/ns/{prefix}/{*local}`: resolve `<namespace_iri><local>` for hosted `prefix`.
 async fn resolve_ns_local(
     State(st): St,
     Path((prefix, local)): Path<(String, String)>,

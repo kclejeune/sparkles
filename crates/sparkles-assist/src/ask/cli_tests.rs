@@ -755,7 +755,7 @@ fn cli_claim_policies_end_to_end_and_http_parity() {
                 .oneshot(
                     Request::builder()
                         .method("PATCH")
-                        .uri("/$/settings/org/assistant")
+                        .uri("/api/v1/datasets/org/settings/assistant")
                         .header("content-type", "application/json")
                         .body(Body::from(
                             json!({ "enabled": true, "send": "rows" }).to_string(),

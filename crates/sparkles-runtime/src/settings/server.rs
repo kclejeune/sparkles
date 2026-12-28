@@ -334,7 +334,7 @@ fn resolve_kind(st: &AppState, kind: &'static Kind, d: &Declared, runtime: Value
     }
 }
 
-/// The server-wide `kind` as it stands, for `GET /$/server/settings/{kind}`.
+/// The server-wide `kind` as it stands, for `GET /api/v1/server/settings/{kind}`.
 pub fn resolved_kind(st: &AppState, kind: &'static Kind) -> Resolved {
     resolve_kind(
         st,

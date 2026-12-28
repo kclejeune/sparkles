@@ -1,6 +1,6 @@
 //! `sparkles mcp --url URL`: a stdio-to-HTTP bridge for MCP hosts that launch stdio
 //! servers, to a running `sparkles serve --mcp`. Each accepted JSON-RPC line on stdin is sent as
-//! one POST to `URL/$/mcp`, with the headers the Streamable HTTP transport requires, and
+//! one POST to `URL/mcp`, with the headers the Streamable HTTP transport requires, and
 //! each message of the answer (a JSON body or an SSE stream) is written to stdout as one
 //! line. The server does the work and its permissions apply: the bridge sends the bearer
 //! token of `--token`, of `SPARKLES_TOKEN`, or of the saved `sparkles auth login`.
@@ -551,7 +551,7 @@ fn bridge_with_writer(
     let (output_queue, writer) = output::channel();
     let bridge = Arc::new(Bridge {
         client,
-        endpoint: format!("{base}/$/mcp"),
+        endpoint: format!("{base}/mcp"),
         base,
         token,
         session: Mutex::new(Session::default()),

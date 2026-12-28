@@ -84,7 +84,7 @@ async fn explain_json(app: &Router, body: Value) -> (StatusCode, Value) {
 
 /// Write the assistant settings of `org`.
 async fn assistant(app: &Router, settings: &Value) {
-    let r = Request::put("/$/settings/org/assistant")
+    let r = Request::put("/api/v1/datasets/org/settings/assistant")
         .header("content-type", "application/json")
         .body(Body::from(settings.to_string()))
         .unwrap();
@@ -229,7 +229,7 @@ async fn a45_model_text_is_checked_against_the_plan() {
     });
     let mock = MockModel::start(move |_, _| (200, mock::openai(&answer.to_string())));
     let (_, app) = app(Some(&mock.url()), 50);
-    let r = Request::put("/$/settings/org/assistant")
+    let r = Request::put("/api/v1/datasets/org/settings/assistant")
         .header("content-type", "application/json")
         .body(Body::from(
             json!({ "enabled": true, "explain": true }).to_string(),

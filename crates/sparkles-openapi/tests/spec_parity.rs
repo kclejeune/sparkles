@@ -270,3 +270,65 @@ fn reason_requests_can_omit_the_import_limit() {
     // The TypeScript generator treats a property with a schema default as required.
     assert!(limit.get("default").is_none());
 }
+
+#[test]
+fn review_workflows_and_only_their_private_schemas_inherit_experimental_status() {
+    use std::collections::BTreeSet;
+
+    fn references<'a>(doc: &'a J, value: &'a J, visited: &mut BTreeSet<&'a str>) {
+        match value {
+            J::Object(fields) => {
+                if let Some(reference) = value["$ref"].as_str().and_then(|r| r.strip_prefix('#'))
+                    && visited.insert(reference)
+                {
+                    references(doc, doc.pointer(reference).unwrap(), visited);
+                }
+                for child in fields.values() {
+                    references(doc, child, visited);
+                }
+            }
+            J::Array(items) => {
+                for child in items {
+                    references(doc, child, visited);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let doc = checked_in_doc();
+    let mut review = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    let mut count = 0;
+    for (path, operations) in doc["paths"].as_object().unwrap() {
+        if path
+            .split('/')
+            .any(|part| matches!(part, "change-requests" | "merge-requests"))
+        {
+            for op in operations.as_object().unwrap().values() {
+                assert_eq!(op["x-sparkles-experimental"], true, "{path}");
+                count += 1;
+            }
+            references(doc, operations, &mut review);
+        } else {
+            references(doc, operations, &mut other);
+        }
+    }
+    assert_eq!(count, 12);
+    let private: Vec<_> = review
+        .difference(&other)
+        .filter(|r| r.starts_with("/components/schemas/"))
+        .collect();
+    assert_eq!(private.len(), 15);
+    for reference in private {
+        assert_eq!(
+            doc.pointer(reference).unwrap()["x-sparkles-experimental"],
+            true,
+            "{reference}"
+        );
+    }
+    assert_ne!(
+        doc["components"]["schemas"]["MergeRequest"]["x-sparkles-experimental"],
+        true
+    );
+}

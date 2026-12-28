@@ -179,10 +179,14 @@ fn classifies_routes() {
     assert_eq!(c(Some("/$/ping"), Method::GET, "/$/ping"), None);
     assert_eq!(c(Some("/$/ready/{ds}"), Method::GET, "/$/ready/ds"), None);
     assert_eq!(c(Some("/$/metrics"), Method::GET, "/$/metrics"), None);
-    // the protected-resource metadata of `/$/mcp`
+    assert_eq!(c(Some("/mcp"), Method::POST, "/mcp"), None);
+    for path in ["/ld", "/ld/doc", "/ld/search"] {
+        assert_eq!(c(Some(path), Method::GET, path), Some(Class::Query));
+    }
+    // the protected-resource metadata of `/mcp`
     for p in [
         "/.well-known/oauth-protected-resource",
-        "/.well-known/oauth-protected-resource/$/mcp",
+        "/.well-known/oauth-protected-resource/mcp",
     ] {
         assert_eq!(c(Some(p), Method::GET, p), None);
     }

@@ -214,8 +214,8 @@ async fn undeclassified_view_graphs_are_not_replicated() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
     for (method, path) in [
-        ("GET", "/$/replication/ds/commits?after=0"),
-        ("POST", "/$/replication/ds/captures"),
+        ("GET", "/api/v1/datasets/ds/replication/commits?after=0"),
+        ("POST", "/api/v1/datasets/ds/replication/captures"),
     ] {
         let r = send(&s.app, req(method, path, "")).await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{path}: {}", r.text());
@@ -230,7 +230,11 @@ async fn undeclassified_view_graphs_are_not_replicated() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = send(&s.app, req("POST", "/$/replication/ds/captures", "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/replication/captures", ""),
+    )
+    .await;
     assert_ne!(r.status, StatusCode::CONFLICT, "{}", r.text());
 }
 
@@ -253,7 +257,11 @@ async fn a_capture_checks_the_marks_it_holds() {
             }
         })),
     );
-    let r = send(&s.app, req("POST", "/$/replication/ds/captures", "")).await;
+    let r = send(
+        &s.app,
+        req("POST", "/api/v1/datasets/ds/replication/captures", ""),
+    )
+    .await;
     ds.store.set_failpoint("backup-capture-unlocked", None);
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert_eq!(r.json()["code"], "declassify-required", "{}", r.text());

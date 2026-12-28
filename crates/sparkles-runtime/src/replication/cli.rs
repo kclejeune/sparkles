@@ -1,6 +1,6 @@
 //! `sparkles replication` CLI subcommands (spec F10 §2.8, §2.7).
 
-use super::config::{BulkMode, build_replication_url, parse_duration_or_secs, read_token_file};
+use super::config::{BulkMode, parse_duration_or_secs, read_token_file, replication_url};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
@@ -291,7 +291,7 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             let ds =
                 dataset.ok_or_else(|| anyhow::anyhow!("--dataset is required with --server"))?;
             let bearer = resolve_bearer(token, token_file)?;
-            let url = build_replication_url(&srv, &["$", "replication", &ds], &[])?;
+            let url = replication_url(&srv, &ds, &[], &[])?;
             let val = http_call(reqwest::Method::GET, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
@@ -315,7 +315,7 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             let ds =
                 dataset.ok_or_else(|| anyhow::anyhow!("--dataset is required with --server"))?;
             let bearer = resolve_bearer(token, token_file)?;
-            let url = build_replication_url(&srv, &["$", "replication", &ds, "promote"], &[])?;
+            let url = replication_url(&srv, &ds, &["promote"], &[])?;
             let body = json!({ "catchUpSeconds": catch_up.as_secs() });
             let val = http_call(
                 reqwest::Method::POST,
@@ -333,8 +333,7 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url =
-                build_replication_url(&server, &["$", "replication", &dataset, "demote"], &[])?;
+            let url = replication_url(&server, &dataset, &["demote"], &[])?;
             let val = http_call(reqwest::Method::POST, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
@@ -346,8 +345,7 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url =
-                build_replication_url(&server, &["$", "replication", &dataset, "pause"], &[])?;
+            let url = replication_url(&server, &dataset, &["pause"], &[])?;
             let val = http_call(reqwest::Method::POST, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
@@ -359,8 +357,7 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url =
-                build_replication_url(&server, &["$", "replication", &dataset, "resume"], &[])?;
+            let url = replication_url(&server, &dataset, &["resume"], &[])?;
             let val = http_call(reqwest::Method::POST, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
@@ -372,8 +369,7 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url =
-                build_replication_url(&server, &["$", "replication", &dataset, "reseed"], &[])?;
+            let url = replication_url(&server, &dataset, &["reseed"], &[])?;
             let val = http_call(reqwest::Method::POST, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
@@ -392,8 +388,7 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
                 bail!("invalid dataset name '{dataset}'");
             }
             let bearer = resolve_bearer(token, token_file)?;
-            let url =
-                build_replication_url(&server, &["$", "replication", &dataset, "follow"], &[])?;
+            let url = replication_url(&server, &dataset, &["follow"], &[])?;
             let body = json!({
                 "primary": primary,
                 "dataset": primary_dataset,

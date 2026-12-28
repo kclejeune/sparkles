@@ -566,7 +566,7 @@ async fn admin_responses_match_their_schemas() {
     .await;
     until(&app, "/$/vector/h/v1", |j| j["state"] == "ready").await;
     put(
-        "/$/settings/h/evidence",
+        "/api/v1/datasets/h/settings/evidence",
         json!({ "format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": ["urn:ev:s"], "proposals": ["urn:ev:p"] }),
     )
@@ -615,24 +615,36 @@ async fn admin_responses_match_their_schemas() {
             None,
             "the created repository"
         );
-        post("/$/backups/h", json!({ "repository": "r1", "note": "n" })).await;
-        until(&app, "/$/backups/h", |j| {
+        post(
+            "/api/v1/datasets/h/backups",
+            json!({ "repository": "r1", "note": "n" }),
+        )
+        .await;
+        until(&app, "/api/v1/datasets/h/backups", |j| {
             j["backups"].as_array().is_some_and(|b| !b.is_empty())
         })
         .await;
-        let (_, list) = call(&app, "GET", "/$/backups/h", None).await;
+        let (_, list) = call(&app, "GET", "/api/v1/datasets/h/backups", None).await;
         let name = list["backups"][0]["name"].as_str().unwrap().to_string();
-        let one = format!("/$/backups/h/r1/{name}");
+        let one = format!("/api/v1/datasets/h/backups/r1/{name}");
         let (s, j) = call(&app, "GET", &one, None).await;
         assert_eq!(s, StatusCode::OK, "{j}");
         assert_eq!(
-            mismatch(&doc, &schema("/$/backups/{ds}/{repo}/{backup}"), &j, "$"),
+            mismatch(
+                &doc,
+                &schema("/api/v1/datasets/{ds}/backups/{repo}/{backup}"),
+                &j,
+                "$"
+            ),
             None
         );
         routes.extend([
             ("/$/repositories", "/$/repositories"),
             ("/$/repositories/{repo}", "/$/repositories/r1"),
-            ("/$/backups/{ds}", "/$/backups/h"),
+            (
+                "/api/v1/datasets/{ds}/backups",
+                "/api/v1/datasets/h/backups",
+            ),
             (
                 "/$/repositories/{repo}/backups",
                 "/$/repositories/r1/backups",
@@ -855,16 +867,16 @@ async fn backup_answers(doc: &J, app: &axum::Router) {
     };
     let t = c(
         "POST",
-        "/$/backups/{ds}",
-        "/$/backups/h",
+        "/api/v1/datasets/{ds}/backups",
+        "/api/v1/datasets/h/backups",
         Some(json!({ "repository": "r1", "name": "b2", "note": "second" })),
     )
     .await;
     finished(app, &t).await;
     let t = c(
         "POST",
-        "/$/backups/{ds}/{repo}/{backup}/verify",
-        "/$/backups/h/r1/b2/verify",
+        "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify",
+        "/api/v1/datasets/h/backups/r1/b2/verify",
         Some(json!({ "level": "data" })),
     )
     .await;
@@ -886,8 +898,8 @@ async fn backup_answers(doc: &J, app: &axum::Router) {
     .await;
     let t = c(
         "POST",
-        "/$/backups/{ds}/{repo}/{backup}/restore",
-        "/$/backups/h/r1/b2/restore",
+        "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore",
+        "/api/v1/datasets/h/backups/r1/b2/restore",
         Some(json!({ "target": "h2", "identity": "new", "check": "quick" })),
     )
     .await;
@@ -1014,8 +1026,8 @@ async fn backup_runs_and_copy_match_their_schemas() {
             &doc,
             &app,
             "GET",
-            "/$/backups/{ds}/{repo}/{backup}",
-            &format!("/$/backups/{kind}/dst/{name}"),
+            "/api/v1/datasets/{ds}/backups/{repo}/{backup}",
+            &format!("/api/v1/datasets/{kind}/backups/dst/{name}"),
             None,
         )
         .await;

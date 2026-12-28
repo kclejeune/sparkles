@@ -102,7 +102,11 @@ async fn select_branch(
     let path = req.uri().path().to_string();
     let mut chosen: Vec<String> = Vec::new();
     let mut rewrite_kept = false;
-    let admin = path.starts_with("/$/");
+    let native = path
+        .strip_prefix("/api/v1/datasets/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, resource)| resource);
+    let admin = path.starts_with("/$/") || path.starts_with("/api/v1/");
     // the path form
     if !admin && !path.starts_with("/ui") {
         let rest = &path[1..];
@@ -149,6 +153,9 @@ async fn select_branch(
                 Err(_) => return bad_branch("invalid path"),
             }
         }
+    }
+    if let Err(e) = super::fuseki::normalize_protocol(req.uri_mut()) {
+        return e.into_response();
     }
     // the parameter, in the query string
     // (parsed only when it names a branch, so other requests pay for a substring check)
@@ -211,7 +218,10 @@ async fn select_branch(
         return r;
     }
     if admin {
-        let seg = path.split('/').nth(2).unwrap_or("");
+        let seg = native.map_or_else(
+            || path.split('/').nth(2).unwrap_or(""),
+            |resource| resource.split('/').next().unwrap_or(""),
+        );
         // `/$/datasets/{ds}/clone` copies a branch too
         let clone = seg == "datasets" && path.ends_with("/clone");
         let lock_proposal = matches!(
@@ -231,10 +241,9 @@ async fn select_branch(
         let rebuild_identities = seg == "evidence" && path.ends_with("/identities/rebuild");
         let evidence_reconcile = seg == "evidence" && path.ends_with("/projections/reconcile");
         // Index settings display the selected branch's inherited codec.
-        let index_settings = path
-            .strip_prefix("/$/settings/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(_, kind)| {
+        let index_settings = native
+            .and_then(|resource| resource.strip_prefix("settings/"))
+            .is_some_and(|kind| {
                 percent_encoding::percent_decode_str(kind).decode_utf8_lossy()
                     == sparkles_runtime::settings::index::INDEX.name
             });

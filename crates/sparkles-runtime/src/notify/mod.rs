@@ -1252,7 +1252,7 @@ pub fn status_json(st: &AppState) -> Value {
     })
 }
 
-/// The channels that name each secret, for `GET /$/server/secrets`.
+/// The channels that name each secret, for `GET /api/v1/server/secrets`.
 pub fn secret_users(st: &AppState) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, c) in settings(st).channels {

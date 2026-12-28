@@ -115,7 +115,7 @@ struct SseQueueInner {
 ///
 /// Unlike `tokio::sync::mpsc`, this lets the session worker:
 /// 1. never await on a stalled SSE client (preventing head-of-line blocking of TTL
-///    eviction, cancellation, and `DELETE /$/mcp`), and
+///    eviction, cancellation, and `DELETE /mcp`), and
 /// 2. discard queued credited frames immediately on teardown (`DELETE`, cancellation,
 ///    TTL expiry, or server shutdown) even if Hyper never polls `CreditedSseBody` again.
 #[derive(Clone)]
@@ -570,7 +570,7 @@ impl CachedChannel {
     }
 
     /// Replay every event currently held in the ring buffer (used when a fresh standalone
-    /// `GET /$/mcp` without `Last-Event-ID` replaces the dead initial primary).
+    /// `GET /mcp` without `Last-Event-ID` replaces the dead initial primary).
     fn replay_all(&mut self) -> Result<(), CreditedSessionError> {
         for event in &self.cache {
             if !self.tx.push_replay(event.clone()) {
@@ -621,7 +621,7 @@ enum SessionEvent {
 pub(super) struct CreditedSessionHandle {
     event_tx: mpsc::Sender<SessionEvent>,
     /// Independent teardown token (child of `HttpConf.shutdown`), cancelled immediately by
-    /// `DELETE /$/mcp` regardless of `event_tx` backpressure.
+    /// `DELETE /mcp` regardless of `event_tx` backpressure.
     session_ct: CancellationToken,
 }
 
@@ -1170,7 +1170,7 @@ impl CreditedSessionWorker {
                     let _ = self.common.replay_after(idx, false)?;
                 }
                 None => {
-                    // Fresh standalone `GET /$/mcp` without `Last-Event-ID`: replay any
+                    // Fresh standalone `GET /mcp` without `Last-Event-ID`: replay any
                     // queued common notifications (index >= 1), matching stock
                     // `LocalSessionWorker` backlog semantics without failing if older
                     // notifications already rolled off the ring buffer.
@@ -1426,7 +1426,7 @@ impl Worker for CreditedSessionWorker {
     }
 }
 
-/// Session manager for `/$/mcp` that keeps SSE frames and `Last-Event-ID` replay caches
+/// Session manager for `/mcp` that keeps SSE frames and `Last-Event-ID` replay caches
 /// under their originating query's `QueryPool` credit.
 pub(super) struct CreditedSessionManager {
     pub(super) sessions: tokio::sync::RwLock<HashMap<SessionId, CreditedSessionHandle>>,

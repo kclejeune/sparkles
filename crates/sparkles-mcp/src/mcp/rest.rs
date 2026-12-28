@@ -58,7 +58,7 @@ pub enum Mode {
     Internal,
 }
 
-/// The tools' limits over HTTP: those of `/$/mcp` when the server runs it, else the
+/// The tools' limits over HTTP: those of `/mcp` when the server runs it, else the
 /// server's own query limits.
 pub fn config(st: &AppState, mode: Mode) -> McpConfig {
     let mut cfg = match crate::mcp::http::conf(st) {

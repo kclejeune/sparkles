@@ -361,7 +361,9 @@ pub fn ask_status(st: &AppState, s: &AssistantSettings) -> Result<(), &'static s
         return Err("this server has no model providers (serve --model-config)");
     };
     if !s.enabled {
-        return Err("the dataset has no assistant (PUT /$/settings/{ds}/assistant with enabled)");
+        return Err(
+            "the dataset has no assistant (PUT /api/v1/datasets/{ds}/settings/assistant with enabled)",
+        );
     }
     if !s.ask {
         return Err("asking is turned off for the dataset (ask: false)");

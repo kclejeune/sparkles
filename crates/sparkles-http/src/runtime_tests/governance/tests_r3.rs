@@ -31,14 +31,14 @@ async fn renamed_then_deleted_branch_authorizes_by_final_name() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "devonly",
             json!({ "vocabulary": "onto", "source": "dev", "title": "Rename privacy", "review": true }),
         )
         .await;
     assert_eq!(code, StatusCode::CREATED, "{j}");
     let id = j["id"].as_str().unwrap().to_string();
-    let uri = format!("/$/change-requests/ds/{id}");
+    let uri = format!("/api/v1/datasets/ds/change-requests/{id}");
     // While named `dev`, `devonly` sees and can edit it.
     let (code, _) = s.call("GET", &uri, "devonly", J::Null).await;
     assert_eq!(code, StatusCode::OK);
@@ -54,7 +54,12 @@ async fn renamed_then_deleted_branch_authorizes_by_final_name() {
     let (code, j) = s.call("GET", &uri, "devonly", J::Null).await;
     assert_eq!(code, StatusCode::NOT_FOUND, "{j}");
     let (code, j) = s
-        .call("GET", "/$/change-requests/ds", "devonly", J::Null)
+        .call(
+            "GET",
+            "/api/v1/datasets/ds/change-requests",
+            "devonly",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert!(
@@ -92,7 +97,12 @@ async fn renamed_then_deleted_branch_authorizes_by_final_name() {
     let (code, j) = s.call("GET", &uri, "devonly", J::Null).await;
     assert_eq!(code, StatusCode::NOT_FOUND, "{j}");
     let (code, j) = s
-        .call("GET", "/$/change-requests/ds", "devonly", J::Null)
+        .call(
+            "GET",
+            "/api/v1/datasets/ds/change-requests",
+            "devonly",
+            J::Null,
+        )
         .await;
     assert_eq!(code, StatusCode::OK, "{j}");
     assert!(j["changeRequests"].as_array().unwrap().is_empty(), "{j}");
@@ -127,7 +137,7 @@ async fn interrupted_request_is_not_credited_with_descendant_requests_merge() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev2", "title": "R2", "review": true }),
         )
@@ -157,7 +167,7 @@ async fn interrupted_request_is_not_credited_with_descendant_requests_merge() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{r2}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{r2}/merge"),
             "app2",
             J::Null,
         )
@@ -167,7 +177,7 @@ async fn interrupted_request_is_not_credited_with_descendant_requests_merge() {
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r1}"),
             "app1",
             J::Null,
         )
@@ -195,7 +205,7 @@ async fn interrupted_request_is_not_credited_with_descendant_requests_merge() {
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r1}"),
             "app1",
             J::Null,
         )
@@ -231,7 +241,7 @@ async fn combined_edit_and_reject_cannot_steal_another_requests_byte_reserve() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev2", "title": "R2", "review": true }),
         )
@@ -307,7 +317,7 @@ async fn combined_edit_and_reject_cannot_steal_another_requests_byte_reserve() {
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r1}"),
             "ed",
             json!({ "description": "z".repeat(steal_len), "status": "rejected" }),
         )
@@ -319,7 +329,7 @@ async fn combined_edit_and_reject_cannot_steal_another_requests_byte_reserve() {
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r1}"),
             "ed",
             json!({ "status": "rejected" }),
         )
@@ -331,7 +341,7 @@ async fn combined_edit_and_reject_cannot_steal_another_requests_byte_reserve() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{r2}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{r2}/merge"),
             "app1",
             J::Null,
         )
@@ -341,7 +351,7 @@ async fn combined_edit_and_reject_cannot_steal_another_requests_byte_reserve() {
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r2}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r2}"),
             "app1",
             J::Null,
         )
@@ -377,7 +387,7 @@ async fn head_reads_follow_pinned_incarnation_after_rename_and_reuse() {
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{id}"),
+            &format!("/api/v1/datasets/ds/change-requests/{id}"),
             "app1",
             J::Null,
         )
@@ -425,7 +435,7 @@ async fn list_requests_preserves_progressing_cursor_when_deadline_expires() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "vrel", "source": "feat", "title": "Newer blocked", "review": true }),
         )
@@ -446,7 +456,12 @@ async fn list_requests_preserves_progressing_cursor_when_deadline_expires() {
     rx.recv().unwrap();
     let t0 = std::time::Instant::now();
     let (code, j) = s
-        .call("GET", "/$/change-requests/ds", "app1", J::Null)
+        .call(
+            "GET",
+            "/api/v1/datasets/ds/change-requests",
+            "app1",
+            J::Null,
+        )
         .await;
     let elapsed = t0.elapsed();
     let _ = rel_tx.send(());
@@ -469,7 +484,7 @@ async fn list_requests_preserves_progressing_cursor_when_deadline_expires() {
     let (code, j2) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds?after={cursor}"),
+            &format!("/api/v1/datasets/ds/change-requests?after={cursor}"),
             "app1",
             J::Null,
         )
@@ -508,7 +523,7 @@ async fn parent_version_merge_intent_recovers_after_intervening_commit_and_retai
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev2", "title": "R2", "review": true }),
         )
@@ -529,7 +544,7 @@ async fn parent_version_merge_intent_recovers_after_intervening_commit_and_retai
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{r2}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{r2}/merge"),
             "app2",
             J::Null,
         )
@@ -575,7 +590,7 @@ async fn parent_version_merge_intent_recovers_after_intervening_commit_and_retai
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r1}"),
             "app1",
             J::Null,
         )
@@ -606,7 +621,7 @@ async fn parent_version_merge_intent_recovers_after_intervening_commit_and_retai
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev3", "title": "R3a", "review": true }),
         )
@@ -616,7 +631,7 @@ async fn parent_version_merge_intent_recovers_after_intervening_commit_and_retai
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev3b", "title": "R3b", "review": true }),
         )
@@ -659,7 +674,7 @@ async fn parent_version_merge_intent_recovers_after_intervening_commit_and_retai
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r3a}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r3a}"),
             "app1",
             json!({ "status": "rejected" }),
         )
@@ -699,7 +714,7 @@ async fn refused_merge_near_limit_still_settles_after_unrelated_edit_and_unblock
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev2", "title": "R2", "review": true }),
         )
@@ -709,7 +724,7 @@ async fn refused_merge_near_limit_still_settles_after_unrelated_edit_and_unblock
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev3", "title": "R3", "review": false }),
         )
@@ -811,7 +826,7 @@ async fn refused_merge_near_limit_still_settles_after_unrelated_edit_and_unblock
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r3}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r3}"),
             "ed",
             json!({ "description": "a".repeat(700) }),
         )
@@ -826,7 +841,7 @@ async fn refused_merge_near_limit_still_settles_after_unrelated_edit_and_unblock
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r3}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r3}"),
             "ed",
             json!({ "description": "ok" }),
         )
@@ -842,7 +857,7 @@ async fn refused_merge_near_limit_still_settles_after_unrelated_edit_and_unblock
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{r2}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{r2}/merge"),
             "app1",
             J::Null,
         )
@@ -856,7 +871,7 @@ async fn refused_merge_near_limit_still_settles_after_unrelated_edit_and_unblock
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r1}"),
             "app1",
             J::Null,
         )
@@ -940,7 +955,7 @@ async fn upgraded_parent_file_with_one_kib_free_still_settles_rejection_and_merg
     let (code, j) = s1
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r1}"),
             "ed",
             json!({ "description": "grow" }),
         )
@@ -951,7 +966,7 @@ async fn upgraded_parent_file_with_one_kib_free_still_settles_rejection_and_merg
     let (code, j) = s1
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r1}"),
             "app1",
             json!({ "status": "rejected" }),
         )
@@ -980,7 +995,7 @@ async fn upgraded_parent_file_with_one_kib_free_still_settles_rejection_and_merg
     let (code, j) = s2
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev2", "title": "RB", "review": true }),
         )
@@ -996,7 +1011,7 @@ async fn upgraded_parent_file_with_one_kib_free_still_settles_rejection_and_merg
     let (code, j) = s2
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{ra}"),
+            &format!("/api/v1/datasets/ds/change-requests/{ra}"),
             "ed",
             json!({ "description": "z".repeat(1600), "status": "rejected" }),
         )
@@ -1008,7 +1023,7 @@ async fn upgraded_parent_file_with_one_kib_free_still_settles_rejection_and_merg
     let (code, j) = s2
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{ra}"),
+            &format!("/api/v1/datasets/ds/change-requests/{ra}"),
             "app1",
             json!({ "status": "rejected" }),
         )
@@ -1019,7 +1034,7 @@ async fn upgraded_parent_file_with_one_kib_free_still_settles_rejection_and_merg
     let (code, j) = s2
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{rb}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{rb}/merge"),
             "app1",
             J::Null,
         )
@@ -1070,7 +1085,7 @@ async fn target_busy_and_recovery_errors_do_not_disclose_other_requests_id() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "secret", "title": "Secret A", "review": true }),
         )
@@ -1080,7 +1095,7 @@ async fn target_busy_and_recovery_errors_do_not_disclose_other_requests_id() {
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "secret2", "title": "Secret B", "review": true }),
         )
@@ -1093,7 +1108,7 @@ async fn target_busy_and_recovery_errors_do_not_disclose_other_requests_id() {
     let (code, _) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r_secret_a}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_secret_a}"),
             "devonly",
             J::Null,
         )
@@ -1133,7 +1148,7 @@ async fn target_busy_and_recovery_errors_do_not_disclose_other_requests_id() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{r_dev}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_dev}/merge"),
             "devonly",
             J::Null,
         )
@@ -1180,7 +1195,7 @@ async fn target_busy_and_recovery_errors_do_not_disclose_other_requests_id() {
     let (code, j) = s
         .call(
             "POST",
-            &format!("/$/change-requests/ds/{r_dev}/merge"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_dev}/merge"),
             "devonly",
             J::Null,
         )
@@ -1289,7 +1304,7 @@ async fn legacy_recovery_preserves_ambiguity_against_commitless_historical_peer(
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev_fork", "title": "A (same norm source)", "review": true }),
         )
@@ -1299,7 +1314,7 @@ async fn legacy_recovery_preserves_ambiguity_against_commitless_historical_peer(
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev2", "title": "Intervening", "review": true }),
         )
@@ -1309,7 +1324,7 @@ async fn legacy_recovery_preserves_ambiguity_against_commitless_historical_peer(
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev3", "title": "Unrelated", "review": true }),
         )
@@ -1418,7 +1433,7 @@ async fn legacy_recovery_preserves_ambiguity_against_commitless_historical_peer(
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r_a}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_a}"),
             "app1",
             J::Null,
         )
@@ -1442,7 +1457,7 @@ async fn legacy_recovery_preserves_ambiguity_against_commitless_historical_peer(
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r_a}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_a}"),
             "app1",
             json!({ "status": "rejected" }),
         )
@@ -1461,7 +1476,7 @@ async fn legacy_recovery_preserves_ambiguity_against_commitless_historical_peer(
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r_unrelated}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_unrelated}"),
             "app1",
             J::Null,
         )
@@ -1519,7 +1534,7 @@ async fn pruning_preserves_merge_ownership_evidence_for_pending_legacy_intents()
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev_fork", "title": "A1", "review": true }),
         )
@@ -1529,7 +1544,7 @@ async fn pruning_preserves_merge_ownership_evidence_for_pending_legacy_intents()
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev3", "title": "B2", "review": true }),
         )
@@ -1539,7 +1554,7 @@ async fn pruning_preserves_merge_ownership_evidence_for_pending_legacy_intents()
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev3_fork", "title": "A2", "review": true }),
         )
@@ -1708,7 +1723,7 @@ async fn pruning_preserves_merge_ownership_evidence_for_pending_legacy_intents()
         let (code, j) = s
             .call(
                 "POST",
-                "/$/change-requests/ds",
+                "/api/v1/datasets/ds/change-requests",
                 "ed",
                 json!({ "vocabulary": "onto", "source": src, "title": title, "review": false }),
             )
@@ -1736,7 +1751,7 @@ async fn pruning_preserves_merge_ownership_evidence_for_pending_legacy_intents()
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r_a1}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_a1}"),
             "app1",
             J::Null,
         )
@@ -1758,7 +1773,7 @@ async fn pruning_preserves_merge_ownership_evidence_for_pending_legacy_intents()
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r_a2}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_a2}"),
             "app1",
             json!({ "status": "rejected" }),
         )
@@ -1917,7 +1932,7 @@ async fn legacy_reconciliation_reads_target_history_once_across_many_pending_pee
     let (code, j) = s
         .call(
             "PATCH",
-            &format!("/$/change-requests/ds/{r_target}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_target}"),
             "app1",
             json!({ "status": "rejected" }),
         )
@@ -1942,7 +1957,7 @@ async fn legacy_reconciliation_reads_target_history_once_across_many_pending_pee
     let (code, j) = s
         .call(
             "GET",
-            &format!("/$/change-requests/ds/{r_target}"),
+            &format!("/api/v1/datasets/ds/change-requests/{r_target}"),
             "app1",
             J::Null,
         )
@@ -2054,7 +2069,7 @@ async fn pruning_allows_evicting_unrelated_history_for_slot_bound_and_baseline_i
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev_open1", "title": "Slot bound prune", "review": false }),
         )
@@ -2106,7 +2121,7 @@ async fn pruning_allows_evicting_unrelated_history_for_slot_bound_and_baseline_i
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev_open2", "title": "Only commitless", "review": false }),
         )
@@ -2163,7 +2178,7 @@ async fn pruning_allows_evicting_unrelated_history_for_slot_bound_and_baseline_i
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev_open3", "title": "Baseline prune", "review": false }),
         )
@@ -2221,7 +2236,7 @@ async fn pruning_allows_evicting_unrelated_history_for_slot_bound_and_baseline_i
     let (code, j) = s
         .call(
             "POST",
-            "/$/change-requests/ds",
+            "/api/v1/datasets/ds/change-requests",
             "ed",
             json!({ "vocabulary": "onto", "source": "dev_open4", "title": "Legacy protects", "review": false }),
         )

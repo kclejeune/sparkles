@@ -1481,7 +1481,7 @@ fn route_coverage() {
 #[tokio::test]
 async fn openapi_is_public() {
     let s = auth_server();
-    let r = get_as(&s.app, "/$/openapi.json", None).await;
+    let r = get_as(&s.app, "/api/v1/openapi.json", None).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.headers["content-type"], "application/json");
     let doc = r.json();
@@ -1492,20 +1492,20 @@ async fn openapi_is_public() {
     let again = call(
         &s.app,
         "GET",
-        "/$/openapi.json",
+        "/api/v1/openapi.json",
         &[("if-none-match", &etag)],
         "",
     )
     .await;
     assert_eq!(again.status, StatusCode::NOT_MODIFIED);
     assert!(again.body.is_empty());
-    let y = get_as(&s.app, "/$/openapi.yaml", None).await;
+    let y = get_as(&s.app, "/api/v1/openapi.yaml", None).await;
     assert_eq!(y.status, StatusCode::OK);
     assert_eq!(y.headers["content-type"], "application/yaml");
     assert!(y.text().contains("operationId: sparqlQueryPost\n"));
     assert_ne!(y.headers["etag"], r.headers["etag"]);
     // invalid credentials are still refused
-    let bad = get_as(&s.app, "/$/openapi.json", Some(&basic("bob", "x"))).await;
+    let bad = get_as(&s.app, "/api/v1/openapi.json", Some(&basic("bob", "x"))).await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
 }
 

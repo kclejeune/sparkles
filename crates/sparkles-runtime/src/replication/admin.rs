@@ -41,7 +41,7 @@ pub struct PromoteBody {
     pub catch_up_seconds: Option<u64>,
 }
 
-/// `POST /$/replication/{ds}/promote` — manually promote a replica to a writable primary
+/// `POST /api/v1/datasets/{ds}/replication/promote` — manually promote a replica to a writable primary
 /// (spec F10 §2.7, §4.7).
 pub async fn promote(
     State(st): State<Arc<AppState>>,
@@ -133,7 +133,7 @@ pub async fn promote(
         .into_response())
 }
 
-/// `POST /$/replication/{ds}/demote` — demote a dataset so it refuses all writes
+/// `POST /api/v1/datasets/{ds}/replication/demote` — demote a dataset so it refuses all writes
 /// (spec F10 §2.7).
 pub async fn demote(
     State(st): State<Arc<AppState>>,
@@ -192,7 +192,7 @@ pub struct FollowBody {
     pub max_contact_age_seconds: Option<u64>,
 }
 
-/// `POST /$/replication/{ds}/follow` — point a replica (or demoted/new dataset) at a
+/// `POST /api/v1/datasets/{ds}/replication/follow` — point a replica (or demoted/new dataset) at a
 /// primary URL (spec F10 §2.7, §4.7).
 pub async fn follow(
     State(st): State<Arc<AppState>>,
@@ -317,7 +317,7 @@ pub async fn follow(
         .into_response())
 }
 
-/// `POST /$/replication/{ds}/pause` — pause a replica follower without changing its role.
+/// `POST /api/v1/datasets/{ds}/replication/pause` — pause a replica follower without changing its role.
 pub async fn pause(
     State(st): State<Arc<AppState>>,
     Path(ds): Path<String>,
@@ -356,7 +356,7 @@ pub async fn pause(
         .into_response())
 }
 
-/// `POST /$/replication/{ds}/resume` — resume a paused replica follower.
+/// `POST /api/v1/datasets/{ds}/replication/resume` — resume a paused replica follower.
 pub async fn resume(
     State(st): State<Arc<AppState>>,
     Path(ds): Path<String>,
@@ -393,7 +393,7 @@ pub async fn resume(
         .into_response())
 }
 
-/// `POST /$/replication/{ds}/reseed` — reseed a replica from a fresh verified capture,
+/// `POST /api/v1/datasets/{ds}/replication/reseed` — reseed a replica from a fresh verified capture,
 /// keeping `.replaced-<ds>-<time>` on disk (spec F10 §2.7).
 pub async fn reseed(
     State(st): State<Arc<AppState>>,
@@ -928,7 +928,8 @@ pub async fn replication_middleware(
     let Some(route_str) = route.as_deref() else {
         return next.run(req).await;
     };
-    if route_str.starts_with("/$/replication/")
+    if route_str.starts_with("/api/v1/datasets/{ds}/replication")
+        || route_str == "/api/v1/datasets/{ds}/settings/replication"
         || route_str.starts_with("/$/health/")
         || route_str.starts_with("/$/ready")
         || route_str == "/$/datasets/{ds}/rename"

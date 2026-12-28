@@ -274,7 +274,7 @@ async fn wait_for_replica_seq(
     let mut last_error = J::Null;
     loop {
         if let Ok(resp) = client
-            .get(format!("{replica_url}/$/replication/{ds}"))
+            .get(format!("{replica_url}/api/v1/datasets/{ds}/replication"))
             .send()
             .await
             && resp.status().is_success()
@@ -439,7 +439,10 @@ async fn a_replica_drops_the_validation_record_of_an_older_primary() {
     assert!(r.status().is_success(), "update: {}", r.status());
 
     let r = client
-        .post(format!("{}/$/replication/ds/captures", primary.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/captures",
+            primary.url
+        ))
         .send()
         .await
         .unwrap();
@@ -474,14 +477,14 @@ async fn a_replica_drops_the_validation_record_of_an_older_primary() {
     let body = serde_json::to_vec(&manifest).unwrap();
     let older = axum::Router::new()
         .route(
-            "/$/replication/ds/captures",
+            "/api/v1/datasets/ds/replication/captures",
             axum::routing::post(move || {
                 let body = body.clone();
                 async move { (axum::http::StatusCode::CREATED, body) }
             }),
         )
         .route(
-            "/$/replication/ds/captures/{id}/files/{*path}",
+            "/api/v1/datasets/ds/replication/captures/{id}/files/{*path}",
             axum::routing::get(move |AxPath((_, path)): AxPath<(String, String)>| {
                 let file = dir.join(path);
                 async move {
@@ -1026,7 +1029,10 @@ async fn r7_and_r8_history_gone_online_catchup_and_bulk_modes() {
     // so commit 2 genuinely falls off history (verified by a direct 410 probe!).
     assert!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -1055,7 +1061,10 @@ async fn r7_and_r8_history_gone_online_catchup_and_bulk_modes() {
 
     // Prove that primary genuinely returns 410 history-gone at after=1 (P2-8 / R7).
     let probe_410 = client
-        .get(format!("{}/$/replication/ds/commits?after=1", primary.url))
+        .get(format!(
+            "{}/api/v1/datasets/ds/replication/commits?after=1",
+            primary.url
+        ))
         .send()
         .await
         .unwrap();
@@ -1103,7 +1112,10 @@ async fn r7_and_r8_history_gone_online_catchup_and_bulk_modes() {
     // Resume replica: receives 410 Gone -> downloads capture -> adopt_generation online!
     assert!(
         client
-            .post(format!("{}/$/replication/ds/resume", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/resume",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -1247,7 +1259,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
     // Pause both replicas at seq 1 and write 2 un-replicated lost-tail commits (seq 2, 3) on old primary (R11).
     assert!(
         client
-            .post(format!("{}/$/replication/ds/pause", r1.url))
+            .post(format!("{}/api/v1/datasets/ds/replication/pause", r1.url))
             .send()
             .await
             .unwrap()
@@ -1256,7 +1268,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
     );
     assert!(
         client
-            .post(format!("{}/$/replication/ds/pause", r2.url))
+            .post(format!("{}/api/v1/datasets/ds/replication/pause", r2.url))
             .send()
             .await
             .unwrap()
@@ -1288,7 +1300,10 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
 
     // Demote old primary -> refuses writes with 403 demoted.
     let dem = client
-        .post(format!("{}/$/replication/ds/demote", primary.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/demote",
+            primary.url
+        ))
         .send()
         .await
         .unwrap();
@@ -1306,7 +1321,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
     // Promote r1 at seq 1 -> new datasetId, forkedFrom { id: orig_id, seq: 1 }, accepts writes.
     let prom = post_json(
         &client,
-        format!("{}/$/replication/ds/promote", r1.url),
+        format!("{}/api/v1/datasets/ds/replication/promote", r1.url),
         &json!({ "catchUpSeconds": 0 }),
     )
     .await;
@@ -1366,7 +1381,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
     // R11: Repoint r2 (at seq 1 <= forkSeq 1) to follow promoted r1 -> adopts lineage automatically!
     let fol = post_json(
         &client,
-        format!("{}/$/replication/ds/follow", r2.url),
+        format!("{}/api/v1/datasets/ds/replication/follow", r2.url),
         &json!({ "primary": r1.url, "allowHttp": true }),
     )
     .await;
@@ -1377,7 +1392,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
     // commits past forkSeq 1) to follow promoted r1 -> follower ITSELF detects divergence!
     let fol_old = post_json(
         &client,
-        format!("{}/$/replication/ds/follow", primary.url),
+        format!("{}/api/v1/datasets/ds/replication/follow", primary.url),
         &json!({ "primary": r1.url, "allowHttp": true }),
     )
     .await;
@@ -1387,7 +1402,7 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
     loop {
         let st_p = resp_json(
             client
-                .get(format!("{}/$/replication/ds", primary.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", primary.url))
                 .send()
                 .await
                 .unwrap(),
@@ -1435,7 +1450,10 @@ async fn r10_r11_r12_failover_lineage_following_min_commit_409_and_reseed() {
 
     // Reseed old primary -> restores 200 readiness, catches up to r1, and preserves `.kept-ds-*`!
     let reseed = client
-        .post(format!("{}/$/replication/ds/reseed", primary.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/reseed",
+            primary.url
+        ))
         .send()
         .await
         .unwrap();
@@ -1686,7 +1704,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
     );
 
     // Live disconnect proof (P2-8 / R16): restore live following with 1s max_contact_age,
-    // stop the real primary, and verify `/$/ready/ds`, `/$/replication/ds`, and `/$/metrics`
+    // stop the real primary, and verify `/$/ready/ds`, `/api/v1/datasets/ds/replication`, and `/$/metrics`
     // transition to disconnected organically without manual timestamp edits!
     fh.spec.write().max_contact_age_seconds = Some(1);
     *fh.paused.lock() = false;
@@ -1715,7 +1733,7 @@ async fn r16_zero_lag_disconnect_contact_age_drains_readiness() {
         if ready.status() == 503 {
             let status = resp_json(
                 client
-                    .get(format!("{}/$/replication/ds", r.url))
+                    .get(format!("{}/api/v1/datasets/ds/replication", r.url))
                     .send()
                     .await
                     .unwrap(),
@@ -1946,10 +1964,10 @@ endpoints = ["replication"]
         u1.status()
     );
 
-    // 1. Replication-only token CAN read `/$/replication/ds`, CANNOT query `/ds/sparql` (403).
+    // 1. Replication-only token CAN read `/api/v1/datasets/ds/replication`, CANNOT query `/ds/sparql` (403).
     assert_eq!(
         tls_client
-            .get(format!("{primary_https}/$/replication/ds"))
+            .get(format!("{primary_https}/api/v1/datasets/ds/replication"))
             .bearer_auth(&rep_tok)
             .send()
             .await
@@ -1973,7 +1991,9 @@ endpoints = ["replication"]
     // 2. Graph-limited token CANNOT replicate (403 whole-dataset check).
     assert_eq!(
         tls_client
-            .get(format!("{primary_https}/$/replication/ds/commits"))
+            .get(format!(
+                "{primary_https}/api/v1/datasets/ds/replication/commits"
+            ))
             .bearer_auth(&graph_tok)
             .send()
             .await
@@ -1983,7 +2003,7 @@ endpoints = ["replication"]
     );
 
     // 3. Static mTLS peer (CERT_B + KEY_B) with NO bearer token authenticates for replication
-    //    (200 on `/$/replication/ds`) and is denied on `/ds/sparql` (403)!
+    //    (200 on `/api/v1/datasets/ds/replication`) and is denied on `/ds/sparql` (403)!
     let mut mtls_pem = Vec::new();
     mtls_pem.extend_from_slice(CERT_B.as_bytes());
     mtls_pem.push(b'\n');
@@ -1996,7 +2016,7 @@ endpoints = ["replication"]
         .unwrap();
     assert_eq!(
         mtls_client
-            .get(format!("{primary_https}/$/replication/ds"))
+            .get(format!("{primary_https}/api/v1/datasets/ds/replication"))
             .send()
             .await
             .unwrap()
@@ -2038,7 +2058,7 @@ endpoints = ["replication"]
     roster.replace_inline(Vec::new()).unwrap();
     assert_eq!(
         mtls_client
-            .get(format!("{primary_https}/$/replication/ds"))
+            .get(format!("{primary_https}/api/v1/datasets/ds/replication"))
             .send()
             .await
             .unwrap()
@@ -2144,7 +2164,7 @@ async fn p1_1_and_p1_2_mtls_without_auth_policy_inline_sighup_revocation_and_ano
     // 1. Without a client cert, replication data routes MUST be rejected (401) even with st.auth == None!
     assert_eq!(
         plain_tls_client
-            .get(format!("{base}/$/replication/ds"))
+            .get(format!("{base}/api/v1/datasets/ds/replication"))
             .send()
             .await
             .unwrap()
@@ -2153,7 +2173,7 @@ async fn p1_1_and_p1_2_mtls_without_auth_policy_inline_sighup_revocation_and_ano
     );
     assert_eq!(
         plain_tls_client
-            .get(format!("{base}/$/replication/ds/commits"))
+            .get(format!("{base}/api/v1/datasets/ds/replication/commits"))
             .send()
             .await
             .unwrap()
@@ -2185,7 +2205,7 @@ async fn p1_1_and_p1_2_mtls_without_auth_policy_inline_sighup_revocation_and_ano
         .unwrap();
     assert_eq!(
         mtls_client
-            .get(format!("{base}/$/replication/ds"))
+            .get(format!("{base}/api/v1/datasets/ds/replication"))
             .send()
             .await
             .unwrap()
@@ -2199,7 +2219,7 @@ async fn p1_1_and_p1_2_mtls_without_auth_policy_inline_sighup_revocation_and_ano
     st.replication.reload_on_sighup(&st).await;
     assert_eq!(
         mtls_client
-            .get(format!("{base}/$/replication/ds"))
+            .get(format!("{base}/api/v1/datasets/ds/replication"))
             .send()
             .await
             .unwrap()
@@ -2259,7 +2279,9 @@ level = "read"
     );
     // ...but CANNOT access replication data routes!
     let rep_anon = c
-        .get(format!("http://{addr}/$/replication/ds/commits"))
+        .get(format!(
+            "http://{addr}/api/v1/datasets/ds/replication/commits"
+        ))
         .send()
         .await
         .unwrap();
@@ -2323,7 +2345,7 @@ async fn p1_8_persisted_promoted_and_demoted_roles_honored_on_restart_and_sighup
         wait_for_replica_seq(&client, &r.url, "ds", 1).await;
 
         let prom = client
-            .post(format!("{}/$/replication/ds/promote", r.url))
+            .post(format!("{}/api/v1/datasets/ds/replication/promote", r.url))
             .send()
             .await
             .unwrap();
@@ -2360,7 +2382,7 @@ async fn p1_8_persisted_promoted_and_demoted_roles_honored_on_restart_and_sighup
         // Now demote it, then restart with the same `[[replica]]` config -> MUST remain Demoted!
         assert_eq!(
             client
-                .post(format!("{}/$/replication/ds/demote", r2.url))
+                .post(format!("{}/api/v1/datasets/ds/replication/demote", r2.url))
                 .send()
                 .await
                 .unwrap()
@@ -2420,7 +2442,7 @@ async fn p1_10_capture_cap_concurrency_and_corrupt_piece_rejection() {
     let mut futs = Vec::new();
     for _ in 0..6 {
         let c = client.clone();
-        let u = format!("{}/$/replication/ds/captures", primary.url);
+        let u = format!("{}/api/v1/datasets/ds/replication/captures", primary.url);
         futs.push(tokio::spawn(async move {
             let r = c.post(u).send().await.unwrap();
             (
@@ -2459,7 +2481,10 @@ async fn p1_10_capture_cap_concurrency_and_corrupt_piece_rejection() {
         .unwrap()
         .to_string();
     let manifest_json = client
-        .get(format!("{}/$/replication/ds/captures/{id}", primary.url))
+        .get(format!(
+            "{}/api/v1/datasets/ds/replication/captures/{id}",
+            primary.url
+        ))
         .send()
         .await
         .unwrap()
@@ -2470,7 +2495,7 @@ async fn p1_10_capture_cap_concurrency_and_corrupt_piece_rejection() {
     let (flip, upstream, base) = (Arc::clone(&corrupt), client.clone(), primary.url.clone());
     let mock_router = axum::Router::new()
         .route(
-            "/$/replication/ds/captures",
+            "/api/v1/datasets/ds/replication/captures",
             axum::routing::post(move || {
                 let b = manifest_json.clone();
                 async move {
@@ -2483,7 +2508,7 @@ async fn p1_10_capture_cap_concurrency_and_corrupt_piece_rejection() {
             }),
         )
         .route(
-            "/$/replication/ds/captures/{id}/files/{*path}",
+            "/api/v1/datasets/ds/replication/captures/{id}/files/{*path}",
             axum::routing::get(move |uri: axum::http::Uri| {
                 let (flip, upstream, url) =
                     (Arc::clone(&flip), upstream.clone(), format!("{base}{uri}"));
@@ -2603,7 +2628,7 @@ fn p2_2_readiness_requires_verified_contact_and_monotonic_boottime_lag() {
     assert!(!fh.is_ready(Some(next_ds_id), 5).0);
 }
 
-/// P2-3: `POST /$/replication/{ds}/follow` enforces outbound URL policy even when `allowHttp: true`,
+/// P2-3: `POST /api/v1/datasets/{ds}/replication/follow` enforces outbound URL policy even when `allowHttp: true`,
 /// and URL construction percent-encodes special characters safely.
 #[tokio::test]
 async fn p2_3_follow_enforces_outbound_policy_even_with_allow_http() {
@@ -2618,7 +2643,7 @@ async fn p2_3_follow_enforces_outbound_policy_even_with_allow_http() {
     .await;
     let resp = post_json(
         &client,
-        format!("{}/$/replication/ds/follow", srv.url),
+        format!("{}/api/v1/datasets/ds/replication/follow", srv.url),
         &json!({
             "primary": "http://127.0.0.1:9999",
             "allowHttp": true,
@@ -2628,12 +2653,14 @@ async fn p2_3_follow_enforces_outbound_policy_even_with_allow_http() {
     assert_eq!(resp.status(), 403);
     assert_eq!(resp_json(resp).await["code"], "outbound-blocked");
 
-    let built = sparkles_runtime::replication::config::build_replication_url(
+    let built = sparkles_runtime::replication::config::replication_url(
         "https://primary.example:3030",
-        &["$", "replication", "ds", "commits"],
+        "ds",
+        &["commits"],
         &[("follower", "node#1&evil=yes".into())],
     )
     .unwrap();
+    assert_eq!(built.path(), "/api/v1/datasets/ds/replication/commits");
     assert!(
         built.as_str().contains("follower=node%231%26evil%3Dyes"),
         "expected percent-encoded query parameter, got {built}"
@@ -2696,7 +2723,10 @@ async fn p2_6_startup_cleans_seed_dirs_and_failed_reseed_recovers_follower() {
         .write()
         .primary = "http://127.0.0.1:1".into();
     let bad_reseed = client
-        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/reseed",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -3670,7 +3700,7 @@ async fn p1_6_outbound_policy_client_disables_env_proxy_discovery() {
         let client =
             sparkles_runtime::replication::follower::build_client(&spec, Some(&policy)).unwrap();
         let res = client
-            .get("http://localhost:9/$/replication/ds")
+            .get("http://localhost:9/api/v1/datasets/ds/replication")
             .send()
             .await;
         assert!(
@@ -3980,7 +4010,7 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
     }));
 
     let c1 = client.clone();
-    let create_url = format!("{}/$/replication/ds/captures", primary.url);
+    let create_url = format!("{}/api/v1/datasets/ds/replication/captures", primary.url);
     let req_task = tokio::spawn(async move { c1.post(create_url).send().await });
 
     // Wait until the blocking builder actually entered the build.
@@ -3991,7 +4021,10 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
     // While build is running, slot is held (`Building`) and a 2nd capture gets 429.
     assert_eq!(primary.st.replication.prune_and_count_captures("ds"), 1);
     let too_many = client
-        .post(format!("{}/$/replication/ds/captures", primary.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/captures",
+            primary.url
+        ))
         .send()
         .await
         .unwrap();
@@ -4024,7 +4057,10 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
 
     // A fresh capture must now succeed (slot was not leaked).
     let fresh = client
-        .post(format!("{}/$/replication/ds/captures", primary.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/captures",
+            primary.url
+        ))
         .send()
         .await
         .unwrap();
@@ -4033,7 +4069,7 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
     let fresh_id = fresh_manifest["id"].as_str().unwrap();
     let _ = client
         .delete(format!(
-            "{}/$/replication/ds/captures/{fresh_id}",
+            "{}/api/v1/datasets/ds/replication/captures/{fresh_id}",
             primary.url
         ))
         .send()
@@ -4047,7 +4083,7 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
 
     let proxy_app = Router::new()
         .route(
-            "/$/replication/ds/captures",
+            "/api/v1/datasets/ds/replication/captures",
             post({
                 let up = upstream_url.clone();
                 let cl = upstream_client.clone();
@@ -4056,7 +4092,7 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
                     let cl = cl.clone();
                     async move {
                         let r = cl
-                            .post(format!("{up}/$/replication/ds/captures"))
+                            .post(format!("{up}/api/v1/datasets/ds/replication/captures"))
                             .send()
                             .await
                             .unwrap();
@@ -4068,7 +4104,7 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
             }),
         )
         .route(
-            "/$/replication/ds/captures/{id}/files/{*path}",
+            "/api/v1/datasets/ds/replication/captures/{id}/files/{*path}",
             get({
                 let up = upstream_url.clone();
                 let cl = upstream_client.clone();
@@ -4080,7 +4116,7 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
                         let qs = q.map(|s| format!("?{s}")).unwrap_or_default();
                         let r = cl
                             .get(format!(
-                                "{up}/$/replication/ds/captures/{id}/files/{path}{qs}"
+                                "{up}/api/v1/datasets/ds/replication/captures/{id}/files/{path}{qs}"
                             ))
                             .send()
                             .await
@@ -4098,7 +4134,7 @@ async fn p2_1_capture_cancellation_during_blocking_build_and_lease_delete() {
             }),
         )
         .route(
-            "/$/replication/ds/captures/{id}",
+            "/api/v1/datasets/ds/replication/captures/{id}",
             delete(move |AxPath(_id): AxPath<String>| {
                 let notify = Arc::clone(&delete_entered_srv);
                 async move {
@@ -4227,7 +4263,7 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
     let hits_r = Arc::clone(&hits);
     let ds_id_hdr = local_id.clone();
     let mock_app = Router::new().route(
-        "/$/replication/ds/commits",
+        "/api/v1/datasets/ds/replication/commits",
         get(move || {
             let m = mode_r.load(Ordering::SeqCst);
             hits_r.fetch_add(1, Ordering::SeqCst);
@@ -4273,7 +4309,10 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
     }
     assert_eq!(*fh.primary_head.lock(), Some(2));
     let pause_resp = client
-        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/pause",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -4322,7 +4361,7 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
             *fh.last_error.lock()
         );
         let status = client
-            .get(format!("{}/$/replication/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
             .send()
             .await
             .unwrap();
@@ -4415,7 +4454,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
 
     let mock_app = Router::new()
         .route(
-            "/$/replication/ds/commits",
+            "/api/v1/datasets/ds/replication/commits",
             get({
                 let mode = Arc::clone(&mode);
                 let hits = Arc::clone(&gone_hits);
@@ -4433,7 +4472,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
             }),
         )
         .route(
-            "/$/replication/ds/captures",
+            "/api/v1/datasets/ds/replication/captures",
             post({
                 let mode = Arc::clone(&mode);
                 let up = up_url.clone();
@@ -4447,7 +4486,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
                             (StatusCode::INTERNAL_SERVER_ERROR, "capture failed").into_response()
                         } else {
                             let r = cl
-                                .post(format!("{up}/$/replication/ds/captures"))
+                                .post(format!("{up}/api/v1/datasets/ds/replication/captures"))
                                 .send()
                                 .await
                                 .unwrap();
@@ -4460,7 +4499,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
             }),
         )
         .route(
-            "/$/replication/ds/captures/{id}/files/{*path}",
+            "/api/v1/datasets/ds/replication/captures/{id}/files/{*path}",
             get({
                 let up = up_url.clone();
                 let cl = up_client.clone();
@@ -4472,7 +4511,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
                         let qs = q.map(|s| format!("?{s}")).unwrap_or_default();
                         let r = cl
                             .get(format!(
-                                "{up}/$/replication/ds/captures/{id}/files/{path}{qs}"
+                                "{up}/api/v1/datasets/ds/replication/captures/{id}/files/{path}{qs}"
                             ))
                             .send()
                             .await
@@ -4490,7 +4529,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
             }),
         )
         .route(
-            "/$/replication/ds/captures/{id}",
+            "/api/v1/datasets/ds/replication/captures/{id}",
             delete({
                 let up = up_url.clone();
                 let cl = up_client.clone();
@@ -4499,7 +4538,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
                     let cl = cl.clone();
                     async move {
                         let r = cl
-                            .delete(format!("{up}/$/replication/ds/captures/{id}"))
+                            .delete(format!("{up}/api/v1/datasets/ds/replication/captures/{id}"))
                             .send()
                             .await
                             .unwrap();
@@ -4509,7 +4548,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
             }),
         )
         .route(
-            "/$/replication/ds/settings",
+            "/api/v1/datasets/ds/settings/replication",
             get({
                 let up = up_url.clone();
                 let cl = up_client.clone();
@@ -4523,7 +4562,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
                             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                         }
                         let r = cl
-                            .get(format!("{up}/$/replication/ds/settings"))
+                            .get(format!("{up}/api/v1/datasets/ds/settings/replication"))
                             .send()
                             .await
                             .unwrap();
@@ -4594,7 +4633,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     assert_eq!(*fh.last_contact_boottime_ms.lock(), contact_before);
     let st_mid = resp_json(
         client
-            .get(format!("{}/$/replication/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
             .send()
             .await
             .unwrap(),
@@ -4639,7 +4678,7 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     loop {
         let st = resp_json(
             client
-                .get(format!("{}/$/replication/ds", replica.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
                 .send()
                 .await
                 .unwrap(),
@@ -5785,7 +5824,10 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
     // Pause follower and write 2,000 real commits at ~200 commits/sec across 10 seconds (R16).
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -5839,7 +5881,7 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
     loop {
         let st = resp_json(
             client
-                .get(format!("{}/$/replication/ds", replica.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
                 .send()
                 .await
                 .unwrap(),
@@ -5921,7 +5963,10 @@ async fn r16_sustained_write_pause_lag_drains_and_recovers_readiness() {
     // Resume follower -> enters real CatchingUp with lag 2,000 > max_lag_commits (10).
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/resume", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/resume",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -6031,7 +6076,10 @@ async fn reseed_cutover_failure_restores_follower_and_cleans_staging() {
         .reserve_restore("ds", "test-cutover-blocker")
         .unwrap();
     let resp = client
-        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/reseed",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -6098,7 +6146,10 @@ async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
     wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -6168,7 +6219,7 @@ async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
     // Fire the downstream cascade request in the background and wait until it hits commit 2.
     let cascade_client = client.clone();
     let cascade_url = format!(
-        "{}/$/replication/ds/commits?after=0&datasetId={}",
+        "{}/api/v1/datasets/ds/replication/commits?after=0&datasetId={}",
         replica.url,
         r_store.dataset_id()
     );
@@ -6243,7 +6294,7 @@ async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
     .await;
     let p_resp3 = client
         .get(format!(
-            "{}/$/replication/ds/commits?after=2&datasetId={}",
+            "{}/api/v1/datasets/ds/replication/commits?after=2&datasetId={}",
             primary.url,
             p_store.dataset_id()
         ))
@@ -6277,7 +6328,7 @@ async fn cascade_inflight_commits_fenced_against_same_head_adoption() {
     );
     let next_resp = client
         .get(format!(
-            "{}/$/replication/ds/commits?after=2&datasetId={}",
+            "{}/api/v1/datasets/ds/replication/commits?after=2&datasetId={}",
             replica2.url,
             r_store2.dataset_id()
         ))
@@ -6346,16 +6397,16 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     wait_for_replica_seq(&client, &replica.url, "ds", 10).await;
 
     // Spin up a mock upstream returning:
-    // - `GET /$/replication/ds`: same UUID, stale `head.seq = 10` (equal to applied head)
-    // - `GET /$/replication/ds/commits`: `410 Gone {"head": 10}`
-    // - `POST /$/replication/ds/captures`: `500` (capture failure)
+    // - `GET /api/v1/datasets/ds/replication`: same UUID, stale `head.seq = 10` (equal to applied head)
+    // - `GET /api/v1/datasets/ds/replication/commits`: `410 Gone {"head": 10}`
+    // - `POST /api/v1/datasets/ds/replication/captures`: `500` (capture failure)
     let status_hits = Arc::new(AtomicUsize::new(0));
     let gone_hits = Arc::new(AtomicUsize::new(0));
     let s_hits_c = Arc::clone(&status_hits);
     let g_hits_c = Arc::clone(&gone_hits);
     let mock_app = Router::new()
         .route(
-            "/$/replication/ds",
+            "/api/v1/datasets/ds/replication",
             get(move || {
                 let hits = Arc::clone(&s_hits_c);
                 async move {
@@ -6374,7 +6425,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
             }),
         )
         .route(
-            "/$/replication/ds/commits",
+            "/api/v1/datasets/ds/replication/commits",
             get(move || {
                 let hits = Arc::clone(&g_hits_c);
                 async move {
@@ -6391,7 +6442,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
             }),
         )
         .route(
-            "/$/replication/ds/captures",
+            "/api/v1/datasets/ds/replication/captures",
             post(|| async {
                 (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -6426,7 +6477,10 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     // Pause follower and wait for at least 2 stale status probes (`head.seq = 10`) to complete.
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -6451,7 +6505,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     assert_eq!(*fh.last_contact_boottime_ms.lock(), contact_before);
     let st_paused = resp_json(
         client
-            .get(format!("{}/$/replication/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
             .send()
             .await
             .unwrap(),
@@ -6473,7 +6527,10 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     // Resume follower -> immediately check readiness AND wait for >= 2 failing 410+capture rounds.
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/resume", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/resume",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -6502,7 +6559,7 @@ async fn paused_stale_status_probe_preserves_validated_lag_and_503_readiness_aft
     // After failing 410 + capture rounds, validated lag & 503 readiness must STILL hold.
     let st_after = resp_json(
         client
-            .get(format!("{}/$/replication/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
             .send()
             .await
             .unwrap(),
@@ -6576,7 +6633,10 @@ async fn cascade_commits_fenced_at_response_publication_boundary() {
     wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -6643,7 +6703,10 @@ async fn cascade_commits_fenced_at_response_publication_boundary() {
         }));
 
     let cascade_client = client.clone();
-    let cascade_url = format!("{}/$/replication/ds/commits?after=0", replica.url);
+    let cascade_url = format!(
+        "{}/api/v1/datasets/ds/replication/commits?after=0",
+        replica.url
+    );
     let inflight =
         tokio::spawn(async move { cascade_client.get(cascade_url).send().await.unwrap() });
     barrier
@@ -6702,7 +6765,10 @@ async fn cascade_capture_fenced_during_build_and_at_publication_boundary() {
     wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -6752,7 +6818,7 @@ async fn cascade_capture_fenced_during_build_and_at_publication_boundary() {
         }));
 
         let c = client.clone();
-        let url = format!("{}/$/replication/ds/captures", replica.url);
+        let url = format!("{}/api/v1/datasets/ds/replication/captures", replica.url);
         let inflight = tokio::spawn(async move { c.post(url).send().await.unwrap() });
         barrier
             .expect_arrived(Duration::from_secs(10), "capture_build_hook")
@@ -6794,7 +6860,7 @@ async fn cascade_capture_fenced_during_build_and_at_publication_boundary() {
             }));
 
         let c = client.clone();
-        let url = format!("{}/$/replication/ds/captures", replica.url);
+        let url = format!("{}/api/v1/datasets/ds/replication/captures", replica.url);
         let inflight = tokio::spawn(async move { c.post(url).send().await.unwrap() });
         barrier
             .expect_arrived(Duration::from_secs(10), "capture_before_publish_hook")
@@ -6823,7 +6889,10 @@ async fn cascade_capture_fenced_during_build_and_at_publication_boundary() {
         if let Some(cid) = cid {
             assert_eq!(
                 client
-                    .get(format!("{}/$/replication/ds/captures/{cid}", replica.url))
+                    .get(format!(
+                        "{}/api/v1/datasets/ds/replication/captures/{cid}",
+                        replica.url
+                    ))
                     .send()
                     .await
                     .unwrap()
@@ -6865,7 +6934,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
     wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -6921,7 +6993,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
             "clean pre-switch rollback must re-enable stable history epoch"
         );
         let ok_resp = client
-            .get(format!("{}/$/replication/ds/commits?after=0", replica.url))
+            .get(format!(
+                "{}/api/v1/datasets/ds/replication/commits?after=0",
+                replica.url
+            ))
             .send()
             .await
             .unwrap();
@@ -6949,7 +7024,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
         );
 
         let fenced_commits = client
-            .get(format!("{}/$/replication/ds/commits?after=0", replica.url))
+            .get(format!(
+                "{}/api/v1/datasets/ds/replication/commits?after=0",
+                replica.url
+            ))
             .send()
             .await
             .unwrap();
@@ -6964,7 +7042,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
         );
 
         let fenced_capture = client
-            .post(format!("{}/$/replication/ds/captures", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/captures",
+                replica.url
+            ))
             .send()
             .await
             .unwrap();
@@ -6993,7 +7074,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
     assert!(r_store.history_epoch().is_stable());
     assert_eq!(
         client
-            .get(format!("{}/$/replication/ds/commits?after=0", replica.url))
+            .get(format!(
+                "{}/api/v1/datasets/ds/replication/commits?after=0",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -7018,7 +7102,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
         );
 
         let fenced_commits = client
-            .get(format!("{}/$/replication/ds/commits?after=0", replica.url))
+            .get(format!(
+                "{}/api/v1/datasets/ds/replication/commits?after=0",
+                replica.url
+            ))
             .send()
             .await
             .unwrap();
@@ -7033,7 +7120,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
         );
 
         let fenced_capture = client
-            .post(format!("{}/$/replication/ds/captures", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/captures",
+                replica.url
+            ))
             .send()
             .await
             .unwrap();
@@ -7058,7 +7148,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
     )
     .await;
     let ok_after_reopen = client
-        .get(format!("{}/$/replication/ds/commits?after=1", replica2.url))
+        .get(format!(
+            "{}/api/v1/datasets/ds/replication/commits?after=1",
+            replica2.url
+        ))
         .send()
         .await
         .unwrap();
@@ -7077,7 +7170,10 @@ async fn incomplete_cutover_keeps_cascade_fenced_while_clean_rollback_reopens() 
     assert!(matches!(err, sparkles::error::Error::Invalid(_)));
     assert!(!r_ds2.store.history_epoch().is_stable());
     let fenced_after_fail_rb = client
-        .get(format!("{}/$/replication/ds/commits?after=0", replica2.url))
+        .get(format!(
+            "{}/api/v1/datasets/ds/replication/commits?after=0",
+            replica2.url
+        ))
         .send()
         .await
         .unwrap();
@@ -7155,7 +7251,7 @@ async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness(
 
     // Promote R1 -> P2 (D2, forked at 10) and write commit 11 on P2.
     let prom = client
-        .post(format!("{}/$/replication/ds/promote", p2.url))
+        .post(format!("{}/api/v1/datasets/ds/replication/promote", p2.url))
         .send()
         .await
         .unwrap();
@@ -7176,7 +7272,7 @@ async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness(
     // Pause R2 and advance P1 to head 50 so R2 organically observes primaryHead = 50 (lag 40 > 5).
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", r2.url))
+            .post(format!("{}/api/v1/datasets/ds/replication/pause", r2.url))
             .send()
             .await
             .unwrap()
@@ -7198,7 +7294,7 @@ async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness(
     loop {
         let st = resp_json(
             client
-                .get(format!("{}/$/replication/ds", r2.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", r2.url))
                 .send()
                 .await
                 .unwrap(),
@@ -7218,7 +7314,7 @@ async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness(
     p1.stop().await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/resume", r2.url))
+            .post(format!("{}/api/v1/datasets/ds/replication/resume", r2.url))
             .send()
             .await
             .unwrap()
@@ -7254,7 +7350,7 @@ async fn sighup_failover_to_promoted_primary_behind_old_head_recovers_readiness(
     let st_done = loop {
         let st = resp_json(
             client
-                .get(format!("{}/$/replication/ds", r2.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", r2.url))
                 .send()
                 .await
                 .unwrap(),
@@ -7326,7 +7422,10 @@ async fn cascade_parent_hash_reconstruction_superseded_returns_503_not_410() {
     wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -7402,7 +7501,10 @@ async fn cascade_parent_hash_reconstruction_superseded_returns_503_not_410() {
     }));
 
     let c = client.clone();
-    let url = format!("{}/$/replication/ds/commits?after=1", replica.url);
+    let url = format!(
+        "{}/api/v1/datasets/ds/replication/commits?after=1",
+        replica.url
+    );
     let inflight = tokio::spawn(async move { c.get(url).send().await.unwrap() });
     barrier
         .expect_arrived(
@@ -7461,7 +7563,10 @@ async fn cascade_commits_metrics_lock_contention_does_not_bypass_epoch_fence() {
     wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -7533,7 +7638,10 @@ async fn cascade_commits_metrics_lock_contention_does_not_bypass_epoch_fence() {
     locked_rx.recv().unwrap();
 
     let cascade_client = client.clone();
-    let cascade_url = format!("{}/$/replication/ds/commits?after=0", replica.url);
+    let cascade_url = format!(
+        "{}/api/v1/datasets/ds/replication/commits?after=0",
+        replica.url
+    );
     let inflight =
         tokio::spawn(async move { cascade_client.get(cascade_url).send().await.unwrap() });
 
@@ -7621,7 +7729,10 @@ async fn cascade_history_gone_410_construction_superseded_returns_503_not_410() 
     wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -7683,7 +7794,10 @@ async fn cascade_history_gone_410_construction_superseded_returns_503_not_410() 
     }));
 
     let c = client.clone();
-    let url = format!("{}/$/replication/ds/commits?after=1", replica.url);
+    let url = format!(
+        "{}/api/v1/datasets/ds/replication/commits?after=1",
+        replica.url
+    );
     let inflight = tokio::spawn(async move { c.get(url).send().await.unwrap() });
     barrier
         .expect_arrived(
@@ -7710,7 +7824,10 @@ async fn cascade_history_gone_410_construction_superseded_returns_503_not_410() 
 
     // Without a concurrent epoch change, the same cursor returns 410 history-gone.
     let steady_resp = client
-        .get(format!("{}/$/replication/ds/commits?after=1", replica.url))
+        .get(format!(
+            "{}/api/v1/datasets/ds/replication/commits?after=1",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -7752,7 +7869,10 @@ async fn cascade_history_gone_410_handoff_superseded_returns_503_not_410() {
     wait_for_replica_seq(&client, &replica.url, "ds", 0).await;
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -7827,7 +7947,10 @@ async fn cascade_history_gone_410_handoff_superseded_returns_503_not_410() {
     }));
 
     let c = client.clone();
-    let url = format!("{}/$/replication/ds/commits?after=1", replica.url);
+    let url = format!(
+        "{}/api/v1/datasets/ds/replication/commits?after=1",
+        replica.url
+    );
     let inflight = tokio::spawn(async move { c.get(url).send().await.unwrap() });
     barrier
         .expect_arrived(
@@ -7859,7 +7982,10 @@ async fn cascade_history_gone_410_handoff_superseded_returns_503_not_410() {
 
     // Without a concurrent epoch change, the same cursor still returns 410 history-gone.
     let steady_resp = client
-        .get(format!("{}/$/replication/ds/commits?after=1", replica.url))
+        .get(format!(
+            "{}/api/v1/datasets/ds/replication/commits?after=1",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -7869,7 +7995,7 @@ async fn cascade_history_gone_410_handoff_superseded_returns_503_not_410() {
 
 /// P2-2 (r6): Immediately after `adopt_lineage` publishes a new dataset UUID (even while the
 /// blocking worker is parked before `reset_observations()`, catalog save, and the first
-/// verified poll of the new lineage), `/$/ready/{ds}` must return 503 and `/$/replication/{ds}`
+/// verified poll of the new lineage), `/$/ready/{ds}` must return 503 and `/api/v1/datasets/{ds}/replication`
 /// must not expose the previous lineage's verified contact or primaryHead under the new UUID.
 #[tokio::test]
 async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_poll() {
@@ -7935,7 +8061,7 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
     loop {
         let st = resp_json(
             client
-                .get(format!("{}/$/replication/ds", r2.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", r2.url))
                 .send()
                 .await
                 .unwrap(),
@@ -7962,7 +8088,7 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
 
     // Promote R1 -> P2 (D2) and write commit 3 on P2.
     let prom = client
-        .post(format!("{}/$/replication/ds/promote", p2.url))
+        .post(format!("{}/api/v1/datasets/ds/replication/promote", p2.url))
         .send()
         .await
         .unwrap();
@@ -8026,7 +8152,7 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
     );
     let st_during = resp_json(
         client
-            .get(format!("{}/$/replication/ds", r2.url))
+            .get(format!("{}/api/v1/datasets/ds/replication", r2.url))
             .send()
             .await
             .unwrap(),
@@ -8053,7 +8179,7 @@ async fn readiness_stays_503_after_lineage_uuid_change_before_first_verified_pol
     let st_done = loop {
         let st = resp_json(
             client
-                .get(format!("{}/$/replication/ds", r2.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", r2.url))
                 .send()
                 .await
                 .unwrap(),
@@ -8131,7 +8257,10 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     // 1. Paused quiescent replica: refuse DELETE and rename with 409 Conflict.
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -8219,7 +8348,10 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     // 3. Demote removes the follower; rename and delete then succeed cleanly with healthy /$/ready.
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds/demote", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds/replication/demote",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -8279,7 +8411,10 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     // 4. Promote removes the follower on `ds_p`; delete then succeeds and `/$/ready` stays 200.
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds_p/pause", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds_p/replication/pause",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -8297,7 +8432,10 @@ async fn managed_quiescent_replica_refuses_delete_and_rename_until_follower_remo
     );
     assert_eq!(
         client
-            .post(format!("{}/$/replication/ds_p/promote", replica.url))
+            .post(format!(
+                "{}/api/v1/datasets/ds_p/replication/promote",
+                replica.url
+            ))
             .send()
             .await
             .unwrap()
@@ -8352,7 +8490,10 @@ async fn deleted_dataset_replication_metrics_do_not_reappear_or_consume_slot_on_
     .await;
     // Generate real replication counter traffic on `alpha`.
     let commits_resp = client
-        .get(format!("{}/$/replication/alpha/commits?after=0", srv.url))
+        .get(format!(
+            "{}/api/v1/datasets/alpha/replication/commits?after=0",
+            srv.url
+        ))
         .send()
         .await
         .unwrap();
@@ -8420,7 +8561,10 @@ async fn deleted_dataset_replication_metrics_do_not_reappear_or_consume_slot_on_
     .await;
     assert_eq!(
         client
-            .get(format!("{}/$/replication/beta/commits?after=0", srv.url))
+            .get(format!(
+                "{}/api/v1/datasets/beta/replication/commits?after=0",
+                srv.url
+            ))
             .send()
             .await
             .unwrap()
@@ -8700,7 +8844,10 @@ async fn follow_rejects_invalid_and_dollar_prefixed_aliases_before_registering()
 
     for bad in ["$bad", "$", ".hidden", "ui"] {
         let resp = client
-            .post(format!("{}/$/replication/{bad}/follow", srv.url))
+            .post(format!(
+                "{}/api/v1/datasets/{bad}/replication/follow",
+                srv.url
+            ))
             .header("content-type", "application/json")
             .body(
                 json!({
@@ -8715,7 +8862,7 @@ async fn follow_rejects_invalid_and_dollar_prefixed_aliases_before_registering()
         assert_eq!(
             resp.status(),
             400,
-            "POST /$/replication/{bad}/follow must be rejected with 400 Bad Request"
+            "POST /api/v1/datasets/{bad}/replication/follow must be rejected with 400 Bad Request"
         );
         assert!(
             srv.st.replication.follower(bad).is_none(),
@@ -8786,7 +8933,10 @@ async fn follow_rejects_invalid_and_dollar_prefixed_aliases_before_registering()
     // Valid bootstrapping aliases must still respect the `cap = 1` dataset label limit.
     for alias in ["boot1", "boot2"] {
         let resp = client
-            .post(format!("{}/$/replication/{alias}/follow", srv.url))
+            .post(format!(
+                "{}/api/v1/datasets/{alias}/replication/follow",
+                srv.url
+            ))
             .header("content-type", "application/json")
             .body(
                 json!({
@@ -8874,7 +9024,10 @@ fn catalog_delete_and_rename_do_not_exhaust_blocking_pool_during_role_transition
         // dispatching `store.promote()` onto the single-thread blocking pool.
         assert_eq!(
             client
-                .post(format!("{}/$/replication/ds/pause", replica.url))
+                .post(format!(
+                    "{}/api/v1/datasets/ds/replication/pause",
+                    replica.url
+                ))
                 .send()
                 .await
                 .unwrap()
@@ -8897,7 +9050,10 @@ fn catalog_delete_and_rename_do_not_exhaust_blocking_pool_during_role_transition
             .note_contact(ds_id, 1, 2);
 
         let promote_client = client.clone();
-        let promote_url = format!("{}/$/replication/ds/promote?catchUp=1", replica.url);
+        let promote_url = format!(
+            "{}/api/v1/datasets/ds/replication/promote?catchUp=1",
+            replica.url
+        );
         let promote_task = tokio::spawn(async move {
             promote_client
                 .post(&promote_url)
@@ -9061,7 +9217,10 @@ async fn inflight_memory_commit_stream_after_delete_does_not_resurrect_label_or_
         }));
 
     let stream_client = client.clone();
-    let stream_url = format!("{}/$/replication/alpha/commits?after=0", srv.url);
+    let stream_url = format!(
+        "{}/api/v1/datasets/alpha/replication/commits?after=0",
+        srv.url
+    );
     let stream_task = tokio::spawn(async move {
         let resp = stream_client.get(&stream_url).send().await.unwrap();
         let status = resp.status();
@@ -9149,7 +9308,10 @@ async fn inflight_memory_commit_stream_after_delete_does_not_resurrect_label_or_
     .await;
     assert_eq!(
         client
-            .get(format!("{}/$/replication/beta/commits?after=0", srv.url))
+            .get(format!(
+                "{}/api/v1/datasets/beta/replication/commits?after=0",
+                srv.url
+            ))
             .send()
             .await
             .unwrap()
@@ -9303,10 +9465,10 @@ async fn reseed_preserves_acknowledged_pause_on_success() {
     wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
 
     // Arm the capture barrier and start reseed; once reseed is inside `download_capture_to_dir`,
-    // issue `POST /$/replication/ds/pause` and verify it is acknowledged.
+    // issue `POST /api/v1/datasets/ds/replication/pause` and verify it is acknowledged.
     gate_armed.store(true, Ordering::SeqCst);
     let reseed_client = client.clone();
-    let reseed_url = format!("{}/$/replication/ds/reseed", replica.url);
+    let reseed_url = format!("{}/api/v1/datasets/ds/replication/reseed", replica.url);
     let reseed_task = tokio::spawn(async move { reseed_client.post(reseed_url).send().await });
 
     tokio::time::timeout(Duration::from_secs(10), gate_entered.notified())
@@ -9314,7 +9476,10 @@ async fn reseed_preserves_acknowledged_pause_on_success() {
         .expect("reseed did not reach capture download");
 
     let pause_resp = client
-        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/pause",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9361,7 +9526,7 @@ async fn reseed_preserves_acknowledged_pause_on_success() {
     loop {
         let st = resp_json(
             client
-                .get(format!("{}/$/replication/ds", replica.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
                 .send()
                 .await
                 .unwrap(),
@@ -9387,7 +9552,10 @@ async fn reseed_preserves_acknowledged_pause_on_success() {
 
     // Explicit resume must catch up to commit 2 cleanly.
     let resume_resp = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9439,7 +9607,7 @@ async fn reseed_cutover_failure_preserves_concurrent_pause() {
 
     gate_armed.store(true, Ordering::SeqCst);
     let reseed_client = client.clone();
-    let reseed_url = format!("{}/$/replication/ds/reseed", replica.url);
+    let reseed_url = format!("{}/api/v1/datasets/ds/replication/reseed", replica.url);
     let reseed_task = tokio::spawn(async move { reseed_client.post(reseed_url).send().await });
 
     tokio::time::timeout(Duration::from_secs(10), gate_entered.notified())
@@ -9447,7 +9615,10 @@ async fn reseed_cutover_failure_preserves_concurrent_pause() {
         .expect("reseed did not reach capture download");
 
     let pause_resp = client
-        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/pause",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9490,7 +9661,7 @@ async fn reseed_cutover_failure_preserves_concurrent_pause() {
     loop {
         let st = resp_json(
             client
-                .get(format!("{}/$/replication/ds", replica.url))
+                .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
                 .send()
                 .await
                 .unwrap(),
@@ -9509,7 +9680,10 @@ async fn reseed_cutover_failure_preserves_concurrent_pause() {
     }
 
     let resume_resp = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9562,7 +9736,7 @@ async fn reseed_cutover_failure_preserves_acknowledged_resume_despite_stale_paus
 
     gate_armed.store(true, Ordering::SeqCst);
     let reseed_client = client.clone();
-    let reseed_url = format!("{}/$/replication/ds/reseed", replica.url);
+    let reseed_url = format!("{}/api/v1/datasets/ds/replication/reseed", replica.url);
     let reseed_task = tokio::spawn(async move { reseed_client.post(reseed_url).send().await });
 
     tokio::time::timeout(Duration::from_secs(10), gate_entered.notified())
@@ -9572,13 +9746,19 @@ async fn reseed_cutover_failure_preserves_acknowledged_resume_despite_stale_paus
     // Pause, then resume so `paused == false`, and simulate a stale `FollowerState::Paused`
     // status left on the handle right before `reseed` drains and fails cutover.
     let pause_resp = client
-        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/pause",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
     assert_eq!(pause_resp.status(), 200);
     let resume_resp = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9682,7 +9862,10 @@ async fn paused_diverged_follower_preserves_sticky_divergence_across_resume_and_
 
     // Pause while diverged: pause intent is recorded, but state stays diverged.
     let pause_resp = client
-        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/pause",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9692,7 +9875,10 @@ async fn paused_diverged_follower_preserves_sticky_divergence_across_resume_and_
 
     // Resume MUST still be refused with 409 Conflict ("diverged")!
     let resume_resp = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9705,7 +9891,10 @@ async fn paused_diverged_follower_preserves_sticky_divergence_across_resume_and_
         .reserve_restore("ds", "test-sticky-div-reseed-fail")
         .unwrap();
     let failed_reseed = client
-        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/reseed",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9720,7 +9909,10 @@ async fn paused_diverged_follower_preserves_sticky_divergence_across_resume_and_
     assert!(after_fail.is_diverged());
     assert!(*after_fail.paused.lock());
     let resume_after_fail = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9728,7 +9920,10 @@ async fn paused_diverged_follower_preserves_sticky_divergence_across_resume_and_
 
     // Successful reseed clears divergence while preserving the acknowledged pause.
     let ok_reseed = client
-        .post(format!("{}/$/replication/ds/reseed", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/reseed",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9817,7 +10012,7 @@ async fn in_flight_apply_divergence_during_pause_drain_latches_and_blocks_resume
             let mut resp_bytes = resp.bytes().await.expect("proxy upstream body failed");
 
             if method == Method::GET
-                && path_and_query.starts_with("/$/replication/ds/commits")
+                && path_and_query.starts_with("/api/v1/datasets/ds/replication/commits")
                 && status.is_success()
                 && !resp_bytes.is_empty()
                 && armed.load(Ordering::SeqCst)
@@ -9928,7 +10123,7 @@ async fn in_flight_apply_divergence_during_pause_drain_latches_and_blocks_resume
     // Initiate `POST /pause`: it sets `paused = true` and `state = Paused` immediately,
     // then blocks on `fh.work_lock.lock().await` waiting for the parked apply!
     let pause_client = client.clone();
-    let pause_url = format!("{}/$/replication/ds/pause", replica.url);
+    let pause_url = format!("{}/api/v1/datasets/ds/replication/pause", replica.url);
     let pause_task = tokio::spawn(async move { pause_client.post(pause_url).send().await });
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -9963,7 +10158,10 @@ async fn in_flight_apply_divergence_during_pause_drain_latches_and_blocks_resume
 
     // Immediate external `POST /resume` MUST be refused with 409 Conflict ("diverged")!
     let resume_resp = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -9973,7 +10171,7 @@ async fn in_flight_apply_divergence_during_pause_drain_latches_and_blocks_resume
 
     // Status endpoint also reports diverged (never masked as paused or catching-up).
     let status_resp = client
-        .get(format!("{}/$/replication/ds", replica.url))
+        .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
         .send()
         .await
         .unwrap();
@@ -10060,7 +10258,7 @@ async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and
             let resp_bytes = resp.bytes().await.expect("proxy upstream body failed");
 
             if method == Method::GET
-                && path_and_query.starts_with("/$/replication/ds/commits")
+                && path_and_query.starts_with("/api/v1/datasets/ds/replication/commits")
                 && status.is_success()
                 && !resp_bytes.is_empty()
             {
@@ -10112,7 +10310,10 @@ async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and
     // Pause cleanly at seq 1 so commits 2 and 3 accumulate and are returned together in one
     // `/commits` response on resume.
     let p0 = client
-        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/pause",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -10159,7 +10360,10 @@ async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and
 
     // Resume: follower fetches commits 2 and 3 in a single HTTP response and parks on chunk 1.
     let r0 = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -10177,7 +10381,7 @@ async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and
 
     // Queue `POST /pause` on `work_lock` while chunk 1 is parked.
     let pause_client = client.clone();
-    let pause_url = format!("{}/$/replication/ds/pause", replica.url);
+    let pause_url = format!("{}/api/v1/datasets/ds/replication/pause", replica.url);
     let pause_task = tokio::spawn(async move { pause_client.post(pause_url).send().await });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !*fh.paused.lock() {
@@ -10221,7 +10425,7 @@ async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and
         "chunk 2 must not enter apply-batch while paused"
     );
     let status_resp = client
-        .get(format!("{}/$/replication/ds", replica.url))
+        .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
         .send()
         .await
         .unwrap();
@@ -10230,7 +10434,10 @@ async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and
 
     // Resume again: the unapplied commit 3 must be fetched on the next poll and applied cleanly.
     let r1 = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -10240,7 +10447,7 @@ async fn pause_during_two_envelope_apply_batch_one_stops_before_second_chunk_and
 }
 
 /// Sol Review r3 P2 regression: during a 410 Gone online catch-up, generation adoption drops
-/// its `work_lock` permit before `fetch_and_apply_settings` fetches `/$/replication/{ds}/settings`.
+/// its `work_lock` permit before `fetch_and_apply_settings` fetches `/api/v1/datasets/{ds}/settings/replication`.
 /// If `POST /pause` runs and acknowledges `"paused"` while that settings GET is parked in flight,
 /// releasing the GET must NOT mutate live prefixes or settings while paused; once `POST /resume`
 /// runs, the next poll syncs and installs the new settings cleanly.
@@ -10292,7 +10499,7 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
     //    `after410`, arms `park_settings`, and returns `410 Gone`.
     // 2. Parks the 410 catch-up's `/settings` GET so the single `POST /pause` can drain and
     //    acknowledge before the GET completes.
-    // 3. Signals once the follower issues its first paused status probe (`GET /$/replication/ds`),
+    // 3. Signals once the follower issues its first paused status probe (`GET /api/v1/datasets/ds/replication`),
     //    which can only occur AFTER the 410 catch-up continuation finishes processing the response.
     let park_first_commits = Arc::new(AtomicBool::new(true));
     let park_settings = Arc::new(AtomicBool::new(false));
@@ -10342,7 +10549,7 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
                 .unwrap_or_default();
 
             if method == Method::GET
-                && path_and_query == "/$/replication/ds"
+                && path_and_query == "/api/v1/datasets/ds/replication"
                 && arm_probe.swap(false, Ordering::SeqCst)
                 && let Some(tx) = probe_tx.lock().take()
             {
@@ -10350,7 +10557,7 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
             }
 
             if method == Method::GET
-                && path_and_query.starts_with("/$/replication/ds/commits?")
+                && path_and_query.starts_with("/api/v1/datasets/ds/replication/commits?")
                 && path_and_query.contains("after=1")
                 && park_commits.swap(false, Ordering::SeqCst)
             {
@@ -10370,7 +10577,7 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
             }
 
             if method == Method::GET
-                && path_and_query.starts_with("/$/replication/ds/settings")
+                && path_and_query.starts_with("/api/v1/datasets/ds/settings/replication")
                 && park.swap(false, Ordering::SeqCst)
             {
                 if let Some(tx) = arrived.lock().take() {
@@ -10462,7 +10669,10 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
     // Pause now: generation adoption already released `work_lock`, so `POST /pause` drains
     // immediately and acknowledges `"paused"` while GET `/settings` is still in flight!
     let pause_resp = client
-        .post(format!("{}/$/replication/ds/pause", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/pause",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -10471,7 +10681,7 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
 
     // Arm the paused-status-probe signal, release GET `/settings`, and wait deterministically
     // for the follower to finish processing the settings response and enter its next paused
-    // status probe (`GET /$/replication/ds`) before checking live prefixes.
+    // status probe (`GET /api/v1/datasets/ds/replication`) before checking live prefixes.
     arm_paused_probe.store(true, Ordering::SeqCst);
     settings_release.notify_waiters();
     tokio::time::timeout(Duration::from_secs(10), paused_probe_rx)
@@ -10485,7 +10695,7 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
         "410 catch-up settings GET completing after pause ack must not mutate live prefixes"
     );
     let status_resp = client
-        .get(format!("{}/$/replication/ds", replica.url))
+        .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
         .send()
         .await
         .unwrap();
@@ -10494,7 +10704,10 @@ async fn pause_during_410_catchup_settings_get_keeps_live_settings_unchanged_unt
 
     // Resume: the next poll observes the updated settings tag and installs prefix `after410`.
     let r1 = client
-        .post(format!("{}/$/replication/ds/resume", replica.url))
+        .post(format!(
+            "{}/api/v1/datasets/ds/replication/resume",
+            replica.url
+        ))
         .send()
         .await
         .unwrap();
@@ -10612,7 +10825,7 @@ async fn commits_resume_reconstructs_uncached_parent_hash_with_one_wal_walk_per_
     next_bnode_stats::reset_root(&root);
     let resp = client
         .get(format!(
-            "{}/$/replication/ds/commits?after={after}",
+            "{}/api/v1/datasets/ds/replication/commits?after={after}",
             primary.url
         ))
         .send()
@@ -10647,7 +10860,7 @@ async fn commits_resume_reconstructs_uncached_parent_hash_with_one_wal_walk_per_
     next_bnode_stats::reset_root(&root);
     let resp = client
         .get(format!(
-            "{}/$/replication/ds/commits?after={again}",
+            "{}/api/v1/datasets/ds/replication/commits?after={again}",
             primary.url
         ))
         .send()
@@ -10763,7 +10976,7 @@ async fn a_failed_settings_sync_stays_in_the_status_until_one_succeeds() {
     let (is_down, is_tagged) = (down.clone(), tagged.clone());
     let mock = Router::new()
         .route(
-            "/$/replication/ds/commits",
+            "/api/v1/datasets/ds/replication/commits",
             get(move || {
                 polled.fetch_add(1, Ordering::SeqCst);
                 let (id, tag) = (id.clone(), tag.clone());
@@ -10795,7 +11008,7 @@ async fn a_failed_settings_sync_stays_in_the_status_until_one_succeeds() {
             }),
         )
         .route(
-            "/$/replication/ds/settings",
+            "/api/v1/datasets/ds/settings/replication",
             get(move || {
                 let (refuse, payload) = (refused.load(Ordering::SeqCst), payload.clone());
                 async move {
@@ -10818,7 +11031,7 @@ async fn a_failed_settings_sync_stays_in_the_status_until_one_succeeds() {
 
     let status = || async {
         let r = client
-            .get(format!("{}/$/replication/ds", replica.url))
+            .get(format!("{}/api/v1/datasets/ds/replication", replica.url))
             .send()
             .await
             .unwrap();

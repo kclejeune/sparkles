@@ -145,8 +145,13 @@ impl Rag {
     }
 
     async fn configure(&self, v: Value) -> Value {
-        self.json("tadmin", "PUT", "/$/settings/rag/graphrag", Some(v))
-            .await
+        self.json(
+            "tadmin",
+            "PUT",
+            "/api/v1/datasets/rag/settings/graphrag",
+            Some(v),
+        )
+        .await
     }
 
     /// Run to the end, and return the task with the prompts it sent.
@@ -258,9 +263,18 @@ async fn audiences_read_only_their_own_reports() {
         }
     }
     // nor do the settings name them
-    let (s, _) = f.req("tpub", "GET", "/$/settings/rag/graphrag", None).await;
+    let (s, _) = f
+        .req(
+            "tpub",
+            "GET",
+            "/api/v1/datasets/rag/settings/graphrag",
+            None,
+        )
+        .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, all) = f.req("tpub", "GET", "/$/settings/rag", None).await;
+    let (s, all) = f
+        .req("tpub", "GET", "/api/v1/datasets/rag/settings", None)
+        .await;
     assert!(
         s == StatusCode::FORBIDDEN || !all.contains("internal"),
         "{all}"
@@ -457,7 +471,12 @@ async fn a_migration_keeps_reports_state_and_charges() {
 
     // a second configuration has a state of its own, under its identity
     let cur = f
-        .json("tadmin", "GET", "/$/settings/rag/graphrag", None)
+        .json(
+            "tadmin",
+            "GET",
+            "/api/v1/datasets/rag/settings/graphrag",
+            None,
+        )
         .await;
     let mut v = cur["effective"].clone();
     v["configurations"]["external"] = entry("tpub", EXTERNAL);

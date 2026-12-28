@@ -266,7 +266,7 @@ fn item62_audit_mcp_http_branch_operations_retain_the_actual_caller() {
                 let response = call(
                     &s.app,
                     "POST",
-                    "/$/mcp",
+                    "/mcp",
                     &[
                         ("authorization", &b("alice")),
                         ("content-type", "application/json"),

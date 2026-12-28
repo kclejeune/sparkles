@@ -710,7 +710,7 @@ async fn read_only_servers_refuse_policy_changes() {
     let (st, j) = s.call("POST", "/$/backup-policies", Some(nightly())).await;
     assert_eq!(
         (st, j["code"].as_str()),
-        (StatusCode::FORBIDDEN, Some("server-read-only"))
+        (StatusCode::CONFLICT, Some("server-read-only"))
     );
     // previews still work
     let (st, _) = s
@@ -1080,7 +1080,7 @@ async fn runs_beyond_the_task_queue_are_refused_or_skipped() {
     assert_eq!(task.state, "done", "{:?}", task.message);
 }
 
-/// A read-only server runs no policies: manual runs are `403 server-read-only` and the
+/// A read-only server runs no policies: manual runs are `409 server-read-only` and the
 /// scheduler lets their instants pass.
 #[tokio::test]
 async fn read_only_servers_run_no_policies() {
@@ -1100,7 +1100,7 @@ async fn read_only_servers_run_no_policies() {
     let (st, j) = s.call("POST", "/$/backup-policies/p/run", None).await;
     assert_eq!(
         (st, j["code"].as_str()),
-        (StatusCode::FORBIDDEN, Some("server-read-only")),
+        (StatusCode::CONFLICT, Some("server-read-only")),
         "{j}"
     );
     let mut sched = Scheduler::default();

@@ -137,7 +137,7 @@ async fn enable(app: &Router) {
         app,
         req(
             "PUT",
-            "/$/settings/org/assistant",
+            "/api/v1/datasets/org/settings/assistant",
             json!({ "enabled": true, "ingest": true, "send": "documents" }),
         ),
     )
@@ -846,7 +846,7 @@ async fn confirmation_and_cancel() {
         &app,
         req(
             "PATCH",
-            "/$/settings/org/ingest",
+            "/api/v1/datasets/org/settings/ingest",
             json!({ "confirmTokens": 10 }),
         ),
     )
@@ -1090,7 +1090,7 @@ async fn extraction_of_a_registered_source() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "agentGraphs": ["https://example.org/memory/import/*"] }),
         ),
     )
@@ -1233,7 +1233,7 @@ async fn memory(app: &Router, extra: Value) {
     for (k, v) in extra.as_object().into_iter().flatten() {
         m[k] = v.clone();
     }
-    let (s, v) = send(app, req("PUT", "/$/settings/org/memory", m)).await;
+    let (s, v) = send(app, req("PUT", "/api/v1/datasets/org/settings/memory", m)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
 }
 
@@ -1365,7 +1365,7 @@ async fn consolidation_task() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "consolidation": {} }),
         ),
     )
@@ -1575,7 +1575,7 @@ async fn retention_task() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "agentGraphs": [format!("{AGENTS}*")], "retention": { "after": "2h" } }),
         ),
     )
@@ -2126,7 +2126,7 @@ async fn evidence(app: &Router) {
         app,
         req(
             "PUT",
-            "/$/settings/org/evidence",
+            "/api/v1/datasets/org/settings/evidence",
             json!({"format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": [EV_SOURCES], "proposals": [EV_CLAIMS],
                 "decisions": ["urn:ev:decisions"], "supports": ["urn:ev:supports"],
@@ -2637,7 +2637,7 @@ async fn claims_refusals_write_nothing() {
         &app,
         req(
             "PATCH",
-            "/$/settings/org/ingest",
+            "/api/v1/datasets/org/settings/ingest",
             json!({ "keepText": false }),
         ),
     )
@@ -3077,7 +3077,7 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "redaction": { "serverIngest": "refuse" } }),
         ),
     )
@@ -3112,7 +3112,7 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({
                 "agentGraphs": ["urn:x-sparkles:import/*"],
                 "imports": {
@@ -3165,7 +3165,7 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "redaction": { "serverIngest": "off" } }),
         ),
     )
@@ -3222,7 +3222,7 @@ async fn register_source_redaction_everywhere_enforces_outside_import_base() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "redaction": { "everywhere": true, "personal": ["email"] } }),
         ),
     )
@@ -3335,7 +3335,7 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
         &router,
         req(
             "PUT",
-            "/$/settings/org/assistant",
+            "/api/v1/datasets/org/settings/assistant",
             json!({
                 "enabled": true,
                 "ingest": true,
@@ -3350,7 +3350,7 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
     let (s, v) = send(&router, req("GET", "/$/assistant/org", Value::Null)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["ingest"], false, "{v}");
-    let (s, v) = send(&router, req("PUT", "/$/settings/org/assistant", json!({
+    let (s, v) = send(&router, req("PUT", "/api/v1/datasets/org/settings/assistant", json!({
         "enabled": true, "ingest": true, "send": "documents",
         "roles": { "extract": [{ "provider": "top", "model": "m" }, { "provider": "cheap", "model": "m" }] }
     }))).await;
@@ -3397,7 +3397,7 @@ async fn existing_source_redaction_is_refused_before_extraction_in_both_modes() 
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({
                 "agentGraphs": ["https://example.org/agent/*"],
                 "redaction": { "personal": ["email"] }
@@ -3477,7 +3477,7 @@ async fn dataset_admin_ingestion_observables_depend_only_on_public_detectors() {
                 router,
                 req(
                     "PUT",
-                    "/$/settings/org/memory",
+                    "/api/v1/datasets/org/settings/memory",
                     json!({
                         "redaction": { "everywhere": true, "serverIngest": mode }
                     }),
@@ -3537,7 +3537,7 @@ async fn dataset_admin_ingestion_observables_depend_only_on_public_detectors() {
                 router,
                 req(
                     "PUT",
-                    "/$/settings/org/memory",
+                    "/api/v1/datasets/org/settings/memory",
                     json!({
                         "redaction": { "serverIngest": mode }
                     }),
@@ -3575,7 +3575,7 @@ async fn redaction_covers_titles_filenames_and_explicit_source_iris() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({
                 "redaction": { "everywhere": true }
             }),
@@ -3689,7 +3689,7 @@ async fn server_ingest_off_and_direct_registration_have_independent_scopes() {
             &app,
             req(
                 "PUT",
-                "/$/settings/org/memory",
+                "/api/v1/datasets/org/settings/memory",
                 json!({
                     "agentGraphs": ["urn:imports/*"],
                     "imports": { "base": base },
@@ -3786,7 +3786,7 @@ async fn confirmed_recipients_are_checked_against_current_model_configuration() 
     let original = proposals_mock();
     let replacement = proposals_mock();
     let (st, app) = app(Some([&original.url(), &original.url()]));
-    let uri = "/$/settings/org/assistant";
+    let uri = "/api/v1/datasets/org/settings/assistant";
     let settings = |revision: &Value, recipients: Value, etag: &str| {
         let mut request = req(
             "PATCH",
@@ -3831,7 +3831,11 @@ async fn confirmed_recipients_are_checked_against_current_model_configuration() 
 
     let mut config = st.models().unwrap().config.clone();
     config.providers.get_mut("cheap").unwrap().endpoint = replacement.url();
-    let (status, v) = send(&app, req("PUT", "/$/server/settings/models", json!(config))).await;
+    let (status, v) = send(
+        &app,
+        req("PUT", "/api/v1/server/settings/models", json!(config)),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(etag, read_etag().await);
     let (_, current) = send(&app, req("GET", "/$/assistant/org", Value::Null)).await;
@@ -3856,7 +3860,7 @@ async fn narrowing_the_model_allow_list_blocks_a_stale_extract_override() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/assistant",
+            "/api/v1/datasets/org/settings/assistant",
             json!({
                 "enabled": true, "ingest": true, "send": "documents",
                 "roles": {"extract": [{"provider": "cheap", "model": "m"}]}
@@ -3872,7 +3876,11 @@ async fn narrowing_the_model_allow_list_blocks_a_stale_extract_override() {
     let mut config = st.models().unwrap().config.clone();
     config.providers.get_mut("cheap").unwrap().allowed_models = Some(vec!["new".into()]);
     config.roles.remove(&crate::models::Role::Extract);
-    let (status, v) = send(&app, req("PUT", "/$/server/settings/models", json!(config))).await;
+    let (status, v) = send(
+        &app,
+        req("PUT", "/api/v1/server/settings/models", json!(config)),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     let (_, v) = send(&app, req("GET", "/$/assistant/org", Value::Null)).await;
     assert_eq!(v["status"]["extract"], json!([]), "{v}");
@@ -3958,7 +3966,7 @@ async fn preview_approval_keeps_resolved_destinations_and_entities_after_prefix_
             &app,
             req(
                 "PATCH",
-                "/$/settings/org/prefixes",
+                "/api/v1/datasets/org/settings/prefixes",
                 json!({"doc": "urn:approved:", "ent": "http://example.org/"}),
             ),
         )
@@ -3998,7 +4006,7 @@ async fn preview_approval_keeps_resolved_destinations_and_entities_after_prefix_
             &app,
             req(
                 "PATCH",
-                "/$/settings/org/prefixes",
+                "/api/v1/datasets/org/settings/prefixes",
                 json!({"doc": "urn:redirected:", "ent": "urn:redirected:"}),
             ),
         )
@@ -4045,7 +4053,7 @@ async fn preview_links_with_the_profile_class_seen_by_the_model() {
         &app,
         req(
             "PATCH",
-            "/$/settings/org/prefixes",
+            "/api/v1/datasets/org/settings/prefixes",
             json!({"c": "http://schema.org/"}),
         ),
     )
@@ -4080,7 +4088,7 @@ async fn preview_links_with_the_profile_class_seen_by_the_model() {
         &app,
         req(
             "PATCH",
-            "/$/settings/org/prefixes",
+            "/api/v1/datasets/org/settings/prefixes",
             json!({(prefix): "urn:other:"}),
         ),
     )
@@ -4208,7 +4216,7 @@ async fn expanded_locators_are_checked_for_document_and_claims_ingestion() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({
                 "redaction": {"patterns": [{"name": "sensitive", "regex": "private-schema"}]}
             }),
@@ -4220,7 +4228,7 @@ async fn expanded_locators_are_checked_for_document_and_claims_ingestion() {
         &app,
         req(
             "PATCH",
-            "/$/settings/org/prefixes",
+            "/api/v1/datasets/org/settings/prefixes",
             json!({"source": "urn:private-schema:"}),
         ),
     )
@@ -4282,7 +4290,7 @@ async fn workbook_redaction_counts_include_each_model_sample() {
         &app,
         req(
             "PUT",
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({
                 "redaction": { "patterns": [{ "name": "sample-name", "regex": "Ana" }] }
             }),
@@ -5264,7 +5272,7 @@ async fn claims_multi_profile_reingestion_preserves_same_graph_cross_graph_and_m
         &app,
         req(
             "PUT",
-            "/$/settings/org/evidence",
+            "/api/v1/datasets/org/settings/evidence",
             json!({"format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": [EV_SOURCES, ev_sources_2], "proposals": [EV_CLAIMS],
                 "decisions": ["urn:ev:decisions"], "supports": ["urn:ev:supports"],
@@ -6207,7 +6215,11 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
     };
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/evidence", settings_body()),
+        req(
+            "PUT",
+            "/api/v1/datasets/org/settings/evidence",
+            settings_body(),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -6326,7 +6338,11 @@ async fn claims_lineage_authenticates_intermediate_ancestry_and_graphs() {
     assert!(s.is_success(), "{s} {body}");
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/evidence", settings_body()),
+        req(
+            "PUT",
+            "/api/v1/datasets/org/settings/evidence",
+            settings_body(),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");

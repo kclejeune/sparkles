@@ -86,6 +86,7 @@ pub fn load_rdf(store: &sparkles::store::Store, data: &str, format: oxrdfio::Rdf
 pub struct Fixture {
     pub enabled: bool,
     pub read_only: bool,
+    pub lock_config: bool,
     /// bob's `wiki = "write"` grant
     pub bob_wiki: bool,
     /// bob's `"team-*" = "read"` grant
@@ -106,6 +107,7 @@ impl Default for Fixture {
         Fixture {
             enabled: true,
             read_only: false,
+            lock_config: false,
             bob_wiki: true,
             bob_team: true,
             public_url: "http://localhost:3030",
@@ -201,6 +203,7 @@ pub type OpenStateFn = fn(&Path, &Path, &Fixture) -> (Arc<AppState>, Router);
 /// access for loopback test servers, auth policy, and rate limits) to `st`.
 pub fn configure_auth_state(st: &mut AppState, dir: &Path, config: &Path, f: &Fixture) {
     st.read_only = f.read_only;
+    st.config_registry.lock_config = f.lock_config;
     st.gsp_direct_naming =
         sparkles_runtime::state::GspDirectNaming::parse(&f.gsp_direct_naming).unwrap();
     // SERVICE and LOAD tests call a listener on 127.0.0.1.

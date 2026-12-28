@@ -1,5 +1,5 @@
 //! The governance routes: `/$/vocabularies/{ds}[/{id}]` and
-//! `/$/change-requests/{ds}[/{id}[/reviews|/merge]]`.
+//! `/api/v1/datasets/{ds}/change-requests[/{id}[/reviews|/merge]]`.
 //!
 //! Every route checks the ordinary grants first and the vocabulary's roles on top of
 //! them. A vocabulary or a request on a branch the caller cannot read answers 404.
@@ -50,15 +50,21 @@ pub fn routes() -> Router<Arc<AppState>> {
                 .delete(delete_vocabulary),
         )
         .route(
-            "/$/change-requests/{ds}",
+            "/api/v1/datasets/{ds}/change-requests",
             get(list_requests).post(create_request),
         )
         .route(
-            "/$/change-requests/{ds}/{id}",
+            "/api/v1/datasets/{ds}/change-requests/{id}",
             get(get_request).patch(patch_request),
         )
-        .route("/$/change-requests/{ds}/{id}/reviews", post(review))
-        .route("/$/change-requests/{ds}/{id}/merge", post(merge))
+        .route(
+            "/api/v1/datasets/{ds}/change-requests/{id}/reviews",
+            post(review),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/change-requests/{id}/merge",
+            post(merge),
+        )
 }
 
 fn bad(m: impl Into<String>) -> ApiError {
@@ -1187,7 +1193,7 @@ struct ListQuery {
     after: Option<String>,
 }
 
-/// `GET /$/change-requests/{ds}`: the requests the caller may see, newest first, a page
+/// `GET /api/v1/datasets/{ds}/change-requests`: the requests the caller may see, newest first, a page
 /// at a time (`after` is the last id of the previous page).
 async fn list_requests(
     State(st): St,
@@ -1350,7 +1356,7 @@ fn check_text(title: &str, description: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// `POST /$/change-requests/{ds}`: open a change request that proposes the source
+/// `POST /api/v1/datasets/{ds}/change-requests`: open a change request that proposes the source
 /// branch's edits to the vocabulary's release branch. Needs the editor role, write on
 /// the whole source branch and read on the release branch.
 async fn create_request(
@@ -1484,7 +1490,7 @@ struct PatchBody {
     status: Option<Status>,
 }
 
-/// `PATCH /$/change-requests/{ds}/{id}`: the author edits the title and description,
+/// `PATCH /api/v1/datasets/{ds}/change-requests/{id}`: the author edits the title and description,
 /// moves a draft to review and back, or withdraws the request (`rejected`). An
 /// approver rejects one.
 async fn patch_request(
@@ -1696,7 +1702,7 @@ struct ReviewBody {
     head: Option<u64>,
 }
 
-/// `POST /$/change-requests/{ds}/{id}/reviews`: comment, approve or ask for changes.
+/// `POST /api/v1/datasets/{ds}/change-requests/{id}/reviews`: comment, approve or ask for changes.
 /// Approvals and requests for changes need a reviewing role and a request in review;
 /// an approval names the source head it approves, which must be the head now, and the
 /// author's never counts. A comment needs any role of the vocabulary or authorship.
@@ -1897,7 +1903,7 @@ async fn review(
     .await
 }
 
-/// `POST /$/change-requests/{ds}/{id}/merge`: merge an approved request into its
+/// `POST /api/v1/datasets/{ds}/change-requests/{id}/merge`: merge an approved request into its
 /// release branch. Needs the approver role and the access of an ordinary merge. The
 /// merge is bound to the approved source head and both branch incarnations, takes no
 /// resolutions, conflict rule, squash or replay, and meets the branch's gate suites.

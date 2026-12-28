@@ -85,7 +85,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"kind": string_enum(&["immutable", "append", "meta"]),
         *"size": int(),
     }};
-    put_obj! { put, "CaptureManifest", "Consistent snapshot capture manifest returned by `/$/replication/{ds}/captures`.", a => {
+    put_obj! { put, "CaptureManifest", "Consistent snapshot capture manifest returned by `/api/v1/datasets/{ds}/replication/captures`.", a => {
         *"format": int(),
         *"captureKind": string(),
         "requires": strings(),
@@ -109,7 +109,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         "removedPrefixes": strings(),
         *"files": map_of(string()),
     }};
-    put_obj! { put, "ReplicationPromoteRequest", "Optional body for `POST /$/replication/{ds}/promote`.", a => {
+    put_obj! { put, "ReplicationPromoteRequest", "Optional body for `POST /api/v1/datasets/{ds}/replication/promote`.", a => {
         "catchUpSeconds": int_range(0, 60) => "Seconds to wait for the follower to catch up before promoting.",
     }};
     put_obj! { put, "ReplicationForkedFrom", "Previous dataset UUID and fork commit recorded on promotion.", a => {
@@ -128,7 +128,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"role": string_enum(&["demoted"]),
         *"datasetId": string(),
     }};
-    put_obj! { put, "ReplicationFollowRequest", "Upstream primary target and follower options for `POST /$/replication/{ds}/follow`.", a => {
+    put_obj! { put, "ReplicationFollowRequest", "Upstream primary target and follower options for `POST /api/v1/datasets/{ds}/replication/follow`.", a => {
         *"primary": string(),
         "dataset": string(),
         "tokenFile": string(),

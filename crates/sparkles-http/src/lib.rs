@@ -240,7 +240,7 @@ use text::{text_create_option, text_disable, text_enable, text_rebuild, text_sea
 #[derive(Default)]
 pub struct ExtraRoutes {
     pub router: Router<Arc<AppState>>,
-    /// True only when this router composition mounts the `/$/mcp` endpoint.
+    /// True only when this router composition mounts the `/mcp` endpoint.
     /// OAuth protected-resource discovery (`/.well-known/oauth-protected-resource*`)
     /// derives from this router-level flag rather than shared [`AppState`] so a
     /// core-only router sharing the same state never advertises an absent MCP route.
@@ -335,16 +335,20 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let app = Router::new()
         .route("/$/ping", get(ping).post(ping))
         .route(
-            "/$/openapi.json",
+            "/api/v1/openapi.json",
             get(sparkles_runtime::openapi::serve_json),
         )
         .route(
-            "/$/openapi.yaml",
+            "/api/v1/openapi.yaml",
             get(sparkles_runtime::openapi::serve_yaml),
         )
         .merge(sparkles_runtime::auth::routes(mcp_mounted))
         .route(
             "/$/server",
+            get(server_info).post(server_info).layer(Extension(build)),
+        )
+        .route(
+            "/$/status",
             get(server_info).post(server_info).layer(Extension(build)),
         )
         .route("/$/server/memory", get(server_memory))
@@ -649,7 +653,7 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let app = app.merge(sparkles_runtime::compaction::routes());
     // transfers to the segment tier (`/$/tiering`)
     let app = app.merge(sparkles_runtime::tiering::routes());
-    // F10 Phase 2a replication (`/$/replication/*`, `/$/health/*`)
+    // Replication and role health checks.
     let app = app.merge(sparkles_runtime::replication::routes());
     // vector indexes (`/$/vector`)
     let app = app.merge(sparkles_runtime::vector::routes());
@@ -674,9 +678,7 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let app = app.merge(sparkles_runtime::assistant::routes());
     // backup repositories, per-dataset backups and backup policies
     #[cfg(feature = "backup")]
-    let app = app.merge(sparkles_runtime::backup::http::routes(
-        |st, ds, uri| async move { backup(st, ds, uri).await.into_response() },
-    ));
+    let app = app.merge(sparkles_runtime::backup::http::routes());
     // the formatter, with its own body limit
     #[cfg(feature = "fmt")]
     let app = app.merge(format::routes(&state));
@@ -730,6 +732,12 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let app = app.layer(over(axum::middleware::from_fn_with_state(
         state.clone(),
         sparkles_runtime::server_memory::admit,
+    )));
+    let mut registry = state.config_registry.clone();
+    registry.read_only = state.read_only;
+    let app = app.layer(over(axum::middleware::from_fn_with_state(
+        Arc::new(registry),
+        sparkles_runtime::http::policy::guard,
     )));
     // inside `observe` (limited requests are logged and counted) and CORS (browsers
     // can read the 429); inside the auth layer, which puts the principal in the request

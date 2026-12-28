@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 
 /// RFC 9651 Structured Field header naming replica status on responses (spec F10 §2.5).
 pub const SPARKLES_REPLICATION: &str = "sparkles-replication";
-/// Next commit sequence cursor returned by `GET /$/replication/{ds}/commits`.
+/// Next commit sequence cursor returned by `GET /api/v1/datasets/{ds}/replication/commits`.
 pub const SPARKLES_REPLICATION_NEXT: &str = "sparkles-replication-next";
 /// Followed settings SHA-256 tag returned by primary replication endpoints.
 pub const SPARKLES_SETTINGS_TAG: &str = "sparkles-settings-tag";
@@ -181,7 +181,7 @@ impl ReplicationFailure {
     }
 }
 
-/// Snapshot of follower status for `/$/replication/{ds}`, `/$/ready/{ds}`, and headers.
+/// Snapshot of follower status for `/api/v1/datasets/{ds}/replication`, `/$/ready/{ds}`, and headers.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowerSnapshot {
@@ -1095,7 +1095,7 @@ impl ReplicationManager {
         self.peers.lookup(&hex)
     }
 
-    /// Compute and store the SHA-256 digest of the server's auth policy for `/$/replication/{ds}`.
+    /// Compute and store the SHA-256 digest of the server's auth policy for `/api/v1/datasets/{ds}/replication`.
     pub fn set_auth_policy_digest(&self, policy_bytes: Option<&[u8]>) {
         let digest = match policy_bytes {
             Some(b) => {
@@ -1936,27 +1936,51 @@ impl ReplicationManager {
 /// Mount all replication HTTP and health routes.
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/replication/{ds}", get(primary::status))
-        .route("/$/replication/{ds}/commits", get(primary::commits))
+        .route("/api/v1/datasets/{ds}/replication", get(primary::status))
         .route(
-            "/$/replication/{ds}/captures",
+            "/api/v1/datasets/{ds}/replication/commits",
+            get(primary::commits),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/replication/captures",
             post(primary::create_capture),
         )
         .route(
-            "/$/replication/{ds}/captures/{id}",
+            "/api/v1/datasets/{ds}/replication/captures/{id}",
             get(primary::get_capture).delete(primary::delete_capture),
         )
         .route(
-            "/$/replication/{ds}/captures/{id}/files/{*path}",
+            "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}",
             get(primary::download_piece),
         )
-        .route("/$/replication/{ds}/settings", get(primary::settings))
-        .route("/$/replication/{ds}/promote", post(admin::promote))
-        .route("/$/replication/{ds}/demote", post(admin::demote))
-        .route("/$/replication/{ds}/follow", post(admin::follow))
-        .route("/$/replication/{ds}/pause", post(admin::pause))
-        .route("/$/replication/{ds}/resume", post(admin::resume))
-        .route("/$/replication/{ds}/reseed", post(admin::reseed))
+        .route(
+            "/api/v1/datasets/{ds}/settings/replication",
+            get(primary::settings),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/replication/promote",
+            post(admin::promote),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/replication/demote",
+            post(admin::demote),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/replication/follow",
+            post(admin::follow),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/replication/pause",
+            post(admin::pause),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/replication/resume",
+            post(admin::resume),
+        )
+        .route(
+            "/api/v1/datasets/{ds}/replication/reseed",
+            post(admin::reseed),
+        )
         .route("/$/health/primary", get(admin::health_primary))
         .route("/$/health/replica", get(admin::health_replica))
         .route("/$/health/read", get(admin::health_read))

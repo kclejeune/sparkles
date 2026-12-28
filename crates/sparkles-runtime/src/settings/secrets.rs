@@ -2,7 +2,7 @@
 //!
 //! A provider names its key with `apiKey.secret`. The declared source of a secret is
 //! `--model-secret NAME=env:VAR|file:PATH`, and a server administrator may store a
-//! runtime value with `PUT /$/server/secrets/{name}`, which overrides the declared source
+//! runtime value with `PUT /api/v1/server/secrets/{name}`, which overrides the declared source
 //! unless the settings file locks `secrets.NAME`. A runtime value is kept in
 //! `<dataDir>/secrets/NAME` with mode 0600, in a directory with mode 0700, and the model
 //! configuration reads it as a `file:` source at each request.
@@ -14,7 +14,7 @@
 //!
 //! No route returns a value, and none is logged. The body of a `PUT` is read into a
 //! [`SecretValue`], whose `Debug` prints nothing of it, and errors about the body never
-//! quote it. `GET /$/server/secrets` reports metadata and verifies the live key inventory.
+//! quote it. `GET /api/v1/server/secrets` reports metadata and verifies the live key inventory.
 
 use super::http::who;
 use crate::auth::Principal;
@@ -51,17 +51,17 @@ const MAX_VALUE: usize = 16 * 1024;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/server/secrets", get(list))
+        .route("/api/v1/server/secrets", get(list))
         // Literal paths take precedence for every method, including existing
         // edits to a secret named "rotate".
         .route(
-            "/$/server/secrets/rotate",
+            "/api/v1/server/secrets/rotate",
             post(rotate)
                 .put(|st, p, body| put_secret(st, Path("rotate".into()), p, body))
                 .delete(|st, p| delete_secret(st, Path("rotate".into()), p)),
         )
         .route(
-            "/$/server/secrets/{name}",
+            "/api/v1/server/secrets/{name}",
             put(put_secret).delete(delete_secret),
         )
 }
@@ -1187,7 +1187,7 @@ fn no_dir() -> crate::http::ApiError {
     )
 }
 
-/// `GET /$/server/secrets`: every secret that a source, a stored value, a provider or a
+/// `GET /api/v1/server/secrets`: every secret that a source, a stored value, a provider or a
 /// lock names.
 async fn list(State(st): St) -> ApiResult<Json<Value>> {
     blocking(move || {
@@ -1300,7 +1300,7 @@ async fn rotate(State(st): St, p: Option<Extension<Principal>>) -> ApiResult<Jso
     }).await
 }
 
-/// `PUT /$/server/secrets/{name}` with `{"value": "..."}`: store a runtime value, `204`.
+/// `PUT /api/v1/server/secrets/{name}` with `{"value": "..."}`: store a runtime value, `204`.
 async fn put_secret(
     State(st): St,
     Path(name): Path<String>,
@@ -1357,7 +1357,7 @@ async fn put_secret(
     .await
 }
 
-/// `DELETE /$/server/secrets/{name}`: remove the runtime value, so the declared source
+/// `DELETE /api/v1/server/secrets/{name}`: remove the runtime value, so the declared source
 /// applies again, `204` whether or not there was one.
 async fn delete_secret(
     State(st): St,

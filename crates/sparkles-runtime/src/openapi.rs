@@ -1,4 +1,4 @@
-//! The OpenAPI 3.1 HTTP endpoint adapter (`/$/openapi.json`, `/$/openapi.yaml`),
+//! The OpenAPI 3.1 HTTP endpoint adapter (`/api/v1/openapi.json`, `/api/v1/openapi.yaml`),
 //! delegating specification construction to [`sparkles_openapi`].
 
 use crate::auth::{self, Need, ServerPerm};
@@ -104,13 +104,13 @@ fn respond(headers: &HeaderMap, body: &'static str, etag: &str, media: &'static 
         .into_response()
 }
 
-/// `GET /$/openapi.json`
+/// `GET /api/v1/openapi.json`
 pub async fn serve_json(headers: HeaderMap) -> Response {
     let s = served();
     respond(&headers, &s.json, &s.json_etag, "application/json")
 }
 
-/// `GET /$/openapi.yaml`
+/// `GET /api/v1/openapi.yaml`
 pub async fn serve_yaml(headers: HeaderMap) -> Response {
     let s = served();
     respond(&headers, &s.yaml, &s.yaml_etag, "application/yaml")
@@ -130,6 +130,58 @@ mod tests {
 
     fn set<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
         names.into_iter().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn operation_bindings_are_unique_and_authorized() {
+        let doc = build("0.0.0");
+        let paths = doc["paths"].as_object().unwrap();
+        let mut seen = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for &(route, methods) in auth::ROUTES {
+            if UI_ROUTES.contains(&route) {
+                continue;
+            }
+            let path = openapi_path(route);
+            assert!(seen.insert(path.clone()), "duplicate route {route}");
+            let operations = paths
+                .get(&path)
+                .unwrap_or_else(|| panic!("missing {route}"))
+                .as_object()
+                .unwrap();
+            assert!(!operations.is_empty(), "empty {route}");
+            if methods != ["*"] {
+                assert_eq!(methods.len(), operations.len(), "{route}");
+                assert_eq!(
+                    set(methods.iter().copied()),
+                    operations
+                        .keys()
+                        .map(|method| method.to_ascii_uppercase())
+                        .collect(),
+                    "{route}"
+                );
+            }
+            for (method, operation) in operations {
+                let method: Method = method.to_ascii_uppercase().parse().unwrap();
+                assert!(
+                    need_of(route, &method).is_some(),
+                    "unclassified {method} {route}"
+                );
+                let id = operation["operationId"].as_str().unwrap();
+                assert!(
+                    !id.is_empty() && ids.insert(id),
+                    "invalid or duplicate operation ID {id}"
+                );
+            }
+        }
+        assert_eq!(seen, paths.keys().cloned().collect());
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
+        let json = to_json(&doc);
+        if std::env::var_os("SPARKLES_UPDATE_OPENAPI").is_some() {
+            std::fs::write(path, json).unwrap();
+        } else {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), json);
+        }
     }
 
     /// The value lists of the description are the runtime's own.

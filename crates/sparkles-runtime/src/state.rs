@@ -637,6 +637,7 @@ pub struct AppState {
     pub admission: crate::server_memory::Admission,
     pub default_timeout: std::time::Duration,
     pub read_only: bool,
+    pub config_registry: crate::config::Registry,
     /// Permit validated write previews on a read-only server.
     pub allow_dry_runs: bool,
     /// Largest estimated bulk candidate a preview may build.
@@ -759,7 +760,7 @@ pub struct AppState {
     /// `POST /$/format` (`serve --format-*`)
     #[cfg(feature = "fmt")]
     pub format: FormatConf,
-    /// the MCP endpoint `/$/mcp` (`serve --mcp`); private type-checked slot bound once per instance
+    /// the MCP endpoint `/mcp` (`serve --mcp`); private type-checked slot bound once per instance
     #[cfg(feature = "mcp")]
     mcp_slot: parking_lot::RwLock<McpSlot>,
     /// instance-owned function-pointer hooks injected by `sparkles-mcp` and `sparkles-assist`
@@ -801,7 +802,7 @@ pub struct AppState {
 }
 
 /// Private per-instance MCP endpoint configuration slot. Once bound (by [`AppState::bind_mcp_conf`]
-/// or sealed when a router mounts `/$/mcp` via [`AppState::seal_mcp_conf`]), replacements are
+/// or sealed when a router mounts `/mcp` via [`AppState::seal_mcp_conf`]), replacements are
 /// refused so an endpoint's captured shutdown token stays consistent for the router's lifetime.
 #[cfg(feature = "mcp")]
 #[derive(Default)]
@@ -1205,7 +1206,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Seal the MCP endpoint slot when mounting `/$/mcp` on a router and return the bound
+    /// Seal the MCP endpoint slot when mounting `/mcp` on a router and return the bound
     /// configuration if its concrete type matches `T`.
     #[cfg(feature = "mcp")]
     pub fn seal_mcp_conf<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
@@ -1597,6 +1598,7 @@ impl AppState {
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,
+            config_registry: Default::default(),
             allow_dry_runs: false,
             max_bulk_preview_quads: 10_000_000,
             allow_service: server,

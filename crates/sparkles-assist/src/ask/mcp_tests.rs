@@ -133,7 +133,7 @@ async fn put_assistant(st: &Arc<AppState>, ds: &str, body: Value) {
     let router = crate::http::router(st.clone());
     let req = Request::builder()
         .method("PUT")
-        .uri(format!("/$/settings/{ds}/assistant"))
+        .uri(format!("/api/v1/datasets/{ds}/settings/assistant"))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -145,7 +145,7 @@ async fn put_assistant(st: &Arc<AppState>, ds: &str, body: Value) {
     assert_eq!(
         status,
         StatusCode::OK,
-        "PUT /$/settings/{ds}/assistant failed: {}",
+        "PUT /api/v1/datasets/{ds}/settings/assistant failed: {}",
         String::from_utf8_lossy(&bytes)
     );
 }
@@ -154,7 +154,7 @@ async fn put_memory(st: &Arc<AppState>, ds: &str, body: Value) {
     let router = crate::http::router(st.clone());
     let req = Request::builder()
         .method("PUT")
-        .uri(format!("/$/settings/{ds}/memory"))
+        .uri(format!("/api/v1/datasets/{ds}/settings/memory"))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -166,7 +166,7 @@ async fn put_memory(st: &Arc<AppState>, ds: &str, body: Value) {
     assert_eq!(
         status,
         StatusCode::OK,
-        "PUT /$/settings/{ds}/memory failed: {}",
+        "PUT /api/v1/datasets/{ds}/settings/memory failed: {}",
         String::from_utf8_lossy(&bytes)
     );
 }
@@ -3007,7 +3007,7 @@ async fn ask_over_http_mcp_endpoint() {
         async move {
             let mut rb = Request::builder()
                 .method("POST")
-                .uri("/$/mcp")
+                .uri("/mcp")
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream")
                 .header("mcp-protocol-version", "2026-07-28")
@@ -3043,7 +3043,7 @@ async fn ask_over_http_mcp_endpoint() {
             .unwrap()
             .iter()
             .any(|t| t["name"] == "ask"),
-        "ask should be listed over /$/mcp: {list_resp}"
+        "ask should be listed over /mcp: {list_resp}"
     );
 
     let (status, call_resp) = post_mcp(

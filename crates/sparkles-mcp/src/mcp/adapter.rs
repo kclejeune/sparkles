@@ -84,7 +84,7 @@ const SUPPORTED: [ProtocolVersion; 3] = [
 pub enum Transport {
     /// stdin and stdout: every call runs as the local principal
     Stdio,
-    /// `/$/mcp`: every call runs as the HTTP request's principal
+    /// `/mcp`: every call runs as the HTTP request's principal
     Http,
 }
 

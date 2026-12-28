@@ -30,6 +30,11 @@ async fn datasets_are_described_the_fuseki_way() {
     let server = get(&s.app, "/$/server", "*/*").await.json();
     assert!(server["uptime"].is_u64() && server["startDateTime"].is_string());
     assert_eq!(server["datasets"][0]["ds.name"], "/ds");
+    for method in ["GET", "POST"] {
+        let status = call(&s.app, method, "/$/status", None, vec![]).await.json();
+        assert_eq!(status["datasets"], server["datasets"]);
+        assert_eq!(status["startDateTime"], server["startDateTime"]);
+    }
 }
 
 #[tokio::test]
@@ -182,7 +187,22 @@ async fn stats_count_requests_per_dataset() {
 #[tokio::test]
 async fn tasks_carry_fuseki_names_and_backups_are_listed() {
     let s = server();
-    // Fuseki's alias of /$/backup/{ds}: no body
+    // JSON cannot turn a Fuseki dump into a repository backup.
+    for path in ["/$/backup/ds", "/$/backups/ds"] {
+        let other = server();
+        let r = call(
+            &other.app,
+            "POST",
+            path,
+            Some("application/json"),
+            br#"{"repository":"absent"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let task = r.json();
+        assert_eq!(task["task"], "Backup");
+        super::tasks::wait_done(&other.state, task["id"].as_str().unwrap()).await;
+    }
     let r = call(&s.app, "POST", "/$/backups/ds", None, vec![]).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let t = r.json();
@@ -977,6 +997,33 @@ async fn direct_naming_needs_the_flag() {
     let st = Arc::new(st);
     st.attach("ds", DbType::Mem, None).unwrap();
     let app = router(st);
+    for suffix in [
+        "%74ext/",
+        "sparql%2Fdiff/",
+        "live/ws/",
+        "queries/a/",
+        "mappings/m/run/",
+    ] {
+        let r = call(
+            &app,
+            "PUT",
+            &format!("/ds/{suffix}"),
+            Some("text/turtle"),
+            b"<urn:s> <urn:p> <urn:o> .".to_vec(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{suffix}");
+    }
+    for suffix in ["query/", "%71uery", "spa%72ql/"] {
+        let r = get(
+            &app,
+            &format!("/ds/{suffix}?query=ASK%7B%7D"),
+            "application/sparql-results+json",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{suffix}");
+        assert_eq!(r.json()["boolean"], true);
+    }
     let put = Request::put("/ds/graphs/one")
         .header(header::HOST, "localhost:5230")
         .header(header::CONTENT_TYPE, "text/turtle")

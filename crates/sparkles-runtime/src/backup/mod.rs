@@ -1,7 +1,7 @@
 //! Backup repositories on the server: the registry of repositories and policies
 //! (`<data>/backup/repositories.json`, `policies.json`, and `serve --backup-config`),
 //! the task slots of backup, restore, verify and GC tasks, the HTTP routes
-//! (`/$/repositories`, `/$/backups/{ds}`, `/$/backup-policies`), the policy scheduler,
+//! (`/$/repositories`, `/api/v1/datasets/{ds}/backups`, `/$/backup-policies`), the policy scheduler,
 //! in-place restores, startup recovery, metrics, and the `sparkles repo` and
 //! `sparkles backup` subcommands. The repository engine is the `sparkles-backup` crate.
 //!

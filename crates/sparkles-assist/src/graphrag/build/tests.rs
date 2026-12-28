@@ -153,7 +153,7 @@ impl Fixture {
         assert_eq!(
             patch(
                 &self.app,
-                "/$/settings/org/assistant",
+                "/api/v1/datasets/org/settings/assistant",
                 json!({ "send": "rows" })
             )
             .await,
@@ -1129,7 +1129,7 @@ async fn configured_secret_patterns_apply_to_reports() {
     assert_eq!(
         patch(
             &f.app,
-            "/$/settings/org/memory",
+            "/api/v1/datasets/org/settings/memory",
             json!({ "agentGraphs": ["urn:x-sparkles:import/*"], "imports": { "base": "urn:x-sparkles:import/", "secretPatterns": [{ "name": "acme", "regex": "ACME-[0-9]+" }] } })
         )
         .await,
@@ -1163,7 +1163,7 @@ async fn branches_share_the_daily_ledger() {
     assert_eq!(
         patch(
             &f.app,
-            "/$/settings/disk/assistant",
+            "/api/v1/datasets/disk/settings/assistant",
             json!({ "send": "rows" })
         )
         .await,

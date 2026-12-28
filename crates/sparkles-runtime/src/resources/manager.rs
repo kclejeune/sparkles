@@ -51,7 +51,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 pub async fn no_store(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let private = path == "/$/mcp"
+    let private = path == "/mcp"
         || ["/$/sources", "/$/resources", "/$/source-grants"]
             .into_iter()
             .any(|root| {

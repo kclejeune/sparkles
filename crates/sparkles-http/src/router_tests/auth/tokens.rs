@@ -348,3 +348,37 @@ async fn token_routes_are_absent_without_auth() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn frozen_servers_still_admit_sessions_and_token_revocation() {
+    for (read_only, lock_config) in [(true, false), (false, true), (true, true)] {
+        let mut s = auth_server();
+        let minted = mint_as(&s.app, &[("authorization", &b("bob"))], r#"{"name":"old"}"#).await;
+        let token = minted.json();
+        let id = token["id"].as_str().unwrap();
+        s.fixture.read_only = read_only;
+        s.fixture.lock_config = lock_config;
+        let s = s.restart();
+        let (cookie, csrf) = password_session(&s, "bob").await;
+        let creds = session_creds(&cookie, &csrf);
+        let refused = mint_as(&s.app, &creds, r#"{"name":"new"}"#).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text());
+        if read_only {
+            assert_eq!(refused.err()["code"], "server-read-only");
+        } else {
+            assert_eq!(refused.err()["code"], "locked-by-config");
+            assert_eq!(refused.err()["scope"], "tokens");
+        }
+        let revoked = call(
+            &s.app,
+            "DELETE",
+            &format!("/$/auth/tokens/{id}"),
+            &creds,
+            "",
+        )
+        .await;
+        assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.text());
+        let logout = call(&s.app, "POST", "/$/auth/logout", &creds, "").await;
+        assert_eq!(logout.status, StatusCode::OK, "{}", logout.text());
+    }
+}

@@ -21,7 +21,7 @@ use sparkles::managed::{EvidenceOverrides, ManagedError, ManagedErrorKind, Owner
 use sparkles::task::Control;
 use std::sync::Arc;
 
-/// The kind's name in `serve --settings` and `/$/settings/{ds}/evidence`.
+/// The kind's name in `serve --settings` and `/api/v1/datasets/{ds}/settings/evidence`.
 pub const NAME: &str = "evidence";
 
 /// Top-level members of the `evidence` kind.
@@ -286,7 +286,7 @@ pub fn drift_error(dataset: &str) -> sparkles::Error {
     ManagedError::error(
         ManagedErrorKind::EvidenceSettingsDrift,
         format!(
-            "the declared and recorded evidence settings of /{dataset} differ; an administrator must reconcile them through /$/settings/{dataset}/evidence"
+            "the declared and recorded evidence settings of /{dataset} differ; an administrator must reconcile them through /api/v1/datasets/{dataset}/settings/evidence"
         ),
     )
 }
@@ -490,7 +490,7 @@ pub(super) fn write_error(e: String) -> crate::http::ApiError {
     bad(format!("{NAME}: {e}"))
 }
 
-/// Apply a C19 write (`PUT`, `PATCH`, `DELETE`) on `/$/settings/{ds}/evidence`.
+/// Apply a C19 write (`PUT`, `PATCH`, `DELETE`) on `/api/v1/datasets/{ds}/settings/evidence`.
 /// Records the effective settings and runtime layer through `configure_layered`
 /// so protection is never weakened and `evidence.json` stays canonical and synchronized
 /// with `managed.json`.

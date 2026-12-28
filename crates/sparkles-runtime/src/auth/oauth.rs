@@ -1,11 +1,11 @@
 //! The MCP endpoint as an OAuth 2.1 protected resource (spec C11, item 67).
 //!
 //! * RFC 9728 protected-resource metadata at `/.well-known/oauth-protected-resource`
-//!   and its path-suffixed form `/.well-known/oauth-protected-resource/$/mcp`. Both
-//!   describe the one protected resource, `/$/mcp`, whose identifier is
-//!   `server.public_url` followed by `/$/mcp`. The metadata is served only when the
+//!   and its path-suffixed form `/.well-known/oauth-protected-resource/mcp`. Both
+//!   describe the one protected resource, `/mcp`, whose identifier is
+//!   `server.public_url` followed by `/mcp`. The metadata is served only when the
 //!   server runs with `--mcp` and an `[oidc]` provider; otherwise both answer `404`.
-//! * The resource identifier is an accepted access-token audience at `/$/mcp` only (RFC
+//! * The resource identifier is an accepted access-token audience at `/mcp` only (RFC
 //!   8707). The `api_audience` values keep working on every route.
 //! * Scopes `sparkles:read`, `sparkles:update` and `sparkles:admin`, each optionally
 //!   followed by `:<dataset>` (a name or `*` pattern), become a [`Scope`] that narrows the
@@ -21,10 +21,10 @@ use super::{Level, Scope};
 use std::collections::BTreeMap;
 
 /// The path of the protected resource.
-pub const MCP_PATH: &str = "/$/mcp";
-/// The path-suffixed metadata of `/$/mcp` (RFC 9728, §3.1), which `auth::api` routes
+pub const MCP_PATH: &str = "/mcp";
+/// The path-suffixed metadata of `/mcp` (RFC 9728, §3.1), which `auth::api` routes
 /// with the root form `/.well-known/oauth-protected-resource`.
-pub const WELL_KNOWN_MCP: &str = "/.well-known/oauth-protected-resource/$/mcp";
+pub const WELL_KNOWN_MCP: &str = "/.well-known/oauth-protected-resource/mcp";
 
 /// The prefix every Sparkles scope starts with.
 pub const PREFIX: &str = "sparkles:";
@@ -34,7 +34,7 @@ pub const ADMIN: &str = "sparkles:admin";
 /// `scopes_supported` of the metadata, in hierarchy order.
 pub const SUPPORTED: [&str; 3] = [READ, UPDATE, ADMIN];
 
-/// The resource identifier of `/$/mcp` under `public_url` (without a trailing slash).
+/// The resource identifier of `/mcp` under `public_url` (without a trailing slash).
 pub fn resource(public_url: &str) -> String {
     format!("{}{MCP_PATH}", public_url.trim_end_matches('/'))
 }
@@ -137,7 +137,7 @@ pub fn insufficient_scope(public_url: &str, scope: &str, description: &str) -> S
     )
 }
 
-/// The auth-params a `401` from `/$/mcp` adds to its `Bearer` challenge (RFC 9728
+/// The auth-params a `401` from `/mcp` adds to its `Bearer` challenge (RFC 9728
 /// §5.1): where the metadata is, and with no token, the scope to ask for first.
 pub fn bearer_params(public_url: &str, with_scope: bool) -> String {
     let mut s = format!(", resource_metadata={}", quoted(&metadata_url(public_url)));
@@ -201,16 +201,16 @@ mod tests {
     #[test]
     fn challenges_are_quoted() {
         let p = "https://sparql.example.org";
-        assert_eq!(resource(p), "https://sparql.example.org/$/mcp");
+        assert_eq!(resource(p), "https://sparql.example.org/mcp");
         assert_eq!(
             insufficient_scope(p, UPDATE, "say \"hi\""),
             "Bearer error=\"insufficient_scope\", scope=\"sparkles:update\", \
-             resource_metadata=\"https://sparql.example.org/.well-known/oauth-protected-resource/$/mcp\", \
+             resource_metadata=\"https://sparql.example.org/.well-known/oauth-protected-resource/mcp\", \
              error_description=\"say \\\"hi\\\"\""
         );
         assert_eq!(
             bearer_params(p, true),
-            ", resource_metadata=\"https://sparql.example.org/.well-known/oauth-protected-resource/$/mcp\", scope=\"sparkles:read\""
+            ", resource_metadata=\"https://sparql.example.org/.well-known/oauth-protected-resource/mcp\", scope=\"sparkles:read\""
         );
     }
 }

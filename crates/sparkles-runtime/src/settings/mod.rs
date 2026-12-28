@@ -899,7 +899,7 @@ pub fn etag_of(runtime: &Value) -> String {
 }
 
 impl Resolved {
-    /// The answer of `GET /$/settings/{ds}/{kind}`.
+    /// The answer of `GET /api/v1/datasets/{ds}/settings/{kind}`.
     pub fn json(&self, dataset: &str) -> Value {
         let paths = |l: &[Vec<String>]| l.iter().map(|p| path_string(p)).collect::<Vec<_>>();
         let sources: Map<String, Value> = self
@@ -945,7 +945,7 @@ impl Resolved {
         value.tap_warnings(self)
     }
 
-    /// The answer of `GET /$/server/settings/{kind}`: the members of [`json`](Self::json)
+    /// The answer of `GET /api/v1/server/settings/{kind}`: the members of [`json`](Self::json)
     /// with `scope: "server"` in place of the dataset.
     pub fn json_server(&self) -> Value {
         let mut v = self.json("");
@@ -1259,7 +1259,7 @@ impl Settings {
         }
     }
 
-    /// `GET /$/settings`.
+    /// `GET /api/v1/server/settings`.
     pub fn status_json(&self, st: &AppState) -> Value {
         let d = self.declared();
         let names = st.datasets();

@@ -265,7 +265,7 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
     let r = call(
         &s.app,
         "PATCH",
-        "/$/settings/ppl/forms",
+        "/api/v1/datasets/ppl/settings/forms",
         &[
             ("authorization", &admin),
             ("content-type", "application/json"),

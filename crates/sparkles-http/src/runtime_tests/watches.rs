@@ -488,7 +488,7 @@ async fn a_large_commit_is_one_summary_entry() {
     let (st, v) = s
         .call(
             "PATCH",
-            "/$/server/settings/notifications",
+            "/api/v1/server/settings/notifications",
             "alice",
             json!({"watches": {"largeCommit": 2}}),
         )
@@ -1352,7 +1352,7 @@ async fn mailing(s: &Srv, port: u16) {
     let (st, v) = s
         .call(
             "PATCH",
-            "/$/server/settings/notifications",
+            "/api/v1/server/settings/notifications",
             "alice",
             json!({
                 "enabled": true,

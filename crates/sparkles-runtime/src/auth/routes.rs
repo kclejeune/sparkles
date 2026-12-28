@@ -36,14 +36,15 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/ui/{*path}", &["GET"]),
     ("/$/ping", &["GET", "POST"]),
     ("/$/whoami", &["GET"]),
-    // RFC 9728 metadata of `/$/mcp` as an OAuth protected resource
+    // RFC 9728 metadata of `/mcp` as an OAuth protected resource
     ("/.well-known/oauth-protected-resource", &["GET"]),
-    ("/.well-known/oauth-protected-resource/$/mcp", &["GET"]),
+    ("/.well-known/oauth-protected-resource/mcp", &["GET"]),
     // the OpenAPI description (`openapi`)
-    ("/$/openapi.json", &["GET"]),
-    ("/$/openapi.yaml", &["GET"]),
+    ("/api/v1/openapi.json", &["GET"]),
+    ("/api/v1/openapi.yaml", &["GET"]),
     ("/$/skos/shapes", &["GET"]),
     ("/$/server", &["GET", "POST"]),
+    ("/$/status", &["GET", "POST"]),
     ("/$/metrics", &["GET"]),
     ("/$/server/memory", &["GET"]),
     ("/$/ready", &["GET"]),
@@ -51,18 +52,24 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/health/primary", &["GET"]),
     ("/$/health/replica", &["GET"]),
     ("/$/health/read", &["GET"]),
-    ("/$/replication/{ds}", &["GET"]),
-    ("/$/replication/{ds}/commits", &["GET"]),
-    ("/$/replication/{ds}/captures", &["POST"]),
-    ("/$/replication/{ds}/captures/{id}", &["GET", "DELETE"]),
-    ("/$/replication/{ds}/captures/{id}/files/{*path}", &["GET"]),
-    ("/$/replication/{ds}/settings", &["GET"]),
-    ("/$/replication/{ds}/promote", &["POST"]),
-    ("/$/replication/{ds}/demote", &["POST"]),
-    ("/$/replication/{ds}/follow", &["POST"]),
-    ("/$/replication/{ds}/pause", &["POST"]),
-    ("/$/replication/{ds}/resume", &["POST"]),
-    ("/$/replication/{ds}/reseed", &["POST"]),
+    ("/api/v1/datasets/{ds}/replication", &["GET"]),
+    ("/api/v1/datasets/{ds}/replication/commits", &["GET"]),
+    ("/api/v1/datasets/{ds}/replication/captures", &["POST"]),
+    (
+        "/api/v1/datasets/{ds}/replication/captures/{id}",
+        &["GET", "DELETE"],
+    ),
+    (
+        "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}",
+        &["GET"],
+    ),
+    ("/api/v1/datasets/{ds}/settings/replication", &["GET"]),
+    ("/api/v1/datasets/{ds}/replication/promote", &["POST"]),
+    ("/api/v1/datasets/{ds}/replication/demote", &["POST"]),
+    ("/api/v1/datasets/{ds}/replication/follow", &["POST"]),
+    ("/api/v1/datasets/{ds}/replication/pause", &["POST"]),
+    ("/api/v1/datasets/{ds}/replication/resume", &["POST"]),
+    ("/api/v1/datasets/{ds}/replication/reseed", &["POST"]),
     ("/$/datasets", &["GET", "POST"]),
     // POST: Fuseki's `?state=offline|active`
     ("/$/datasets/{ds}", &["GET", "POST", "DELETE"]),
@@ -125,6 +132,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/forms/{ds}/save", &["POST"]),
     ("/$/compact/{ds}", &["POST"]),
     ("/$/backup/{ds}", &["POST"]),
+    ("/$/backups/{ds}", &["POST"]),
     ("/$/reason/{ds}", &["GET", "POST", "DELETE"]),
     ("/$/reason/{ds}/auto", &["PUT", "DELETE"]),
     ("/$/reason/{ds}/query", &["GET", "PUT", "DELETE"]),
@@ -211,21 +219,21 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/graphrag/{ds}/review", &["POST"]),
     ("/$/graphrag/{ds}/migrate", &["POST"]),
     // layered dataset settings (C19 §6)
-    ("/$/settings", &["GET"]),
-    ("/$/settings/{ds}", &["GET"]),
-    ("/$/settings/{ds}/history", &["GET"]),
+    ("/api/v1/server/settings", &["GET"]),
+    ("/api/v1/datasets/{ds}/settings", &["GET"]),
+    ("/api/v1/datasets/{ds}/settings/history", &["GET"]),
     (
-        "/$/settings/{ds}/{kind}",
+        "/api/v1/datasets/{ds}/settings/{kind}",
         &["GET", "PUT", "PATCH", "DELETE"],
     ),
     // server-wide settings and runtime secrets (C19 §11)
     (
-        "/$/server/settings/{kind}",
+        "/api/v1/server/settings/{kind}",
         &["GET", "PUT", "PATCH", "DELETE"],
     ),
-    ("/$/server/secrets", &["GET"]),
-    ("/$/server/secrets/rotate", &["POST", "PUT", "DELETE"]),
-    ("/$/server/secrets/{name}", &["PUT", "DELETE"]),
+    ("/api/v1/server/secrets", &["GET"]),
+    ("/api/v1/server/secrets/rotate", &["POST", "PUT", "DELETE"]),
+    ("/api/v1/server/secrets/{name}", &["PUT", "DELETE"]),
     // outbound notifications (C21 §8)
     ("/$/notifications", &["GET"]),
     ("/$/notifications/test/{channel}", &["POST"]),
@@ -274,10 +282,10 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/resources/{id}/mint/{ds}", &["POST"]),
     // linked-data publishing front end (C32): filtered by the handlers to datasets and
     // graphs the caller may read
-    ("/$/ld", &["GET"]),
-    ("/$/ld/doc", &["GET"]),
-    ("/$/ld/search", &["GET"]),
-    ("/$/ld/resources/{id}/doc", &["GET"]),
+    ("/ld", &["GET"]),
+    ("/ld/doc", &["GET"]),
+    ("/ld/search", &["GET"]),
+    ("/ld/resources/{id}/doc", &["GET"]),
     ("/$/ontology/{ds}/doc", &["GET"]),
     ("/ols4/api", &["GET"]),
     ("/ols4/api/search", &["GET"]),
@@ -288,9 +296,9 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/ols4/api/ontologies/{id}/terms", &["GET"]),
     ("/ols4/api/ontologies/{id}/terms/{iri}", &["GET"]),
     ("/ols4/api/ontologies/{id}/terms/{iri}/{relation}", &["GET"]),
-    ("/$/ld/ns/{prefix}", &["GET"]),
-    ("/$/ld/ns/{prefix}/", &["GET"]),
-    ("/$/ld/ns/{prefix}/{*local}", &["GET"]),
+    ("/ld/ns/{prefix}", &["GET"]),
+    ("/ld/ns/{prefix}/", &["GET"]),
+    ("/ld/ns/{prefix}/{*local}", &["GET"]),
     ("/$/asks/{ds}", &["GET", "DELETE"]),
     ("/$/asks/{ds}/{id}/feedback", &["POST"]),
     ("/$/queries/{ds}/{name}", &["GET", "PUT", "DELETE"]),
@@ -328,14 +336,29 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // the branches and the vocabulary roles
     ("/$/vocabularies/{ds}", &["GET"]),
     ("/$/vocabularies/{ds}/{id}", &["GET", "PUT", "DELETE"]),
-    ("/$/merge-requests/{ds}", &["GET", "POST"]),
-    ("/$/change-requests/{ds}", &["GET", "POST"]),
-    ("/$/merge-requests/{ds}/{id}", &["GET", "PATCH"]),
-    ("/$/change-requests/{ds}/{id}", &["GET", "PATCH"]),
-    ("/$/merge-requests/{ds}/{id}/reviews", &["POST"]),
-    ("/$/change-requests/{ds}/{id}/reviews", &["POST"]),
-    ("/$/merge-requests/{ds}/{id}/merge", &["POST"]),
-    ("/$/change-requests/{ds}/{id}/merge", &["POST"]),
+    ("/api/v1/datasets/{ds}/merge-requests", &["GET", "POST"]),
+    ("/api/v1/datasets/{ds}/change-requests", &["GET", "POST"]),
+    (
+        "/api/v1/datasets/{ds}/merge-requests/{id}",
+        &["GET", "PATCH"],
+    ),
+    (
+        "/api/v1/datasets/{ds}/change-requests/{id}",
+        &["GET", "PATCH"],
+    ),
+    (
+        "/api/v1/datasets/{ds}/merge-requests/{id}/reviews",
+        &["POST"],
+    ),
+    (
+        "/api/v1/datasets/{ds}/change-requests/{id}/reviews",
+        &["POST"],
+    ),
+    ("/api/v1/datasets/{ds}/merge-requests/{id}/merge", &["POST"]),
+    (
+        "/api/v1/datasets/{ds}/change-requests/{id}/merge",
+        &["POST"],
+    ),
     ("/$/merge/{ds}", &["GET", "POST"]),
     ("/$/revert/{ds}", &["GET", "POST"]),
     ("/$/cherry-pick/{ds}", &["GET", "POST"]),
@@ -369,7 +392,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/format", &["POST"]),
     ("/$/lint", &["POST"]),
     // MCP (`serve --mcp`): every message is checked against the caller's datasets
-    ("/$/mcp", &["*"]),
+    ("/mcp", &["*"]),
     // model providers (spec C18 §3.4): `serve --model-config` and the `models` settings
     ("/$/models", &["GET"]),
     ("/$/models/{name}/test", &["POST"]),
@@ -391,10 +414,19 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/repositories/{repo}/gc", &["POST"]),
     ("/$/repositories/{repo}/locks", &["GET"]),
     ("/$/repositories/{repo}/locks/{id}", &["DELETE"]),
-    ("/$/backups/{ds}", &["GET", "POST"]),
-    ("/$/backups/{ds}/{repo}/{backup}", &["GET", "DELETE"]),
-    ("/$/backups/{ds}/{repo}/{backup}/restore", &["POST"]),
-    ("/$/backups/{ds}/{repo}/{backup}/verify", &["POST"]),
+    ("/api/v1/datasets/{ds}/backups", &["GET", "POST"]),
+    (
+        "/api/v1/datasets/{ds}/backups/{repo}/{backup}",
+        &["GET", "DELETE"],
+    ),
+    (
+        "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore",
+        &["POST"],
+    ),
+    (
+        "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify",
+        &["POST"],
+    ),
     ("/$/backup-policies", &["GET", "POST"]),
     ("/$/backup-policies/preview", &["POST"]),
     ("/$/backup-policies/{policy}", &["GET", "PUT", "DELETE"]),
@@ -540,11 +572,11 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/health/read"
         | "/$/whoami" => Public,
         // describes the binary's API, not its data or configuration
-        "/$/openapi.json" | "/$/openapi.yaml" => Public,
+        "/api/v1/openapi.json" | "/api/v1/openapi.yaml" => Public,
         // the built-in SKOS shapes: text compiled into the binary, not data
         "/$/skos/shapes" => Caller,
         // where MCP clients find the authorization server, before they hold a token
-        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/$/mcp" => {
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => {
             Public
         }
         // inbound git sync webhooks authenticate via HMAC-SHA256 signature headers
@@ -564,7 +596,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/auth/device/{user_code}/approve"
         | "/$/auth/device/{user_code}/deny"
         | "/$/auth/cli/authorize" => Interactive,
-        "/$/server" | "/$/running" | "/$/running/{id}" | "/$/tasks" | "/$/tasks/{id}" => Caller,
+        "/$/server" | "/$/status" | "/$/running" | "/$/running/{id}" | "/$/tasks" | "/$/tasks/{id}" => Caller,
         // filtered by the handlers: datasets the caller may read (stats), administers
         // (backup files); the validators read no dataset
         "/$/stats"
@@ -577,7 +609,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // reads no dataset; `--format-endpoint authenticated|off` is the handler's
         "/$/format" | "/$/lint" => Caller,
         // each tool call reads or writes the datasets its caller may (`mcp::http`)
-        "/$/mcp" => Caller,
+        "/mcp" => Caller,
         // a pure computation over the request's literals
         "/$/geo/convert" => Caller,
         "/$/metrics" | "/$/server/memory" => Server(ServerPerm::Metrics),
@@ -645,19 +677,19 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         }
         "/$/graphrag/{ds}/review" => Dataset(Write),
         // the settings file and the model configuration are the operator's
-        "/$/settings" => Server(ServerPerm::ServerAdmin),
-        "/$/settings/{ds}" => Dataset(Read),
+        "/api/v1/server/settings" => Server(ServerPerm::ServerAdmin),
+        "/api/v1/datasets/{ds}/settings" => Dataset(Read),
         // who changed what, evidence settings included
-        "/$/settings/{ds}/history" => Dataset(Admin),
-        "/$/settings/{ds}/{kind}"
+        "/api/v1/datasets/{ds}/settings/history" => Dataset(Admin),
+        "/api/v1/datasets/{ds}/settings/{kind}"
             if get
                 && !uri.path().rsplit('/').next().is_some_and(|kind| {
                     percent_encoding::percent_decode_str(kind).decode_utf8_lossy()
                         == crate::settings::evidence::NAME
                 }) => Dataset(Read),
-        "/$/settings/{ds}/{kind}" => Dataset(Admin),
+        "/api/v1/datasets/{ds}/settings/{kind}" => Dataset(Admin),
         // the model configuration and its keys: the server's outbound connections
-        "/$/server/settings/{kind}" | "/$/server/secrets" | "/$/server/secrets/rotate" | "/$/server/secrets/{name}" => {
+        "/api/v1/server/settings/{kind}" | "/api/v1/server/secrets" | "/api/v1/server/secrets/rotate" | "/api/v1/server/secrets/{name}" => {
             Server(ServerPerm::ServerAdmin)
         }
         // the operator's notification channels and their deliveries (C21 §8)
@@ -701,10 +733,10 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/source-grants" | "/$/sources/storage" => Server(ServerPerm::ServerAdmin),
         // linked-data publishing front end (C32): handlers enforce dataset, graph and
         // triple read permissions
-        "/$/ld"
-        | "/$/ld/doc"
-        | "/$/ld/search"
-        | "/$/ld/resources/{id}/doc"
+        "/ld"
+        | "/ld/doc"
+        | "/ld/search"
+        | "/ld/resources/{id}/doc"
         | "/$/ontology/{ds}/doc"
         | "/ols4/api"
         | "/ols4/api/search"
@@ -715,9 +747,9 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/ols4/api/ontologies/{id}/terms"
         | "/ols4/api/ontologies/{id}/terms/{iri}"
         | "/ols4/api/ontologies/{id}/terms/{iri}/{relation}"
-        | "/$/ld/ns/{prefix}"
-        | "/$/ld/ns/{prefix}/"
-        | "/$/ld/ns/{prefix}/{*local}" => Caller,
+        | "/ld/ns/{prefix}"
+        | "/ld/ns/{prefix}/"
+        | "/ld/ns/{prefix}/{*local}" => Caller,
         // only the caller's own entries, whatever its role (C18 §6.4)
         "/$/asks/{ds}" | "/$/asks/{ds}/{id}/feedback" => Dataset(Read),
         // endpoints, models, budgets and the secret names of the operator's providers
@@ -737,14 +769,14 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/gate/{ds}/{name}/runs"
         | "/$/vocabularies/{ds}"
         | "/$/vocabularies/{ds}/{id}"
-        | "/$/merge-requests/{ds}"
-        | "/$/change-requests/{ds}"
-        | "/$/merge-requests/{ds}/{id}"
-        | "/$/change-requests/{ds}/{id}"
-        | "/$/merge-requests/{ds}/{id}/reviews"
-        | "/$/change-requests/{ds}/{id}/reviews"
-        | "/$/merge-requests/{ds}/{id}/merge"
-        | "/$/change-requests/{ds}/{id}/merge"
+        | "/api/v1/datasets/{ds}/merge-requests"
+        | "/api/v1/datasets/{ds}/change-requests"
+        | "/api/v1/datasets/{ds}/merge-requests/{id}"
+        | "/api/v1/datasets/{ds}/change-requests/{id}"
+        | "/api/v1/datasets/{ds}/merge-requests/{id}/reviews"
+        | "/api/v1/datasets/{ds}/change-requests/{id}/reviews"
+        | "/api/v1/datasets/{ds}/merge-requests/{id}/merge"
+        | "/api/v1/datasets/{ds}/change-requests/{id}/merge"
         | "/$/merge/{ds}"
         | "/$/revert/{ds}"
         | "/$/cherry-pick/{ds}"
@@ -897,6 +929,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/compact/{ds}"
         | "/$/compaction/{ds}"
         | "/$/backup/{ds}"
+        | "/$/backups/{ds}"
         | "/$/cache/clear/{ds}"
         | "/$/snapshots/{ds}"
         | "/$/snapshots/{ds}/{name}"
@@ -936,23 +969,23 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/backup-policies/{policy}/run"
         | "/$/backup-policies/{policy}/retention"
         | "/$/backup-policies/{policy}/runs" => Server(ServerPerm::ServerAdmin),
-        "/$/backups/{ds}" | "/$/backups/{ds}/{repo}/{backup}" if get => Dataset(Read),
-        "/$/backups/{ds}"
-        | "/$/backups/{ds}/{repo}/{backup}"
-        | "/$/backups/{ds}/{repo}/{backup}/restore"
-        | "/$/backups/{ds}/{repo}/{backup}/verify" => Dataset(Admin),
-        "/$/replication/{ds}"
-        | "/$/replication/{ds}/commits"
-        | "/$/replication/{ds}/captures"
-        | "/$/replication/{ds}/captures/{id}"
-        | "/$/replication/{ds}/captures/{id}/files/{*path}"
-        | "/$/replication/{ds}/settings" => Dataset(Read),
-        "/$/replication/{ds}/promote"
-        | "/$/replication/{ds}/demote"
-        | "/$/replication/{ds}/follow"
-        | "/$/replication/{ds}/pause"
-        | "/$/replication/{ds}/resume"
-        | "/$/replication/{ds}/reseed" => Server(ServerPerm::ServerAdmin),
+        "/api/v1/datasets/{ds}/backups" | "/api/v1/datasets/{ds}/backups/{repo}/{backup}" if get => Dataset(Read),
+        "/api/v1/datasets/{ds}/backups"
+        | "/api/v1/datasets/{ds}/backups/{repo}/{backup}"
+        | "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore"
+        | "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify" => Dataset(Admin),
+        "/api/v1/datasets/{ds}/replication"
+        | "/api/v1/datasets/{ds}/replication/commits"
+        | "/api/v1/datasets/{ds}/replication/captures"
+        | "/api/v1/datasets/{ds}/replication/captures/{id}"
+        | "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}"
+        | "/api/v1/datasets/{ds}/settings/replication" => Dataset(Read),
+        "/api/v1/datasets/{ds}/replication/promote"
+        | "/api/v1/datasets/{ds}/replication/demote"
+        | "/api/v1/datasets/{ds}/replication/follow"
+        | "/api/v1/datasets/{ds}/replication/pause"
+        | "/api/v1/datasets/{ds}/replication/resume"
+        | "/api/v1/datasets/{ds}/replication/reseed" => Server(ServerPerm::ServerAdmin),
         "/{ds}/update"
         | "/{ds}/upload"
         | "/{ds}/facts"
@@ -1099,12 +1132,12 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         "/$/sources/{ds}/manifests/{commit}" => Endpoint::Query,
         "/$/resources/{id}/versions/{version}/lock/propose/{ds}" | "/$/resources/{id}/mint/{ds}" => Endpoint::Update,
         "/{ds}/patch" => Endpoint::Patch,
-        "/$/replication/{ds}"
-        | "/$/replication/{ds}/commits"
-        | "/$/replication/{ds}/captures"
-        | "/$/replication/{ds}/captures/{id}"
-        | "/$/replication/{ds}/captures/{id}/files/{*path}"
-        | "/$/replication/{ds}/settings" => Endpoint::Replication,
+        "/api/v1/datasets/{ds}/replication"
+        | "/api/v1/datasets/{ds}/replication/commits"
+        | "/api/v1/datasets/{ds}/replication/captures"
+        | "/api/v1/datasets/{ds}/replication/captures/{id}"
+        | "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}"
+        | "/api/v1/datasets/{ds}/settings/replication" => Endpoint::Replication,
         "/{ds}/shacl" => Endpoint::Shacl,
         "/{ds}/shex" => Endpoint::Shex,
         "/{ds}/diff" | "/{ds}/changes" | "/{ds}/history" => Endpoint::Diff,
@@ -1155,19 +1188,19 @@ pub fn whole_dataset(route: &str, method: &Method) -> bool {
         | "/$/validation/{ds}/results"
         | "/$/validation/{ds}/backfill"
         | "/$/validation/{ds}/introduced"
-        | "/$/replication/{ds}"
-        | "/$/replication/{ds}/commits"
-        | "/$/replication/{ds}/captures"
-        | "/$/replication/{ds}/captures/{id}"
-        | "/$/replication/{ds}/captures/{id}/files/{*path}"
-        | "/$/replication/{ds}/settings" => true,
+        | "/api/v1/datasets/{ds}/replication"
+        | "/api/v1/datasets/{ds}/replication/commits"
+        | "/api/v1/datasets/{ds}/replication/captures"
+        | "/api/v1/datasets/{ds}/replication/captures/{id}"
+        | "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}"
+        | "/api/v1/datasets/{ds}/settings/replication" => true,
         "/$/reason/{ds}"
         | "/$/reason/{ds}/query"
         | "/$/text/{ds}"
         | "/$/geo/{ds}"
         | "/$/vector/{ds}/{name}"
-        | "/$/backups/{ds}"
-        | "/$/backups/{ds}/{repo}/{backup}"
+        | "/api/v1/datasets/{ds}/backups"
+        | "/api/v1/datasets/{ds}/backups/{repo}/{backup}"
         | "/$/history/{ds}"
         | "/$/rdfs/{ds}"
         | "/$/quota/{ds}"
@@ -1424,7 +1457,7 @@ fn authority_changed(auth: &super::Auth) -> Response {
 /// `WWW-Authenticate` challenges of a 401. `Basic` is left out for script fetches (no
 /// browser login dialog over the UI) and when no user can sign in with a password.
 /// `bearer_params` are more auth-params of the `Bearer` challenge (`, k="v"`), such as
-/// the `resource_metadata` of `/$/mcp`.
+/// the `resource_metadata` of `/mcp`.
 fn challenges(
     realm: &str,
     h: &HeaderMap,
@@ -1507,7 +1540,7 @@ fn forbidden_as(p: &Principal, msg: &str, kind: Denied) -> Response {
 
 /// The `403` of an OIDC access token whose `sparkles:` scopes do not cover an operation
 /// its grants allow (RFC 6750 §3.1): `scope` names the scope to ask for, and the
-/// challenge names the metadata of `/$/mcp`, as the MCP authorization spec asks.
+/// challenge names the metadata of `/mcp`, as the MCP authorization spec asks.
 #[cfg(all(feature = "auth", feature = "mcp"))]
 pub fn insufficient_scope(p: &Principal, public_url: &str, scope: &str, msg: &str) -> Response {
     let mut r = json_error(StatusCode::FORBIDDEN, msg);
@@ -1570,12 +1603,12 @@ pub fn authentication_required(st: &AppState, p: &Principal, headers: &HeaderMap
 }
 
 /// Request extension attached by the router indicating whether that router composition
-/// mounted `/$/mcp`. Derived from router assembly rather than [`AppState`] so a core-only
-/// router sharing the same state with an MCP-enabled router never advertises `/$/mcp`.
+/// mounted `/mcp`. Derived from router assembly rather than [`AppState`] so a core-only
+/// router sharing the same state with an MCP-enabled router never advertises `/mcp`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct McpEndpointMounted(pub bool);
 
-/// [`authentication_required`] at `/$/mcp`: when the endpoint is an OAuth protected
+/// [`authentication_required`] at `/mcp`: when the endpoint is an OAuth protected
 /// resource, the `Bearer` challenge names its metadata and the scope to ask for
 /// (RFC 9728 §5.1).
 #[cfg(feature = "mcp")]
@@ -1622,8 +1655,8 @@ fn authentication_required_with(
     with_report(r, report_of(p, Some(Denied::Unauthenticated)))
 }
 
-/// `server.public_url` and the OIDC issuer when `/$/mcp` is an OAuth protected
-/// resource on the router serving the request: `/$/mcp` must be mounted on that router
+/// `server.public_url` and the OIDC issuer when `/mcp` is an OAuth protected
+/// resource on the router serving the request: `/mcp` must be mounted on that router
 /// (`mcp_mounted`) and the policy must have an `[oidc]` provider, which requires
 /// `server.public_url`. The URLs built from it never come from forwarded headers.
 #[cfg(feature = "auth")]
@@ -1670,12 +1703,12 @@ pub const CSRF_HEADER: &str = "x-sparkles-csrf";
 fn is_replication_data_route(route: &str) -> bool {
     matches!(
         route,
-        "/$/replication/{ds}"
-            | "/$/replication/{ds}/commits"
-            | "/$/replication/{ds}/captures"
-            | "/$/replication/{ds}/captures/{id}"
-            | "/$/replication/{ds}/captures/{id}/files/{*path}"
-            | "/$/replication/{ds}/settings"
+        "/api/v1/datasets/{ds}/replication"
+            | "/api/v1/datasets/{ds}/replication/commits"
+            | "/api/v1/datasets/{ds}/replication/captures"
+            | "/api/v1/datasets/{ds}/replication/captures/{id}"
+            | "/api/v1/datasets/{ds}/replication/captures/{id}/files/{*path}"
+            | "/api/v1/datasets/{ds}/settings/replication"
     )
 }
 
@@ -1793,7 +1826,7 @@ async fn authorized(st: &Arc<AppState>, p: Principal, mut req: Request, next: Ne
         // Management must take exclusive ownership in the handler.
         if matches!(
             route,
-            "/$/datasets/{ds}/rename" | "/$/replication/{ds}/reseed"
+            "/$/datasets/{ds}/rename" | "/api/v1/datasets/{ds}/replication/reseed"
         ) || (route == "/$/datasets/{ds}" && req.method() == Method::DELETE)
             || route.ends_with("/restore")
         {
@@ -1919,7 +1952,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
         }
         let realm = policy.realm.as_str();
         let basic = policy.has_users();
-        // at `/$/mcp` as an OAuth protected resource, the resource identifier is an
+        // at `/mcp` as an OAuth protected resource, the resource identifier is an
         // accepted audience, and a 401 names the metadata
         let mcp_mounted = req
             .extensions()
@@ -2196,8 +2229,8 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
             let branch_routes = route.starts_with("/$/branches/")
                 || route.starts_with("/$/gate/")
                 || route.starts_with("/$/vocabularies/")
-                || route.starts_with("/$/merge-requests/")
-                || route.starts_with("/$/change-requests/")
+                || route.starts_with("/api/v1/datasets/{ds}/merge-requests")
+                || route.starts_with("/api/v1/datasets/{ds}/change-requests")
                 || route.starts_with("/$/merge/")
                 || route.starts_with("/$/revert/")
                 || route.starts_with("/$/cherry-pick/")
@@ -2294,7 +2327,12 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
     // pass
     let report = report_of(&p, None);
     let mut resp = authorized(st, p, req, next).await;
-    if route.starts_with("/$/") && !resp.headers().contains_key(header::CACHE_CONTROL) {
+    if (route.starts_with("/$/")
+        || route.starts_with("/api/v1/")
+        || route == "/ld"
+        || route.starts_with("/ld/"))
+        && !resp.headers().contains_key(header::CACHE_CONTROL)
+    {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -2456,22 +2494,43 @@ mod tests {
         );
         let read = Some(Need::Dataset(Level::Read));
         let adm = Some(Need::Dataset(Level::Admin));
-        assert_eq!(n(Method::GET, "/$/backups/{ds}"), read);
-        assert_eq!(n(Method::POST, "/$/backups/{ds}"), adm);
-        assert_eq!(n(Method::GET, "/$/backups/{ds}/{repo}/{backup}"), read);
-        assert_eq!(n(Method::DELETE, "/$/backups/{ds}/{repo}/{backup}"), adm);
+        assert_eq!(n(Method::GET, "/api/v1/datasets/{ds}/backups"), read);
+        assert_eq!(n(Method::POST, "/api/v1/datasets/{ds}/backups"), adm);
         assert_eq!(
-            n(Method::POST, "/$/backups/{ds}/{repo}/{backup}/restore"),
+            n(Method::GET, "/api/v1/datasets/{ds}/backups/{repo}/{backup}"),
+            read
+        );
+        assert_eq!(
+            n(
+                Method::DELETE,
+                "/api/v1/datasets/{ds}/backups/{repo}/{backup}"
+            ),
             adm
         );
         assert_eq!(
-            n(Method::POST, "/$/backups/{ds}/{repo}/{backup}/verify"),
+            n(
+                Method::POST,
+                "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore"
+            ),
+            adm
+        );
+        assert_eq!(
+            n(
+                Method::POST,
+                "/api/v1/datasets/{ds}/backups/{repo}/{backup}/verify"
+            ),
             adm
         );
         // the dataset of a backup route is its first parameter
-        let uri: Uri = "/$/backups/wiki/local/b1/restore".parse().unwrap();
+        let uri: Uri = "/api/v1/datasets/wiki/backups/local/b1/restore"
+            .parse()
+            .unwrap();
         assert_eq!(
-            ds_of("/$/backups/{ds}/{repo}/{backup}/restore", &uri).as_deref(),
+            ds_of(
+                "/api/v1/datasets/{ds}/backups/{repo}/{backup}/restore",
+                &uri
+            )
+            .as_deref(),
             Some("wiki")
         );
         // cancelling is checked by the handler
