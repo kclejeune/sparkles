@@ -11101,28 +11101,19 @@ fn retarget_scan_for_key(node: &mut Node, key: VarId) {
     node.kind = Kind::Scan(new_spec);
 }
 
-/// Re-target a scan to a permutation whose first free column holds `first` (same bound
-/// prefix, same variables), if one exists.
-pub(super) fn reorder_scan(spec: &ScanSpec, first: VarId) -> Option<ScanSpec> {
-    let order = spec.perm.order();
+/// Select the same permutation for costing and reconstruction without
+/// cloning the scan or its filters while comparing join keys.
+pub(super) fn reorder_perm(spec: &ScanSpec, first: VarId) -> Option<Perm> {
     if spec.perm == Perm::Gspo {
-        return (spec.cols.first().map(|c| c.1) == Some(first)).then(|| spec.clone());
+        return (spec.cols.first()?.1 == first).then_some(spec.perm);
     }
-    // component (S/P/O/G) of each bound prefix entry and of each variable column
-    let bound: Vec<(usize, u64)> = spec
-        .prefix
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (order[i], *v))
-        .collect();
-    let comp_of = |kc: usize| order[kc];
-    let key_comp = comp_of(spec.cols.iter().find(|(_, v)| *v == first)?.0);
-    if key_comp == G {
+    let order = spec.perm.order();
+    let key = order[spec.cols.iter().find(|c| c.1 == first)?.0];
+    let n = spec.prefix.len();
+    if key == G || n >= order.len() {
         return None;
     }
-    let mut bound_comps: Vec<usize> = bound.iter().map(|b| b.0).collect();
-    bound_comps.sort_unstable();
-    let perm = [
+    [
         Perm::Spo,
         Perm::Sop,
         Perm::Pso,
@@ -11133,19 +11124,23 @@ pub(super) fn reorder_scan(spec: &ScanSpec, first: VarId) -> Option<ScanSpec> {
     .into_iter()
     .find(|p| {
         let o = p.order();
-        let mut f: Vec<usize> = o[..bound.len()].to_vec();
-        f.sort_unstable();
-        f == bound_comps && o[bound.len()] == key_comp
-    })?;
+        o[n] == key && o[..n].iter().all(|c| order[..n].contains(c))
+    })
+}
+
+/// Re-target a scan to a permutation whose first free column holds `first` (same bound
+/// prefix, same variables), if one exists.
+pub(super) fn reorder_scan(spec: &ScanSpec, first: VarId) -> Option<ScanSpec> {
+    let perm = reorder_perm(spec, first)?;
     if perm == spec.perm {
         return Some(spec.clone());
     }
     let po = perm.order();
-    let prefix: Vec<u64> = po[..bound.len()]
+    let prefix: Vec<u64> = po[..spec.prefix.len()]
         .iter()
-        .map(|c| bound.iter().find(|b| b.0 == *c).unwrap().1)
+        .map(|&c| spec.prefix[spec.perm.col_of(c)])
         .collect();
-    let remap = |kc: usize| perm.col_of(comp_of(kc));
+    let remap = |kc: usize| perm.col_of(spec.perm.order()[kc]);
     let mut cols: Vec<(usize, VarId)> = spec.cols.iter().map(|&(kc, v)| (remap(kc), v)).collect();
     cols.sort_by_key(|c| c.0);
     let eqs = spec

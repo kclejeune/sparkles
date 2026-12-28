@@ -67,10 +67,17 @@ pub fn search_in(
     Ok(table)
 }
 
+/// Maximum documents visited between cancellation checks in either collector.
+const CHECK_PAGE: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_COUNT_AFTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Count literal hits without ranking or retaining addresses. Only the
 /// execution snapshot can establish whether the scoped query is sufficient.
 pub(crate) fn count_documents(ctx: &Ctx, spec: &TextSpec) -> Result<Option<u64>> {
-    use tantivy::collector::{Collector, Count};
     if !spec.counts_documents()
         || adjustment_base(&ctx.snap).is_some()
         || ctx.snap.mask.is_some()
@@ -91,14 +98,37 @@ pub(crate) fn count_documents(ctx: &Ctx, spec: &TextSpec) -> Result<Option<u64>>
         .weight(EnableScoring::disabled_from_searcher(&r.searcher))
         .map_err(text_err)?;
     let mut total = 0u64;
-    for (segment, reader) in r.searcher.segment_readers().iter().enumerate() {
+    let term = p.scope.query.is::<TermQuery>();
+    for reader in r.searcher.segment_readers() {
         ctx.check()?;
         let _held = p.scope.charge_scorer(ctx, reader)?;
-        let hits = Count
-            .collect_segment(&*weight, segment as u32, reader)
-            .map_err(text_err)?;
+        let alive = reader.alive_bitset();
+        // TermWeight reads doc_freq directly only when no deletions apply.
+        // Other weights may enumerate an entire segment inside count().
+        let hits = if term && alive.is_none() {
+            u64::from(weight.count(reader).map_err(text_err)?)
+        } else {
+            let mut scorer = weight.scorer(reader, 1.0).map_err(text_err)?;
+            let mut doc = scorer.doc();
+            let mut visited = 0usize;
+            let mut hits = 0u64;
+            while doc != TERMINATED {
+                if visited.is_multiple_of(CHECK_PAGE) {
+                    #[cfg(test)]
+                    if visited != 0 && CANCEL_COUNT_AFTER.get() == visited {
+                        CANCEL_COUNT_AFTER.set(0);
+                        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ctx.check()?;
+                }
+                visited += 1;
+                hits += u64::from(alive.is_none_or(|set| set.is_alive(doc)));
+                doc = scorer.advance();
+            }
+            hits
+        };
         total = total
-            .checked_add(hits as u64)
+            .checked_add(hits)
             .ok_or_else(|| text_err("hit count overflow"))?;
     }
     ctx.check()?;
@@ -702,8 +732,6 @@ impl Adjusted<'_> {
         charge: &mut dyn FnMut(u64) -> Result<()>,
         tie: impl Fn(&Ctx, [Id; 4]) -> Result<K>,
     ) -> Result<Vec<(Score, DocAddress)>> {
-        const CHECK_PAGE: usize = 128;
-
         let resolved = &self.resolved;
         let snap = &ctx.snap;
         let committed_stats = CommittedStats(&resolved.searcher);
@@ -2352,6 +2380,33 @@ mod tests {
         exact.mem_limit = bytes;
         assert_eq!(open(&exact).unwrap(), 1);
         assert_eq!(exact.live_bytes(), 0);
+    }
+
+    #[test]
+    fn count_documents_polls_inside_a_segment() {
+        use crate::io::{RdfFormat, Source};
+        let store = Store::in_memory(StoreOptions::default());
+        let data: String = (0..1024)
+            .map(|i| format!("<urn:s{i}> <urn:label> \"fox\" .\n"))
+            .collect();
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.enable_text(TextConfig::default()).unwrap();
+        let ctx = Ctx::new(store.snapshot());
+        let mut spec = text_spec("fox", None);
+        // The default graph adds a required clause to the term query.
+        spec.graph = GraphFilter::Default;
+        assert_eq!(count_documents(&ctx, &spec).unwrap(), Some(1024));
+        CANCEL_COUNT_AFTER.set(128);
+        let result = count_documents(&ctx, &spec);
+        CANCEL_COUNT_AFTER.set(0);
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(ctx.live_bytes(), 0);
     }
 
     #[test]

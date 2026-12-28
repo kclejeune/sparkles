@@ -160,12 +160,32 @@ pub(super) fn candidates(a: &Node, b: &Node, ctx: &Ctx) -> Vec<Node> {
 
 /// The scan under a probe side, without copying the filters over it.
 fn probe_scan(n: &Node) -> Option<(&Node, &ScanSpec)> {
+    scan_with_filters(n, |_| Some(()))
+}
+
+/// Range and spatial windows narrow the scan, so replay their predicates
+/// alongside ordinary filters when the probe chooses another permutation.
+fn scan_with_filters(
+    n: &Node,
+    mut visit: impl FnMut(&[Expr]) -> Option<()>,
+) -> Option<(&Node, &ScanSpec)> {
     let mut n = n;
     loop {
         match &n.kind {
-            Kind::Filter(es) if !es.iter().any(Expr::has_exists) => n = &n.children[0],
-            Kind::Scan(spec) | Kind::RangeScan(spec, _) => return Some((n, spec)),
-            Kind::SpatialScan(spec) => return Some((n, &spec.scan)),
+            Kind::Filter(es) if !es.iter().any(Expr::has_exists) => {
+                visit(es)?;
+                n = &n.children[0];
+            }
+            Kind::Scan(spec) => return Some((n, spec)),
+            Kind::RangeScan(spec, range) => {
+                visit(&range.filter)?;
+                return Some((n, spec));
+            }
+            Kind::SpatialScan(spec) => {
+                visit(&spec.pushed_exprs)?;
+                visit(&spec.filter)?;
+                return Some((n, &spec.scan));
+            }
             _ => return None,
         }
     }
@@ -180,30 +200,13 @@ thread_local! {
 /// The scan under a probe side, with the filters over it.
 pub(super) fn probe_leaf(n: &Node) -> Option<(&Node, &ScanSpec, Vec<Expr>)> {
     let mut filter = Vec::new();
-    let mut n = n;
-    loop {
-        match &n.kind {
-            Kind::Filter(es) if !es.iter().any(Expr::has_exists) => {
-                #[cfg(test)]
-                PROBE_COPIES.with(|copies| copies.set(copies.get() + es.len()));
-                filter.extend(es.iter().cloned());
-                n = &n.children[0];
-            }
-            Kind::Scan(spec) => return Some((n, spec, filter)),
-            // the ranges only narrow the rows the pushed filter accepts
-            Kind::RangeScan(spec, range) => {
-                filter.extend(range.filter.iter().cloned());
-                return Some((n, spec, filter));
-            }
-            // the spatial window only narrows the rows the pushed spatial tests accept
-            Kind::SpatialScan(spec) => {
-                filter.extend(spec.pushed_exprs.iter().cloned());
-                filter.extend(spec.filter.iter().cloned());
-                return Some((n, &spec.scan, filter));
-            }
-            _ => return None,
-        }
-    }
+    let (scan, spec) = scan_with_filters(n, |es| {
+        #[cfg(test)]
+        PROBE_COPIES.with(|copies| copies.set(copies.get() + es.len()));
+        filter.extend(es.iter().cloned());
+        Some(())
+    })?;
+    Some((scan, spec, filter))
 }
 
 fn var_str(ctx: &Ctx, v: VarId) -> String {
@@ -225,7 +228,7 @@ fn filter_str(ctx: &Ctx, filter: &[Expr]) -> String {
 
 fn candidate(drive: &Node, probe: &Node, ctx: &Ctx) -> Option<Node> {
     if matches!(probe.kind, Kind::Union) {
-        return union_offer(drive, probe, ctx).map(|offer| offer.build(drive.clone(), probe));
+        return union_offer(drive, probe, ctx, None).map(|offer| offer.build(drive.clone(), probe));
     }
     let offer = offer(drive, probe, ctx, true)?;
     Some(offer.build(drive.clone(), probe))
@@ -337,16 +340,17 @@ pub(super) fn index_join_bound(
 /// offered.
 pub(super) fn index_join(
     drive: Node,
+    key: VarId,
     probe: &Node,
     ctx: &Ctx,
 ) -> std::result::Result<Node, Box<Node>> {
     if matches!(probe.kind, Kind::Union) {
-        return match union_offer(&drive, probe, ctx) {
+        return match union_offer(&drive, probe, ctx, Some(key)) {
             Some(offer) => Ok(offer.build(drive, probe)),
             None => Err(Box::new(drive)),
         };
     }
-    match offer(&drive, probe, ctx, true) {
+    match offer(&drive, probe, ctx, true).filter(|o| o.key == key) {
         Some(offer) => Ok(offer.build(drive, probe)),
         None => Err(Box::new(drive)),
     }
@@ -678,6 +682,11 @@ mod first_rows_admission_tests {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProbeSide {
     pub key: VarId,
+    // A triple has at most two more non-graph columns. Store only what
+    // differs by key so the DP needs no heap allocation per alternative.
+    other_keys: [VarId; 2],
+    other_per_key: [f64; 2],
+    others: u8,
     pub(super) rows: f64,
     branches: u32,
     per_key: f64,
@@ -692,13 +701,20 @@ pub(super) struct ProbeSide {
 
 /// The pattern under `probe` as the probed side of an index join, if it can be one.
 pub(super) fn probe_side(probe: &Node, ctx: &Ctx) -> Option<ProbeSide> {
-    if matches!(probe.kind, Kind::Union) {
-        return probe
-            .certain
-            .iter()
-            .find_map(|&key| union_side(probe, ctx, key));
+    if !matches!(probe.kind, Kind::Union) {
+        return leaf_side(probe, ctx);
     }
-    leaf_side(probe, ctx)
+    let mut sides = probe
+        .certain
+        .iter()
+        .filter_map(|&key| union_side(probe, ctx, key));
+    let mut side = sides.next()?;
+    for (i, other) in sides.enumerate() {
+        *side.other_keys.get_mut(i)? = other.key;
+        side.other_per_key[i] = other.per_key;
+        side.others += 1;
+    }
+    Some(side)
 }
 
 // Each arm can use a different permutation. Unlike an ordinary scan,
@@ -709,6 +725,9 @@ fn union_side(probe: &Node, ctx: &Ctx, key: VarId) -> Option<ProbeSide> {
     }
     let mut side = ProbeSide {
         key,
+        other_keys: [0; 2],
+        other_per_key: [0.0; 2],
+        others: 0,
         rows: 0.0,
         per_key: 0.0,
         row_filter_cost: 0.0,
@@ -717,13 +736,13 @@ fn union_side(probe: &Node, ctx: &Ctx, key: VarId) -> Option<ProbeSide> {
         branches: probe.children.len().try_into().ok()?,
     };
     for arm in &probe.children {
-        let (scan, spec) = probe_scan(arm)?;
+        let (scan, spec) = scan_with_filters(arm, |es| {
+            es.iter().all(super::exprcache::repeatable).then_some(())
+        })?;
         if !arm.certain.contains(&key)
-            || spec
-                .cols
-                .iter()
-                .all(|&(c, v)| v != key || c == spec.graph_col)
-            || (spec.perm == Perm::Gspo && spec.cols.first() != Some(&(spec.prefix.len(), key)))
+            || spec.cols.iter().find(|c| c.1 == key)?.0 == spec.graph_col
+            || (super::plan::reorder_perm(spec, key)? == spec.perm
+                && spec.cols.first() != Some(&(spec.prefix.len(), key)))
         {
             return None;
         }
@@ -748,6 +767,9 @@ fn leaf_side(probe: &Node, ctx: &Ctx) -> Option<ProbeSide> {
     };
     Some(ProbeSide {
         key,
+        other_keys: [0; 2],
+        other_per_key: [0.0; 2],
+        others: 0,
         branches: 1,
         rows: ctx.snap.estimate(spec.perm, &spec.prefix) as f64,
         per_key,
@@ -791,6 +813,15 @@ pub(super) fn chain_of(n: &Node) -> Option<(VarId, f64)> {
 }
 
 impl ProbeSide {
+    pub(super) fn alternatives(&self) -> impl Iterator<Item = Self> + '_ {
+        std::iter::once(*self).chain((0..usize::from(self.others)).map(|i| Self {
+            key: self.other_keys[i],
+            per_key: self.other_per_key[i],
+            others: 0,
+            ..*self
+        }))
+    }
+
     /// The estimated cost of probing the pattern, which costs `pat_cost` to read whole
     /// with its filters, for `keys_in` distinct keys, if probing is worth offering: the
     /// probes, and the filters on the rows read.
@@ -825,16 +856,19 @@ struct UnionOffer {
     desc: String,
 }
 
-fn union_offer(drive: &Node, union: &Node, ctx: &Ctx) -> Option<UnionOffer> {
-    let (key, cost) = union
-        .certain
-        .iter()
-        .filter(|v| drive.certain.contains(v))
-        .filter_map(|&key| {
-            let side = union_side(union, ctx, key)?;
+fn union_offer(
+    drive: &Node,
+    union: &Node,
+    ctx: &Ctx,
+    selected: Option<VarId>,
+) -> Option<UnionOffer> {
+    let (key, cost) = probe_side(union, ctx)?
+        .alternatives()
+        .filter(|s| selected.is_none_or(|k| k == s.key) && drive.certain.contains(&s.key))
+        .filter_map(|s| {
             Some((
-                key,
-                side.cost(drive.d(key).min(drive.est).max(1.0), union.cost)?,
+                s.key,
+                s.cost(drive.d(s.key).min(drive.est).max(1.0), union.cost)?,
             ))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
@@ -849,13 +883,6 @@ fn union_offer(drive: &Node, union: &Node, ctx: &Ctx) -> Option<UnionOffer> {
     let mut desc = format!("on {} | UNION", var_str(ctx, key));
     for arm in &union.children {
         let (_, scan, filter) = probe_leaf(arm)?;
-        if !arm.certain.contains(&key)
-            || filter
-                .iter()
-                .any(|e| super::exprcache::impurity(e).is_some())
-        {
-            return None;
-        }
         desc.push_str(" | ");
         desc.push_str(&arm.desc);
         let scan = super::plan::reorder_scan(scan, key)?;
@@ -1577,6 +1604,21 @@ fn prefetch_window(
 /// change lies between it and the cluster (the scan would merge those row by row).
 /// Returns the clusters as range index spans and the base blocks they read.
 fn clusters(ctx: &Ctx, perm: Perm, ranges: &Ranges) -> (Vec<(usize, usize)>, usize) {
+    let mut out = Vec::new();
+    let blocks = visit_clusters(ctx, perm, ranges, |span| {
+        out.push(span);
+        Ok(())
+    })
+    .expect("collecting spans is infallible");
+    (out, blocks)
+}
+
+fn visit_clusters(
+    ctx: &Ctx,
+    perm: Perm,
+    ranges: &Ranges,
+    mut emit: impl FnMut((usize, usize)) -> Result<()>,
+) -> Result<usize> {
     let idx = ctx.snap.perm(perm);
     let pi = perm.index();
     let (ins, del) = (&ctx.snap.delta.ins[pi], &ctx.snap.delta.del[pi]);
@@ -1584,7 +1626,6 @@ fn clusters(ctx: &Ctx, perm: Perm, ranges: &Ranges) -> (Vec<(usize, usize)>, usi
     // Even adjacent base blocks can enclose a large virtual product.
     let layered = ctx.snap.derived_layer().is_some();
     let gallop = ctx.opt.gallop_index_join;
-    let mut out = Vec::new();
     let mut blocks = 0;
     // (first range, first block, end block, upper end of the last range)
     let mut cur: Option<(usize, usize, usize, Key)> = None;
@@ -1608,7 +1649,7 @@ fn clusters(ctx: &Ctx, perm: Perm, ranges: &Ranges) -> (Vec<(usize, usize)>, usi
             }
             _ => {
                 if let Some((s, c0, c1, _)) = cur {
-                    out.push((s, i));
+                    emit((s, i))?;
                     blocks += c1 - c0;
                 }
                 cur = Some((i, b0, b1, hi));
@@ -1616,10 +1657,10 @@ fn clusters(ctx: &Ctx, perm: Perm, ranges: &Ranges) -> (Vec<(usize, usize)>, usi
         }
     }
     if let Some((s, c0, c1, _)) = cur {
-        out.push((s, ranges.len()));
+        emit((s, ranges.len()))?;
         blocks += c1 - c0;
     }
-    (out, blocks)
+    Ok(blocks)
 }
 
 /// How the rows of a permutation are checked: a scan's graph filter, repeated
@@ -1668,6 +1709,14 @@ fn poll_cancel(ctx: &Ctx) -> Result<()> {
         }
     });
     ctx.check()
+}
+
+/// The table header allowance covers its slot in the probe vector.
+/// Both schema vectors are built from exact-size iterators.
+fn schema_bytes(width: usize) -> u64 {
+    128u64.saturating_add(
+        (width as u64).saturating_mul((size_of::<VarId>() + size_of::<Vec<Id>>()) as u64),
+    )
 }
 
 /// Exact retained capacity bytes of one probe table, matching `cursor::capacity_bytes`.
@@ -2297,9 +2346,6 @@ fn push_row(
     })
 }
 
-/// The ranges of one pattern with their clusters and the base blocks those read.
-type Plan<'a> = (Ranges<'a>, Vec<(usize, usize)>, usize);
-
 /// The rows of every pattern for the keys (all rows when `all`), each table sorted on
 /// the key (its first column), with the pattern's filter applied. `admit` holds a live
 /// charge in the query memory ledger across reading and [`filter_probes`].
@@ -2311,6 +2357,9 @@ fn read_probes(
     stats: &mut Stats,
     admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<Vec<Table>> {
+    admit(spec.probes.iter().fold(0u64, |n, p| {
+        n.saturating_add(schema_bytes(p.scan.cols.len()))
+    }))?;
     let mut out: Vec<Table> = spec
         .probes
         .iter()
@@ -2319,31 +2368,23 @@ fn read_probes(
     let mut budget = ProbeBudget::new(&out, admit)?;
     let gallop = ctx.opt.gallop_index_join && ctx.snap.derived_layer().is_none();
     let star = spec.probes.len() > 1 && !all && spec.probes.iter().all(|p| p.star.is_some());
-    let per_pattern: Vec<Plan> = spec
-        .probes
-        .iter()
-        .map(|p| {
-            let ranges = if all {
-                Ranges::All(&p.scan.prefix)
-            } else {
-                Ranges::Keys {
+    // Only a fused star compares all the cluster lists with a subject walk.
+    // A UNION streams each arm's spans directly to the reader.
+    let mut per_pattern = Vec::new();
+    if star {
+        let cost =
+            |seeks: usize, blocks: usize| seeks as f64 * SEEK_COST + blocks as f64 * BLOCK_DECODE;
+        per_pattern = spec
+            .probes
+            .iter()
+            .map(|p| {
+                let ranges = Ranges::Keys {
                     prefix: &p.scan.prefix,
                     keys,
-                }
-            };
-            // the galloping reader needs no clusters, except to choose how a star is read
-            let (cl, blocks) = if gallop && !star {
-                (Vec::new(), 0)
-            } else {
+                };
                 clusters(ctx, p.scan.perm, &ranges)
-            };
-            (ranges, cl, blocks)
-        })
-        .collect();
-    let cost =
-        |seeks: usize, blocks: usize| seeks as f64 * SEEK_COST + blocks as f64 * BLOCK_DECODE;
-    // a fused star: one walk over the subjects' runs when it reads less
-    if star {
+            })
+            .collect();
         let stars: Vec<&StarPattern> = spec
             .probes
             .iter()
@@ -2355,10 +2396,7 @@ fn read_probes(
             order.iter().map(|&i| (stars[i].p, stars[i].o)).collect();
         let walk = Ranges::Star { keys, pats: &pats };
         let (wcl, wblocks) = clusters(ctx, Perm::Spo, &walk);
-        let per_cost: f64 = per_pattern
-            .iter()
-            .map(|(_, cl, b)| cost(cl.len(), *b))
-            .sum();
+        let per_cost: f64 = per_pattern.iter().map(|(cl, b)| cost(cl.len(), *b)).sum();
         let take_walk = forced_walk().unwrap_or(cost(wcl.len(), wblocks) < per_cost);
         if take_walk {
             stats.mode = "subject runs";
@@ -2417,10 +2455,15 @@ fn read_probes(
         }
         stats.mode = "per pattern";
     }
-    for ((ranges, cl, blocks), (p, t)) in per_pattern
-        .iter()
-        .zip(spec.probes.iter().zip(out.iter_mut()))
-    {
+    for (i, (p, t)) in spec.probes.iter().zip(out.iter_mut()).enumerate() {
+        let ranges = if all {
+            Ranges::All(&p.scan.prefix)
+        } else {
+            Ranges::Keys {
+                prefix: &p.scan.prefix,
+                keys,
+            }
+        };
         budget.rows = 0;
         let rule = RowRule {
             graph: &p.scan.graph,
@@ -2428,15 +2471,15 @@ fn read_probes(
             eqs: &p.scan.eqs,
             dedup: p.scan.dedup,
         };
-        let cols = vec![p.scan.cols.iter().map(|c| c.0).collect::<Vec<_>>()];
+        let cols = [p.scan.cols.iter().map(|c| c.0).collect::<Vec<_>>()];
         let mask = cols[0].iter().fold(0, |m, &c| m | (1 << c));
-        prefetch(ctx, p.scan.perm, ranges, mask, &rule)?;
+        prefetch(ctx, p.scan.perm, &ranges, mask, &rule)?;
         let out_slice = std::slice::from_mut(t);
         if gallop {
             read_ranges_gallop(
                 ctx,
                 p.scan.perm,
-                ranges,
+                &ranges,
                 &cols,
                 &rule,
                 out_slice,
@@ -2444,18 +2487,26 @@ fn read_probes(
                 &mut budget,
             )?;
         } else {
+            let mut read = |spans: &[(usize, usize)]| {
+                read_ranges(
+                    ctx,
+                    p.scan.perm,
+                    &ranges,
+                    spans,
+                    &cols,
+                    &rule,
+                    out_slice,
+                    stats,
+                    &mut budget,
+                )
+            };
+            let blocks = if let Some((cl, blocks)) = per_pattern.get(i) {
+                read(cl)?;
+                *blocks
+            } else {
+                visit_clusters(ctx, p.scan.perm, &ranges, |span| read(&[span]))?
+            };
             stats.blocks += blocks;
-            read_ranges(
-                ctx,
-                p.scan.perm,
-                ranges,
-                cl,
-                &cols,
-                &rule,
-                out_slice,
-                stats,
-                &mut budget,
-            )?;
         }
     }
     filter_probes(ctx, spec, &mut out, &mut budget)?;
@@ -2514,6 +2565,8 @@ pub(super) fn run_union(
     vars: &[VarId],
 ) -> Result<(Table, Stats)> {
     let mut stats = Stats::default();
+    let mut output_charge = ctx.incremental_charge()?;
+    output_charge(schema_bytes(vars.len()))?;
     let mut out = Table::new(vars.to_vec());
     if left.is_empty() {
         return Ok((out, stats));
@@ -2531,8 +2584,18 @@ pub(super) fn run_union(
     stats.keys = keys.len();
     let mut probe_charge = ctx.incremental_charge()?;
     let all = col.iter().any(|id| id.is_undef());
-    let tables = read_probes(ctx, spec, &keys, all, &mut stats, &mut probe_charge)?;
-    let mut output_charge = ctx.incremental_charge()?;
+    let tables = {
+        // Only one arm's column mapping is live at a time. Cluster spans
+        // go straight to the reader, even when every key starts a new one.
+        let width = spec
+            .probes
+            .iter()
+            .map(|p| p.scan.cols.len())
+            .max()
+            .unwrap_or(0);
+        let _columns = ctx.charge((width * size_of::<usize>()) as u64)?;
+        read_probes(ctx, spec, &keys, all, &mut stats, &mut probe_charge)?
+    };
     let mut budget = ProbeBudget::new(std::slice::from_ref(&out), &mut output_charge)?;
     let mut work = 0usize;
     for (i, key) in col.iter().enumerate() {
@@ -3403,6 +3466,60 @@ mod dense_ahead_tests {
     use super::*;
     use crate::io::{RdfFormat, Source};
     use crate::store::{Store, StoreOptions};
+
+    #[test]
+    fn sparse_union_streams_clusters_within_the_admitted_schema_budget() {
+        let store = Store::in_memory(StoreOptions::default());
+        // Interleaved delta rows split every two adjacent probe keys.
+        let data: String = (0..512)
+            .map(|i| format!("<urn:s> <urn:p> {} . ", 2 * i + 1))
+            .collect();
+        crate::sparql::update::update(
+            &store,
+            &format!("INSERT DATA {{ {data} }}"),
+            &Default::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let mut left = Table::new(vec![0]);
+        for i in 0..512 {
+            left.push_row(&[Id::from_i64(2 * i).unwrap()]);
+        }
+        let probe = Probe {
+            scan: ScanSpec {
+                perm: Perm::Pos,
+                prefix: vec![snap.lookup_iri("urn:p").unwrap().0],
+                cols: vec![(1, 0), (2, 1)],
+                eqs: Vec::new(),
+                graph: GraphFilter::Default,
+                graph_col: 3,
+                dedup: false,
+                src: None,
+            },
+            star: None,
+            filter: Vec::new(),
+        };
+        let spec = IndexJoinSpec {
+            key: 0,
+            probes: vec![probe; 8],
+        };
+        let schemas = 9 * table_capacity_bytes(&Table::new(vec![0, 1]));
+        let keys = (left.len() * size_of::<u64>()) as u64;
+        let columns = (2 * size_of::<usize>()) as u64;
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.opt.gallop_index_join = false;
+        ctx.mem_limit = schemas + keys + columns;
+        let (out, stats) = run_union(&ctx, &spec, &left, &[0, 1]).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(stats.seeks, left.len() * spec.probes.len());
+        assert_eq!(ctx.live_bytes(), 0);
+        let mut tight = Ctx::new(snap);
+        tight.opt.gallop_index_join = false;
+        tight.mem_limit = ctx.mem_limit - 1;
+        assert!(matches!(run_union(&tight, &spec, &left, &[0, 1]),
+            Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory && b.requested == ctx.mem_limit));
+        assert_eq!(tight.live_bytes(), 0);
+    }
 
     #[test]
     fn probe_growth_keeps_one_live_charge_without_rescanning_siblings() {

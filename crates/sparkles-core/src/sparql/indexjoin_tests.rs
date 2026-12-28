@@ -386,6 +386,24 @@ fn index_joins_read_the_delta_and_past_commits() {
 }
 
 #[test]
+fn union_index_probes_reject_volatile_arm_filters() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::from("@prefix ex: <http://ex.org/> . ex:a ex:pick ex:s1 .\n");
+    for i in 0..4096 {
+        data.push_str(&format!("ex:s{i} ex:p {i} ; ex:q {i} .\n"));
+    }
+    load(&store, &data);
+    let q = "SELECT * { ?a ex:pick ?s .
+        { ?s ex:p ?x FILTER(RAND() < 0.5) } UNION { ?s ex:q ?x FILTER(RAND() < 0.5) } }";
+    let result = run(&store.snapshot(), q, Optimizations::ALL);
+    assert!(
+        !has_op(result.plan(), "UnionIndexJoin"),
+        "{:#?}",
+        result.plan()
+    );
+}
+
+#[test]
 fn union_index_probes_keep_bags_and_branch_local_columns() {
     let store = Store::in_memory(StoreOptions::default());
     let mut data = String::from("@prefix ex: <http://ex.org/> .\n");

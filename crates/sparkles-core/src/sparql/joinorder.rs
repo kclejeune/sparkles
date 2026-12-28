@@ -129,9 +129,9 @@ enum How {
     Merge(VarId),
     Hash,
     /// the left input's keys probe the right input's pattern (an index join)
-    ProbeRight,
+    ProbeRight(VarId),
     /// the right input's keys probe the left input's pattern
-    ProbeLeft,
+    ProbeLeft(VarId),
 }
 
 /// A variable that the two inputs of a join share, with its distinct-value estimate on
@@ -250,25 +250,27 @@ fn joins(
         chain: None,
     });
     if batched.index_joins {
-        if let Some(p) = pb
-            && let Some((cost, sorted, chain)) = probe(a, b, p, shared, est, false, keep)
-        {
-            out.push(Cand {
-                cost,
-                sorted,
-                how: How::ProbeRight,
-                chain,
-            });
-        }
-        if let Some(p) = pa
-            && let Some((cost, sorted, chain)) = probe(b, a, p, shared, est, true, keep)
-        {
-            out.push(Cand {
-                cost,
-                sorted,
-                how: How::ProbeLeft,
-                chain,
-            });
+        for (drive, pat, side, reverse) in [(a, b, pb, false), (b, a, pa, true)] {
+            let Some(side) = side else { continue };
+            if let Some(best) = side
+                .alternatives()
+                .filter_map(|p| {
+                    let (cost, sorted, chain) = probe(drive, pat, &p, shared, est, reverse, keep)?;
+                    Some(Cand {
+                        cost,
+                        sorted,
+                        how: if reverse {
+                            How::ProbeLeft(p.key)
+                        } else {
+                            How::ProbeRight(p.key)
+                        },
+                        chain,
+                    })
+                })
+                .min_by(|a, b| a.cost.total_cmp(&b.cost))
+            {
+                out.push(best);
+            }
         }
     }
 }
@@ -342,9 +344,9 @@ fn join_build_bound(
     match how {
         How::Merge(v) => plan::merge_join_bound(layout, a, b, v, keys, ctx),
         How::Hash => plan::hash_join_bound(layout, a, b, shared, ctx),
-        How::ProbeRight | How::ProbeLeft => {
+        How::ProbeRight(_) | How::ProbeLeft(_) => {
             let (drive, probe) = match how {
-                How::ProbeRight => (a, b),
+                How::ProbeRight(_) => (a, b),
                 _ => (b, a),
             };
             indexjoin::index_join_bound(layout, drive, probe, ctx)?;
@@ -512,14 +514,14 @@ fn build_with_keys(
     let n = match how {
         How::Merge(v) => plan::merge_join(a, b, v, &keys, ctx),
         How::Hash => plan::hash_join(a, b, keys, ctx),
-        How::ProbeRight => match indexjoin::index_join(a, &b, ctx) {
+        How::ProbeRight(key) => match indexjoin::index_join(a, key, &b, ctx) {
             Ok(n) => n,
             Err(a) => {
                 debug_assert!(false, "index join not offered when rebuilt");
                 plan::hash_join(*a, b, keys, ctx)
             }
         },
-        How::ProbeLeft => match indexjoin::index_join(b, &a, ctx) {
+        How::ProbeLeft(key) => match indexjoin::index_join(b, key, &a, ctx) {
             Ok(n) => n,
             Err(b) => {
                 debug_assert!(false, "index join not offered when rebuilt");
@@ -1972,7 +1974,7 @@ impl<'a> Greedy<'a> {
     /// checked route its storage is admitted before it is allocated.
     fn join(&mut self, g: &Group, p: &Pair, filters: &[Expr]) -> Result<usize> {
         let (a, b) = (&self.units[p.a as usize], &self.units[p.b as usize]);
-        let (drive, other) = if p.how == How::ProbeLeft {
+        let (drive, other) = if matches!(p.how, How::ProbeLeft(_)) {
             (b, a)
         } else {
             (a, b)
@@ -2016,11 +2018,8 @@ impl<'a> Greedy<'a> {
         };
         vars.extend(other.vars.iter().filter(|&&l| !drive.has.get(l)));
         let has = a.has.or(&b.has);
-        let certain = match p.how {
-            How::ProbeRight => a.certain.or(&b.has),
-            How::ProbeLeft => b.certain.or(&a.has),
-            _ => a.certain.or(&b.certain),
-        };
+        // Probing a UNION preserves the unbound columns of each arm.
+        let certain = a.certain.or(&b.certain);
         let mut d = Vec::with_capacity(a.d.len() + b.d.len());
         let (mut i, mut k) = (0, 0);
         while i < a.d.len() || k < b.d.len() {
@@ -5834,6 +5833,119 @@ impl<'a> DpCcp<'a> {
             built.insert(x, (n, f));
         }
         Ok(built.remove(&root).unwrap())
+    }
+}
+
+#[cfg(test)]
+mod union_tests {
+    use super::*;
+    use crate::index::Perm;
+    use crate::io::{RdfFormat, Source};
+    use crate::sparql::plan::{GraphFilter, Kind, ScanSpec};
+    use crate::sparql::table::Table;
+    use crate::store::{Store, StoreOptions};
+
+    fn context() -> Ctx {
+        let store = Store::in_memory(StoreOptions::default());
+        let data: String = (0..4096)
+            .map(|i| format!("<urn:s{i}> <urn:p> {i} .\n"))
+            .collect();
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        Ctx::new(store.snapshot())
+    }
+
+    fn scan(ctx: &Ctx, a: VarId, b: VarId) -> Node {
+        let spec = ScanSpec {
+            perm: Perm::Pso,
+            prefix: vec![ctx.snap.lookup_iri("urn:p").unwrap().0],
+            cols: vec![(1, a), (2, b)],
+            eqs: Vec::new(),
+            graph: GraphFilter::Default,
+            graph_col: 3,
+            dedup: false,
+            src: None,
+        };
+        let mut scan = Node::leaf(Kind::Scan(spec), vec![a, b], 4096.0, "scan".into());
+        scan.sorted = vec![a, b];
+        scan
+    }
+
+    #[test]
+    fn union_rebuild_keeps_the_cheapest_shared_probe_key() {
+        let ctx = context();
+        let pl = Planner::new(&ctx);
+        let (s, x) = (ctx.var("s"), ctx.var("x"));
+        let mut union = Node::leaf(Kind::Union, vec![s, x], 8192.0, "union".into());
+        union.children = vec![scan(&ctx, s, x), scan(&ctx, s, x)];
+        let mut drive = Node::leaf(
+            Kind::Values(Table::new(vec![s, x])),
+            vec![s, x],
+            8.0,
+            "drive".into(),
+        );
+        drive.dist.insert(x, 1.0);
+        drive.sorted = vec![s];
+        // A retained sort order can require the more expensive alternative.
+        // Reconstruction must honor that choice even though x is cheaper.
+        let ordered = build_join(drive.clone(), union.clone(), How::ProbeRight(s), &pl).unwrap();
+        assert!(matches!(ordered.kind, Kind::UnionIndexJoin(ref spec) if spec.key == s));
+        assert_eq!(ordered.sorted, [s]);
+        for reverse in [false, true] {
+            let mut items = vec![vec![drive.clone()], vec![union.clone()]];
+            if reverse {
+                items.reverse();
+            }
+            let g = Group::new(&items, &[], &pl).unwrap();
+            let greedy = Greedy::run(&g, &items, &[], &pl).unwrap();
+            let joined = &greedy.units[2];
+            let From::Join(_, _, How::ProbeRight(key) | How::ProbeLeft(key)) = joined.from else {
+                panic!("expected a UNION probe");
+            };
+            assert_eq!(key, x);
+            assert_eq!(joined.sum.sorted, None);
+            let cost = joined.sum.cost;
+            let built = greedy.build(items, &mut Vec::new(), &pl).unwrap();
+            let Kind::UnionIndexJoin(spec) = built.kind else {
+                panic!("expected a UNION probe")
+            };
+            assert_eq!(spec.key, key);
+            assert_eq!(built.cost, cost);
+            assert!(built.sorted.is_empty());
+            assert!(spec.probes.iter().all(|p| p.scan.cols[0] == (1, key)));
+        }
+    }
+
+    #[test]
+    fn greedy_union_does_not_probe_on_a_branch_local_variable() {
+        let ctx = context();
+        let pl = Planner::new(&ctx);
+        let (s, x, y, z) = (ctx.var("s"), ctx.var("x"), ctx.var("y"), ctx.var("z"));
+        let mut union = Node::leaf(Kind::Union, vec![s, x, y], 8192.0, "union".into());
+        union.certain = vec![s];
+        union.children = vec![scan(&ctx, s, x), scan(&ctx, s, y)];
+        let drive = Node::leaf(
+            Kind::Values(Table::new(vec![s])),
+            vec![s],
+            1.0,
+            "drive".into(),
+        );
+        let items = vec![vec![drive], vec![union], vec![scan(&ctx, x, z)]];
+        let g = Group::new(&items, &[], &pl).unwrap();
+        let greedy = Greedy::run(&g, &items, &[], &pl).unwrap();
+        let first = &greedy.units[3];
+        assert!(matches!(first.from, From::Join(0, 1, How::ProbeRight(k)) if k == s));
+        assert!(first.has.get(g.idx[&x]));
+        assert!(!first.certain.get(g.idx[&x]));
+        assert!(matches!(greedy.units[4].from, From::Join(_, _, How::Hash)));
+        let built = greedy.build(items, &mut Vec::new(), &pl).unwrap();
+        assert!(built.certain.contains(&x));
+        assert!(!built.certain.contains(&y));
     }
 }
 
