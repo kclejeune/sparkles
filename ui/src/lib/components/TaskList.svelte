@@ -5,12 +5,18 @@
   import { toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { cancelTask } from '$lib/backups';
-  import { splitTarget } from '$lib/branches';
   import { cloneDetail, cloneResultText } from '$lib/clone';
   import { fmtRelative, fmtRemaining } from '$lib/format';
   import { mayCancelSource } from '$lib/source-tasks.svelte';
   import { isSourceTask } from '$lib/sources';
-  import { followTasks, mayCancelTask, taskActive, taskFeed, taskScope } from '$lib/tasks.svelte';
+  import {
+    followTasks,
+    mayCancelTask,
+    taskActive,
+    taskFeed,
+    taskMatchesDatasetTarget,
+    taskScope,
+  } from '$lib/tasks.svelte';
 
   let {
     dataset,
@@ -35,10 +41,8 @@
   let now = $state(Date.now());
 
   const taskId = $derived(page.url.searchParams.get('task'));
-  // Branch tasks may record either the bare dataset name (with BranchScope) or `name@branch` (e.g. compaction).
   const matches = (t: api.Task) =>
-    (!dataset || t.dataset === dataset || t.dataset === splitTarget(dataset).name) &&
-    (!filter || filter(t));
+    (!dataset || taskMatchesDatasetTarget(t, dataset)) && (!filter || filter(t));
   function taskLink(id: string | null) {
     const url = new URL(page.url.href);
     if (id) url.searchParams.set('task', id);

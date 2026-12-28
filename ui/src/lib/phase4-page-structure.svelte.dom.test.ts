@@ -11,7 +11,7 @@
 
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { app } from './app.svelte';
+import { app, toasts } from './app.svelte';
 import { auth } from './auth.svelte';
 import { middleTruncateIri, shouldShowCoeditStatus } from './components/OntoFrameHeader.svelte';
 import OntoFrame from './components/OntoFrame.svelte';
@@ -566,6 +566,208 @@ describe('P1-3: Dataset Overview shadcn-svelte Tabs, URL persistence, and primar
     expect(opsText).toContain('clone');
     expect(opsText).toContain('Compacted dev');
     expect(opsText).not.toContain('Compacted staging');
+  });
+
+  it('filters bare-dataset tasks by detail.branch on named branches without leaking sibling loads', async () => {
+    const { taskFeed } = await import('./tasks.svelte');
+    const fetchMock = vi.mocked(fetch);
+    const toastSpy = vi.spyOn(toasts, 'push');
+    try {
+      mockTasks = [
+        {
+          id: 'load-staging',
+          kind: 'load',
+          dataset: 'foaf',
+          state: 'running',
+          startedAt: '2026-01-01T00:00:00Z',
+          message: 'Loading staging',
+          detail: { branch: 'staging', branchId: 'br-staging-1' },
+        },
+        {
+          id: 'load-main',
+          kind: 'load',
+          dataset: 'foaf',
+          state: 'done',
+          startedAt: '2026-01-01T00:00:01Z',
+          finishedAt: '2026-01-01T00:00:02Z',
+          message: 'Loaded main',
+          detail: { branch: 'main', branchId: 'br-main-1' },
+        },
+        {
+          id: 'load-dev',
+          kind: 'load',
+          dataset: 'foaf',
+          state: 'running',
+          startedAt: '2026-01-01T00:00:03Z',
+          message: 'Loading dev',
+          detail: { branch: 'dev', branchId: 'br-dev-1' },
+        },
+        {
+          id: 'index-bare',
+          kind: 'text-rebuild',
+          dataset: 'foaf',
+          state: 'done',
+          startedAt: '2026-01-01T00:00:04Z',
+          finishedAt: '2026-01-01T00:00:05Z',
+          message: 'Indexed bare task',
+        },
+      ];
+      navState.url = new URL('http://localhost/ui/datasets/foaf?branch=dev');
+      navState.params = { name: 'foaf' };
+      const host = mountComp(DatasetPageHost);
+      await settle(60);
+
+      toastSpy.mockClear();
+      const statsBeforeSibling = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes('/stats'),
+      ).length;
+
+      // Sibling-branch load finishes: must NOT notify or refresh on `foaf@dev`.
+      mockTasks = [
+        {
+          ...mockTasks[0],
+          state: 'done',
+          finishedAt: '2026-01-01T00:00:06Z',
+          message: 'Loaded staging',
+        },
+        ...mockTasks.slice(1),
+      ];
+      await taskFeed.refresh();
+      await settle(60);
+
+      expect(toastSpy).not.toHaveBeenCalled();
+      const statsAfterSibling = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes('/stats'),
+      ).length;
+      expect(statsAfterSibling).toBe(statsBeforeSibling);
+
+      // Same-branch load finishes: MUST notify and refresh on `foaf@dev`.
+      mockTasks = [
+        mockTasks[0],
+        mockTasks[1],
+        {
+          ...mockTasks[2],
+          state: 'done',
+          finishedAt: '2026-01-01T00:00:07Z',
+          message: 'Loaded dev',
+        },
+        mockTasks[3],
+      ];
+      await taskFeed.refresh();
+      await settle(60);
+
+      expect(toastSpy).toHaveBeenCalledWith('success', 'load finished', 'Loaded dev');
+      const statsAfterDev = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes('/stats'),
+      ).length;
+      expect(statsAfterDev).toBeGreaterThan(statsAfterSibling);
+
+      // Governance & Operations TaskList shows same-branch load and bare fallback, but not staging or main loads.
+      host.querySelector<HTMLButtonElement>('#ds-tab-ops')!.click();
+      await settle(60);
+      const opsText = host.querySelector('#ds-panel-ops')?.textContent ?? '';
+      expect(opsText).toContain('Loaded dev');
+      expect(opsText).toContain('Indexed bare task');
+      expect(opsText).not.toContain('Loaded staging');
+      expect(opsText).not.toContain('Loaded main');
+    } finally {
+      toastSpy.mockRestore();
+    }
+  });
+
+  it('rejects non-main detail.branch loads on the default branch while keeping main and bare tasks', async () => {
+    const { taskFeed } = await import('./tasks.svelte');
+    const fetchMock = vi.mocked(fetch);
+    const toastSpy = vi.spyOn(toasts, 'push');
+    try {
+      mockTasks = [
+        {
+          id: 'load-staging',
+          kind: 'load',
+          dataset: 'foaf',
+          state: 'running',
+          startedAt: '2026-01-01T00:00:00Z',
+          message: 'Loading staging',
+          detail: { branch: 'staging', branchId: 'br-staging-1' },
+        },
+        {
+          id: 'load-main',
+          kind: 'load',
+          dataset: 'foaf',
+          state: 'running',
+          startedAt: '2026-01-01T00:00:01Z',
+          message: 'Loading main',
+          detail: { branch: 'main', branchId: 'br-main-1' },
+        },
+        {
+          id: 'index-bare',
+          kind: 'text-rebuild',
+          dataset: 'foaf',
+          state: 'done',
+          startedAt: '2026-01-01T00:00:02Z',
+          finishedAt: '2026-01-01T00:00:03Z',
+          message: 'Indexed bare task',
+        },
+      ];
+      navState.url = new URL('http://localhost/ui/datasets/foaf');
+      navState.params = { name: 'foaf' };
+      const host = mountComp(DatasetPageHost);
+      await settle(60);
+
+      toastSpy.mockClear();
+      const statsBeforeSibling = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes('/stats'),
+      ).length;
+
+      // Staging load finishes: must NOT notify or refresh on default branch `foaf`.
+      mockTasks = [
+        {
+          ...mockTasks[0],
+          state: 'done',
+          finishedAt: '2026-01-01T00:00:04Z',
+          message: 'Loaded staging',
+        },
+        ...mockTasks.slice(1),
+      ];
+      await taskFeed.refresh();
+      await settle(60);
+
+      expect(toastSpy).not.toHaveBeenCalled();
+      const statsAfterSibling = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes('/stats'),
+      ).length;
+      expect(statsAfterSibling).toBe(statsBeforeSibling);
+
+      // Main load finishes: MUST notify and refresh on default branch `foaf`.
+      mockTasks = [
+        mockTasks[0],
+        {
+          ...mockTasks[1],
+          state: 'done',
+          finishedAt: '2026-01-01T00:00:05Z',
+          message: 'Loaded main',
+        },
+        mockTasks[2],
+      ];
+      await taskFeed.refresh();
+      await settle(60);
+
+      expect(toastSpy).toHaveBeenCalledWith('success', 'load finished', 'Loaded main');
+      const statsAfterMain = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes('/stats'),
+      ).length;
+      expect(statsAfterMain).toBeGreaterThan(statsAfterSibling);
+
+      // TaskList on default branch shows main load and bare task, excluding staging load.
+      host.querySelector<HTMLButtonElement>('#ds-tab-ops')!.click();
+      await settle(60);
+      const opsText = host.querySelector('#ds-panel-ops')?.textContent ?? '';
+      expect(opsText).toContain('Loaded main');
+      expect(opsText).toContain('Indexed bare task');
+      expect(opsText).not.toContain('Loaded staging');
+    } finally {
+      toastSpy.mockRestore();
+    }
   });
 
   it('preserves active #history hash when changing statistics revision and returning to head', async () => {

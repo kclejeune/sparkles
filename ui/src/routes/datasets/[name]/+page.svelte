@@ -51,7 +51,7 @@
   import { useCommands, useProvider } from '$lib/launcher.svelte';
   import { branchProvider } from '$lib/palette.svelte';
   import { cloneDetail, cloneResultText, originSummary } from '$lib/clone';
-  import { followTasks, taskFeed } from '$lib/tasks.svelte';
+  import { followTasks, taskFeed, taskMatchesDatasetTarget } from '$lib/tasks.svelte';
   import {
     batchProblem,
     patchProblem,
@@ -443,9 +443,7 @@
     const ds = name;
     const scoped = target;
     if (!ds) return;
-    return untrack(() =>
-      followTasks(handleTaskDone, (t) => t.dataset === ds || t.dataset === scoped),
-    );
+    return untrack(() => followTasks(handleTaskDone, (t) => taskMatchesDatasetTarget(t, scoped)));
   });
 
   function refreshAll() {

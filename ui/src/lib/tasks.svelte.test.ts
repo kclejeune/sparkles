@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from './api';
-import { followLoad, followTasks, taskFeed } from './tasks.svelte';
+import { followLoad, followTasks, taskFeed, taskMatchesDatasetTarget } from './tasks.svelte';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -279,5 +279,54 @@ describe('followLoad', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(seen).not.toHaveBeenCalled();
     expect(list).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('taskMatchesDatasetTarget', () => {
+  it('matches default-branch targets while rejecting explicit non-main detail.branch tasks', () => {
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf', detail: { branch: 'main' } }, 'foaf')).toBe(
+      true,
+    );
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf' }, 'foaf')).toBe(true);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf', detail: {} }, 'foaf')).toBe(true);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf', detail: { branch: '' } }, 'foaf')).toBe(
+      true,
+    );
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf@main' }, 'foaf')).toBe(true);
+    expect(
+      taskMatchesDatasetTarget({ dataset: 'foaf', detail: { branch: 'main' } }, 'foaf@main'),
+    ).toBe(true);
+
+    expect(
+      taskMatchesDatasetTarget({ dataset: 'foaf', detail: { branch: 'staging' } }, 'foaf'),
+    ).toBe(false);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf', detail: { branch: 'dev' } }, 'foaf')).toBe(
+      false,
+    );
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf@dev' }, 'foaf')).toBe(false);
+    expect(taskMatchesDatasetTarget({ dataset: 'other' }, 'foaf')).toBe(false);
+    expect(taskMatchesDatasetTarget({ dataset: '' }, 'foaf')).toBe(false);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf' }, '')).toBe(false);
+  });
+
+  it('matches named-branch targets by branch-qualified dataset, detail.branch, or bare fallback', () => {
+    expect(
+      taskMatchesDatasetTarget({ dataset: 'foaf', detail: { branch: 'dev' } }, 'foaf@dev'),
+    ).toBe(true);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf@dev' }, 'foaf@dev')).toBe(true);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf' }, 'foaf@dev')).toBe(true);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf', detail: null }, 'foaf@dev')).toBe(true);
+
+    expect(
+      taskMatchesDatasetTarget({ dataset: 'foaf', detail: { branch: 'staging' } }, 'foaf@dev'),
+    ).toBe(false);
+    expect(
+      taskMatchesDatasetTarget({ dataset: 'foaf', detail: { branch: 'main' } }, 'foaf@dev'),
+    ).toBe(false);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf@staging' }, 'foaf@dev')).toBe(false);
+    expect(taskMatchesDatasetTarget({ dataset: 'foaf@main' }, 'foaf@dev')).toBe(false);
+    expect(
+      taskMatchesDatasetTarget({ dataset: 'foaf@dev', detail: { branch: 'staging' } }, 'foaf@dev'),
+    ).toBe(false);
   });
 });

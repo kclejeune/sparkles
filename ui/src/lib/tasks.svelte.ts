@@ -6,6 +6,7 @@ import { untrack } from 'svelte';
 import * as api from './api';
 import { graphRestricted, principalKey } from './auth';
 import { auth } from './auth.svelte';
+import { splitTarget } from './branches';
 import { poll, type Poller, type PollRetry } from './poll';
 
 /** While a task is queued or running. */
@@ -17,6 +18,42 @@ const MAX_IDLE_MS = 60_000;
 const LOAD_LISTED_MS = 1000;
 
 export const taskActive = (t: api.Task) => t.state === 'running' || t.state === 'queued';
+
+/** Explicit branch name recorded in a task's `detail` object (e.g. `load` tasks), if any. */
+function taskDetailBranch(t: Pick<api.Task, 'detail'>): string | null {
+  if (!t.detail || typeof t.detail !== 'object' || Array.isArray(t.detail)) return null;
+  const branch = (t.detail as Record<string, unknown>).branch;
+  if (typeof branch !== 'string') return null;
+  const trimmed = branch.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Whether `t` belongs to dataset `target` (`name` for `main`, or `name@branch` for a named
+ * branch). Branch-qualified task datasets must match the target branch, and bare-dataset tasks
+ * with explicit `detail.branch` metadata (such as `load` tasks) must match that branch too.
+ * Bare-dataset tasks without `detail.branch` (such as clones and index builds) keep the
+ * bare-name fallback.
+ */
+export function taskMatchesDatasetTarget(
+  t: Pick<api.Task, 'dataset' | 'detail'>,
+  target: string,
+): boolean {
+  if (!target || !t.dataset) return false;
+  const wanted = splitTarget(target);
+  if (!wanted.name) return false;
+  const detailBranch = taskDetailBranch(t);
+  if (t.dataset.includes('@')) {
+    const taskTarget = splitTarget(t.dataset);
+    return (
+      taskTarget.name === wanted.name &&
+      taskTarget.branch === wanted.branch &&
+      (detailBranch === null || detailBranch === wanted.branch)
+    );
+  }
+  if (t.dataset !== wanted.name) return false;
+  return detailBranch === null || detailBranch === wanted.branch;
+}
 
 type Listener = (tasks: api.Task[]) => void;
 
