@@ -2,9 +2,9 @@
 description: Five worked knowledge-graph blueprints tying RDF 1.2, SPARQL, OWL 2 reasoning, SHACL validation, and versioned snapshots together.
 ---
 
-# 7. Applied use cases
+# 8. Applied use cases
 
-Chapters 1 through 6 introduced triples, RDF 1.2 provenance, SPARQL, RDFS and OWL axioms, deterministic reasoning, and SHACL or ShEx validation on one small service catalog. These five domain blueprints combine those building blocks into complete systems where schema drift, multi-hop paths, or auditability break flat tables and chunk-only vector stores.
+Chapters 1 through 7 introduced triples, RDF 1.2 provenance, SPARQL, RDFS and OWL axioms, deterministic reasoning, SHACL or ShEx validation, and ontology alignment. These five domain blueprints combine those building blocks into complete systems where schema drift, multi-hop paths, or auditability break flat tables and chunk-only vector stores.
 
 Open **Load a demo dataset** at `/ui/datasets` on a running Sparkles server to seed any preset below with starter queries and guided browser tours (`ops-demo` powers both software operations and agent memory). See [Datasets, branches, and admin](../../features/ui-datasets-and-admin.md).
 

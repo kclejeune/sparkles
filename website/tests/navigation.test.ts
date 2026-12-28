@@ -76,6 +76,7 @@ test("the Learn chapter guide links to every chapter and use cases in sidebar or
     "learn/vocabularies-and-ontologies",
     "learn/reasoning-and-proofs",
     "learn/validation-and-shapes",
+    "learn/ontology-alignment",
   ]);
   const groups = learn.groups ?? [];
   assert.deepEqual(groups.map((group) => group.overview?.id), ["learn/use-cases/index"]);

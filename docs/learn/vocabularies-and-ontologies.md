@@ -126,7 +126,7 @@ ops:topic-pci a skos:Concept ;
     skos:broader ops:topic-security .
 ```
 
-Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when every member of a subclass must strictly satisfy every logical axiom declared on its superclass. Both layers coexist cleanly in one graph.
+Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when every member of a subclass must strictly satisfy every logical axiom declared on its superclass. Both layers coexist cleanly in one graph; [Chapter 7: Ontology alignment](ontology-alignment.md) shows how SKOS mapping predicates, SSSOM records, and one-way OWL bridges connect independent vocabularies without triggering unintended equivalence entailments.
 
 ## OWL 2 and Description Logic
 

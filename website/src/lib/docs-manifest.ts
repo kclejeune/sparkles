@@ -313,10 +313,11 @@ const LEARN: TopSection = {
     page("learn/vocabularies-and-ontologies", "4. Vocabularies, RDFS, and OWL", "learn/vocabularies-and-ontologies.md"),
     page("learn/reasoning-and-proofs", "5. Inference, profiles, and proofs", "learn/reasoning-and-proofs.md"),
     page("learn/validation-and-shapes", "6. Validation with SHACL and ShEx", "learn/validation-and-shapes.md"),
+    page("learn/ontology-alignment", "7. Ontology alignment", "learn/ontology-alignment.md"),
   ],
   groups: [
     {
-      label: "7. Applied use cases",
+      label: "8. Applied use cases",
       collapsed: true,
       overview: page("learn/use-cases/index", "Applied use cases", "learn/use-cases/README.md"),
       pages: [

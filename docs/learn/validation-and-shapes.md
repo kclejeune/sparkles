@@ -233,4 +233,4 @@ sparkles shex validate --loc ./ops-book \
 
 Sparkles also enforces SHACL and ShEx schemas as incremental write-time guards (returning HTTP 422 on violation), compiles OWL-derived constraints into closed-world guards, and ships a multi-shape demo in `docs/demo/network.shex` and `docs/demo/network.smap`. See [SHACL, ShEx, and write guards](../features/validation-and-guards.md).
 
-Continue to [Chapter 7: Applied use cases](use-cases/README.md) to see how RDF 1.2, provenance, SPARQL, OWL 2 reasoning, and SHACL/ShEx validation combine across five complete engineering architectures.
+Continue to [Chapter 7: Ontology alignment](ontology-alignment.md) to connect independently authored vocabularies with upper ontologies, mapping standards, locality modules, and governed release workflows, or jump ahead to [Chapter 8: Applied use cases](use-cases/README.md).
