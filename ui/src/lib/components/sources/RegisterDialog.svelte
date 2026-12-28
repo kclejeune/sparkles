@@ -1,6 +1,7 @@
 <script lang="ts">
   // Register a resource, by hand or from the metadata that a registry publishes. A metadata
   // preview parses the pasted document on the server and registers nothing.
+  import { sourceLeases } from '$lib/source-leases.svelte';
   import { errorMessage } from '$lib/api';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import {
@@ -18,6 +19,7 @@
   import ResourceFields from './ResourceFields.svelte';
   import VersionFields from './VersionFields.svelte';
 
+  const lease = sourceLeases();
   let { onclose, ondone }: { onclose: () => void; ondone: (id: string) => void } = $props();
 
   let id = $state('');
@@ -44,11 +46,15 @@
   });
 
   async function preview() {
+    if (previewing) return;
+    const access = lease(() => scopes.length > 0);
+    if (!access) return;
     previewing = true;
     previewError = null;
     candidates = null;
     try {
-      candidates = (await api.harvest(harvestKind, document)).candidates;
+      const result = await api.harvest(harvestKind, document, access.beforeSend);
+      if (access.stands()) candidates = result.candidates;
     } catch (e) {
       previewError = sourceError(e);
     } finally {
@@ -77,14 +83,21 @@
     event.preventDefault();
     error = problem ?? (withVersion ? versionProblem(version, sourceCatalog.admin) : null);
     if (error) return;
+    if (busy || !id) return;
+    const key = id;
+    const access = lease(() => mayCreate(scopes, key));
+    if (!access) return;
     busy = true;
     try {
       const made = await api.createResource(
-        resourceCreate(id, kind, draft, withVersion ? version : null),
+        resourceCreate(key, kind, draft, withVersion ? version : null),
+        access.beforeSend,
       );
+      if (!access.stands()) return;
       await sourceCatalog.changed();
-      ondone(made.id);
+      if (access.stands()) ondone(made.id);
     } catch (e) {
+      if (!access.stands()) return;
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
     } finally {

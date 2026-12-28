@@ -1002,7 +1002,7 @@ export const createDataset = (
   dbName: string,
   dbType: DatasetType,
   opts: { text?: boolean | TextConfig } = {},
-  requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized'> = {},
+  requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized' | 'beforeSend'> = {},
 ) =>
   json<DatasetInfo>('/$/datasets', {
     ...jsonBody({ dbName, dbType, ...opts }),

@@ -1,6 +1,7 @@
 <script lang="ts">
   // Edit the description of a resource. The dialog reads the record and its entity tag when it
   // opens, so a change by someone else in the meantime is refused and not overwritten.
+  import { sourceLeases } from '$lib/source-leases.svelte';
   import { onMount } from 'svelte';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { resourceDraft, resourceUpdate, sourceError } from '$lib/sources';
@@ -8,6 +9,7 @@
   import Modal from '$components/Modal.svelte';
   import ResourceFields from './ResourceFields.svelte';
 
+  const lease = sourceLeases();
   let { id, onclose }: { id: string; onclose: () => void } = $props();
   let read = $state.raw<{ resource: api.Resource; etag: string } | null>(null);
   let draft = $state(resourceDraft());
@@ -15,29 +17,46 @@
   let error = $state<string | null>(null);
 
   async function load() {
+    if (busy) return;
+    const access = lease(() => sourceCatalog.permits([id], 'edit'));
+    if (!access) return;
+    busy = true;
     error = null;
     try {
       const next = await api.readResource(id);
+      if (!access.stands()) return;
       draft = resourceDraft(next.resource);
       read = next;
     } catch (e) {
+      if (!access.stands()) return;
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
+    } finally {
+      busy = false;
     }
   }
   onMount(() => void load());
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
-    if (!read) return;
+    if (!read || read.resource.id !== id) return;
+    if (busy) return;
+    const access = lease(() => sourceCatalog.permits([id], 'edit'));
+    if (!access) return;
     busy = true;
     error = null;
     try {
-      sourceCatalog.demand([id], 'edit');
-      await api.updateResource(id, resourceUpdate(read.resource, draft), read.etag);
+      await api.updateResource(
+        id,
+        resourceUpdate(read.resource, draft),
+        read.etag,
+        access.beforeSend,
+      );
+      if (!access.stands()) return;
       await sourceCatalog.changed();
-      onclose();
+      if (access.stands()) onclose();
     } catch (e) {
+      if (!access.stands()) return;
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
     } finally {

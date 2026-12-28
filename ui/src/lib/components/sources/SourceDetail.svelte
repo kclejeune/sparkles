@@ -1,6 +1,9 @@
 <script lang="ts">
   // One resource of the catalog. Each control comes from the actions that the record lists
   // for the caller, so a reader sees the same facts and none of the controls.
+  import { sourceLeases } from '$lib/source-leases.svelte';
+  import type { Lease } from '$lib/auth.svelte';
+  import type { SourceAction } from '$lib/sources-api';
   import { goto } from '$app/navigation';
   import { fmtBytes, fmtInt, fmtRelative, fmtTime } from '$lib/format';
   import { routes } from '$lib/routes';
@@ -27,6 +30,7 @@
   import SourceTaskPanel from './SourceTaskPanel.svelte';
   import VersionDialog from './VersionDialog.svelte';
 
+  const lease = sourceLeases();
   let { resource }: { resource: Resource } = $props();
   const id = $derived(resource.id);
 
@@ -75,12 +79,16 @@
 
   let busy = $state(false);
   let error = $state<string | null>(null);
-  async function act(run: () => Promise<unknown>) {
+  async function act(action: SourceAction, run: (access: Lease) => Promise<unknown>) {
+    if (busy) return;
+    const access = lease(() => sourceCatalog.permits([id], action));
+    if (!access) return;
     busy = true;
     error = null;
     try {
-      await run();
+      await run(access);
     } catch (e) {
+      if (!access.stands()) return;
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
     } finally {
@@ -88,10 +96,9 @@
     }
   }
   const terms = (accept: boolean) =>
-    act(async () => {
-      sourceCatalog.demand([id], accept ? 'accept-terms' : 'withdraw-terms');
-      await (accept ? acceptTerms(id) : withdrawTerms(id));
-      await sourceCatalog.changed();
+    act(accept ? 'accept-terms' : 'withdraw-terms', async (access) => {
+      await (accept ? acceptTerms : withdrawTerms)(id, access.beforeSend);
+      if (access.stands()) await sourceCatalog.changed();
     });
 </script>
 
@@ -270,9 +277,16 @@
                         aria-label="Fetch {v.version}"
                         disabled={busy}
                         onclick={() =>
-                          act(() =>
-                            startSourceTask([id], 'fetch', () => fetchVersion(id, v.version)),
-                          )}>Fetch</button
+                          act('fetch', (access) => {
+                            const key = id;
+                            return startSourceTask(
+                              [key],
+                              'fetch',
+                              (send) => fetchVersion(key, v.version, send),
+                              undefined,
+                              access.beforeSend,
+                            );
+                          })}>Fetch</button
                       >
                     {/if}
                     {#if allowsVersion(resource, v, 'retire')}

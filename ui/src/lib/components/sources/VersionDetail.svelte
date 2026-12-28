@@ -1,6 +1,7 @@
 <script lang="ts">
   // One immutable version of a resource: its files with their digests and stored bytes, its
   // licence obligations, and the graphs that hold it.
+  import { sourceLeases } from '$lib/source-leases.svelte';
   import { untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { fmtBytes, fmtRelative, fmtTime } from '$lib/format';
@@ -37,6 +38,7 @@
   import RemoveDialog, { type Removal } from './RemoveDialog.svelte';
   import SourceTaskPanel from './SourceTaskPanel.svelte';
 
+  const lease = sourceLeases();
   let { resource, version }: { resource: Resource; version: ResourceVersion } = $props();
   const id = $derived(resource.id);
   const v = $derived(version.version);
@@ -106,13 +108,22 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   async function fetchFiles() {
+    if (busy) return;
+    const access = lease(() => sourceCatalog.permits([id], 'fetch'));
+    if (!access) return;
     busy = true;
     error = null;
     try {
       const [r, n] = [id, v];
-      await startSourceTask([r], 'fetch', () => fetchVersion(r, n));
+      await startSourceTask(
+        [r],
+        'fetch',
+        (send) => fetchVersion(r, n, send),
+        undefined,
+        access.beforeSend,
+      );
     } catch (e) {
-      error = sourceError(e);
+      if (access.stands()) error = sourceError(e);
     } finally {
       busy = false;
     }

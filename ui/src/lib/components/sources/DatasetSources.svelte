@@ -2,8 +2,11 @@
   // The Sources tab of a dataset: the graphs that were loaded from catalog resources, what
   // their files cost, and the manifest of each load. The contract reports usage by resource,
   // so the tab reads the usage of every resource the caller sees.
+  import { sourceLeases, sourceTarget } from '$lib/source-leases.svelte';
   import { onMount, untrack } from 'svelte';
   import type { PrefixMap } from '$lib/rdf';
+  import { app } from '$lib/app.svelte';
+  import { graphRestricted } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import { fmtBytes, fmtInt } from '$lib/format';
   import { DatasetRead } from '$lib/read-state.svelte';
@@ -20,6 +23,7 @@
   import SourceFigures from './SourceFigures.svelte';
   import SourceTaskPanel from './SourceTaskPanel.svelte';
 
+  const lease = sourceLeases();
   let {
     ds,
     prefixes = {},
@@ -46,6 +50,7 @@
 
   // --- the manifest of one load -----------------------------------------------------------
   let commit = $state<number | null>(null);
+  let manifestStay = $state<number | null>(null);
   const manifest = new DatasetRead<SourceProvenance>(
     (key, signal) => readManifest(ds, Number(key), { signal }),
     Number.POSITIVE_INFINITY,
@@ -53,6 +58,13 @@
   onMount(() => () => manifest.stop());
   // The server leaves out of a manifest what the caller's grants hide, so an answer or a
   // read from before a change of the grants says too much. Read it again under the new ones.
+  $effect(() => {
+    void app.datasets;
+    if (manifestStay !== null && manifestStay !== app.datasetStay(ds)) {
+      manifestStay = null;
+      manifest.clear();
+    }
+  });
   $effect(() => {
     void sourceCatalog.grants;
     untrack(() => {
@@ -64,6 +76,7 @@
   });
   function show(n: number | null) {
     if (n == null || !Number.isSafeInteger(n) || n < 1) return;
+    manifestStay = app.datasetStay(ds);
     commit = n;
     void manifest.load(String(n));
   }
@@ -71,6 +84,7 @@
   /** A reload needs a grant on every source of the manifest. */
   const mayReload = $derived(
     !!shown &&
+      !graphRestricted(auth.who, ds) &&
       auth.can(ds, 'write') &&
       shown.plan.files.every((f) => allows(sourceCatalog.find(f.source.resource), 'load')),
   );
@@ -100,16 +114,32 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   async function reload() {
-    if (!shown || manifest.ds == null) return;
+    if (busy || !asking || !shown || manifest.ds == null) return;
+    const [name, n] = [ds, Number(manifest.ds)];
+    const access = lease(
+      () =>
+        manifestStay !== null &&
+        manifestStay === app.datasetStay(ds) &&
+        asking &&
+        mayReload &&
+        ds === name &&
+        Number(manifest.ds) === n,
+    );
+    if (!access) return;
     busy = true;
     error = null;
     try {
-      const [name, n] = [ds, Number(manifest.ds)];
       const resources = [...new Set(shown.plan.files.map((f) => f.source.resource))];
-      await startSourceTask(resources, 'load', () => reloadManifest(name, n));
-      asking = false;
+      await startSourceTask(
+        resources,
+        'load',
+        (send) => reloadManifest(name, n, send),
+        sourceTarget(name, 'write'),
+        access.beforeSend,
+      );
+      if (access.stands()) asking = false;
     } catch (e) {
-      error = sourceError(e);
+      if (access.stands()) error = sourceError(e);
     } finally {
       busy = false;
     }

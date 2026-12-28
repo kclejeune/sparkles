@@ -1108,7 +1108,7 @@ ex:PersonShape a sh:NodeShape ;
     </div>
   {:else if tab === 'sources'}
     <div class="tabpanel" role="tabpanel" id="ds-panel-sources" aria-labelledby="ds-tab-sources">
-      {#key name}
+      {#key JSON.stringify([name, branch])}
         <DatasetSources ds={name} prefixes={app.prefixes(name)} onchanged={refreshAll} />
       {/key}
     </div>

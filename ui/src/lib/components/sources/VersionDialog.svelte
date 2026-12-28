@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { sourceLeases } from '$lib/source-leases.svelte';
   import { untrack } from 'svelte';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import {
@@ -13,6 +14,7 @@
   import Modal from '$components/Modal.svelte';
   import VersionFields from './VersionFields.svelte';
 
+  const lease = sourceLeases();
   let { resource, onclose }: { resource: Resource; onclose: () => void } = $props();
   // The current version's files are a start for the next one. Its digests are not, since a
   // digest pins the bytes of one release.
@@ -32,13 +34,17 @@
     event.preventDefault();
     error = versionProblem(draft, sourceCatalog.admin);
     if (error) return;
+    if (busy) return;
+    const access = lease(() => sourceCatalog.permits([resource.id], 'add-version'));
+    if (!access) return;
     busy = true;
     try {
-      sourceCatalog.demand([resource.id], 'add-version');
-      await addVersion(resource.id, versionInput(draft));
+      await addVersion(resource.id, versionInput(draft), access.beforeSend);
+      if (!access.stands()) return;
       await sourceCatalog.changed();
-      onclose();
+      if (access.stands()) onclose();
     } catch (e) {
+      if (!access.stands()) return;
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
     } finally {

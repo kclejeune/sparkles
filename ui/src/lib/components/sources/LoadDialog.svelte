@@ -9,6 +9,7 @@
   import { fmtBytes, fmtCount } from '$lib/format';
   import { revisionTag } from '$lib/reviewed-revision';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
+  import { sourceLeases, sourceTarget } from '$lib/source-leases.svelte';
   import { startSourceTask } from '$lib/source-tasks.svelte';
   import {
     allows,
@@ -29,6 +30,7 @@
     onclose,
   }: { resource?: string; version?: string; dataset?: string; onclose: () => void } = $props();
 
+  const lease = sourceLeases();
   const first = (id: string, v = ''): LoadInput => {
     const r = sourceCatalog.find(id);
     return {
@@ -58,6 +60,7 @@
     resources: string[];
     dataset: string;
     create: boolean;
+    stay: number | null;
   };
   type Review = {
     request: Request;
@@ -83,25 +86,47 @@
     return (create ? name : target) ? null : 'Choose a dataset.';
   });
 
+  function allowed(request: Request) {
+    const { dataset: ds, resources, create, stay } = request;
+    // The list changes even when the replacement has the same name.
+    void app.datasets;
+    return (
+      sourceCatalog.permits(resources, 'load') &&
+      (create
+        ? auth.serverAdmin && app.datasetStay(ds) === null
+        : stay !== null && app.datasetStay(ds) === stay && auth.holder(ds, 'write') !== null)
+    );
+  }
+
   async function preview() {
+    if (busy || review) return;
     error = problem;
     if (error) return;
-    busy = true;
     const request: Request = {
       recipe: loadRecipeOf($state.snapshot(inputs)),
       resources: [...new Set(inputs.map((i) => i.resource))],
       dataset: create ? name : target,
       create,
+      stay: create ? null : app.datasetStay(target),
     };
+    const access = lease(() => allowed(request));
+    if (!access) {
+      error = 'Check the dataset and your access before reviewing the load.';
+      return;
+    }
+    busy = true;
     try {
-      const plan = await planLoad(request.recipe);
+      const plan = await planLoad(request.recipe, access.beforeSend);
+      if (!access.stands()) return;
       if (request.create) {
         review = { request, plan, replaced: [] };
       } else {
         // the head first: a write in between then fails the condition instead of being lost
         const branches = await api.branches(request.dataset);
+        if (!access.stands()) return;
         const main = branches.branches.find((b) => b.name === 'main');
         const stats = await api.datasetStats(request.dataset);
+        if (!access.stands()) return;
         const graphs = new Set(plan.files.map((f) => f.graph));
         const replaced = stats.graphs.flatMap((g) =>
           g.name && g.quads > 0 && graphs.has(g.name) ? [{ graph: g.name, quads: g.quads }] : [],
@@ -124,6 +149,7 @@
       }
       confirmed = false;
     } catch (e) {
+      if (!access.stands()) return;
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
     } finally {
@@ -132,29 +158,53 @@
   }
 
   async function load() {
-    if (!review) return;
+    if (busy || !review || (review.replaced.length && !confirmed)) return;
+    const access = lease();
+    if (!access || !allowed(review.request)) return;
     const { request, ifMatch } = review;
     const { recipe, resources, dataset: ds } = request;
     busy = true;
     error = null;
     try {
-      sourceCatalog.demand(resources, 'load');
       if (request.create) {
-        await api.createDataset(ds, 'persistent');
+        const made = await api.createDataset(
+          ds,
+          'persistent',
+          {},
+          {
+            beforeSend: () => {
+              access.beforeSend();
+              if (!review || !allowed(request)) throw new Error('The load must be reviewed again.');
+            },
+          },
+        );
+        if (!access.stands()) return;
         // a refusal from here on leaves the new dataset, which the form then names
         target = ds;
         create = false;
-        // a lost grant drops the review, and its spread would bring back only a part of it
-        if (review) review = { ...review, request: { ...request, create: false } };
         await app.refreshDatasets();
+        if (!access.stands()) return;
         if (!review || !sourceCatalog.permits(resources, 'load'))
           throw new Error(
             `The dataset ${ds} was created, but your access to a source of this load changed, so nothing was loaded.`,
           );
+        const listed = app.datasets.find((d) => d.name === ds);
+        review = null;
+        if (!listed || (made.id && made.id !== listed.id))
+          throw new Error(
+            `The dataset ${ds} was created, but its identity could not be confirmed. Review the load again.`,
+          );
       }
-      await startSourceTask(resources, 'load', () => loadRecipe(ds, recipe, ifMatch));
-      onclose();
+      await startSourceTask(
+        resources,
+        'load',
+        (send) => loadRecipe(ds, recipe, ifMatch, send),
+        sourceTarget(ds, 'write'),
+        access.beforeSend,
+      );
+      if (access.stands()) onclose();
     } catch (e) {
+      if (!access.stands()) return;
       error = sourceError(e);
       // the graphs changed since the review, so it no longer says what is replaced
       if (e instanceof api.ApiError && e.status === 412) review = null;
@@ -165,9 +215,13 @@
 
   // the dialog can outlive the grant on one of several sources
   $effect(() => {
-    if (!review || sourceCatalog.permits(review.request.resources, 'load')) return;
+    if (!review || allowed(review.request)) return;
+    // Creation itself can put the name in the list. Check its identity when
+    // both the create response and the refreshed list have arrived.
+    if (busy && review.request.create && sourceCatalog.permits(review.request.resources, 'load'))
+      return;
     review = null;
-    error = 'Your access to a source of this load changed, so nothing was sent.';
+    error = 'The dataset or your access changed. Review the load again.';
   });
 
   const bytes = $derived(review?.plan.files.reduce((n, f) => n + (f.byteSize ?? 0), 0) ?? 0);

@@ -2,6 +2,9 @@
   // The upstream state of a resource: its schedule, the last check and the version that a
   // check proposes. The server keeps the last check only, so the panel shows no longer
   // history than that.
+  import { sourceLeases } from '$lib/source-leases.svelte';
+  import type { Lease } from '$lib/auth.svelte';
+  import type { SourceAction } from '$lib/sources-api';
   import { untrack } from 'svelte';
   import { fmtBytes, fmtCount, fmtRelative, fmtTime } from '$lib/format';
   import { poll } from '$lib/poll';
@@ -29,6 +32,7 @@
   import Modal from '$components/Modal.svelte';
   import ReadNotice from '$components/ReadNotice.svelte';
 
+  const lease = sourceLeases();
   let { resource }: { resource: Resource } = $props();
   const id = $derived(resource.id);
 
@@ -67,13 +71,20 @@
 
   let busy = $state(false);
   let error = $state<string | null>(null);
-  async function act(run: () => Promise<unknown>): Promise<boolean> {
+  async function act(
+    action: SourceAction,
+    run: (access: Lease) => Promise<unknown>,
+  ): Promise<boolean> {
+    if (busy) return false;
+    const access = lease(() => sourceCatalog.permits([id], action));
+    if (!access) return false;
     busy = true;
     error = null;
     try {
-      await run();
-      return true;
+      await run(access);
+      return access.stands();
     } catch (e) {
+      if (!access.stands()) return false;
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
       return false;
@@ -81,13 +92,22 @@
       busy = false;
     }
   }
-  const check = () => act(() => startSourceTask([id], 'check', () => checkSource(id)));
+  const check = () =>
+    act('check', (access) => {
+      const key = id;
+      return startSourceTask(
+        [key],
+        'check',
+        (send) => checkSource(key, send),
+        undefined,
+        access.beforeSend,
+      );
+    });
   const accept = () =>
-    act(async () => {
+    act('add-version', async (access) => {
       if (!proposal) return;
-      sourceCatalog.demand([id], 'add-version');
-      await addVersion(id, proposal.version);
-      await sourceCatalog.changed();
+      await addVersion(id, proposal.version, access.beforeSend);
+      if (access.stands()) await sourceCatalog.changed();
     });
 
   let editing = $state(false);
@@ -113,9 +133,8 @@
       const problem = urlProblem(draft.url, sourceCatalog.admin);
       if (problem) return void (error = problem);
     }
-    const saved = await act(async () => {
-      sourceCatalog.demand([id], 'schedule');
-      await writeSchedule(id, scheduleInput(draft));
+    const saved = await act('schedule', async (access) => {
+      await writeSchedule(id, scheduleInput(draft), access.beforeSend);
     });
     if (!saved) return;
     editing = false;

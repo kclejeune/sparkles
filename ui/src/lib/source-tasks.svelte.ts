@@ -2,9 +2,11 @@
 // the resource of a task only once it reports progress, and never the request that started
 // it, so both are kept here for the resource's page and for Retry.
 
+import { untrack } from 'svelte';
 import { app, toasts } from './app.svelte';
 import { callerSessionKey } from './auth';
 import { auth } from './auth.svelte';
+import { poll } from './poll';
 import { sourceCatalog } from './source-catalog.svelte';
 import * as api from './sources-api';
 import type { SourceAction, SourceTask } from './sources-api';
@@ -61,10 +63,12 @@ export async function startSourceTask(
   action: SourceAction,
   start: Start,
   watch?: Watch,
+  // Only the current attempt belongs to the view. A retry takes its own lease.
+  beforeSend?: () => void,
 ): Promise<SourceTask> {
   const tenure = auth.tenure;
   const caller = callerSessionKey(auth.who);
-  const unconfirmed = auth.rechecking;
+  const unconfirmed = auth.caller === null;
   const watched = watch?.();
   try {
     if (unconfirmed)
@@ -75,18 +79,19 @@ export async function startSourceTask(
         throw new Error('Your access changed, so nothing was sent.');
       sourceCatalog.demand(resources, action);
       watched?.();
+      beforeSend?.();
     };
     check();
     const task = await start(check);
     // the answer to an earlier caller gives the present one nothing to retry or cancel
-    if (callerSessionKey(auth.who) === caller) {
+    if (!tenure.aborted && callerSessionKey(auth.who) === caller) {
       started.set(keyOf(task), { resources, wanted, action, start, watch });
       if (started.size > MAX_STARTED) started.delete(started.keys().next().value!);
+      void taskFeed.refresh();
     }
-    void taskFeed.refresh();
     return task;
   } catch (e) {
-    sourceCatalog.noteFailure(e);
+    if (!tenure.aborted) sourceCatalog.noteFailure(e);
     throw e;
   }
 }
@@ -119,21 +124,35 @@ export function mayCancelSource(t: SourceTask): boolean {
  * and a fetch follow from the resource that the task names. The recipe of a load and the
  * target of a promotion are known only to the tab that started them.
  */
-export function retryOf(t: SourceTask): (() => Promise<SourceTask>) | null {
+export type Retry = (beforeSend?: () => void) => Promise<SourceTask>;
+export function retryOf(t: SourceTask): Retry | null {
   if (taskActive(t) || t.state === 'done') return null;
   const mine = started.get(keyOf(t));
   if (mine)
     return sourceCatalog.permits(mine.resources, mine.action)
-      ? () => startSourceTask(mine.wanted, mine.action, mine.start, mine.watch)
+      ? (check) => startSourceTask(mine.wanted, mine.action, mine.start, mine.watch, check)
       : null;
   const p = t.detail?.progress;
   const action = ACTIONS[t.kind];
   if (!p || !sourceCatalog.permits([p.resource], action)) return null;
   if (action === 'check')
-    return () => startSourceTask([p.resource], action, () => api.checkSource(p.resource));
+    return (check) =>
+      startSourceTask(
+        [p.resource],
+        action,
+        (send) => api.checkSource(p.resource, send),
+        undefined,
+        check,
+      );
   if (action === 'fetch')
-    return () =>
-      startSourceTask([p.resource], action, () => api.fetchVersion(p.resource, p.version));
+    return (check) =>
+      startSourceTask(
+        [p.resource],
+        action,
+        (send) => api.fetchVersion(p.resource, p.version, send),
+        undefined,
+        check,
+      );
   return null;
 }
 
@@ -153,3 +172,17 @@ export const followSourceTasks = (): (() => void) =>
     void sourceCatalog.changed();
     if (t.kind === 'source-load' || t.kind === 'source-mirror') void app.refreshDatasets();
   }, isSourceTask);
+
+/** The shell follows the catalog for the current session. */
+export function watchSourceCatalog() {
+  if (!auth.loaded) return;
+  if (auth.reader === null) {
+    // A fresh whoami may still name the same session after its source grants
+    // changed. Wait for the new probe before offering any of its old actions.
+    untrack(() => sourceCatalog.reset());
+    return;
+  }
+  if (sourceCatalog.use(callerSessionKey(auth.who))) forgetSourceTasks();
+  const p = poll((retry) => sourceCatalog.refresh(retry), { interval: 30_000, maxIdle: 60_000 });
+  return () => p.stop();
+}

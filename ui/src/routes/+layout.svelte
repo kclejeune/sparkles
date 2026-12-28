@@ -9,10 +9,8 @@
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { provideDatasetCreateRecovery } from '$lib/dataset-create.svelte';
-  import { callerSessionKey } from '$lib/auth';
   import { poll } from '$lib/poll';
-  import { sourceCatalog } from '$lib/source-catalog.svelte';
-  import { forgetSourceTasks } from '$lib/source-tasks.svelte';
+  import { watchSourceCatalog } from '$lib/source-tasks.svelte';
   import { provideUploadDrafts } from '$lib/upload-drafts.svelte';
   import { reviewCounts } from '$lib/review-count.svelte';
   import { watchCount } from '$lib/watch-count.svelte';
@@ -45,15 +43,8 @@
 
   // Whether the caller may see the resource catalog, which decides the Sources link and pages.
   // A grant change shows within a minute, and at once when a source request is refused.
-  const session = $derived(auth.loaded ? callerSessionKey(auth.who) : null);
   $effect(() => {
-    if (bare || !auth.loaded) return;
-    if (sourceCatalog.use(session)) forgetSourceTasks();
-    const p = poll((retry) => sourceCatalog.refresh(retry), {
-      interval: 30_000,
-      maxIdle: 60_000,
-    });
-    return () => p.stop();
+    if (!bare) return watchSourceCatalog();
   });
 
   onMount(() => watchTabStrips());

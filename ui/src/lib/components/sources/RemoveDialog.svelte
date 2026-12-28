@@ -1,5 +1,6 @@
 <script lang="ts">
   // Retire or remove a version, or delete a resource, after showing what depends on it.
+  import { sourceLeases } from '$lib/source-leases.svelte';
   import { onMount } from 'svelte';
   import { routes } from '$lib/routes';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
@@ -9,6 +10,7 @@
 
   export type Removal = { action: 'retire' | 'remove-version' | 'delete'; version?: string };
 
+  const lease = sourceLeases();
   let {
     resource,
     removal,
@@ -48,16 +50,21 @@
   );
 
   async function confirm() {
+    if (busy) return;
+    const access = lease(() => sourceCatalog.permits([resource.id], removal.action));
+    if (!access) return;
     busy = true;
     error = null;
     try {
-      sourceCatalog.demand([resource.id], removal.action);
-      if (removal.action === 'delete') await deleteResource(resource.id);
-      else if (removal.action === 'retire') await retireVersion(resource.id, removal.version!);
-      else await removeVersion(resource.id, removal.version!);
+      if (removal.action === 'delete') await deleteResource(resource.id, access.beforeSend);
+      else if (removal.action === 'retire')
+        await retireVersion(resource.id, removal.version!, access.beforeSend);
+      else await removeVersion(resource.id, removal.version!, access.beforeSend);
+      if (!access.stands()) return;
       ondone();
       await sourceCatalog.changed();
     } catch (e) {
+      if (!access.stands()) return;
       sourceCatalog.noteFailure(e);
       error = sourceError(e);
     } finally {

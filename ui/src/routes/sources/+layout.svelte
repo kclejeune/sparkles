@@ -3,6 +3,7 @@
   // a source, until the capability probe has shown the caller a catalog. When a grant change
   // hides the catalog, the pages unmount, which stops their polls.
   import { onMount, untrack } from 'svelte';
+  import { auth } from '$lib/auth.svelte';
   import { followSourceTasks } from '$lib/source-tasks.svelte';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import NotFound from '$components/NotFound.svelte';
@@ -22,12 +23,16 @@
   {@render children()}
 {:else if sourceCatalog.phase === 'hidden'}
   <NotFound />
-{:else if sourceCatalog.phase === 'failed'}
+{:else if auth.error !== null || sourceCatalog.phase === 'failed'}
   <div class="page-container">
     <div class="error-box" role="alert">
       <strong>Could not check your access.</strong>
-      {sourceCatalog.error}
-      <button class="btn sm" onclick={() => sourceCatalog.refresh()}>Retry</button>
+      {auth.error ?? sourceCatalog.error}
+      <button
+        class="btn sm"
+        disabled={auth.rechecking}
+        onclick={() => (auth.error !== null ? auth.load() : sourceCatalog.refresh())}>Retry</button
+      >
     </div>
   </div>
 {:else}

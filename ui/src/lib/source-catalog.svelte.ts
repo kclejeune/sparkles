@@ -7,6 +7,7 @@
 
 import { untrack } from 'svelte';
 import { ApiError, errorMessage } from './api';
+import { auth } from './auth.svelte';
 import type { PollRetry } from './poll';
 import { DatasetRead } from './read-state.svelte';
 import * as sources from './sources-api';
@@ -109,6 +110,7 @@ class SourceCatalog {
 
   /** Asks what the caller may see now. True when the answer differs from the last one. */
   async refresh(retry?: PollRetry): Promise<boolean> {
+    if (auth.loaded && auth.reader === null) return false;
     const owns = this.#runs.claim('probe');
     try {
       const list = await sources.listResources({ signal: this.#runs.signal('probe'), retry });
@@ -140,7 +142,9 @@ class SourceCatalog {
 
   /** A source operation ended: the records, and all that is read beside them, may differ. */
   async changed(): Promise<void> {
+    const { tenure } = auth;
     await this.refresh();
+    if (tenure.aborted) return;
     this.epoch++;
     this.readUsage(
       [...this.#usage].filter(([, r]) => r.data !== null || r.error !== null).map(([id]) => id),

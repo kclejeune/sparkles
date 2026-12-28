@@ -2,7 +2,8 @@
   // One source task: its step, the bytes that arrived, the offset a transfer resumed from and
   // its outcome. The announcement for a screen reader changes with the step and not with
   // every byte count.
-  import { onDestroy } from 'svelte';
+  import { sourceLeases } from '$lib/source-leases.svelte';
+  import type { Retry } from '$lib/source-tasks.svelte';
   import { principalKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import { fmtRelative } from '$lib/format';
@@ -20,6 +21,7 @@
   import { cancelTask } from '$lib/backups';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
 
+  const lease = sourceLeases();
   let {
     task,
     cancellable = false,
@@ -29,7 +31,7 @@
     /** Whether the caller may stop the task. */
     cancellable?: boolean;
     /** Runs it again, when the caller may. */
-    retry?: (() => Promise<SourceTask>) | null;
+    retry?: Retry | null;
   } = $props();
 
   let busy = $state(false);
@@ -42,27 +44,24 @@
   const resumed = $derived(resumedText(task));
   const outcome = $derived(taskOutcome(task));
 
-  let destroyed = false;
-  onDestroy(() => (destroyed = true));
-  function cancel() {
-    const { id, startedAt } = task;
-    const { tenure } = auth;
-    return cancelTask(id, () => {
-      const same = task.id === id && task.startedAt === startedAt;
-      if (tenure.aborted || destroyed || !same || !cancellable)
-        throw new Error('The view or the account changed, so nothing was sent.');
-    });
-  }
-
   /** Runs one action at a time, and only for a confirmed caller. */
-  async function act(run: () => Promise<unknown>) {
+  async function act(run: (check: () => void) => Promise<unknown>) {
     if (busy || auth.caller === null) return;
     const by = auth.caller;
+    const { id, startedAt } = task;
+    const cancel = active;
+    const access = lease(
+      () =>
+        task.id === id &&
+        task.startedAt === startedAt &&
+        (cancel ? active && cancellable : !active && !!retry),
+    );
+    if (!access) return;
     busy = true;
     error = null;
     try {
-      await run();
-      await taskFeed.refresh();
+      await run(access.beforeSend);
+      if (cancel && access.stands()) await taskFeed.refresh();
     } catch (e) {
       if (principalKey(auth.who) === by) error = sourceError(e);
     } finally {
@@ -94,15 +93,16 @@
     <span class="spacer"></span>
     <span class="faint small">{fmtRelative(task.startedAt)}</span>
     {#if cancellable && active}
-      <button class="btn sm" disabled={busy || auth.caller === null} onclick={() => act(cancel)}
-        >Cancel</button
+      <button
+        class="btn sm"
+        disabled={busy || auth.caller === null}
+        onclick={() => act((check) => cancelTask(task.id, check))}>Cancel</button
       >
     {:else if retry && !active}
       <button
         class="btn sm"
         disabled={busy || auth.caller === null || auth.rechecking}
-        onclick={() => act(retry)}
-        >Retry</button
+        onclick={() => act(retry)}>Retry</button
       >
     {/if}
   </div>
