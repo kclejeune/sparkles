@@ -1,13 +1,9 @@
-//! `sparkles memory` (spec C18 §10.1): the commands a person, a hook or a skill uses for
+//! `sparkles ai memory` (spec C18 §10.1): the commands a person, a hook or a skill uses for
 //! agent memory.
 //!
-//! Every subcommand calls an operation the server already has over HTTP, with the same
-//! access control (§10.3): Graph Store `PUT` and `DELETE`, `/$/memory/{ds}` with its
-//! inbox, promotion and rejection, `/$/validation/{ds}`, `/$/merge/{ds}`,
-//! `/{ds}/sparql`, `POST` and `GET /{ds}/sources`, `POST /{ds}/facts`,
-//! `POST /{ds}/recall` and `POST /{ds}/memory/brief`. The commands talk to a server by default and take `--loc`
-//! for a database no server holds, which they serve in the process through the same
-//! router (§10.2).
+//! Commands use the dataset's native HTTP operations under `/api/v1/datasets/{ds}`
+//! with the same access controls (§10.3). With `--store`, the process serves the
+//! database through the same router (§10.2).
 
 pub mod conn;
 mod maintain;
@@ -484,13 +480,13 @@ pub fn print_json(v: &Value) {
     );
 }
 
-/// `sparkles memory`: run, print, and exit with the status of §10.1.
+/// `sparkles ai memory`: run, print, and exit with the status of §10.1.
 pub fn run(args: MemoryArgs, opts: StoreOptions) -> Result<()> {
     run_with_hooks(args, opts, crate::hooks(), crate::AssistHooks::default())
 }
 
-/// `sparkles memory` with explicitly injected runtime [`crate::state::McpHooks`] and
-/// [`crate::AssistHooks`] so `--loc` serves the full MCP + Assist router.
+/// `sparkles ai memory` with explicitly injected runtime [`crate::state::McpHooks`] and
+/// [`crate::AssistHooks`] so `--store` serves the full MCP + Assist router.
 pub fn run_with_hooks(
     args: MemoryArgs,
     opts: StoreOptions,

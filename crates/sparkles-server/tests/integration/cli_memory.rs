@@ -1,4 +1,4 @@
-//! `sparkles memory` as the real binary against a real server with authentication, on
+//! `sparkles ai memory` as the real binary against a real server with authentication, on
 //! fixture harness directories: the acceptance examples A59 to A77 that the import, the
 //! transcripts, the brief, the review commands and the export cover.
 
@@ -283,7 +283,7 @@ impl Server {
     }
 }
 
-/// Run `sparkles memory ARGS` as `who` on `s`.
+/// Run `sparkles ai memory ARGS` as `who` on `s`.
 fn mem(f: &Fixture, s: &Server, who: &str, args: &[&str]) -> Output {
     f.cmd()
         .env("SPARKLES_SERVER", &s.url)
@@ -323,13 +323,7 @@ fn memory_redaction_refusal_keeps_an_existing_source_without_a_cache() {
     let p = f.project();
     let args = ["import", "claude-code", "--project", p.to_str().unwrap()];
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (status, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(status, 200);
+    let mut settings = s.memory_settings();
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (status, output) = s.json(
         "admin",
@@ -409,13 +403,7 @@ fn refused_file_keeps_its_source_across_a_normalized_path_collision() {
     let p = f.project();
     let args = ["sync", "claude-code", "--project", p.to_str().unwrap()];
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (status, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(status, 200);
+    let mut settings = s.memory_settings();
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (status, output) = s.json(
         "admin",
@@ -477,13 +465,7 @@ fn memory_redaction_refusal_keeps_an_existing_source_after_path_policy_changes()
     assert!(s.ask(&retained));
     let before = s.head();
     std::fs::remove_dir_all(f.state()).unwrap();
-    let (status, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(status, 200);
+    let mut settings = s.memory_settings();
     settings["redaction"] = json!({"patterns": [
         {"name": "budget", "regex": "budget-marker"},
         {"name": "filename", "regex": "staging-db[.]md"}
@@ -519,13 +501,7 @@ fn memory_redaction_refusal_keeps_imports_hidden_by_a_refused_instruction_file()
     let p = f.project();
     let args = ["sync", "claude-code", "--project", p.to_str().unwrap()];
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (status, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(status, 200);
+    let mut settings = s.memory_settings();
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (status, output) = s.json(
         "admin",
@@ -580,13 +556,7 @@ fn check_hidden_instruction_owner(user: bool) {
     let replacement = "sub/note.md";
     let args = ["sync", "claude-code", "--project", p.to_str().unwrap()];
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (code, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(code, 200);
+    let mut settings = s.memory_settings();
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (code, output) = s.json(
         "admin",
@@ -654,13 +624,7 @@ fn status_reports_removed_cursor_rule_despite_refused_rule_with_same_graph() {
     let p = f.project();
     let project = p.to_str().unwrap();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (code, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(code, 200);
+    let mut settings = s.memory_settings();
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
     let (code, output) = s.json(
         "admin",
@@ -711,13 +675,7 @@ fn status_matches_public_source_with_an_unrelated_masked_candidate() {
         &["sync", "claude-code", "--project", p.to_str().unwrap()],
     );
     let graph = &report(&first, "public.md")["graph"];
-    let (code, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(code, 200);
+    let mut settings = s.memory_settings();
     settings["redaction"] = json!({"patterns": [{"name": "filename", "regex": "private-note"}]});
     let (code, output) = s.json(
         "admin",
@@ -793,13 +751,7 @@ fn check_redacted_project_commands(flag: Option<&str>) {
             args.extend([flag, policy_file.to_str().unwrap()]);
         }
         None => {
-            let (status, mut settings) = s.json(
-                "admin",
-                "GET",
-                &format!("/api/v1/datasets/{DS}/settings/memory"),
-                None,
-            );
-            assert_eq!(status, 200);
+            let mut settings = s.memory_settings();
             settings["redaction"] =
                 json!({"patterns": [{"name": "project", "regex": "github[.]com/acme/shop"}]});
             let (status, output) = s.json(
@@ -880,8 +832,6 @@ fn check_redacted_project_commands(flag: Option<&str>) {
         &s,
         "ana",
         &[
-            "dataset",
-            "archive",
             "export",
             "--sources",
             "--to",
@@ -966,8 +916,6 @@ fn directory_selectors_include_both_imported_project_keys() {
         &s,
         "ana",
         &[
-            "dataset",
-            "archive",
             "export",
             "--sources",
             "--to",
@@ -1173,8 +1121,6 @@ fn principal_scoped_commands_use_the_callers_project_identity() {
         &s,
         "ana",
         &[
-            "dataset",
-            "archive",
             "export",
             "--sources",
             "--to",
@@ -1910,19 +1856,23 @@ fn memory_import_sync_and_brief() {
         let _: Value = serde_json::from_slice(&o.stdout)
             .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", stdout(&o)));
     }
-    // forget without --yes refuses with the list, and with it deletes
+    // The CLI rejects an unconfirmed deletion before opening the dataset.
+    let before = s.head();
     let o = mem(
         &f,
         &s,
         "ana",
         &["forget", "--harness", "generic", "--format", "json"],
     );
-    assert_eq!(o.status.code(), Some(2));
-    let e: Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert!(
-        !e["detail"]["graphs"].as_array().unwrap().is_empty(),
-        "{e:#}"
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(o.stdout.is_empty());
+    let e: Value = serde_json::from_slice(&o.stderr).unwrap();
+    assert_eq!(e["code"], "command-failed", "{e:#}");
+    assert_eq!(
+        e["error"],
+        "confirmation required, pass --yes to ai memory forget"
     );
+    assert_eq!(s.head(), before);
     let fg = mem_json(&f, &s, "ana", &["forget", "--harness", "generic", "--yes"]);
     let gone = fg["deleted"].as_array().unwrap();
     assert!(!gone.is_empty());
@@ -2061,6 +2011,18 @@ fn cc_line(role: &str, at: chrono::DateTime<chrono::Utc>, content: Value) -> Str
 }
 
 impl Server {
+    fn memory_settings(&self) -> Value {
+        let (status, mut settings) = self.json(
+            "admin",
+            "GET",
+            &format!("/api/v1/datasets/{DS}/settings/memory"),
+            None,
+        );
+        assert_eq!(status, 200, "{settings}");
+        assert!(settings["effective"].is_object(), "{settings}");
+        settings["effective"].take()
+    }
+
     /// `GET` or `PUT` JSON as `who`.
     fn json(&self, who: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
         let c = reqwest::blocking::Client::new();
@@ -2096,13 +2058,7 @@ fn memory_transcripts_of_other_harnesses() {
     let p = f.project();
     let ps = p.to_str().unwrap().to_string();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (st, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(st, 200);
+    let mut settings = s.memory_settings();
     settings["imports"]["transcripts"] = true.into();
     let (st, _) = s.json(
         "admin",
@@ -2276,13 +2232,7 @@ fn memory_aider_histories_in_directory_and_root_are_two_sessions() {
     let dir = root.join("app");
     std::fs::create_dir_all(&dir).unwrap();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (st, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(st, 200);
+    let mut settings = s.memory_settings();
     settings["imports"]["transcripts"] = true.into();
     let (st, _) = s.json(
         "admin",
@@ -2331,13 +2281,7 @@ fn memory_forget_sessions_keeps_memories_named_session() {
     let p = f.project();
     let p = p.to_str().unwrap();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (st, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(st, 200);
+    let mut settings = s.memory_settings();
     settings["imports"]["transcripts"] = true.into();
     let (st, _) = s.json(
         "admin",
@@ -2416,13 +2360,7 @@ fn memory_transcripts_review_and_export() {
     let p = f.project();
     let p = p.to_str().unwrap();
     mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
-    let (st, mut settings) = s.json(
-        "admin",
-        "GET",
-        &format!("/api/v1/datasets/{DS}/settings/memory"),
-        None,
-    );
-    assert_eq!(st, 200);
+    let mut settings = s.memory_settings();
     settings["consolidatedGraph"] = "https://example.org/memory/consolidated".into();
     let (st, _) = s.json(
         "admin",
@@ -2654,8 +2592,6 @@ fn memory_transcripts_review_and_export() {
         &s,
         "ana",
         &[
-            "dataset",
-            "archive",
             "export",
             "--sources",
             "--to",
@@ -2682,8 +2618,6 @@ fn memory_transcripts_review_and_export() {
         &s,
         "ana",
         &[
-            "dataset",
-            "archive",
             "export",
             "--sources",
             "--to",
@@ -2704,8 +2638,6 @@ fn memory_transcripts_review_and_export() {
         &s,
         "ana",
         &[
-            "dataset",
-            "archive",
             "export",
             "--sources",
             "--to",
@@ -2726,8 +2658,6 @@ fn memory_transcripts_review_and_export() {
         &s,
         "ana",
         &[
-            "dataset",
-            "archive",
             "export",
             "--sources",
             "--to",
@@ -2857,7 +2787,7 @@ fn memory_transcripts_review_and_export() {
     assert_eq!(j["rejected"], 0);
 }
 
-/// `--loc`: a database no server holds is served in the process, and one a server holds
+/// `--store`: a database no server holds is served in the process, and one a server holds
 /// is refused with the store's `locked` error (A77).
 #[test]
 fn memory_loc() {
@@ -3135,7 +3065,7 @@ fn memory_setup_distinguishes_absent_unreadable_and_invalid_settings() {
     assert_eq!(v["connection"]["dataset"], "override");
     assert_eq!(
         v["connection"]["args"],
-        json!(["mcp", "--url", "https://example.org"])
+        json!(["ai", "mcp", "--url", "https://example.org"])
     );
 }
 
@@ -3491,7 +3421,7 @@ fn memory_setup_scans_named_codex_servers_for_local_owners() {
         (
             project.join("config.toml"),
             format!(
-                "[mcp_servers.library]\ncommand = '/bin/sparkles'\ncwd = '{}'\nargs = ['mcp', '--loc', 'other', '--loc=books=shop/./db']\n",
+                "[mcp_servers.library]\ncommand = '/bin/sparkles'\ncwd = '{}'\nargs = ['ai', 'mcp', '--store', 'other', '--store=books=shop/./db']\n",
                 f.project().parent().unwrap().display()
             ),
         ),

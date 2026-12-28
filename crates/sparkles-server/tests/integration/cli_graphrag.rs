@@ -1,4 +1,4 @@
-//! `sparkles graphrag --loc` against a stub OpenAI-compatible provider on a local port:
+//! `sparkles ai graphrag --store` against a stub OpenAI-compatible provider on a local port:
 //! a build without confirmation sends nothing, a confirmed build writes the reports, and
 //! `status` and `reports` read them back (spec C22 §2.2).
 
@@ -207,7 +207,7 @@ fn a_local_build_writes_reports_that_status_and_reports_read() {
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 
     // named configurations: the migrated one keeps its reports, and --config chooses
-    let m = json_of(&graphrag(&db, &cfg, &["dataset", "migrate"]));
+    let m = json_of(&graphrag(&db, &cfg, &["migrate"]));
     assert_eq!(m["migrated"], true, "{m:#}");
     let path = db.join("graphrag.json");
     let mut s: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

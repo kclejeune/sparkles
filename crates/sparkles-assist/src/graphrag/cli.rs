@@ -1,5 +1,5 @@
-//! `sparkles graphrag` (spec C22 §2.2): build, refresh and read a dataset's community
-//! reports through the routes of `/$/graphrag/{ds}`, on a server or, with `--loc`, on a
+//! `sparkles ai graphrag` (spec C22 §2.2): build, refresh and read a dataset's community
+//! reports through the routes of `/api/v1/datasets/{ds}/ai/graphrag`, on a server or, with `--store`, on a
 //! database directory served in the process with the model configuration of
 //! `--model-config`.
 
@@ -20,7 +20,7 @@ pub struct GraphragArgs {
     /// The server (else SPARKLES_SERVER or the saved default of `sparkles auth login`)
     #[arg(long, global = true, env = "SPARKLES_SERVER")]
     pub server: Option<String>,
-    /// The dataset (with --loc, default: the directory's name)
+    /// The dataset (with --store, default: the directory's name)
     #[arg(long, global = true)]
     pub dataset: Option<String>,
     /// A database directory to open in this process instead of a server
@@ -104,7 +104,7 @@ fn connect(args: &GraphragArgs, opts: StoreOptions) -> Result<Conn, CmdError> {
     }
     if args.models.model_config.is_some() {
         return Err(CmdError::usage(
-            "--model-config applies with --loc; a server uses its own model configuration",
+            "--model-config applies with --store; a server uses its own model configuration",
         ));
     }
     let dataset = args
@@ -151,7 +151,7 @@ pub fn run(args: GraphragArgs, opts: StoreOptions) -> Result<()> {
 
 fn dispatch(args: GraphragArgs, opts: StoreOptions) -> Result<(Value, String), CmdError> {
     let conn = connect(&args, opts)?;
-    let base = format!("/$/graphrag/{}", enc(&conn.dataset));
+    let base = format!("/api/v1/datasets/{}/ai/graphrag", enc(&conn.dataset));
     // every route but the migration takes the configuration, so that none of them falls
     // back to the default one
     let query = args
@@ -237,7 +237,7 @@ fn answers_for(v: &Value, name: Option<&str>) -> Result<(), CmdError> {
 }
 
 fn task_path(id: &str) -> String {
-    format!("/$/tasks/{}", enc(id))
+    format!("/api/v1/server/tasks/{}", enc(id))
 }
 
 /// Start a run and, unless `--no-wait`, follow it: show the estimate, ask for

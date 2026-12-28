@@ -1,6 +1,6 @@
 //! The connection of a `sparkles memory` command: a server over HTTP with the caller's
 //! token, or a database directory served in the process through the same router
-//! (`--loc`, spec C18 §10.2).
+//! (`--store`, spec C18 §10.2).
 
 use super::{Common, EXIT_ERROR, EXIT_UNREACHABLE, EXIT_USAGE};
 use serde_json::{Value, json};
@@ -206,7 +206,7 @@ impl Conn {
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| CmdError::error("error", e.to_string()))?;
-        if let Err(e) = probe.get(format!("{}/$/ping", r.base)).send() {
+        if let Err(e) = probe.get(format!("{}/api/v1/server/live", r.base)).send() {
             return Err(CmdError::new(
                 EXIT_UNREACHABLE,
                 "unreachable",
@@ -245,7 +245,7 @@ impl Conn {
     }
 
     /// A local database served through the router of `st`, for a command that needs
-    /// state of its own, such as the model configuration of `sparkles graphrag --loc`.
+    /// state of its own, such as the model configuration of `sparkles ai graphrag --store`.
     pub fn local_state(
         loc: &std::path::Path,
         dataset: String,
@@ -253,7 +253,7 @@ impl Conn {
     ) -> Result<Conn, CmdError> {
         if !loc.join("CURRENT").is_file() {
             return Err(CmdError::usage(format!(
-                "--loc {}: not a database directory",
+                "--store {}: not a database directory",
                 loc.display()
             )));
         }
@@ -439,7 +439,7 @@ impl Conn {
     }
 
     pub(super) fn select_branch(&self, q: &str, branch: Option<&str>) -> Result<Sel, CmdError> {
-        let mut path = format!("/{}/sparql", enc(&self.dataset));
+        let mut path = format!("/api/v1/datasets/{}/sparql", enc(&self.dataset));
         if let Some(b) = branch {
             path.push_str(&format!("?branch={}", enc(b)));
         }
@@ -470,10 +470,10 @@ impl Conn {
         })
     }
 
-    /// `GET /$/whoami`: the principal's kind and the name it acts as: a minted
+    /// `GET /api/v1/auth/me`: the principal's kind and the name it acts as: a minted
     /// token's owner, a configured token's name without `cfg-`, else its name.
     pub fn whoami(&self) -> Result<(String, Option<String>), CmdError> {
-        let j = self.get_json("/$/whoami")?;
+        let j = self.get_json("/api/v1/auth/me")?;
         let p = &j["principal"];
         let kind = p["kind"].as_str().unwrap_or("").to_string();
         let name = match (kind.as_str(), p["owner"].as_str(), p["name"].as_str()) {
@@ -484,12 +484,23 @@ impl Conn {
         Ok((kind, name))
     }
 
-    /// `GET /$/memory/{ds}`.
+    /// `GET /api/v1/datasets/{ds}/settings/memory`.
     pub fn memory_settings(&self) -> Result<Value, CmdError> {
-        self.get_json(&format!("/$/memory/{}", enc(&self.dataset)))
+        let mut settings = self.get_json(&format!(
+            "/api/v1/datasets/{}/settings/memory",
+            enc(&self.dataset)
+        ))?;
+        // PUT accepts only the effective configuration, without layer metadata.
+        if !settings["effective"].is_object() {
+            return Err(CmdError::error(
+                "bad-response",
+                "missing effective memory settings",
+            ));
+        }
+        Ok(settings["effective"].take())
     }
 
-    /// A tool route of `/{ds}/…` with JSON in and out.
+    /// A tool route under `/api/v1/datasets/{ds}/memory` with JSON in and out.
     pub fn tool(&self, route: &str, args: &Value) -> Result<Value, CmdError> {
         let tool = route.strip_prefix("memory/").unwrap_or(route);
         self.post_json(

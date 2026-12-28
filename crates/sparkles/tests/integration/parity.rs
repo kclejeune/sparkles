@@ -1,5 +1,5 @@
 //! Parity of the HTTP API and the library (spec P06 §7.1): every operation of
-//! `docs/openapi.json` has exactly one entry here. `op!` maps it to the library call that
+//! `docs/openapi.json` has one entry in `operations_by_id`. `op!` maps it to the library call that
 //! performs it, and `server_only!` names the reason of §6 why it has none. The closures are
 //! type-checked and never called, so an entry compiles only when the library call exists
 //! with arguments of that shape. A call behind a Cargo feature is checked in builds with
@@ -27,7 +27,7 @@ enum Reason {
     Mcp,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Entry {
     /// the surface key of the library call
     Op(#[allow(dead_code)] &'static str),
@@ -1530,6 +1530,118 @@ fn entries() -> Vec<(&'static str, Entry)> {
     ]
 }
 
+/// Some library calls share one wire ID and some have several protocol bindings.
+/// All underlying calls are still checked by the binding inventory.
+fn operations_by_id() -> BTreeMap<&'static str, Vec<Entry>> {
+    let mut calls = BTreeMap::new();
+    for (id, entry) in entries() {
+        assert!(
+            calls.insert(id, vec![entry]).is_none(),
+            "duplicate call {id}"
+        );
+    }
+    for (id, source) in [
+        ("nativeAddPrefix", "addPrefix"),
+        ("nativeBackupNquads", "backupNquads"),
+        ("nativeCompactDataset", "compactDataset"),
+        ("nativeCreateDataset", "createDataset"),
+        ("nativeDeleteDataset", "deleteDataset"),
+        ("nativeDeletePrefix", "deletePrefix"),
+        ("nativeFusekiStats", "fusekiStats"),
+        ("nativeGetDataset", "getDataset"),
+        ("nativeGetDatasetStats", "getDatasetStats"),
+        ("nativeGetPrefixes", "getPrefixes"),
+        ("nativeGetServer", "getServer"),
+        ("nativeGetTask", "getTask"),
+        ("nativeGspDelete", "gspDelete"),
+        ("nativeGspGet", "gspGet"),
+        ("nativeGspHead", "gspHead"),
+        ("nativeGspPost", "gspPost"),
+        ("nativeGspPut", "gspPut"),
+        ("nativeListBackupFiles", "listBackupFiles"),
+        ("nativeListDatasets", "listDatasets"),
+        ("nativeListTasks", "listTasks"),
+        ("nativeMetrics", "metrics"),
+        ("nativePatch", "patch"),
+        ("nativePatchPost", "patchPost"),
+        ("nativePing", "ping"),
+        ("nativePutPrefix", "putPrefix"),
+        ("nativeShacl", "shacl"),
+        ("nativeSparqlQueryGet", "sparqlQueryGet"),
+        ("nativeSparqlQueryPost", "sparqlQueryPost"),
+        ("nativeUpdate", "update"),
+        ("nativeUpload", "upload"),
+        ("nativeValidateData", "validateData"),
+        ("nativeValidateDataPost", "validateDataPost"),
+        ("nativeValidateIri", "validateIri"),
+        ("nativeValidateIriPost", "validateIriPost"),
+        ("nativeValidateLangtag", "validateLangtag"),
+        ("nativeValidateLangtagPost", "validateLangtagPost"),
+        ("nativeValidateQuery", "validateQuery"),
+        ("nativeValidateQueryPost", "validateQueryPost"),
+        ("nativeValidateUpdate", "validateUpdate"),
+        ("nativeValidateUpdatePost", "validateUpdatePost"),
+        ("fusekiBackupDump", "backupNquads"),
+        ("fusekiStatus", "getServer"),
+    ] {
+        let entry = calls[source].clone();
+        assert!(calls.insert(id, entry).is_none(), "duplicate binding {id}");
+    }
+    let rename = calls.remove("renameDataset").unwrap();
+    assert!(calls.insert("updateDataset", rename).is_none());
+    for (id, source) in [
+        ("getPrefixes", "getAllPrefixes"),
+        ("cherryPick", "previewCherryPick"),
+        ("merge", "previewMerge"),
+        ("revert", "previewRevert"),
+        ("getSettings", "getAggregateErrors"),
+        ("getSettings", "getAssistantSettings"),
+        ("getSettings", "getAutoClassification"),
+        ("getSettings", "getCompaction"),
+        ("getSettings", "getCypherSettings"),
+        ("getSettings", "getDescribe"),
+        ("getSettings", "getEvidenceSettings"),
+        ("getSettings", "getGitSyncConfig"),
+        ("getSettings", "getHistory"),
+        ("getSettings", "getJobsSettings"),
+        ("getSettings", "getMemorySettings"),
+        ("getSettings", "getQueryReasoning"),
+        ("getSettings", "getQuota"),
+        ("getSettings", "getRdfs"),
+        ("getSettings", "getReplicationSettings"),
+        ("getSettings", "getServiceCache"),
+        ("getSettings", "getWriteValidation"),
+        ("putSettings", "putCypherSettings"),
+        ("putSettings", "putGitSyncConfig"),
+        ("putSettings", "putJobsSettings"),
+        ("putSettings", "setAggregateErrors"),
+        ("putSettings", "setAutoClassification"),
+        ("putSettings", "setAutoReasoning"),
+        ("putSettings", "setCompaction"),
+        ("putSettings", "setDescribe"),
+        ("putSettings", "setHistory"),
+        ("putSettings", "setQueryReasoning"),
+        ("putSettings", "setQuota"),
+        ("putSettings", "setRdfs"),
+        ("putSettings", "setServiceCache"),
+        ("putSettings", "setWriteValidation"),
+        ("resetSettings", "clearAutoClassification"),
+        ("resetSettings", "clearAutoReasoning"),
+        ("resetSettings", "clearQueryReasoning"),
+        ("resetSettings", "deleteAggregateErrors"),
+        ("resetSettings", "deleteCompaction"),
+        ("resetSettings", "deleteDescribe"),
+        ("resetSettings", "deleteQuota"),
+        ("resetSettings", "deleteRdfs"),
+        ("resetSettings", "deleteServiceCache"),
+        ("resetSettings", "deleteWriteValidation"),
+    ] {
+        let extra = calls.remove(source).unwrap();
+        calls.get_mut(id).unwrap().extend(extra);
+    }
+    calls
+}
+
 /// `(operationId, method, path)` of every operation in `docs/openapi.json`.
 fn operations() -> Vec<(String, String, String)> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
@@ -1576,16 +1688,8 @@ fn graph_store_licence_policy_is_part_of_the_http_contract() {
 
 #[test]
 fn every_operation_maps_to_a_library_call_or_a_reason() {
-    let entries = entries();
+    let seen = operations_by_id();
     let mut problems = Vec::new();
-    let mut seen = BTreeMap::new();
-    for (id, _) in &entries {
-        if seen.insert(*id, ()).is_some() {
-            problems.push(format!(
-                "`parity.rs` has two entries for `{id}`. Keep one of them."
-            ));
-        }
-    }
     let ops = operations();
     for (id, method, path) in &ops {
         if !seen.contains_key(id.as_str()) {
@@ -1594,7 +1698,7 @@ fn every_operation_maps_to_a_library_call_or_a_reason() {
             ));
         }
     }
-    for (id, _) in &entries {
+    for id in seen.keys() {
         if !ops.iter().any(|(o, _, _)| o == id) {
             problems.push(format!(
                 "`parity.rs` maps `{id}`, which `docs/openapi.json` does not describe. Remove the entry or rename it."

@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn transcript_digests_read_the_selected_branch() {
         let app = axum::Router::new().route(
-            "/ds/sparql",
+            "/api/v1/datasets/ds/sparql",
             axum::routing::post(|uri: axum::http::Uri| async move {
                 assert_eq!(uri.query(), Some("branch=review"));
                 axum::Json(serde_json::json!({"results":{"bindings":[]}}))

@@ -1,6 +1,6 @@
-//! `sparkles memory consolidate`, `retention` and `maintenance`: the maintenance tasks
-//! of spec C18 §8.3 and §8.4 through `POST /$/memory/{ds}/consolidate`,
-//! `POST /$/memory/{ds}/retention` and `GET /$/memory/{ds}/maintenance`.
+//! `sparkles ai memory consolidate`, `retention` and `maintenance`: the maintenance tasks
+//! of spec C18 §8.3 and §8.4 through `POST /api/v1/datasets/{ds}/memory/consolidate`,
+//! `POST /api/v1/datasets/{ds}/memory/retention` and `GET /api/v1/datasets/{ds}/memory/maintenance`.
 
 use super::TaskFlags;
 use super::conn::{CmdError, Conn, enc};
@@ -15,7 +15,7 @@ fn start(conn: &Conn, route: &str, mut body: Value, flags: &TaskFlags) -> Result
     if let Some(d) = flags.deadline {
         body["deadlineSeconds"] = d.into();
     }
-    let path = format!("/$/memory/{}/{route}", enc(&conn.dataset));
+    let path = format!("/api/v1/datasets/{}/memory/{route}", enc(&conn.dataset));
     let mut task = conn.post_json(&path, &body)?.check()?.json()?;
     if flags.no_wait {
         return Ok(task);
@@ -24,7 +24,11 @@ fn start(conn: &Conn, route: &str, mut body: Value, flags: &TaskFlags) -> Result
         .as_str()
         .ok_or_else(|| CmdError::error("bad-response", "the server answered no task id"))?
         .to_string();
-    let poll = format!("/$/ingest/{}/{}?wait=30", enc(&conn.dataset), enc(&id));
+    let poll = format!(
+        "/api/v1/datasets/{}/ai/ingestions/{}?wait=30",
+        enc(&conn.dataset),
+        enc(&id)
+    );
     while !task["status"].as_str().is_some_and(|s| ENDED.contains(&s)) {
         task = conn.get_json(&poll)?;
     }
@@ -44,7 +48,7 @@ fn start(conn: &Conn, route: &str, mut body: Value, flags: &TaskFlags) -> Result
 
 fn started_text(task: &Value) -> String {
     format!(
-        "task {} {} (sparkles memory maintenance, or GET /$/ingest/{}/{})",
+        "task {} {} (sparkles ai memory maintenance, or GET /api/v1/datasets/{}/ai/ingestions/{})",
         task["id"].as_str().unwrap_or(""),
         task["status"].as_str().unwrap_or(""),
         task["dataset"].as_str().unwrap_or(""),
@@ -171,13 +175,20 @@ pub fn retention(
 }
 
 pub fn maintenance(conn: &Conn) -> Result<(Value, String), CmdError> {
-    let mut m = conn.get_json(&format!("/$/memory/{}/maintenance", enc(&conn.dataset)))?;
+    let mut m = conn.get_json(&format!(
+        "/api/v1/datasets/{}/memory/maintenance",
+        enc(&conn.dataset)
+    ))?;
     // the outcome of each last run, while the server still lists its task
     for name in ["consolidation", "retention"] {
         let Some(id) = m[name]["lastTask"].as_str().map(str::to_string) else {
             continue;
         };
-        if let Ok(task) = conn.get_json(&format!("/$/ingest/{}/{}", enc(&conn.dataset), enc(&id))) {
+        if let Ok(task) = conn.get_json(&format!(
+            "/api/v1/datasets/{}/ai/ingestions/{}",
+            enc(&conn.dataset),
+            enc(&id)
+        )) {
             m[name]["lastStatus"] = task["status"].clone();
             if let Some(o) = task["result"]["outcome"].as_str() {
                 m[name]["lastOutcome"] = o.into();

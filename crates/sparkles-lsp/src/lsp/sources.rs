@@ -126,7 +126,7 @@ fn load_credentials() -> anyhow::Result<sparkles_client::credentials::Credential
     Ok(sparkles_client::credentials::Credentials::load_from(&p)?)
 }
 
-/// `GET {server}/$/prefixes/{dataset}` with the token of `SPARKLES_TOKEN` or the saved
+/// `GET {server}/api/v1/datasets/{dataset}/settings/prefixes` with the token of `SPARKLES_TOKEN` or the saved
 /// login. Plain `http` is refused for hosts other than loopback, as in every remote
 /// command.
 #[cfg(feature = "auth")]
@@ -149,7 +149,7 @@ fn read(src: &ServerSource) -> anyhow::Result<BTreeMap<String, String>> {
         .build()?;
     let ds =
         percent_encoding::utf8_percent_encode(&src.dataset, percent_encoding::NON_ALPHANUMERIC);
-    let mut req = http.get(format!("{base}/$/prefixes/{ds}"));
+    let mut req = http.get(format!("{base}/api/v1/datasets/{ds}/settings/prefixes"));
     if let Some(t) = token {
         req = req.bearer_auth(t);
     }

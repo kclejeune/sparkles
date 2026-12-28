@@ -36,7 +36,7 @@ test('the startup probe uses a complete Sparkles record', async () => {
       process.execPath,
       ['-e', `console.error(${JSON.stringify(output)}); setInterval(() => {}, 1000);`],
       join(dir, 'server.log'),
-      { timeout: 2000, readyPath: '/api/v1/server/ready' },
+      { timeout: 2000 },
     );
     child = running.child;
     assert.equal(running.url, `http://127.0.0.1:${port}`);
@@ -296,14 +296,14 @@ test(
       assert.deepEqual(
         rows.map(([method, path]) => [method, path]),
         [
-          ['GET', '/$/ping'],
-          ['GET', '/$/ready/demo'],
-          ['PUT', '/$/queries/demo/people-by-city'],
-          ['PUT', '/$/queries/demo/class-sizes'],
-          ['PUT', '/$/queries/demo/labels-matching'],
-          ['POST', '/$/branches/demo'],
-          ['POST', '/$/branches/demo'],
-          ['PATCH', '/$/settings/demo/assistant'],
+          ['GET', '/api/v1/server/live'],
+          ['GET', '/api/v1/datasets/demo/ready'],
+          ['PUT', '/api/v1/datasets/demo/stored-queries/people-by-city'],
+          ['PUT', '/api/v1/datasets/demo/stored-queries/class-sizes'],
+          ['PUT', '/api/v1/datasets/demo/stored-queries/labels-matching'],
+          ['POST', '/api/v1/datasets/demo/branches'],
+          ['POST', '/api/v1/datasets/demo/branches'],
+          ['PATCH', '/api/v1/datasets/demo/settings/assistant'],
         ],
       );
       assert.deepEqual(

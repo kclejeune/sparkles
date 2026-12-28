@@ -390,7 +390,7 @@ fn dump_is_staged_until_compressor_finish_and_refuses_implicit_graph_loss() {
 mod remote {
     use super::*;
 
-    const DISCOVERY: &str = r#"{"paths":{"/{ds}/upload":{"post":{"requestBody":{"content":{"multipart/form-data":{}}}}},"/api/v1/datasets/{ds}/update":{"post":{"requestBody":{"content":{"application/vnd.sparkles.update-preview+json":{}}}}}}}"#;
+    const DISCOVERY: &str = r#"{"paths":{"/api/v1/datasets/{ds}/upload":{"post":{"requestBody":{"content":{"multipart/form-data":{}}}}},"/api/v1/datasets/{ds}/update":{"post":{"requestBody":{"content":{"application/vnd.sparkles.update-preview+json":{}}}}}}}"#;
     const RECEIPT: &str = r#"{"dataset":"ds","branch":"review","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"parent":6,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":false}}"#;
 
     #[test]
@@ -537,7 +537,7 @@ mod remote {
         assert!(
             requests[1]
                 .line
-                .contains("/ds%40review/upload?receipt=true&graph=urn%3Ag")
+                .contains("/api/v1/datasets/ds/upload?branch=review&receipt=true&graph=urn%3Ag")
         );
         assert_eq!(
             String::from_utf8_lossy(&requests[1].body)
@@ -757,7 +757,7 @@ mod remote {
     }
 
     /// Advertises previews on all three bulk routes, inline and by reference.
-    const BULK_DISCOVERY: &str = r##"{"paths":{"/{ds}/upload":{"post":{"parameters":[{"name":"dryRun","in":"query"}],"requestBody":{"content":{"multipart/form-data":{}}}}},"/{ds}/data":{"post":{"parameters":[{"name":"dryRun","in":"query"}]}},"/{ds}/patch":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"query"}}}}"##;
+    const BULK_DISCOVERY: &str = r##"{"paths":{"/api/v1/datasets/{ds}/upload":{"post":{"parameters":[{"name":"dryRun","in":"query"}],"requestBody":{"content":{"multipart/form-data":{}}}}},"/{ds}/data":{"post":{"parameters":[{"name":"dryRun","in":"query"}]}},"/api/v1/datasets/{ds}/patch":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"query"}}}}"##;
 
     #[test]
     fn live_bulk_previews_match_the_writes_and_change_nothing() {

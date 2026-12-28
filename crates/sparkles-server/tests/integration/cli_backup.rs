@@ -3707,7 +3707,6 @@ fn check_paused_startup(whole: bool) {
             files.contains(&J::String("restore-paused/vector.json".into())),
             !whole
         );
-        let index = server.get("/$/vector/wiki/names");
         let index = server.get("/api/v1/datasets/wiki/indexes/vector/names");
         if !index["embedding"].is_null() {
             wait_for_request();
@@ -3853,7 +3852,6 @@ fn restored_server_rotates_secrets_from_a_retired_key() {
         &[
             "backup",
             "restore-server",
-            "--yes",
             "--yes",
             "nightly",
             "--data-dir",
