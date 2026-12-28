@@ -8,13 +8,7 @@ Labeled property graphs such as Neo4j store nodes and directed relationships wit
 
 ## Model mapping
 
-Nodes, labels, relationships, and inline edge properties map directly onto RDF 1.2 triples and triple terms:
-
-```mermaid
-flowchart TD
-  N1["LPG node: Person with name Ada"] --> R1["IRI subject: ex:ada a ex:Person ; ex:name Ada"]
-  E1["LPG edge: WORKS_AT with since 2022"] --> R2["RDF 1.2 triple term: ex:ada ex:worksAt ex:acme with ex:since 2022"]
-```
+Nodes, labels, relationships, and inline edge properties map directly onto RDF 1.2 triples and triple terms. For example, a Person node with name Ada maps to `ex:ada a ex:Person ; ex:name "Ada"`, and a WORKS_AT edge with a 2022 start year annotates `ex:ada ex:worksAt ex:acme` with `ex:since 2022`.
 
 | Property graph concept | RDF 1.2 in Sparkles | Migration note |
 |---|---|---|

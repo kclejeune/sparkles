@@ -11,9 +11,15 @@ verify effective grants before exposing a server beyond loopback.
 
 ```mermaid
 flowchart TD
-    req["Caller request"] --> auth["Auth (Basic, Bearer, OIDC, mTLS)"]
-    auth --> acl["Unioned grants (dataset, graph, triple)"]
-    acl --> guard["Host, CORS, and outbound guards"]
+    req["Caller request"] --> net{"Host and CORS check"}
+    net -->|"Bad Host or origin"| r421["421 or 403 Refused"]
+    net -->|"Allowed"| auth{"Auth: Basic, Bearer, OIDC, mTLS"}
+    auth -->|"Invalid or anonymous"| r401["401 Unauthorized"]
+    auth -->|"Verified"| ds{"Unioned dataset grant"}
+    ds -->|"No dataset grant"| r404["404 Not Found"]
+    ds -->|"Granted"| perm{"Endpoint and write level"}
+    perm -->|"Denied"| r403["403 Forbidden"]
+    perm -->|"Allowed"| guard["Graph, triple, and outbound guards"]
     guard --> eng["Query and write engine"]
 ```
 

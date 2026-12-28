@@ -42,13 +42,10 @@ Relational tables enforce the **Unique-Name Assumption (UNA)**: two distinct pri
 
 OWL 2 makes **no Unique-Name Assumption (No-UNA)**: two different IRIs (`ops:payments-gateway` and `ops:billing-api`) might denote two separate services, or they might be two names for the exact same service minted by different systems. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical consequences (such as functional or inverse-functional properties, keys, or disjoint classes) prove them equal or distinct, a reasoner leaves their identity open.
 
-```mermaid
-flowchart TD
-    missing["Omitted triple: ops:refund-worker ops:runbook ?x"] --> owa["Open-World Assumption (OWA)"]
-    owa --> unknown["Treated as unknown; another feed may supply it"]
-    alias["Two IRIs: ops:payments-gateway and ops:billing-api"] --> una["No Unique-Name Assumption (No-UNA)"]
-    una --> merge["Equality or inequality follows from sameAs, differentFrom, or OWL axioms"]
-```
+| Situation in the graph | Closed-world relational view | Open-world OWL 2 view |
+|---|---|---|
+| Omitted triple (`ops:refund-worker ops:runbook ?x`) | Treated as absent or false; required constraints fail immediately. | Treated as unknown (OWA); another feed can supply the fact later. |
+| Two distinct IRIs (`ops:payments-gateway`, `ops:billing-api`) | Treated as two separate entities by primary key (UNA). | Identity stays open (No-UNA) until `owl:sameAs`, `owl:differentFrom`, or axioms decide it. |
 
 No-UNA turns cross-system entity resolution into a first-class logical operation. When `ops:telemetry-feed` asserts `ops:payments-gateway owl:sameAs ops:billing-api`, every fact about one IRI applies to the other without rewriting historical records or mutating upstream feeds.
 

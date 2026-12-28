@@ -10,14 +10,12 @@ Migrating a graph database transfers four layers at different costs: asserted RD
 
 Exporting to standard RDF or tabular formats decouples data transfer from vendor storage layouts, while server policy and vendor extensions are configured cleanly on the new instance.
 
-```mermaid
-flowchart TD
-  S["Source store or tables"] --> E["Export N-Quads or CSV/Parquet"]
-  E --> L["Bulk load into fresh Sparkles store"]
-  L --> C["Configure rules, shapes, and grants"]
-  C --> V["Verify counts, answers, and restore"]
-  V --> X["Switch clients, retain source for rollback"]
-```
+1. Export the source store or relational tables to N-Quads, CSV, or Parquet.
+2. Bulk load the export offline into a fresh Sparkles store.
+3. Configure reasoning rules, SHACL or ShEx shapes, search indexes, and access grants.
+4. Verify graph counts, query answers, dry-run writes, and backup restoration.
+5. Switch client traffic to Sparkles once every verification check matches.
+6. Retain the source store intact until production traffic stabilizes and rollback is no longer needed.
 
 Export each RDF dataset as N-Quads to preserve both default and named graphs, load the dump offline in one pass, and run an integrity check before starting the server:
 
