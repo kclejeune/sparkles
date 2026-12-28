@@ -1,64 +1,61 @@
 ---
-description: Plan a move to Sparkles from Fuseki, QLever, Oxigraph, Blazegraph, GraphDB, Stardog, Fluree or a property graph.
+description: Plan a migration to Sparkles from Fuseki, QLever, Oxigraph, Blazegraph, GraphDB, Stardog, Fluree, or a property graph.
 ---
 
 # Migration to Sparkles
 
-A migration moves data, queries, reasoning or validation rules and server policy, and each
-layer transfers at a different cost. Load a copy into a fresh Sparkles store and verify answers
-before switching production traffic.
+Migrating a graph database transfers four layers at different costs: asserted RDF data, query workloads, reasoning or validation rules, and server policy. Build a parallel Sparkles store from an export, verify answers and recovery drills against the live system, and cut over traffic only after every check matches.
 
-## Cutover workflow
+## Shared cutover workflow
 
-Which stages stay identical across source engines, and where do vendor features diverge?
+Exporting to standard RDF or tabular formats decouples data transfer from vendor storage layouts, while server policy and vendor extensions are configured cleanly on the new instance.
 
 ```mermaid
 flowchart TD
   S["Source store or tables"] --> E["Export N-Quads or CSV/Parquet"]
   E --> L["Bulk load into fresh Sparkles store"]
-  L --> C["Configure rules, shapes and grants"]
-  C --> V["Verify counts, answers and restore"]
-  V --> X["Switch clients, keep source for rollback"]
+  L --> C["Configure rules, shapes, and grants"]
+  C --> V["Verify counts, answers, and restore"]
+  V --> X["Switch clients, retain source for rollback"]
 ```
 
-Export each RDF dataset as N-Quads to preserve default and named graphs, then load in one pass:
+Export each RDF dataset as N-Quads to preserve both default and named graphs, load the dump offline in one pass, and run an integrity check before starting the server:
 
 ```sh
 sparkles load --create --loc ./db export.nq.gz
+sparkles check --loc ./db
+sparkles serve --loc catalog=./db
 ```
 
-Compressed N-Quads, N-Triples, Turtle, TriG, RDF/XML, JSON-LD, RDF Thrift and RDF Protobuf all
-load natively ([loading data](../storage/README.md#loading-data)). Inference rules, access
-control and vendor extensions stay outside the dump, so configure
-[reasoning](../reasoning/README.md#choosing-a-reasoning-mode),
-[validation](../reasoning/validation.md) and
-[access control](../server/README.md#access-control-and-security) before testing queries.
+Sparkles loads compressed N-Quads, N-Triples, Turtle, TriG, RDF/XML, JSON-LD, RDF Thrift, and RDF Protobuf natively ([Storage, loading, and mappings](../features/storage-and-loading.md)). Inference rules, SHACL or ShEx shapes, search indexes, and authentication rules stay outside the RDF dump, so configure [Reasoning and rules](../features/reasoning-and-rules.md), [SHACL, ShEx, and write guards](../features/validation-and-guards.md), and [Access control and security](../deploy/access-control.md) before testing queries.
 
-## Guides by source system
+## Verification endpoints
 
-- **Apache Jena and Fuseki:** convert assembler and Shiro files, dump TDB2 stores and adopt
-  HTTP clients or the JVM binding ([Fuseki and Jena guide](fuseki-and-jena.md)).
-- **QLever and Oxigraph:** reload source RDF, check numeric lexical identity, translate `ql:`
-  predicates and compare durability and embedded runtimes
-  ([QLever and Oxigraph guide](qlever-and-oxigraph.md)).
-- **Blazegraph and Ontotext GraphDB:** strip query hints, replace `bds:search`, GAS programs
-  and Elasticsearch connectors and plan around single-writer replication
-  ([Blazegraph and GraphDB guide](blazegraph-and-graphdb.md)).
-- **Stardog:** replace live virtual SQL graphs with mapped loads, translate ICV constraints to
-  SHACL and port stored queries ([Stardog guide](stardog.md)).
-- **Property graphs and Neo4j:** map nodes, labels and edge properties to RDF classes,
-  predicates and claim nodes or RDF 1.2 triple terms and translate Cypher to SPARQL
-  ([property graphs and Neo4j guide](property-graphs.md)).
-- **Fluree:** export RDF data, review unsigned commits and single-writer boundaries in
-  [Sparkles versus Fluree](../COMPARISON.md#vs-fluree) and rewrite JSON-LD queries in SPARQL.
+Once the parallel Sparkles server is running, verify dataset readiness, graph counts, query answers, dry-run writes, and shape conformance over HTTP before switching clients:
 
-## Cutover verification
+```http
+GET  /$/ready/{dataset}
+GET  /$/stats/{dataset}
+POST /{dataset}/sparql
+POST /{dataset}/update?dryRun=true
+POST /{dataset}/shacl
+```
 
-1. Compare default and named graph counts between the source store and Sparkles.
-2. Diff SPARQL JSON result bags on representative queries for both term identity and numeric
-   equality.
-3. Enforce [SHACL or ShEx shapes](../reasoning/validation.md) and test caller permissions under
-   real roles.
-4. Run a backup and [test a restore](../operations/README.md#test-a-restore) on the target host.
-5. Use [Benchmarks](../BENCHMARKS.md) and [known tradeoffs](../BENCHMARKS.md#known-tradeoffs)
-   to set latency, cache and memory targets for load testing.
+Use `POST /{dataset}/update?dryRun=true` to test application write paths under real user credentials and active write guards without modifying committed data. See [HTTP and protocol API](../reference/http-api.md) for authentication headers, error codes, and media types.
+
+## Source-system playbooks
+
+- **Apache Jena and Fuseki:** convert `config.ttl` and `shiro.ini`, dump TDB2 stores, and adopt Fuseki HTTP clients or the JVM library in [Apache Jena and Fuseki](fuseki-and-jena.md).
+- **QLever and Oxigraph:** reload source RDF, verify numeric lexical identity, translate `ql:` extensions, and compare embedded runtimes in [QLever and Oxigraph](qlever-and-oxigraph.md).
+- **Blazegraph and Ontotext GraphDB:** strip query hints, replace `bds:search`, GAS programs, and Elasticsearch connectors, and plan single-writer replication in [Blazegraph and GraphDB](blazegraph-and-graphdb.md).
+- **Stardog:** replace live virtual SQL graphs with scheduled mapped loads, port ICV axioms to SHACL, and move stored queries in [Stardog](stardog.md).
+- **Property graphs and Neo4j:** map nodes and edge properties to RDF 1.2, connect read-only openCypher and Bolt clients, and translate writes to SPARQL in [Property graphs and Neo4j](property-graphs.md).
+- **Fluree:** export RDF data, review unsigned commits and single-writer boundaries in [Engine comparison](../COMPARISON.md) and [Versions and branches](../features/versions-and-branches.md), and rewrite JSON-LD queries in SPARQL.
+
+## Rollback and readiness checklist
+
+1. Compare default and named graph triple counts between the source store and Sparkles.
+2. Diff SPARQL JSON result bags on representative queries for both term spelling and numeric equality.
+3. Run SHACL or ShEx validation and dry-run updates under real caller roles to confirm grant boundaries.
+4. Take a backup and run a restore drill on the target host ([Backup, restore, and replication](../deploy/backup-and-replication.md)).
+5. Time latency-sensitive queries under realistic concurrency against [Benchmarks](../BENCHMARKS.md) and [Engine comparison](../COMPARISON.md), keeping the source store intact until production traffic stabilizes.

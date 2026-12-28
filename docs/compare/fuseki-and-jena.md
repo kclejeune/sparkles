@@ -1,106 +1,75 @@
 ---
-description: Move datasets, configurations, HTTP clients and Java code from Apache Jena and Fuseki to Sparkles.
+description: Migrate datasets, configurations, HTTP clients, and embedded Java code from Apache Jena and Fuseki to Sparkles.
 ---
 
-# Fuseki and Jena
+# Apache Jena and Fuseki
 
-Standard SPARQL Query, Update, Graph Store and RDF Patch requests carry over from Apache Jena
-Fuseki to Sparkles, and Jena's HTTP clients connect directly. TDB2 files must be dumped and
-reloaded, and custom Java handlers move to the JVM binding or external services. See
-[Sparkles versus Jena and Fuseki](../COMPARISON.md#vs-apache-jena--fuseki) for semantic
-details and [Benchmarks](../BENCHMARKS.md) for measured performance against Fuseki 5.1.0,
-TDB2 6.2.0 and Jena 5.6.0.
+Standard SPARQL Query, Update, Graph Store, and RDF Patch requests carry over from Apache Jena Fuseki to Sparkles, so `RDFConnectionFuseki`, `RDFConnectionRemote`, `QueryExecHTTP`, and `UpdateExecHTTP` connect without changing client protocol code. TDB2 storage directories dump and reload as N-Quads, and custom Java handlers move to the JVM library or external services. For measured results against Fuseki and TDB2, see [Engine comparison](../COMPARISON.md) and [Benchmarks](../BENCHMARKS.md).
 
-## Migration topology
+## Configuration import and data transfer
 
-How do Fuseki configuration files, TDB2 storage and Jena clients map onto a Sparkles
-deployment?
+Sparkles reads Fuseki `config.ttl` assemblers, service files under `configuration/`, and `shiro.ini` or `fuseki:passwd` files directly. Inspect an existing Fuseki base directory first without writing files to check conversion coverage:
 
-```mermaid
-flowchart LR
-  F["Fuseki config.ttl + shiro.ini"] --> I["sparkles config import fuseki"]
-  T["TDB2 directory"] --> D["tdb2.tdbdump to N-Quads"]
-  I --> S["sparkles serve + auth.toml"]
-  D --> S
-  H["HTTP and RDFConnectionFuseki clients"] --> S
-  D --> E["Embedded Sparkles store"]
-  J["Java DatasetGraph callers"] --> B["JVM binding (sparkles-jena)"]
-  B --> E
+```sh
+sparkles config check fuseki /srv/fuseki/run
 ```
 
-- **HTTP protocols and clients:** `RDFConnectionFuseki`, `RDFConnectionRemote`, `QueryExecHTTP`
-  and `UpdateExecHTTP` connect directly, including RDF Thrift and core Fuseki admin routes
-  ([Fuseki clients](../USAGE.md#fuseki-and-jena-clients)).
-- **Configuration importer:** converts supported assemblers, `shiro.ini`, `fuseki:allowedUsers`,
-  text, GeoSPARQL and RDFS settings and flags every unsupported item explicitly.
-- **Storage and Java code:** TDB2 stores cannot open directly, and Java servlets cannot load in
-  the native server; use the [JVM binding](../reference/bindings.md#jvm-sparkles-jena) where
-  in-process `DatasetGraph` or `java:` functions remain necessary.
+Generate a standalone output directory holding `serve.sh`, `load.sh`, `auth.toml`, dataset index settings, and `report.txt`:
 
-## Configuration and data transfer
+```sh
+sparkles config import fuseki /srv/fuseki/run --out sparkles-config/
+```
 
-1. Inspect the existing Fuseki directory without writing files to check conversion coverage.
+Review `report.txt` and `auth.toml` before loading data. Pre-hashed passwords in `shiro.ini` stay commented out until replaced with argon2id hashes from `sparkles auth hash`, and partial URL rules narrow grants so callers never gain wider access than Fuseki allowed.
 
-   ```sh
-   sparkles config check fuseki /srv/fuseki/run
-   ```
+Stop Fuseki so TDB2 flushes cleanly, run the generated loader to dump via `tdb2.tdbdump` and bulk-load into Sparkles, verify store integrity, and start the server:
 
-2. Generate a standalone directory holding `serve.sh`, `load.sh`, `auth.toml`, dataset index
-   files and `report.txt`.
+```sh
+sh sparkles-config/load.sh
+sparkles check --data ./data
+sh sparkles-config/serve.sh
+```
 
-   ```sh
-   sparkles config import fuseki /srv/fuseki/run --out sparkles/
-   ```
+To trial a Fuseki directory without generating scripts first, pass `--fuseki-config` to `sparkles serve`. Startup stops immediately if the conversion report contains any unsupported entry.
 
-3. Review `report.txt` and `auth.toml`. Pre-hashed passwords in `shiro.ini` stay commented out
-   until replaced with argon2id hashes from `sparkles auth hash`, and partial rules narrow
-   grants so callers never gain extra access.
-4. Stop Fuseki so TDB2 flushes cleanly, then run the generated loader to dump via `tdb2.tdbdump`
-   and load into Sparkles.
+## Protocol and endpoint parity
 
-   ```sh
-   sh sparkles/load.sh
-   ```
+Sparkles exposes Fuseki's dataset endpoints, RDF Thrift serialization, and core `/$/` administration routes so existing scripts and monitoring keep working:
 
-5. Start Sparkles and retain the original TDB2 directory until verification passes.
+```http
+POST /{dataset}/sparql
+POST /{dataset}/update
+PUT  /{dataset}/data?default
+POST /{dataset}/patch
+GET  /$/datasets
+POST /$/datasets/{dataset}?state=offline
+GET  /$/stats
+GET  /$/backups-list
+POST /$/validate/query
+```
 
-   ```sh
-   sh sparkles/serve.sh
-   ```
+When clients read or write graphs directly at `/{dataset}/{path}`, opt in to direct Graph Store naming with `--gsp-direct-naming` on `sparkles serve`. When Prometheus dashboards expect `fuseki_requests` counters, add `--metrics-fuseki-names`. Direct naming keeps the union graph read-only and executes each HTTP request as its own transaction. See [HTTP and protocol API](../reference/http-api.md) for the full route list.
 
-To trial a Fuseki setup without generating files first, start `sparkles serve` with
-`--fuseki-config` ([Fuseki migration reference](../USAGE.md#migrating-from-fuseki)); startup
-stops if the conversion report contains any unsupported item.
+## Feature and ARQ translation
 
-## Client and JVM cutover
+| Fuseki or Jena feature | Sparkles equivalent | Migration note |
+|---|---|---|
+| `jena-text` indexes | [Text, vector, entity, and spatial search](../features/search-and-spatial.md) | Snowball analyzers are default; verify language tags and stop-word queries. |
+| GeoSPARQL (Apache SIS) | [Text, vector, entity, and spatial search](../features/search-and-spatial.md) | WGS 84 geodesics are default; set `"distance": "haversine"` in `geo.json` for spherical distance. |
+| RDFS, Jena rules, OWL | [Reasoning and rules](../features/reasoning-and-rules.md) | Separate rule materialization from [OWL 2 classification](../features/owl-classification.md). |
+| SHACL validation | [SHACL, ShEx, and write guards](../features/validation-and-guards.md) | Attach shapes as write-time guards; review [Limits and tradeoffs](../reference/limits.md). |
+| Java `java:` ARQ functions | [JVM library](../reference/libraries/jvm.md) | Native server loads no Java code; port to typed stored queries or embedded JVM. |
+| `.nq.gz` backups and patches | [Backup, restore, and replication](../deploy/backup-and-replication.md) | Keep gzip dumps or use backup repositories; multi-transaction patches apply as one commit. |
 
-- **Direct Graph Store naming:** opt in with `--gsp-direct-naming` when clients write directly
-  to graph URLs. The union graph stays read-only and each HTTP request runs its own transaction.
-- **Embedded Java datasets:** open `DatasetGraphSparkles` via the
-  [JVM binding](../reference/bindings.md#jvm-sparkles-jena) against its own store directory;
-  opening a directory held by an active server throws `SparklesDatasetLockedException`.
-- **ARQ fallback policy:** inspect `dsg.stats()` to track native execution versus ARQ
-  fallback. Default `AUTO` routes `java:` functions and tiny lookups to ARQ, while `NEVER`
-  fails unsupported queries immediately ([Jena queries and updates](../USAGE.md#jena-queries-and-updates)).
-- **Small single-JVM lookups:** Jena TIM leads microsecond single-call lookups because
-  Sparkles crosses JNI on each call, while Sparkles leads joins, aggregations and bulk loads
-  ([known tradeoffs](../BENCHMARKS.md#known-tradeoffs)).
+## Embedded JVM cutover
 
-## Feature mapping
+Java applications that call Jena's `DatasetGraph` directly can open `DatasetGraphSparkles` through the [JVM library](../reference/libraries/jvm.md) against a dedicated database directory. Opening a directory locked by a running server throws `SparklesDatasetLockedException`.
 
-- **Text and GeoSPARQL:** check `jena-text` analyzers against
-  [full-text search](../search/README.md#full-text-search); set `"distance": "haversine"` in
-  `geo.json` for Apache SIS spherical distance ([GeoSPARQL differences](../COMPARISON.md#geosparql)).
-- **Inference and validation:** pick
-  [rule materialization or rewriting](../reasoning/README.md#choosing-a-reasoning-mode)
-  separately from [OWL 2 classification](../reasoning/owl-classification.md), and test shapes
-  against [SHACL, ShEx and drafting limits](../reasoning/validation.md#status-and-limits).
-- **Backups and patches:** pick gzip for Fuseki-style `.nq.gz` dumps or adopt
-  [incremental backup repositories](../operations/README.md#backups). Multi-transaction RDF
-  Patch uploads apply as one commit.
+Inspect `dsg.stats()` during testing to separate native Sparkles queries from ARQ fallbacks. The default `AUTO` policy routes custom `java:` functions and small lookups to ARQ, while `NEVER` rejects unsupported queries immediately so gaps surface before cutover. Jena TIM remains faster on microsecond single-call lookups because Sparkles crosses JNI on each call, while Sparkles leads joins, aggregations, and bulk loads ([Benchmarks](../BENCHMARKS.md)).
 
-## Cutover checks
+## Rollback and cutover checks
 
-Verify default and named graph counts, diff query results across both servers and check
-[server defaults](../COMPARISON.md#server-defaults) (1 GiB response cap, loopback bind, CORS
-and 60 s query timeout) before routing production traffic to Sparkles.
+1. Compare default and named graph counts against TDB2 before retiring the original directory.
+2. Diff SPARQL JSON result bags on representative queries, checking decimal formatting and `DESCRIBE` reifier settings ([Engine comparison](../COMPARISON.md)).
+3. Confirm server defaults before exposing endpoints: Sparkles binds `127.0.0.1` by default, caps query responses at 1 GiB, enforces a 60 s query timeout, and requires explicit CORS origins ([Configuration and sizing](../deploy/configure.md)).
+4. Keep the stopped TDB2 directory intact until production traffic and restore drills pass.
