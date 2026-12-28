@@ -927,6 +927,20 @@ fn load_existing(path: &Path) -> Result<ConfigFile> {
     config::load(path)
 }
 
+// Home Manager and other declarative tools install links to immutable files.
+// A rename would silently detach the managed path, even for a dangling link.
+fn check_config_writable(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => bail!(
+            "backup config {} is a symlink; edit its declaration or choose a writable --backup-config",
+            path.display()
+        ),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("checking backup config {}", path.display())),
+    }
+}
+
 /// Rewrite the config file atomically (a temporary file with mode 0600, synced, then
 /// renamed over it).
 fn save_config(path: &Path, f: &ConfigFile) -> Result<()> {
@@ -956,6 +970,7 @@ fn save_config(path: &Path, f: &ConfigFile) -> Result<()> {
         }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
+        check_config_writable(path)?;
         std::fs::rename(&tmp, path)?;
         state::sync_dir(dir)
     })();
@@ -1362,6 +1377,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
                 .exit();
             }
             let path = config_path(&config)?;
+            check_config_writable(&path)?;
             let mut f = load_or_empty(&path)?;
             // whether a credential source was defined in the config file
             let mut defined = false;
@@ -1577,6 +1593,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
         }
         RepoCmd::Remove { name, config } => {
             let path = config_path(&config)?;
+            check_config_writable(&path)?;
             let mut f = load_existing(&path)?;
             if !f.repositories.contains_key(&name) {
                 bail!("no repository {name:?} in {}", path.display());
@@ -3451,6 +3468,47 @@ mod tests {
             assert_eq!(archived["requestedProfile"], record["requestedProfile"]);
             assert_eq!(archived["resolvedProfile"], record["resolvedProfile"]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_backup_config_survives_repo_add_and_remove() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let target = dir.path().join("declared.toml");
+                let link = dir.path().join("backup.toml");
+                let repo = dir.path().join("new");
+                let text = "version = 1\n[repositories.old]\ntype = 'fs'\npath = '/srv/old'\n";
+                std::fs::write(&target, text).unwrap();
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                let run = |args: &[&str]| {
+                    let cli = crate::Cli::try_parse_from(
+                        ["sparkles", "repo"]
+                            .into_iter()
+                            .chain(args.iter().copied())
+                            .chain(["--backup-config", link.to_str().unwrap()]),
+                    )
+                    .unwrap();
+                    let crate::Cmd::Repo { cmd } = cli.cmd else {
+                        unreachable!()
+                    };
+                    let error = run_repo(cmd).unwrap_err();
+                    assert!(error.to_string().contains("symlink"), "{error}");
+                    assert_eq!(std::fs::read_link(&link).unwrap(), target);
+                };
+                let add = ["add", "new", "--path", repo.to_str().unwrap()];
+                run(&add);
+                run(&["remove", "old"]);
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+                std::fs::remove_file(&target).unwrap();
+                run(&add);
+                assert!(!repo.exists());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
