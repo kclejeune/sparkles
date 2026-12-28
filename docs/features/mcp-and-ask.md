@@ -29,7 +29,7 @@ sparkles serve --loc catalog=./catalog --auth-config ./auth.toml \
 
 MCP profiles scope which tools an agent sees: `all` (default), `explore` (read-only schema, SPARQL, paths, impact, and recommendations), `memory` (cited facts, recall, timelines, and shape templates), or admin subsets.
 
-HTTP MCP executes under the authenticated caller's dataset and graph grants. Passing `--mcp-require-auth` requires `--auth-config` and rejects anonymous callers, and RFC 9728 OAuth protected-resource metadata is published only when that auth config defines an `[oidc]` provider.
+HTTP MCP executes under the authenticated caller's dataset and graph grants. With `--auth-config`, `--mcp-require-auth` rejects every anonymous MCP request; without authentication configured, the flag has no effect. RFC 9728 OAuth protected-resource metadata is published only when that auth config defines an `[oidc]` provider.
 
 ### Guarded writes and scratch branches
 
