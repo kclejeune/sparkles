@@ -1,0 +1,72 @@
+{
+  "suite": "dump-export",
+  "scale": "10.5m",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T15:32:00Z"
+  },
+  "cli_dump": {
+    "nq": {
+      "bytes": 1121335687,
+      "wall_s": 0.68,
+      "user_s": 3.13,
+      "system_s": 1.61,
+      "max_rss_kib": 353704,
+      "exit_status": 0
+    },
+    "nq-zstd3": {
+      "bytes": 81525243,
+      "wall_s": 0.7,
+      "user_s": 5.21,
+      "system_s": 1.16,
+      "max_rss_kib": 372036,
+      "exit_status": 0
+    },
+    "trig": {
+      "bytes": 565091777,
+      "wall_s": 0.38,
+      "user_s": 3.1,
+      "system_s": 1.64,
+      "max_rss_kib": 360928,
+      "exit_status": 0
+    }
+  },
+  "gsp_export": {
+    "gsp-nq-identity": {
+      "mean_s": 1.981,
+      "stddev_s": 0.006,
+      "median_s": 1.979,
+      "times_s": [
+        1.981,
+        1.977,
+        1.977,
+        1.979,
+        1.991
+      ]
+    },
+    "gsp-nq-zstd": {
+      "mean_s": 1.967,
+      "stddev_s": 0.004,
+      "median_s": 1.968,
+      "times_s": [
+        1.962,
+        1.968,
+        1.964,
+        1.969,
+        1.972
+      ]
+    }
+  }
+}

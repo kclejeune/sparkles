@@ -1,0 +1,438 @@
+{
+  "suite": "dbpedia",
+  "scale": "50m",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:43:41Z"
+  },
+  "load": {
+    "seconds": 17.5892,
+    "max_rss_kib": 3383500,
+    "index_bytes": 1466765131
+  },
+  "server_rss_mib": 859,
+  "warm": {
+    "abstract-contains": {
+      "mean_ms": 13.61,
+      "stddev_ms": 4.087,
+      "median_ms": 14.356,
+      "samples_ms": [
+        7.133,
+        13.272,
+        14.356,
+        14.942,
+        18.347
+      ]
+    },
+    "births-by-decade": {
+      "mean_ms": 11.47,
+      "stddev_ms": 4.703,
+      "median_ms": 9.253,
+      "samples_ms": [
+        8.306,
+        9.253,
+        8.947,
+        11.18,
+        19.662
+      ]
+    },
+    "category-people-1": {
+      "mean_ms": 3.955,
+      "stddev_ms": 0.556,
+      "median_ms": 3.86,
+      "samples_ms": [
+        3.941,
+        3.565,
+        4.894,
+        3.86,
+        3.514
+      ]
+    },
+    "category-people-2": {
+      "mean_ms": 10.597,
+      "stddev_ms": 0.496,
+      "median_ms": 10.435,
+      "samples_ms": [
+        10.401,
+        10.221,
+        10.459,
+        10.435,
+        11.467
+      ]
+    },
+    "category-tree": {
+      "mean_ms": 5.733,
+      "stddev_ms": 2.337,
+      "median_ms": 4.476,
+      "samples_ms": [
+        4.35,
+        4.121,
+        4.476,
+        6.023,
+        9.693
+      ]
+    },
+    "class-counts": {
+      "mean_ms": 8.459,
+      "stddev_ms": 2.472,
+      "median_ms": 9.945,
+      "samples_ms": [
+        4.908,
+        6.817,
+        10.142,
+        10.483,
+        9.945
+      ]
+    },
+    "costar-birthplace": {
+      "mean_ms": 13.743,
+      "stddev_ms": 0.963,
+      "median_ms": 13.192,
+      "samples_ms": [
+        12.944,
+        14.825,
+        12.994,
+        14.76,
+        13.192
+      ]
+    },
+    "count-all": {
+      "mean_ms": 6.252,
+      "stddev_ms": 2.538,
+      "median_ms": 5.588,
+      "samples_ms": [
+        4.172,
+        4.01,
+        5.588,
+        10.075,
+        7.415
+      ]
+    },
+    "country-population": {
+      "mean_ms": 8.854,
+      "stddev_ms": 2.076,
+      "median_ms": 9.1,
+      "samples_ms": [
+        5.406,
+        8.895,
+        9.1,
+        10.822,
+        10.045
+      ]
+    },
+    "entity-facts-1": {
+      "mean_ms": 8.307,
+      "stddev_ms": 0.686,
+      "median_ms": 8.433,
+      "samples_ms": [
+        8.518,
+        8.433,
+        7.76,
+        9.279,
+        7.544
+      ]
+    },
+    "entity-facts-2": {
+      "mean_ms": 8.564,
+      "stddev_ms": 2.055,
+      "median_ms": 8.566,
+      "samples_ms": [
+        5.627,
+        7.714,
+        10.023,
+        10.89,
+        8.566
+      ]
+    },
+    "entity-summary-1": {
+      "mean_ms": 5.705,
+      "stddev_ms": 2.052,
+      "median_ms": 4.745,
+      "samples_ms": [
+        4.745,
+        3.791,
+        4.396,
+        6.846,
+        8.745
+      ]
+    },
+    "entity-summary-2": {
+      "mean_ms": 8.978,
+      "stddev_ms": 0.874,
+      "median_ms": 8.997,
+      "samples_ms": [
+        7.663,
+        8.823,
+        10.055,
+        8.997,
+        9.355
+      ]
+    },
+    "export-1m": {
+      "mean_ms": 77.929,
+      "stddev_ms": 5.07,
+      "median_ms": 80.118,
+      "samples_ms": [
+        80.118,
+        80.193,
+        71.0,
+        74.594,
+        83.741
+      ]
+    },
+    "film-director-optional": {
+      "mean_ms": 8.336,
+      "stddev_ms": 3.02,
+      "median_ms": 9.682,
+      "samples_ms": [
+        6.255,
+        4.14,
+        9.682,
+        10.265,
+        11.337
+      ]
+    },
+    "geo-box": {
+      "mean_ms": 20.807,
+      "stddev_ms": 2.326,
+      "median_ms": 21.164,
+      "samples_ms": [
+        17.086,
+        20.82,
+        21.467,
+        23.496,
+        21.164
+      ]
+    },
+    "inlinks-count-1": {
+      "mean_ms": 9.753,
+      "stddev_ms": 1.003,
+      "median_ms": 10.022,
+      "samples_ms": [
+        8.253,
+        10.022,
+        10.9,
+        9.359,
+        10.23
+      ]
+    },
+    "inlinks-count-2": {
+      "mean_ms": 6.099,
+      "stddev_ms": 1.859,
+      "median_ms": 7.042,
+      "samples_ms": [
+        4.375,
+        3.843,
+        7.25,
+        7.985,
+        7.042
+      ]
+    },
+    "label-regex": {
+      "mean_ms": 9.789,
+      "stddev_ms": 1.108,
+      "median_ms": 9.572,
+      "samples_ms": [
+        8.872,
+        10.925,
+        10.957,
+        8.62,
+        9.572
+      ]
+    },
+    "outlink-classes-1": {
+      "mean_ms": 5.016,
+      "stddev_ms": 0.528,
+      "median_ms": 5.159,
+      "samples_ms": [
+        4.431,
+        5.474,
+        5.159,
+        5.531,
+        4.488
+      ]
+    },
+    "outlink-classes-2": {
+      "mean_ms": 7.743,
+      "stddev_ms": 2.475,
+      "median_ms": 8.5,
+      "samples_ms": [
+        4.382,
+        6.254,
+        8.5,
+        10.8,
+        8.778
+      ]
+    },
+    "people-no-birthdate": {
+      "mean_ms": 7.837,
+      "stddev_ms": 2.326,
+      "median_ms": 8.941,
+      "samples_ms": [
+        5.918,
+        4.795,
+        9.924,
+        9.605,
+        8.941
+      ]
+    },
+    "place-births-1": {
+      "mean_ms": 8.285,
+      "stddev_ms": 1.941,
+      "median_ms": 9.483,
+      "samples_ms": [
+        9.917,
+        9.693,
+        9.483,
+        6.088,
+        6.243
+      ]
+    },
+    "place-births-2": {
+      "mean_ms": 9.502,
+      "stddev_ms": 1.886,
+      "median_ms": 9.724,
+      "samples_ms": [
+        9.724,
+        10.67,
+        11.415,
+        9.21,
+        6.49
+      ]
+    },
+    "place-union-1": {
+      "mean_ms": 5.067,
+      "stddev_ms": 0.96,
+      "median_ms": 4.985,
+      "samples_ms": [
+        3.9,
+        5.219,
+        4.985,
+        4.694,
+        6.536
+      ]
+    },
+    "place-union-2": {
+      "mean_ms": 4.635,
+      "stddev_ms": 0.614,
+      "median_ms": 4.912,
+      "samples_ms": [
+        3.981,
+        3.987,
+        5.32,
+        4.912,
+        4.972
+      ]
+    },
+    "predicate-counts": {
+      "mean_ms": 14.549,
+      "stddev_ms": 7.99,
+      "median_ms": 12.475,
+      "samples_ms": [
+        6.772,
+        27.998,
+        11.477,
+        14.022,
+        12.475
+      ]
+    },
+    "redirect-target-1": {
+      "mean_ms": 7.416,
+      "stddev_ms": 2.615,
+      "median_ms": 7.089,
+      "samples_ms": [
+        5.956,
+        4.013,
+        7.089,
+        9.824,
+        10.198
+      ]
+    },
+    "redirect-target-2": {
+      "mean_ms": 6.824,
+      "stddev_ms": 2.559,
+      "median_ms": 6.625,
+      "samples_ms": [
+        3.917,
+        4.752,
+        6.625,
+        9.37,
+        9.457
+      ]
+    },
+    "sameas-subjects": {
+      "mean_ms": 4.369,
+      "stddev_ms": 0.355,
+      "median_ms": 4.43,
+      "samples_ms": [
+        4.43,
+        4.34,
+        4.52,
+        4.758,
+        3.798
+      ]
+    },
+    "top-linked": {
+      "mean_ms": 103.168,
+      "stddev_ms": 14.454,
+      "median_ms": 98.062,
+      "samples_ms": [
+        96.074,
+        90.038,
+        104.298,
+        127.366,
+        98.062
+      ]
+    }
+  },
+  "cold_ms": {
+    "abstract-contains": 0.062833,
+    "births-by-decade": 0.027782,
+    "category-people-1": 0.018111,
+    "category-people-2": 0.034533,
+    "category-tree": 0.010021,
+    "class-counts": 0.018292,
+    "costar-birthplace": 0.031007,
+    "count-all": 0.002669,
+    "country-population": 0.030332,
+    "entity-facts-1": 0.01983,
+    "entity-facts-2": 0.019785,
+    "entity-summary-1": 0.007236,
+    "entity-summary-2": 0.015338,
+    "export-1m": 0.526015,
+    "film-director-optional": 0.015853,
+    "geo-box": 0.038614,
+    "inlinks-count-1": 0.010565,
+    "inlinks-count-2": 0.011237,
+    "label-regex": 0.02825,
+    "outlink-classes-1": 0.022214,
+    "outlink-classes-2": 0.024586,
+    "people-no-birthdate": 0.026531,
+    "place-births-1": 0.027737,
+    "place-births-2": 0.029645,
+    "place-union-1": 0.018229,
+    "place-union-2": 0.022106,
+    "predicate-counts": 0.013583,
+    "redirect-target-1": 0.014717,
+    "redirect-target-2": 0.015737,
+    "sameas-subjects": 0.009349,
+    "top-linked": 0.211948
+  },
+  "throughput_16c_qps": {
+    "entity-facts-1": 1422,
+    "place-births-1": 1531
+  },
+  "summary_markdown": "| query | sparkles (ms) |\n|---|---:|\n| **load** (s) | **17.59** |\n| abstract-contains | **13.6 \u00b1 4.1** |\n| births-by-decade | **11.5 \u00b1 4.7** |\n| category-people-1 | **4.0 \u00b1 0.6** |\n| category-people-2 | **10.6 \u00b1 0.5** |\n| category-tree | **5.7 \u00b1 2.3** |\n| class-counts | **8.5 \u00b1 2.5** |\n| costar-birthplace | **13.7 \u00b1 1.0** |\n| count-all | **6.3 \u00b1 2.5** |\n| country-population | **8.9 \u00b1 2.1** |\n| entity-facts-1 | **8.3 \u00b1 0.7** |\n| entity-facts-2 | **8.6 \u00b1 2.1** |\n| entity-summary-1 | **5.7 \u00b1 2.1** |\n| entity-summary-2 | **9.0 \u00b1 0.9** |\n| export-1m | **77.9 \u00b1 5.1** |\n| film-director-optional | **8.3 \u00b1 3.0** |\n| geo-box | **20.8 \u00b1 2.3** |\n| inlinks-count-1 | **9.8 \u00b1 1.0** |\n| inlinks-count-2 | **6.1 \u00b1 1.9** |\n| label-regex | **9.8 \u00b1 1.1** |\n| outlink-classes-1 | **5.0 \u00b1 0.5** |\n| outlink-classes-2 | **7.7 \u00b1 2.5** |\n| people-no-birthdate | **7.8 \u00b1 2.3** |\n| place-births-1 | **8.3 \u00b1 1.9** |\n| place-births-2 | **9.5 \u00b1 1.9** |\n| place-union-1 | **5.1 \u00b1 1.0** |\n| place-union-2 | **4.6 \u00b1 0.6** |\n| predicate-counts | **14.5 \u00b1 8.0** |\n| redirect-target-1 | **7.4 \u00b1 2.6** |\n| redirect-target-2 | **6.8 \u00b1 2.6** |\n| sameas-subjects | **4.4 \u00b1 0.4** |\n| top-linked | **103.2 \u00b1 14.5** |\n| **throughput** entity-facts-1, 16 clients (queries/s) | **1422** |\n| **throughput** place-births-1, 16 clients (queries/s) | **1531** |\n\nMemory: the servers' resident set (VmRSS, and VmHWM for peaks) and each load's peak RSS (GNU time). Lower is better.\n\n| memory | sparkles |\n|---|---:|\n| server RSS after the run (MiB) | 859 |\n| load peak RSS (MiB) | 3304 |\n| index size on disk | 1.4 GiB |\n\nCold runs: one run of each query after a server restart with the engine's files evicted from the page cache.\n\n| query (cold) | sparkles (ms) |\n|---|---:|\n| abstract-contains | **62.8** |\n| births-by-decade | **27.8** |\n| category-people-1 | **18.1** |\n| category-people-2 | **34.5** |\n| category-tree | **10.0** |\n| class-counts | **18.3** |\n| costar-birthplace | **31.0** |\n| count-all | **2.7** |\n| country-population | **30.3** |\n| entity-facts-1 | **19.8** |\n| entity-facts-2 | **19.8** |\n| entity-summary-1 | **7.2** |\n| entity-summary-2 | **15.3** |\n| export-1m | **526.0** |\n| film-director-optional | **15.9** |\n| geo-box | **38.6** |\n| inlinks-count-1 | **10.6** |\n| inlinks-count-2 | **11.2** |\n| label-regex | **28.2** |\n| outlink-classes-1 | **22.2** |\n| outlink-classes-2 | **24.6** |\n| people-no-birthdate | **26.5** |\n| place-births-1 | **27.7** |\n| place-births-2 | **29.6** |\n| place-union-1 | **18.2** |\n| place-union-2 | **22.1** |\n| predicate-counts | **13.6** |\n| redirect-target-1 | **14.7** |\n| redirect-target-2 | **15.7** |\n| sameas-subjects | **9.3** |\n| top-linked | **211.9** |\n"
+}

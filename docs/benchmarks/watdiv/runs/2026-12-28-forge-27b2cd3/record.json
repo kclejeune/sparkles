@@ -1,0 +1,467 @@
+{
+  "suite": "watdiv",
+  "scale": "100",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:33:15Z"
+  },
+  "load": {
+    "seconds": 2.9387,
+    "peak_rss_bytes": 2313674752
+  },
+  "instances": {
+    "C1-1": {
+      "mean_ms": 4.864,
+      "stddev_ms": 0.13,
+      "median_ms": 4.843
+    },
+    "C2-1": {
+      "mean_ms": 5.031,
+      "stddev_ms": 0.354,
+      "median_ms": 4.939
+    },
+    "C3-1": {
+      "mean_ms": 42.167,
+      "stddev_ms": 19.937,
+      "median_ms": 34.634
+    },
+    "F1-1": {
+      "mean_ms": 3.745,
+      "stddev_ms": 0.175,
+      "median_ms": 3.685
+    },
+    "F1-2": {
+      "mean_ms": 3.863,
+      "stddev_ms": 0.135,
+      "median_ms": 3.825
+    },
+    "F1-3": {
+      "mean_ms": 3.856,
+      "stddev_ms": 0.186,
+      "median_ms": 3.755
+    },
+    "F1-4": {
+      "mean_ms": 3.855,
+      "stddev_ms": 0.145,
+      "median_ms": 3.798
+    },
+    "F1-5": {
+      "mean_ms": 3.934,
+      "stddev_ms": 0.112,
+      "median_ms": 3.914
+    },
+    "F2-1": {
+      "mean_ms": 3.812,
+      "stddev_ms": 0.112,
+      "median_ms": 3.765
+    },
+    "F2-2": {
+      "mean_ms": 3.813,
+      "stddev_ms": 0.168,
+      "median_ms": 3.754
+    },
+    "F2-3": {
+      "mean_ms": 4.078,
+      "stddev_ms": 0.176,
+      "median_ms": 4.099
+    },
+    "F2-4": {
+      "mean_ms": 4.157,
+      "stddev_ms": 0.201,
+      "median_ms": 4.147
+    },
+    "F2-5": {
+      "mean_ms": 3.889,
+      "stddev_ms": 0.177,
+      "median_ms": 3.867
+    },
+    "F3-1": {
+      "mean_ms": 3.763,
+      "stddev_ms": 0.174,
+      "median_ms": 3.68
+    },
+    "F3-2": {
+      "mean_ms": 3.827,
+      "stddev_ms": 0.167,
+      "median_ms": 3.792
+    },
+    "F3-3": {
+      "mean_ms": 3.78,
+      "stddev_ms": 0.186,
+      "median_ms": 3.738
+    },
+    "F3-4": {
+      "mean_ms": 3.813,
+      "stddev_ms": 0.158,
+      "median_ms": 3.796
+    },
+    "F3-5": {
+      "mean_ms": 3.773,
+      "stddev_ms": 0.173,
+      "median_ms": 3.761
+    },
+    "F4-1": {
+      "mean_ms": 4.949,
+      "stddev_ms": 0.262,
+      "median_ms": 4.9
+    },
+    "F4-2": {
+      "mean_ms": 4.748,
+      "stddev_ms": 0.135,
+      "median_ms": 4.686
+    },
+    "F4-3": {
+      "mean_ms": 4.858,
+      "stddev_ms": 0.141,
+      "median_ms": 4.861
+    },
+    "F4-4": {
+      "mean_ms": 4.653,
+      "stddev_ms": 0.143,
+      "median_ms": 4.657
+    },
+    "F4-5": {
+      "mean_ms": 4.885,
+      "stddev_ms": 0.373,
+      "median_ms": 4.757
+    },
+    "F5-1": {
+      "mean_ms": 4.068,
+      "stddev_ms": 0.205,
+      "median_ms": 3.986
+    },
+    "F5-2": {
+      "mean_ms": 4.122,
+      "stddev_ms": 0.176,
+      "median_ms": 4.042
+    },
+    "F5-3": {
+      "mean_ms": 4.158,
+      "stddev_ms": 0.197,
+      "median_ms": 4.09
+    },
+    "F5-4": {
+      "mean_ms": 4.03,
+      "stddev_ms": 0.178,
+      "median_ms": 3.973
+    },
+    "F5-5": {
+      "mean_ms": 4.073,
+      "stddev_ms": 0.21,
+      "median_ms": 3.99
+    },
+    "L1-1": {
+      "mean_ms": 3.763,
+      "stddev_ms": 0.287,
+      "median_ms": 3.64
+    },
+    "L1-2": {
+      "mean_ms": 3.716,
+      "stddev_ms": 0.212,
+      "median_ms": 3.617
+    },
+    "L1-3": {
+      "mean_ms": 3.801,
+      "stddev_ms": 0.133,
+      "median_ms": 3.774
+    },
+    "L1-4": {
+      "mean_ms": 3.703,
+      "stddev_ms": 0.181,
+      "median_ms": 3.645
+    },
+    "L1-5": {
+      "mean_ms": 3.561,
+      "stddev_ms": 0.109,
+      "median_ms": 3.508
+    },
+    "L2-1": {
+      "mean_ms": 3.745,
+      "stddev_ms": 0.503,
+      "median_ms": 3.562
+    },
+    "L2-2": {
+      "mean_ms": 3.756,
+      "stddev_ms": 0.071,
+      "median_ms": 3.756
+    },
+    "L2-3": {
+      "mean_ms": 3.703,
+      "stddev_ms": 0.191,
+      "median_ms": 3.651
+    },
+    "L2-4": {
+      "mean_ms": 3.633,
+      "stddev_ms": 0.18,
+      "median_ms": 3.566
+    },
+    "L2-5": {
+      "mean_ms": 3.599,
+      "stddev_ms": 0.186,
+      "median_ms": 3.542
+    },
+    "L3-1": {
+      "mean_ms": 3.616,
+      "stddev_ms": 0.124,
+      "median_ms": 3.567
+    },
+    "L3-2": {
+      "mean_ms": 3.796,
+      "stddev_ms": 0.184,
+      "median_ms": 3.721
+    },
+    "L3-3": {
+      "mean_ms": 3.675,
+      "stddev_ms": 0.142,
+      "median_ms": 3.63
+    },
+    "L3-4": {
+      "mean_ms": 3.627,
+      "stddev_ms": 0.151,
+      "median_ms": 3.573
+    },
+    "L3-5": {
+      "mean_ms": 3.559,
+      "stddev_ms": 0.183,
+      "median_ms": 3.473
+    },
+    "L4-1": {
+      "mean_ms": 3.813,
+      "stddev_ms": 0.133,
+      "median_ms": 3.776
+    },
+    "L4-2": {
+      "mean_ms": 3.578,
+      "stddev_ms": 0.145,
+      "median_ms": 3.518
+    },
+    "L4-3": {
+      "mean_ms": 3.677,
+      "stddev_ms": 0.143,
+      "median_ms": 3.632
+    },
+    "L4-4": {
+      "mean_ms": 3.836,
+      "stddev_ms": 0.092,
+      "median_ms": 3.807
+    },
+    "L4-5": {
+      "mean_ms": 3.667,
+      "stddev_ms": 0.149,
+      "median_ms": 3.639
+    },
+    "L5-1": {
+      "mean_ms": 3.779,
+      "stddev_ms": 0.142,
+      "median_ms": 3.762
+    },
+    "L5-2": {
+      "mean_ms": 3.889,
+      "stddev_ms": 0.154,
+      "median_ms": 3.819
+    },
+    "L5-3": {
+      "mean_ms": 5.566,
+      "stddev_ms": 4.835,
+      "median_ms": 4.002
+    },
+    "L5-4": {
+      "mean_ms": 3.697,
+      "stddev_ms": 0.203,
+      "median_ms": 3.598
+    },
+    "L5-5": {
+      "mean_ms": 3.852,
+      "stddev_ms": 0.106,
+      "median_ms": 3.84
+    },
+    "S1-1": {
+      "mean_ms": 4.639,
+      "stddev_ms": 1.622,
+      "median_ms": 4.077
+    },
+    "S1-2": {
+      "mean_ms": 4.096,
+      "stddev_ms": 0.19,
+      "median_ms": 4.045
+    },
+    "S1-3": {
+      "mean_ms": 5.295,
+      "stddev_ms": 1.359,
+      "median_ms": 4.897
+    },
+    "S1-4": {
+      "mean_ms": 3.955,
+      "stddev_ms": 0.172,
+      "median_ms": 3.907
+    },
+    "S1-5": {
+      "mean_ms": 4.824,
+      "stddev_ms": 0.141,
+      "median_ms": 4.812
+    },
+    "S2-1": {
+      "mean_ms": 3.848,
+      "stddev_ms": 0.102,
+      "median_ms": 3.853
+    },
+    "S2-2": {
+      "mean_ms": 3.793,
+      "stddev_ms": 0.132,
+      "median_ms": 3.806
+    },
+    "S2-3": {
+      "mean_ms": 3.713,
+      "stddev_ms": 0.122,
+      "median_ms": 3.677
+    },
+    "S2-4": {
+      "mean_ms": 3.979,
+      "stddev_ms": 0.107,
+      "median_ms": 3.987
+    },
+    "S2-5": {
+      "mean_ms": 4.032,
+      "stddev_ms": 0.118,
+      "median_ms": 4.042
+    },
+    "S3-1": {
+      "mean_ms": 3.648,
+      "stddev_ms": 0.19,
+      "median_ms": 3.579
+    },
+    "S3-2": {
+      "mean_ms": 3.714,
+      "stddev_ms": 0.153,
+      "median_ms": 3.689
+    },
+    "S3-3": {
+      "mean_ms": 3.627,
+      "stddev_ms": 0.116,
+      "median_ms": 3.612
+    },
+    "S3-4": {
+      "mean_ms": 3.614,
+      "stddev_ms": 0.152,
+      "median_ms": 3.561
+    },
+    "S3-5": {
+      "mean_ms": 4.168,
+      "stddev_ms": 0.475,
+      "median_ms": 4.038
+    },
+    "S4-1": {
+      "mean_ms": 3.662,
+      "stddev_ms": 0.113,
+      "median_ms": 3.633
+    },
+    "S4-2": {
+      "mean_ms": 3.724,
+      "stddev_ms": 0.19,
+      "median_ms": 3.647
+    },
+    "S4-3": {
+      "mean_ms": 3.69,
+      "stddev_ms": 0.239,
+      "median_ms": 3.597
+    },
+    "S4-4": {
+      "mean_ms": 3.591,
+      "stddev_ms": 0.169,
+      "median_ms": 3.568
+    },
+    "S4-5": {
+      "mean_ms": 3.856,
+      "stddev_ms": 0.131,
+      "median_ms": 3.826
+    },
+    "S5-1": {
+      "mean_ms": 3.554,
+      "stddev_ms": 0.113,
+      "median_ms": 3.52
+    },
+    "S5-2": {
+      "mean_ms": 3.548,
+      "stddev_ms": 0.117,
+      "median_ms": 3.485
+    },
+    "S5-3": {
+      "mean_ms": 3.49,
+      "stddev_ms": 0.133,
+      "median_ms": 3.435
+    },
+    "S5-4": {
+      "mean_ms": 3.844,
+      "stddev_ms": 0.186,
+      "median_ms": 3.776
+    },
+    "S5-5": {
+      "mean_ms": 3.552,
+      "stddev_ms": 0.146,
+      "median_ms": 3.522
+    },
+    "S6-1": {
+      "mean_ms": 3.52,
+      "stddev_ms": 0.164,
+      "median_ms": 3.462
+    },
+    "S6-2": {
+      "mean_ms": 3.511,
+      "stddev_ms": 0.14,
+      "median_ms": 3.481
+    },
+    "S6-3": {
+      "mean_ms": 3.653,
+      "stddev_ms": 0.156,
+      "median_ms": 3.595
+    },
+    "S6-4": {
+      "mean_ms": 3.628,
+      "stddev_ms": 0.168,
+      "median_ms": 3.554
+    },
+    "S6-5": {
+      "mean_ms": 3.604,
+      "stddev_ms": 0.205,
+      "median_ms": 3.528
+    },
+    "S7-1": {
+      "mean_ms": 3.446,
+      "stddev_ms": 0.186,
+      "median_ms": 3.416
+    },
+    "S7-2": {
+      "mean_ms": 3.529,
+      "stddev_ms": 0.121,
+      "median_ms": 3.507
+    },
+    "S7-3": {
+      "mean_ms": 3.49,
+      "stddev_ms": 0.182,
+      "median_ms": 3.427
+    },
+    "S7-4": {
+      "mean_ms": 3.343,
+      "stddev_ms": 0.113,
+      "median_ms": 3.314
+    },
+    "S7-5": {
+      "mean_ms": 3.497,
+      "stddev_ms": 0.177,
+      "median_ms": 3.453
+    }
+  },
+  "summary_markdown": "WatDiv basic testing, scale=100 seed=1, 10,973,381 generated triples. Times are in ms: the geometric mean over each template's instances of the mean of the timed runs.\n\n| load (s) | sparkles |\n|---|---:|\n| load | **2.94** |\n\n| template | instances | sparkles (ms) |\n|---|---:|---:|\n| L1 | 5 | **3.71** |\n| L2 | 5 | **3.69** |\n| L3 | 5 | **3.65** |\n| L4 | 5 | **3.71** |\n| L5 | 5 | **4.10** |\n| S1 | 5 | **4.54** |\n| S2 | 5 | **3.87** |\n| S3 | 5 | **3.75** |\n| S4 | 5 | **3.70** |\n| S5 | 5 | **3.60** |\n| S6 | 5 | **3.58** |\n| S7 | 5 | **3.46** |\n| F1 | 5 | **3.85** |\n| F2 | 5 | **3.95** |\n| F3 | 5 | **3.79** |\n| F4 | 5 | **4.82** |\n| F5 | 5 | **4.09** |\n| C1 | 1 | **4.86** |\n| C2 | 1 | **5.03** |\n| C3 | 1 | **42.2** |\n\n| category | templates | sparkles (ms) |\n|---|---:|---:|\n| **linear (L)** | 5 of 5 | **3.77** |\n| **star (S)** | 7 of 7 | **3.77** |\n| **snowflake (F)** | 5 of 5 | **4.08** |\n| **complex (C)** | 3 of 3 | **10.1** |\n| **all templates** | 20 of 20 | **4.46** |\n"
+}

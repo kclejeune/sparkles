@@ -932,6 +932,68 @@
         "durability_classes": []
       },
       "metadata_note": "A targeted pair of Sparkles and QLever on births-by-decade only. The other three engines of the comparative table are not in this record. Its Sparkles cells come from five passes of one cold and ten timed requests, joined in the record. The harness checkout was a git archive, so scripts_commit names the archive."
+    },
+    {
+      "run_id": "sha256-b79d9ef48b459c7e7234550e7b2a200f9b7ccd43f6140e2cd2705520031a0d1a",
+      "path": "runs/2026-12-28-forge-27b2cd3/50m-record.json",
+      "sha256": "b79d9ef48b459c7e7234550e7b2a200f9b7ccd43f6140e2cd2705520031a0d1a",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "dbpedia",
+        "scale": "50m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:43:41Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-f2a8ace6b265be7ff935013cec02769646c49f346bf26648ed19ed26186eb6da",
+      "path": "runs/2026-12-28-forge-27b2cd3/full-record.json",
+      "sha256": "f2a8ace6b265be7ff935013cec02769646c49f346bf26648ed19ed26186eb6da",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "dbpedia",
+        "scale": "full",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:43:41Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
     }
   ]
 }

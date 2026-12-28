@@ -1,0 +1,102 @@
+{
+  "suite": "recovery-f8",
+  "scale": "functional-catalog-replay",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:19:49Z"
+  },
+  "default_capture": {
+    "offline_restore_ms": 515.232,
+    "datasets": {
+      "north": {
+        "authorized_read_ms": 1073.4,
+        "head": 7,
+        "base": 3,
+        "replay_depth": 4,
+        "rpo_lost_commits": 0,
+        "authorized_write_ms": 1081.188,
+        "branch_replayed_commits": 1,
+        "searchable_ms": 1247.891
+      },
+      "south": {
+        "authorized_read_ms": 1074.468,
+        "head": 7,
+        "base": 3,
+        "replay_depth": 4,
+        "rpo_lost_commits": 0,
+        "authorized_write_ms": 1086.292,
+        "branch_replayed_commits": 1,
+        "searchable_ms": 1379.555
+      }
+    },
+    "standalone_checked_ms": 959.228,
+    "paused_deliveries": 1,
+    "rpo_seconds_at_quiescent_cut": 0,
+    "rto_ms": 1430.655,
+    "released_retries": 1,
+    "paused_runs": 2,
+    "build": {
+      "commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "profile": "release",
+      "target": "x86_64-unknown-linux-gnu"
+    },
+    "host": "forge",
+    "qualification": "functional",
+    "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+    "webhook_attempts": 2,
+    "capture_after_jobs": false
+  },
+  "capture_after_jobs": {
+    "offline_restore_ms": 526.185,
+    "datasets": {
+      "north": {
+        "authorized_read_ms": 1088.479,
+        "head": 7,
+        "base": 3,
+        "replay_depth": 4,
+        "rpo_lost_commits": 0,
+        "authorized_write_ms": 1096.001,
+        "branch_replayed_commits": 1,
+        "searchable_ms": 1269.552
+      },
+      "south": {
+        "authorized_read_ms": 1089.813,
+        "head": 7,
+        "base": 3,
+        "replay_depth": 4,
+        "rpo_lost_commits": 0,
+        "authorized_write_ms": 1101.654,
+        "branch_replayed_commits": 1,
+        "searchable_ms": 1411.837
+      }
+    },
+    "standalone_checked_ms": 967.06,
+    "paused_deliveries": 1,
+    "rpo_seconds_at_quiescent_cut": 0,
+    "rto_ms": 1464.459,
+    "released_retries": 1,
+    "paused_runs": 2,
+    "build": {
+      "commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "profile": "release",
+      "target": "x86_64-unknown-linux-gnu"
+    },
+    "host": "forge",
+    "qualification": "functional",
+    "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+    "webhook_attempts": 2,
+    "capture_after_jobs": true
+  }
+}

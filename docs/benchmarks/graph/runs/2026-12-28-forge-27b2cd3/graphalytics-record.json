@@ -1,0 +1,244 @@
+{
+  "suite": "graphalytics-reference",
+  "scale": "example-directed-and-undirected",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:30:00Z"
+  },
+  "passed": 12,
+  "total": 12,
+  "receipts": {
+    "example-directed": {
+      "bfs": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-directed",
+        "algorithm": "bfs",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 10,
+        "actual_sha256": "191101a3759299966207d50eef773ae14cddd28ceb3821be596be09995ceba42",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "wcc": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-directed",
+        "algorithm": "wcc",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 10,
+        "actual_sha256": "9d7f078130ff3c8a7050e7abe54b34c130bf82aed8e437c454046b9475690714",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "pr": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-directed",
+        "algorithm": "pr",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 10,
+        "actual_sha256": "af1b0bbf7de3653a212705c302122aca2eecd3c27af5941607e2cf17eefde289",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "cdlp": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-directed",
+        "algorithm": "cdlp",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 10,
+        "actual_sha256": "748fbf5c1e72a6d717d9dc57fe8520b559e08d5c687e149a8cd5c1107c292b65",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "lcc": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-directed",
+        "algorithm": "lcc",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 10,
+        "actual_sha256": "5fe21376a5e8c978b1ebcf6aceb1e2d8f550a75638bcac7685fc91e62944237e",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "sssp": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-directed",
+        "algorithm": "sssp",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 10,
+        "actual_sha256": "71a3fa27d619826886ca2e936c05abb634b2899669379ffbe04702e9b33e3a02",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      }
+    },
+    "example-undirected": {
+      "bfs": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-undirected",
+        "algorithm": "bfs",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 9,
+        "actual_sha256": "bc2b3ea4cbb602225e03fd48dce36c3956627e574586e264829a664205f89bf9",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "wcc": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-undirected",
+        "algorithm": "wcc",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 9,
+        "actual_sha256": "d1cf13e2da9060b4d31a7d110c6dfb71dd1db93cd1d86bf9992de17d8f8bcbee",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "pr": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-undirected",
+        "algorithm": "pr",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 9,
+        "actual_sha256": "041370d1c5c506fa5029876be1161ed3cb7e3c99df64de60058365e9255fd515",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "cdlp": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-undirected",
+        "algorithm": "cdlp",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 9,
+        "actual_sha256": "3bcb5d22d6f240df448194dfa2fcad25dec19fe02632846c9092f1868a059e35",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "lcc": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-undirected",
+        "algorithm": "lcc",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 9,
+        "actual_sha256": "9e6b6bdcf73114317c3f3b4d78d3eb3adff8caa754957db13558ab466a167cfd",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      },
+      "sssp": {
+        "format": {
+          "kind": "sparkles-graphalytics-comparison",
+          "version": 1
+        },
+        "status": "reference-comparison-passed",
+        "case": "example-undirected",
+        "algorithm": "sssp",
+        "source": {
+          "repository": "https://github.com/ldbc/ldbc_graphalytics",
+          "commit": "7b8bde76cf7aab5e90b25ecd4b38829e2f98b292",
+          "license": "Apache-2.0"
+        },
+        "vertices": 9,
+        "actual_sha256": "502b7c4e5f1c9b50fa5a0a55baf82638119522831ecca596f3673aead2a8629d",
+        "manifest_sha256": "9f84e5a8712cca7490fcf17b38ab650a864b10966c0cac8df76732ce6166fad5",
+        "engine_execution_verified": false
+      }
+    }
+  }
+}

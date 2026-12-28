@@ -1,0 +1,55 @@
+{
+  "suite": "compressed-load",
+  "scale": "10.5m",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T15:31:00Z"
+  },
+  "codecs": {
+    "raw": {
+      "median_s": 2.997,
+      "mean_s": 2.998,
+      "times_s": [
+        2.975,
+        3.021,
+        2.997
+      ],
+      "median_cpu_s": 21.8,
+      "median_peak_rss_mib": 1998.1
+    },
+    "gzip-6": {
+      "median_s": 3.373,
+      "mean_s": 3.311,
+      "times_s": [
+        3.178,
+        3.373,
+        3.382
+      ],
+      "median_cpu_s": 22.364,
+      "median_peak_rss_mib": 1224.8
+    },
+    "zstd-3": {
+      "median_s": 3.16,
+      "mean_s": 3.181,
+      "times_s": [
+        3.16,
+        3.235,
+        3.148
+      ],
+      "median_cpu_s": 23.528,
+      "median_peak_rss_mib": 1269.4
+    }
+  }
+}

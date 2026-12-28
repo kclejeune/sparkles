@@ -1,0 +1,1379 @@
+{
+  "suite": "geosparql-compliance",
+  "scale": "206-queries-29-requirements",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:12:00Z"
+  },
+  "total_queries": 206,
+  "correct_queries": 187,
+  "mean_per_requirement_pct": 88.49,
+  "by_requirement": {
+    "r01": {
+      "correct": 1,
+      "total": 1
+    },
+    "r02": {
+      "correct": 1,
+      "total": 1
+    },
+    "r03": {
+      "correct": 1,
+      "total": 1
+    },
+    "r04": {
+      "correct": 8,
+      "total": 8
+    },
+    "r05": {
+      "correct": 8,
+      "total": 8
+    },
+    "r06": {
+      "correct": 8,
+      "total": 8
+    },
+    "r07": {
+      "correct": 1,
+      "total": 1
+    },
+    "r08": {
+      "correct": 2,
+      "total": 2
+    },
+    "r09": {
+      "correct": 6,
+      "total": 6
+    },
+    "r10": {
+      "correct": 1,
+      "total": 1
+    },
+    "r11": {
+      "correct": 1,
+      "total": 1
+    },
+    "r12": {
+      "correct": 1,
+      "total": 1
+    },
+    "r13": {
+      "correct": 0,
+      "total": 2
+    },
+    "r14": {
+      "correct": 1,
+      "total": 1
+    },
+    "r15": {
+      "correct": 1,
+      "total": 1
+    },
+    "r16": {
+      "correct": 0,
+      "total": 2
+    },
+    "r18": {
+      "correct": 1,
+      "total": 1
+    },
+    "r19": {
+      "correct": 22,
+      "total": 28
+    },
+    "r20": {
+      "correct": 2,
+      "total": 2
+    },
+    "r21": {
+      "correct": 4,
+      "total": 4
+    },
+    "r22": {
+      "correct": 32,
+      "total": 32
+    },
+    "r23": {
+      "correct": 32,
+      "total": 32
+    },
+    "r24": {
+      "correct": 32,
+      "total": 32
+    },
+    "r25": {
+      "correct": 3,
+      "total": 3
+    },
+    "r26": {
+      "correct": 2,
+      "total": 2
+    },
+    "r27": {
+      "correct": 1,
+      "total": 1
+    },
+    "r28": {
+      "correct": 6,
+      "total": 8
+    },
+    "r29": {
+      "correct": 5,
+      "total": 8
+    },
+    "r30": {
+      "correct": 4,
+      "total": 8
+    }
+  },
+  "results": [
+    {
+      "query": "query-r01",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r02",
+      "correct": true,
+      "error": null,
+      "rows": 13
+    },
+    {
+      "query": "query-r03",
+      "correct": true,
+      "error": null,
+      "rows": 12
+    },
+    {
+      "query": "query-r04-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r04-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r04-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r04-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r04-5",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r04-6",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r04-7",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r04-8",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r05-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r05-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r05-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r05-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r05-5",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r05-6",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r05-7",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r05-8",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r06-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r06-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r06-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r06-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r06-5",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r06-6",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r06-7",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r06-8",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r07",
+      "correct": true,
+      "error": null,
+      "rows": 20
+    },
+    {
+      "query": "query-r08-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r08-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r09-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r09-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r09-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r09-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r09-5",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r09-6",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r10",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r11",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r12",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r13-1",
+      "correct": false,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r13-2",
+      "correct": false,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r14",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r15",
+      "correct": true,
+      "error": null,
+      "rows": 18
+    },
+    {
+      "query": "query-r16-1",
+      "correct": false,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r16-2",
+      "correct": false,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r18",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-1-1",
+      "correct": false,
+      "error": null,
+      "rows": 3
+    },
+    {
+      "query": "query-r19-1-2",
+      "correct": false,
+      "error": null,
+      "rows": 3
+    },
+    {
+      "query": "query-r19-1-3",
+      "correct": false,
+      "error": null,
+      "rows": 3
+    },
+    {
+      "query": "query-r19-1-4",
+      "correct": false,
+      "error": null,
+      "rows": 3
+    },
+    {
+      "query": "query-r19-2-1",
+      "correct": false,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-2-2",
+      "correct": false,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-3-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-3-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-4-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-4-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-4-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-4-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-5-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-5-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-5-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-5-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-6-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-6-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-6-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-6-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-7-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-7-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-7-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-7-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-8-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-8-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-9-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r19-9-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r20-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r20-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r21-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r21-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r21-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r21-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-1-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-1-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-1-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-1-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-2-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-2-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-2-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-2-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-3-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-3-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-3-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-3-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-4-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-4-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-4-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-4-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-5-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-5-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-5-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-5-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-6-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-6-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-6-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-6-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-7-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-7-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-7-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-7-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-8-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-8-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-8-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r22-8-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-1-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-1-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-1-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-1-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-2-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-2-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-2-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-2-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-3-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-3-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-3-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-3-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-4-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-4-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-4-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-4-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-5-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-5-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-5-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-5-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-6-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-6-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-6-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-6-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-7-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-7-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-7-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-7-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-8-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-8-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-8-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r23-8-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-1-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-1-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-1-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-1-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-2-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-2-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-2-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-2-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-3-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-3-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-3-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-3-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-4-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-4-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-4-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-4-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-5-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-5-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-5-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-5-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-6-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-6-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-6-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-6-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-7-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-7-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-7-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-7-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-8-1",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-8-2",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-8-3",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r24-8-4",
+      "correct": true,
+      "error": null,
+      "rows": 1
+    },
+    {
+      "query": "query-r25-1",
+      "correct": true,
+      "error": null,
+      "rows": 13
+    },
+    {
+      "query": "query-r25-2",
+      "correct": true,
+      "error": null,
+      "rows": 13
+    },
+    {
+      "query": "query-r25-3",
+      "correct": true,
+      "error": null,
+      "rows": 13
+    },
+    {
+      "query": "query-r26-1",
+      "correct": true,
+      "error": null,
+      "rows": 7
+    },
+    {
+      "query": "query-r26-2",
+      "correct": true,
+      "error": null,
+      "rows": 3
+    },
+    {
+      "query": "query-r27",
+      "correct": true,
+      "error": null,
+      "rows": 7
+    },
+    {
+      "query": "query-r28-1",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r28-2",
+      "correct": false,
+      "error": null,
+      "rows": 24
+    },
+    {
+      "query": "query-r28-3",
+      "correct": false,
+      "error": null,
+      "rows": 18
+    },
+    {
+      "query": "query-r28-4",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r28-5",
+      "correct": true,
+      "error": null,
+      "rows": 4
+    },
+    {
+      "query": "query-r28-6",
+      "correct": true,
+      "error": null,
+      "rows": 11
+    },
+    {
+      "query": "query-r28-7",
+      "correct": true,
+      "error": null,
+      "rows": 11
+    },
+    {
+      "query": "query-r28-8",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r29-1",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r29-2",
+      "correct": false,
+      "error": null,
+      "rows": 24
+    },
+    {
+      "query": "query-r29-3",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r29-4",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r29-5",
+      "correct": false,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r29-6",
+      "correct": false,
+      "error": null,
+      "rows": 0
+    },
+    {
+      "query": "query-r29-7",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r29-8",
+      "correct": true,
+      "error": null,
+      "rows": 8
+    },
+    {
+      "query": "query-r30-1",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r30-2",
+      "correct": true,
+      "error": null,
+      "rows": 8
+    },
+    {
+      "query": "query-r30-3",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r30-4",
+      "correct": true,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r30-5",
+      "correct": false,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r30-6",
+      "correct": false,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r30-7",
+      "correct": false,
+      "error": null,
+      "rows": 2
+    },
+    {
+      "query": "query-r30-8",
+      "correct": false,
+      "error": null,
+      "rows": 2
+    }
+  ]
+}

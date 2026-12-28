@@ -1,4 +1,36 @@
 {
   "catalog_version": 1,
-  "sources": []
+  "sources": [
+    {
+      "run_id": "sha256-51eb2f605e57d0b16574473a8a2ee24945b7d27181f72cf007f2cee4543ec34c",
+      "path": "runs/2026-12-28-forge-27b2cd3/record.json",
+      "sha256": "51eb2f605e57d0b16574473a8a2ee24945b7d27181f72cf007f2cee4543ec34c",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "vector",
+        "scale": "100k-384d",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:10:17Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    }
+  ]
 }

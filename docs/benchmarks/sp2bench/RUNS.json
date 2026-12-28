@@ -2912,6 +2912,79 @@
         },
         "durability_classes": []
       }
+    },
+    {
+      "run_id": "sha256-da0837aec40c671840ecb1f19b1c216c73f6c83f0afac1224085e7724e41bf43",
+      "path": "runs/2026-12-28-forge-27b2cd3/record.json",
+      "sha256": "da0837aec40c671840ecb1f19b1c216c73f6c83f0afac1224085e7724e41bf43",
+      "format": "bench-record-3",
+      "context": {
+        "suite": "sp2bench",
+        "scale": "10m",
+        "manifest": {
+          "suite": "sp2bench",
+          "started": "2026-12-28T15:44:15Z",
+          "ended": "2026-12-28T15:56:23Z",
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "disk_model": "",
+            "kernel": "7.3.3",
+            "filesystem": "ext4",
+            "mount_options": "rw,relatime,discard,errors=remount-ro"
+          },
+          "sparkles": {
+            "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+            "version": "sparkles 0.1.0",
+            "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+            "scripts_commit": "unknown",
+            "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+          },
+          "engines": {},
+          "hyperfine": "hyperfine 2.0.0",
+          "memory_limit": null,
+          "client_cpu": "11",
+          "data": {
+            "sp2bench-10m": {
+              "license": "BSD",
+              "params": "SP2Bench v1.01 triples=10000000",
+              "sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+              "bytes": 1493565484
+            }
+          },
+          "license_check": {
+            "gpl_benchmark_allowed": false,
+            "notes": [
+              "SP2Bench v1.01 generator and queries: BSD license, fetched at build time"
+            ]
+          }
+        },
+        "settings": {
+          "warmup": 2,
+          "runs": 10,
+          "timer": "hyperfine+curl",
+          "resultCache": false,
+          "maxTimeSeconds": 600,
+          "serverTimeoutSeconds": 615,
+          "sparklesArgs": "--max-result-mb 4096",
+          "answerStreamTSVQueries": "q2 q4 q6",
+          "correctnessEngineIsolation": true,
+          "jenaHeap": "8G",
+          "jenaStack": "default",
+          "qleverMemory": "8G",
+          "resourceLimits": {
+            "requestTimeoutSeconds": 600.0,
+            "serverTimeoutSeconds": 615,
+            "jenaHeap": "8G",
+            "jenaStack": "default",
+            "qleverMemory": "8G",
+            "sparklesMaxResultMb": 4096
+          }
+        },
+        "durability_classes": []
+      }
     }
   ]
 }

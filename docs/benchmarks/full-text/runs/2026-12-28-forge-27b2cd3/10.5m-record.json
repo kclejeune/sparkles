@@ -1,0 +1,205 @@
+{
+  "suite": "full-text",
+  "scale": "10.5m",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:33:15Z"
+  },
+  "build": {
+    "seconds": 5.1914,
+    "peak_rss_bytes": 420462592,
+    "index_bytes": 116560098
+  },
+  "warm": {
+    "text-common-count": {
+      "mean_ms": 33.148,
+      "stddev_ms": 0.523,
+      "median_ms": 32.968,
+      "samples_ms": [
+        33.923,
+        32.968,
+        33.41,
+        32.607,
+        32.831
+      ]
+    },
+    "text-common-top10": {
+      "mean_ms": 6.98,
+      "stddev_ms": 0.233,
+      "median_ms": 6.968,
+      "samples_ms": [
+        7.296,
+        7.104,
+        6.699,
+        6.831,
+        6.968
+      ]
+    },
+    "text-conjunction": {
+      "mean_ms": 10.717,
+      "stddev_ms": 0.345,
+      "median_ms": 10.765,
+      "samples_ms": [
+        10.38,
+        10.914,
+        10.365,
+        11.162,
+        10.765
+      ]
+    },
+    "text-highlight": {
+      "mean_ms": 123.99,
+      "stddev_ms": 0.428,
+      "median_ms": 124.153,
+      "samples_ms": [
+        124.153,
+        124.34,
+        123.463,
+        124.389,
+        123.605
+      ]
+    },
+    "text-rare-top10": {
+      "mean_ms": 5.171,
+      "stddev_ms": 0.371,
+      "median_ms": 5.234,
+      "samples_ms": [
+        5.648,
+        5.377,
+        5.234,
+        4.81,
+        4.786
+      ]
+    },
+    "text-stemmed": {
+      "mean_ms": 5.482,
+      "stddev_ms": 0.25,
+      "median_ms": 5.461,
+      "samples_ms": [
+        5.756,
+        5.702,
+        5.461,
+        5.326,
+        5.164
+      ]
+    },
+    "text-text-join": {
+      "mean_ms": 48.046,
+      "stddev_ms": 0.673,
+      "median_ms": 48.313,
+      "samples_ms": [
+        48.511,
+        48.313,
+        47.285,
+        47.373,
+        48.748
+      ]
+    }
+  },
+  "answers": {
+    "rare-top10": {
+      "sparkles": {
+        "rows": 2,
+        "exact": "9d35406e05485cb2",
+        "value": "9d35406e05485cb2",
+        "first_row": {
+          "lit": "\"Leslie Dijkstra 1999\"",
+          "s": "<http://example.org/person/1999>"
+        },
+        "last_row": {
+          "lit": "\"Organization 1999\"",
+          "s": "<http://example.org/org/1999>"
+        },
+        "query_sha256": "1f5e479234bf6db422522a2259a92718d77322f468728088f0f4df27c679e85b"
+      }
+    },
+    "common-top10": {
+      "sparkles": {
+        "rows": 10,
+        "query_sha256": "3770b2a190a3c48577372573168dc34b6b800db9cdc0f9cb66a6b72a95aa3628"
+      }
+    },
+    "common-count": {
+      "sparkles": {
+        "rows": 1,
+        "exact": "beaf80cf7aa85a5f",
+        "value": "c1de832730b35673",
+        "first_row": {
+          "c": "\"49837\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+        },
+        "last_row": {
+          "c": "\"49837\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+        },
+        "query_sha256": "e908cd40d62018a8a9432b4c69edd20f8850976c5dd423017ccae98d6f93c446"
+      }
+    },
+    "text-join": {
+      "sparkles": {
+        "rows": 3469,
+        "exact": "6c82317bf87a47be",
+        "value": "6c82317bf87a47be",
+        "first_row": {
+          "lit": "\"Ada Allen 103109\"",
+          "o": "<http://example.org/org/17238>",
+          "s": "<http://example.org/person/103109>"
+        },
+        "last_row": {
+          "lit": "\"Ada Wirth 999108\"",
+          "o": "<http://example.org/org/6546>",
+          "s": "<http://example.org/person/999108>"
+        },
+        "query_sha256": "ff9b453b024e4d56eaf7a5b303c1abd5d6e052bbc6bfa29d7c28563e7682483d"
+      }
+    },
+    "conjunction": {
+      "sparkles": {
+        "rows": 2893,
+        "exact": "30169ab6bf4d422b",
+        "value": "30169ab6bf4d422b",
+        "first_row": {
+          "lit": "\"Ada Lovelace 100392\"",
+          "s": "<http://example.org/person/100392>"
+        },
+        "last_row": {
+          "lit": "\"Ada Lovelace 999616\"",
+          "s": "<http://example.org/person/999616>"
+        },
+        "query_sha256": "9d14d1a1fb5634c5ea497366cfa8428074274c4692925536020658b976f72496"
+      }
+    },
+    "highlight": {
+      "sparkles": {
+        "rows": 49837,
+        "query_sha256": "e7630909d9492a9195a455e502c87edca0645ac6345d893a4201dded5b6671c8"
+      }
+    },
+    "stemmed": {
+      "sparkles": {
+        "rows": 502,
+        "exact": "2983adabd9245dc8",
+        "value": "2983adabd9245dc8",
+        "first_row": {
+          "lit": "\"On the theory of topic 42 (10012)\"@en",
+          "s": "<http://example.org/doc/10012>"
+        },
+        "last_row": {
+          "lit": "\"On the theory of topic 42 (99742)\"@en",
+          "s": "<http://example.org/doc/99742>"
+        },
+        "query_sha256": "c1d52d7996ab0f28113036be5e6e85ec8632d99b7734e5f869fae8fb57591b78"
+      }
+    }
+  }
+}

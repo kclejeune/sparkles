@@ -1,0 +1,672 @@
+{
+ "record": 3,
+ "suite": "lubm-owl-rl",
+ "scale": "100",
+ "manifest": {
+  "suite": "lubm-owl-rl",
+  "started": "2026-12-28T15:58:06Z",
+  "ended": "2026-12-28T15:58:45Z",
+  "host": {
+   "name": "forge",
+   "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+   "cpus": 20,
+   "ram_mib": 15614,
+   "disk_model": "",
+   "kernel": "7.3.3",
+   "filesystem": "ext4",
+   "mount_options": "rw,relatime,discard,errors=remount-ro"
+  },
+  "sparkles": {
+   "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+   "version": "sparkles 0.1.0",
+   "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+   "scripts_commit": "unknown",
+   "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+  },
+  "engines": {},
+  "hyperfine": "hyperfine 2.0.0",
+  "memory_limit": null,
+  "client_cpu": "11",
+  "data": {
+   "lubm-100": {
+    "license": "none stated (UBA 1.7)",
+    "params": "LUBM(100) universities=100 seed=0 index=0, materialized with owl-rl",
+    "sha256": "1a9a1ee24af525c10b2944bf162bb3500deffa6f10da1de15ed5b25768cf9b33",
+    "bytes": 4030947014
+   }
+  },
+  "license_check": {
+   "gpl_benchmark_allowed": false,
+   "notes": [
+    "UBA 1.7 and univ-bench.owl: no license stated, downloaded at run time and not committed"
+   ]
+  }
+ },
+ "settings": {
+  "warmup": 2,
+  "runs": 10,
+  "timer": "hyperfine+curl",
+  "resultCache": false,
+  "maxTimeSeconds": 600,
+  "serverTimeoutSeconds": 615,
+  "sparklesArgs": "",
+  "answerStreamTSVQueries": "",
+  "correctnessEngineIsolation": true,
+  "jenaHeap": "8G",
+  "jenaStack": "default",
+  "qleverMemory": "8G",
+  "resourceLimits": {
+   "requestTimeoutSeconds": 600.0,
+   "serverTimeoutSeconds": 615,
+   "jenaHeap": "8G",
+   "jenaStack": "default",
+   "qleverMemory": "8G"
+  }
+ },
+ "results": [
+  {
+   "engine": "sparkles",
+   "query": "q1",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.96,
+    3.926,
+    3.837,
+    3.629,
+    3.675,
+    3.548,
+    3.518,
+    3.406,
+    3.448,
+    3.458
+   ],
+   "min_ms": 3.406,
+   "median_ms": 3.588,
+   "p95_ms": 3.96,
+   "p99_ms": 3.96,
+   "max_ms": 3.96,
+   "mean_ms": 3.641,
+   "stddev_ms": 0.203,
+   "answer": {
+    "rows": 4,
+    "hash": "9406e2478735153e",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/GraduateStudent101>"
+    },
+    "last_row": {
+     "X": "<http://www.Department0.University0.edu/GraduateStudent44>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q2",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    17.238,
+    17.325,
+    17.151,
+    17.525,
+    17.115,
+    17.311,
+    17.236,
+    17.346,
+    17.25,
+    17.581
+   ],
+   "min_ms": 17.115,
+   "median_ms": 17.281,
+   "p95_ms": 17.581,
+   "p99_ms": 17.581,
+   "max_ms": 17.581,
+   "mean_ms": 17.308,
+   "stddev_ms": 0.149,
+   "answer": {
+    "rows": 264,
+    "hash": "a02d7609c07ab10c",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University33.edu/GraduateStudent100>",
+     "Y": "<http://www.University33.edu>",
+     "Z": "<http://www.Department0.University33.edu>"
+    },
+    "last_row": {
+     "X": "<http://www.Department9.University99.edu/GraduateStudent22>",
+     "Y": "<http://www.University99.edu>",
+     "Z": "<http://www.Department9.University99.edu>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q3",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.994,
+    3.817,
+    3.756,
+    3.609,
+    3.417,
+    3.551,
+    3.453,
+    3.55,
+    3.549,
+    3.443
+   ],
+   "min_ms": 3.417,
+   "median_ms": 3.55,
+   "p95_ms": 3.994,
+   "p99_ms": 3.994,
+   "max_ms": 3.994,
+   "mean_ms": 3.614,
+   "stddev_ms": 0.186,
+   "answer": {
+    "rows": 6,
+    "hash": "e0741062270ebb35",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/AssistantProfessor0/Publication0>"
+    },
+    "last_row": {
+     "X": "<http://www.Department0.University0.edu/AssistantProfessor0/Publication5>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q4",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.782,
+    3.689,
+    3.572,
+    3.817,
+    3.599,
+    3.61,
+    3.515,
+    3.53,
+    3.663,
+    4.41
+   ],
+   "min_ms": 3.515,
+   "median_ms": 3.637,
+   "p95_ms": 4.41,
+   "p99_ms": 4.41,
+   "max_ms": 4.41,
+   "mean_ms": 3.719,
+   "stddev_ms": 0.262,
+   "answer": {
+    "rows": 34,
+    "hash": "0410d50ac86d1cee",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/AssistantProfessor0>",
+     "Y1": "\"AssistantProfessor0\"",
+     "Y2": "\"AssistantProfessor0@Department0.University0.edu\"",
+     "Y3": "\"xxx-xxx-xxxx\""
+    },
+    "last_row": {
+     "X": "<http://www.Department0.University0.edu/FullProfessor9>",
+     "Y1": "\"FullProfessor9\"",
+     "Y2": "\"FullProfessor9@Department0.University0.edu\"",
+     "Y3": "\"xxx-xxx-xxxx\""
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q5",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.396,
+    4.251,
+    4.401,
+    3.896,
+    3.885,
+    3.738,
+    3.723,
+    3.646,
+    3.674,
+    3.683
+   ],
+   "min_ms": 3.646,
+   "median_ms": 3.811,
+   "p95_ms": 4.401,
+   "p99_ms": 4.401,
+   "max_ms": 4.401,
+   "mean_ms": 3.929,
+   "stddev_ms": 0.304,
+   "answer": {
+    "rows": 719,
+    "hash": "7637d664e992da0a",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/AssistantProfessor0>"
+    },
+    "last_row": {
+     "X": "<http://www.Department0.University0.edu/UndergraduateStudent9>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q6",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    33.887,
+    35.439,
+    34.721,
+    35.291,
+    34.162,
+    50.969,
+    35.745,
+    35.949,
+    34.001,
+    33.84
+   ],
+   "min_ms": 33.84,
+   "median_ms": 35.006,
+   "p95_ms": 50.969,
+   "p99_ms": 50.969,
+   "max_ms": 50.969,
+   "mean_ms": 36.4,
+   "stddev_ms": 5.18,
+   "answer": {
+    "rows": 1048532,
+    "hash": "799ef23658dff990",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/GraduateStudent0>"
+    },
+    "last_row": {
+     "X": "<http://www.Department9.University99.edu/UndergraduateStudent9>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q7",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.081,
+    3.924,
+    3.866,
+    3.792,
+    4.62,
+    3.62,
+    3.745,
+    3.715,
+    3.677,
+    3.434
+   ],
+   "min_ms": 3.434,
+   "median_ms": 3.769,
+   "p95_ms": 4.62,
+   "p99_ms": 4.62,
+   "max_ms": 4.62,
+   "mean_ms": 3.847,
+   "stddev_ms": 0.323,
+   "answer": {
+    "rows": 67,
+    "hash": "c79cee737fd466ac",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/GraduateStudent106>",
+     "Y": "<http://www.Department0.University0.edu/GraduateCourse17>"
+    },
+    "last_row": {
+     "X": "<http://www.Department0.University0.edu/UndergraduateStudent88>",
+     "Y": "<http://www.Department0.University0.edu/Course16>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q8",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    33.807,
+    9.934,
+    9.108,
+    8.124,
+    7.711,
+    7.547,
+    7.568,
+    7.299,
+    7.398,
+    8.271
+   ],
+   "min_ms": 7.299,
+   "median_ms": 7.917,
+   "p95_ms": 33.807,
+   "p99_ms": 33.807,
+   "max_ms": 33.807,
+   "mean_ms": 10.677,
+   "stddev_ms": 8.17,
+   "answer": {
+    "rows": 7790,
+    "hash": "842b847914e41284",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/GraduateStudent0>",
+     "Y": "<http://www.Department0.University0.edu>",
+     "Z": "\"GraduateStudent0@Department0.University0.edu\""
+    },
+    "last_row": {
+     "X": "<http://www.Department9.University0.edu/UndergraduateStudent9>",
+     "Y": "<http://www.Department9.University0.edu>",
+     "Z": "\"UndergraduateStudent9@Department9.University0.edu\""
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q9",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    476.033,
+    461.093,
+    459.974,
+    459.433,
+    461.508,
+    458.148,
+    459.365,
+    461.579,
+    459.269,
+    457.983
+   ],
+   "min_ms": 457.983,
+   "median_ms": 459.703,
+   "p95_ms": 476.033,
+   "p99_ms": 476.033,
+   "max_ms": 476.033,
+   "mean_ms": 461.439,
+   "stddev_ms": 5.282,
+   "answer": {
+    "rows": 27247,
+    "hash": "46dc883b46b998f0",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/GraduateStudent112>",
+     "Y": "<http://www.Department0.University0.edu/AssociateProfessor9>",
+     "Z": "<http://www.Department0.University0.edu/GraduateCourse31>"
+    },
+    "last_row": {
+     "X": "<http://www.Department9.University99.edu/UndergraduateStudent43>",
+     "Y": "<http://www.Department9.University99.edu/AssociateProfessor5>",
+     "Z": "<http://www.Department9.University99.edu/Course21>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q10",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.905,
+    3.79,
+    3.552,
+    3.502,
+    3.555,
+    3.426,
+    3.448,
+    3.404,
+    3.485,
+    3.4
+   ],
+   "min_ms": 3.4,
+   "median_ms": 3.494,
+   "p95_ms": 3.905,
+   "p99_ms": 3.905,
+   "max_ms": 3.905,
+   "mean_ms": 3.547,
+   "stddev_ms": 0.17,
+   "answer": {
+    "rows": 4,
+    "hash": "9406e2478735153e",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/GraduateStudent101>"
+    },
+    "last_row": {
+     "X": "<http://www.Department0.University0.edu/GraduateStudent44>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q11",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.879,
+    3.69,
+    3.674,
+    3.828,
+    3.548,
+    3.814,
+    3.714,
+    3.499,
+    3.595,
+    3.593
+   ],
+   "min_ms": 3.499,
+   "median_ms": 3.682,
+   "p95_ms": 3.879,
+   "p99_ms": 3.879,
+   "max_ms": 3.879,
+   "mean_ms": 3.684,
+   "stddev_ms": 0.127,
+   "answer": {
+    "rows": 224,
+    "hash": "9f854b72cb2a760c",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/ResearchGroup0>"
+    },
+    "last_row": {
+     "X": "<http://www.Department9.University0.edu/ResearchGroup9>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q12",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.059,
+    3.931,
+    3.888,
+    3.74,
+    3.687,
+    3.51,
+    3.566,
+    3.605,
+    3.548,
+    3.543
+   ],
+   "min_ms": 3.51,
+   "median_ms": 3.646,
+   "p95_ms": 4.059,
+   "p99_ms": 4.059,
+   "max_ms": 4.059,
+   "mean_ms": 3.708,
+   "stddev_ms": 0.191,
+   "answer": {
+    "rows": 15,
+    "hash": "2f9872176874fd3c",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/FullProfessor7>",
+     "Y": "<http://www.Department0.University0.edu>"
+    },
+    "last_row": {
+     "X": "<http://www.Department9.University0.edu/FullProfessor0>",
+     "Y": "<http://www.Department9.University0.edu>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q13",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.4,
+    4.191,
+    4.129,
+    4.139,
+    4.066,
+    3.885,
+    3.911,
+    4.002,
+    3.896,
+    3.715
+   ],
+   "min_ms": 3.715,
+   "median_ms": 4.034,
+   "p95_ms": 4.4,
+   "p99_ms": 4.4,
+   "max_ms": 4.4,
+   "mean_ms": 4.033,
+   "stddev_ms": 0.194,
+   "answer": {
+    "rows": 472,
+    "hash": "5cb343c82ee327cf",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/AssistantProfessor2>"
+    },
+    "last_row": {
+     "X": "<http://www.Department9.University99.edu/AssociateProfessor6>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q14",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    28.051,
+    27.763,
+    28.493,
+    28.602,
+    28.41,
+    28.383,
+    28.098,
+    28.007,
+    28.498,
+    27.887
+   ],
+   "min_ms": 27.763,
+   "median_ms": 28.24,
+   "p95_ms": 28.602,
+   "p99_ms": 28.602,
+   "max_ms": 28.602,
+   "mean_ms": 28.219,
+   "stddev_ms": 0.293,
+   "answer": {
+    "rows": 795970,
+    "hash": "b5d2cc0436f1dd65",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "X": "<http://www.Department0.University0.edu/UndergraduateStudent0>"
+    },
+    "last_row": {
+     "X": "<http://www.Department9.University99.edu/UndergraduateStudent9>"
+    }
+   },
+   "status": "ok"
+  }
+ ],
+ "load": {
+  "sparkles": {
+   "seconds": 6.10219,
+   "max_rss_kib": 5267456,
+   "index_bytes": 236724224,
+   "index_apparent_bytes": 236484289
+  }
+ },
+ "inference": {
+  "rdfs": {
+   "seconds": 16.5172,
+   "max_rss_kib": 1167032,
+   "derived_triples": 5527675,
+   "base_triples": 13876262,
+   "total_triples": 18933349,
+   "peak_bytes": 1163245408,
+   "threads": 10,
+   "method": "full",
+   "derived_sha256": "50c3442c43ff2b91cee143451d91ef9b1eb5921ea1f79300ef81ce1371b7d7cf"
+  },
+  "notes": [
+   "Sparkles' reasoner (sparkles infer); Jena's rule reasoners run only when JENA_REASONERS names them",
+   "QLever and Oxigraph have no reasoner. Fluree documents query-time reasoning but it is not enabled here. All three answer over the materialized file"
+  ],
+  "owl-rl": {
+   "seconds": 23.6667,
+   "max_rss_kib": 1641932,
+   "derived_triples": 10907379,
+   "base_triples": 13876262,
+   "total_triples": 24313053,
+   "peak_bytes": 1155494587,
+   "threads": 10,
+   "method": "full",
+   "derived_sha256": "6cec31a6fdbfdf47afc474baa0735f37f97f6c7ea2e0472d498de904415eff11"
+  }
+ }
+}

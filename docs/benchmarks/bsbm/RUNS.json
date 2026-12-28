@@ -3081,6 +3081,172 @@
         },
         "durability_classes": []
       }
+    },
+    {
+      "run_id": "sha256-7db9ddd59f2fd74fe8e51642fcc36b61c68f6904eb283fd0fdb37c2dd4f82254",
+      "path": "runs/2026-12-28-forge-27b2cd3/explore-record.json",
+      "sha256": "7db9ddd59f2fd74fe8e51642fcc36b61c68f6904eb283fd0fdb37c2dd4f82254",
+      "format": "bench-record-3",
+      "context": {
+        "suite": "bsbm-explore",
+        "scale": "10m",
+        "manifest": {
+          "suite": "bsbm-explore",
+          "started": "2026-12-28T15:32:29Z",
+          "ended": "2026-12-28T15:33:45Z",
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "disk_model": "",
+            "kernel": "7.3.3",
+            "filesystem": "ext4",
+            "mount_options": "rw,relatime,discard,errors=remount-ro"
+          },
+          "sparkles": {
+            "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+            "version": "sparkles 0.1.0",
+            "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+            "scripts_commit": "unknown",
+            "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+          },
+          "engines": {},
+          "hyperfine": "hyperfine 2.0.0",
+          "memory_limit": null,
+          "client_cpu": "11",
+          "data": {
+            "bsbm-10m": {
+              "license": "GPL-3.0 (generator)",
+              "params": "BSBM tools 0.2 products=28480 forward-chaining seed=default triples=10095035",
+              "sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+              "bytes": 2619263591
+            }
+          },
+          "license_check": {
+            "gpl_benchmark_allowed": true,
+            "notes": [
+              "BSBM tools 0.2: GPL-3.0, downloaded at run time, run as separate processes and not committed"
+            ]
+          }
+        },
+        "settings": {
+          "warmup": 2,
+          "runs": 10,
+          "timer": "hyperfine+curl",
+          "resultCache": false,
+          "maxTimeSeconds": 300,
+          "serverTimeoutSeconds": 315,
+          "sparklesArgs": "",
+          "answerStreamTSVQueries": "",
+          "correctnessEngineIsolation": true,
+          "jenaHeap": "8G",
+          "jenaStack": "default",
+          "qleverMemory": "8G",
+          "bsbmMaxTimeSeconds": 1800.0,
+          "bsbmKillAfterSeconds": 5.0,
+          "bsbmWarmup": 50,
+          "bsbmRuns": 500,
+          "bsbmClients": [
+            1,
+            4,
+            16
+          ],
+          "resourceLimits": {
+            "requestTimeoutSeconds": 300.0,
+            "serverTimeoutSeconds": 315,
+            "driverWallBudgetSeconds": 1800.0,
+            "driverKillAfterSeconds": 5.0,
+            "jenaHeap": "8G",
+            "jenaStack": "default",
+            "qleverMemory": "8G"
+          }
+        },
+        "durability_classes": []
+      }
+    },
+    {
+      "run_id": "sha256-cc03f03d0ad2bfb2095c96eb0ebd2a46e766590dba61a16289d0e1a0224465d5",
+      "path": "runs/2026-12-28-forge-27b2cd3/bi-record.json",
+      "sha256": "cc03f03d0ad2bfb2095c96eb0ebd2a46e766590dba61a16289d0e1a0224465d5",
+      "format": "bench-record-3",
+      "context": {
+        "suite": "bsbm-bi",
+        "scale": "10m",
+        "manifest": {
+          "suite": "bsbm-bi",
+          "started": "2026-12-28T15:33:58Z",
+          "ended": "2026-12-28T15:42:56Z",
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "disk_model": "",
+            "kernel": "7.3.3",
+            "filesystem": "ext4",
+            "mount_options": "rw,relatime,discard,errors=remount-ro"
+          },
+          "sparkles": {
+            "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+            "version": "sparkles 0.1.0",
+            "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+            "scripts_commit": "unknown",
+            "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+          },
+          "engines": {},
+          "hyperfine": "hyperfine 2.0.0",
+          "memory_limit": null,
+          "client_cpu": "11",
+          "data": {
+            "bsbm-10m": {
+              "license": "GPL-3.0 (generator)",
+              "params": "BSBM tools 0.2 products=28480 forward-chaining seed=default triples=10095035",
+              "sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+              "bytes": 2619263591
+            }
+          },
+          "license_check": {
+            "gpl_benchmark_allowed": true,
+            "notes": [
+              "BSBM tools 0.2: GPL-3.0, downloaded at run time, run as separate processes and not committed"
+            ]
+          }
+        },
+        "settings": {
+          "warmup": 2,
+          "runs": 10,
+          "timer": "hyperfine+curl",
+          "resultCache": false,
+          "maxTimeSeconds": 300,
+          "serverTimeoutSeconds": 315,
+          "sparklesArgs": "",
+          "answerStreamTSVQueries": "",
+          "correctnessEngineIsolation": true,
+          "jenaHeap": "8G",
+          "jenaStack": "default",
+          "qleverMemory": "8G",
+          "bsbmMaxTimeSeconds": 1800.0,
+          "bsbmKillAfterSeconds": 5.0,
+          "bsbmWarmup": 50,
+          "bsbmRuns": 500,
+          "bsbmClients": [
+            1,
+            4,
+            16
+          ],
+          "resourceLimits": {
+            "requestTimeoutSeconds": 300.0,
+            "serverTimeoutSeconds": 315,
+            "driverWallBudgetSeconds": 1800.0,
+            "driverKillAfterSeconds": 5.0,
+            "jenaHeap": "8G",
+            "jenaStack": "default",
+            "qleverMemory": "8G"
+          }
+        },
+        "durability_classes": []
+      }
     }
   ]
 }

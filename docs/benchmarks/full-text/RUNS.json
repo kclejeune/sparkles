@@ -270,6 +270,68 @@
         "durability_classes": []
       },
       "metadata_note": "Null fields mean this metadata is not available in the common record fields. Read the raw assessment for its own provenance and correctness contract."
+    },
+    {
+      "run_id": "sha256-3754c6556977fb4020ed86199045f048277da164a42d9b95e00c370a081569e9",
+      "path": "runs/2026-12-28-forge-27b2cd3/1.05m-record.json",
+      "sha256": "3754c6556977fb4020ed86199045f048277da164a42d9b95e00c370a081569e9",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "full-text",
+        "scale": "1.05m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:33:15Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-7ed2076f6233e6bca7e4f6146821fae2375faad1133fe4db662ffc1d50f6b3cc",
+      "path": "runs/2026-12-28-forge-27b2cd3/10.5m-record.json",
+      "sha256": "7ed2076f6233e6bca7e4f6146821fae2375faad1133fe4db662ffc1d50f6b3cc",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "full-text",
+        "scale": "10.5m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:33:15Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
     }
   ]
 }

@@ -424,6 +424,132 @@
         ]
       },
       "metadata_note": "Null fields mean this metadata is not available in the common record fields. Read the raw assessment for its own provenance and correctness contract."
+    },
+    {
+      "run_id": "sha256-0ff025c92469f74307dffe560655973158512be0e74203bd5cb367ac677d6f2d",
+      "path": "../synthetic/runs/2026-12-28-forge-27b2cd3/1.05m-record.json",
+      "sha256": "0ff025c92469f74307dffe560655973158512be0e74203bd5cb367ac677d6f2d",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "synthetic",
+        "scale": "1.05m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:33:15Z",
+            "isolation": "quiet single-job under flock"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-699cb9f26916811790b7fd8d2f0a4e5df3951fc401f675506a1cf4df5f8f46c7",
+      "path": "../synthetic/runs/2026-12-28-forge-27b2cd3/10.5m-record.json",
+      "sha256": "699cb9f26916811790b7fd8d2f0a4e5df3951fc401f675506a1cf4df5f8f46c7",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "synthetic",
+        "scale": "10.5m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:33:15Z",
+            "isolation": "quiet single-job under flock"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-f2a8ace6b265be7ff935013cec02769646c49f346bf26648ed19ed26186eb6da",
+      "path": "../dbpedia/runs/2026-12-28-forge-27b2cd3/full-record.json",
+      "sha256": "f2a8ace6b265be7ff935013cec02769646c49f346bf26648ed19ed26186eb6da",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "dbpedia",
+        "scale": "full",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:43:41Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-00c710b7ed5f4f649a1bbf1c68b6a0d986938d7d8ce715cdf29cd017b1e92cea",
+      "path": "runs/2026-12-28-forge-27b2cd3/dump-export-10.5m-record.json",
+      "sha256": "00c710b7ed5f4f649a1bbf1c68b6a0d986938d7d8ce715cdf29cd017b1e92cea",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "dump-export",
+        "scale": "10.5m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T15:32:00Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
     }
   ]
 }

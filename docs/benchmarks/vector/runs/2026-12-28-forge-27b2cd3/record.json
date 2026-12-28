@@ -1,0 +1,129 @@
+{
+  "suite": "vector",
+  "scale": "100k-384d",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:10:17Z"
+  },
+  "load": {
+    "seconds": 1.42,
+    "peakRssMb": 1292.4
+  },
+  "build": {
+    "seconds": 6.38,
+    "peakRssMb": 655.0
+  },
+  "recall": {
+    "queries": 1000,
+    "k": 10,
+    "exact": {
+      "meanMs": 6.234,
+      "p50Ms": 6.184,
+      "p99Ms": 8.174
+    },
+    "hnsw": [
+      {
+        "ef": 16,
+        "recall": 0.9947,
+        "meanMs": 0.666,
+        "p50Ms": 0.67,
+        "p99Ms": 0.809
+      },
+      {
+        "ef": 32,
+        "recall": 0.9996,
+        "meanMs": 0.406,
+        "p50Ms": 0.306,
+        "p99Ms": 0.99
+      },
+      {
+        "ef": 64,
+        "recall": 0.9996,
+        "meanMs": 0.406,
+        "p50Ms": 0.361,
+        "p99Ms": 0.923
+      },
+      {
+        "ef": 128,
+        "recall": 0.9996,
+        "meanMs": 0.533,
+        "p50Ms": 0.541,
+        "p99Ms": 0.624
+      },
+      {
+        "ef": 256,
+        "recall": 0.9996,
+        "meanMs": 0.84,
+        "p50Ms": 0.839,
+        "p99Ms": 1.072
+      }
+    ],
+    "serverRssMb": 399.6
+  },
+  "status": {
+    "dimension": 384,
+    "exactThreshold": 10000,
+    "files": {
+      "bytes": 211282144,
+      "opened": true
+    },
+    "generation": "gen-0002",
+    "hnsw": {
+      "efConstruction": 128,
+      "efSearch": 128,
+      "layers": 4,
+      "m": 16,
+      "nodes": 100000
+    },
+    "lastBuild": {
+      "at": "2026-12-28T16:10:17.444Z",
+      "ms": 92.231797,
+      "rows": 100000
+    },
+    "memory": {
+      "hnswBytes": 54881528,
+      "residency": "mmap",
+      "segmentBytes": 156400000
+    },
+    "metric": "cosine",
+    "name": "emb",
+    "overlay": {
+      "deletes": 0,
+      "indexed": 0,
+      "inserts": 0,
+      "overBudget": false,
+      "pending": 0
+    },
+    "predicate": "urn:x-bench:emb",
+    "rows": 100000,
+    "skipped": {
+      "malformed": 0,
+      "wrongDimension": 0,
+      "zeroNorm": 0
+    },
+    "state": "ready"
+  },
+  "fingerprint": {
+    "execution": "/bench/sparql",
+    "exact": "70024716259169cf83e2366befe8550f4f477929d4721ab991babfeca54549a8",
+    "hnsw": {
+      "16": "6fbdc6a1f7503bac7b1a8404cdf9585e07a34f5a65ddc2721759ec12e9032d63",
+      "32": "7b1fa0651c787966127b5c52e09c46723587c3641bd40ba2954533c1ac925e4c",
+      "64": "7b1fa0651c787966127b5c52e09c46723587c3641bd40ba2954533c1ac925e4c",
+      "128": "7b1fa0651c787966127b5c52e09c46723587c3641bd40ba2954533c1ac925e4c",
+      "256": "7b1fa0651c787966127b5c52e09c46723587c3641bd40ba2954533c1ac925e4c"
+    }
+  }
+}

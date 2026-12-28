@@ -1,0 +1,113 @@
+{
+  "suite": "backup",
+  "scale": "10.5m",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:19:00Z"
+  },
+  "backup": {
+    "quads": 10527319,
+    "commits": 1000,
+    "runs": 3,
+    "cases": {
+      "full": {
+        "seconds": [
+          1.191,
+          1.143,
+          1.183
+        ],
+        "median": 1.183,
+        "min": 1.143,
+        "max": 1.191,
+        "logicalBytes": 266511747,
+        "addedBytes": 238850914,
+        "files": 57,
+        "blobs": 59,
+        "mbPerSecond": 225.28465511411665,
+        "repositoryBytes": 238867461
+      },
+      "incremental": {
+        "seconds": [
+          0.559,
+          0.547,
+          0.528
+        ],
+        "median": 0.547,
+        "min": 0.528,
+        "max": 0.559,
+        "logicalBytes": 266717571,
+        "addedBytes": 64361,
+        "newBlobs": 3,
+        "reusedBlobs": 59,
+        "repositoryBytesAdded": 80930
+      },
+      "restore": {
+        "seconds": [
+          1.499,
+          1.288,
+          1.203
+        ],
+        "median": 1.288,
+        "min": 1.203,
+        "max": 1.499
+      },
+      "verifyData": {
+        "seconds": [
+          0.31,
+          0.302,
+          0.271
+        ],
+        "median": 0.302,
+        "min": 0.271,
+        "max": 0.31,
+        "requests": {
+          "list": 0,
+          "head": 0,
+          "get": 65
+        },
+        "status": "ok"
+      }
+    },
+    "rounds": [
+      {
+        "run": 1,
+        "full": 1.191,
+        "incremental": 0.559,
+        "restore": 1.499,
+        "verify": 0.31,
+        "repoBytesAfterFull": 238867461,
+        "repoBytesAfterIncremental": 238948380
+      },
+      {
+        "run": 2,
+        "full": 1.143,
+        "incremental": 0.547,
+        "restore": 1.288,
+        "verify": 0.302,
+        "repoBytesAfterFull": 238867461,
+        "repoBytesAfterIncremental": 238948373
+      },
+      {
+        "run": 3,
+        "full": 1.183,
+        "incremental": 0.528,
+        "restore": 1.203,
+        "verify": 0.271,
+        "repoBytesAfterFull": 238867461,
+        "repoBytesAfterIncremental": 238948391
+      }
+    ]
+  }
+}

@@ -1,0 +1,771 @@
+{
+ "record": 3,
+ "suite": "sp2bench",
+ "scale": "10m",
+ "manifest": {
+  "suite": "sp2bench",
+  "started": "2026-12-28T15:44:15Z",
+  "ended": "2026-12-28T15:56:23Z",
+  "host": {
+   "name": "forge",
+   "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+   "cpus": 20,
+   "ram_mib": 15614,
+   "disk_model": "",
+   "kernel": "7.3.3",
+   "filesystem": "ext4",
+   "mount_options": "rw,relatime,discard,errors=remount-ro"
+  },
+  "sparkles": {
+   "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+   "version": "sparkles 0.1.0",
+   "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+   "scripts_commit": "unknown",
+   "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+  },
+  "engines": {},
+  "hyperfine": "hyperfine 2.0.0",
+  "memory_limit": null,
+  "client_cpu": "11",
+  "data": {
+   "sp2bench-10m": {
+    "license": "BSD",
+    "params": "SP2Bench v1.01 triples=10000000",
+    "sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+    "bytes": 1493565484
+   }
+  },
+  "license_check": {
+   "gpl_benchmark_allowed": false,
+   "notes": [
+    "SP2Bench v1.01 generator and queries: BSD license, fetched at build time"
+   ]
+  }
+ },
+ "settings": {
+  "warmup": 2,
+  "runs": 10,
+  "timer": "hyperfine+curl",
+  "resultCache": false,
+  "maxTimeSeconds": 600,
+  "serverTimeoutSeconds": 615,
+  "sparklesArgs": "--max-result-mb 4096",
+  "answerStreamTSVQueries": "q2 q4 q6",
+  "correctnessEngineIsolation": true,
+  "jenaHeap": "8G",
+  "jenaStack": "default",
+  "qleverMemory": "8G",
+  "resourceLimits": {
+   "requestTimeoutSeconds": 600.0,
+   "serverTimeoutSeconds": 615,
+   "jenaHeap": "8G",
+   "jenaStack": "default",
+   "qleverMemory": "8G",
+   "sparklesMaxResultMb": 4096
+  }
+ },
+ "results": [
+  {
+   "engine": "sparkles",
+   "query": "q1",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.593,
+    3.456,
+    3.374,
+    3.368,
+    3.244,
+    3.405,
+    3.417,
+    3.321,
+    3.238,
+    3.338
+   ],
+   "min_ms": 3.238,
+   "median_ms": 3.371,
+   "p95_ms": 3.593,
+   "p99_ms": 3.593,
+   "max_ms": 3.593,
+   "mean_ms": 3.375,
+   "stddev_ms": 0.104,
+   "answer": {
+    "rows": 1,
+    "hash": "07e0fcc293dd80d0",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "yr": "\"1940\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    },
+    "last_row": {
+     "yr": "\"1940\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q2",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    301.8,
+    355.537,
+    351.68,
+    333.75,
+    317.019,
+    342.687,
+    321.757,
+    345.457,
+    350.407,
+    377.158
+   ],
+   "min_ms": 301.8,
+   "median_ms": 344.072,
+   "p95_ms": 377.158,
+   "p99_ms": 377.158,
+   "max_ms": 377.158,
+   "mean_ms": 339.725,
+   "stddev_ms": 21.762,
+   "answer": null,
+   "status": "ok",
+   "failure_class": "unsupported-stream-tsv",
+   "status_reasons": [
+    "streamed TSV fingerprints do not support blank nodes or triple terms"
+   ]
+  },
+  {
+   "engine": "sparkles",
+   "query": "q3a",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    30.304,
+    28.899,
+    27.132,
+    30.116,
+    28.841,
+    28.723,
+    30.41,
+    27.307,
+    29.27,
+    27.405
+   ],
+   "min_ms": 27.132,
+   "median_ms": 28.87,
+   "p95_ms": 30.41,
+   "p99_ms": 30.41,
+   "max_ms": 30.41,
+   "mean_ms": 28.841,
+   "stddev_ms": 1.237,
+   "answer": {
+    "rows": 324935,
+    "hash": "83b2c1f3bcae8017",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "article": "<http://localhost/publications/articles/Journal1/1940/Article10>"
+    },
+    "last_row": {
+     "article": "<http://localhost/publications/articles/Journal99/2007/Article5867>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q3b",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.732,
+    6.201,
+    4.957,
+    4.787,
+    4.717,
+    4.64,
+    4.67,
+    4.536,
+    4.49,
+    4.622
+   ],
+   "min_ms": 4.49,
+   "median_ms": 4.693,
+   "p95_ms": 6.201,
+   "p99_ms": 6.201,
+   "max_ms": 6.201,
+   "mean_ms": 4.835,
+   "stddev_ms": 0.498,
+   "answer": {
+    "rows": 2288,
+    "hash": "921863ed30be5497",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "article": "<http://localhost/publications/articles/Journal1/1940/Article1>"
+    },
+    "last_row": {
+     "article": "<http://localhost/publications/articles/Journal99/2007/Article5856>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q3c",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.19,
+    3.924,
+    4.013,
+    3.955,
+    3.892,
+    3.881,
+    4.076,
+    3.886,
+    3.842,
+    3.711
+   ],
+   "min_ms": 3.711,
+   "median_ms": 3.908,
+   "p95_ms": 4.19,
+   "p99_ms": 4.19,
+   "max_ms": 4.19,
+   "mean_ms": 3.937,
+   "stddev_ms": 0.132,
+   "answer": {
+    "rows": 0,
+    "hash": "e3b0c44298fc1c14",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": null,
+    "last_row": null
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q4",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    13204.826,
+    12207.371,
+    12031.658,
+    11997.334,
+    12132.986,
+    12082.99,
+    11696.393,
+    12354.684,
+    12078.712,
+    12469.687
+   ],
+   "min_ms": 11696.393,
+   "median_ms": 12107.988,
+   "p95_ms": 13204.826,
+   "p99_ms": 13204.826,
+   "max_ms": 13204.826,
+   "mean_ms": 12225.664,
+   "stddev_ms": 402.178,
+   "answer": {
+    "rows": 41073618,
+    "hash": "row-sha256-v1:94c3adc4557a846c5f12f6c39d3ecb0958b3d45b1dc014640f615e40019a374c",
+    "agrees": true,
+    "algorithm": "row-sha256-v1",
+    "first_row": {
+     "name1": "\"Aaarti Arvelo\"",
+     "name2": "\"Aadila Sando\""
+    },
+    "last_row": {
+     "name1": "\"nthimos-Zarek Paguirigan\"",
+     "name2": "\"ris-Giovanna Pettijohn\""
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "ba7af5ada891455f72ba06917c031e25c9c1ffdf0f87c4f6e475623950ade60d"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q5a",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4195.412,
+    4319.677,
+    4194.385,
+    4122.712,
+    4240.639,
+    4129.805,
+    4066.436,
+    4076.613,
+    4212.418,
+    4172.109
+   ],
+   "min_ms": 4066.436,
+   "median_ms": 4183.247,
+   "p95_ms": 4319.677,
+   "p99_ms": 4319.677,
+   "max_ms": 4319.677,
+   "mean_ms": 4173.021,
+   "stddev_ms": 77.204,
+   "answer": {
+    "rows": 385208,
+    "hash": "1fd785a006f901a9",
+    "agrees": true,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "name": "\"Aaarti Arvelo\"",
+     "person": "_:b1b2b9"
+    },
+    "last_row": {
+     "name": "\"ris-Nisus Speyer\"",
+     "person": "_:b585e"
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "a78215b8611dcf9ccd19e7c8dcf1e5e77fbb64f39b98cbc7b7dbb33ac3097136"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q5b",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    118.483,
+    118.277,
+    116.821,
+    118.711,
+    116.155,
+    122.024,
+    118.204,
+    131.111,
+    126.425,
+    118.762
+   ],
+   "min_ms": 116.155,
+   "median_ms": 118.597,
+   "p95_ms": 131.111,
+   "p99_ms": 131.111,
+   "max_ms": 131.111,
+   "mean_ms": 120.497,
+   "stddev_ms": 4.749,
+   "answer": {
+    "rows": 385208,
+    "hash": "1fd785a006f901a9",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "name": "\"Aaarti Arvelo\"",
+     "person": "_:b1b2b9"
+    },
+    "last_row": {
+     "name": "\"ris-Nisus Speyer\"",
+     "person": "_:b585e"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q6",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    633.707,
+    650.746,
+    632.9,
+    696.394,
+    669.805,
+    651.127,
+    639.565,
+    638.641,
+    622.971,
+    630.162
+   ],
+   "min_ms": 622.971,
+   "median_ms": 639.103,
+   "p95_ms": 696.394,
+   "p99_ms": 696.394,
+   "max_ms": 696.394,
+   "mean_ms": 646.602,
+   "stddev_ms": 21.987,
+   "answer": {
+    "rows": 906313,
+    "hash": "row-sha256-v1:9fce8c07ef87937ec498e9cdca8047e2c9cfab085a95c4817de2081f4db52479",
+    "agrees": true,
+    "algorithm": "row-sha256-v1",
+    "first_row": {
+     "document": "<http://localhost/publications/books/1969/Book1>",
+     "name": "\"Cavin Lobello\"",
+     "yr": "1969"
+    },
+    "last_row": {
+     "document": "<http://localhost/publications/phds/2006/PhDThesis9>",
+     "name": "\"Palash-Briddy Wittke\"",
+     "yr": "2006"
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "e635ca91c381cfa5def7a93737e283a4ff9fc697385ac595e3b76338550ede65"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q7",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    132.225,
+    128.907,
+    154.535,
+    128.794,
+    131.772,
+    127.419,
+    146.182,
+    128.033,
+    132.916,
+    127.447
+   ],
+   "min_ms": 127.419,
+   "median_ms": 130.34,
+   "p95_ms": 154.535,
+   "p99_ms": 154.535,
+   "max_ms": 154.535,
+   "mean_ms": 133.823,
+   "stddev_ms": 9.153,
+   "answer": {
+    "rows": 2503,
+    "hash": "7e2a47949bac5a51",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "title": "\"abaser ancestrally frivoling\""
+    },
+    "last_row": {
+     "title": "\"zoos nickeling neatherds\""
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q8",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    5.833,
+    6.853,
+    6.208,
+    5.656,
+    5.882,
+    5.524,
+    5.603,
+    5.351,
+    5.703,
+    5.497
+   ],
+   "min_ms": 5.351,
+   "median_ms": 5.679,
+   "p95_ms": 6.853,
+   "p99_ms": 6.853,
+   "max_ms": 6.853,
+   "mean_ms": 5.811,
+   "stddev_ms": 0.437,
+   "answer": {
+    "rows": 656,
+    "hash": "1a095147849abf2b",
+    "agrees": true,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "name": "\"Aandranee Sakamaki\""
+    },
+    "last_row": {
+     "name": "\"Zhonka Kawaa\""
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "29e2736f82bfc0ee91bdd597700eea247f5cf352e87ecf0dc872da0cb22eaac7"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q9",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    64.602,
+    64.738,
+    64.797,
+    64.732,
+    64.755,
+    64.535,
+    64.819,
+    64.314,
+    64.535,
+    64.749
+   ],
+   "min_ms": 64.314,
+   "median_ms": 64.735,
+   "p95_ms": 64.819,
+   "p99_ms": 64.819,
+   "max_ms": 64.819,
+   "mean_ms": 64.658,
+   "stddev_ms": 0.159,
+   "answer": {
+    "rows": 4,
+    "hash": "5da8327407b52b7b",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "predicate": "<http://purl.org/dc/elements/1.1/creator>"
+    },
+    "last_row": {
+     "predicate": "<http://xmlns.com/foaf/0.1/name>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q10",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.928,
+    4.042,
+    3.973,
+    3.927,
+    3.688,
+    3.522,
+    3.777,
+    3.556,
+    3.425,
+    3.671
+   ],
+   "min_ms": 3.425,
+   "median_ms": 3.732,
+   "p95_ms": 4.928,
+   "p99_ms": 4.928,
+   "max_ms": 4.928,
+   "mean_ms": 3.851,
+   "stddev_ms": 0.429,
+   "answer": {
+    "rows": 656,
+    "hash": "6271c45707c16c8c",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "predicate": "<http://purl.org/dc/elements/1.1/creator>",
+     "subject": "<http://localhost/publications/articles/Journal1/1940/Article10>"
+    },
+    "last_row": {
+     "predicate": "<http://swrc.ontoware.org/ontology#editor>",
+     "subject": "<http://localhost/publications/procs/Proceeding2/1996>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q11",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.967,
+    4.167,
+    4.392,
+    4.41,
+    4.106,
+    3.93,
+    3.946,
+    4.049,
+    3.987,
+    3.772
+   ],
+   "min_ms": 3.772,
+   "median_ms": 4.018,
+   "p95_ms": 4.41,
+   "p99_ms": 4.41,
+   "max_ms": 4.41,
+   "mean_ms": 4.073,
+   "stddev_ms": 0.203,
+   "answer": {
+    "rows": 10,
+    "hash": "fba9c0ebb1734be4/f0c0253753657af0",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "ee": "\"http://www.abaci.tld/kilos/conversed.html\""
+    },
+    "last_row": {
+     "ee": "\"http://www.abacuses.tld/sparseness/thanker.html\""
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q12a",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.789,
+    4.614,
+    4.168,
+    4.252,
+    4.197,
+    3.97,
+    4.022,
+    4.209,
+    3.923,
+    3.905
+   ],
+   "min_ms": 3.905,
+   "median_ms": 4.183,
+   "p95_ms": 4.789,
+   "p99_ms": 4.789,
+   "max_ms": 4.789,
+   "mean_ms": 4.205,
+   "stddev_ms": 0.292,
+   "answer": {
+    "rows": 1,
+    "hash": "7522d315bb64415d",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "boolean": true
+    },
+    "last_row": {
+     "boolean": true
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q12b",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.395,
+    4.364,
+    4.473,
+    4.342,
+    4.161,
+    4.22,
+    4.235,
+    4.312,
+    4.183,
+    4.147
+   ],
+   "min_ms": 4.147,
+   "median_ms": 4.274,
+   "p95_ms": 4.473,
+   "p99_ms": 4.473,
+   "max_ms": 4.473,
+   "mean_ms": 4.283,
+   "stddev_ms": 0.11,
+   "answer": {
+    "rows": 1,
+    "hash": "7522d315bb64415d",
+    "agrees": true,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "boolean": true
+    },
+    "last_row": {
+     "boolean": true
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "8af476514e16d98c20da3f83a5c6d2e6704e80bc33ea304bc3af505e035aefbf"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q12c",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.868,
+    3.581,
+    3.417,
+    3.438,
+    3.436,
+    3.532,
+    3.492,
+    3.465,
+    3.521,
+    3.583
+   ],
+   "min_ms": 3.417,
+   "median_ms": 3.507,
+   "p95_ms": 3.868,
+   "p99_ms": 3.868,
+   "max_ms": 3.868,
+   "mean_ms": 3.533,
+   "stddev_ms": 0.131,
+   "answer": {
+    "rows": 1,
+    "hash": "59fc50d410790cde",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "boolean": false
+    },
+    "last_row": {
+     "boolean": false
+    }
+   },
+   "status": "ok"
+  }
+ ],
+ "load": {
+  "sparkles": {
+   "seconds": 3.36757,
+   "max_rss_kib": 2476752,
+   "index_bytes": 293019648,
+   "index_apparent_bytes": 292824966
+  }
+ }
+}

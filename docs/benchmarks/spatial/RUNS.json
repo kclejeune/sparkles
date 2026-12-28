@@ -1,4 +1,67 @@
 {
   "catalog_version": 1,
-  "sources": []
+  "sources": [
+    {
+      "run_id": "sha256-3013315994f70e2375d70bdac0783967af4718942c51aeeee8b568a5adf155ac",
+      "path": "runs/2026-12-28-forge-27b2cd3/geo-100k-record.json",
+      "sha256": "3013315994f70e2375d70bdac0783967af4718942c51aeeee8b568a5adf155ac",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "geo",
+        "scale": "100k",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:10:35Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-fa0284d3c3a8af83a3555ce0bda894fe452e80c5ac6b85942b1fdf1f16d619d0",
+      "path": "runs/2026-12-28-forge-27b2cd3/geo-compliance-record.json",
+      "sha256": "fa0284d3c3a8af83a3555ce0bda894fe452e80c5ac6b85942b1fdf1f16d619d0",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "geosparql-compliance",
+        "scale": "206-queries-29-requirements",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:12:00Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    }
+  ]
 }

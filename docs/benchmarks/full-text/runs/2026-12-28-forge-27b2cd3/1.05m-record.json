@@ -1,0 +1,191 @@
+{
+  "suite": "full-text",
+  "scale": "1.05m",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:33:15Z"
+  },
+  "build": {
+    "seconds": 0.4265,
+    "peak_rss_bytes": 261967872,
+    "index_bytes": 12316078
+  },
+  "warm": {
+    "text-common-count": {
+      "mean_ms": 5.433,
+      "stddev_ms": 0.533,
+      "median_ms": 5.466,
+      "samples_ms": [
+        5.466,
+        5.949,
+        4.885
+      ]
+    },
+    "text-common-top10": {
+      "mean_ms": 4.465,
+      "stddev_ms": 0.144,
+      "median_ms": 4.49,
+      "samples_ms": [
+        4.594,
+        4.49,
+        4.31
+      ]
+    },
+    "text-conjunction": {
+      "mean_ms": 4.445,
+      "stddev_ms": 0.101,
+      "median_ms": 4.464,
+      "samples_ms": [
+        4.535,
+        4.464,
+        4.336
+      ]
+    },
+    "text-highlight": {
+      "mean_ms": 16.724,
+      "stddev_ms": 1.753,
+      "median_ms": 16.676,
+      "samples_ms": [
+        14.994,
+        18.5,
+        16.676
+      ]
+    },
+    "text-rare-top10": {
+      "mean_ms": 4.237,
+      "stddev_ms": 0.04,
+      "median_ms": 4.235,
+      "samples_ms": [
+        4.235,
+        4.277,
+        4.198
+      ]
+    },
+    "text-stemmed": {
+      "mean_ms": 4.206,
+      "stddev_ms": 0.235,
+      "median_ms": 4.325,
+      "samples_ms": [
+        4.357,
+        4.325,
+        3.934
+      ]
+    },
+    "text-text-join": {
+      "mean_ms": 6.294,
+      "stddev_ms": 0.074,
+      "median_ms": 6.261,
+      "samples_ms": [
+        6.378,
+        6.261,
+        6.242
+      ]
+    }
+  },
+  "answers": {
+    "rare-top10": {
+      "sparkles": {
+        "rows": 2,
+        "exact": "cd1c08f87000f76e",
+        "value": "cd1c08f87000f76e",
+        "first_row": {
+          "lit": "\"Organization 1999\"",
+          "s": "<http://example.org/org/1999>"
+        },
+        "last_row": {
+          "lit": "\"Yoshua Knuth 1999\"",
+          "s": "<http://example.org/person/1999>"
+        },
+        "query_sha256": "1f5e479234bf6db422522a2259a92718d77322f468728088f0f4df27c679e85b"
+      }
+    },
+    "common-top10": {
+      "sparkles": {
+        "rows": 10,
+        "query_sha256": "3770b2a190a3c48577372573168dc34b6b800db9cdc0f9cb66a6b72a95aa3628"
+      }
+    },
+    "common-count": {
+      "sparkles": {
+        "rows": 1,
+        "exact": "c53f64ddafb58944",
+        "value": "c15ab9b9da23d5cf",
+        "first_row": {
+          "c": "\"4937\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+        },
+        "last_row": {
+          "c": "\"4937\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+        },
+        "query_sha256": "e908cd40d62018a8a9432b4c69edd20f8850976c5dd423017ccae98d6f93c446"
+      }
+    },
+    "text-join": {
+      "sparkles": {
+        "rows": 363,
+        "exact": "dc95b4802841f6db",
+        "value": "dc95b4802841f6db",
+        "first_row": {
+          "lit": "\"Ada Allen 27484\"",
+          "o": "<http://example.org/org/318>",
+          "s": "<http://example.org/person/27484>"
+        },
+        "last_row": {
+          "lit": "\"Ada Wirth 93746\"",
+          "o": "<http://example.org/org/611>",
+          "s": "<http://example.org/person/93746>"
+        },
+        "query_sha256": "ff9b453b024e4d56eaf7a5b303c1abd5d6e052bbc6bfa29d7c28563e7682483d"
+      }
+    },
+    "conjunction": {
+      "sparkles": {
+        "rows": 278,
+        "exact": "40938fe9a337afeb",
+        "value": "40938fe9a337afeb",
+        "first_row": {
+          "lit": "\"Ada Lovelace 10022\"",
+          "s": "<http://example.org/person/10022>"
+        },
+        "last_row": {
+          "lit": "\"Ada Lovelace 99190\"",
+          "s": "<http://example.org/person/99190>"
+        },
+        "query_sha256": "9d14d1a1fb5634c5ea497366cfa8428074274c4692925536020658b976f72496"
+      }
+    },
+    "highlight": {
+      "sparkles": {
+        "rows": 4937,
+        "query_sha256": "e7630909d9492a9195a455e502c87edca0645ac6345d893a4201dded5b6671c8"
+      }
+    },
+    "stemmed": {
+      "sparkles": {
+        "rows": 51,
+        "exact": "b91feac8e7139c5a",
+        "value": "b91feac8e7139c5a",
+        "first_row": {
+          "lit": "\"On the theory of topic 42 (10012)\"@en",
+          "s": "<http://example.org/doc/10012>"
+        },
+        "last_row": {
+          "lit": "\"On the theory of topic 42 (9015)\"@en",
+          "s": "<http://example.org/doc/9015>"
+        },
+        "query_sha256": "c1d52d7996ab0f28113036be5e6e85ec8632d99b7734e5f869fae8fb57591b78"
+      }
+    }
+  }
+}

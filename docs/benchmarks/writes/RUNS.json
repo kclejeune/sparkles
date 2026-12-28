@@ -1127,6 +1127,188 @@
           "schema": "native-serial-wal-campaign-v1"
         }
       }
+    },
+    {
+      "run_id": "sha256-0ff025c92469f74307dffe560655973158512be0e74203bd5cb367ac677d6f2d",
+      "path": "../synthetic/runs/2026-12-28-forge-27b2cd3/1.05m-record.json",
+      "sha256": "0ff025c92469f74307dffe560655973158512be0e74203bd5cb367ac677d6f2d",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "synthetic",
+        "scale": "1.05m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:33:15Z",
+            "isolation": "quiet single-job under flock"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-699cb9f26916811790b7fd8d2f0a4e5df3951fc401f675506a1cf4df5f8f46c7",
+      "path": "../synthetic/runs/2026-12-28-forge-27b2cd3/10.5m-record.json",
+      "sha256": "699cb9f26916811790b7fd8d2f0a4e5df3951fc401f675506a1cf4df5f8f46c7",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "synthetic",
+        "scale": "10.5m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:33:15Z",
+            "isolation": "quiet single-job under flock"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-f168ba5e4427e2154e70acc9ad4b008c3d370aa40304b6c8a69bae0f0ab0eb51",
+      "path": "runs/2026-12-28-forge-27b2cd3/longwrite-10.5m-record.json",
+      "sha256": "f168ba5e4427e2154e70acc9ad4b008c3d370aa40304b6c8a69bae0f0ab0eb51",
+      "format": "bench-record-3",
+      "context": {
+        "suite": "longwrite",
+        "scale": "1000000",
+        "manifest": {
+          "suite": "longwrite",
+          "started": "2026-12-28T16:12:15Z",
+          "ended": "2026-12-28T16:18:38Z",
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "disk_model": "",
+            "kernel": "7.3.3",
+            "filesystem": "ext4",
+            "mount_options": "rw,relatime,discard,errors=remount-ro"
+          },
+          "sparkles": {
+            "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+            "version": "sparkles 0.1.0",
+            "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+            "scripts_commit": "unknown",
+            "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+          },
+          "engines": {},
+          "memory_limit": null,
+          "client_cpu": "15-19",
+          "data": {
+            "longwrite-1000000": {
+              "license": "see the source",
+              "params": "synthetic data",
+              "sha256": "10daf6486c20f8dd4579d819ea73bb5e7836e054cd6d2d1b73f99f35233635f8",
+              "bytes": 1121336097
+            }
+          },
+          "license_check": {
+            "gpl_benchmark_allowed": false,
+            "notes": []
+          }
+        },
+        "settings": {
+          "warmup": 2,
+          "runs": 10,
+          "timer": "longrun.py",
+          "resultCache": false
+        },
+        "durability_classes": [
+          "synced"
+        ]
+      }
+    },
+    {
+      "run_id": "sha256-0c788d4584bedff80c9327e00521dece1845fc7f671cb9bef46c4b00eba41dc6",
+      "path": "runs/2026-12-28-forge-27b2cd3/backup-10.5m-record.json",
+      "sha256": "0c788d4584bedff80c9327e00521dece1845fc7f671cb9bef46c4b00eba41dc6",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "backup",
+        "scale": "10.5m",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:19:00Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-9a8b755c8fa218d419c151d7d5c92ca8d11ce038babefd37952b7a6553518b61",
+      "path": "runs/2026-12-28-forge-27b2cd3/recovery-f8-record.json",
+      "sha256": "9a8b755c8fa218d419c151d7d5c92ca8d11ce038babefd37952b7a6553518b61",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "recovery-f8",
+        "scale": "functional-catalog-replay",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "provenance": {
+            "sparkles": {
+              "version": "sparkles 0.1.0",
+              "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+              "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+            },
+            "recorded_utc": "2026-12-28T16:19:49Z"
+          },
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3",
+            "arch": "x86_64"
+          }
+        }
+      }
     }
   ]
 }

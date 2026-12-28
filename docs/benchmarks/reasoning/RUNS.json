@@ -476,6 +476,186 @@
         "legacy_metadata": {}
       },
       "metadata_note": "This diagnostic records cache operations from a standalone harness."
+    },
+    {
+      "run_id": "sha256-b30e47945ffb5b42c2c424454174ad7f091890ce927ba28850403aa0bb74997e",
+      "path": "runs/2026-12-28-forge-27b2cd3/lubm-100-record.json",
+      "sha256": "b30e47945ffb5b42c2c424454174ad7f091890ce927ba28850403aa0bb74997e",
+      "format": "bench-record-3",
+      "context": {
+        "suite": "lubm-owl-rl",
+        "scale": "100",
+        "manifest": {
+          "suite": "lubm-owl-rl",
+          "started": "2026-12-28T15:58:06Z",
+          "ended": "2026-12-28T15:58:45Z",
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "disk_model": "",
+            "kernel": "7.3.3",
+            "filesystem": "ext4",
+            "mount_options": "rw,relatime,discard,errors=remount-ro"
+          },
+          "sparkles": {
+            "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+            "version": "sparkles 0.1.0",
+            "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+            "scripts_commit": "unknown",
+            "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+          },
+          "engines": {},
+          "hyperfine": "hyperfine 2.0.0",
+          "memory_limit": null,
+          "client_cpu": "11",
+          "data": {
+            "lubm-100": {
+              "license": "none stated (UBA 1.7)",
+              "params": "LUBM(100) universities=100 seed=0 index=0, materialized with owl-rl",
+              "sha256": "1a9a1ee24af525c10b2944bf162bb3500deffa6f10da1de15ed5b25768cf9b33",
+              "bytes": 4030947014
+            }
+          },
+          "license_check": {
+            "gpl_benchmark_allowed": false,
+            "notes": [
+              "UBA 1.7 and univ-bench.owl: no license stated, downloaded at run time and not committed"
+            ]
+          }
+        },
+        "settings": {
+          "warmup": 2,
+          "runs": 10,
+          "timer": "hyperfine+curl",
+          "resultCache": false,
+          "maxTimeSeconds": 600,
+          "serverTimeoutSeconds": 615,
+          "sparklesArgs": "",
+          "answerStreamTSVQueries": "",
+          "correctnessEngineIsolation": true,
+          "jenaHeap": "8G",
+          "jenaStack": "default",
+          "qleverMemory": "8G",
+          "resourceLimits": {
+            "requestTimeoutSeconds": 600.0,
+            "serverTimeoutSeconds": 615,
+            "jenaHeap": "8G",
+            "jenaStack": "default",
+            "qleverMemory": "8G"
+          }
+        },
+        "durability_classes": []
+      }
+    },
+    {
+      "run_id": "sha256-419cce2eee870982482fa61ac78e617100f41ab10bc25b5d2f810d4ed39962f8",
+      "path": "runs/2026-12-28-forge-27b2cd3/lubm-10.rl-reference.json",
+      "sha256": "419cce2eee870982482fa61ac78e617100f41ab10bc25b5d2f810d4ed39962f8",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "lubm",
+        "scale": 10,
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-f5626826d780a869095c1e7122e7c44f90aa49206ca34a2511e49a1234caad72",
+      "path": "runs/2026-12-28-forge-27b2cd3/owl2bench-1.rl-reference.json",
+      "sha256": "f5626826d780a869095c1e7122e7c44f90aa49206ca34a2511e49a1234caad72",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "owl2bench",
+        "scale": 1,
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "cpus": 20,
+            "ram_mib": 15614,
+            "kernel": "7.3.3"
+          }
+        }
+      }
+    },
+    {
+      "run_id": "sha256-d8a797aa70a7d76d890d193ff6ecb70ae776977ab0ae875961e58afc534bd23b",
+      "path": "runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json",
+      "sha256": "d8a797aa70a7d76d890d193ff6ecb70ae776977ab0ae875961e58afc534bd23b",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "lubm",
+        "scale": null,
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "forge"
+        }
+      }
+    },
+    {
+      "run_id": "sha256-5c037519107f4225a214d2045fc83174139924fae1bdc819e6ec0cc3c8759cb9",
+      "path": "runs/2026-12-28-forge-27b2cd3/npd.ql-record.json",
+      "sha256": "5c037519107f4225a214d2045fc83174139924fae1bdc819e6ec0cc3c8759cb9",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "npd",
+        "scale": null,
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "forge"
+        }
+      }
+    },
+    {
+      "run_id": "sha256-f387ab03eb7721cb64bc983c47a57c97533f616b5fa9aafb8cb78f81c6af832b",
+      "path": "runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json",
+      "sha256": "f387ab03eb7721cb64bc983c47a57c97533f616b5fa9aafb8cb78f81c6af832b",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "owl2bench-1",
+        "scale": null,
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "forge"
+        }
+      }
+    },
+    {
+      "run_id": "sha256-5ab89605633c311507fce8173fd54a2969eb5a43d7b11257e2e9f03a70db9724",
+      "path": "runs/2026-12-28-forge-27b2cd3/smoke.ql-record.json",
+      "sha256": "5ab89605633c311507fce8173fd54a2969eb5a43d7b11257e2e9f03a70db9724",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "smoke",
+        "scale": null,
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "forge"
+        }
+      }
     }
   ]
 }

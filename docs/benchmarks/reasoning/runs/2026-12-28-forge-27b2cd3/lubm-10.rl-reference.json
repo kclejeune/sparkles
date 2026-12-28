@@ -1,0 +1,262 @@
+{
+ "suite": "lubm",
+ "scale": 10,
+ "profile": "owl-rl",
+ "recorded": "2026-12-28T16:05:09Z",
+ "host": {
+  "name": "forge",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+  "cpus": 20,
+  "ram_mib": 15614,
+  "kernel": "7.3.3"
+ },
+ "sparkles": {
+  "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+  "version": "sparkles 0.1.0",
+  "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+  "commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+ },
+ "nemo": {
+  "binary": "/home/kclejeune/benchmarks/unified-2026-12-14/gcroots/nemo/bin/nmo",
+  "version": "nemo-cli 0.10.1"
+ },
+ "config": {
+  "runs": 3,
+  "threads": 20,
+  "incremental": true,
+  "delta_every": 100,
+  "mem_max": "12G",
+  "memory_scope": true,
+  "run_timeout": 1800,
+  "kill_after": 30,
+  "max_inferred": 0
+ },
+ "base_triples": 1272868,
+ "change_triples": 10528,
+ "derived_triples": 1038100,
+ "correctness": {
+  "aligned": {
+   "sparkles": 1038100,
+   "reference": 1038100,
+   "common": 1038100,
+   "subset": false,
+   "differences": {
+    "sparkles": {
+     "total": 0,
+     "by_explanation": {},
+     "by_predicate": {},
+     "examples": {}
+    },
+    "reference": {
+     "total": 0,
+     "by_explanation": {},
+     "by_predicate": {},
+     "examples": {}
+    }
+   },
+   "unexplained": 0
+  },
+  "verified": true,
+  "unverified": [],
+  "core": 0
+ },
+ "runs": [
+  {
+   "run": "nemo-full",
+   "round": 1,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 27.42,
+   "max_rss_kib": 448304,
+   "nemo_import_seconds": 8.217,
+   "nemo_reasoning_seconds": 18.688,
+   "nemo_export_seconds": 0.498,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 1,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 2.48,
+   "max_rss_kib": 346520,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 1,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 2.24,
+   "max_rss_kib": 537852,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "nemo-minus",
+   "round": 1,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 27.31,
+   "max_rss_kib": 441112,
+   "nemo_import_seconds": 7.996,
+   "nemo_reasoning_seconds": 18.8,
+   "nemo_export_seconds": 0.497,
+   "derived_triples": 1035900
+  },
+  {
+   "run": "sparkles-insert",
+   "round": 1,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 0.34,
+   "max_rss_kib": 419104,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-delete",
+   "round": 1,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 0.6,
+   "max_rss_kib": 530172,
+   "derived_triples": 1035900,
+   "agrees": true
+  },
+  {
+   "run": "nemo-full",
+   "round": 2,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 27.5,
+   "max_rss_kib": 448880,
+   "nemo_import_seconds": 8.311,
+   "nemo_reasoning_seconds": 18.673,
+   "nemo_export_seconds": 0.497,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 2,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 2.5,
+   "max_rss_kib": 343848,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 2,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 1.84,
+   "max_rss_kib": 542320,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "nemo-minus",
+   "round": 2,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 27.56,
+   "max_rss_kib": 437908,
+   "nemo_import_seconds": 8.269,
+   "nemo_reasoning_seconds": 18.714,
+   "nemo_export_seconds": 0.555,
+   "derived_triples": 1035900,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-insert",
+   "round": 2,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 0.33,
+   "max_rss_kib": 411560,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-delete",
+   "round": 2,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 0.47,
+   "max_rss_kib": 544824,
+   "derived_triples": 1035900,
+   "agrees": true
+  },
+  {
+   "run": "nemo-full",
+   "round": 3,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 27.39,
+   "max_rss_kib": 451004,
+   "nemo_import_seconds": 8.191,
+   "nemo_reasoning_seconds": 18.686,
+   "nemo_export_seconds": 0.496,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 3,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 2.51,
+   "max_rss_kib": 341776,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 3,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 1.81,
+   "max_rss_kib": 536692,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "nemo-minus",
+   "round": 3,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 27.39,
+   "max_rss_kib": 442004,
+   "nemo_import_seconds": 8.089,
+   "nemo_reasoning_seconds": 18.778,
+   "nemo_export_seconds": 0.502,
+   "derived_triples": 1035900,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-insert",
+   "round": 3,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 0.34,
+   "max_rss_kib": 416512,
+   "derived_triples": 1038100,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-delete",
+   "round": 3,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 0.45,
+   "max_rss_kib": 530740,
+   "derived_triples": 1035900,
+   "agrees": true
+  }
+ ]
+}

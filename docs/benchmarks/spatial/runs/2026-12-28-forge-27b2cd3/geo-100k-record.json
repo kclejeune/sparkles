@@ -1,0 +1,239 @@
+{
+  "suite": "geo",
+  "scale": "100k",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+      "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298"
+    },
+    "recorded_utc": "2026-12-28T16:10:35Z"
+  },
+  "load": {
+    "command": "load",
+    "mean": 0.62283035842,
+    "stddev": null,
+    "median": 0.62283035842,
+    "user": 2.06462902,
+    "system": 1.11770916,
+    "min": 0.62283035842,
+    "max": 0.62283035842,
+    "times": [
+      0.62283035842
+    ],
+    "memory_usage_byte": [
+      590475264
+    ],
+    "exit_codes": [
+      0
+    ],
+    "hyperfine_version": "2.0.0"
+  },
+  "build": {
+    "command": "build",
+    "mean": 1.21030696928,
+    "stddev": null,
+    "median": 1.21030696928,
+    "user": 6.618905499999999,
+    "system": 0.36719244,
+    "min": 1.21030696928,
+    "max": 1.21030696928,
+    "times": [
+      1.21030696928
+    ],
+    "memory_usage_byte": [
+      447610880
+    ],
+    "exit_codes": [
+      0
+    ],
+    "hyperfine_version": "2.0.0"
+  },
+  "status": {
+    "enabled": true,
+    "state": "ready",
+    "generation": "gen-0002",
+    "commit": 1,
+    "rows": {
+      "base": 190820,
+      "overlay": 0,
+      "tail": 0,
+      "wgs84": 10180
+    },
+    "literals": 180640,
+    "skipped": {
+      "malformed": 0,
+      "unknownCrs": 0,
+      "tooLarge": 0,
+      "empty": 0
+    },
+    "crs": {
+      "http://www.opengis.net/def/crs/EPSG/0/4326": 1000,
+      "http://www.opengis.net/def/crs/OGC/1.3/CRS84": 179640
+    },
+    "memory": {
+      "treeBytes": 80,
+      "geometryBytes": 917576,
+      "overlayBytes": 0,
+      "budgetBytes": 4294967296,
+      "mappedBytes": 90533552
+    },
+    "config": {
+      "predicates": [
+        "http://www.opengis.net/ont/geosparql#asWKT",
+        "http://www.opengis.net/ont/geosparql#asGeoJSON",
+        "http://www.opengis.net/ont/geosparql#asGML",
+        "http://www.opengis.net/ont/geosparql#asKML",
+        "http://www.opengis.net/ont/geosparql#hasSerialization"
+      ],
+      "featureLinks": [
+        "http://www.opengis.net/ont/geosparql#hasDefaultGeometry",
+        "http://www.opengis.net/ont/geosparql#hasGeometry"
+      ],
+      "graphs": {
+        "include": "all",
+        "exclude": []
+      },
+      "wgs84": true,
+      "queryRewrite": false,
+      "distance": "geodesic",
+      "maxGeometryBytes": 16777216,
+      "maxVertices": 1000000,
+      "formatVersion": 1
+    },
+    "formatVersion": 1,
+    "lastBuild": {
+      "at": "2026-12-28T16:10:35.519Z",
+      "ms": 20.937882000000002,
+      "rows": 190820
+    },
+    "files": {
+      "bytes": 90533552,
+      "opened": true
+    }
+  },
+  "queries": {
+    "geo-q1-within": {
+      "sparkles": {
+        "mean_ms": 37.56,
+        "stddev_ms": 3.121,
+        "median_ms": 38.243
+      },
+      "sparkles-scan": {
+        "mean_ms": 1471.414,
+        "stddev_ms": 91.078,
+        "median_ms": 1439.597
+      }
+    },
+    "geo-q2-distance": {
+      "sparkles": {
+        "mean_ms": 14.877,
+        "stddev_ms": 1.97,
+        "median_ms": 14.911
+      },
+      "sparkles-scan": {
+        "mean_ms": 1329.144,
+        "stddev_ms": 120.068,
+        "median_ms": 1365.093
+      }
+    },
+    "geo-q3-nearby": {
+      "sparkles": {
+        "mean_ms": 14.865,
+        "stddev_ms": 1.166,
+        "median_ms": 15.511
+      },
+      "sparkles-scan": {
+        "mean_ms": 572.78,
+        "stddev_ms": 3.165,
+        "median_ms": 571.103
+      }
+    },
+    "geo-q4-withinbox": {
+      "sparkles": {
+        "mean_ms": 82.83,
+        "stddev_ms": 6.243,
+        "median_ms": 79.506
+      },
+      "sparkles-scan": {
+        "mean_ms": 582.566,
+        "stddev_ms": 1.691,
+        "median_ms": 582.775
+      }
+    },
+    "geo-q5-points-per-state": {
+      "sparkles": {
+        "mean_ms": 122.833,
+        "stddev_ms": 0.604,
+        "median_ms": 122.67
+      },
+      "sparkles-scan": {
+        "mean_ms": 238.604,
+        "stddev_ms": 1.947,
+        "median_ms": 237.495
+      }
+    },
+    "geo-q6-touching-counties": {
+      "sparkles": {
+        "mean_ms": 2529.659,
+        "stddev_ms": 19.817,
+        "median_ms": 2521.763
+      },
+      "sparkles-scan": {
+        "mean_ms": 2745.212,
+        "stddev_ms": 35.352,
+        "median_ms": 2725.256
+      }
+    },
+    "geo-q7-knn": {
+      "sparkles": {
+        "mean_ms": 7.916,
+        "stddev_ms": 1.48,
+        "median_ms": 7.258
+      },
+      "sparkles-scan": {
+        "mean_ms": 982.495,
+        "stddev_ms": 53.152,
+        "median_ms": 967.938
+      },
+      "sparkles-plain": {
+        "mean_ms": 248.588,
+        "stddev_ms": 22.735,
+        "median_ms": 236.833
+      }
+    },
+    "geo-q8-area": {
+      "sparkles": {
+        "mean_ms": 41.482,
+        "stddev_ms": 0.777,
+        "median_ms": 41.102
+      },
+      "sparkles-scan": {
+        "mean_ms": 657.426,
+        "stddev_ms": 69.512,
+        "median_ms": 657.666
+      }
+    },
+    "geo-q9-star": {
+      "sparkles": {
+        "mean_ms": 36.308,
+        "stddev_ms": 0.263,
+        "median_ms": 36.378
+      },
+      "sparkles-scan": {
+        "mean_ms": 1270.881,
+        "stddev_ms": 97.013,
+        "median_ms": 1258.785
+      }
+    }
+  },
+  "summary_markdown": "| query | rows | with the index (ms) | without (ms) | speedup | rewrites off (ms) | same answer |\n|---|---:|---:|---:|---:|---:|:-:|\n| geo-q1-within | 2861 | 37.6 \u00b1 3.1 | 1471.4 \u00b1 91.1 | 39.2\u00d7 | \u2014 | yes |\n| geo-q2-distance | 85 | 14.9 \u00b1 2.0 | 1329.1 \u00b1 120.1 | 89.3\u00d7 | \u2014 | yes |\n| geo-q3-nearby | 10 | 14.9 \u00b1 1.2 | 572.8 \u00b1 3.2 | 38.5\u00d7 | \u2014 | yes |\n| geo-q4-withinbox | 1 | 82.8 \u00b1 6.2 | 582.6 \u00b1 1.7 | 7.0\u00d7 | \u2014 | yes |\n| geo-q5-points-per-state | 562 | 122.8 \u00b1 0.6 | 238.6 \u00b1 1.9 | 1.9\u00d7 | \u2014 | yes |\n| geo-q6-touching-counties | 1 | 2529.7 \u00b1 19.8 | 2745.2 \u00b1 35.4 | 1.1\u00d7 | \u2014 | yes |\n| geo-q7-knn | 10 | 7.9 \u00b1 1.5 | 982.5 \u00b1 53.2 | 124.1\u00d7 | 248.6 \u00b1 22.7 | yes |\n| geo-q8-area | 1 | 41.5 \u00b1 0.8 | 657.4 \u00b1 69.5 | 15.8\u00d7 | \u2014 | yes |\n| geo-q9-star | 1374 | 36.3 \u00b1 0.3 | 1270.9 \u00b1 97.0 | 35.0\u00d7 | \u2014 | yes |\n\nload: 0.62 s\n\nindex build: 1.21 s\n\nindex: 190820 rows, 180640 literals, 0.9 MiB (tree 0.0, geometries 0.9)\n"
+}
