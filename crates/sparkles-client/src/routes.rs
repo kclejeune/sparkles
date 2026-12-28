@@ -29,14 +29,14 @@ impl Op {
         if matches!(self.method, Method::GET | Method::HEAD) {
             return &[];
         }
-        match self.path {
-            // the server charges it as a query
-            "/$/reason/{ds}/explain" => &[],
-            path if path.starts_with("/$/") => &["admin"],
-            "/{ds}/update" | "/{ds}/data" | "/{ds}/patch" | "/{ds}/upload" => &["update"],
-            // by the kind of the stored definition
-            "/{ds}/queries/{name}" => &["query", "update"],
-            _ => &[],
+        match self.id {
+            "update" | "gspPut" | "gspPost" | "gspDelete" | "nativePatchPost" | "nativeUpload" => {
+                &["update"]
+            }
+            "runStoredQueryPost" => &["query", "update"],
+            "sparqlQueryPost" | "explainPost" | "nativeShacl" | "shex" | "explainInference"
+            | "linkEntities" | "recallFacts" => &[],
+            _ => &["admin"],
         }
     }
 }
@@ -96,7 +96,7 @@ op!(
     EXPLAIN,
     "explainPost",
     POST,
-    "/{ds}/explain",
+    "/api/v1/datasets/{ds}/sparql/plan",
     &[
         "at",
         "reasoning",
@@ -207,21 +207,21 @@ op!(
     GSP_WRITE_HEADERS,
     &[]
 );
-op!(OPENAPI, "openapiJson", GET, "/$/openapi.json");
+op!(OPENAPI, "openapiJson", GET, "/api/v1/openapi.json");
 op!(
     PATCH,
-    "patchPost",
+    "nativePatchPost",
     POST,
-    "/{ds}/patch",
+    "/api/v1/datasets/{ds}/patch",
     &["timeout", "receipt", "dryRun"],
     WRITE_HEADERS,
     &["application/rdf-patch", "application/rdf-patch+thrift"]
 );
 op!(
     UPLOAD,
-    "upload",
+    "nativeUpload",
     POST,
-    "/{ds}/upload",
+    "/api/v1/datasets/{ds}/upload",
     &[
         "graph", "base", "key", "timeout", "dryRun", "receipt", "validate"
     ],
@@ -255,7 +255,7 @@ op!(
     RUN_STORED,
     "runStoredQueryPost",
     POST,
-    "/{ds}/queries/{name}",
+    "/api/v1/datasets/{ds}/stored-queries/{name}/run",
     &[
         "timeout",
         "reasoning",
@@ -271,19 +271,24 @@ op!(
     &[],
     &["application/json"]
 );
-op!(LIST_STORED, "listStoredQueries", GET, "/$/queries/{ds}");
+op!(
+    LIST_STORED,
+    "listStoredQueries",
+    GET,
+    "/api/v1/datasets/{ds}/stored-queries"
+);
 op!(
     GET_STORED,
     "getStoredQuery",
     GET,
-    "/$/queries/{ds}/{name}",
+    "/api/v1/datasets/{ds}/stored-queries/{name}",
     &["version"]
 );
 op!(
     PUT_STORED,
     "putStoredQuery",
     PUT,
-    "/$/queries/{ds}/{name}",
+    "/api/v1/datasets/{ds}/stored-queries/{name}",
     &[],
     &["If-Match", "If-None-Match", "Sparkles-Commit-Message"],
     &["application/json"]
@@ -292,7 +297,7 @@ op!(
     DELETE_STORED,
     "deleteStoredQuery",
     DELETE,
-    "/$/queries/{ds}/{name}",
+    "/api/v1/datasets/{ds}/stored-queries/{name}",
     &[],
     &["If-Match"],
     &[]
@@ -303,74 +308,124 @@ op!(
     LIST_COMMITS,
     "listCommits",
     GET,
-    "/$/commits/{ds}",
+    "/api/v1/datasets/{ds}/commits",
     &["limit", "before", "after"]
 );
-op!(GET_COMMIT, "getCommit", GET, "/$/commits/{ds}/{reference}");
+op!(
+    GET_COMMIT,
+    "getCommit",
+    GET,
+    "/api/v1/datasets/{ds}/commits/{reference}"
+);
 op!(
     DATASET_STATS,
-    "getDatasetStats",
+    "nativeGetDatasetStats",
     GET,
-    "/$/stats/{ds}",
+    "/api/v1/datasets/{ds}/stats",
     &["at"]
 );
-op!(SERVER_STATS, "fusekiStats", GET, "/$/stats");
+op!(
+    SERVER_STATS,
+    "nativeFusekiStats",
+    GET,
+    "/api/v1/server/stats"
+);
 op!(
     SCHEMA,
     "getSchema",
     GET,
-    "/$/schema/{ds}",
+    "/api/v1/datasets/{ds}/schema",
     &["at", "reasoning", "limit", "timeout", "graph"]
 );
 
 // datasets
-op!(LIST_DATASETS, "listDatasets", GET, "/$/datasets");
-op!(GET_DATASET, "getDataset", GET, "/$/datasets/{ds}");
+op!(LIST_DATASETS, "nativeListDatasets", GET, "/api/v1/datasets");
+op!(
+    GET_DATASET,
+    "nativeGetDataset",
+    GET,
+    "/api/v1/datasets/{ds}"
+);
 op!(
     CREATE_DATASET,
-    "createDataset",
+    "nativeCreateDataset",
     POST,
-    "/$/datasets",
+    "/api/v1/datasets",
     &["dbName", "dbType"]
 );
-op!(DELETE_DATASET, "deleteDataset", DELETE, "/$/datasets/{ds}");
+op!(
+    DELETE_DATASET,
+    "nativeDeleteDataset",
+    DELETE,
+    "/api/v1/datasets/{ds}"
+);
 
 // backups and tasks
 op!(
     BACKUP_NQUADS,
-    "backupNquads",
+    "nativeBackupNquads",
     POST,
-    "/$/backup/{ds}",
+    "/api/v1/datasets/{ds}/dumps",
     &["compression", "level"]
 );
 op!(
     DATASET_BACKUPS,
     "listDatasetBackups",
     GET,
-    "/$/backups/{ds}",
+    "/api/v1/datasets/{ds}/backups",
     &["repository"]
 );
-op!(BACKUP_FILES, "listBackupFiles", GET, "/$/backups-list");
-op!(COMPACT, "compactDataset", POST, "/$/compact/{ds}");
+op!(
+    BACKUP_FILES,
+    "nativeListBackupFiles",
+    GET,
+    "/api/v1/server/dumps"
+);
+op!(
+    COMPACT,
+    "nativeCompactDataset",
+    POST,
+    "/api/v1/datasets/{ds}/compact"
+);
 op!(
     VECTOR_STATUS,
     "getVectorIndex",
     GET,
-    "/$/vector/{ds}/{name}"
+    "/api/v1/datasets/{ds}/indexes/vector/{name}"
 );
-op!(GEO_STATUS, "getGeoIndex", GET, "/$/geo/{ds}");
-op!(TEXT_STATUS, "getTextIndex", GET, "/$/text/{ds}");
-op!(LIST_TASKS, "listTasks", GET, "/$/tasks");
-op!(GET_TASK, "getTask", GET, "/$/tasks/{id}");
-op!(CANCEL_TASK, "cancelTask", DELETE, "/$/tasks/{id}");
+op!(
+    GEO_STATUS,
+    "getGeoIndex",
+    GET,
+    "/api/v1/datasets/{ds}/indexes/geo"
+);
+op!(
+    TEXT_STATUS,
+    "getTextIndex",
+    GET,
+    "/api/v1/datasets/{ds}/indexes/text"
+);
+op!(LIST_TASKS, "nativeListTasks", GET, "/api/v1/server/tasks");
+op!(GET_TASK, "nativeGetTask", GET, "/api/v1/server/tasks/{id}");
+op!(
+    CANCEL_TASK,
+    "cancelTask",
+    POST,
+    "/api/v1/server/tasks/{id}/cancel"
+);
 
 // typed retained history operations
-op!(LIST_SNAPSHOTS, "listSnapshots", GET, "/$/snapshots/{ds}");
+op!(
+    LIST_SNAPSHOTS,
+    "listSnapshots",
+    GET,
+    "/api/v1/datasets/{ds}/snapshots"
+);
 op!(
     CREATE_SNAPSHOT,
     "createSnapshot",
     POST,
-    "/$/snapshots/{ds}",
+    "/api/v1/datasets/{ds}/snapshots",
     &[],
     &[],
     &["application/json"]
@@ -379,15 +434,25 @@ op!(
     DELETE_SNAPSHOT,
     "deleteSnapshot",
     DELETE,
-    "/$/snapshots/{ds}/{name}"
+    "/api/v1/datasets/{ds}/snapshots/{name}"
 );
-op!(GET_SNAPSHOT, "getSnapshot", GET, "/$/snapshots/{ds}/{name}");
-op!(LIST_BRANCHES, "listBranches", GET, "/$/branches/{ds}");
+op!(
+    GET_SNAPSHOT,
+    "getSnapshot",
+    GET,
+    "/api/v1/datasets/{ds}/snapshots/{name}"
+);
+op!(
+    LIST_BRANCHES,
+    "listBranches",
+    GET,
+    "/api/v1/datasets/{ds}/branches"
+);
 op!(
     CREATE_BRANCH,
     "createBranch",
     POST,
-    "/$/branches/{ds}",
+    "/api/v1/datasets/{ds}/branches",
     &[],
     &[],
     &["application/json"]
@@ -396,15 +461,20 @@ op!(
     DELETE_BRANCH,
     "deleteBranch",
     DELETE,
-    "/$/branches/{ds}/{name}",
+    "/api/v1/datasets/{ds}/branches/{name}",
     &["force", "reparent", "releaseHolds"]
 );
-op!(GET_BRANCH, "getBranch", GET, "/$/branches/{ds}/{name}");
+op!(
+    GET_BRANCH,
+    "getBranch",
+    GET,
+    "/api/v1/datasets/{ds}/branches/{name}"
+);
 op!(
     DIFF,
     "diff",
     GET,
-    "/{ds}/diff",
+    "/api/v1/datasets/{ds}/diff",
     &[
         "from",
         "to",
@@ -423,14 +493,14 @@ op!(
     CHANGES,
     "changes",
     GET,
-    "/{ds}/changes",
+    "/api/v1/datasets/{ds}/change-feed",
     &["after", "limit", "wait"]
 );
 op!(
     CLONE_DATASET,
     "cloneDataset",
     POST,
-    "/$/datasets/{ds}/clone",
+    "/api/v1/datasets/{ds}/clone",
     &[],
     &[],
     JSON_BODY
@@ -439,7 +509,7 @@ op!(
     UPDATE_BRANCH,
     "updateBranch",
     PATCH,
-    "/$/branches/{ds}/{name}",
+    "/api/v1/datasets/{ds}/branches/{name}",
     &[],
     &[],
     JSON_BODY
@@ -448,71 +518,34 @@ op!(
     UPDATE_BRANCH_SETTINGS,
     "updateBranchSettings",
     PATCH,
-    "/$/branches/{ds}",
+    "/api/v1/datasets/{ds}/branches",
     &[],
     &[],
     JSON_BODY
-);
-op!(
-    PREVIEW_MERGE,
-    "previewMerge",
-    GET,
-    "/$/merge/{ds}",
-    &[
-        "source",
-        "target",
-        "conflicts",
-        "onConflict",
-        "squash",
-        "exempt",
-        "limit",
-        "entailments"
-    ]
 );
 op!(
     MERGE,
     "merge",
     POST,
-    "/$/merge/{ds}",
+    "/api/v1/datasets/{ds}/merge",
     &[],
     &["Prefer"],
     JSON_BODY
 );
 op!(
-    PREVIEW_CHERRY_PICK,
-    "previewCherryPick",
-    GET,
-    "/$/cherry-pick/{ds}",
-    &[
-        "source",
-        "commit",
-        "branch",
-        "conflicts",
-        "onConflict",
-        "limit"
-    ]
-);
-op!(
     CHERRY_PICK,
     "cherryPick",
     POST,
-    "/$/cherry-pick/{ds}",
+    "/api/v1/datasets/{ds}/cherry-pick",
     &["source", "commit", "branch"],
     &["Prefer"],
     JSON_BODY
 );
 op!(
-    PREVIEW_REVERT,
-    "previewRevert",
-    GET,
-    "/$/revert/{ds}",
-    &["branch", "commit", "conflicts", "onConflict", "limit"]
-);
-op!(
     REVERT,
     "revert",
     POST,
-    "/$/revert/{ds}",
+    "/api/v1/datasets/{ds}/revert",
     &["branch", "commit"],
     &["Prefer"],
     JSON_BODY
@@ -523,31 +556,41 @@ op!(
     TEXT_SEARCH,
     "textSearch",
     GET,
-    "/{ds}/text",
+    "/api/v1/datasets/{ds}/search/text",
     &["q", "predicate", "lang", "graph", "limit", "highlight"]
 );
 op!(
     PUT_TEXT,
     "setTextIndex",
     PUT,
-    "/$/text/{ds}",
+    "/api/v1/datasets/{ds}/indexes/text",
     &[],
     &[],
     JSON_BODY
 );
-op!(DELETE_TEXT, "deleteTextIndex", DELETE, "/$/text/{ds}");
+op!(
+    DELETE_TEXT,
+    "deleteTextIndex",
+    DELETE,
+    "/api/v1/datasets/{ds}/indexes/text"
+);
 op!(
     REBUILD_TEXT,
     "rebuildTextIndex",
     POST,
-    "/$/text/{ds}/rebuild"
+    "/api/v1/datasets/{ds}/indexes/text/rebuild"
 );
-op!(LIST_VECTORS, "getVectorIndexes", GET, "/$/vector/{ds}");
+op!(
+    LIST_VECTORS,
+    "getVectorIndexes",
+    GET,
+    "/api/v1/datasets/{ds}/indexes/vector"
+);
 op!(
     PUT_VECTOR,
     "putVectorIndex",
     PUT,
-    "/$/vector/{ds}/{name}",
+    "/api/v1/datasets/{ds}/indexes/vector/{name}",
     &[],
     &[],
     JSON_BODY
@@ -556,19 +599,19 @@ op!(
     DELETE_VECTOR,
     "deleteVectorIndex",
     DELETE,
-    "/$/vector/{ds}/{name}"
+    "/api/v1/datasets/{ds}/indexes/vector/{name}"
 );
 op!(
     REBUILD_VECTOR,
     "rebuildVectorIndex",
     POST,
-    "/$/vector/{ds}/{name}/rebuild"
+    "/api/v1/datasets/{ds}/indexes/vector/{name}/rebuild"
 );
 op!(
     LINK_ENTITIES,
     "linkEntities",
     POST,
-    "/{ds}/memory/link",
+    "/api/v1/datasets/{ds}/memory/link",
     &[],
     &[],
     JSON_BODY
@@ -577,87 +620,50 @@ op!(
     RECALL,
     "recallFacts",
     POST,
-    "/{ds}/recall",
+    "/api/v1/datasets/{ds}/memory/recall",
     &[],
     &[],
     JSON_BODY
 );
 
 // reasoning
-op!(GET_REASONING, "getReasoning", GET, "/$/reason/{ds}");
+op!(
+    GET_REASONING,
+    "getReasoning",
+    GET,
+    "/api/v1/datasets/{ds}/reasoning"
+);
 op!(
     REASON,
     "reason",
     POST,
-    "/$/reason/{ds}",
-    &[],
-    &[],
-    JSON_BODY
-);
-op!(CLEAR_REASONING, "clearReasoning", DELETE, "/$/reason/{ds}");
-op!(
-    SET_AUTO_REASONING,
-    "setAutoReasoning",
-    PUT,
-    "/$/reason/{ds}/auto",
+    "/api/v1/datasets/{ds}/reasoning",
     &[],
     &[],
     JSON_BODY
 );
 op!(
-    CLEAR_AUTO_REASONING,
-    "clearAutoReasoning",
+    CLEAR_REASONING,
+    "clearReasoning",
     DELETE,
-    "/$/reason/{ds}/auto"
-);
-op!(
-    GET_QUERY_REASONING,
-    "getQueryReasoning",
-    GET,
-    "/$/reason/{ds}/query"
-);
-op!(
-    SET_QUERY_REASONING,
-    "setQueryReasoning",
-    PUT,
-    "/$/reason/{ds}/query",
-    &[],
-    &[],
-    JSON_BODY
-);
-op!(
-    CLEAR_QUERY_REASONING,
-    "clearQueryReasoning",
-    DELETE,
-    "/$/reason/{ds}/query"
+    "/api/v1/datasets/{ds}/reasoning"
 );
 op!(
     EXPLAIN_INFERENCE,
     "explainInference",
     POST,
-    "/$/reason/{ds}/explain",
+    "/api/v1/datasets/{ds}/reasoning/explain",
     &[],
     &[],
     JSON_BODY
 );
-op!(GET_RDFS, "getRdfs", GET, "/$/rdfs/{ds}");
-op!(
-    SET_RDFS,
-    "setRdfs",
-    PUT,
-    "/$/rdfs/{ds}",
-    &[],
-    &[],
-    JSON_BODY
-);
-op!(DELETE_RDFS, "deleteRdfs", DELETE, "/$/rdfs/{ds}");
 
 // validation
 op!(
     SHACL,
-    "shacl",
+    "nativeShacl",
     POST,
-    "/{ds}/shacl",
+    "/api/v1/datasets/{ds}/validation/shacl",
     &[
         "graph",
         "target",
@@ -674,7 +680,7 @@ op!(
     SHEX,
     "shex",
     POST,
-    "/{ds}/shex",
+    "/api/v1/datasets/{ds}/validation/shex",
     &[
         "map",
         "schema",
@@ -687,47 +693,26 @@ op!(
     &[],
     JSON_BODY
 );
-op!(
-    GET_VALIDATION,
-    "getWriteValidation",
-    GET,
-    "/$/validation/{ds}"
-);
-op!(
-    SET_VALIDATION,
-    "setWriteValidation",
-    PUT,
-    "/$/validation/{ds}",
-    &[],
-    &[],
-    JSON_BODY
-);
-op!(
-    DELETE_VALIDATION,
-    "deleteWriteValidation",
-    DELETE,
-    "/$/validation/{ds}"
-);
 
 // dataset settings
 op!(
     DATASET_SETTINGS,
     "getDatasetSettings",
     GET,
-    "/$/settings/{ds}"
+    "/api/v1/datasets/{ds}/settings"
 );
 op!(
     GET_SETTINGS,
     "getSettings",
     GET,
-    "/$/settings/{ds}/{kind}",
+    "/api/v1/datasets/{ds}/settings/{kind}",
     &["branch"]
 );
 op!(
     PUT_SETTINGS,
     "putSettings",
     PUT,
-    "/$/settings/{ds}/{kind}",
+    "/api/v1/datasets/{ds}/settings/{kind}",
     &["branch"],
     &["If-Match"],
     JSON_BODY
@@ -736,7 +721,7 @@ op!(
     PATCH_SETTINGS,
     "patchSettings",
     PATCH,
-    "/$/settings/{ds}/{kind}",
+    "/api/v1/datasets/{ds}/settings/{kind}",
     &["branch"],
     &["If-Match"],
     JSON_BODY
@@ -745,44 +730,22 @@ op!(
     RESET_SETTINGS,
     "resetSettings",
     DELETE,
-    "/$/settings/{ds}/{kind}",
+    "/api/v1/datasets/{ds}/settings/{kind}",
     &["branch", "field"],
     &["If-Match"],
     &[]
 );
-op!(GET_QUOTA, "getQuota", GET, "/$/quota/{ds}");
 op!(
-    SET_QUOTA,
-    "setQuota",
-    PUT,
-    "/$/quota/{ds}",
-    &[],
-    &[],
-    JSON_BODY
+    GET_TIERING,
+    "getTiering",
+    GET,
+    "/api/v1/datasets/{ds}/tiering"
 );
-op!(DELETE_QUOTA, "deleteQuota", DELETE, "/$/quota/{ds}");
-op!(GET_COMPACTION, "getCompaction", GET, "/$/compaction/{ds}");
-op!(
-    SET_COMPACTION,
-    "setCompaction",
-    PUT,
-    "/$/compaction/{ds}",
-    &[],
-    &[],
-    JSON_BODY
-);
-op!(
-    DELETE_COMPACTION,
-    "deleteCompaction",
-    DELETE,
-    "/$/compaction/{ds}"
-);
-op!(GET_TIERING, "getTiering", GET, "/$/tiering/{ds}");
 
 // the server
-op!(PING, "ping", GET, "/$/ping");
-op!(SERVER, "getServer", GET, "/$/server");
-op!(WHOAMI, "whoami", GET, "/$/whoami");
+op!(PING, "nativePing", GET, "/api/v1/server/live");
+op!(SERVER, "nativeGetServer", GET, "/api/v1/server");
+op!(WHOAMI, "whoami", GET, "/api/v1/auth/me");
 
 /// Every operation above, for the contract test.
 #[cfg(test)]
@@ -838,11 +801,8 @@ pub const ALL: &[&Op] = &[
     &CLONE_DATASET,
     &UPDATE_BRANCH,
     &UPDATE_BRANCH_SETTINGS,
-    &PREVIEW_MERGE,
     &MERGE,
-    &PREVIEW_CHERRY_PICK,
     &CHERRY_PICK,
-    &PREVIEW_REVERT,
     &REVERT,
     &TEXT_SEARCH,
     &PUT_TEXT,
@@ -857,31 +817,15 @@ pub const ALL: &[&Op] = &[
     &GET_REASONING,
     &REASON,
     &CLEAR_REASONING,
-    &SET_AUTO_REASONING,
-    &CLEAR_AUTO_REASONING,
-    &GET_QUERY_REASONING,
-    &SET_QUERY_REASONING,
-    &CLEAR_QUERY_REASONING,
     &EXPLAIN_INFERENCE,
-    &GET_RDFS,
-    &SET_RDFS,
-    &DELETE_RDFS,
     &SHACL,
     &SHEX,
-    &GET_VALIDATION,
-    &SET_VALIDATION,
-    &DELETE_VALIDATION,
     &DATASET_SETTINGS,
     &GET_SETTINGS,
     &PUT_SETTINGS,
     &PATCH_SETTINGS,
     &RESET_SETTINGS,
-    &GET_QUOTA,
-    &SET_QUOTA,
-    &DELETE_QUOTA,
-    &GET_COMPACTION,
-    &SET_COMPACTION,
-    &DELETE_COMPACTION,
+    &GET_TIERING,
 ];
 
 /// Characters escaped in a path segment: everything but RFC 3986's unreserved ones.
@@ -941,7 +885,7 @@ mod tests {
             GET_SNAPSHOT
                 .fill(&[("ds", "my ds"), ("name", "a/../é%")])
                 .unwrap(),
-            "/$/snapshots/my%20ds/a%2F..%2F%C3%A9%25"
+            "/api/v1/datasets/my%20ds/snapshots/a%2F..%2F%C3%A9%25"
         );
         for value in [".", ".."] {
             assert!(GET_SNAPSHOT.fill(&[("ds", "ds"), ("name", value)]).is_err());
@@ -954,17 +898,11 @@ mod tests {
         for op in [&UPDATE, &GSP_PUT, &GSP_POST, &GSP_DELETE, &PATCH, &UPLOAD] {
             assert_eq!(op.write_limit_classes(), ["update"], "{}", op.id);
         }
-        for op in [&CREATE_DATASET, &MERGE, &SET_QUOTA, &DELETE_STORED] {
+        for op in [&CREATE_DATASET, &MERGE, &PUT_SETTINGS, &DELETE_STORED] {
             assert_eq!(op.write_limit_classes(), ["admin"], "{}", op.id);
         }
         // reads, by GET or POST
-        for op in [
-            &SPARQL_POST,
-            &SHACL,
-            &RECALL,
-            &EXPLAIN_INFERENCE,
-            &GET_QUOTA,
-        ] {
+        for op in [&SPARQL_POST, &SHACL, &RECALL, &EXPLAIN_INFERENCE] {
             assert!(op.write_limit_classes().is_empty(), "{}", op.id);
         }
         assert_eq!(RUN_STORED.write_limit_classes(), ["query", "update"]);
@@ -1207,8 +1145,8 @@ mod tests {
         check::<TieringStatus>(&doc, "TieringStatus");
     }
 
-    /// The schema of an operation's first 2xx response: `Name`, or `[Name]` for an array.
-    fn response_schema(doc: &Value, op: &Op) -> String {
+    /// The schema of an operation's first 2xx response, including each settings variant.
+    fn response_schemas(doc: &Value, op: &Op) -> Vec<String> {
         let o = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
         let (_, resp) = o["responses"]
             .as_object()
@@ -1226,9 +1164,11 @@ mod tests {
                 .to_string()
         };
         if schema["type"] == "array" {
-            format!("[{}]", name(&schema["items"]))
+            vec![format!("[{}]", name(&schema["items"]))]
+        } else if let Some(variants) = schema["anyOf"].as_array() {
+            variants.iter().map(name).collect()
         } else {
-            name(schema)
+            vec![name(schema)]
         }
     }
 
@@ -1266,11 +1206,8 @@ mod tests {
             (&CLONE_DATASET, "Task"),
             (&UPDATE_BRANCH, "Branch"),
             (&UPDATE_BRANCH_SETTINGS, "BranchSettings"),
-            (&PREVIEW_MERGE, "MergeResult"),
             (&MERGE, "MergeResult"),
-            (&PREVIEW_CHERRY_PICK, "MergeResult"),
             (&CHERRY_PICK, "MergeResult"),
-            (&PREVIEW_REVERT, "MergeResult"),
             (&REVERT, "MergeResult"),
             (&TEXT_SEARCH, "TextHits"),
             (&TEXT_STATUS, "TextStatus"),
@@ -1283,31 +1220,67 @@ mod tests {
             (&LINK_ENTITIES, "LinkEntitiesResult"),
             (&RECALL, "RecallResult"),
             (&GET_REASONING, "ReasoningStatus"),
-            (&SET_AUTO_REASONING, "ReasoningStatus"),
-            (&CLEAR_AUTO_REASONING, "ReasoningStatus"),
-            (&GET_QUERY_REASONING, "QueryReasoningSetting"),
-            (&SET_QUERY_REASONING, "QueryReasoningSetting"),
-            (&CLEAR_QUERY_REASONING, "QueryReasoningSetting"),
             (&EXPLAIN_INFERENCE, "Explanation"),
-            (&GET_RDFS, "RdfsStatus"),
-            (&SET_RDFS, "RdfsStatus"),
-            (&DELETE_RDFS, "RdfsStatus"),
-            (&GET_VALIDATION, "ValidationStatus"),
-            (&SET_VALIDATION, "ValidationStatus"),
             (&DATASET_SETTINGS, "DatasetSettings"),
-            (&GET_SETTINGS, "SettingsKind"),
-            (&PUT_SETTINGS, "SettingsKind"),
-            (&PATCH_SETTINGS, "SettingsKind"),
-            (&RESET_SETTINGS, "SettingsKind"),
-            (&GET_QUOTA, "DatasetQuota"),
-            (&SET_QUOTA, "DatasetQuota"),
-            (&DELETE_QUOTA, "DatasetQuota"),
-            (&GET_COMPACTION, "CompactionStatus"),
-            (&SET_COMPACTION, "CompactionStatus"),
-            (&DELETE_COMPACTION, "CompactionStatus"),
             (&GET_TIERING, "TieringStatus"),
         ] {
-            assert_eq!(response_schema(&doc, op), schema, "{}", op.id);
+            assert!(
+                response_schemas(&doc, op).iter().any(|s| s == schema),
+                "{}: {schema}",
+                op.id
+            );
+        }
+    }
+
+    #[test]
+    fn settings_variants_match_their_kinds() {
+        let doc = openapi();
+        for (kind, request, response) in [
+            ("quota", "QuotaRequest", "DatasetQuota"),
+            ("compaction", "CompactionPolicy", "CompactionStatus"),
+            ("rdfs", "RdfsRequest", "RdfsStatus"),
+            ("reason-auto", "AutoReasonRequest", "ReasoningStatus"),
+            (
+                "reason-query",
+                "QueryReasoningSetting",
+                "QueryReasoningSetting",
+            ),
+            ("validation", "ValidationConfigRequest", "ValidationStatus"),
+            ("index", "", "SettingsKind"),
+        ] {
+            for op in [
+                &GET_SETTINGS,
+                &PUT_SETTINGS,
+                &RESET_SETTINGS,
+                &PATCH_SETTINGS,
+            ] {
+                if (kind == "reason-auto" && op.method == Method::GET)
+                    || (kind != "index" && op.method == Method::PATCH)
+                {
+                    continue;
+                }
+                let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
+                let variants = &operation["x-sparkles-kinds"][kind];
+                if kind == "validation" && op.method == Method::DELETE {
+                    assert!(variants["media"]["response"]["204"].is_array());
+                    continue;
+                }
+                let index = variants["responseVariant"].as_u64().unwrap() as usize;
+                assert_eq!(
+                    response_schemas(&doc, op)[index],
+                    response,
+                    "{} {kind}",
+                    op.id
+                );
+                if op.method == Method::PUT && !request.is_empty() {
+                    let index = variants["requestVariant"].as_u64().unwrap() as usize;
+                    let schema = &operation["requestBody"]["content"]["application/json"]["schema"];
+                    assert_eq!(
+                        schema["anyOf"][index]["$ref"],
+                        format!("#/components/schemas/{request}")
+                    );
+                }
+            }
         }
     }
 
@@ -1375,13 +1348,7 @@ mod tests {
             (&LINK_ENTITIES, "LinkEntitiesRequest"),
             (&RECALL, "RecallRequest"),
             (&REASON, "ReasonRequest"),
-            (&SET_AUTO_REASONING, "AutoReasonRequest"),
-            (&SET_QUERY_REASONING, "QueryReasoningSetting"),
             (&EXPLAIN_INFERENCE, "InferenceExplainRequest"),
-            (&SET_RDFS, "RdfsRequest"),
-            (&SET_VALIDATION, "ValidationConfigRequest"),
-            (&SET_QUOTA, "QuotaRequest"),
-            (&SET_COMPACTION, "CompactionPolicy"),
         ] {
             let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
             let body = resolve(&doc, &operation["requestBody"]);
@@ -1402,7 +1369,7 @@ mod tests {
                 op.id
             );
         }
-        for op in [&DELETE_TEXT, &DELETE_VECTOR, &DELETE_VALIDATION] {
+        for op in [&DELETE_TEXT, &DELETE_VECTOR, &RESET_SETTINGS] {
             let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
             assert!(operation["responses"]["204"].is_object(), "{}", op.id);
         }
@@ -1431,7 +1398,7 @@ mod tests {
             GET_COMMIT
                 .fill(&[("ds", "a/b"), ("reference", "commit:4")])
                 .unwrap(),
-            "/$/commits/a%2Fb/commit%3A4"
+            "/api/v1/datasets/a%2Fb/commits/commit%3A4"
         );
         assert!(GET_COMMIT.fill(&[("ds", "a")]).is_err());
     }

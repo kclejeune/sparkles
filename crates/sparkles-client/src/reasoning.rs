@@ -24,7 +24,7 @@ impl Dataset {
             .map_err(|e| Error::parse("JSON", e))
     }
 
-    /// The dataset's materialized inferences (`GET /$/reason/{ds}`), or `None` when it has
+    /// The dataset's materialized inferences (`GET /api/v1/datasets/{ds}/reasoning`), or `None` when it has
     /// no reasoning record.
     pub async fn reasoning_status(
         &self,
@@ -34,7 +34,7 @@ impl Dataset {
         self.reasoning_reply(request).await
     }
 
-    /// Start materializing inferences (`POST /$/reason/{ds}`).
+    /// Start materializing inferences (`POST /api/v1/datasets/{ds}/reasoning`).
     pub async fn reason(&self, body: &ReasonRequest, options: &AdminOptions) -> Result<Task> {
         let mut request = self.admin(&routes::REASON, &[], &options.call)?;
         request.body(json_body(body)?);
@@ -59,7 +59,11 @@ impl Dataset {
         body: &AutoReasonRequest,
         options: &AdminOptions,
     ) -> Result<Option<ReasoningStatus>> {
-        let mut request = self.admin(&routes::SET_AUTO_REASONING, &[], &options.call)?;
+        let mut request = self.admin(
+            &routes::PUT_SETTINGS,
+            &[("kind", "reason-auto")],
+            &options.call,
+        )?;
         request.body(json_body(body)?);
         self.reasoning_reply(request).await
     }
@@ -69,14 +73,22 @@ impl Dataset {
         &self,
         options: &AdminOptions,
     ) -> Result<Option<ReasoningStatus>> {
-        let request = self.admin(&routes::CLEAR_AUTO_REASONING, &[], &options.call)?;
+        let request = self.admin(
+            &routes::RESET_SETTINGS,
+            &[("kind", "reason-auto")],
+            &options.call,
+        )?;
         self.reasoning_reply(request).await
     }
 
-    /// The dataset's query-time reasoning setting (`GET /$/reason/{ds}/query`).
+    /// The dataset's query-time reasoning setting (`GET /api/v1/datasets/{ds}/settings/reason-query`).
     pub async fn query_reasoning(&self, options: &AdminOptions) -> Result<QueryReasoningSetting> {
-        self.admin_call(&routes::GET_QUERY_REASONING, &[], &options.call)
-            .await
+        self.admin_call(
+            &routes::GET_SETTINGS,
+            &[("kind", "reason-query")],
+            &options.call,
+        )
+        .await
     }
 
     pub async fn set_query_reasoning(
@@ -84,7 +96,11 @@ impl Dataset {
         body: &QueryReasoningSetting,
         options: &AdminOptions,
     ) -> Result<QueryReasoningSetting> {
-        let mut request = self.admin(&routes::SET_QUERY_REASONING, &[], &options.call)?;
+        let mut request = self.admin(
+            &routes::PUT_SETTINGS,
+            &[("kind", "reason-query")],
+            &options.call,
+        )?;
         request.body(json_body(body)?);
         self.admin_send(request).await
     }
@@ -93,12 +109,16 @@ impl Dataset {
         &self,
         options: &AdminOptions,
     ) -> Result<QueryReasoningSetting> {
-        self.admin_call(&routes::CLEAR_QUERY_REASONING, &[], &options.call)
-            .await
+        self.admin_call(
+            &routes::RESET_SETTINGS,
+            &[("kind", "reason-query")],
+            &options.call,
+        )
+        .await
     }
 
     /// Why a triple is entailed, or what is missing for it to be
-    /// (`POST /$/reason/{ds}/explain`). It is a read.
+    /// (`POST /api/v1/datasets/{ds}/reasoning/explain`). It is a read.
     pub async fn explain_inference(
         &self,
         body: &InferenceExplainRequest,
@@ -110,21 +130,22 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// The RDFS-on-read schema (`GET /$/rdfs/{ds}`).
+    /// The RDFS-on-read schema (`GET /api/v1/datasets/{ds}/settings/rdfs`).
     pub async fn rdfs(&self, options: &AdminOptions) -> Result<RdfsStatus> {
-        self.admin_call(&routes::GET_RDFS, &[], &options.call).await
+        self.admin_call(&routes::GET_SETTINGS, &[("kind", "rdfs")], &options.call)
+            .await
     }
 
     /// Answer queries under the RDFS schema of a graph.
     pub async fn set_rdfs(&self, body: &RdfsRequest, options: &AdminOptions) -> Result<RdfsStatus> {
-        let mut request = self.admin(&routes::SET_RDFS, &[], &options.call)?;
+        let mut request = self.admin(&routes::PUT_SETTINGS, &[("kind", "rdfs")], &options.call)?;
         request.body(json_body(body)?);
         self.admin_send(request).await
     }
 
     /// Turn RDFS on read off.
     pub async fn clear_rdfs(&self, options: &AdminOptions) -> Result<RdfsStatus> {
-        self.admin_call(&routes::DELETE_RDFS, &[], &options.call)
+        self.admin_call(&routes::RESET_SETTINGS, &[("kind", "rdfs")], &options.call)
             .await
     }
 }

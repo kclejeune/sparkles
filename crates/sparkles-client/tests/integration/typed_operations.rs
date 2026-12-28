@@ -173,7 +173,7 @@ async fn change_feeds_clones_and_branches() {
     assert_eq!(feed.head.extra["future"], true);
     assert_eq!(
         mock.request().line,
-        "GET /ds/changes?after=commit:6&limit=10&wait=1.5"
+        "GET /api/v1/datasets/ds/change-feed?after=commit:6&limit=10&wait=1.5"
     );
 
     mock.reply(202, TASK);
@@ -182,7 +182,7 @@ async fn change_feeds_clones_and_branches() {
     let task = ds.clone_dataset(&clone, &options).await.unwrap();
     assert_eq!(task.id, "t1");
     let request = mock.request();
-    assert_eq!(request.line, "POST /$/datasets/ds/clone");
+    assert_eq!(request.line, "POST /api/v1/datasets/ds/clone");
     assert_eq!(request.json(), json!({"name":"copy","at":"commit:7"}));
 
     mock.reply(200, BRANCH);
@@ -197,7 +197,10 @@ async fn change_feeds_clones_and_branches() {
         .unwrap();
     assert!(branch.protected);
     let request = mock.request();
-    assert_eq!(request.line, "PATCH /$/branches/ds/topic%2Fone");
+    assert_eq!(
+        request.line,
+        "PATCH /api/v1/datasets/ds/branches/topic%2Fone"
+    );
     assert_eq!(request.json(), json!({"protected":true,"note":null}));
 
     mock.reply(200, r#"{"dataset":"ds","exemptPredicates":["urn:p"]}"#);
@@ -208,7 +211,7 @@ async fn change_feeds_clones_and_branches() {
     let settings = ds.update_branch_settings(&body, &options).await.unwrap();
     assert_eq!(settings.exempt_predicates.unwrap(), ["urn:p"]);
     let request = mock.request();
-    assert_eq!(request.line, "PATCH /$/branches/ds");
+    assert_eq!(request.line, "PATCH /api/v1/datasets/ds/branches");
     assert_eq!(request.json(), json!({"exemptPredicates":["urn:p"]}));
 
     mock.reply(204, "");
@@ -217,7 +220,7 @@ async fn change_feeds_clones_and_branches() {
         .unwrap();
     assert_eq!(
         mock.request().line,
-        "DELETE /$/branches/ds/old?releaseHolds=true"
+        "DELETE /api/v1/datasets/ds/branches/old?releaseHolds=true"
     );
 }
 
@@ -227,7 +230,7 @@ async fn merges_picks_and_reverts() {
     let ds = client.dataset("ds");
     let options = AdminOptions::new();
 
-    mock.reply(200, MERGED);
+    mock.reply(200, format!(r#"{{"merge":{MERGED}}}"#));
     let preview = MergePreviewOptions::new()
         .target("main")
         .conflicts("cell")
@@ -239,9 +242,13 @@ async fn merges_picks_and_reverts() {
         .entailments(false);
     let result = ds.preview_merge("topic", &preview).await.unwrap();
     assert_eq!(result.changes.inserted, Some(2));
+    let request = mock.request();
+    assert_eq!(request.line, "POST /api/v1/datasets/ds/merge");
     assert_eq!(
-        mock.request().line,
-        "GET /$/merge/ds?source=topic&target=main&conflicts=cell&onConflict=ours&squash=true&exempt=urn:p&exempt=urn:q&limit=5&entailments=false"
+        request.json(),
+        json!({"source":"topic","target":"main","conflicts":"cell",
+        "onConflict":"ours","squash":true,"exempt":["urn:p","urn:q"],"limit":5,
+        "entailments":false,"dryRun":true})
     );
 
     mock.reply(200, MERGED);
@@ -249,7 +256,7 @@ async fn merges_picks_and_reverts() {
     merge.message = Some("merge it".into());
     assert!(ds.merge(&merge, &options).await.unwrap().merged);
     let request = mock.request();
-    assert_eq!(request.line, "POST /$/merge/ds");
+    assert_eq!(request.line, "POST /api/v1/datasets/ds/merge");
     assert_eq!(request.prefer, None);
     assert_eq!(
         request.json(),
@@ -289,15 +296,28 @@ async fn merges_picks_and_reverts() {
         .unwrap();
     ds.preview_revert("7", None, &preview).await.unwrap();
     ds.revert("7", Some("dev"), &pick, &options).await.unwrap();
-    assert_eq!(
-        mock.lines(),
-        [
-            "GET /$/cherry-pick/ds?source=topic&commit=commit:7&branch=dev&onConflict=theirs&limit=3",
-            "POST /$/cherry-pick/ds?commit=7&source=topic",
-            "GET /$/revert/ds?commit=7&onConflict=theirs&limit=3",
-            "POST /$/revert/ds?commit=7&branch=dev",
-        ]
-    );
+    let requests = std::mem::take(&mut *mock.seen.lock().unwrap());
+    assert_eq!(requests.len(), 4);
+    for (index, line) in [
+        "POST /api/v1/datasets/ds/cherry-pick?source=topic&commit=commit:7&branch=dev",
+        "POST /api/v1/datasets/ds/cherry-pick?commit=7&source=topic",
+        "POST /api/v1/datasets/ds/revert?commit=7",
+        "POST /api/v1/datasets/ds/revert?commit=7&branch=dev",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let request = &requests[index];
+        assert_eq!(&request.line, line);
+        if index % 2 == 0 {
+            assert_eq!(
+                request.json(),
+                json!({"dryRun":true,"onConflict":"theirs","limit":3})
+            );
+        } else {
+            assert_eq!(request.json(), json!({}));
+        }
+    }
     mock.reply(202, TASK);
     ds.cherry_pick_async("topic", "7", None, &pick, &options)
         .await
@@ -329,7 +349,7 @@ async fn search_and_its_indexes() {
     assert_eq!(hits.hits[0].literal.xml_lang.as_deref(), Some("fr"));
     assert_eq!(
         mock.request().line,
-        "GET /ds/text?q=été & more&predicate=urn:label&predicate=urn:alt&lang=fr&graph=urn:g&limit=2&highlight=true"
+        "GET /api/v1/datasets/ds/search/text?q=été & more&predicate=urn:label&predicate=urn:alt&lang=fr&graph=urn:g&limit=2&highlight=true"
     );
 
     // entity search is a read, so a bare 503 is retried
@@ -341,7 +361,7 @@ async fn search_and_its_indexes() {
         .await
         .unwrap();
     assert_eq!(linked.mentions[0].verdict, "exact");
-    assert_eq!(mock.lines(), ["POST /ds/memory/link"; 2]);
+    assert_eq!(mock.lines(), ["POST /api/v1/datasets/ds/memory/link"; 2]);
 
     mock.reply(200, RECALLED);
     let recall = RecallRequest {
@@ -351,7 +371,7 @@ async fn search_and_its_indexes() {
     let facts = ds.recall(&recall, &options).await.unwrap();
     assert_eq!(facts.entities[0].iri, "urn:a");
     let request = mock.request();
-    assert_eq!(request.line, "POST /ds/recall");
+    assert_eq!(request.line, "POST /api/v1/datasets/ds/memory/recall");
     assert_eq!(request.json(), json!({"query":"who"}));
 
     mock.reply(200, r#"{"enabled":false}"#);
@@ -368,10 +388,10 @@ async fn search_and_its_indexes() {
     assert_eq!(
         mock.lines(),
         [
-            "GET /$/text/ds",
-            "PUT /$/text/ds",
-            "POST /$/text/ds/rebuild",
-            "DELETE /$/text/ds"
+            "GET /api/v1/datasets/ds/indexes/text",
+            "PUT /api/v1/datasets/ds/indexes/text",
+            "POST /api/v1/datasets/ds/indexes/text/rebuild",
+            "DELETE /api/v1/datasets/ds/indexes/text"
         ]
     );
 
@@ -397,11 +417,11 @@ async fn search_and_its_indexes() {
     assert_eq!(
         mock.lines(),
         [
-            "GET /$/vector/ds",
-            "GET /$/vector/ds/v",
-            "PUT /$/vector/ds/v",
-            "POST /$/vector/ds/v/rebuild",
-            "DELETE /$/vector/ds/v"
+            "GET /api/v1/datasets/ds/indexes/vector",
+            "GET /api/v1/datasets/ds/indexes/vector/v",
+            "PUT /api/v1/datasets/ds/indexes/vector/v",
+            "POST /api/v1/datasets/ds/indexes/vector/v/rebuild",
+            "DELETE /api/v1/datasets/ds/indexes/vector/v"
         ]
     );
 }
@@ -456,18 +476,18 @@ async fn reasoning() {
     assert_eq!(
         mock.lines(),
         [
-            "GET /$/reason/ds",
-            "GET /$/reason/ds",
-            "POST /$/reason/ds",
-            "DELETE /$/reason/ds",
-            "PUT /$/reason/ds/auto",
-            "DELETE /$/reason/ds/auto",
-            "GET /$/reason/ds/query",
-            "PUT /$/reason/ds/query",
-            "DELETE /$/reason/ds/query",
-            "GET /$/rdfs/ds",
-            "PUT /$/rdfs/ds",
-            "DELETE /$/rdfs/ds",
+            "GET /api/v1/datasets/ds/reasoning",
+            "GET /api/v1/datasets/ds/reasoning",
+            "POST /api/v1/datasets/ds/reasoning",
+            "DELETE /api/v1/datasets/ds/reasoning",
+            "PUT /api/v1/datasets/ds/settings/reason-auto",
+            "DELETE /api/v1/datasets/ds/settings/reason-auto",
+            "GET /api/v1/datasets/ds/settings/reason-query",
+            "PUT /api/v1/datasets/ds/settings/reason-query",
+            "DELETE /api/v1/datasets/ds/settings/reason-query",
+            "GET /api/v1/datasets/ds/settings/rdfs",
+            "PUT /api/v1/datasets/ds/settings/rdfs",
+            "DELETE /api/v1/datasets/ds/settings/rdfs",
         ]
     );
 
@@ -481,7 +501,7 @@ async fn reasoning() {
         .unwrap();
     assert!(explanation.entailed);
     let request = mock.request();
-    assert_eq!(request.line, "POST /$/reason/ds/explain");
+    assert_eq!(request.line, "POST /api/v1/datasets/ds/reasoning/explain");
     assert_eq!(
         request.json(),
         json!({"triple": {
@@ -535,7 +555,7 @@ async fn validation() {
     let request = mock.request();
     assert_eq!(
         request.line,
-        "POST /ds/shacl?format=json&graph=union&reasoning=false&at=commit:7&timeout=5&target=urn:a&target=urn:b"
+        "POST /api/v1/datasets/ds/validation/shacl?format=json&graph=union&reasoning=false&at=commit:7&timeout=5&target=urn:a&target=urn:b"
     );
     assert_eq!(request.body, shapes.as_bytes());
 
@@ -553,7 +573,10 @@ async fn validation() {
         .unwrap();
     assert!(report.conforms);
     let request = mock.request();
-    assert_eq!(request.line, "POST /ds/shacl?format=json&shapes=guard");
+    assert_eq!(
+        request.line,
+        "POST /api/v1/datasets/ds/validation/shacl?format=json&shapes=guard"
+    );
     assert!(request.body.is_empty());
 
     mock.reply(200, SHEX);
@@ -565,7 +588,10 @@ async fn validation() {
         ShexReportResultsItemShape::Alternative1(shape) if shape.as_str() == Some("urn:S")
     ));
     let request = mock.request();
-    assert_eq!(request.line, "POST /ds/shex?format=json");
+    assert_eq!(
+        request.line,
+        "POST /api/v1/datasets/ds/validation/shex?format=json"
+    );
     assert_eq!(
         request.json(),
         json!({"schema":"<urn:S> {}","map":"<urn:a>@<urn:S>"})
@@ -576,7 +602,7 @@ async fn validation() {
         .unwrap();
     assert_eq!(
         mock.request().line,
-        "POST /ds/shex?format=json&schema=guard&map=<urn:a>@START"
+        "POST /api/v1/datasets/ds/validation/shex?format=json&schema=guard&map=<urn:a>@START"
     );
     mock.reply(
         200,
@@ -605,9 +631,9 @@ async fn validation() {
     assert_eq!(
         mock.lines(),
         [
-            "GET /$/validation/ds",
-            "PUT /$/validation/ds",
-            "DELETE /$/validation/ds"
+            "GET /api/v1/datasets/ds/settings/validation",
+            "PUT /api/v1/datasets/ds/settings/validation",
+            "DELETE /api/v1/datasets/ds/settings/validation"
         ]
     );
 }
@@ -678,27 +704,36 @@ async fn settings_quotas_and_compaction() {
     let kind = ds.settings_kind("index", &matching).await.unwrap();
     assert_eq!(kind.etag, "\"e1\"");
     let request = mock.request();
-    assert_eq!(request.line, "GET /$/settings/ds/index?branch=dev");
+    assert_eq!(
+        request.line,
+        "GET /api/v1/datasets/ds/settings/index?branch=dev"
+    );
     assert_eq!(request.if_match, None);
     mock.reply(200, SETTINGS);
     ds.put_settings("index", &json!({"a":1}), &matching)
         .await
         .unwrap();
     let request = mock.request();
-    assert_eq!(request.line, "PUT /$/settings/ds/index?branch=dev");
+    assert_eq!(
+        request.line,
+        "PUT /api/v1/datasets/ds/settings/index?branch=dev"
+    );
     assert_eq!(request.if_match.as_deref(), Some("\"e1\""));
     mock.reply(200, SETTINGS);
     ds.patch_settings("index", &json!({"a":null}), &SettingsOptions::new())
         .await
         .unwrap();
     let request = mock.request();
-    assert_eq!(request.line, "PATCH /$/settings/ds/index");
+    assert_eq!(request.line, "PATCH /api/v1/datasets/ds/settings/index");
     assert_eq!(request.json(), json!({"a":null}));
     mock.reply(200, SETTINGS);
     ds.reset_settings("index", Some("a"), &SettingsOptions::new())
         .await
         .unwrap();
-    assert_eq!(mock.request().line, "DELETE /$/settings/ds/index?field=a");
+    assert_eq!(
+        mock.request().line,
+        "DELETE /api/v1/datasets/ds/settings/index?field=a"
+    );
 
     for _ in 0..3 {
         mock.reply(200, QUOTA);
@@ -723,12 +758,12 @@ async fn settings_quotas_and_compaction() {
     assert_eq!(
         mock.lines(),
         [
-            "GET /$/quota/ds",
-            "PUT /$/quota/ds",
-            "DELETE /$/quota/ds",
-            "GET /$/compaction/ds",
-            "PUT /$/compaction/ds",
-            "DELETE /$/compaction/ds"
+            "GET /api/v1/datasets/ds/settings/quota",
+            "PUT /api/v1/datasets/ds/settings/quota",
+            "DELETE /api/v1/datasets/ds/settings/quota",
+            "GET /api/v1/datasets/ds/settings/compaction",
+            "PUT /api/v1/datasets/ds/settings/compaction",
+            "DELETE /api/v1/datasets/ds/settings/compaction"
         ]
     );
 }
@@ -753,5 +788,11 @@ async fn the_blocking_methods_mirror_the_async_ones() {
     })
     .await
     .unwrap();
-    assert_eq!(mock.lines(), ["POST /$/merge/ds", "DELETE /$/text/ds"]);
+    assert_eq!(
+        mock.lines(),
+        [
+            "POST /api/v1/datasets/ds/merge",
+            "DELETE /api/v1/datasets/ds/indexes/text"
+        ]
+    );
 }

@@ -876,7 +876,7 @@ impl Client {
 
     /// Any other JSON operation of the server's API: the method, the path under the base
     /// URL with its parameters already filled in and percent-encoded (such as
-    /// `/$/compaction/lib`), the query parameters and an optional JSON body. It returns
+    /// `/api/v1/datasets/lib/settings/compaction`), the query parameters and an optional JSON body. It returns
     /// the JSON body, `Null` when the body is empty. Requests sent this way go through the
     /// same authentication, retries and errors, but the contract test does not cover
     /// them. GET, HEAD and OPTIONS are treated as reads.
@@ -1220,7 +1220,7 @@ async fn a_refused_preview_keeps_a_report_larger_than_a_diagnostic() {
         }
         let mut req = Req::new(
             Method::POST,
-            Url::parse("https://example.org/ds/upload").unwrap(),
+            Url::parse("https://example.org/api/v1/datasets/ds/upload").unwrap(),
         );
         if asked {
             req.param("dryRun", "true");

@@ -189,7 +189,7 @@ async fn typed_history_reads_preserve_paths_models_and_generic_json_access() {
     let raw: Value = client
         .call_json(
             Method::GET,
-            "/$/snapshots/my%20ds/saved%2F%C3%A9%25",
+            "/api/v1/datasets/my%20ds/snapshots/saved%2F%C3%A9%25",
             &[],
             None,
         )
@@ -199,13 +199,22 @@ async fn typed_history_reads_preserve_paths_models_and_generic_json_access() {
     client.dataset("data/é%").branches().await.unwrap();
     let seen = mock.seen.lock().unwrap();
     assert_eq!(seen.len(), 7);
-    assert_eq!(seen[0].uri, "/prefix/$/snapshots/my%20ds");
-    assert_eq!(seen[1].uri, "/prefix/$/snapshots/my%20ds/saved%2F%C3%A9%25");
-    assert_eq!(seen[2].uri, "/prefix/$/branches/my%20ds");
-    assert_eq!(seen[3].uri, "/prefix/$/branches/my%20ds/topic%2Fone");
+    assert_eq!(seen[0].uri, "/prefix/api/v1/datasets/my%20ds/snapshots");
+    assert_eq!(
+        seen[1].uri,
+        "/prefix/api/v1/datasets/my%20ds/snapshots/saved%2F%C3%A9%25"
+    );
+    assert_eq!(seen[2].uri, "/prefix/api/v1/datasets/my%20ds/branches");
+    assert_eq!(
+        seen[3].uri,
+        "/prefix/api/v1/datasets/my%20ds/branches/topic%2Fone"
+    );
     assert_eq!(seen[3].extra_header.as_deref(), Some("present"));
-    assert_eq!(seen[4].uri, "/prefix/my%20ds/diff");
-    assert_eq!(seen[6].uri, "/prefix/$/branches/data%2F%C3%A9%25");
+    assert_eq!(seen[4].uri, "/prefix/api/v1/datasets/my%20ds/diff");
+    assert_eq!(
+        seen[6].uri,
+        "/prefix/api/v1/datasets/data%2F%C3%A9%25/branches"
+    );
     assert!(
         seen.iter().all(|r| r.method == Method::GET
             && r.accept == "application/json"
@@ -521,7 +530,10 @@ async fn history_mutations_send_exact_requests_and_preserve_errors() {
     ));
     let seen = mock.seen.lock().unwrap();
     assert_eq!(seen[0].method, Method::POST);
-    assert_eq!(seen[0].uri, "/prefix/$/snapshots/data%2F%C3%A9%25");
+    assert_eq!(
+        seen[0].uri,
+        "/prefix/api/v1/datasets/data%2F%C3%A9%25/snapshots"
+    );
     assert_eq!(seen[0].extra_header.as_deref(), Some("present"));
     assert_eq!(
         serde_json::from_slice::<Value>(&seen[0].body).unwrap(),
@@ -530,7 +542,7 @@ async fn history_mutations_send_exact_requests_and_preserve_errors() {
     assert_eq!(seen[2].method, Method::DELETE);
     assert_eq!(
         seen[2].uri,
-        "/prefix/$/snapshots/data%2F%C3%A9%25/saved%2F%C3%A9%25"
+        "/prefix/api/v1/datasets/data%2F%C3%A9%25/snapshots/saved%2F%C3%A9%25"
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&seen[3].body).unwrap(),

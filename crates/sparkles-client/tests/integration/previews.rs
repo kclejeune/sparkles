@@ -15,14 +15,14 @@ use std::{
     time::Duration,
 };
 
-const DISCOVERY: &str = "/$/openapi.json";
+const DISCOVERY: &str = "/api/v1/openapi.json";
 const WRITES: [(&str, &str); 6] = [
     ("post", "/{ds}/update"),
     ("put", "/{ds}/data"),
     ("post", "/{ds}/data"),
     ("delete", "/{ds}/data"),
-    ("post", "/{ds}/patch"),
-    ("post", "/{ds}/upload"),
+    ("post", "/api/v1/datasets/{ds}/patch"),
+    ("post", "/api/v1/datasets/{ds}/upload"),
 ];
 
 type Log = Arc<Mutex<Vec<(Method, Uri)>>>;

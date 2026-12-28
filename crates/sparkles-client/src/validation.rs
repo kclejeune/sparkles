@@ -159,7 +159,7 @@ impl Dataset {
         Ok(request)
     }
 
-    /// Validate a data graph against the shapes in the body (`POST /{ds}/shacl`). Data that
+    /// Validate a data graph against the shapes in the body (`POST /api/v1/datasets/{ds}/validation/shacl`). Data that
     /// does not conform is a report and not an error. Shapes in a syntax the endpoint does
     /// not take, such as N3, are refused with [`Error::Config`].
     pub async fn shacl(&self, shapes: RdfBody, options: &ValidationOptions) -> Result<ShaclReport> {
@@ -198,7 +198,7 @@ impl Dataset {
         Ok(request)
     }
 
-    /// Validate nodes against a ShEx schema (`POST /{ds}/shex`).
+    /// Validate nodes against a ShEx schema (`POST /api/v1/datasets/{ds}/validation/shex`).
     pub async fn shex(
         &self,
         body: &ShexRequest,
@@ -217,10 +217,14 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// The write-time guard and its recent refusals (`GET /$/validation/{ds}`).
+    /// The write-time guard and its recent refusals (`GET /api/v1/datasets/{ds}/settings/validation`).
     pub async fn write_validation(&self, options: &AdminOptions) -> Result<ValidationStatus> {
-        self.admin_call(&routes::GET_VALIDATION, &[], &options.call)
-            .await
+        self.admin_call(
+            &routes::GET_SETTINGS,
+            &[("kind", "validation")],
+            &options.call,
+        )
+        .await
     }
 
     /// Validate every write from now on. [`ValidationConfig`] and
@@ -230,15 +234,23 @@ impl Dataset {
         body: &ValidationConfigRequest,
         options: &AdminOptions,
     ) -> Result<ValidationStatus> {
-        let mut request = self.admin(&routes::SET_VALIDATION, &[], &options.call)?;
+        let mut request = self.admin(
+            &routes::PUT_SETTINGS,
+            &[("kind", "validation")],
+            &options.call,
+        )?;
         request.body(json_body(body)?);
         self.admin_send(request).await
     }
 
     /// Remove the write-time guard.
     pub async fn clear_write_validation(&self, options: &AdminOptions) -> Result<()> {
-        self.admin_empty(&routes::DELETE_VALIDATION, &[], &options.call)
-            .await
+        self.admin_empty(
+            &routes::RESET_SETTINGS,
+            &[("kind", "validation")],
+            &options.call,
+        )
+        .await
     }
 }
 

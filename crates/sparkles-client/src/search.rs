@@ -55,7 +55,7 @@ impl TextSearchOptions {
 call_options!(TextSearchOptions);
 
 impl Dataset {
-    /// Full-text search over the indexed literals (`GET /{ds}/text`).
+    /// Full-text search over the indexed literals (`GET /api/v1/datasets/{ds}/search/text`).
     pub async fn text_search(&self, query: &str, options: &TextSearchOptions) -> Result<TextHits> {
         let mut request = self.admin(&routes::TEXT_SEARCH, &[], &options.call)?;
         request.param("q", query);
@@ -77,7 +77,7 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// Rank the entities each mention may name (`POST /{ds}/memory/link`). The search is a
+    /// Rank the entities each mention may name (`POST /api/v1/datasets/{ds}/memory/link`). The search is a
     /// read, so the client retries it as one.
     pub async fn link_entities(
         &self,
@@ -90,7 +90,7 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// Recall the facts around a question or seed entities (`POST /{ds}/recall`), found by
+    /// Recall the facts around a question or seed entities (`POST /api/v1/datasets/{ds}/memory/recall`), found by
     /// text and vector search. It is a read.
     pub async fn recall(
         &self,
@@ -103,7 +103,7 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// The state of the full-text index (`GET /$/text/{ds}`).
+    /// The state of the full-text index (`GET /api/v1/datasets/{ds}/indexes/text`).
     pub async fn text_index(&self, options: &AdminOptions) -> Result<TextStatus> {
         self.admin_call(&routes::TEXT_STATUS, &[], &options.call)
             .await
@@ -132,7 +132,7 @@ impl Dataset {
             .await
     }
 
-    /// The dataset's vector indexes and the memory they use (`GET /$/vector/{ds}`).
+    /// The dataset's vector indexes and the memory they use (`GET /api/v1/datasets/{ds}/indexes/vector`).
     pub async fn vector_indexes(&self, options: &AdminOptions) -> Result<VectorStatus> {
         self.admin_call(&routes::LIST_VECTORS, &[], &options.call)
             .await

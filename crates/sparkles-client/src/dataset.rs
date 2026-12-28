@@ -284,7 +284,7 @@ impl Dataset {
         }
     }
 
-    /// Upload RDF files and CSV or TSV tables in one commit (`POST /{ds}/upload`).
+    /// Upload RDF files and CSV or TSV tables in one commit (`POST /api/v1/datasets/{ds}/upload`).
     pub async fn upload(&self, parts: Vec<UploadPart>, opts: &UploadOptions) -> Result<Receipt> {
         self.load_with(Load::Multipart(parts), opts).await
     }
@@ -461,7 +461,7 @@ impl Dataset {
         QueryResults::from_response(self.client.send(r).await?).await
     }
 
-    /// The stored queries, without their text (`GET /$/queries/{ds}`).
+    /// The stored queries, without their text (`GET /api/v1/datasets/{ds}/stored-queries`).
     pub async fn stored_queries(&self) -> Result<Value> {
         let r = self.client.op_req(&routes::LIST_STORED, &self.params())?;
         read_json(self.client.send(r).await?).await
@@ -473,7 +473,7 @@ impl Dataset {
         read_typed(self.client.send(r).await?).await
     }
 
-    /// A stored query's definition (`GET /$/queries/{ds}/{name}`).
+    /// A stored query's definition (`GET /api/v1/datasets/{ds}/stored-queries/{name}`).
     pub async fn stored_query(&self, name: &str) -> Result<Value> {
         let r = self
             .client
@@ -489,7 +489,7 @@ impl Dataset {
         read_typed(self.client.send(r).await?).await
     }
 
-    /// Store a query's definition as its next version (`PUT /$/queries/{ds}/{name}`).
+    /// Store a query's definition as its next version (`PUT /api/v1/datasets/{ds}/stored-queries/{name}`).
     pub async fn put_stored_query(&self, name: &str, definition: &Value) -> Result<Value> {
         let mut r = self
             .client
@@ -552,13 +552,13 @@ impl Dataset {
 
     // ------------------------------------------------------ admin of one dataset ----
 
-    /// The dataset's description (`GET /$/datasets/{ds}`).
+    /// The dataset's description (`GET /api/v1/datasets/{ds}`).
     pub async fn info(&self) -> Result<DatasetInfo> {
         let r = self.client.op_req(&routes::GET_DATASET, &self.params())?;
         read_typed(self.client.send(r).await?).await
     }
 
-    /// The dataset's statistics (`GET /$/stats/{ds}`), at a past state if given.
+    /// The dataset's statistics (`GET /api/v1/datasets/{ds}/stats`), at a past state if given.
     pub async fn stats(&self, at: Option<At>) -> Result<Value> {
         let mut r = self.client.op_req(&routes::DATASET_STATS, &self.params())?;
         if let Some(a) = at {
@@ -577,7 +577,7 @@ impl Dataset {
     }
 
     /// The schema report: classes and predicates with their counts and declarations
-    /// (`GET /$/schema/{ds}`).
+    /// (`GET /api/v1/datasets/{ds}/schema`).
     pub async fn schema(&self, at: Option<At>) -> Result<Value> {
         let mut r = self.client.op_req(&routes::SCHEMA, &self.params())?;
         if let Some(a) = at {
@@ -597,7 +597,7 @@ impl Dataset {
         read_typed(self.client.send(r).await?).await
     }
 
-    /// The dataset's backups in the backup repositories (`GET /$/backups/{ds}`).
+    /// The dataset's backups in the backup repositories (`GET /api/v1/datasets/{ds}/backups`).
     pub async fn backups(&self) -> Result<Value> {
         let r = self
             .client
@@ -614,7 +614,7 @@ impl Dataset {
     }
 
     /// Start Fuseki's N-Quads backup into the server's `backups` directory
-    /// (`POST /$/backup/{ds}`), and return its task.
+    /// (`POST /api/v1/datasets/{ds}/dumps`), and return its task.
     pub async fn backup_nquads(&self) -> Result<Task> {
         let r = self.client.op_req(&routes::BACKUP_NQUADS, &self.params())?;
         read_typed(self.client.send(r).await?).await

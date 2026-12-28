@@ -299,7 +299,7 @@ async fn a_preauth_refusal_counts_only_for_an_operation_under_the_policy() {
 
             let (base, mock) = start(vec![(status, ONE_SECOND, PREAUTH), STOP]).await;
             let error = connect(&base)
-                .call_json(Method::POST, "/$/compact/ds", &[], None)
+                .call_json(Method::POST, "/api/v1/datasets/ds/compact", &[], None)
                 .await
                 .unwrap_err();
             assert_eq!(error.status(), Some(status));

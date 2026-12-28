@@ -47,7 +47,7 @@ pub struct Commit {
     pub extra: Map<String, Value>,
 }
 
-/// A page of `GET /$/commits/{ds}`.
+/// A page of `GET /api/v1/datasets/{ds}/commits`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitList {
@@ -63,7 +63,7 @@ pub struct CommitList {
     pub extra: Map<String, Value>,
 }
 
-/// A background task of `/$/tasks`.
+/// A background task of `/api/v1/server/tasks`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -125,7 +125,7 @@ pub struct DatasetInfo {
     pub extra: Map<String, Value>,
 }
 
-/// `GET /$/server`.
+/// `GET /api/v1/server`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerInfo {
@@ -140,7 +140,7 @@ pub struct ServerInfo {
     pub extra: Map<String, Value>,
 }
 
-/// `GET /$/whoami`.
+/// `GET /api/v1/auth/me`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Whoami {
@@ -173,7 +173,7 @@ pub struct Principal {
     pub extra: Map<String, Value>,
 }
 
-/// `GET /$/commits/{ds}/{ref}`: one commit and its dataset.
+/// `GET /api/v1/datasets/{ds}/commits/{ref}`: one commit and its dataset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommitResponse {
@@ -182,7 +182,7 @@ pub(crate) struct CommitResponse {
     pub dataset_id: String,
 }
 
-/// `GET /$/datasets`.
+/// `GET /api/v1/datasets`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DatasetList {
     pub datasets: Vec<DatasetInfo>,

@@ -34,11 +34,11 @@ async fn fixture() -> Client {
     let text_calls = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route(
-            "/$/compact/ds",
+            "/api/v1/datasets/ds/compact",
             post(move || async move { Json(task("queued")) }),
         )
         .route(
-            "/$/tasks/c",
+            "/api/v1/server/tasks/c",
             get(move || async move {
                 let mut value = task("running");
                 value["progress"] = json!(0.25);
@@ -47,7 +47,7 @@ async fn fixture() -> Client {
             }),
         )
         .route(
-            "/$/vector/ds/gone",
+            "/api/v1/datasets/ds/indexes/vector/gone",
             get(move || {
                 let count = calls.fetch_add(1, Ordering::SeqCst);
                 async move {
@@ -63,19 +63,19 @@ async fn fixture() -> Client {
             }),
         )
         .route(
-            "/$/vector/ds/building",
+            "/api/v1/datasets/ds/indexes/vector/building",
             get(|| async { Json(json!({"state":"building","name":"building","progress":0.1})) }),
         )
         .route(
-            "/$/vector/ds/failed",
+            "/api/v1/datasets/ds/indexes/vector/failed",
             get(|| async { Json(json!({"state":"over-budget","message":"index failed"})) }),
         )
         .route(
-            "/$/geo/ds",
+            "/api/v1/datasets/ds/indexes/geo",
             get(|| async { Json(json!({"enabled":false})) }),
         )
         .route(
-            "/$/text/ds",
+            "/api/v1/datasets/ds/indexes/text",
             get(move || {
                 let state = if text_calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     "rebuilding"
@@ -86,7 +86,7 @@ async fn fixture() -> Client {
             }),
         )
         .route(
-            "/$/vector/ds/stalled",
+            "/api/v1/datasets/ds/indexes/vector/stalled",
             get(|| async { std::future::pending::<String>().await }),
         );
     tokio::spawn(async move {

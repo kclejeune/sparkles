@@ -127,15 +127,13 @@ impl PickPreviewOptions {
         self
     }
 
-    fn apply(&self, request: &mut Req) {
-        if let Some(unit) = &self.conflicts {
-            request.param("conflicts", unit.clone());
-        }
-        if let Some(rule) = &self.on_conflict {
-            request.param("onConflict", rule.clone());
-        }
-        if let Some(limit) = self.limit {
-            request.param("limit", limit.to_string());
+    fn body(&self) -> PickRequest {
+        PickRequest {
+            dry_run: Some(true),
+            conflicts: self.conflicts.clone(),
+            on_conflict: self.on_conflict.clone(),
+            limit: self.limit.map(i128::from),
+            ..Default::default()
         }
     }
 }
@@ -155,7 +153,7 @@ fn refuse_dry_run(dry_run: Option<bool>) -> Result<()> {
 const RESPOND_ASYNC: &str = "respond-async";
 
 impl Dataset {
-    /// One page of the change feed (`GET /{ds}/changes`): the commits after a given one,
+    /// One page of the change feed (`GET /api/v1/datasets/{ds}/change-feed`): the commits after a given one,
     /// each with its net quads.
     pub async fn changes(&self, options: &ChangesOptions) -> Result<ChangeFeed> {
         let mut request = self.admin(&routes::CHANGES, &[], &options.call)?;
@@ -171,7 +169,7 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// Start copying this dataset to a new one (`POST /$/datasets/{ds}/clone`). The task's
+    /// Start copying this dataset to a new one (`POST /api/v1/datasets/{ds}/clone`). The task's
     /// `detail` describes the clone.
     pub async fn clone_dataset(&self, body: &CloneRequest, options: &AdminOptions) -> Result<Task> {
         let mut request = self.admin(&routes::CLONE_DATASET, &[], &options.call)?;
@@ -203,36 +201,42 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// What merging the branch `source` would do (`GET /$/merge/{ds}`), without writing.
+    /// What merging the branch `source` would do (`POST /api/v1/datasets/{ds}/merge`), without writing.
     pub async fn preview_merge(
         &self,
         source: &str,
         options: &MergePreviewOptions,
     ) -> Result<MergeResult> {
-        let mut request = self.admin(&routes::PREVIEW_MERGE, &[], &options.call)?;
-        request.param("source", source);
-        if let Some(target) = &options.target {
-            request.param("target", target.clone());
+        let request = self.admin(&routes::MERGE, &[], &options.call)?;
+        let mut body = MergeRequest::new(source);
+        body.dry_run = Some(true);
+        body.target = options.target.clone();
+        body.conflicts = options.conflicts.clone();
+        body.on_conflict = options.on_conflict.clone();
+        body.squash = options.squash;
+        body.exempt = (!options.exempt.is_empty()).then(|| options.exempt.clone());
+        body.limit = options.limit.map(i128::from);
+        body.entailments = options.entailments;
+        self.merge_preview(request, &body).await
+    }
+
+    async fn merge_preview(
+        &self,
+        mut request: Req,
+        body: &impl serde::Serialize,
+    ) -> Result<MergeResult> {
+        // A dry run wraps the merge fields. An up-to-date target returns them directly.
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Preview {
+            Report { merge: MergeResult },
+            Unchanged(MergeResult),
         }
-        if let Some(unit) = &options.conflicts {
-            request.param("conflicts", unit.clone());
+        request.body(json_body(body)?);
+        request.safe = true;
+        match self.admin_send(request).await? {
+            Preview::Report { merge } | Preview::Unchanged(merge) => Ok(merge),
         }
-        if let Some(rule) = &options.on_conflict {
-            request.param("onConflict", rule.clone());
-        }
-        if let Some(squash) = options.squash {
-            request.param("squash", squash.to_string());
-        }
-        for predicate in &options.exempt {
-            request.param("exempt", predicate.clone());
-        }
-        if let Some(limit) = options.limit {
-            request.param("limit", limit.to_string());
-        }
-        if let Some(entailments) = options.entailments {
-            request.param("entailments", entailments.to_string());
-        }
-        self.admin_send(request).await
     }
 
     fn merge_request(&self, body: &MergeRequest, options: &AdminOptions) -> Result<Req> {
@@ -265,11 +269,10 @@ impl Dataset {
         branch: Option<&str>,
         options: &PickPreviewOptions,
     ) -> Result<MergeResult> {
-        let mut request = self.admin(&routes::PREVIEW_CHERRY_PICK, &[], &options.call)?;
+        let mut request = self.admin(&routes::CHERRY_PICK, &[], &options.call)?;
         request.param("source", source);
         select_commit(&mut request, commit, branch);
-        options.apply(&mut request);
-        self.admin_send(request).await
+        self.merge_preview(request, &options.body()).await
     }
 
     fn pick_request(
@@ -323,10 +326,9 @@ impl Dataset {
         branch: Option<&str>,
         options: &PickPreviewOptions,
     ) -> Result<MergeResult> {
-        let mut request = self.admin(&routes::PREVIEW_REVERT, &[], &options.call)?;
+        let mut request = self.admin(&routes::REVERT, &[], &options.call)?;
         select_commit(&mut request, commit, branch);
-        options.apply(&mut request);
-        self.admin_send(request).await
+        self.merge_preview(request, &options.body()).await
     }
 
     /// Undo one commit with a new commit on `branch`, `main` when it is `None`.

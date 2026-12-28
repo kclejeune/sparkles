@@ -402,7 +402,7 @@ async fn multipart_preflight_and_unknown_receipts_do_not_replay_writes() {
     let app = Router::new()
         // Consume the tiny upload before answering. An early response can
         // interrupt the file stream before the client receives the receipt.
-        .route("/ds/upload", axum::routing::post(|State(hits): State<Arc<AtomicUsize>>, _: axum::body::Bytes| async move {
+        .route("/api/v1/datasets/ds/upload", axum::routing::post(|State(hits): State<Arc<AtomicUsize>>, _: axum::body::Bytes| async move {
             let response = r#"{"dataset":"ds","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":true}}"#;
             match hits.fetch_add(1, Ordering::Relaxed) {
                 0 => reply(200, &[("content-type", "application/json")], "not json"),

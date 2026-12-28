@@ -38,7 +38,7 @@ impl SettingsOptions {
 call_options!(SettingsOptions);
 
 impl Dataset {
-    /// Every kind of settings of the dataset (`GET /$/settings/{ds}`).
+    /// Every kind of settings of the dataset (`GET /api/v1/datasets/{ds}/settings`).
     pub async fn settings(&self, options: &AdminOptions) -> Result<DatasetSettings> {
         self.admin_call(&routes::DATASET_SETTINGS, &[], &options.call)
             .await
@@ -112,9 +112,9 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// The dataset's storage quota and use (`GET /$/quota/{ds}`).
+    /// The dataset's storage quota and use (`GET /api/v1/datasets/{ds}/settings/quota`).
     pub async fn quota(&self, options: &AdminOptions) -> Result<DatasetQuota> {
-        self.admin_call(&routes::GET_QUOTA, &[], &options.call)
+        self.admin_call(&routes::GET_SETTINGS, &[("kind", "quota")], &options.call)
             .await
     }
 
@@ -124,21 +124,25 @@ impl Dataset {
         body: &QuotaRequest,
         options: &AdminOptions,
     ) -> Result<DatasetQuota> {
-        let mut request = self.admin(&routes::SET_QUOTA, &[], &options.call)?;
+        let mut request = self.admin(&routes::PUT_SETTINGS, &[("kind", "quota")], &options.call)?;
         request.body(json_body(body)?);
         self.admin_send(request).await
     }
 
     /// Return the dataset to the server's default quota.
     pub async fn clear_quota(&self, options: &AdminOptions) -> Result<DatasetQuota> {
-        self.admin_call(&routes::DELETE_QUOTA, &[], &options.call)
+        self.admin_call(&routes::RESET_SETTINGS, &[("kind", "quota")], &options.call)
             .await
     }
 
-    /// The automatic compaction policy and its state (`GET /$/compaction/{ds}`).
+    /// The automatic compaction policy and its state (`GET /api/v1/datasets/{ds}/settings/compaction`).
     pub async fn compaction(&self, options: &AdminOptions) -> Result<CompactionStatus> {
-        self.admin_call(&routes::GET_COMPACTION, &[], &options.call)
-            .await
+        self.admin_call(
+            &routes::GET_SETTINGS,
+            &[("kind", "compaction")],
+            &options.call,
+        )
+        .await
     }
 
     /// Set the dataset's own compaction policy. Omitted members follow the server's.
@@ -147,18 +151,26 @@ impl Dataset {
         body: &CompactionPolicy,
         options: &AdminOptions,
     ) -> Result<CompactionStatus> {
-        let mut request = self.admin(&routes::SET_COMPACTION, &[], &options.call)?;
+        let mut request = self.admin(
+            &routes::PUT_SETTINGS,
+            &[("kind", "compaction")],
+            &options.call,
+        )?;
         request.body(json_body(body)?);
         self.admin_send(request).await
     }
 
     /// Return the dataset to the server's compaction policy.
     pub async fn clear_compaction(&self, options: &AdminOptions) -> Result<CompactionStatus> {
-        self.admin_call(&routes::DELETE_COMPACTION, &[], &options.call)
-            .await
+        self.admin_call(
+            &routes::RESET_SETTINGS,
+            &[("kind", "compaction")],
+            &options.call,
+        )
+        .await
     }
 
-    /// The transfers of the dataset's index to the segment tier (`GET /$/tiering/{ds}`).
+    /// The transfers of the dataset's index to the segment tier (`GET /api/v1/datasets/{ds}/tiering`).
     pub async fn tiering(&self, options: &AdminOptions) -> Result<TieringStatus> {
         self.admin_call(&routes::GET_TIERING, &[], &options.call)
             .await

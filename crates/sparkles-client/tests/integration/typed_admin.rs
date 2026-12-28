@@ -56,21 +56,21 @@ async fn handle(State(mock): State<Mock>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let bytes = to_bytes(body, 64 * 1024).await.unwrap();
     let path = parts.uri.path();
-    let value = if path == "/$/stats" {
+    let value = if path == "/api/v1/server/stats" {
         json!({"datasets": {"/my ds": {"Requests": 2, "RequestsGood": 1, "RequestsBad": 1, "endpoints": {"sparql": {"Requests": 2, "RequestsGood": 1, "RequestsBad": 1, "operation": "query", "description": "SPARQL"}}}}})
-    } else if path == "/$/backups-list" {
+    } else if path == "/api/v1/server/dumps" {
         json!({"backups": ["first.nq"], "new": true})
-    } else if path.starts_with("/$/schema/") {
+    } else if path.ends_with("/schema") {
         schema()
-    } else if path == "/$/stats/bad" {
+    } else if path == "/api/v1/datasets/bad/stats" {
         json!({"name": "bad", "quads": "not an integer"})
-    } else if path.starts_with("/$/stats/") {
+    } else if path.ends_with("/stats") {
         json!({"name": "my ds", "quads": 3, "quota": null, "new": true})
-    } else if path.starts_with("/$/backups/") {
+    } else if path.ends_with("/backups") {
         json!({"dataset": "my ds", "datasetId": "uuid", "backups": [backup()], "new": true})
     } else if path.ends_with("by%2Fname") {
         stored()
-    } else if path.starts_with("/$/queries/") {
+    } else if path.ends_with("/stored-queries") {
         let mut summary = stored();
         summary.as_object_mut().unwrap().remove("query");
         json!({"dataset": "my ds", "queries": [summary]})
@@ -152,10 +152,13 @@ async fn typed_calls_preserve_the_wire_contract_and_untyped_api() {
     {
         let seen = mock.0.lock().unwrap();
         assert_eq!(seen.len(), 8);
-        assert_eq!(seen[2].uri, "/$/stats/my%20ds?at=commit%3A7");
-        assert_eq!(seen[3].uri, "/$/schema/my%20ds?at=commit%3A7");
+        assert_eq!(seen[2].uri, "/api/v1/datasets/my%20ds/stats?at=commit%3A7");
+        assert_eq!(seen[3].uri, "/api/v1/datasets/my%20ds/schema?at=commit%3A7");
         assert_eq!(seen[3].accept, "application/json");
-        assert_eq!(seen[6].uri, "/$/queries/my%20ds/by%2Fname");
+        assert_eq!(
+            seen[6].uri,
+            "/api/v1/datasets/my%20ds/stored-queries/by%2Fname"
+        );
         assert_eq!(seen[6].method, Method::PUT);
         assert_eq!(seen[6].body["new"], json!({"server": true}));
         assert_eq!(seen[6].body["parameters"]["limit"]["default"], 3);
@@ -164,7 +167,7 @@ async fn typed_calls_preserve_the_wire_contract_and_untyped_api() {
     let raw: Value = ds.stats(None).await.unwrap();
     assert_eq!(raw["quads"], 3);
     let raw = client
-        .call_json(Method::GET, "/$/backups-list", &[], None)
+        .call_json(Method::GET, "/api/v1/server/dumps", &[], None)
         .await
         .unwrap();
     assert_eq!(raw["new"], true);

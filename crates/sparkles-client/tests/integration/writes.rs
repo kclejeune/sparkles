@@ -115,7 +115,7 @@ async fn one_shot_and_staged_writes_obey_refusal_and_redirect_rules() {
                 request.headers["content-type"],
                 "application/rdf-patch+thrift"
             );
-            assert_eq!(request.uri, "/ds/patch?receipt=true");
+            assert_eq!(request.uri, "/api/v1/datasets/ds/patch?receipt=true");
         }
     }
 }
@@ -215,7 +215,7 @@ async fn multipart_readers_share_one_budget_and_veto_replay_together() {
     let sent = log.lock().unwrap();
     assert_eq!(sent.len(), 2);
     for r in sent.iter() {
-        assert_eq!(r.uri, "/ds/upload?receipt=true");
+        assert_eq!(r.uri, "/api/v1/datasets/ds/upload?receipt=true");
         // Parse multipart parts using the request's boundary so a random hex boundary
         // containing "abc" cannot affect the payload count.
         let content_type = r.headers["content-type"].to_str().unwrap();
