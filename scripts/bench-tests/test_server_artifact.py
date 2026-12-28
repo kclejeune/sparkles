@@ -955,6 +955,49 @@ class ReleasePreflight(unittest.TestCase):
             publish.tags("latest", "", [])
         self.assertIn(b"/Count 1", images.pdf())
 
+    def test_image_ocr_smoke_uses_current_cli_flags_and_verifies_page_count(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append([str(part) for part in command])
+            stdout = ""
+            if command[1] == "inspect":
+                if "--format={{json .State}}" in command:
+                    stdout = json.dumps({"Running": True, "Health": {"Status": "healthy"}})
+                else:
+                    stdout = json.dumps({
+                        "User": "10001:10001",
+                        "Env": ["PDFIUM_LIB_PATH=/lib/pdfium.so", "ORT_DYLIB_PATH=/lib/ort.so"],
+                    })
+            elif command[1] == "cp":
+                dest = Path(command[-1])
+                if not str(dest).startswith("sparkles-image-"):
+                    dest.write_bytes(b"lib")
+            elif command[1] == "port":
+                stdout = "127.0.0.1:3030"
+            elif command[1] == "exec" and command[3:] == ["sparkles", "--version"]:
+                stdout = "sparkles 0.1.0"
+            elif command[1] == "exec" and command[3:5] == ["sparkles", "query"]:
+                stdout = json.dumps({"results": {"bindings": [{"pages": {"value": "1"}}]}})
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+
+        with patch.object(images.subprocess, "run", side_effect=fake_run), \
+                patch.object(images.installed, "Queries") as queries, \
+                patch.object(images.installed, "exercise"):
+            queries.return_value.request.return_value = (b"", "")
+            images.smoke("sparkles:test-ocr", "0.1.0", ocr=True)
+
+        execs = [call[3:] for call in calls if call[1] == "exec"]
+        self.assertIn(["sparkles", "load", "--create", "--store", "/tmp/document", "/tmp/init.nt"], execs)
+        self.assertIn(["sparkles", "ai", "ingest", "--store", "/tmp/document",
+                       "--mode", "auto", "--no-extract", "docs", "/tmp/page.pdf"], execs)
+        query_call = next(call for call in execs if call[:2] == ["sparkles", "query"])
+        self.assertEqual(query_call[:6], ["sparkles", "query", "--store", "/tmp/document", "--format", "json"])
+        self.assertIn("<urn:x-sparkles:pageStart>", query_call[6])
+        for retired in ("--json", "--loc", "--data", "--results", "--out", "--global"):
+            for call in execs:
+                self.assertNotIn(retired, call)
+
     def test_rolling_tags_wait_for_published_release_and_installed_smokes(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         early, promote = workflow.split("\n  promote:\n")

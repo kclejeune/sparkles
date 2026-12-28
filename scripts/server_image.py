@@ -80,9 +80,13 @@ def smoke(image, version, ocr=False):
                 triples.write_text("<urn:a> <urn:b> <urn:c> .\n")
                 docker("cp", triples, f"{name}:/tmp/init.nt")
                 docker("exec", name, "sparkles", "load", "--create", "--store", "/tmp/document", "/tmp/init.nt")
-                result = json.loads(docker("exec", name, "sparkles", "ai", "ingest", "--store", "/tmp/document",
-                                           "--no-extract", "--json", "docs", "/tmp/page.pdf"))
-                require(len(result["result"]["pages"]) == 1, "PDF conversion failed")
+                docker("exec", name, "sparkles", "ai", "ingest", "--store", "/tmp/document",
+                       "--mode", "auto", "--no-extract", "docs", "/tmp/page.pdf")
+                result = json.loads(docker("exec", name, "sparkles", "query", "--store", "/tmp/document",
+                                           "--format", "json",
+                                           "SELECT (COUNT(?n) AS ?pages) WHERE { "
+                                           "GRAPH ?g { ?r <urn:x-sparkles:pageStart> ?n } }"))
+                require(result["results"]["bindings"][0]["pages"]["value"] == "1", "PDF conversion failed")
     finally:
         docker("logs", name, check=False)
         docker("rm", "-fv", name, check=False)
