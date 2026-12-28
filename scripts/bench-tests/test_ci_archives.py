@@ -1,4 +1,5 @@
 """Check the manifest and the filters that consume each CI archive."""
+import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 from collections import Counter
 import json
 from pathlib import Path
