@@ -288,7 +288,7 @@ Three syntactic features make this pattern valid and concise for retrieving outg
 - **Variable predicate (`?p`):** matches every outgoing predicate of `?s` without listing property IRIs individually.
 - **Shared-subject semicolon (`;`):** joins both patterns on `?s` without repeating the subject variable.
 - **Optional `WHERE`:** SPARQL grammar allows omitting the `WHERE` keyword immediately before the outer `{ ... }` block.
-- **Path scheduling and wide scans:** planners that reorder property paths ahead of wide triple patterns evaluate the selective path first and probe outgoing triples by subject. When an engine plans triple-pattern leaves before attaching property paths (as Sparkles does in a single basic graph pattern), an unrestricted `?s ?p ?o` leaf can drive a full scan unless the selective path is isolated in a subquery (such as `SELECT DISTINCT ?s { ?s rdfs:subClassOf+ GO:0005575 }`) or constrained by another selective triple pattern.
+- **Path scheduling and wide scans:** planners that reorder property paths ahead of wide triple patterns evaluate the selective path first and probe outgoing triples by subject. When an engine plans triple-pattern leaves before attaching property paths (as Sparkles does in a single basic graph pattern), an unrestricted `?s ?p ?o` leaf can drive a full scan. Isolating the selective path in a `SELECT DISTINCT` subquery or adding another selective triple pattern can make an index join attractive; check the resulting plan with `EXPLAIN`.
 
 ### Automatic query optimization
 
