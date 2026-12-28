@@ -1530,7 +1530,7 @@ manual **compatibility-features** input.
 | Checks | Formatting of the Rust, UI, JavaScript and shell sources, shellcheck, the cited doc paths, the benchmark scripts' tests, the license notices, the generated TypeScript client against `docs/openapi.json`, the API compatibility inventory and checker fixtures, and the UI's build, type check and unit tests. It compiles small tooling fixtures and leaves the workspace crates unbuilt. |
 | Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
 | Build tests | Three jobs build disjoint parts of the workspace with `scripts/ci-test-archive.sh`. The `rest` job also packages the debug server. |
-| Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
+| Doctests | The workspace's doctests, which nextest does not run. They run in parallel with the three test builds. |
 | Test | Standard runners use archive shards and a separate timing job. Large runners run tests in place. |
 | PKCS#11 mutual TLS | SoftHSM signs client handshakes for `sparkles-tls` and the debug CLI. The job checks the peer certificate and requires the CLI handshake to complete. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
@@ -1575,8 +1575,8 @@ the pinned commits in that script may need updates to the known-failure lists.
 
 On pull requests the Changes job compares the base and merge trees with rename
 detection disabled. For workspace sources, `scripts/ci-select.py` uses the reverse dependencies from
-`scripts/changed-crates.py` to select the affected test archives, Clippy and doctests.
-The timing, PKCS#11 and Jena client jobs follow the `rest` archive. Rust tests also read
+`scripts/changed-crates.py` to select the affected test builds, Clippy and doctests.
+The timing tests, PKCS#11 and Jena client jobs follow the `rest` selection. Rust tests also read
 UI JSON fixtures and the JVM and Node sources named by the binding parity check.
 Pull requests confined to ordinary documentation, website, deployment or Nix files run
 Checks and CI result alone. Shared inputs, manifests, workflows, unknown paths and
@@ -1834,17 +1834,22 @@ repository cache would evict entries that the next runs restore, including the t
 build's.
 
 The binding workflows use the same caches, with keys that
-also name the platform and the build profile. The JVM natives and the Node addon build on
+also name the platform and the build profile. The development builds of the JVM natives and the Node addon run on
 the runner and use both caches. Their rust-cache entry is kept for each platform and
 profile, and its cleanup keeps the binding workspace's dependencies. In the development profile the JVM build compiles
 the library and UniFFI generator together. JAR assembly and compatibility tests download
 the Kotlin sources generated from the Linux x86_64 library in the same run. The Linux wheels build in a
-container and cache only the object store. The Alpine addons cache
-only their Rustup, Cargo tool and pnpm downloads, and their store starts empty. A binding
-workflow saves only on a push to `main`, which builds the dev profile on Linux x86_64.
-Release tags and manual runs build the release profile and every platform from an empty
-store. `MBX_GC_MAX_SIZE` is 2 GiB for the bindings. The server candidate build saves no store, as
-[server artifact candidates](#server-artifact-candidates) describes.
+container and cache only the object store. Pushes to `main` save development
+stores on Linux x86_64 with a 2 GiB limit. Release tags and manual runs build the
+release profile on every platform.
+
+Linux release containers reuse Cargo downloads. JVM and Node containers also keep
+up to 512 MiB of Boxington objects each. The Alpine addon keeps Rustup and pnpm
+downloads. A manual release build on `main` seeds the binding caches for tags.
+The key separates each package, architecture, libc, builder digest and toolchain,
+and changes with the dependency locks. Only runs on `main` save these caches.
+Targets and unpacked incremental state stay out of the cache. The server builders
+cache only crate downloads and the clean runtime containers mount no build caches.
 
 Each main push adds a store of about 0.6 GB for the wheel, 0.55 GB for the addon and 0.5 GB
 for the natives, and the addon's and the natives' target entries are about 0.9 and 0.6 GB.
@@ -1872,11 +1877,10 @@ The timing archive contains the binaries with timing tests. Complementary group
 filters keep the other tests in those binaries on their regular shards.
 The build also packages the debug `sparkles` binary for the client tests.
 
-The Linux wheel and Alpine addon containers install the pinned Boxington version from
-checksum-verified portable binaries. They keep the store under `.cache/mbx` in the
-checkout, use a separate compiler-shim directory and turn the link cache off. Container-built
-files are returned to the runner's ownership before the runner's Boxington collects the
-wheel's store and saves it. Alpine keeps separate Rustup and pnpm download caches.
+The Linux wheel, JVM and Node build containers install the pinned Boxington
+version from checksum-verified portable binaries. They use a separate compiler
+shim directory and turn the link cache off. Cache files return to the runner's
+ownership before a save.
 
 Local builds use Boxington's default learned incremental reuse and managed targets.
 CI uses Boxington's CI defaults, which disable learned and Cargo incremental reuse

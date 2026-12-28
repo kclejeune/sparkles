@@ -8,6 +8,7 @@ on:
     branches: [main]
     tags: ['v*', "jvm-v*"]
     paths: &paths
+      - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
       - "scripts/server_publish.py"
@@ -149,17 +150,13 @@ jobs:
       - uses: ./.github/actions/binding-tools
       - name: Disk space before build
         run: df -h "$GITHUB_WORKSPACE"
-      # Release builds use the manylinux container, which fixes the glibc floor and audits it.
-      # The container starts without the restored caches, so pushes to main and pull requests
-      # build the dev profile on the runner, and the tests below reuse that target.
+      - name: Build and audit release bindings against glibc 2.28
+        if: runner.os == 'Linux' && env.JVM_PROFILE == 'release'
+        uses: ./.github/actions/linux-release
+        with: {kind: jvm, abi: gnu}
       - name: Build native library and generate matching bindings
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == Linux && "$JVM_PROFILE" != dev ]]; then
-            scripts/ci-linux-artifact.sh jvm gnu
-          else
-            SPARKLES_JVM_LOCKED=1 scripts/jvm-native.sh
-          fi
+        if: runner.os != 'Linux' || env.JVM_PROFILE != 'release'
+        run: SPARKLES_JVM_LOCKED=1 scripts/jvm-native.sh
       - name: Disk space after build
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"

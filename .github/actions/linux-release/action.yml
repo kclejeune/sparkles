@@ -1,0 +1,72 @@
+name: Linux release build
+description: Build in the pinned container with a separate cache for each architecture and libc.
+inputs:
+  kind:
+    description: server, jvm or node
+    required: true
+  abi:
+    description: gnu or musl
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: builder
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        ABI: ${{ inputs.abi }}
+        TOOLCHAIN: ${{ hashFiles('rust-toolchain.toml', 'scripts/install-mbx-container.sh') }}
+      run: |
+        if [[ "$KIND-$ABI" == node-musl ]]; then
+          image=node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+        else
+          image=$(scripts/ci-linux-artifact.sh "$KIND" "$ABI" --image)
+        fi
+        [[ "$image" =~ @sha256:([0-9a-f]{64})$ ]]
+        echo "prefix=linux-release-$KIND-$(uname -m)-$ABI-${BASH_REMATCH[1]}-$TOOLCHAIN-" >> "$GITHUB_OUTPUT"
+        echo "image=$image" >> "$GITHUB_OUTPUT"
+        mkdir "$RUNNER_TEMP/release-cache"
+    # Only main seeds these entries. Tag builds can reuse main's cache.
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      id: cache
+      if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+      with:
+        path: |
+          ${{ runner.temp }}/release-cache/cargo/registry/cache
+          ${{ runner.temp }}/release-cache/mbx/*
+          !${{ runner.temp }}/release-cache/mbx/targets
+          !${{ runner.temp }}/release-cache/mbx/incremental
+          ${{ runner.temp }}/release-cache/pnpm
+          ${{ runner.temp }}/release-cache/rustup
+        key: ${{ steps.builder.outputs.prefix }}${{ hashFiles('Cargo.lock', 'crates/sparkles-ffi/Cargo.lock', 'crates/sparkles-node/Cargo.lock', 'js/pnpm-lock.yaml') }}
+        restore-keys: ${{ steps.builder.outputs.prefix }}
+    - shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        ABI: ${{ inputs.abi }}
+        IMAGE: ${{ steps.builder.outputs.image }}
+        SPARKLES_RELEASE_CACHE: ${{ runner.temp }}/release-cache
+      run: |
+        if [[ "$KIND-$ABI" == node-musl ]]; then
+          docker run --rm -e CI=true -e NODE_PROFILE -e MBX_CACHE_LINKS=0 \
+            -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED \
+            -e MBX_CACHE_DIR=/cache/mbx -e MBX_SHIMS_DIR=/tmp/container-shims \
+            -v "$SPARKLES_RELEASE_CACHE:/cache" -v "$PWD:/work" -w /work "$IMAGE" \
+            sh -ec 'apk add --no-cache bash; exec bash scripts/ci-node-musl.sh'
+        else
+          scripts/ci-linux-artifact.sh "$KIND" "$ABI"
+        fi
+    - if: always() && steps.builder.outcome == 'success'
+      shell: bash
+      run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/release-cache"
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: |
+          ${{ runner.temp }}/release-cache/cargo/registry/cache
+          ${{ runner.temp }}/release-cache/mbx/*
+          !${{ runner.temp }}/release-cache/mbx/targets
+          !${{ runner.temp }}/release-cache/mbx/incremental
+          ${{ runner.temp }}/release-cache/pnpm
+          ${{ runner.temp }}/release-cache/rustup
+        key: ${{ steps.cache.outputs.cache-primary-key }}

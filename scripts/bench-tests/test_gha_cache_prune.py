@@ -95,7 +95,23 @@ class WorkflowTest(unittest.TestCase):
 
     def test_server_candidates_keep_no_store(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
-        self.assertNotIn("actions/cache", workflow)
+        self.assertNotIn("mbx-store-", workflow)
+        self.assertEqual(workflow.count("path: ~/.cargo/registry/cache"), 2)
+        self.assertIn("server-crates-x86_64-gnu-${{ env.SPARKLES_ARTIFACT_BUILDER_IMAGE }}-", workflow)
+
+    def test_linux_release_cache_trust_and_isolation(self):
+        action = (ROOT / ".github/actions/linux-release/action.yml").read_text()
+        self.assertIn('linux-release-$KIND-$(uname -m)-$ABI-${BASH_REMATCH[1]}-$TOOLCHAIN-', action)
+        self.assertIn("restore-keys: ${{ steps.builder.outputs.prefix }}", action)
+        self.assertIn("if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'", action)
+        self.assertIn("if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'", action)
+        self.assertEqual(action.count("!${{ runner.temp }}/release-cache/mbx/targets"), 2)
+        self.assertEqual(action.count("!${{ runner.temp }}/release-cache/mbx/incremental"), 2)
+        self.assertRegex(action, r"node:24-alpine@sha256:[0-9a-f]{64}")
+        for name, count in (("server-artifacts", 1), ("jvm-bindings", 1), ("node-packages", 2)):
+            workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+            self.assertEqual(workflow.count("uses: ./.github/actions/linux-release"), count)
+            self.assertIn("'.github/actions/linux-release/**'", workflow)
 
 
 if __name__ == "__main__":

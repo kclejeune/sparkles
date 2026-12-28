@@ -8,6 +8,7 @@ on:
     branches: [main]
     tags: ['v*', 'node-v*']
     paths: &paths
+      - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
       - "scripts/server_publish.py"
@@ -167,7 +168,8 @@ jobs:
         run: df -h "$GITHUB_WORKSPACE"
       - name: Build and audit GNU release addons against glibc 2.28
         if: runner.os == 'Linux' && env.NODE_PROFILE == 'release'
-        run: scripts/ci-linux-artifact.sh node gnu
+        uses: ./.github/actions/linux-release
+        with: {kind: node, abi: gnu}
       - name: Build native Node-API module
         if: runner.os != 'Linux' || env.NODE_PROFILE != 'release'
         working-directory: js/engine
@@ -326,36 +328,9 @@ jobs:
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # Rustup and pnpm remain tool caches. The container installs its own toolchain, and its
-      # Boxington builds in local mode into a store in the checkout, which starts empty.
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        id: musl-tools
-        with:
-          path: |
-            .cache/musl/cargo/bin
-            .cache/musl/rustup
-            .cache/musl/pnpm
-          key: node-musl-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'js/pnpm-lock.yaml') }}
-          restore-keys: node-musl-tools-${{ runner.os }}-${{ runner.arch }}-
       - name: Build and test the addon on Alpine
-        run: |
-          docker run --rm -e CI=true -e NODE_PROFILE -e MBX_CACHE_LINKS=0 \
-            -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED \
-            -e MBX_CACHE_DIR=/work/.cache/mbx -e MBX_SHIMS_DIR=/work/.cache/container-shims \
-            -v "$PWD:/work" -w /work node:24-alpine \
-            sh -ec 'apk add --no-cache bash; exec bash scripts/ci-node-musl.sh'
-      - name: Restore host ownership of container cache files
-        if: always()
-        run: |
-          if [ -d .cache ]; then sudo chown -R "$(id -u):$(id -g)" .cache; fi
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: github.ref == 'refs/heads/main' && steps.musl-tools.outputs.cache-hit != 'true'
-        with:
-          path: |
-            .cache/musl/cargo/bin
-            .cache/musl/rustup
-            .cache/musl/pnpm
-          key: ${{ steps.musl-tools.outputs.cache-primary-key }}
+        uses: ./.github/actions/linux-release
+        with: {kind: node, abi: musl}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: node-musl-${{ matrix.arch }}

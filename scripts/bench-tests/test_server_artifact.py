@@ -1128,7 +1128,7 @@ for arg in sys.argv:
             for tool in ("docker", "uname"):
                 (scripts / tool).chmod(0o755)
             for arch in ("x86_64", "aarch64"):
-                env = dict(os.environ, ARCH=arch, JVM_PROFILE="dev",
+                env = dict(os.environ, ARCH=arch, JVM_PROFILE="dev", SPARKLES_RELEASE_CACHE=temp,
                            PATH=str(scripts) + os.pathsep + os.environ["PATH"])
                 wrong_abi = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", "node", "musl"],
                                            env=env, capture_output=True, text=True, timeout=10)
@@ -1139,6 +1139,14 @@ for arg in sys.argv:
                                             env=env, capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     calls = [json.loads(line) for line in result.stdout.splitlines()]
+                    image = subprocess.check_output(
+                        ["bash", scripts / "ci-linux-artifact.sh", kind, abi, "--image"], env=env, text=True).strip()
+                    self.assertIn(image, calls[0])
+                    self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
+                    self.assertIn(f"{temp}:/cache", calls[0])
+                    self.assertEqual("MBX_CACHE_DIR=/cache/mbx" in calls[0], kind != "server")
+                    if kind == "server":
+                        self.assertNotIn(f"{temp}:/cache", calls[1])
                     self.assertIn("CARGO_BUILD_JOBS=2" if kind != "server" else "CARGO_BUILD_JOBS=1", calls[0])
                     if kind == "node":
                         cpu = "x64" if arch == "x86_64" else "arm64"

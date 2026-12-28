@@ -33,11 +33,25 @@ case $target in
     ;;
   *) exit 2 ;;
 esac
+if [ "${3:-}" = --image ]; then
+  echo "$image"
+  exit 0
+fi
+
+cache=()
+if [ -n "${SPARKLES_RELEASE_CACHE:-}" ]; then
+  # The server shares only crate downloads. Binding builds also reuse
+  # Boxington objects. No host targets or caches enter the runtime below.
+  cache=(-v "$SPARKLES_RELEASE_CACHE:/cache" -e CARGO_HOME=/cache/cargo)
+  if [ "$kind" != server ]; then
+    cache+=(-e MBX_CACHE_DIR=/cache/mbx -e MBX_CACHE_LINKS=0)
+  fi
+fi
 out=$PWD/.artifacts/$kind-$target
 mkdir -p .artifacts
 mkdir "$out"
 docker run --rm -i --memory 13g --memory-swap 15g --pids-limit 2048 \
-  -v "$PWD:/src:ro" -v "$out:/out" -w /build -e kind="$kind" -e abi="$abi" -e target="$target" -e JVM_PROFILE \
+  "${cache[@]}" -v "$PWD:/src:ro" -v "$out:/out" -w /build -e kind="$kind" -e abi="$abi" -e target="$target" -e JVM_PROFILE \
   -e builder="$image" -e CARGO_BUILD_JOBS="$jobs" -e CARGO_INCREMENTAL=0 \
   "$image" sh -ec '
     if [ "$abi" = musl ]; then
@@ -51,7 +65,7 @@ git -c safe.directory=/src -C /src archive HEAD | tar -x
 # The archive has no Git metadata, so the build scripts take the commit from here.
 SPARKLES_BUILD_COMMIT=$(git -c safe.directory=/src -C /src rev-parse --verify HEAD)
 export SPARKLES_BUILD_COMMIT
-export PATH=/opt/python/cp313-cp313/bin:$HOME/.cargo/bin:$PWD/scripts:$PATH
+export PATH=/opt/python/cp313-cp313/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PWD/scripts:$PATH
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path --default-toolchain none
 # shellcheck source=scripts/install-mbx-container.sh
 source scripts/install-mbx-container.sh
@@ -86,6 +100,9 @@ case $kind in
     ;;
   *) exit 2 ;;
 esac
+if [ "${MBX_CACHE_DIR:-}" = /cache/mbx ]; then
+  mbx gc --max-size 512MiB
+fi
 BUILD
 if [ "$kind" = node ]; then
   python3 scripts/server-artifact.py audit --arch "$arch" --kind node --binary "$out/libsparkles_node.so"

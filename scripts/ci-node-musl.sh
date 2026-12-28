@@ -2,20 +2,21 @@
 # Run inside the Alpine Node build container after its Bash bootstrap.
 set -euo pipefail
 apk add --no-cache curl build-base cmake perl git
-export CARGO_HOME=/work/.cache/musl/cargo RUSTUP_HOME=/work/.cache/musl/rustup
+export CARGO_HOME=/cache/cargo RUSTUP_HOME=/cache/rustup
 export PATH="$CARGO_HOME/bin:$PATH"
 if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path --default-toolchain none
 fi
 # shellcheck source=scripts/install-mbx-container.sh
 source scripts/install-mbx-container.sh
 npm install -g pnpm@10.34.5
-pnpm config set store-dir /work/.cache/musl/pnpm
+pnpm config set store-dir /cache/pnpm
 pnpm --dir js install --frozen-lockfile
 # Another user owns the mounted checkout, so Git refuses it in the build scripts.
 SPARKLES_BUILD_COMMIT=$(git -c safe.directory=/work rev-parse --verify HEAD)
 export SPARKLES_BUILD_COMMIT
 bash scripts/node-native.sh
+mbx gc --max-size 512MiB
 pnpm --dir js build
 node --test js/common/test/*.test.mjs js/client/test/*.test.mjs js/engine/test/*.test.mjs
 node js/scripts/platforms.mjs
