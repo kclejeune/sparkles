@@ -283,13 +283,13 @@ run = "pnpm -C desktop install --frozen-lockfile"
 
 [tasks."desktop:dev"]
 description = "Run the Sparkles desktop workbench"
-depends = ["desktop:install"]
+depends = ["desktop:install", "ui:wasm"]
 dir = "desktop/src-tauri"
 run = "mbx sparkles-task -- pnpm -C .. dev --runner mbx"
 
 [tasks."desktop:build"]
 description = "Bundle the Sparkles desktop workbench for this platform"
-depends = ["desktop:install"]
+depends = ["desktop:install", "ui:wasm"]
 dir = "desktop/src-tauri"
 run = "mbx sparkles-task -- pnpm -C .. build --runner mbx -- --locked"
 

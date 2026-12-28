@@ -17,7 +17,7 @@ Select a dataset, then use **File → Open RDF or Ontology File**, drop files on
 the window, or open them with Sparkles from the operating system. The confirmation
 names the destination dataset. Each file appends to its main branch in a separate
 Graph Store request. Named graphs survive TriG and N-Quads imports. The picker
-accepts `.ttl`, `.trig`, `.nt`, `.nq`, `.jsonld`, and RDF/XML in `.rdf` or `.owl`.
+accepts Turtle, TriG, N-Triples, N-Quads, JSON-LD and RDF/XML in `.rdf` or `.owl` files.
 An error stops the batch and leaves earlier commits intact.
 
 ## Development
@@ -35,7 +35,8 @@ export LD_LIBRARY_PATH="$(nix eval --raw nixpkgs#xz.out.outPath)/lib${LD_LIBRARY
 
 The library path makes `liblzma` available to the native Tauri CLI on NixOS.
 Run the following commands at the repository root. Both tasks install the locked
-dependencies and build the workbench before starting Tauri.
+dependencies and build the visual query builder and formatter WebAssembly module
+before Tauri bundles the workbench.
 
 ```sh
 mise run desktop:dev
@@ -47,7 +48,7 @@ WebKitGTK out of the headless workspace. To check the desktop crate alone,
 build the UI first so the Tauri asset compiler can embed it.
 
 ```sh
-mise run ui:build
+mise run ui:wasm ui:build
 cd desktop/src-tauri
 mbx check --locked
 mbx test --locked
@@ -58,9 +59,12 @@ The bundles appear in `desktop/src-tauri/target/release/bundle`. The desktop
 workflow uploads an app archive and DMG on macOS, AppImage and Debian package
 on Linux, and MSI and NSIS installers on Windows. It does not publish releases
 or configure signing or notarization. The icons come from
-[the workbench favicon](../ui/static/favicon.svg). Regenerate them with
-`pnpm -C desktop exec tauri icon ../ui/static/favicon.svg` and retain the
-desktop files listed in the bundle configuration and `icon.png`.
+[the workbench favicon](../ui/static/favicon.svg). Regenerate the icons with the
+following command. Keep the files listed in the bundle configuration and `icon.png`.
+
+```sh
+pnpm -C desktop exec tauri icon ../ui/static/favicon.svg
+```
 
 ## Local session
 
