@@ -64,6 +64,8 @@ spec:
         {{- end }}
       {{- end }}
     spec:
+      # A Service named sparkles would inject a tcp:// URL as SPARKLES_PORT.
+      enableServiceLinks: false
       serviceAccountName: {{ include "sparkles.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       {{- with .Values.imagePullSecrets }}

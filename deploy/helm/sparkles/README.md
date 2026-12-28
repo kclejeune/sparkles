@@ -30,12 +30,16 @@ chart derives the pod and headless Service ports from the document and rejects
 conflicting chart values. The pod requires host `0.0.0.0` and the catalog
 path above. For an external document, match those settings and the pod port
 in the file. Allow at least five seconds beyond the file's shutdown grace in
-the pod termination budget.
+the pod termination budget. The pod disables Kubernetes service links so a
+Service named `sparkles` cannot override the listener with a generated
+`SPARKLES_PORT` value.
 
 Public declarations require file paths for authentication, backup and
 replication. Use named references such as `apiKey: {secret: gw}` for model
 credentials. The chart checks credential fields before rendering the
-ConfigMap. Keep sensitive values out of arbitrary text, URLs and host headers.
+ConfigMap. Inline provider endpoints and notification URLs must omit queries
+and fragments. Use a named `urlSecret` for a webhook URL that carries credentials.
+Keep sensitive values out of arbitrary text, URLs and host headers.
 
 `config` renders a version 1 document as `sparkles.json`. An external ConfigMap
 mounts at `/etc/sparkles/plan`. The following example uses an external YAML

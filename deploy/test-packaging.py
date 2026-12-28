@@ -30,6 +30,7 @@ def pod(manifest):
 
 
 def verify(spec):
+    assert spec["enableServiceLinks"] is False
     container = spec["containers"][0]
     args = container["args"]
     assert args[args.index("--data") + 1] == CATALOG
@@ -161,7 +162,7 @@ def main():
                 == "ring-file:/run/secrets/sparkles/sealing/ring.json"
             )
 
-    helm = ["helm", "template", "test", CHART]
+    helm = ["helm", "template", "sparkles", CHART]
     manifest = run(*helm, "-f", CHART / "ci/locked-values.yaml")
     spec = pod(manifest)
     args, volumes = verify(spec)
@@ -194,6 +195,18 @@ def main():
         "watchConfig": False,
         "shutdownGrace": 27,
     }
+    document = {
+        "version": 1,
+        "server": declared,
+        "pinned": list(declared),
+        "settings": {
+            "datasets": {"tokens": {"prefixes": {"key": "https://example.org/ns#"}}}
+        },
+        "connections": {
+            "format": 1,
+            "connections": {"key": {"kind": "sqlite", "path": "/srv/db.sqlite"}},
+        },
+    }
     manifest = run(
         *helm,
         "-f",
@@ -201,10 +214,15 @@ def main():
         data=json.dumps(
             {
                 "server": {"allowOpenNetwork": True},
-                "config": {"version": 1, "server": declared, "pinned": list(declared)},
+                "config": document,
             }
         ),
     )
+    config = run(
+        "yq", "-r", 'select(.kind == "ConfigMap").data["sparkles.json"]', data=manifest
+    )
+    assert json.loads(config) == document
+    assert pod(manifest)["enableServiceLinks"] is False
     server = pod(manifest)["containers"][0]
     assert server["ports"][0]["containerPort"] == 3131
     assert "port: 3131" in manifest
@@ -238,6 +256,26 @@ def main():
         "config.version=1,config.connections.a.kind=s3,config.connections.a.auth=private",
         "config.version=1,config.connections.a.endpoint=https://user:private@host",
         "settings.notifications.channels.a.password=private",
+        "settings.datasets.tokens=private",
+        "settings.datasets.tokens.password=private",
+        "config.version=1,config.connections.connections.key.token=private",
+        "models.config.providers.key.endpoint=https://host/api?v=1",
+        "config.version=1,config.settings.server.notifications.channels.key.url=https://host/hook#private",
+        "settings.server.notifications.channels.key.url=https://host/hook?ToKeN=private",
+        *(
+            f"config.version=1,config.sources.resources[0].versions[0].distributions[0].url=https://host/path?x=1&{param}=private"
+            for param in (
+                "token",
+                "API_KEY",
+                "apiKey",
+                "key",
+                "secret",
+                "Password",
+                "access_token",
+                "Sig",
+                "X-Amz-Signature",
+            )
+        ),
         "models.config.models.providers.gw.apiKey.secret=gw,models.config.models.providers.gw.apiKey.value=private",
         "settings.nested[0].key=private",
         "rateLimits.classes.query.token=private",

@@ -1,5 +1,7 @@
 {{- if include "sparkles.hasConfigMap" . }}
-{{- include "sparkles.public" (list .Values.config .Values.settings .Values.rateLimits .Values.models.config .Values.models.manifest) }}
+{{- range $section, $value := dict "" .Values.config "settings" .Values.settings "rateLimits" .Values.rateLimits "models" .Values.models.config "manifest" .Values.models.manifest }}
+{{- include "sparkles.public" (dict "section" $section "value" $value) }}
+{{- end }}
 # The configuration files without secrets. The pod mounts the whole ConfigMap, without
 # subPath, so that Kubernetes updates the files and --watch-config sees the change.
 apiVersion: v1

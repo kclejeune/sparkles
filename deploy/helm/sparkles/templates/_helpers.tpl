@@ -161,13 +161,38 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{/* Inspect nested maps and arrays before rendering any public files. Never
      interpolate rejected values into diagnostics. */}}
 {{- define "sparkles.public" -}}
-{{- if and (kindIs "string" .) (regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@" .) }}
+{{- $section := .section }}
+{{- $v := .value }}
+{{- if and (kindIs "string" $v) (regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://" $v) }}
+{{- $param := "(?i)[?&#;](access[_-]?token|token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)=" }}
+{{- if or (regexMatch "^[^:]+://[^/?#]*@" $v) (regexMatch $param $v) }}
 {{- fail "Public ConfigMap URLs must not contain credentials" }}
-{{- else if kindIs "map" . }}
-{{- $hasKind := hasKey . "kind" }}
-{{- range $field, $value := . }}
+{{- end }}
+{{- if and (regexMatch "^((models|connections)[.].*[.]endpoint|settings[.]server[.]notifications[.].*[.](url|baseUrl))$" $section) (regexMatch "[?#]" $v) }}
+{{- fail "Inline endpoints and notification URLs must omit queries and fragments" }}
+{{- end }}
+{{- else if kindIs "map" $v }}
+{{- $hasKind := hasKey $v "kind" }}
+{{/* Only the keys are names. Recurse into the values with a wildcard
+     segment so a name like 'key' never becomes a schema field. */}}
+{{- $objects := has $section (list
+  "settings.datasets" "settings.server.connections.connections"
+  "settings.server.notifications.channels" "connections.connections" "sources.registries"
+  "models.providers" "models.providers.*.models" "models.models.providers"
+  "models.models.providers.*.models") }}
+{{- $names := or $objects (has $section (list
+  "settings.defaults.prefixes" "settings.datasets.*.prefixes"
+  "settings.defaults.assistant.sendByProvider" "settings.datasets.*.assistant.sendByProvider"
+  "settings.server.notifications.routes" "rateLimits.classes")) }}
+{{- range $field, $value := $v }}
 {{- $name := lower $field | replace "-" "" | replace "_" "" }}
-{{- if or (has $name (list "apikey" "password" "token" "urlsecret" "signingsecret")) (and (eq $name "auth") $hasKind) (and (has $name (list "auth" "cacert")) (kindIs "map" $value) (hasKey $value "secret")) }}
+{{- $child := trimPrefix "." (printf "%s.%s" $section $field) }}
+{{- if or (contains "." $field) (eq $field "*") }}{{ $child = "unknown" }}{{ end }}
+{{- if and $objects (not (kindIs "map" $value)) }}
+{{- fail "Expected a named configuration object" }}
+{{- else if $names }}
+{{- include "sparkles.public" (dict "section" (printf "%s.*" $section) "value" $value) }}
+{{- else if or (has $name (list "apikey" "password" "token" "urlsecret" "signingsecret")) (and (eq $name "auth") $hasKind) (and (has $name (list "auth" "cacert")) (kindIs "map" $value) (hasKey $value "secret")) }}
 {{- if not (and (kindIs "map" $value) (eq (len $value) 1) (kindIs "string" $value.secret) (regexMatch "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$" $value.secret)) }}
 {{- fail "ConfigMap credentials must be named references of the form {secret: NAME}" }}
 {{- end }}
@@ -180,11 +205,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
   "refreshtoken" "bearertoken" "passphrase") }}
 {{- fail "Unsupported credential field in public ConfigMap input" }}
 {{- else }}
-{{- include "sparkles.public" $value }}
+{{- include "sparkles.public" (dict "section" $child "value" $value) }}
 {{- end }}
 {{- end }}
-{{- else if kindIs "slice" . }}
-{{- range . }}{{ include "sparkles.public" . }}{{ end }}
+{{- else if kindIs "slice" $v }}
+{{- range $v }}
+{{- include "sparkles.public" (dict "section" (printf "%s[]" $section) "value" .) }}
+{{- end }}
 {{- end }}
 {{- end }}
 
