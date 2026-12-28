@@ -52,6 +52,7 @@ beforeEach(() => {
   app.setTheme('system');
   app.setDensity('comfortable');
   iriForm.update('label', []);
+  iriForm.setRaw(false);
   launcher.close();
   shortcutsSheet.close();
   shortcutsSheet.pendingChord = null;
@@ -446,6 +447,29 @@ describe('Unified DisplayMenu (P1-12)', () => {
     document.querySelector<HTMLElement>('[data-testid="display-names-prefixed"]')!.click();
     await settle();
     expect(iriForm.mode).toBe('prefixed');
+
+    // Toggle Raw RDF on and off (disables entity name choices while active)
+    trigger.click();
+    await settle();
+    const rawItem = document.querySelector<HTMLElement>('[data-testid="display-raw-rdf"]')!;
+    expect(rawItem.getAttribute('role')).toBe('menuitemcheckbox');
+    expect(rawItem.getAttribute('aria-checked')).toBe('false');
+    rawItem.click();
+    await settle();
+    expect(iriForm.raw).toBe(true);
+
+    trigger.click();
+    await settle();
+    expect(
+      document
+        .querySelector<HTMLElement>('[data-testid="display-names-prefixed"]')!
+        .getAttribute('aria-disabled'),
+    ).toBe('true');
+    const rawItemChecked = document.querySelector<HTMLElement>('[data-testid="display-raw-rdf"]')!;
+    expect(rawItemChecked.getAttribute('aria-checked')).toBe('true');
+    rawItemChecked.click();
+    await settle();
+    expect(iriForm.raw).toBe(false);
 
     // Switch Theme to Dark
     trigger.click();

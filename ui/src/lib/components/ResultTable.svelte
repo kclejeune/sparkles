@@ -7,14 +7,8 @@
   import { resultLabelsQuery, termIris } from '$lib/result-labels';
   import type { Term } from '$lib/api';
   import { toasts } from '$lib/app.svelte';
-  import {
-    displayEntity,
-    displayIri,
-    displayTerm,
-    isVectorLiteral,
-    toSparql,
-    type PrefixMap,
-  } from '$lib/rdf';
+  import { displayEntity, toSparql, type PrefixMap } from '$lib/rdf';
+  import { isNumber, termText, truncateMiddle } from '$lib/term-format';
   import { MARK_SIGN, MARK_WORD, type Mark } from '$lib/rowdiff';
   import { moveCell, sortedOrder, type SortSpec } from '$lib/table';
   import Icon from './Icon.svelte';
@@ -117,14 +111,26 @@
   let viewportH = $state(400);
   let sort = $state<SortSpec | null>(null);
   let widths = $state<number[]>([]);
+  /** The widths dragged by hand, which a change of labels or of rendering keeps. */
+  let resized: (number | undefined)[] = [];
+  function resize(col: number, width: number) {
+    resized[col] = widths[col] = Math.max(60, width);
+  }
 
   const entityName = (iri: string, row: number) =>
     displayEntity(iri, prefixes, source(row).labels.get(iri));
+
+  /** What a cell shows for an IRI, where one with no short name loses its middle. */
+  const cellName = (iri: string, row: number) => {
+    const name = entityName(iri, row);
+    return name === iri && !iriForm.full ? truncateMiddle(name) : name;
+  };
 
   // Reset sorting and scroll only when the result changes, not when labels arrive.
   $effect(() => {
     void rows;
     sort = null;
+    resized = [];
     cursor = { row: 0, col: 0 };
     scrollTop = 0;
     if (scroller) scroller.scrollTop = 0;
@@ -134,22 +140,19 @@
       let max = graphColumn && c === 3 ? 'Default graph'.length : vars[c].length + 2;
       const n = Math.min(rows.length, 300);
       for (let i = 0; i < n; i++) {
-        const t = rows[i][c];
-        // literal suffix as TermView renders it: "@lang" or "^^prefix:local" (smaller font)
-        const suffix =
-          t?.type === 'literal' && !isVectorLiteral(t)
-            ? t['xml:lang']
-              ? t['xml:lang'].length + 2
-              : t.datatype
-                ? Math.ceil((displayIri(t.datatype, prefixes).length + 3) * 0.85)
-                : 0
-            : 0;
-        const len = displayTerm(t, prefixes, (iri) => entityName(iri, i)).length + suffix;
-        if (len > max) max = len;
+        const text = termText(rows[i][c], prefixes, (iri) => cellName(iri, i), iriForm.raw);
+        if (text.length > max) max = text.length;
       }
-      return Math.round(Math.min(460, Math.max(90, max * 7.4 + 28)));
+      return resized[c] ?? Math.round(Math.min(460, Math.max(90, max * 7.4 + 28)));
     });
   });
+  /** Columns that hold only numbers, whose heading aligns with them. */
+  const numeric = $derived(
+    vars.map((_, c) => {
+      const cells = rows.slice(0, 300).flatMap((r) => r[c] ?? []);
+      return !iriForm.raw && cells.length > 0 && cells.every(isNumber);
+    }),
+  );
 
   // Sort on the labels available at the time of the gesture. A late label batch
   // must not move another term under the keyboard cursor.
@@ -275,7 +278,7 @@
     const x0 = e.clientX;
     const w0 = widths[col];
     const move = (ev: PointerEvent) => {
-      widths[col] = Math.max(60, w0 + ev.clientX - x0);
+      resize(col, w0 + ev.clientX - x0);
     };
     const up = () => {
       window.removeEventListener('pointermove', move);
@@ -315,6 +318,7 @@
     {#each vars as v, c (v + c)}
       <div
         class="cell th"
+        class:number={numeric[c]}
         role="columnheader"
         aria-sort={sort?.col === c ? (sort.dir === 1 ? 'ascending' : 'descending') : 'none'}
       >
@@ -334,7 +338,7 @@
           onkeydown={(e) => {
             if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
             e.preventDefault();
-            widths[c] = Math.max(60, widths[c] + (e.key === 'ArrowRight' ? 16 : -16));
+            resize(c, widths[c] + (e.key === 'ArrowRight' ? 16 : -16));
           }}
           onpointerdown={(e) => startResize(e, c)}
         ></span>
@@ -406,6 +410,7 @@
               class="cell td"
               role="gridcell"
               id={cellId(start + k, c)}
+              class:number={!iriForm.raw && isNumber(term)}
               class:current={cursor.row === start + k && cursor.col === c}
               onpointerdown={() => (cursor = { row: start + k, col: c })}
             >
@@ -557,6 +562,12 @@
     font-weight: 600;
     cursor: pointer;
     box-sizing: border-box;
+  }
+  .th.number .sort {
+    justify-content: flex-end;
+  }
+  .td.number .val {
+    text-align: right;
   }
   .sort:hover {
     background: var(--hover);

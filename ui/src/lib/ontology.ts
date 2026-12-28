@@ -567,12 +567,15 @@ export function labelsQuery(sel: Selection): string {
 
 type SparqlBinding = Record<string, { type: string; value: string; 'xml:lang'?: string }>;
 
+/** `rdfs:label` before `skos:prefLabel` before any other naming property. */
+const labelRank = (p: string | undefined) => (p === RDFS_LABEL ? 0 : p === SKOS_PREF_LABEL ? 1 : 2);
+
 /** The labels of SPARQL JSON result rows of `labelsQuery`, `rdfs:label` first. */
 export function labelsOfBindings(rows: SparqlBinding[]): Map<string, Lit[]> {
   const out = new Map<string, Lit[]>();
   const ordered = [...rows].sort(
     (a, b) =>
-      Number(a.p?.value !== RDFS_LABEL) - Number(b.p?.value !== RDFS_LABEL) ||
+      labelRank(a.p?.value) - labelRank(b.p?.value) ||
       lexicalCompare(a.l?.value ?? '', b.l?.value ?? '') ||
       lexicalCompare(a.l?.['xml:lang'] ?? '', b.l?.['xml:lang'] ?? ''),
   );

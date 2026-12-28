@@ -1,14 +1,9 @@
 <script lang="ts">
   import type { Term } from '$lib/api';
   import TermView from './TermView.svelte';
-  import {
-    abbreviateVector,
-    displayEntity,
-    isVectorLiteral,
-    shorten,
-    XSD_STRING,
-    type PrefixMap,
-  } from '$lib/rdf';
+  import { iriForm } from '$lib/iri-form.svelte';
+  import { displayEntity, isVectorLiteral, toSparql, type PrefixMap } from '$lib/rdf';
+  import { humanLiteral, rawTitle, truncateMiddle } from '$lib/term-format';
 
   let {
     term,
@@ -28,13 +23,16 @@
     expandable?: boolean;
   } = $props();
 
-  const vector = $derived(isVectorLiteral(term));
   let expanded = $state(false);
-  const dt = $derived(
-    term?.type === 'literal' && term.datatype && term.datatype !== XSD_STRING
-      ? (shorten(term.datatype, prefixes) ?? term.datatype)
-      : null,
-  );
+  const human = $derived(term?.type === 'literal' ? humanLiteral(term, prefixes) : null);
+  const name = $derived.by(() => {
+    if (term?.type !== 'uri') return '';
+    if (iriForm.raw) return toSparql(term);
+    if (full || iriForm.full) return term.value;
+    const shown = displayEntity(term.value, prefixes, labels?.get(term.value));
+    // a label or prefixed name is shown whole, and only a bare IRI loses its middle
+    return shown === term.value ? truncateMiddle(shown) : shown;
+  });
 </script>
 
 {#if !term}
@@ -42,40 +40,57 @@
 {:else if term.type === 'uri'}
   {#if onopen}
     <button class="link t-iri" title={term.value} onclick={() => onopen(term.value)}>
-      {full ? term.value : displayEntity(term.value, prefixes, labels?.get(term.value))}
+      {name}
     </button>
   {:else}
-    <span class="t-iri" title={term.value}
-      >{full ? term.value : displayEntity(term.value, prefixes, labels?.get(term.value))}</span
-    >
+    <span class="t-iri" title={term.value}>{name}</span>
   {/if}
 {:else if term.type === 'bnode'}
   <span class="t-bnode">_:{term.value}</span>
-{:else if term.type === 'literal' && vector}
-  {#if expandable}
-    <button
-      class="vec t-literal"
-      class:open={expanded}
-      title={expanded ? 'Collapse' : term.value}
-      aria-expanded={expanded}
-      onclick={() => (expanded = !expanded)}
-      >{expanded ? term.value : abbreviateVector(term.value, 3, term.datatype)}</button
-    >
-  {:else}
-    <span class="t-literal lit" title={term.value}
-      >{abbreviateVector(term.value, 3, term.datatype)}</span
-    >
-  {/if}
-{:else if term.type === 'literal'}
-  <span class="t-literal lit">{term.value}</span>{#if term['xml:lang']}<span class="meta"
-      >@{term['xml:lang']}</span
-    >{:else if dt}<span class="meta" title={term.datatype}>^^{dt}</span>{/if}
-{:else}
-  <span class="quoted"
-    >«<TermView term={term.value.subject} {prefixes} {onopen} {labels} {full} />
-    <TermView term={term.value.predicate} {prefixes} {onopen} {labels} {full} />
-    <TermView term={term.value.object} {prefixes} {onopen} {labels} {full} />»</span
+{:else if term.type === 'triple'}
+  {@const parts = [term.value.subject, term.value.predicate, term.value.object]}
+  <span class="quoted" title={rawTitle(term)}
+    >{iriForm.raw ? '<<( ' : '«'}{#each parts as part, i (i)}{#if i}{' '}{/if}<TermView
+        term={part}
+        {prefixes}
+        {onopen}
+        {labels}
+        {full}
+      />{/each}{iriForm.raw ? ' )>>' : '»'}</span
   >
+{:else if iriForm.raw}
+  <span class="t-literal lit raw">{toSparql(term)}</span>
+{:else if human && expandable && isVectorLiteral(term)}
+  <button
+    class="vec t-literal"
+    class:open={expanded}
+    title={expanded ? 'Collapse' : term.value}
+    aria-expanded={expanded}
+    onclick={() => (expanded = !expanded)}>{expanded ? term.value : human.text}</button
+  >
+{:else if human}
+  {#if human.kind === 'boolean'}
+    <span class="badge bool" class:ok={human.text === 'true'} title={human.title}>{human.text}</span
+    >
+  {:else if human.text === ''}
+    <span class="lit blank" title={human.title}>empty text</span>
+  {:else}
+    <span
+      class="t-literal lit"
+      class:num={human.kind === 'number'}
+      title={human.title}
+      lang={human.lang}
+      dir={human.dir}>{human.text}</span
+    >
+  {/if}{#if human.lang}<span
+      class="tag"
+      title="Language {human.lang}{human.dir ? `, base direction ${human.dir}` : ''}"
+      >{human.lang}{human.dir ? `--${human.dir}` : ''}</span
+    >{:else if human.datatype}<span
+      class="meta"
+      class:malformed={human.kind === 'malformed'}
+      title={human.kind === 'malformed' ? human.title : term.datatype}>{human.datatype}</span
+    >{/if}
 {/if}
 
 <style>
@@ -108,6 +123,24 @@
     color: var(--text-3);
     font-size: 0.88em;
     margin-left: 3px;
+  }
+  .meta.malformed {
+    color: var(--warn);
+  }
+  .tag {
+    margin-left: var(--sp-1);
+    padding: 0 var(--sp-1);
+    border-radius: var(--r-sm);
+    background: var(--surface-3);
+    color: var(--text-2);
+    font-size: 0.85em;
+  }
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+  .blank {
+    color: var(--text-3);
+    font-style: italic;
   }
   .unbound {
     color: var(--text-3);

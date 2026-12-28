@@ -1,7 +1,7 @@
 <script lang="ts">
   // Unified Display menu (P1-12): consolidates entity name rendering (Labels / Prefixed / Full IRIs),
-  // language preferences, theme (System / Light / Dark), and density (Comfortable / Compact) into
-  // one accessible shadcn-svelte DropdownMenu, leaving clean room for Raw RDF mode.
+  // Raw RDF mode, language preferences, theme (System / Light / Dark), and density (Comfortable / Compact)
+  // into one accessible shadcn-svelte DropdownMenu.
   import { app, type Density, type Theme } from '$lib/app.svelte';
   import { iriForm } from '$lib/iri-form.svelte';
   import type { EntityDisplay } from '$lib/rendering';
@@ -59,17 +59,34 @@
     <DropdownMenu.Group>
       <DropdownMenu.GroupHeading>Entity names</DropdownMenu.GroupHeading>
       <DropdownMenu.RadioGroup value={iriForm.mode} onValueChange={setEntityDisplay}>
-        <DropdownMenu.RadioItem value="label" data-testid="display-names-label">
+        <DropdownMenu.RadioItem
+          value="label"
+          data-testid="display-names-label"
+          disabled={iriForm.raw}
+        >
           <span>Labels</span>
         </DropdownMenu.RadioItem>
-        <DropdownMenu.RadioItem value="prefixed" data-testid="display-names-prefixed">
+        <DropdownMenu.RadioItem
+          value="prefixed"
+          data-testid="display-names-prefixed"
+          disabled={iriForm.raw}
+        >
           <span>Prefixed names</span>
         </DropdownMenu.RadioItem>
-        <DropdownMenu.RadioItem value="iri" data-testid="display-names-iri">
+        <DropdownMenu.RadioItem value="iri" data-testid="display-names-iri" disabled={iriForm.raw}>
           <span>Full IRIs</span>
         </DropdownMenu.RadioItem>
       </DropdownMenu.RadioGroup>
-      <!-- Clean extension point for Raw RDF display toggle -->
+      <DropdownMenu.CheckboxItem
+        checked={iriForm.raw}
+        onCheckedChange={(checked) => iriForm.setRaw(Boolean(checked))}
+        data-testid="display-raw-rdf"
+        title={iriForm.raw
+          ? 'Values are shown in exact RDF syntax. Show them for reading instead.'
+          : 'Show values in exact RDF syntax, with datatypes and full IRIs.'}
+      >
+        <span>Raw RDF</span>
+      </DropdownMenu.CheckboxItem>
     </DropdownMenu.Group>
 
     <DropdownMenu.Separator />

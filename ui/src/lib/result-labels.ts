@@ -4,7 +4,7 @@ import type { Term } from './api';
 
 export function resultLabelsQuery(iris: readonly string[]): string {
   const pattern = '?s ?p ?l FILTER(isLiteral(?l))';
-  return `SELECT DISTINCT ?s ?p ?l WHERE { VALUES ?s { ${iris.map(sparqlIri).join(' ')} } VALUES ?p { <http://www.w3.org/2000/01/rdf-schema#label> <http://www.w3.org/2004/02/skos/core#prefLabel> } { ${pattern} } UNION { GRAPH ?g { ${pattern} } } }`;
+  return `SELECT DISTINCT ?s ?p ?l WHERE { VALUES ?s { ${iris.map(sparqlIri).join(' ')} } VALUES ?p { <http://www.w3.org/2000/01/rdf-schema#label> <http://www.w3.org/2004/02/skos/core#prefLabel> <http://schema.org/name> <https://schema.org/name> } { ${pattern} } UNION { GRAPH ?g { ${pattern} } } }`;
 }
 
 /** Include the entities nested in an RDF triple term. */

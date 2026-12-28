@@ -382,6 +382,14 @@ export function shellCommands(
       run: () => iriForm.update('prefixed'),
     },
     {
+      id: 'rdf.raw',
+      label: () => (iriForm.raw ? 'Show readable values' : 'Show raw RDF'),
+      group: 'global',
+      icon: 'code',
+      keywords: ['raw rdf', 'human', 'literal', 'datatype', 'turtle', 'syntax'],
+      run: () => iriForm.toggle(),
+    },
+    {
       id: 'go.settings',
       label: 'Open dataset settings',
       group: 'global',
