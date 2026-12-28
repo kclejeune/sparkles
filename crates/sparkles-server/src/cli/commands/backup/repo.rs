@@ -2869,6 +2869,7 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
                 .find(|p| p.name == name)
                 .ok_or_else(|| anyhow!("no policy {name:?} in {}", path.display()))?;
             policy::check_policy(&p)?;
+            check_catalog_source(&data)?;
             if !data.join("config.json").is_file() {
                 bail!(
                     "{} is not a managed catalog (config.json is missing)",
@@ -2914,8 +2915,9 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
             // requires a plain thread because it drives its own async runtime.
             let worker = std::thread::spawn(move || {
                 let result = (|| -> Result<_> {
-                    let catalog = sparkles::Catalog::open(&data, StoreOptions::default().into())
-                        .map_err(busy_catalog)?;
+                    let catalog =
+                        sparkles::Catalog::open_for_backup(&data, StoreOptions::default().into())
+                            .map_err(busy_catalog)?;
                     // Preserve namespace collisions without projecting encrypted
                     // references into an ordinary plaintext registry entry.
                     let registered = catalog.repositories()?;
@@ -3315,6 +3317,15 @@ fn capture_closed(
     .map_err(busy)
 }
 
+fn check_catalog_source(data: &Path) -> Result<()> {
+    // The lock writes a PID. Reject linked roots and leaves before that write
+    // and before inspecting any member metadata, even for a partial selection.
+    for entry in ["catalog.lock", "config.json", "databases"] {
+        sparkles_backup::restore::check_directory(&data.join(entry))?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_catalog(
     data: &Path,
@@ -3329,11 +3340,7 @@ fn create_catalog(
     license: &crate::resources::export::LocalArgs,
     quiet: QuietArg,
 ) -> Result<()> {
-    // The lock writes a PID. Reject linked roots and leaves before that write
-    // and before inspecting any member metadata, even for a partial selection.
-    for entry in ["catalog.lock", "config.json", "databases"] {
-        sparkles_backup::restore::check_directory(&data.join(entry))?;
-    }
+    check_catalog_source(data)?;
     let _lock = sparkles::catalog::lock_data_dir(data).map_err(busy_catalog)?;
     if !data.join("config.json").is_file() {
         bail!("missing catalog config.json");

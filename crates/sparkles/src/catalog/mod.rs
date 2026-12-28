@@ -487,9 +487,27 @@ impl Catalog {
     /// Any other failure to open a dataset fails the whole open.
     pub fn open(dir: impl AsRef<Path>, options: CatalogOptions) -> Result<Self> {
         let (catalog, pending) = Self::open_deferred(dir, options)?;
+        catalog.open_pending(pending)
+    }
+
+    /// Open a stopped catalog for a backup policy. After recovery, check
+    /// every registered source under the catalog lock before opening any
+    /// store. Policy selection happens later and cannot limit these reads.
+    #[cfg(feature = "backup")]
+    #[doc(hidden)]
+    pub fn open_for_backup(dir: &Path, options: CatalogOptions) -> Result<Self> {
+        let (catalog, pending) = Self::open_deferred(dir, options)?;
+        for name in &pending {
+            sparkles_backup::capture::check_source(&catalog.database_dir(name)?)
+                .map_err(crate::backup::error)?;
+        }
+        catalog.open_pending(pending)
+    }
+
+    fn open_pending(self, pending: Vec<String>) -> Result<Self> {
         for name in pending {
-            if let Err(e) = catalog.open_registered(&name) {
-                let refused_alone = catalog.refusal(&name).is_some_and(|r| {
+            if let Err(e) = self.open_registered(&name) {
+                let refused_alone = self.refusal(&name).is_some_and(|r| {
                     matches!(r.kind, "unsupported-format" | "missing" | "recovery")
                 });
                 if !refused_alone {
@@ -497,7 +515,7 @@ impl Catalog {
                 }
             }
         }
-        Ok(catalog)
+        Ok(self)
     }
 
     /// Open the catalog in `dir` without opening its persistent datasets, which can take

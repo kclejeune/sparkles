@@ -2001,6 +2001,72 @@ fn offline_policy_runs_apply_the_licence_gate_to_each_capture() {
     assert!(!stderr(&allowed).contains("license-policy-"));
 }
 
+#[cfg(unix)]
+#[test]
+fn offline_policy_run_refuses_links_before_opening_any_dataset() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("catalog");
+    let cfg = h.join("backup.toml");
+    let repo = h.join("repo");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        for name in ["a", "excluded"] {
+            catalog.create(name, &Default::default()).unwrap();
+        }
+    }
+    fs::write(&cfg, format!(
+        "version=1\n[repositories.local]\ntype='fs'\npath='{}'\n[policies.manual]\nrepository='local'\ndatasets=['a']\nschedule='every 1h'\n",
+        repo.display(),
+    )).unwrap();
+    let args = policy_args(&cfg, &data);
+    let lock = data.join("databases/a/sparkles.lock");
+    let holder = fs::read(&lock).unwrap();
+    // A valid record would be accepted by normal dataset startup. Even a
+    // dataset outside the selection is opened when the catalog starts.
+    let record = r#"{"reasoningFormat":2,"profile":"rdfs","commit":0,"inferred":1,"at":"2026-01-01T00:00:00Z"}"#;
+    for name in ["a", "excluded"] {
+        fs::write(
+            data.join("databases").join(name).join("reasoning.json"),
+            record,
+        )
+        .unwrap();
+    }
+    for entry in [
+        "databases/a/reasoning.json",
+        "databases/excluded/reasoning.json",
+        "databases/a/dataset.json",
+        "databases/a",
+        "databases",
+        "catalog.lock",
+        "config.json",
+    ] {
+        let path = data.join(entry);
+        let outside = h.join("outside");
+        fs::rename(&path, &outside).unwrap();
+        symlink(&outside, &path).unwrap();
+        let output = expect(h, &args, 1);
+        let message = stderr(&output);
+        assert!(message.contains("symbolic link"), "{entry}: {message}");
+        if entry.ends_with("reasoning.json") {
+            assert!(message.contains("reasoning.json"), "{message}");
+        }
+        fs::remove_file(&path).unwrap();
+        fs::rename(&outside, &path).unwrap();
+        assert_eq!(
+            fs::read(&lock).unwrap(),
+            holder,
+            "opened a store for {entry}"
+        );
+        assert!(!repo.exists(), "initialized a repository for {entry}");
+    }
+    let report = json_of(&expect(h, &args, 0));
+    assert_eq!(report["result"], "ok");
+    assert_eq!(report["datasets"].as_array().unwrap().len(), 1);
+}
+
 #[test]
 fn offline_policy_run_rejects_missing_catalog_and_reports_backup_failures() {
     let home = tempfile::tempdir().unwrap();

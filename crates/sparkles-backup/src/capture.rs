@@ -62,7 +62,9 @@ impl From<BackupCapture> for Source {
     }
 }
 
-fn check_source(dir: &Path) -> Result<()> {
+/// Check a stopped dataset before a capture or an offline policy opens it.
+#[doc(hidden)]
+pub fn check_source(dir: &Path) -> Result<()> {
     crate::restore::check_directory(dir)?;
     // Store::open checks settings in the entire family before selecting a
     // branch. Refuse links before that first read, including the reasoning
@@ -78,7 +80,7 @@ fn check_source(dir: &Path) -> Result<()> {
 fn check_settings(dir: &Path) -> Result<()> {
     for name in sparkles_core::replication::registry::dataset_configs()
         .map(|(name, _)| name)
-        .chain(["reasoning.json"])
+        .chain(["dataset.json", "reasoning.json"])
     {
         match std::fs::symlink_metadata(dir.join(name)) {
             Ok(meta) if !meta.is_file() => {
