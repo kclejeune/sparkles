@@ -1,0 +1,203 @@
+//! Exercise both catalog targets with a private, checksum-pinned origin.
+use crate::common;
+use serde_json::{Value, json};
+use sparkles_runtime::resources::{Resources, recipe};
+use std::{fs, path::Path};
+
+const DATA: &str = "<urn:s> <urn:p> <urn:o> .\n";
+
+fn ok(dir: &Path, args: &[&str]) -> Value {
+    let result = common::cli_isolated_in(dir)
+        .args(args)
+        .env_remove("SPARKLES_TOKEN")
+        .env_remove("SPARKLES_SERVER")
+        .output()
+        .unwrap();
+    common::assert_success(&result, args);
+    assert!(!common::stderr(&result).contains('\r'));
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_local_and_remote_search_fetch_install() {
+    use axum::{Json, Router, routing::get};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let file = format!("{origin}/data.nt");
+    let registry =
+        json!({"ontologies":[{"id":"x"},{"id":"go","title":"Gene ontology","ontology_purl":file}]});
+    let app = Router::new()
+        .route("/data.nt", get(|| async { DATA }))
+        .route("/registry", get(move || async move { Json(registry) }));
+    let fixture = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for remote in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        ok(
+            dir,
+            &[
+                "dataset",
+                "create",
+                "books",
+                "--data-dir",
+                "data",
+                "--format",
+                "json",
+            ],
+        );
+        let data = dir.join("data");
+        let store = Resources::at_dir(&data);
+        let source = json!({"kind":"source","title":"Gene ontology","license":"CC0-1.0"});
+        let version = json!({"version":"1","distributions":[
+            {"url":file,"sha256":recipe::hash(DATA.as_bytes()),"byteSize":DATA.len()}
+        ]});
+        store
+            .admin()
+            .create(
+                "obo-go",
+                serde_json::from_value(source).unwrap(),
+                vec![serde_json::from_value(version).unwrap()],
+                "test",
+            )
+            .unwrap();
+        if !remote {
+            let list = ok(
+                dir,
+                &["catalog", "list", "--data-dir", "data", "--format", "json"],
+            );
+            assert_eq!(list["resources"][0]["id"], "obo-go");
+        }
+        let mut sources: Value =
+            serde_json::from_slice(&fs::read(data.join("resources.json")).unwrap()).unwrap();
+        sources["registries"] =
+            json!({"test":{"kind":"obo-foundry","endpoint":format!("{origin}/registry")}});
+        fs::write(dir.join("sources.json"), sources.to_string()).unwrap();
+        let mut target = vec![
+            "--data-dir",
+            "data",
+            "--outbound-allow-private",
+            "--sources-file",
+            "sources.json",
+        ];
+        let _server;
+        let url;
+        if remote {
+            fs::write(
+                dir.join("server.json"),
+                json!({"version":1,"sources":sources}).to_string(),
+            )
+            .unwrap();
+            let (server, port) = common::ServerProcess::start(
+                common::serve()
+                    .current_dir(dir)
+                    .args([
+                        "--data-dir",
+                        "data",
+                        "--config",
+                        "server.json",
+                        "--outbound-allow-private",
+                    ])
+                    .env_remove("SPARKLES_AUTH_CONFIG"),
+                &dir.join("server.log"),
+            );
+            _server = server;
+            common::wait_ready(port);
+            url = format!("http://127.0.0.1:{port}");
+            target = vec!["--url", &url];
+        }
+        let run = |args: &[&str]| {
+            ok(
+                dir,
+                &[&["catalog"][..], args, &target, &["--json"]].concat(),
+            )
+        };
+        assert_eq!(run(&["list"])["resources"][0]["id"], "obo-go");
+        let found = run(&[
+            "search",
+            "GENE",
+            "--registry",
+            "obo",
+            "--license",
+            "cc0",
+            "--limit",
+            "1",
+        ]);
+        assert_eq!(found["resources"][0]["id"], "obo-go");
+        assert_eq!(run(&["search", "absent"])["resources"], json!([]));
+        let sources = run(&["sources"]);
+        assert_eq!(sources["resources"][0]["id"], "obo-go");
+        assert_eq!(sources["registries"], json!(["test"]));
+        let preview = run(&["harvest", "test", "--query", "gene", "--limit", "1"]);
+        assert_eq!(preview["candidates"][0]["id"], "go");
+        let plan = run(&["install", "obo-go", "--dataset", "books", "--dry-run"]);
+        assert_eq!(
+            plan["preview"]["plan"]["files"][0]["graph"],
+            "urn:sparkles-source:obo-go"
+        );
+        assert_eq!(run(&["fetch", "obo-go", "--dry-run"])["dryRun"], true);
+        let fetched = run(&["fetch", "obo-go", "--version", "1", "--quiet"]);
+        assert_eq!(fetched["receipt"]["files"][0]["byteSize"], DATA.len());
+        #[cfg(target_os = "linux")]
+        for quiet in [false, true] {
+            use std::io::Read;
+            let (mut terminal, slave) = crate::pseudoterminal::open();
+            let mut command = common::cli_isolated_in(dir);
+            command
+                .args(["catalog", "fetch", "obo-go", "--json"])
+                .args(&target)
+                .env_remove("RUST_LOG")
+                .stderr(slave);
+            if quiet {
+                command.arg("--quiet");
+            }
+            let output = command.output().unwrap();
+            drop(command);
+            let mut bytes = Vec::new();
+            if let Err(e) = terminal.read_to_end(&mut bytes) {
+                // Linux signals EOF on the last slave close with EIO.
+                assert_eq!(e.raw_os_error(), Some(libc::EIO));
+            }
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(output.status.success(), "{text}");
+            assert_eq!(text.contains("connecting"), !quiet, "{text:?}");
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["receipt"]["version"], "1");
+        }
+        let installed = run(&[
+            "install",
+            "obo-go",
+            "--dataset",
+            "books",
+            "--yes",
+            "--quiet",
+        ]);
+        assert_eq!(installed["receipt"]["committed"], true, "{installed}");
+        assert_eq!(
+            installed["manifest"]["plan"]["files"][0]["sha256"],
+            recipe::hash(DATA.as_bytes())
+        );
+    }
+    fixture.abort();
+}
+
+#[test]
+fn catalog_json_errors_and_preview_do_not_create_missing_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let result = common::cli_isolated_in(temp.path())
+        .args([
+            "catalog",
+            "fetch",
+            "missing",
+            "--data-dir",
+            "absent",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert!(diagnostic["error"].is_string());
+    assert!(!temp.path().join("absent").exists());
+}

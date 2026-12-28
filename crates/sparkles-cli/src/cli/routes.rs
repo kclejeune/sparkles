@@ -108,6 +108,12 @@ pub(super) const ROUTES: &[(&str, &str, bool)] = &[
     ("branch snapshot list", "snapshot list", true),
     ("branch snapshot rebase", "snapshot rebase", true),
     ("branch snapshot show", "snapshot show", true),
+    ("catalog fetch", "catalog fetch", true),
+    ("catalog harvest", "catalog harvest", true),
+    ("catalog install", "catalog install", true),
+    ("catalog list", "catalog list", true),
+    ("catalog search", "catalog search", true),
+    ("catalog sources", "catalog sources", true),
     ("config apply", "settings apply", true),
     ("config check", "config check", false),
     ("config diff", "settings diff", true),
@@ -737,6 +743,8 @@ pub(super) const HINTS: &[(&str, &str)] = &[
 
 /// Operations that accept mutation controls.
 pub(super) const MUTATIONS: &[&str] = &[
+    "catalog fetch",
+    "catalog install",
     "ai ask",
     "ai graphrag build",
     "ai graphrag migrate",
@@ -877,6 +885,7 @@ pub(super) const MUTATIONS: &[&str] = &[
 ];
 
 pub(super) const DESTRUCTIVE: &[&str] = &[
+    "catalog install",
     "ai memory forget",
     "ai memory retention",
     "ai models rm",

@@ -143,8 +143,14 @@ impl std::error::Error for Partial {}
 /// must never change how the CLI reports errors.
 pub(crate) fn structured() -> bool {
     let mut format = false;
+    let mut catalog = false;
     for word in std::env::args_os().skip(1).take_while(|word| word != "--") {
-        if word == "--non-interactive" || word == "--format=json" || (format && word == "json") {
+        catalog |= word == "catalog";
+        if (catalog && word == "--json")
+            || word == "--non-interactive"
+            || word == "--format=json"
+            || (format && word == "json")
+        {
             return true;
         }
         format = word == "--format";

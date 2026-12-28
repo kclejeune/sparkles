@@ -55,7 +55,7 @@ sha2.workspace = true
 zeroize = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rpassword = { workspace = true, optional = true }
-sparkles-client = { workspace = true, optional = true }
+sparkles-client.workspace = true
 sparkles-backup = { workspace = true, optional = true }
 sparkles-fmt = { workspace = true, optional = true }
 sparkles-modelstore.workspace = true
@@ -110,7 +110,6 @@ auth = [
     "dep:zeroize",
     "dep:rpassword",
     "dep:reqwest",
-    "dep:sparkles-client",
 ]
 # native TLS: `serve --tls-cert FILE --tls-key FILE`
 tls = ["sparkles-runtime/tls", "sparkles-http/tls"]
@@ -138,7 +137,7 @@ pdf-ocr = ["pdf", "sparkles-assist/pdf-ocr"]
 embed-local = ["dep:sparkles-embed", "sparkles-runtime/embed-local", "sparkles-http/embed-local"]
 # backup repositories on a filesystem or S3: `/$/repositories`, `/$/backups/{ds}`,
 # `/$/backup-policies`, `sparkles repo …`, `sparkles backup create|list|restore|…`
-backup = ["dep:sparkles-backup", "dep:reqwest", "dep:sparkles-client", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-http/backup", "sparkles-mcp?/backup", "sparkles-assist?/backup"]
+backup = ["dep:sparkles-backup", "dep:reqwest", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-http/backup", "sparkles-mcp?/backup", "sparkles-assist?/backup"]
 backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption", "sparkles-runtime/backup-encryption", "sparkles-http/backup-encryption"]
 # the formatter: `sparkles fmt`, `sparkles lsp` and `POST /$/format`
 fmt = [

@@ -434,6 +434,7 @@ fn run_command(
         Cmd::Models(args) => commands::models::run(args),
         Cmd::Native(args) => args.run(),
         Cmd::LocalSettings(args) => args.run(opts),
+        Cmd::Catalog(args) => commands::catalog::run(args, opts),
         Cmd::Dataset { cmd } => commands::dataset::run(cmd, opts),
         #[cfg(feature = "auth")]
         Cmd::Source(args) => commands::resources::run(args),

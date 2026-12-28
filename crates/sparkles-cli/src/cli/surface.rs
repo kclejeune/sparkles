@@ -14,6 +14,7 @@ struct Node {
 
 fn about(name: &'static str) -> &'static str {
     match name {
+        "catalog" => "Search registries and install versioned resources",
         "branch" => "Manage branches, merges, snapshots and Git exchange",
         "dataset" => "Create, clone, archive and maintain datasets",
         "index" => "Manage text, spatial and vector indexes",
@@ -128,7 +129,7 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
         Some("results") if !has_format => arg.long("format"),
         Some("out") if !has_output => arg.long("output"),
         Some("format") if matches!(path, "load" | "patch") => arg.long("input-format"),
-        Some("json") => arg.hide(true),
+        Some("json") if !path.starts_with("catalog ") => arg.hide(true),
         Some("path") if handler == "ping" => arg.hide(true),
         Some("from-archive") if path == "dataset archive import" => arg.long("input"),
         Some("query" | "update") if matches!(path, "query" | "update") => {
@@ -528,9 +529,9 @@ mod tests {
                         cmd.get_subcommands()
                             .filter(|c| c.get_name() != "help")
                             .count(),
-                        18
+                        19
                     );
-                    assert_eq!(leaves(&cmd), 260);
+                    assert_eq!(leaves(&cmd), 266);
                     for path in super::super::routes::REMOTE_DATASET {
                         let leaf = path
                             .split_whitespace()

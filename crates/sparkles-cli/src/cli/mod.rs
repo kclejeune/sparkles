@@ -87,7 +87,7 @@ const STORE_HEADING: &str = "Store and engine options";
 const TLS_HEADING: &str = "TLS options";
 
 /// Commands that connect to a server although they have no `--server` flag at their level.
-const CONNECTING_COMMANDS: &[&str] = &["auth", "ai", "server"];
+const CONNECTING_COMMANDS: &[&str] = &["auth", "ai", "server", "catalog"];
 
 fn is_tls_flag(id: &str) -> bool {
     id == tls::PROFILE_FLAG || tls::IDENTITY_FLAGS.contains(&id)
@@ -96,6 +96,7 @@ fn is_tls_flag(id: &str) -> bool {
 /// Public command groups that do not open a database of their own.
 const NO_STORE_COMMANDS: &[&[&str]] = &[
     &["auth"],
+    &["catalog"],
     &["backup", "repo"],
     &["tools"],
     &["server"],
@@ -446,6 +447,8 @@ pub(crate) enum Cmd {
     /// The model store of local models: pull pinned snapshots from the Hugging Face
     /// Hub with verified hashes, list and verify them, or remove one
     Models(commands::models::ModelsArgs),
+    /// Search and install versioned resources
+    Catalog(commands::catalog::CatalogArgs),
     /// Manage datasets in a stopped server's catalog or on a running server
     Dataset {
         #[command(subcommand)]

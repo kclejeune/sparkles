@@ -617,3 +617,59 @@ fn lock_proposal(
         "gates": {"lockVerified": true, "termsAccepted": report.unaccepted.is_empty(), "redistribution": report.verdict}
     }))
 }
+
+/// Run a pinned fetch or recipe on a stopped catalog, using the same task
+/// progress, license checks and commit path as the server.
+pub enum LocalOperation {
+    Fetch(Pin),
+    Load {
+        dataset: String,
+        recipe: recipe::Recipe,
+    },
+}
+
+impl LocalOperation {
+    pub fn start(self, st: &Arc<AppState>) -> ApiResult<crate::state::Task> {
+        let p = Principal::local();
+        let state = st.clone();
+        super::http::writable(st)?;
+        match self {
+            Self::Fetch(pin) => {
+                load::fetchable(st, &view(st, &p), &pin, &WriteOptions::default())?;
+                task::start(
+                    st,
+                    &p,
+                    task::FETCH,
+                    "",
+                    [pin.resource.clone()],
+                    move |progress| {
+                        let files = load::fetch(
+                            &state,
+                            &Principal::local(),
+                            &pin,
+                            &WriteOptions::default(),
+                            progress,
+                        )?;
+                        Ok(json!({"resource":pin.resource,"version":pin.version,"files":files}))
+                    },
+                )
+            }
+            Self::Load { dataset, recipe } => {
+                let ds = crate::http::dataset(st, &dataset)?;
+                let ids = load::admit(st, &ds, &p, &recipe, None)?;
+                task::start(st, &p, task::LOAD, &dataset, ids, move |progress| {
+                    load::execute_with(
+                        &state,
+                        &ds,
+                        &Principal::local(),
+                        recipe,
+                        None,
+                        WriteOptions::default(),
+                        progress,
+                        None,
+                    )
+                })
+            }
+        }
+    }
+}

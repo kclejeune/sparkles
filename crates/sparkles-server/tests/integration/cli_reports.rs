@@ -450,8 +450,8 @@ fn discovery_matches_installed_help_aliases_and_completions() {
                 .iter()
                 .any(|flag| matches!(
                     flag.as_str(),
-                    Some("json" | "loc" | "data" | "out" | "results" | "bridge-dataset")
-                )),
+                    Some("loc" | "data" | "out" | "results" | "bridge-dataset")
+                ) || (flag == "json" && item["path"][0] != "catalog")),
             "{item}"
         );
     }

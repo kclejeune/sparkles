@@ -4,6 +4,7 @@ pub mod algo;
 pub mod analysis;
 pub mod backup;
 pub mod branch;
+pub mod catalog;
 pub mod check;
 pub mod clone;
 pub mod compact;

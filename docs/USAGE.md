@@ -2902,26 +2902,47 @@ and `-o` on a stored run. When both spellings accept an invocation, `map render`
 
 ### Resource catalog commands
 
-Use `sparkles dataset catalog` with a running Sparkles server. Set `SPARKLES_SERVER` or pass
-`--server` to select it. Use `source add` to register a catalog document, `source list`
-to inspect source versions, and `source harvest` to preview records from a metadata
-file. See the [example catalog records](examples/resource-catalog/README.md) for
-registered distributions and a recipe.
+The `sparkles catalog` commands read a stopped server's `--data-dir` or connect
+to a running server with `--url`. Without either option they use
+`SPARKLES_SERVER` or the saved login. The remote commands use the server's
+catalog grants. Local commands read `resources.json` by default. The optional
+`--sources-file FILE` selects a JSON sources declaration including named
+registries for that invocation. A local download needs `--outbound-allow-private` for an origin
+on a private network or loopback address.
 
 ```sh
-sparkles dataset catalog recipe w3c-vocabularies 1 > recipe.json
-sparkles dataset catalog plan recipe.json
-sparkles dataset catalog load my-dataset recipe.json
-sparkles dataset catalog manifest my-dataset 12
-sparkles dataset catalog reload my-dataset 12
+sparkles catalog list --data-dir data --limit 20
+sparkles catalog search "gene ontology" --url http://localhost:3030 --registry obo --license CC
+sparkles catalog sources --url http://localhost:3030 --json
+sparkles catalog harvest obo-foundry --query gene --limit 5 --url http://localhost:3030
+sparkles catalog fetch obo-go --version 1 --data-dir data
+sparkles catalog install obo-go --dataset books --dry-run --data-dir data
+sparkles catalog install obo-go --dataset books --yes --data-dir data --json
 ```
 
-Replace `12` with the commit sequence returned by the load. The recipe declares
-which named graphs to replace on main. The server checks the registered SHA-256
-digests before replacing any graph. The same command group provides `lock` and
-`check-lock` for pinned imports, `bundle` for vocabulary graphs and prefixes,
-and `mint` for IRI reservations. See the [source manager API](API.md#source-manager)
-for permissions and request details.
+The list and search commands accept `--registry`, `--license`, `--offset` and
+`--limit`. The registry filter matches the id prefix or text in a source URL.
+A harvest previews the public OBO Foundry registry or a registry named in the
+sources declaration. It never registers candidates. The command
+`sparkles dataset catalog add` registers a resource document on a running
+server. The [example catalog records](examples/resource-catalog/README.md)
+include distributions and a recipe.
+
+Fetch stages verified files in the source store. Install downloads missing
+files and replaces named graphs on main. A source uses
+`urn:sparkles-source:ID`. A vocabulary includes its pinned imports and prefixes.
+A dataset uses its pinned graph recipe. Without `--version`, both commands
+select the last active version added. The option `--dry-run` previews the
+selection without downloading files or writing a commit. A remote vocabulary
+preview shows the bundle pin and its direct files. Noninteractive installs
+require `--yes`. The progress bar uses terminal stderr unless `--quiet` is set.
+Both `--json` and `--format json` select a single JSON report on stdout.
+
+The [source manager API](API.md#source-manager) describes permissions, import
+locks, manifests, recipes and reloads. The async and blocking Rust clients
+expose these catalog searches through `client.catalog()`. Fetch, load and
+install methods with the `_with_progress` suffix report each task observation.
+The callback reads byte counts and phase through `task.catalog_progress()`.
 
 ## Formatting
 

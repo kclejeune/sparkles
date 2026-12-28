@@ -766,7 +766,9 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         else {
             continue;
         };
-        if matches!(flag, "loc" | "data" | "results" | "json" | "out" | "global") {
+        if matches!(flag, "loc" | "data" | "results" | "out" | "global")
+            || flag == "json" && !path.starts_with("catalog ")
+        {
             return Err(clap::Error::raw(
                 ErrorKind::UnknownArgument,
                 format!("retired option, see sparkles help {path}\n"),
@@ -887,7 +889,7 @@ mod tests {
     #[test]
     fn every_destructive_operation_requires_explicit_consent() {
         let command = Command::new("test");
-        assert_eq!(super::super::routes::DESTRUCTIVE.len(), 33);
+        assert_eq!(super::super::routes::DESTRUCTIVE.len(), 34);
         for &path in super::super::routes::DESTRUCTIVE {
             assert!(super::super::routes::MUTATIONS.contains(&path), "{path}");
             let err = controls(path, "", &mut vec![], &command, true).unwrap_err();

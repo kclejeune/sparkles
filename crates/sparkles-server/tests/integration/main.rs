@@ -16,6 +16,7 @@ mod cli_bolt;
 mod cli_branch;
 mod cli_branch_ops;
 mod cli_branch_relink;
+mod cli_catalog;
 mod cli_clone_transfer;
 mod cli_config;
 #[cfg(feature = "cypher")]

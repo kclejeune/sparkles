@@ -615,6 +615,8 @@ mod tests {
     /// The commands that draw a bar, with the arguments they need.
     fn drawing_commands() -> Vec<&'static str> {
         let mut commands = vec![
+            "catalog fetch example --data-dir data",
+            "catalog install example --dataset ds --data-dir data",
             "load --loc db data.nt",
             "dump --loc db",
             "backup --loc db",
