@@ -7280,10 +7280,10 @@ impl<'a> Planner<'a> {
         let const_end = matches!(p.s, PT::C(_)) || matches!(p.o, PT::C(_));
         let (gf, gvar) = match self.graph_filter(&p.graph)? {
             Some(filter) => filter,
-            // FROM NAMED or access rules can leave the default graph empty.
+            // Dataset clauses or access rules can empty the default or union graph.
             // A constant can still match itself without reading a triple,
             // including through a nullable first step of a `+` path.
-            None if matches!(p.graph, ActiveGraph::Default)
+            None if matches!(p.graph, ActiveGraph::Default | ActiveGraph::Union)
                 && const_end
                 && (min == 0 || matches!(p.path, PP::OneOrMore(_))) =>
             {

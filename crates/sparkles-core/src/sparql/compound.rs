@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_default_keeps_constant_paths_but_hidden_named_graphs_do_not_match() {
+    fn empty_default_and_union_keep_constant_paths_but_hidden_named_graphs_do_not_match() {
         let s = store(DATA);
         for union in [false, true] {
             let opts = QueryOptions {
@@ -495,10 +495,15 @@ mod tests {
                 for path in [":p*", ":p?", ":p{0,1}", "(:p/:q)*", "(:p?|:q*)+"] {
                     let q = format!("SELECT ?x {{ :a {path} ?x }}");
                     assert_eq!(answer(&s, &q, &opts, cursor), identity, "{q}");
+                    let q =
+                        format!("SELECT ?x {{ GRAPH <urn:x-arq:UnionGraph> {{ :a {path} ?x }} }}");
+                    assert_eq!(answer(&s, &q, &opts, cursor), identity, "{q}");
                 }
                 for q in [
                     "ASK { :a :p+ ?x }",
                     "ASK { ?x :p* ?y }",
+                    "ASK { GRAPH <urn:x-arq:UnionGraph> { :a :p+ ?x } }",
+                    "ASK { GRAPH <urn:x-arq:UnionGraph> { ?x :p* ?y } }",
                     "ASK { GRAPH :g { :a :p* :a } }",
                     "ASK { GRAPH ?g { :a (:p/:q)* :a } }",
                 ] {
