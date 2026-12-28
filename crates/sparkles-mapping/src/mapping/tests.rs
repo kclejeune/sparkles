@@ -1023,6 +1023,83 @@ mod parquet_source {
         w.close().unwrap();
     }
 
+    #[test]
+    fn parquet_timestamp_lists_keep_element_zones_and_skip_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = parse_message_type(
+            "message t {
+                REQUIRED INT64 id;
+                OPTIONAL GROUP instants (LIST) {
+                    REPEATED GROUP list { OPTIONAL INT64 element (TIMESTAMP(MICROS,true)); }
+                }
+                OPTIONAL GROUP local (LIST) {
+                    REPEATED GROUP list { OPTIONAL INT64 element (TIMESTAMP(MILLIS,false)); }
+                }
+                OPTIONAL GROUP event {
+                    OPTIONAL GROUP instants (LIST) {
+                        REPEATED GROUP entries { OPTIONAL INT64 item (TIMESTAMP(MILLIS,true)); }
+                    }
+                    OPTIONAL GROUP local (LIST) {
+                        REPEATED GROUP entries { OPTIONAL INT64 item (TIMESTAMP(MICROS,false)); }
+                    }
+                }
+            }",
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("t.parquet")).unwrap();
+        let mut writer =
+            SerializedFileWriter::new(file, Arc::new(schema), Default::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        let mut id = group.next_column().unwrap().unwrap();
+        id.typed::<Int64Type>()
+            .write_batch(&[1, 2, 3, 4], None, None)
+            .unwrap();
+        id.close().unwrap();
+        // Two values around a null element, an empty list, a null list, and
+        // a final row with no parent struct.
+        for parent in [0, 0, 1, 1] {
+            let levels = [3 + parent, 2 + parent, 3 + parent, 1 + parent, parent, 0];
+            let mut col = group.next_column().unwrap().unwrap();
+            col.typed::<Int64Type>()
+                .write_batch(&[0, 1], Some(&levels), Some(&[0, 1, 1, 0, 0, 0]))
+                .unwrap();
+            col.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+
+        let mapping = parse(
+            r#"mappings:
+  t:
+    sources: [t.parquet]
+    s: http://e/$(id)
+    po:
+      - [http://e/utc, $(instants)]
+      - [http://e/local, $(local)]
+      - [http://e/nestedUtc, $(event.instants)]
+      - [http://e/nestedLocal, $(event.local)]
+"#,
+            MappingKind::Yarrrml,
+            None,
+        )
+        .unwrap();
+        let out = nquads(&mapping, &files(dir.path(), &[]), &RunOptions::default()).unwrap();
+        let mut expected = BTreeSet::new();
+        for (predicate, fraction, zone) in [
+            ("utc", ".000001", "Z"),
+            ("local", ".001", ""),
+            ("nestedUtc", ".001", "Z"),
+            ("nestedLocal", ".000001", ""),
+        ] {
+            for suffix in ["", fraction] {
+                expected.insert(format!(
+                    "<http://e/1> <http://e/{predicate}> \"1970-01-01T00:00:00{suffix}{zone}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."
+                ));
+            }
+        }
+        assert_eq!(out, expected);
+    }
+
     fn projected_literals(millis: i64, micros: i64, cents: i64, days: i32) -> BTreeSet<String> {
         let dir = tempfile::tempdir().unwrap();
         let schema = parse_message_type(

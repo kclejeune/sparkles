@@ -6,7 +6,7 @@
 
 use super::{Cell, Dt, Row, RowSource, canonical_decimal, canonical_double, check_file};
 use crate::mapping::RunOptions;
-use parquet::basic::LogicalType;
+use parquet::basic::{ConvertedType, LogicalType, Repetition};
 use parquet::data_type::Decimal;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::{Field, Row as PRow};
@@ -180,6 +180,25 @@ fn schema_field<'a>(mut field: &'a Type, path: &[String]) -> Option<&'a Type> {
             return None;
         };
         field = fields.iter().find(|child| child.name() == name)?;
+    }
+    // push emits the elements of a LIST. Its repeated field is either
+    // the primitive itself or a wrapper around the nullable element.
+    if field.is_group() && field.get_basic_info().converted_type() == ConvertedType::LIST {
+        let [repeated] = field.get_fields() else {
+            return None;
+        };
+        if repeated.get_basic_info().repetition() != Repetition::REPEATED {
+            return None;
+        }
+        field = repeated;
+        // The row reader treats these legacy names as struct elements.
+        if field.is_group()
+            && field.name() != "array"
+            && !field.name().ends_with("_tuple")
+            && let [element] = field.get_fields()
+        {
+            field = element;
+        }
     }
     Some(field)
 }
