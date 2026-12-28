@@ -10,7 +10,7 @@ packages re-export the [shared RDF/JS types and `SparqlDataset` interface](../co
 The packages are unpublished. Run `mise run node:build` from the repository
 root to build the workspace. The HTTP client itself needs no native addon.
 For this exercise, start a loopback server in an empty directory with
-`sparkles serve --data ./data --mem books`. Wait for
+`sparkles serve --data-dir ./data --mem books`. Wait for
 [`/api/v1/datasets/books/ready`](../../docs/operations/README.md#startup-and-shutdown) to return
 `200`. The dataset is temporary and disappears when the server stops.
 

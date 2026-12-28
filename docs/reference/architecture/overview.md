@@ -79,8 +79,8 @@ authorization, replication, backup scheduling, layered settings, governance, out
 notifications, durable jobs, and telemetry. Above it, `sparkles-http` serves SPARQL, Graph
 Store, Fuseki, and ontology routes via Axum; `sparkles-mcp` exposes MCP tools and the
 memory CLI; `sparkles-assist` orchestrates Ask, Explain, ingestion, and GraphRAG;
-`sparkles-openapi` builds the OpenAPI 3.1 schema; `sparkles-lsp` drives `sparkles fmt`,
-`sparkles lint`, and `sparkles lsp`; and `sparkles-server` assembles the CLI binary and
+`sparkles-openapi` builds the OpenAPI 3.1 schema; `sparkles-lsp` drives `sparkles tools fmt`,
+`sparkles tools lint`, and `sparkles tools lsp`; and `sparkles-server` assembles the CLI binary and
 embedded SvelteKit UI.
 
 ## Engine-enforced access control and policy

@@ -23,27 +23,28 @@ Manage repositories, policies, and live captures over HTTP or in **Admin > Backu
 (`/ui/admin/backups`):
 
 ```http
-POST /$/backups/{ds}
-POST /$/repositories/{repo}/backups
-POST /$/server/backups
-POST /$/backups/{ds}/{repo}/{backup}/restore
-POST /$/backup-policies
+POST /api/v1/datasets/{ds}/backups
+POST /api/v1/server/backups/repositories/{repo}/backups
+POST /api/v1/server/backups
+POST /api/v1/datasets/{ds}/backups/{repo}/{backup}/restore
+POST /api/v1/server/backups/policies
 ```
 
 Posting repository JSON to the dataset backup route queues a deduplicated capture and
-returns status 202 with a task ID; an empty body emits a Fuseki-style compressed N-Quads
+returns status 202 with a task ID; use `POST /api/v1/datasets/{ds}/dumps` (or the Fuseki
+compatibility route `POST /$/backups/{ds}` with an empty body) for a compressed N-Quads
 dump:
 
 ```sh
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"repository":"primary-s3","name":"nightly"}' \
-  https://sparql.example.org/$/backups/books
+  https://sparql.example.org/api/v1/datasets/books/backups
 ```
 
 Use the standalone CLI for stopped databases, offline verification, and cross-repository
-copies (`sparkles repo copy`). Never point a local backup command (`--loc`) at a data
-directory held by a running server.
+copies (`backup repo copy`). Never point a local backup command (`--store`) at a
+data directory held by a running server.
 
 ## Restore verification drill
 
@@ -54,16 +55,16 @@ confirm capture, verification, and point-in-time recovery.
 
    ```sh
    printf '%s\n' '<https://example.org/book> <https://example.org/title> "First edition" .' > books.nt
-   sparkles load --create --loc books books.nt
+   sparkles load --create --store books books.nt
    query='ASK { <https://example.org/book> <https://example.org/title> "First edition" }'
-   sparkles query --loc books "$query"
+   sparkles query --store books "$query"
    ```
 
 2. Capture a backup, record its commit reference, and verify restore integrity.
 
    ```sh
    repo="file://$(pwd -P)/backups"
-   sparkles backup create --loc books --repo "$repo" --name first --json > first.json
+   sparkles backup create --store books --repo "$repo" --name first --format json > first.json
    ref=$(jq -er '.commit.ref' first.json)
    sparkles backup verify --repo "$repo" first --level restore
    ```
@@ -71,8 +72,8 @@ confirm capture, verification, and point-in-time recovery.
 3. Delete the triple so the query returns `no`.
 
    ```sh
-   sparkles update --loc books 'DELETE DATA { <https://example.org/book> <https://example.org/title> "First edition" }'
-   sparkles query --loc books "$query"
+   sparkles update --store books 'DELETE DATA { <https://example.org/book> <https://example.org/title> "First edition" }'
+   sparkles query --store books "$query"
    ```
 
 4. Restore to a fresh directory, run full integrity checks, and confirm `yes` at the
@@ -80,8 +81,8 @@ confirm capture, verification, and point-in-time recovery.
 
    ```sh
    sparkles backup restore --repo "$repo" first --to restored --identity new --check full
-   sparkles check --loc restored
-   sparkles query --loc restored --at "$ref" "$query"
+   sparkles dataset verify --store restored
+   sparkles query --store restored --at "$ref" "$query"
    ```
 
 During real recovery, run representative application queries and historical reads before
@@ -130,7 +131,7 @@ Whole-server runs require `config-provenance/1` for a checked advisory blob. The
 inspection command shows the recovery checklist and the known configuration facts.
 
 ```sh
-sparkles backup inspect RUN --repo REPO --json
+sparkles backup show RUN --repo REPO --format json
 ```
 
 Online captures record the accepted generation, counts of declarations and locks,
@@ -148,8 +149,8 @@ Mount a writable volume at a parent such as `/data`. Leave the target child abse
 For a fresh catalog, inspect the restore checklist before starting the server.
 
 ```sh
-sparkles backup restore-server RUN --repo REPO --data /data/catalog
-sparkles serve --data /data/catalog
+sparkles backup restore-server RUN --repo REPO --data-dir /data/catalog
+sparkles serve --data-dir /data/catalog
 ```
 
 A standalone dataset follows the same layout.
@@ -180,7 +181,7 @@ The primary requires either a whole-dataset `replication` grant
 for multi-dataset TOML settings:
 
 ```sh
-sparkles serve --port 3031 --data /srv/replica \
+sparkles serve --port 3031 --data-dir /srv/replica \
   --replica-of https://primary.example.org:3030 \
   --replicate books \
   --replication-token-file /run/secrets/replication-token
@@ -197,12 +198,12 @@ Inspect replication status, health probes, and role transitions over HTTP or in
 **Admin > Replication** (`/ui/admin/replication`):
 
 ```http
-GET  /$/replication/{ds}
-GET  /$/ready/{ds}
-GET  /$/health/replica
-POST /$/replication/{ds}/promote
-POST /$/replication/{ds}/demote
-POST /$/replication/{ds}/reseed
+GET  /api/v1/datasets/{ds}/replication
+GET  /api/v1/datasets/{ds}/ready
+GET  /api/v1/server/health/replica
+POST /api/v1/datasets/{ds}/replication/promote
+POST /api/v1/datasets/{ds}/replication/demote
+POST /api/v1/datasets/{ds}/replication/reseed
 ```
 
 Single-dataset readiness returns status 503 when a replica is paused, disconnected, or
@@ -215,7 +216,7 @@ numbers match, and promote the replica:
 
 ```sh
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
-  'https://replica.example.org:3031/$/replication/books/promote?catchUp=10'
+  'https://replica.example.org:3031/api/v1/datasets/books/replication/promote?catchUp=10'
 ```
 
 Promotion mints a new dataset UUID and records the prior UUID in `forkedFrom`. Replication
@@ -225,7 +226,7 @@ failover ([Limits and tradeoffs](../reference/limits.md)).
 ## Reference
 
 - **CLI backup and replication commands:** [CLI reference](../reference/cli.md) documents
-  `sparkles backup`, `sparkles repo`, and `sparkles replication`.
+  `sparkles backup`, `sparkles backup repo`, and `sparkles server replication`.
 - **Backup and replication routes:** [HTTP and protocol API](../reference/http-api.md)
   covers repository registration, lifecycle policies, and capture headers.
 - **Health and upgrades:** [Monitoring and upgrades](monitoring-and-upgrades.md) pairs

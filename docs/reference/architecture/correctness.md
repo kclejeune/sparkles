@@ -56,7 +56,7 @@ and lock leases at exact boundaries:
 - **WAL and MVCC crash tests (`crates/sparkles-core/tests/wal_mvcc_model_check.rs`):**
   exercise cross-file damage, byte-truncated frames, torn commit markers, lagging catalogs,
   and mid-log corruption refusal.
-- **Read-only store audits:** `sparkles check` verifies permutation metadata, vocabulary
+- **Read-only store audits:** `sparkles dataset verify` verifies permutation metadata, vocabulary
   checksums, WAL integrity, and derived-index bindings without acquiring a write lock.
 - **API, CLI, and binding compatibility gates:** `docs/api-compatibility.toml` and
   `mise run api:check` verify `http` (OpenAPI 3.1 schema diffs), `cli` (clap command and
@@ -90,7 +90,7 @@ The X20 design also defines bounded and mechanized verification targets for othe
 subsystems:
 
 - **Snapshot and compaction concurrency:** exhaustive interleaving tests (Loom or Shuttle)
-  covering `ArcSwap` publish paths, generation pinning, and concurrent `sparkles check`.
+  covering `ArcSwap` publish paths, generation pinning, and concurrent `sparkles dataset verify`.
 - **On-disk decoders and budget admission:** Kani bounded proofs and `cargo-fuzz` targets
   confirming panic-free decoding, strict unknown-version refusal, and zero allocation past
   `sparkles-budget` admission limits with full credit return.

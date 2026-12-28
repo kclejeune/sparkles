@@ -11,9 +11,9 @@ QLever, Oxigraph, and Sparkles share open-source RDF tooling with different runt
 QLever binary index files do not open in Sparkles. Reload the original N-Triples, N-Quads, or Turtle source files offline and verify the resulting database before starting the server:
 
 ```sh
-sparkles load --create --loc ./db dataset.nq.gz
-sparkles check --loc ./db
-sparkles serve --loc catalog=./db
+sparkles load --create --store ./db dataset.nq.gz
+sparkles dataset verify --store ./db
+sparkles serve --mount catalog=./db
 ```
 
 Compare numeric literal counts and spelling right after loading. QLever folds distinct lexical forms of equal floating-point values, whereas Sparkles preserves RDF 1.1 lexical identity and inlines canonical numeric forms only.
@@ -40,8 +40,8 @@ RocksDB directories and checkpoints do not open in Sparkles. Dump each persisten
 
 ```sh
 oxigraph dump --location ./oxi-db --file export.nq --format nq
-sparkles load --create --loc ./sparkles-db export.nq
-sparkles check --loc ./sparkles-db
+sparkles load --create --store ./sparkles-db export.nq
+sparkles dataset verify --store ./sparkles-db
 ```
 
 Map embedded calls to the matching [Sparkles library](../../reference/libraries/README.md):

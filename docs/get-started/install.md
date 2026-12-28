@@ -13,7 +13,7 @@ One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browse
 Run the server directly from the flake, which bundles `sparkles`, the web UI, shell completions, and man pages.
 
 ```sh
-nix run github:kclejeune/sparkles -- serve --data ./data
+nix run github:kclejeune/sparkles -- serve --data-dir ./data
 ```
 
 The flake publishes prebuilt artifacts through `cache.kclj.io` for supported Linux and macOS targets. To build a headless binary without Node.js or the browser workbench, select the `sparkles-cli` package:
@@ -30,7 +30,7 @@ The repository includes a multi-stage `Dockerfile` and `compose.yaml` with healt
 
 ```sh
 docker compose up --build -d
-curl --retry 5 -fsS http://localhost:3030/$/ready
+curl --retry 5 -fsS http://localhost:3030/api/v1/server/ready
 ```
 
 The default `compose.yaml` binds the container port strictly to `127.0.0.1:3030` on the host and sets `SPARKLES_ALLOW_OPEN_NETWORK=1` so the server accepts traffic across the container bridge. Remove that variable and mount an authentication file before exposing port `3030` beyond loopback.

@@ -8,29 +8,23 @@ Standard SPARQL Query, Update, Graph Store, and RDF Patch requests carry over fr
 
 ## Configuration import and data transfer
 
-Sparkles reads Fuseki `config.ttl` assemblers, service files under `configuration/`, and `shiro.ini` or `fuseki:passwd` files directly. Inspect an existing Fuseki base directory first without writing files to check conversion coverage:
+Sparkles reads Fuseki `config.ttl` assemblers, service files under `configuration/`, and `shiro.ini` or `fuseki:passwd` files directly. Inspect an existing Fuseki base directory without writing files to check conversion coverage:
 
 ```sh
-sparkles config check fuseki /srv/fuseki/run
+sparkles config import fuseki /srv/fuseki/run --check
 ```
 
-Generate a standalone output directory holding `serve.sh`, `load.sh`, `auth.toml`, dataset index settings, and `report.txt`:
+Review the conversion report before loading data. Pre-hashed passwords in `shiro.ini` require replacement with argon2id hashes from `auth config hash`, and partial URL rules narrow grants so callers never gain wider access than Fuseki allowed.
+
+Stop Fuseki so TDB2 flushes pending writes, dump via `tdb2.tdbdump` and bulk-load into Sparkles, verify store integrity, and start the server with `--fuseki-config`:
 
 ```sh
-sparkles config import fuseki /srv/fuseki/run --out sparkles-config/
+sparkles load --create --store ./data/databases/books books.nq
+sparkles dataset verify --data-dir ./data
+sparkles serve --data-dir ./data --fuseki-config /srv/fuseki/run
 ```
 
-Review `report.txt` and `auth.toml` before loading data. Pre-hashed passwords in `shiro.ini` stay commented out until replaced with argon2id hashes from `sparkles auth hash`, and partial URL rules narrow grants so callers never gain wider access than Fuseki allowed.
-
-Stop Fuseki so TDB2 flushes pending writes, run the generated loader to dump via `tdb2.tdbdump` and bulk-load into Sparkles, verify store integrity, and start the server:
-
-```sh
-sh sparkles-config/load.sh
-sparkles check --data ./data
-sh sparkles-config/serve.sh
-```
-
-To trial a Fuseki directory without generating scripts first, pass `--fuseki-config` to `sparkles serve`. Startup stops immediately if the conversion report contains any unsupported entry.
+Startup stops immediately if the conversion report contains any unsupported entry.
 
 ## Protocol and endpoint coverage
 

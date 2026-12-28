@@ -57,7 +57,7 @@ untrusted callers.
 | `--spill on\|encrypted\|off`, `--spill-dir DIR` | `on`, `<data>/.spill` | `restart` | Disk spill mode and directory (`--spill-max-mb` 25% free up to `65536`; `--query-spill-mb 16384`). |
 | `--max-result-mb N`, `--max-export-mb N` | `1024`, `0` | `restart` | Maximum serialized query response and Graph Store or projection export size in MiB. |
 | `--max-rows N`, `--max-rows-produced N` | `200000000`, `0` | `restart` | Intermediate row cap and optional total produced operator row cap. |
-| `--max-query-body-mb`, `--max-update-body-mb`, `--max-admin-body-mb`, `--max-upload-mb` | `16`, `256`, `16`, `4096` | `restart` | HTTP body limits in MiB (`/$/auth/*` 64 KiB; `--max-decompressed-mb 65536`). |
+| `--max-query-body-mb`, `--max-update-body-mb`, `--max-admin-body-mb`, `--max-upload-mb` | `16`, `256`, `16`, `4096` | `restart` | HTTP body limits in MiB (`/api/v1/auth/*` 64 KiB; `--max-decompressed-mb 65536`). |
 | `--min-free-disk-mb N`, `--max-mem-dataset-mb N`, `--max-dataset-mb N` | `1024`, 25% RAM (`64..=4096`), `0` | `restart` | Free-disk reserve, in-memory dataset cap, and default persistent dataset quota (`507`). |
 | `--max-tasks N`, `--max-clones N`, `--backup-max-tasks N` | CPU-scaled (`2..=8`), `1..=4`, `1..=4` | `restart` | Background maintenance, dataset clone, and backup concurrency caps. |
 | `--outbound-timeout S`, `--outbound-max-mb N`, `--no-service`, `--outbound-allow HOST` | `60`, `32`, off, none | `restart` | Outbound `SERVICE` and `LOAD` policy (`--outbound-allow-private` permits private IPs; aggregate `128` MiB). |
@@ -83,10 +83,52 @@ with the same bounds.
 | `--metrics-addr ADDR`, `--metrics-fuseki-names`, `--otel`, `--otel-logs` | unset, off, off, off | `restart` | Dedicated Prometheus listener, Fuseki metric names, and OpenTelemetry OTLP export. |
 | `--load-dir DIR`, `--git-sync-root DIR`, `--prewarm` | unset, unset, off | `restart` | `LOAD <file:...>` root, Git sync repository root, and background startup page prewarming (up to 4 GiB). |
 
-## Configuration file schemas
+## Unified configuration and file schemas
+
+`--config PATH` (repeatable) and `SPARKLES_CONFIG` load version 1 JSONC (`.json`,
+`.jsonc`) or single-document YAML 1.2 (`.yaml`, `.yml`) files. Duplicate keys, YAML
+anchors, aliases, and custom tags fail validation. Files compose through top-level
+`include` arrays (resolved relative to the including file, cycle-checked) and reject
+overlapping top-level sections across inputs.
+
+Each document carries `version: 1`, optional `$schema`, `include`, `pinned` (server fields
+rejecting conflicting overrides), and up to ten domain sections: `server`, `datasets`,
+`settings`, `models`, `rateLimits`, `connections`, `sources`, `auth`, `backup`, and
+`replication`. Run `sparkles config schema` for the build's JSON Schema,
+`sparkles config check --config FILE` to validate offline, and
+`sparkles config show --effective --config FILE` to inspect resolved values and field
+provenance (`default`, `config:PATH`, `env:VAR`, `cli:--flag`).
+
+Precedence runs from explicit CLI flags, then environment variables, then configuration
+documents, then built-in defaults. Declaring a non-layered section marks that domain
+config-owned and rejects runtime HTTP edits with `409 locked-by-config`. Layered
+`settings` and `models` sections enforce field-level locks listed in `server.locked` or
+per-dataset `locked` arrays. Passing `--lock-config` (or `server.lockConfig: true`)
+rejects every runtime configuration edit and token mint (`409 locked-by-config`) while
+keeping data reads and writes, session or revoke calls, secret rotation, and replication
+transitions active.
+
+On Unix, `--watch-config` (enabled by default) polls reloadable config files every 2 s
+through symlinks and `SIGHUP` reloads immediately, retaining the active generation when a
+candidate fails validation. Listener, bind, TLS profile, and storage-path changes require
+a restart. For runtime secrets, `--secrets-key` accepts `file:PATH`, `ring-file:PATH`
+(absolute path to a JSON format 1 key ring, primary key first; external `file:` and
+`ring-file:` paths accept mode `0440` with the service GID), `env:VAR`, `credential:NAME`,
+`command:CMD`, or `none`. Create an offline recovery kit before retiring a generated key
+with `sparkles server secrets rekey --recovery-kit --output FILE`.
+
+Dataset backups capture the fourteen additional runtime configuration files derived from
+the placement registry (requiring `dataset-config/1`), reject symlinks, strip embedding
+providers from active `vector.json`, and quarantine `git-sync.json`, `graphrag.json`,
+`memory.json`, `ontology-classify.json`, and original `vector.json` under
+`restore-paused/`. Whole-server runs record a checked advisory `config-provenance/1` blob
+(`sparkles backup show RUN --repo REPO --format json`) and quarantine server policies,
+registrations, notifications, watches, connections, and `models.json` under
+`restore-paused/`.
 
 | File or setting | Format | Reload | Scope and sections |
 |---|---|---|---|
+| `sparkles.json` / `sparkles.yaml` (`--config`) | JSONC / YAML 1.2 | mixed | Version 1 root document with `include`, `pinned`, and disjoint sections (`server`, `datasets`, `settings`, `models`, `rateLimits`, `connections`, `sources`, `auth`, `backup`, `replication`). |
 | `settings.json` (`--settings`) | JSON | `live` | `defaults`, per-dataset `datasets.<name>`, and `server.locked` arrays locking assistant, memory, ingest, or model fields against runtime HTTP writes (`409 locked-by-config`). |
 | `auth.toml` (`--auth-config`) | TOML | `live` | `[[users]]`, `[[users.grants]]`, `[roles]`, `[[tokens]]`, `[oidc]`, `[cloudflare_access]`, `[proxy]`, and `[[protections]]` (union semantics across dataset, graph, and triple rules). |
 | `models.json` (`--model-config`) | JSON | `live` | Named LLM and embedding providers (`ollama`, `openai`, `anthropic`, local Candle snapshots), model IDs, endpoints, and secret references. |
@@ -170,6 +212,17 @@ credentials, model API keys, and webhook secrets) also read the named variable.
 | `SPARKLES_SHACL_TESTS`, `SPARKLES_SHEX_TESTS`, `SPARKLES_TCK_DIR`, `SPARKLES_TCK_REQUIRED`, `SPARKLES_TCK_SUGGEST`, `SPARKLES_TEST_SOFTHSM` | Unset or sibling checkout | Paths and flags | W3C SHACL, ShEx, openCypher TCK, and SoftHSM PKCS#11 test suite controls. |
 
 ## Packaging options
+
+### Packaging parity
+
+Docker Compose (`compose.yaml`, `deploy/compose.locked.yaml`), Kubernetes Helm
+(`deploy/helm/sparkles`), Kustomize (`deploy/kustomize`), NixOS (`services.sparkles`),
+and Home Manager (`programs.sparkles`) share one configuration contract: version 1 public
+JSONC or YAML documents (`sparkles.json` or `sparkles.yaml`), separate mounted credential
+files (`auth.toml` and `ring.json` at mode `0440` where used), `--lock-config` support,
+`/api/v1/server/live` and `/api/v1/server/ready` probes, and a `catalog` child directory
+under `/var/lib/sparkles` on container volumes for atomic whole-server restore. See
+[Deployment plans](../../deploy/README.md) for parity verification.
 
 ### Docker and Compose
 

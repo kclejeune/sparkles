@@ -194,7 +194,7 @@ boundary:
 - **Cached typing and OWL guard compilation:** standalone ShEx guards with copied schemas
   persist cached node typing across clean shutdowns. OWL-to-SHACL guard compilation
   translates domains, cardinalities, functional properties, and disjointness into
-  closed-world SHACL shapes (`POST /$/ontology/{ds}/guards`).
+  closed-world SHACL shapes (`POST /api/v1/datasets/{ds}/ontology/guards`).
 
 Sources: [`sparkles-reasoner`](../../../crates/sparkles-reasoner/src/lib.rs),
 [`sparkles-owl`](../../../crates/sparkles-owl/src/lib.rs),

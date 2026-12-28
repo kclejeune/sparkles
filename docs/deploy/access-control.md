@@ -35,7 +35,7 @@ only explicit `[anonymous]` grants) and returns `401` on invalid credentials.
 
 ```sh
 sparkles serve --host 0.0.0.0 --port 3030 \
-  --data /var/lib/sparkles \
+  --data-dir /var/lib/sparkles \
   --auth-config /etc/sparkles/auth.toml
 ```
 
@@ -49,19 +49,19 @@ Manage sessions, scoped API tokens, and effective caller permissions over HTTP o
 **Admin > Tokens** (`/ui/admin/tokens`):
 
 ```http
-GET    /$/whoami
-POST   /$/auth/login
-POST   /$/auth/logout
-GET    /$/auth/tokens
-POST   /$/auth/tokens
-DELETE /$/auth/tokens/{id}
+GET    /api/v1/auth/me
+POST   /api/v1/auth/login
+POST   /api/v1/auth/logout
+GET    /api/v1/auth/tokens
+POST   /api/v1/auth/tokens
+DELETE /api/v1/auth/tokens/{id}
 ```
 
 Inspect effective permissions for a bearer token before rolling out policy changes:
 
 ```sh
 curl -sS -H "Authorization: Bearer $TOKEN" \
-  https://sparql.example.org/$/whoami
+  https://sparql.example.org/api/v1/auth/me
 ```
 
 Revoking a token or session closes its active streams immediately.
@@ -90,7 +90,7 @@ version = 1
 
 [[users]]
 name = "catalog-reader"
-password = "$argon2id$v=19$m=19456,t=2,p=1$..."  # sparkles auth hash
+password = "$argon2id$v=19$m=19456,t=2,p=1$..."  # sparkles auth config hash
 
 [[users.grants]]
 dataset = "books"

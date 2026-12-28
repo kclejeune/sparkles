@@ -15,20 +15,21 @@ Route health checks, readiness traffic, and server diagnostics through dedicated
 endpoints:
 
 ```http
-GET /$/ping
-GET /$/ready
-GET /$/ready/{ds}
-GET /$/server
-GET /$/server/memory
+GET /api/v1/server/live
+GET /api/v1/server/ready
+GET /api/v1/datasets/{ds}/ready
+GET /api/v1/server
+GET /api/v1/server/memory
 ```
 
-Send liveness checks to the ping endpoint, which answers once the listener binds. Route
-traffic with the readiness endpoint, which returns status 200 only after startup completes
-and every dataset is ready.
+Send liveness checks to `/api/v1/server/live` (or the Fuseki compatibility route
+`/$/ping`), which answers once the listener binds. Route traffic with the readiness
+endpoint, which returns status 200 only after startup completes and every dataset is
+ready.
 
 ```sh
-curl -sS http://127.0.0.1:3030/$/ping
-curl -sS -i http://127.0.0.1:3030/$/ready/books
+curl -sS http://127.0.0.1:3030/api/v1/server/live
+curl -sS -i http://127.0.0.1:3030/api/v1/datasets/books/ready
 ```
 
 With authentication active, single-dataset readiness requires access to that dataset:
@@ -55,10 +56,10 @@ Every HTTP response carries `X-Request-Id` matching its `sparkles::access` log l
 admin mutations write structured audit events under `sparkles::audit`.
 
 ```http
-GET  /$/metrics
-GET  /$/notifications
-POST /$/notifications/test/{channel}
-GET  /$/watches
+GET  /api/v1/server/metrics
+GET  /api/v1/server/notifications
+POST /api/v1/server/notifications/test/{channel}
+GET  /api/v1/server/watches
 ```
 
 ### Prometheus and OpenTelemetry
@@ -96,10 +97,10 @@ every upgrade.
 
 ```mermaid
 flowchart TD
-    fmt["Inspect GET /$/server + restore drill"] --> chk["sparkles migrate --check"]
-    chk -->|"supported"| mig["sparkles migrate --keep-old"]
+    fmt["Inspect GET /api/v1/server + restore drill"] --> chk["sparkles dataset migrate --check"]
+    chk -->|"supported"| mig["sparkles dataset migrate --keep-old"]
     chk -->|"unsupported"| reload["Dump with old build + reload"]
-    mig --> ver["sparkles check + read-only /$/ready"]
+    mig --> ver["sparkles dataset verify + read-only /api/v1/server/ready"]
     ver -.->|"failure"| rb["Roll back to old build + preserved copy"]
 ```
 
@@ -112,14 +113,14 @@ the current binary, and confirm free disk space holds a second copy of each data
 Stop every process holding `sparkles.lock` before running migration commands:
 
 ```sh
-sparkles migrate --loc /var/lib/sparkles/databases/books --check
-sparkles migrate --loc /var/lib/sparkles/databases/books --keep-old
-sparkles check --loc /var/lib/sparkles/databases/books
+sparkles dataset migrate --store /var/lib/sparkles/databases/books --check
+sparkles dataset migrate --store /var/lib/sparkles/databases/books --keep-old
+sparkles dataset verify --store /var/lib/sparkles/databases/books
 ```
 
 To check or migrate every persistent dataset in a stopped server catalog together, pass
-`--data` instead of `--loc`. When a build reports a format outside its supported window,
-dump with the old build and reload into a fresh directory.
+`--data-dir` instead of `--store`. When a build reports a format outside its supported
+window, dump with the old build and reload into a fresh directory.
 
 Start the new build with `--read-only` (or block writes at the reverse proxy) until the
 readiness endpoint and representative application queries pass.

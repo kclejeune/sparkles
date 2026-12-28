@@ -17,16 +17,16 @@ Standard RDF data and SPARQL 1.1 queries move from Blazegraph and Ontotext Graph
 Export each Blazegraph namespace as N-Quads, bulk-load offline, verify store integrity, and start the server:
 
 ```sh
-sparkles load --create --loc ./db blazegraph-export.nq.gz
-sparkles check --loc ./db
-sparkles serve --loc catalog=./db
+sparkles load --create --store ./db blazegraph-export.nq.gz
+sparkles dataset verify --store ./db
+sparkles serve --mount catalog=./db
 ```
 
 Replace Blazegraph query hints, extensions, and HA patterns before switching production clients:
 
 | Blazegraph feature | Sparkles equivalent | Notes |
 |---|---|---|
-| `hint:Query`, `hint:Prior` | Cost-based planner | Strip hints and inspect join order via `POST /{dataset}/explain`. |
+| `hint:Query`, `hint:Prior` | Cost-based planner | Strip hints and inspect join order via `POST /api/v1/datasets/{dataset}/sparql/plan`. |
 | `bds:search` | [Text, vector, entity, and spatial search](../../features/search-and-spatial.md) | Configure target predicates and analyzers on the dataset text index. |
 | GAS graph programs | [Paths and graph algorithms](../../features/paths-and-graph-algorithms.md) | Port BFS, shortest path, and PageRank to `SERVICE path:search` and `SERVICE algo:`. |
 | Reification Done Right (RDR) | [RDF 1.2, provenance, and time](../../learn/statements-and-provenance.md) | Plain N-Quads drops RDR metadata; convert annotations to RDF 1.2 triple terms with `rdf:reifies`. |
@@ -34,7 +34,7 @@ Replace Blazegraph query hints, extensions, and HA patterns before switching pro
 
 ## Ontotext GraphDB migration
 
-Export each GraphDB repository as N-Quads while excluding inferred graphs so Sparkles computes closures from asserted triples, then bulk-load with `sparkles load` and run `sparkles check`.
+Export each GraphDB repository as N-Quads while excluding inferred graphs so Sparkles computes closures from asserted triples, then bulk-load with `sparkles load` and run `sparkles dataset verify`.
 
 Map GraphDB reasoning, validation, search, and virtualization features to Sparkles equivalents:
 
@@ -51,8 +51,8 @@ Map GraphDB reasoning, validation, search, and virtualization features to Sparkl
 Inspect query plans, trigger rule materialization, test SHACL conformance, and verify SPARQL answers against the running server before switching clients:
 
 ```http
-POST /{dataset}/explain
-POST /$/reason/{dataset}
+POST /api/v1/datasets/{dataset}/sparql/plan
+POST /api/v1/datasets/{dataset}/reasoning
 POST /{dataset}/shacl
 POST /{dataset}/sparql
 ```

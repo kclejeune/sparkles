@@ -17,9 +17,9 @@ Stardog is a commercial knowledge graph platform built around virtualized enterp
 Export each Stardog database as N-Quads to preserve named graphs, bulk-load offline, verify store integrity, and start the server:
 
 ```sh
-sparkles load --create --loc ./db stardog-export.nq.gz
-sparkles check --loc ./db
-sparkles serve --loc catalog=./db
+sparkles load --create --store ./db stardog-export.nq.gz
+sparkles dataset verify --store ./db
+sparkles serve --mount catalog=./db
 ```
 
 Replace Stardog Virtual Graphs by exporting upstream relational or Parquet tables and materializing them into Sparkles on a schedule with R2RML, RML, or YARRRML mappings ([Storage, loading, and mappings](../../features/storage-and-loading.md)). Measured mapping throughput appears in [Loading and index builds](../../benchmarks/loading/RESULTS.md).
@@ -27,9 +27,9 @@ Replace Stardog Virtual Graphs by exporting upstream relational or Parquet table
 Replace BI/SQL reporting connectors with parameterized stored queries returning CSV or TSV, or read-only GraphQL views over HTTP:
 
 ```http
-PUT  /$/queries/{dataset}/{name}
-GET  /{dataset}/queries/{name}
-POST /{dataset}/graphql
+PUT  /api/v1/datasets/{dataset}/stored-queries/{name}
+GET  /api/v1/datasets/{dataset}/stored-queries/{name}/run
+POST /api/v1/datasets/{dataset}/graphql
 ```
 
 ## Feature mapping
@@ -41,7 +41,7 @@ POST /{dataset}/graphql
 | Integrity Constraint Validation | [SHACL, ShEx, and write guards](../../features/validation-and-guards.md) | Port ICV axioms to SHACL or ShEx write guards and protected-branch gate suites. |
 | `PATHS` queries | [Paths and graph algorithms](../../features/paths-and-graph-algorithms.md) | Rewrite path traversals with `SERVICE path:search`. |
 | Full-text search | [Text, vector, entity, and spatial search](../../features/search-and-spatial.md) | Enable embedded BM25 search and query through `text:query`. |
-| Stored queries and graph security | [Access control and security](../../deploy/access-control.md) | Move stored queries to `/$/queries/{dataset}` and map roles to dataset, graph, and triple grants. |
+| Stored queries and graph security | [Access control and security](../../deploy/access-control.md) | Move stored queries to `/api/v1/datasets/{dataset}/stored-queries` and map roles to dataset, graph, and triple grants. |
 
 ## Cutover and rollback
 

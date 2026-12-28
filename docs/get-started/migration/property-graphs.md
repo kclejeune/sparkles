@@ -27,9 +27,9 @@ Export nodes and relationships from Neo4j as CSV or Parquet files with stable no
 Bulk-load the mapped graph offline, check integrity, and start the server with the Bolt listener enabled when existing Neo4j read drivers will connect:
 
 ```sh
-sparkles load --create --loc ./db --mapping graph.yarrrml
-sparkles check --loc ./db
-sparkles serve --loc catalog=./db --bolt-bind 127.0.0.1:7687 --bolt-default-dataset catalog
+sparkles load --create --store ./db --mapping graph.yarrrml
+sparkles dataset verify --store ./db
+sparkles serve --mount catalog=./db --bolt-bind 127.0.0.1:7687 --bolt-default-dataset catalog
 ```
 
 See [Configuration and sizing](../../deploy/configure.md) and [Access control and security](../../deploy/access-control.md) before binding Bolt outside loopback.
@@ -39,9 +39,9 @@ See [Configuration and sizing](../../deploy/configure.md) and [Access control an
 Sparkles serves read-only openCypher over HTTP alongside dataset-level Cypher settings (`namespace`, preferred `languages`, and `multi-valued` behavior):
 
 ```http
-POST /{dataset}/cypher
-GET  /$/cypher/{dataset}
-PUT  /$/cypher/{dataset}
+POST /api/v1/datasets/{dataset}/cypher
+GET  /api/v1/datasets/{dataset}/settings/cypher
+PUT  /api/v1/datasets/{dataset}/settings/cypher
 ```
 
 Every Cypher query runs under the caller's dataset grants, graph views, and memory budgets. When `--bolt-bind` is enabled, Neo4j drivers connect over Bolt for auto-commit reads, read transactions, bookmarks, and streamed results. Cypher write clauses fail, and Neo4j index, constraint, user, and most `SHOW` commands have no Cypher counterpart; perform all data writes through SPARQL Update or Graph Store endpoints ([HTTP and protocol API](../../reference/http-api.md)).
@@ -51,7 +51,7 @@ Every Cypher query runs under the caller's dataset grants, graph views, and memo
 Queries that write data, call federated endpoints, or use SPARQL-only extensions move to SPARQL. Print the compiled SPARQL for an existing Cypher read query to get a starting point:
 
 ```sh
-sparkles cypher --sparql \
+sparkles graph cypher --sparql \
   'MATCH (p:Person)-[:WORKS_AT]->(o:Organization) WHERE o.country = "DE" RETURN p.name, o.name LIMIT 20'
 ```
 

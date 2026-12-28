@@ -27,25 +27,25 @@ ops:ledger-db   a ops:PiiStore ;
                 rdfs:label "Ledger DB" .
 TTL
 
-sparkles load --create --loc ./ops services.ttl
+sparkles load --create --store ./ops services.ttl
 ```
 
 Start the server against that database directory. By default `sparkles serve` binds loopback (`127.0.0.1:3030`) so only local clients can reach it.
 
 ```sh
-sparkles serve --loc ops=./ops
+sparkles serve --mount ops=./ops
 ```
 
 In a second terminal, confirm that the `ops` dataset reports ready.
 
 ```sh
-curl -fsS http://localhost:3030/$/ready/ops
+curl -fsS http://localhost:3030/api/v1/datasets/ops/ready
 ```
 
 The following requests call these HTTP endpoints on the running server:
 
 ```http
-GET  /$/ready/{dataset}
+GET  /api/v1/datasets/{dataset}/ready
 POST /{dataset}/sparql
 POST /{dataset}/update?dryRun=true
 POST /{dataset}/update

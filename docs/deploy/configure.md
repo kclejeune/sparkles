@@ -4,9 +4,11 @@ description: Layer startup flags, locked settings files, sealed secrets, live re
 
 # Configuration and sizing
 
-Sparkles layers startup flags and environment variables, a shared JSON settings file, and
-per-dataset runtime settings stored inside the data directory. Check effective limits with
-`--dry-run` before serving traffic.
+Sparkles layers startup flags, environment variables, unified version 1 JSONC or YAML
+configuration documents, and per-dataset runtime settings stored inside the data
+directory. Explicit flags override environment values, which override config files, and
+`pinned` fields reject conflicting overrides. Check effective limits with `--dry-run`
+before serving traffic.
 
 ```mermaid
 flowchart TD
@@ -29,14 +31,19 @@ Print the resolved JSON deployment plan for a host, including computed memory pr
 cache caps, shared query pool, and disk limits, without binding a socket or writing files:
 
 ```sh
-sparkles serve --data /var/lib/sparkles --dry-run
+sparkles serve --data-dir /var/lib/sparkles --dry-run
 ```
 
-Validate a shared settings file offline in CI before deploying it with `--settings`:
+Validate a unified configuration document offline in CI before deploying it with `--config`:
 
 ```sh
-sparkles settings check settings.json
+sparkles config check --config sparkles.json
+sparkles config show --effective --config sparkles.json
 ```
+
+To reject all runtime HTTP configuration edits and token minting with HTTP `409 locked-by-config`
+while keeping data queries, writes, sessions, and operational controls available, pass
+`--lock-config` (or set `server.lockConfig: true`).
 
 ### Live reloads and runtime settings
 
@@ -51,12 +58,12 @@ Inspect and update runtime settings, model allowlists, and live memory headroom 
 or in **Admin > Server** (`/ui/admin/server`):
 
 ```http
-GET   /$/settings
-GET   /$/settings/{ds}/{kind}
-PATCH /$/settings/{ds}/{kind}
-GET   /$/server/settings/models
-PATCH /$/server/settings/models
-GET   /$/server/memory
+GET   /api/v1/server/settings
+GET   /api/v1/datasets/{ds}/settings/{kind}
+PATCH /api/v1/datasets/{ds}/settings/{kind}
+GET   /api/v1/server/settings/models
+PATCH /api/v1/server/settings/models
+GET   /api/v1/server/memory
 ```
 
 Send the current `ETag` in `If-Match` when updating settings so concurrent edits fail
@@ -72,10 +79,10 @@ live in `<data>/secrets/` with mode `0600`, sealed on disk before writing. No en
 returns or logs a secret value.
 
 ```http
-GET    /$/server/secrets
-POST   /$/server/secrets/rotate
-PUT    /$/server/secrets/{name}
-DELETE /$/server/secrets/{name}
+GET    /api/v1/server/secrets
+POST   /api/v1/server/secrets/rotate
+PUT    /api/v1/server/secrets/{name}
+DELETE /api/v1/server/secrets/{name}
 ```
 
 Supply a 32-byte sealing key at startup with `--secrets-key` (from a file, environment
@@ -152,12 +159,12 @@ Diagnose capacity responses using the HTTP status and the live memory endpoint:
 - **`507` on query:** per-query row, response byte, memory, or spill budget exhausted
   (named in the error body).
 - **`507` on write:** free disk reserve or dataset quota reached; inspect usage with
-  `sparkles quota`.
+  `config show quota`.
 
 Check computed limits for a smaller profile before restarting:
 
 ```sh
-sparkles serve --data /var/lib/sparkles --memory-profile small --dry-run
+sparkles serve --data-dir /var/lib/sparkles --memory-profile small --dry-run
 ```
 
 ## Reference

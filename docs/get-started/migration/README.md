@@ -20,9 +20,9 @@ Exporting to standard RDF or tabular formats separates data transfer from source
 Export each RDF dataset as N-Quads to preserve both default and named graphs, load the dump offline in one pass, and run an integrity check before starting the server:
 
 ```sh
-sparkles load --create --loc ./db export.nq.gz
-sparkles check --loc ./db
-sparkles serve --loc catalog=./db
+sparkles load --create --store ./db export.nq.gz
+sparkles dataset verify --store ./db
+sparkles serve --mount catalog=./db
 ```
 
 Sparkles loads compressed N-Quads, N-Triples, Turtle, TriG, RDF/XML, JSON-LD, RDF Thrift, and RDF Protobuf natively ([Storage, loading, and mappings](../../features/storage-and-loading.md)). Inference rules, SHACL or ShEx shapes, search indexes, and authentication rules stay outside the RDF dump, so configure [Reasoning and rules](../../features/reasoning-and-rules.md), [SHACL, ShEx, and write guards](../../features/validation-and-guards.md), and [Access control and security](../../deploy/access-control.md) before testing queries.
@@ -32,8 +32,8 @@ Sparkles loads compressed N-Quads, N-Triples, Turtle, TriG, RDF/XML, JSON-LD, RD
 Once the parallel Sparkles server is running, verify dataset readiness, graph counts, query answers, dry-run writes, and shape conformance over HTTP before switching clients:
 
 ```http
-GET  /$/ready/{dataset}
-GET  /$/stats/{dataset}
+GET  /api/v1/datasets/{dataset}/ready
+GET  /api/v1/datasets/{dataset}/stats
 POST /{dataset}/sparql
 POST /{dataset}/update?dryRun=true
 POST /{dataset}/shacl

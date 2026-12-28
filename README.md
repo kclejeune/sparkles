@@ -143,11 +143,11 @@ and confirm that the count rises from `1` to `2`:
 cat > books.ttl <<'EOF'
 <https://example.org/book> <https://example.org/title> "A book" .
 EOF
-sparkles load --create --loc ./books books.ttl
-sparkles query --loc ./books --results csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
-sparkles update --loc ./books \
+sparkles load --create --store ./books books.ttl
+sparkles query --store ./books --format csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+sparkles update --store ./books \
   'INSERT DATA { <https://example.org/book> <https://example.org/author> "M. Vale" }'
-sparkles query --loc ./books --results csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+sparkles query --store ./books --format csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
 
 ### HTTP query
@@ -156,13 +156,13 @@ Start the server against the same store (stop it with Ctrl+C before running anot
 local command on `./books`):
 
 ```sh
-sparkles serve --data ./data --loc books=./books
+sparkles serve --data-dir ./data --mount books=./books
 ```
 
 In a second terminal, wait for dataset readiness and run the same count query over HTTP:
 
 ```sh
-curl --retry 5 -fsS 'http://localhost:3030/$/ready/books'
+curl --retry 5 -fsS 'http://localhost:3030/api/v1/datasets/books/ready'
 curl -fsS http://localhost:3030/books/sparql -H 'Accept: text/csv' \
   --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
