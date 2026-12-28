@@ -696,6 +696,28 @@ class ReleasePreflight(unittest.TestCase):
             return preflight.verify_candidate(self.dist, target, self.version, commit or self.commit,
                                                self.lock, Path(tmp) / "installed")
 
+    def test_missing_windows_build_outputs_name_the_expected_file(self):
+        binary = self.work / "sparkles.exe"
+        for name in ("sparkles.exe", "sparkles.pdb"):
+            with self.assertRaisesRegex(ValueError, f"missing Windows build output: .*{name}"):
+                artifact.pack(binary, self.work, self.dist, "windows-2025", artifact.WINDOWS)
+            binary.write_bytes(b"MZ")
+
+    def test_windows_launch_error_names_the_program(self):
+        with patch.object(subprocess, "run", side_effect=FileNotFoundError("WinError 2")), \
+                self.assertRaisesRegex(OSError, "cannot launch sparkles.exe: WinError 2"):
+            artifact.run([Path("sparkles.exe"), "--version"])
+
+    def test_windows_packing_keeps_the_binary_and_server_symbols(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        desktop, validation = workflow.split("\n  desktop:\n")[1].split("\n  windows-validation:\n")
+        self.assertIn("&windows-build", desktop)
+        self.assertIn("*windows-build", validation)
+        for setting in ("MBX_TARGET_VIEWS=0", "MBX_GC_MAX_SIZE=512MiB", r"MBX_CACHE_DIR=$env:RUNNER_TEMP\mbx",
+                        "CARGO_PROFILE_RELEASE_DEBUG=0", "profile.release.package.sparkles-server.debug=1"):
+            self.assertIn(setting, desktop)
+        self.assertIn("CARGO_PROFILE_TEST_DEBUG: '0'", validation)
+
     def test_zip_pe_and_untrusted_provenance(self):
         self.pack(artifact.WINDOWS)
         archive, debug = self.check(artifact.WINDOWS)

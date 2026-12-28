@@ -73,8 +73,12 @@ def audit_binary(binary, target):
 
 
 def run(args, **kwargs):
-    return subprocess.run([str(x) for x in args], check=True, capture_output=True,
-                          timeout=90, **kwargs).stdout
+    try:
+        return subprocess.run([str(x) for x in args], check=True, capture_output=True,
+                              timeout=90, **kwargs).stdout
+    except OSError as error:
+        # Windows CreateProcess errors can omit the name of the missing program.
+        raise OSError(f"cannot launch {args[0]}: {error}") from error
 
 
 def sha256(path):
@@ -392,6 +396,9 @@ def pack(binary, source, destination, builder, target=TARGET):
     require(not destination.exists(), "output directory already exists")
     require(not destination.is_relative_to((source / "target").resolve()),
             "artifact output must be outside the managed compiler target")
+    if target == WINDOWS:
+        for path in (binary, binary.with_suffix(".pdb")):
+            require(path.is_file() and path.stat().st_size, f"missing Windows build output: {path}")
     clean_source(source)
     version = tomllib.loads((source / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     commit = run(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()

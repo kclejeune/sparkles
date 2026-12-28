@@ -27,6 +27,8 @@ env:
   # mbx would replace each build script with a launcher whose binary lives in the target's
   # profile directory, which rust-cache's cleanup removes, so build scripts run directly.
   MBX_BUILD_SCRIPT_EXECUTION: "0"
+  MBX_GC_MAX_SIZE: 512MiB
+  CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   # Disable dev LTO and test debug info so Windows builds stay fast and small.
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -70,6 +72,9 @@ jobs:
           shared-key: windows-storage
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Keep Boxington objects on the workspace drive
+        shell: pwsh
+        run: '"MBX_CACHE_DIR=$env:RUNNER_TEMP\mbx" >> $env:GITHUB_ENV'
       - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
