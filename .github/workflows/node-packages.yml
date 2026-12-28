@@ -46,6 +46,7 @@ on:
       - 'crates/sparkles-runtime/**'
       - 'crates/sparkles-schema/**'
       # the remote client's tests build the default-feature server
+      - 'crates/sparkles-cli/**'
       - 'crates/sparkles-server/**'
       - 'crates/sparkles-shacl/**'
       - 'crates/sparkles-shex/**'

@@ -20,6 +20,8 @@ test = false
 sparkles-cli.workspace = true
 sparkles-http.workspace = true
 sparkles-runtime.workspace = true
+sparkles-assist = { workspace = true, optional = true }
+sparkles-mcp = { workspace = true, optional = true }
 sparkles-alloc = { workspace = true, optional = true }
 sparkles-embed = { workspace = true, optional = true }
 anyhow.workspace = true
@@ -31,8 +33,6 @@ sha2.workspace = true
 
 [dev-dependencies]
 sparkles-openapi.workspace = true
-sparkles-assist.workspace = true
-sparkles-mcp.workspace = true
 sparkles-reasoner.workspace = true
 sparkles-shacl.workspace = true
 sparkles-shex.workspace = true
@@ -92,7 +92,7 @@ geo-epsg = ["sparkles-cli/geo-epsg", "geo"]
 auth = ["sparkles-cli/auth"]
 tls = ["sparkles-cli/tls"]
 pkcs11 = ["sparkles-cli/pkcs11"]
-mcp = ["sparkles-cli/mcp"]
+mcp = ["sparkles-cli/mcp", "dep:sparkles-assist", "dep:sparkles-mcp"]
 memory = ["sparkles-cli/memory", "mcp", "auth"]
 pdf = ["sparkles-cli/pdf", "mcp"]
 office = ["sparkles-cli/office", "mcp"]

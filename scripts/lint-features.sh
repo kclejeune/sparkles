@@ -56,7 +56,7 @@ run() {
 extra=("$@")
 run "sparkles-server [no features, bin]" -p sparkles-server --bin sparkles
 for f in "${server[@]}"; do
-  run "sparkles-server [${f:-no features}]" -p sparkles-server --all-targets --features "$f"
+  run "sparkles-cli and sparkles-server [${f:-no features}]" -p sparkles-cli -p sparkles-server --all-targets --features "$f"
 done
 run "sparkles-core [no features]" -p sparkles-core --all-targets
 run "sparkles-geometry [no features]" -p sparkles-geometry --all-targets
