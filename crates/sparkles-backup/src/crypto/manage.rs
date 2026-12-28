@@ -753,13 +753,33 @@ impl Repository {
     pub async fn key_retire(&self, epoch: u32, ctl: &Ctl) -> Result<()> {
         let guard = self.key_guard(LockOperation::KeyRetire, ctl).await?;
         let result = async {
-            let snapshot = self.security().await?.sealed.expect("encrypted");
+            let security = self.security().await?;
+            let snapshot = security.sealed.as_ref().expect("encrypted");
             if epoch == snapshot.descriptor.active()
                 || !snapshot.descriptor.epochs.iter().any(|e| e.epoch == epoch)
             {
                 return Err(slots::config(
                     "only a registered retired epoch can be removed",
                 ));
+            }
+            // A pending manifest can still appear after its lease disappears.
+            // Its own encryption epoch need not occur in any of its blobs.
+            let needs_epoch = |m: &crate::Manifest| {
+                m.encryption
+                    .as_ref()
+                    .and_then(|e| e.get("epoch"))
+                    .and_then(|e| e.as_u64())
+                    == Some(epoch as u64)
+            };
+            for claim in crate::manifest::publication_claims(self).await? {
+                ctl.check()?;
+                if crate::manifest::read_claim(self, &claim.location, &security)
+                    .await?
+                    .as_ref()
+                    .is_some_and(needs_epoch)
+                {
+                    return Err(slots::config("epoch is still required by a pending backup"));
+                }
             }
             let manifests = self
                 .scan_manifests()
@@ -776,13 +796,7 @@ impl Repository {
                     ctl,
                 )?;
             }
-            if manifests.iter().any(|m| {
-                m.encryption
-                    .as_ref()
-                    .and_then(|e| e.get("epoch"))
-                    .and_then(|e| e.as_u64())
-                    == Some(epoch as u64)
-            }) {
+            if manifests.iter().any(|m| needs_epoch(m)) {
                 return Err(slots::config("epoch is still required by a backup"));
             }
             let listed = self

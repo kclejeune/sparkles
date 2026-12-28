@@ -411,7 +411,29 @@ async fn rotation_keeps_historical_backups_readable_disables_cross_epoch_reuse_a
     .await
     .unwrap();
     assert!(repo.key_retire(1, &Ctl::default()).await.is_err());
+    // The encrypted claim must pin both its payload and its manifest epoch
+    // even when no public manifest remains.
+    let claim = layout::publication_key("old");
+    let body = store
+        .get(&layout::manifest_key("old"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    store.put(&claim, body.into()).await.unwrap();
     repo.delete("old").await.unwrap();
+    let error = repo.key_retire(1, &Ctl::default()).await.unwrap_err();
+    assert!(error.message().contains("pending backup"));
+    let report = repo
+        .gc(&GcOptions {
+            grace: Duration::ZERO,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 0);
+    store.delete(&claim).await.unwrap();
     assert!(repo.key_retire(1, &Ctl::default()).await.is_err());
     repo.gc(&GcOptions {
         grace: Duration::ZERO,

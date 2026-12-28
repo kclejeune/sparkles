@@ -25,12 +25,18 @@ def scenarios():
         yield "GroupCommit", cut, actions, {"visible": recovered}
 
     yield "BackupGC", "LostSweep", (
-        "Upload Publish Upload Publish Upload Publish Prune Prune Mark Acquire "
-        "Retire Admit Complete Break Upload Publish Abort"
+        "Upload AdmitPublish Publish Upload AdmitPublish Publish Upload AdmitPublish Publish "
+        "Prune Prune Mark Acquire Relist "
+        "Retire Admit Complete Break Upload AdmitPublish Publish Abort"
     ).split(), {"blobs": [1, 2]}
     yield "BackupGC", "DelayedDelete", (
-        "Upload Publish Prune Mark Acquire Retire Admit Break Upload Publish Retry Complete Abort"
+        "Upload AdmitPublish Publish Prune Mark Acquire Relist Retire Admit Break "
+        "Upload AdmitPublish Publish Retry Complete Abort"
     ).split(), {"blobs": [4]}
+    yield "BackupGC", "DelayedPublish", (
+        "Upload AdmitPublish Publish Prune Upload AdmitPublish LoseWriter "
+        "Mark Acquire Relist Finish Publish"
+    ).split(), {"retained": [2]}
 
 
 def complete(steps, actions, outcome):

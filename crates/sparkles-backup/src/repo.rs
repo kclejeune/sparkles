@@ -1156,11 +1156,31 @@ impl Repository {
         if let Some(until) = until {
             self.retain_manifest_blobs(manifest, ctl, until).await?;
         }
-        guard.check_live().await?;
         ctl.check()?;
-        let _space = self.reserve_object(payload.content_length() as u64, floor)?;
-        self.create_object_until(&layout::manifest_key(&manifest.name), payload, until)
-            .await
+        // The manifest PUT can complete after lease loss. Publish a durable
+        // GC root first, then check that no sweep could have missed that root
+        // while we still had permission to publish. Use the exact encoded
+        // manifest so encryption, paging and run membership are preserved.
+        let size = payload.content_length() as u64;
+        let _space = self.reserve_object(size.saturating_mul(2), floor)?;
+        let claim = layout::publication_key(&manifest.name);
+        self.store.put(&claim, payload.clone()).await?;
+        let result = match guard.check_live().await.and_then(|()| ctl.check()) {
+            Err(error) => Err(error),
+            Ok(()) => {
+                // An ambiguous error or cancellation of the future must leave
+                // this claim intact. A timeout cannot cancel a remote PUT.
+                Ok(self
+                    .create_object_until(&layout::manifest_key(&manifest.name), payload, until)
+                    .await?)
+            }
+        };
+        // No PUT was admitted, or the store has resolved the conditional
+        // creation. A failed cleanup can only retain extra blobs.
+        if let Err(error) = self.store.delete(&claim).await {
+            tracing::warn!(target: "sparkles::backup", %claim, "could not remove publication claim: {}", BackupError::from(error));
+        }
+        result
     }
 
     /// Create `key` unless it exists: `Ok(Some(put result))` if this call created it,

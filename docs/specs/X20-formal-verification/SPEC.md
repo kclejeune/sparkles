@@ -171,12 +171,17 @@ its blob. The collector retires an address before checking its lease for
 delete admission. The backend can execute and retry the request after
 lease expiry or loss, even after another writer publishes the same content.
 
-Everystate 0.4.13 and TLC 2.19 each generate 842,221 states and find 161,640
-distinct states at depth 45. Both report `LiveChunks` if the collector skips
-the final lease check or fails to retire the address. The [live tests](../../../crates/sparkles-backup/tests/gc_lease.rs)
-break the lease between keys and before a backend mutation. The second
-test publishes a replacement before allowing the deletion and retry to run.
-Both traces check the remaining objects against the model.
+Publication admission and completion are separate steps. A claim protects
+the proposed manifest while the PUT is pending, even if the shared lease
+expires. The collector reads claims before re-listing visible manifests.
+The [live tests](../../../crates/sparkles-backup/tests/gc_lease.rs) break the
+collector lease between keys and before a backend mutation. A third trace
+breaks the writer lease and completes the pending PUT after a full sweep.
+
+Everystate 0.4.13 and TLC 2.19 each generate 2,575,394 states and find
+505,798 distinct states at depth 57. Both report `LiveChunks` when the
+collector skips the final lease check, fails to retire the address or
+ignores a pending publication claim.
 
 ### Overlapping group commits
 
@@ -194,6 +199,6 @@ covering success, a short write and both outcomes for the dirty suffix
 after a sync error. The gate checks the backup and group traces with
 `everystate conform` without hidden steps. Before replay, the
 [trace checks](../../../scripts/check-tla-traces.py) require each of the
-twelve scenarios to reach its expected outcome through the prescribed
+thirteen scenarios to reach its expected outcome through the prescribed
 actions. The gate tests every shorter prefix and a wrong final observation
 for each scenario.

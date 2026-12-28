@@ -75,16 +75,27 @@ fn symbol(key: &Key) -> usize {
         + 1
 }
 
-async fn writer_on(storage: Arc<InMemory>, trace: &Trace) -> Repository {
-    let mut backend = common::Faulty::new(storage);
+fn observe_writer(backend: &mut common::Faulty, trace: &Trace) {
+    let address = AtomicUsize::new(0);
     let log = trace.clone();
     backend.hook = Some(Box::new(move |key, _| {
         // Each fixture issues a single conditional blob PUT, including reuse.
         if layout::blob_id_of(key).is_some() {
+            address.store(symbol(key), Ordering::Relaxed);
             log.observe("Upload", json!({"writer":symbol(key)}));
+        } else if layout::backup_name_of(key).is_some() {
+            log.observe(
+                "AdmitPublish",
+                json!({"publishing":address.load(Ordering::Relaxed)}),
+            );
         }
         None
     }));
+}
+
+async fn writer_on(storage: Arc<InMemory>, trace: &Trace) -> Repository {
+    let mut backend = common::Faulty::new(storage);
+    observe_writer(&mut backend, trace);
     common::open_on(Arc::new(backend), &common::memory_config("gc")).await
 }
 
@@ -108,13 +119,21 @@ async fn collector(mut backend: common::Faulty, trace: &Trace) -> (Repository, G
         }
         None
     }));
+    let log = trace.clone();
+    let lists = AtomicUsize::new(0);
+    backend.list_hook = Some(Box::new(move |key| {
+        if key.as_ref() == layout::BACKUPS && lists.fetch_add(1, Ordering::Relaxed) == 1 {
+            log.observe("Relist", json!({"phase":"sweep"}));
+        }
+        None
+    }));
     let repo = common::open_on(Arc::new(backend), &common::memory_config("gc")).await;
     let log = trace.clone();
     let options = GcOptions {
         ctl: Ctl {
             progress: Some(Arc::new(move |_, message| {
                 if message == "re-reading manifests" {
-                    log.observe("Acquire", json!({"phase":"sweep"}));
+                    log.observe("Acquire", json!({"phase":"claims"}));
                 }
             })),
             ..Default::default()
@@ -364,4 +383,130 @@ async fn loss_during_retirement_prevents_delete_admission() {
     resume.send(()).unwrap();
     assert_eq!(sweep.await.unwrap_err().code(), Code::RepositoryLocked);
     storage.head(&old).await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_publication_keeps_its_reused_blob_after_lease_loss() {
+    delayed_publication(false).await;
+}
+
+#[tokio::test]
+async fn publication_between_claim_list_and_get_is_visible_to_relist() {
+    delayed_publication(true).await;
+}
+
+async fn delayed_publication(during_get: bool) {
+    let trace = Trace::default();
+    let storage = Arc::new(InMemory::new());
+    let repo = writer_on(storage.clone(), &trace).await;
+    let old = save(&repo, &trace, "old", b"one").await;
+    assert!(repo.delete("old").await.unwrap());
+
+    trace.retained(&repo, "Prune").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut backend = common::Faulty::new(storage.clone());
+    observe_writer(&mut backend, &trace);
+    backend.interrupted_put = Some(common::InterruptedPut {
+        target: layout::manifest_key("replacement"),
+        step: common::WriteStep::BeforeWrite,
+        paused: tx,
+        renames: AtomicUsize::new(0),
+    });
+    let writer = common::open_on(Arc::new(backend), &common::memory_config("gc")).await;
+    let mut create = Box::pin(save(&writer, &trace, "replacement", b"one"));
+    let (body, resume) = tokio::select! {
+        step = rx.recv() => step.unwrap(),
+        _ = &mut create => panic!("missing manifest PUT"),
+    };
+    use futures::TryStreamExt;
+    use object_store::ObjectStore;
+    let claims: Vec<_> = storage
+        .list(Some(&Key::from("gc/publishing")))
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(
+        storage
+            .get(&claims[0].location)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        body
+    );
+    assert!(repo.list(&Default::default()).await.unwrap().is_empty());
+    let locks = repo.locks().await.unwrap();
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].kind, LockKind::Shared);
+    assert!(repo.break_lock(&locks[0].id).await.unwrap());
+    trace.observe("LoseWriter", json!({"writer":0}));
+    let mut collector_store = common::Faulty::new(storage.clone());
+    let (tx, mut get) = tokio::sync::mpsc::unbounded_channel();
+    if during_get {
+        collector_store.pause_get = Some((claims[0].location.clone(), tx));
+    }
+    let (gc, options) = collector(collector_store, &trace).await;
+    let mut sweep = Box::pin(gc.gc(&options));
+    let report = if during_get {
+        // Force the claim GET to return NotFound. Only a subsequent public
+        // manifest listing can protect the blob in this interleaving.
+        let continue_get = tokio::select! {
+            step = get.recv() => step.unwrap(),
+            result = &mut sweep => panic!("missing claim GET: {result:?}"),
+        };
+        resume.send(()).unwrap();
+        assert_eq!(create.await, old);
+        continue_get.send(()).unwrap();
+        sweep.await.unwrap()
+    } else {
+        let report = sweep.await.unwrap();
+        trace.stored(&storage, "Finish").await;
+        resume.send(()).unwrap();
+        assert_eq!(create.await, old);
+        report
+    };
+    assert_eq!(report.candidates, 0);
+    let published = repo.manifest("replacement").await.unwrap();
+    assert_eq!(layout::blob_key(&published.files[0].blobs[0].id), old);
+    storage
+        .head(&old)
+        .await
+        .expect("published blob was collected");
+    assert_eq!(report.deleted, 0);
+    assert_eq!(common::count(storage.as_ref(), "gc/publishing").await, 0);
+    if !during_get {
+        trace.write("DelayedPublish");
+    }
+    assert!(repo.delete("replacement").await.unwrap());
+    assert_eq!(repo.gc(&options).await.unwrap().deleted, 1);
+}
+
+#[tokio::test]
+async fn unreadable_or_unknown_claim_prevents_retirement() {
+    let (repo, storage) = common::memory_repo().await;
+    let old = save(&repo, &Trace::default(), "old", b"one").await;
+    assert!(repo.delete("old").await.unwrap());
+    let options = GcOptions {
+        grace: Duration::ZERO,
+        ..Default::default()
+    };
+    for (version, code) in [
+        ("v2", Code::IncompatibleFormat),
+        ("v1", Code::InvalidBackup),
+    ] {
+        let claim = Key::from(format!(
+            "gc/publishing/{version}/{}.old.json",
+            uuid::Uuid::new_v4()
+        ));
+        storage
+            .put(&claim, b"broken".as_slice().into())
+            .await
+            .unwrap();
+        assert_eq!(repo.gc(&options).await.unwrap_err().code(), code);
+        storage.head(&old).await.unwrap();
+        assert_eq!(common::count(storage.as_ref(), "gc/retired").await, 0);
+        storage.delete(&claim).await.unwrap();
+    }
 }

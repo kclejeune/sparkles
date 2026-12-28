@@ -266,8 +266,8 @@ normally means `server-admin`. It does not need an existing dataset.
 | `restore` | `data`, plus a full restore into `<data>/tmp/verify-<task>` (a temporary directory offline), `sparkles::check` in full mode, and the head and quad-count match. The directory is then removed. | `data` + local disk + check time |
 
 `POST /$/repositories/{repo}/verify` runs `exists` or `data` for every backup. It also
-reports **orphans**, the blobs that no manifest references. Orphans are GC candidates,
-not errors.
+reports **orphans**, the blobs that no visible manifest references. GC keeps
+an orphan while a pending publication claims it.
 
 The report:
 
@@ -509,16 +509,21 @@ GC runs on `POST /$/repositories/{repo}/gc`, on `sparkles repo gc`, or through
    repository that a Phase 2 server collects, or a writer whose lock went stale while it
    was paused.
 2. **Sweep**, under an *exclusive* lock:
-   * re-list `backups/`, read only the manifests not seen in mark, and remove their blobs
-     from C;
-   * check the lease, then write an empty, permanent marker at
+   * Read the publication claims in `gc/publishing/` first. Each claim protects
+     the addresses of the proposed backup, including all members of a run.
+     An unreadable claim or an unknown version stops collection.
+   * List `backups/` again and read manifests new or changed since the mark.
+     Remove the addresses from both scans from C. If a claim disappears
+     between LIST and GET, publication has resolved and this second scan
+     covers the visible manifest.
+   * Check the lease, then write an empty, permanent marker at
      `gc/retired/<digest>/v1.<n>` for each physical address in the next delete request.
      A failed marker write stops that request. A dry run writes no markers.
-   * check the lease again after all those markers are visible, then send the delete.
+   * Check the lease again after all those markers are visible, then send the delete.
      S3 bulk requests take up to 1,000 keys. Other backends get one key per request.
      A protected S3 bucket also checks retention and deletes only the inspected version.
-   * delete stale locks and `probe/` leftovers;
-   * write `gc/last.json` (the report).
+   * Delete stale locks and `probe/` leftovers.
+   * Write the report to `gc/last.json`.
 
    `dryRun` stops before deleting and reports C.
 
@@ -875,6 +880,7 @@ pub struct CreateOptions { pub name: String, pub note: Option<String>, pub polic
   backups/<name>.json           manifests, immutable, created last (PutMode::Create)
   locks/<uuid>.json             lease objects (§5.7)
   probe/<uuid>                  connection-test objects, deleted by the test (or by GC)
+  gc/publishing/v1/<uuid>.<name>.json   pending publication claim
   gc/retired/<digest>/v1.<n>   permanent retirement of address generation n
   gc/last.json                  last GC report (informational, overwritten)
 ```
@@ -1055,17 +1061,29 @@ present.
 
 1. Take a shared lock (§5.7).
 2. Resolve the name. If `backups/<name>.json` exists, fail with `409 backup-exists`. The
-   create in step 6 is authoritative; this check only fails early.
+   conditional create in step 7 settles concurrent attempts. This check only fails early.
 3. Capture (§5.3).
 4. Plan (§5.4) and upload with `maxConcurrency` in flight and the bandwidth bucket.
    Progress is reported by bytes.
 5. Build the manifest. Its `stats` count only the blobs this backup created
    (`addedBytes` = stored size) and the ones it reused.
-6. `PUT backups/<name>.json` with `PutMode::Create`. If the object already exists, a
-   concurrent writer took the name, and the answer is `409 backup-exists`. The uploaded
-   blobs become orphans unless another backup references them.
-7. Insert the manifest into the local cache, drop the lease, release the lock, and update
-   the metrics.
+6. Write the encoded manifest to `gc/publishing/v1/<uuid>.<name>.json` with
+   a fresh UUID per attempt. This claim preserves encryption and paging.
+   It is invisible to backup listings. Local capacity checks reserve space
+   for both copies. Copy and run creation use the same publication protocol.
+7. Check the shared lease after the claim is durable. If that check fails,
+   remove the claim and stop. Otherwise send the conditional create for
+   `backups/<name>.json`. Another writer winning the name returns
+   `409 backup-exists`. A request already admitted can finish after lease loss.
+8. Remove the claim after success or a resolved conflict. Cache a successful
+   publication, release the lock and update the metrics.
+
+A claim never expires with its lease. A crash, an ambiguous storage error or
+a failed cleanup can leave the claim in place. GC keeps its blobs and key
+retirement keeps its encryption epoch. This costs one extra manifest PUT and
+a DELETE on the normal path, plus a LIST per sweep and a GET per outstanding
+claim. The storage service must provide consistent listings and reads. All
+collectors must understand claims before writers rely on them.
 
 ### 5.6 Listing and the manifest cache
 

@@ -320,6 +320,17 @@ impl Repository {
         req: &mut GcRequests,
         security: &Security,
     ) -> Result<()> {
+        // The order is essential. If cleanup wins the race with GET or LIST,
+        // the publication is resolved before we list visible manifests.
+        // If the PUT is still pending, its claim pins all of its addresses.
+        let claims = manifest::publication_claims(self).await?;
+        req.list += list_requests(claims.len());
+        for claim in claims {
+            req.get += 1;
+            if let Some(m) = manifest::read_claim(self, &claim.location, security).await? {
+                mark.reference(&m);
+            }
+        }
         let new = self.read_new_manifests(mark, req, security).await?;
         if !new.is_empty() {
             tracing::info!(
@@ -328,10 +339,10 @@ impl Repository {
                 backups = ?new,
                 "backups created during garbage collection keep their blobs"
             );
-            let referenced = &mark.referenced;
-            mark.candidates
-                .retain(|k, _| blob_id_of(k).is_none_or(|id| !referenced.contains(id)));
         }
+        let referenced = &mark.referenced;
+        mark.candidates
+            .retain(|k, _| blob_id_of(k).is_none_or(|id| !referenced.contains(id)));
         Ok(())
     }
 

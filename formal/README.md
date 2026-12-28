@@ -63,8 +63,14 @@ that write. `Retry` models a successful mutation whose response was lost.
 `Complete` applies the request again or completes the first attempt.
 Both can run after lease loss. [StaleDelete.cfg](StaleDelete.cfg) skips the
 admission check. [ReusePending.cfg](ReusePending.cfg) allows another writer
-to reuse the target of a pending request. The model assumes consistent
-listings, publication under a live writer lease and cooperating clients.
+to reuse the target of a pending request.
+
+`AdmitPublish` represents a durable claim and the final shared lease check.
+`LoseWriter` removes the lease without cancelling the admitted PUT. `Acquire`
+reads the claims and `Relist` checks visible manifests. `Publish` can run
+between those scans or after deletion. [UnclaimedPublish.cfg](UnclaimedPublish.cfg)
+makes the collector ignore the claim. The model assumes consistent listings
+and cooperating clients. Each logical manifest create has one completion.
 It abstracts each delete request to one key and omits S3 retention rules.
 
 The [tests](../crates/sparkles-backup/tests/gc_lease.rs) observe the handoff
@@ -73,7 +79,10 @@ candidate set. A control sweep confirms that both orphans are reclaimed.
 `LostSweep` breaks the lease after the first deletion and reuses the second
 key. `DelayedDelete` holds a request before the first mutation, breaks the
 lease and publishes a replacement. Both the first attempt and its retry
-must leave the replacement intact.
+must leave the replacement intact. `DelayedPublish` breaks the writer lease
+after the store receives a manifest PUT. The sweep must keep its blob before
+the request resumes. A separate test completes publication between the
+claim LIST and GET to check the order of the two scans.
 
 ## Buffered WAL recovery
 

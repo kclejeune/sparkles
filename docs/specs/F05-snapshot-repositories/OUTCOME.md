@@ -208,7 +208,7 @@ lease path absent. Single-writer object stores check that the key exists, then
 overwrite it. That check and overwrite can race with a manual lock break.
 Restore and verification check the lease between batches of blob requests. They
 return `repository-locked` if the lease disappears or expires, as do create and
-copy at publication and GC during a sweep. Time spent suspended counts toward the
+copy before admission and GC during a sweep. Time spent suspended counts toward the
 30-minute expiry.
 
 A sweep now retires each physical blob address before its last lease check.
@@ -218,6 +218,12 @@ delete or retry is still in flight. The [regressions](../../../crates/sparkles-b
 cover lease loss during retirement, before the storage mutation and between
 keys in a lazy stream. They also check copy and restore through two generations
 after reopening the repository.
+
+An admitted manifest PUT used to outlive the shared lease and publish a
+reference to a collected blob. Writers now claim their addresses durably
+before the final lease check. The collector reads claims before re-listing
+visible manifests. The tests suspend a PUT through a full sweep and also
+complete it between the claim listing and the claim read.
 
 Repository zstd remains reserved, and fixed 32 MiB chunking remains the repository
 default with FastCDC vocabulary chunking opt-in. Wave D4 (`8def2b1d9`) added

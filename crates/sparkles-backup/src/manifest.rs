@@ -714,6 +714,35 @@ pub(crate) async fn fetch_with_security(
     Ok((m, meta, true))
 }
 
+/// Finish LIST before any GET. The listing may hold the only store permit.
+pub(crate) async fn publication_claims(repo: &Repository) -> Result<Vec<ObjectMeta>> {
+    Ok(repo
+        .store
+        .list(Some(&object_store::path::Path::from(
+            crate::layout::PUBLISHING,
+        )))
+        .try_collect()
+        .await?)
+}
+
+/// Read a GC root without consulting the cache for the public manifest of
+/// the same name. Cleanup may have completed between listing and GET.
+/// Callers must scan visible manifests *after* checking pending publications.
+pub(crate) async fn read_claim(
+    repo: &Repository,
+    key: &object_store::path::Path,
+    security: &crate::security::Security,
+) -> Result<Option<Manifest>> {
+    let name = crate::layout::publication_name(key)?;
+    let got = match repo.store.get_opts(key, GetOptions::default()).await {
+        Ok(got) => got,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let (manifest, _) = read_manifest(got, name, security).await?;
+    Ok(Some(manifest))
+}
+
 /// Shared bounds and authentication for current and version-pinned reads.
 pub(crate) async fn read_manifest(
     got: object_store::GetResult,

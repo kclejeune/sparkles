@@ -10199,8 +10199,9 @@ These leases let several servers and the CLI share a repository. Read-only
 repositories take no locks.
 
 GC first marks the blobs that every manifest references, under a shared lock, so backups
-continue. It then takes the exclusive lock, lists the manifests again and deletes the
-unreferenced blobs older than the grace period. The grace period defaults to 24 h, again
+continue. Under the exclusive lock it reads pending publication claims before
+listing the manifests again. It deletes only blobs older than the grace period
+that neither a claim nor a visible manifest references. The grace period defaults to 24 h, again
 by the storage server's clock. The last GC's report is kept in the repository as
 `gc/last.json` and shown as `lastGc`. A dry run reports what a real run would delete and
 changes nothing.
@@ -10363,6 +10364,7 @@ A plaintext repository's layout (format 1) is shared by the server and the CLI:
   backups/<name>.json           manifests, immutable, created last
   locks/<uuid>.json             lock leases
   probe/<uuid>                  connection-test objects
+  gc/publishing/v1/<uuid>.<name>.json   pending publication claim
   gc/retired/<digest>/v1.<n>   permanent retirement of physical generation n
   gc/last.json                  the last GC's report
 ```

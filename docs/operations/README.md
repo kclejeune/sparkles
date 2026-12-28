@@ -178,10 +178,18 @@ reading the backups it creates.
 
 Before running garbage collection, upgrade all writers and collectors together
 and let earlier requests finish. Existing backups need no conversion. Keep
-`gc/retired/` with the repository and exclude it from lifecycle expiration.
+both `gc/retired/` and `gc/publishing/` with the repository. Exclude both
+prefixes from lifecycle expiration.
 Each marker reserves a blob address permanently so a delayed delete cannot
 remove a new backup of the same content. Restoring a backup that reuses
 retired content requires a reader that supports `blob-generation/1`.
+
+A pending publication keeps a copy of the encoded manifest under
+`gc/publishing/`. A crash or storage timeout can leave a claim there after
+the lease ends. It protects the blobs and any encryption epoch needed by
+a delayed write. Verification can still count those blobs as orphans.
+Sparkles never expires an unresolved claim. Removing it while the request
+can still complete risks losing the backup.
 
 | Task | Command or route |
 |---|---|

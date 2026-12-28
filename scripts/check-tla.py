@@ -57,9 +57,11 @@ if not jar.is_file() or hashlib.sha256(jar.read_bytes()).hexdigest() != (
 
 check("CommitRecovery", (2825, 1380, 16),
       ("EarlyAck", "Acknowledged", "Write AckBeforeSync Crash Recover"))
-check("BackupGC", (842221, 161640, 45),
-      ("StaleDelete", "LiveChunks", "Upload LoseWriter Mark Acquire Break Upload Retire Admit Retry"),
-      ("ReusePending", "LiveChunks", "Upload LoseWriter Mark Acquire Retire Admit Break Upload Retry"))
+check("BackupGC", (2575394, 505798, 57),
+      ("StaleDelete", "LiveChunks", "Upload LoseWriter Mark Acquire Relist Break Upload Retire Admit Retry"),
+      ("ReusePending", "LiveChunks", "Upload LoseWriter Mark Acquire Relist Retire Admit Break Upload Retry"),
+      ("UnclaimedPublish", "LiveChunks",
+       "Upload AdmitPublish LoseWriter Mark Acquire Relist Publish Retire Admit Retry"))
 check("GroupCommit", (1920, 1161, 20),
       ("FailedTicket", "TicketSafety",
        "Enqueue Seal Enqueue Write Sync Handoff Seal Write Publish Ack SyncError AckFailed"))

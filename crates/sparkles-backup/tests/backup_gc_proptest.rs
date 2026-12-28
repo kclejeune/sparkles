@@ -510,6 +510,21 @@ impl Simulation {
         );
         self.restore().await;
         self.verify().await;
+        if matches!(fault, Fault::ShortManifest | Fault::Rename) {
+            // The publisher cannot tell whether an errored PUT might still
+            // complete. The claim must survive the error and a full sweep.
+            let claims: Vec<_> = self
+                .storage
+                .list(Some(&Key::from("gc/publishing")))
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(claims.len(), 1);
+            collector.gc(&immediate()).await.unwrap();
+            self.storage.head(&uploaded).await.unwrap();
+            // Only this fixture knows the injected failure was terminal.
+            self.storage.delete(&claims[0].location).await.unwrap();
+        }
         collector.gc(&immediate()).await.unwrap();
         assert_eq!(self.stored().await, self.live());
         assert_eq!(common::count(self.storage.as_ref(), layout::PROBE).await, 0);

@@ -199,6 +199,7 @@ pub struct Faulty {
     pub inner: Arc<dyn ObjectStore>,
     pub hook: Option<Box<PutHook>>,
     pub interrupted_put: Option<InterruptedPut>,
+    pub pause_get: Option<(Key, mpsc::UnboundedSender<oneshot::Sender<()>>)>,
     pub retry_delete: bool,
     /// Pause immediately before and after applying a blob delete.
     pub delete_step: Option<mpsc::UnboundedSender<(Key, oneshot::Sender<()>)>>,
@@ -222,6 +223,7 @@ impl Faulty {
             overwrite_then_conflict: false,
             hook: None,
             interrupted_put: None,
+            pause_get: None,
             retry_delete: false,
             delete_step: None,
             before_delete: None,
@@ -349,6 +351,15 @@ impl ObjectStore for Faulty {
         location: &Key,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if let Some((key, paused)) = &self.pause_get
+            && key == location
+            && !options.head
+        {
+            let (resume, wait) = oneshot::channel();
+            if paused.send(resume).is_ok() {
+                wait.await.unwrap();
+            }
+        }
         let op = if options.head {
             RequestOp::Head
         } else {

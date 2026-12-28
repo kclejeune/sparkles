@@ -7,6 +7,7 @@
 //!   backups/<name>.json           manifests, immutable, created last (conditional create)
 //!   locks/<uuid>.json             lease objects
 //!   probe/<uuid>                  connection-test objects
+//!   gc/publishing/v1/<uuid>.<name>.json   in-flight manifest claim
 //!   gc/retired/<digest>/v1.<n>   permanent retirement of one physical address
 //!   gc/last.json                  the last GC report (overwritten)
 //! ```
@@ -68,6 +69,32 @@ pub fn backup_name_of(key: &Key) -> Option<&str> {
     let s = key.as_ref().strip_prefix(BACKUPS)?.strip_prefix('/')?;
     let name = s.strip_suffix(".json")?;
     valid_backup_name(name).then_some(name)
+}
+
+pub(crate) const PUBLISHING: &str = "gc/publishing";
+
+/// Each attempt gets its own claim, including concurrent copies of the same manifest.
+pub(crate) fn publication_key(name: &str) -> Key {
+    Key::from(format!("{PUBLISHING}/v1/{}.{name}.json", Uuid::new_v4()))
+}
+
+pub(crate) fn publication_name(key: &Key) -> Result<&str> {
+    let parse = || {
+        let path = key
+            .as_ref()
+            .strip_prefix(PUBLISHING)?
+            .strip_prefix("/v1/")?;
+        let (attempt, file) = path.split_once('.')?;
+        Uuid::parse_str(attempt).ok()?;
+        file.strip_suffix(".json")
+            .filter(|name| valid_backup_name(name))
+    };
+    parse().ok_or_else(|| {
+        BackupError::new(
+            Code::IncompatibleFormat,
+            format!("unsupported publication claim {key}"),
+        )
+    })
 }
 
 /// `locks/<id>.json`
