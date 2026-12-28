@@ -427,10 +427,10 @@ def pack(binary, source, destination, builder, target=TARGET):
         for notice in ("LICENSE", "THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES-UI.md"):
             require((source / notice).stat().st_size > 0, f"empty notice: {notice}")
             shutil.copyfile(source / notice, doc / notice)
-        generated = run([installed, "openapi"])
+        generated = run([installed, "tools", "openapi"])
         check_openapi(generated, (source / "docs/openapi.json").read_bytes(), version)
         (doc / "openapi.json").write_bytes(generated)
-        run([installed, "man", "--dir", tree / "share/man/man1"])
+        run([installed, "tools", "man", "--dir", tree / "share/man/man1"])
         for shell, relative in (
             ("bash", "share/bash-completion/completions/sparkles"),
             ("zsh", "share/zsh/site-functions/_sparkles"),
@@ -438,7 +438,7 @@ def pack(binary, source, destination, builder, target=TARGET):
         ):
             path = tree / relative
             path.parent.mkdir(parents=True)
-            path.write_bytes(run([installed, "completions", shell]))
+            path.write_bytes(run([installed, "tools", "completions", shell]))
         record["documents"] = {p.relative_to(tree).as_posix(): sha256(p)
                                for p in sorted(tree.rglob("*")) if p.is_file() and p != installed}
         debug_tree = work / (name + ".debug")

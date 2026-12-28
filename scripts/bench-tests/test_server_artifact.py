@@ -368,9 +368,9 @@ class ArchiveContracts(unittest.TestCase):
                 return "1000"
             if "--section-headers" in words:
                 return "[12] .debug_line PROGBITS"
-            if words[-1] == "openapi":
+            if words[1:] == ["tools", "openapi"]:
                 return generated
-            if len(words) > 1 and words[1] == "man":
+            if words[1:4] == ["tools", "man", "--dir"]:
                 tree = Path(words[-1]).parents[2]
                 captured.append((tree / artifact.DOC / "openapi.json").read_bytes())
                 raise ValueError("stop after capture")
@@ -408,7 +408,7 @@ class ArchiveContracts(unittest.TestCase):
                 return "1000"
             if "--section-headers" in words:
                 return "[12] .debug_line PROGBITS"
-            if words[-1] == "openapi":
+            if words[1:] == ["tools", "openapi"]:
                 return b'{"openapi":"outdated"}'
             if words[-1] == "--version":
                 return "sparkles 0.1.0" if words[0] == str(binary) else "mbx 1.29.1"
@@ -668,14 +668,14 @@ class ReleasePreflight(unittest.TestCase):
                 return "1000"
             if "--section-headers" in args:
                 return "[12] .debug_line PROGBITS"
-            if args[-1] == "openapi":
+            if args[1:] == ["tools", "openapi"]:
                 return b'{"openapi":"3.1.0","info":{"version":"0.1.0"}}'
-            if "man" in args:
+            if args[1:4] == ["tools", "man", "--dir"]:
                 args[-1].mkdir(parents=True)
                 for page in ("sparkles.1", "sparkles-serve.1"):
                     (args[-1] / page).write_text(".TH")
                 return b""
-            if "completions" in args:
+            if args[1:3] == ["tools", "completions"]:
                 return b"completion"
             if args[-1] == "--version":
                 return "sparkles 0.1.0"
