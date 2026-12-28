@@ -11,7 +11,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
-pub use sparkles::catalog::{DatasetKind as DbType, Reservation, valid_name};
+pub use sparkles::catalog::{DatasetKind as DbType, Reservation};
+
+/// A server namespace cannot also name a dataset or a direct graph store.
+pub fn valid_name(name: &str) -> bool {
+    sparkles::catalog::valid_name(name)
+        && !matches!(
+            name,
+            "api" | "ui" | "mcp" | "ld" | "ols4" | "$" | ".well-known"
+        )
+}
+
+fn check_dataset_name(name: &str) -> sparkles::Result<()> {
+    if valid_name(name) {
+        Ok(())
+    } else {
+        Err(sparkles::Error::invalid(format!(
+            "invalid or reserved dataset name '{name}'"
+        )))
+    }
+}
 
 #[cfg(feature = "reasoning")]
 pub use sparkles::reasoning::write_record as write_reasoning_file;
@@ -1083,15 +1102,12 @@ impl AppStateBuilder {
             .data_dir
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("AppStateBuilder::build requires a data directory"))?;
-        std::fs::create_dir_all(data_dir.join("databases"))?;
-        let options = catalog_options(&self.store_opts, self.pool_bytes)?;
-        let catalog = sparkles::Catalog::open(data_dir, options)?;
-        let mut st = AppState::with_catalog(
-            Some(data_dir),
-            catalog,
+        let mut st = AppState::with_memory(
+            data_dir,
             self.store_opts,
             self.default_timeout,
-        );
+            self.pool_bytes,
+        )?;
         *st.mcp_hooks.get_mut() = self.mcp_hooks;
         #[cfg(feature = "mcp")]
         {
@@ -1106,14 +1122,12 @@ impl AppStateBuilder {
         let data_dir = self.data_dir.as_deref().ok_or_else(|| {
             anyhow::anyhow!("AppStateBuilder::build_deferred requires a data directory")
         })?;
-        let options = catalog_options(&self.store_opts, self.pool_bytes)?;
-        let (catalog, pending) = sparkles::Catalog::open_deferred(data_dir, options)?;
-        let mut st = AppState::with_catalog(
-            Some(data_dir),
-            catalog,
+        let (mut st, pending) = AppState::deferred(
+            data_dir,
             self.store_opts,
             self.default_timeout,
-        );
+            self.pool_bytes,
+        )?;
         *st.mcp_hooks.get_mut() = self.mcp_hooks;
         #[cfg(feature = "mcp")]
         {
@@ -1499,6 +1513,9 @@ impl AppState {
         std::fs::create_dir_all(data_dir.join("databases"))?;
         let options = catalog_options(&store_opts, pool_bytes)?;
         let catalog = sparkles::Catalog::open(data_dir, options)?;
+        for dataset in catalog.list() {
+            check_dataset_name(&dataset.name)?;
+        }
         Ok(AppState::with_catalog(
             Some(data_dir),
             catalog,
@@ -1518,6 +1535,9 @@ impl AppState {
     ) -> Result<(AppState, Vec<String>)> {
         let options = catalog_options(&store_opts, pool_bytes)?;
         let (catalog, pending) = sparkles::Catalog::open_deferred(data_dir, options)?;
+        for name in &pending {
+            check_dataset_name(name)?;
+        }
         Ok((
             AppState::with_catalog(Some(data_dir), catalog, store_opts, default_timeout),
             pending,
@@ -2036,6 +2056,7 @@ impl AppState {
     }
 
     fn begin_create<'a>(&'a self, name: &'a str) -> sparkles::Result<Creating<'a>> {
+        check_dataset_name(name)?;
         let mut names = self.leaving.lock();
         if names.sources.contains(name)
             || names.rename_targets.contains(name)
@@ -2139,6 +2160,7 @@ impl AppState {
         open: impl FnOnce(PrepareAttached<'_>) -> sparkles::Result<sparkles::Dataset>,
         finish: impl FnOnce(&Dataset),
     ) -> Result<Arc<Dataset>> {
+        check_dataset_name(name)?;
         // Memory that the open returns can call a waiter of the pool back on this thread.
         // The catalog is locked during the open, and a callback may delete the attachment,
         // so the callbacks run after the routing.
@@ -2482,6 +2504,7 @@ impl AppState {
     /// automatic reasoning run and the backup policies made through the API that name
     /// it exactly. Policies that select it with a glob are left as they are.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        check_dataset_name(to)?;
         let blockers = self.rename_blockers(from);
         if !blockers.is_empty() {
             return Err(sparkles::Error::Conflict(format!(
@@ -2625,6 +2648,7 @@ impl AppState {
         name: &str,
         task: &str,
     ) -> std::result::Result<Reservation, sparkles::Error> {
+        check_dataset_name(name)?;
         let _guard = self.restore_admission.lock();
         #[cfg(all(any(test, feature = "failpoints"), feature = "mcp"))]
         test_hooks::fire_reserve_restore_hook(name);

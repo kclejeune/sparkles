@@ -67,6 +67,25 @@ mod unit_tests {
     use std::time::Duration;
 
     #[test]
+    fn server_namespaces_are_never_dataset_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        st.create("source", DbType::Memory).unwrap();
+        for name in ["api", "ui", "mcp", "ld", "ols4", "$", ".well-known"] {
+            assert!(!valid_name(name));
+            assert!(st.create(name, DbType::Memory).is_err());
+            assert!(st.attach(name, DbType::Memory, None).is_err());
+            assert!(st.rename("source", name).is_err());
+            assert!(st.reserve(name, "clone").is_err());
+            assert!(st.reserve_restore(name, "restore").is_err());
+            assert!(st.get(name).is_none());
+        }
+        assert!(st.get("source").is_some());
+        assert!(valid_name("api-data"));
+    }
+
+    #[test]
     fn a_task_names_its_phase_and_estimates_only_counted_work() {
         let dir = tempfile::tempdir().unwrap();
         let st = Arc::new(

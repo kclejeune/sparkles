@@ -824,7 +824,7 @@ pub(super) async fn rename_dataset(
         serde_json::from_slice(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let target = value["name"]
         .as_str()
-        .filter(|n| sparkles::catalog::valid_name(n))
+        .filter(|n| sparkles_runtime::state::valid_name(n))
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "name must be a valid dataset name"))?
         .to_string();
     #[cfg(feature = "auth")]
