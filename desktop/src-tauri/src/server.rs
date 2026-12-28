@@ -149,7 +149,7 @@ impl Server {
                         .await
                 });
                 // Do not detach Tokio blocking jobs that may still hold the catalog.
-                // The desktop bounds its wait, keeping the completion handle on timeout.
+                // The desktop retains the completion handle through catalog release.
                 drop(runtime);
                 let workers = managed.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT);
                 auth::flush(&state);
@@ -197,6 +197,15 @@ impl Server {
                 "Workspace thread terminated unexpectedly"
             ))),
         }
+    }
+
+    /// Final quit waits off the event loop, including for a worker that
+    /// outlived Managed::shutdown. Catalog release disconnects this channel.
+    pub fn join(self) -> Result<()> {
+        let _ = self.released.recv();
+        self.done
+            .recv()
+            .context("Workspace thread terminated unexpectedly")?
     }
 
     #[cfg(test)]

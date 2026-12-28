@@ -68,6 +68,7 @@ pub struct Workspaces {
     recent: Recent,
     servers: HashMap<PathBuf, Server>,
     draining: HashMap<PathBuf, Server>,
+    quitting: bool,
     pub views: HashMap<String, View>,
     pub last_focused: Option<String>,
     next: u64,
@@ -80,6 +81,7 @@ impl Workspaces {
             history,
             servers: HashMap::new(),
             draining: HashMap::new(),
+            quitting: false,
             views: HashMap::new(),
             last_focused: None,
             next: 0,
@@ -96,6 +98,7 @@ impl Workspaces {
         assets: Router,
         bridge: Router,
     ) -> Result<(String, Session)> {
+        ensure!(!self.quitting, "Sparkles is shutting down");
         let path = path.canonicalize()?;
         ensure!(path.is_dir(), "Expected a Sparkles data directory");
         self.finish_close(&path, SHUTDOWN_WAIT)?;
@@ -151,20 +154,16 @@ impl Workspaces {
         }
     }
 
-    // Mark every workspace draining before waiting, so they shut down in parallel.
-    pub fn shutdown(&mut self) -> Result<()> {
+    /// Stop admission and transfer every server, including those whose last
+    /// window already closed. The caller waits outside the application mutex.
+    pub fn begin_shutdown(&mut self) -> Shutdown {
+        self.quitting = true;
         self.views.clear();
         for (path, mut server) in self.servers.drain() {
             server.stop();
             self.draining.insert(path, server);
         }
-        self.reap(SHUTDOWN_WAIT)?;
-        ensure!(
-            self.draining.is_empty(),
-            "Timed out closing {:?}",
-            self.draining.keys()
-        );
-        Ok(())
+        Shutdown(std::mem::take(&mut self.draining))
     }
 
     pub fn reap(&mut self, timeout: Duration) -> Result<()> {
@@ -181,6 +180,37 @@ impl Workspaces {
                 }
             }
         });
+        ensure!(errors.is_empty(), "{}", errors.join("\n"));
+        Ok(())
+    }
+}
+
+/// Own all completion handles until the desktop can safely exit.
+#[must_use]
+pub struct Shutdown(HashMap<PathBuf, Server>);
+
+impl Shutdown {
+    pub fn wait(self, overdue: impl FnOnce()) -> Result<()> {
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        let mut notify = Some(overdue);
+        let mut errors = Vec::new();
+        for (path, server) in self.0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = match server.completion(remaining) {
+                Some(result) => result,
+                None => {
+                    // The deadline is for notifying the user, never permission
+                    // to end the process while a catalog is still owned.
+                    if let Some(notify) = notify.take() {
+                        notify();
+                    }
+                    server.join()
+                }
+            };
+            if let Err(e) = result {
+                errors.push(format!("{}: {e:#}", path.display()));
+            }
+        }
         ensure!(errors.is_empty(), "{}", errors.join("\n"));
         Ok(())
     }
@@ -233,7 +263,8 @@ mod tests {
         work.close(&two);
         assert_eq!(work.draining.len(), 1);
         assert!(work.session(&three).is_some());
-        work.shutdown()?;
+        work.begin_shutdown()
+            .wait(|| panic!("unexpected shutdown timeout"))?;
         Ok(())
     }
 
@@ -265,26 +296,31 @@ mod tests {
         let (_, new) = work.open(root.path(), Router::new(), Router::new())?;
         assert_ne!(old.token, new.token);
         assert!(work.draining.is_empty());
-        work.shutdown()
+        work.begin_shutdown()
+            .wait(|| panic!("unexpected shutdown timeout"))
     }
 
-    #[test]
-    fn overdue_maintenance_keeps_the_workspace_draining_until_catalog_release() -> Result<()> {
+    fn hold_maintenance(server: &Server) -> Result<std::sync::mpsc::Sender<()>> {
         use std::sync::mpsc;
-        let root = tempfile::tempdir()?;
-        let path = root.path().canonicalize()?;
-        let mut work = Workspaces::new(path.join("recent.json"))?;
-        let (label, _) = work.open(&path, Router::new(), Router::new())?;
         let (start, started) = mpsc::channel();
         let (release, resume) = mpsc::channel();
-        let state = work.servers[&path].state.upgrade().unwrap();
+        let state = server.state.upgrade().unwrap();
         state.start_task("maintenance", "main", move |_| {
             start.send(()).unwrap();
             let _ = resume.recv_timeout(SHUTDOWN_WAIT * 2);
             Ok(String::new())
         });
         started.recv_timeout(SHUTDOWN_WAIT)?;
-        drop(state);
+        Ok(release)
+    }
+
+    #[test]
+    fn overdue_maintenance_keeps_the_workspace_draining_until_catalog_release() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?;
+        let mut work = Workspaces::new(path.join("recent.json"))?;
+        let (label, _) = work.open(&path, Router::new(), Router::new())?;
+        let release = hold_maintenance(&work.servers[&path])?;
         work.close(&label);
         work.reap(sparkles_runtime::shutdown::CANCEL_WAIT + Duration::from_secs(1))?;
         assert!(work.draining.contains_key(&path));
@@ -299,6 +335,73 @@ mod tests {
         );
         assert!(work.draining.is_empty());
         work.open(&path, Router::new(), Router::new())?;
-        work.shutdown()
+        work.begin_shutdown()
+            .wait(|| panic!("unexpected shutdown timeout"))
+    }
+
+    #[test]
+    fn quit_waits_past_the_application_deadline_for_every_catalog() -> Result<()> {
+        use crate::closing::Guard;
+        use std::sync::mpsc;
+
+        let root = tempfile::tempdir()?;
+        let mut work = Workspaces::new(root.path().join("recent.json"))?;
+        let mut releases = Vec::new();
+        let mut locks = Vec::new();
+        for name in ["already-closing", "still-open"] {
+            let path = root.path().join(name);
+            fs::create_dir(&path)?;
+            let (label, _) = work.open(&path, Router::new(), Router::new())?;
+            let server = &work.servers[&path.canonicalize()?];
+            releases.push(hold_maintenance(server)?);
+            locks.push(
+                server
+                    .state
+                    .upgrade()
+                    .unwrap()
+                    .catalog
+                    .release_notification(),
+            );
+            if name == "already-closing" {
+                work.close(&label);
+            }
+        }
+
+        let guard = Guard::default();
+        let shutdown = work.begin_shutdown();
+        let (notify, overdue) = mpsc::channel();
+        let start = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let quit = scope.spawn(|| guard.finish_shutdown(shutdown, || notify.send(()).unwrap()));
+            overdue.recv_timeout(SHUTDOWN_WAIT * 2)?;
+            assert!(start.elapsed() >= SHUTDOWN_WAIT);
+            assert!(!guard.approved());
+            assert!(
+                work.open(root.path(), Router::new(), Router::new())
+                    .is_err()
+            );
+            for lock in &locks {
+                assert_eq!(lock.try_recv(), Err(mpsc::TryRecvError::Empty));
+            }
+
+            // Even after the first overdue worker reports its timeout the
+            // second catalog must still hold up process exit.
+            releases[0].send(())?;
+            assert_eq!(
+                locks[0].recv_timeout(SHUTDOWN_WAIT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert!(!guard.approved());
+            releases[1].send(())?;
+            let error = quit.join().unwrap().unwrap_err().to_string();
+            assert_eq!(
+                error.matches("shutdown deadline elapsed").count(),
+                2,
+                "{error}"
+            );
+            assert_eq!(locks[1].try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert!(guard.approved());
+            Ok(())
+        })
     }
 }

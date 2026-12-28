@@ -337,8 +337,7 @@ fn main() -> Result<()> {
                 closing::request(app, Some(&label), 0);
             }
             RunEvent::ExitRequested { api, code, .. }
-                if !app.state::<closing::Guard>().approved()
-                    && !app.webview_windows().is_empty() =>
+                if !app.state::<closing::Guard>().approved() =>
             {
                 api.prevent_exit();
                 closing::request(app, None, code.unwrap_or(0));
@@ -363,11 +362,6 @@ fn main() -> Result<()> {
                     if let Ok(result) = result {
                         report(app, result);
                     }
-                }
-            }
-            RunEvent::Exit => {
-                if let Err(e) = workspaces(app).shutdown() {
-                    eprintln!("Sparkles shutdown: {e:#}");
                 }
             }
             _ => {}

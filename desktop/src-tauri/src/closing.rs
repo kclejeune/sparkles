@@ -1,6 +1,6 @@
 //! Tauri can destroy a WebView without running the browser's beforeunload prompt.
 //! Check the navigation guards in every affected workbench.
-use crate::report;
+use crate::{report, workspace::Shutdown, workspaces};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -20,6 +20,17 @@ pub struct Guard {
 impl Guard {
     pub fn approved(&self) -> bool {
         self.approved.load(Ordering::Acquire)
+    }
+
+    pub fn finish_shutdown(
+        &self,
+        shutdown: Shutdown,
+        overdue: impl FnOnce(),
+    ) -> anyhow::Result<()> {
+        // Errors are reported only after *all* catalog locks have been released.
+        let result = shutdown.wait(overdue);
+        self.approved.store(true, Ordering::Release);
+        result
     }
 }
 
@@ -105,15 +116,30 @@ pub fn request(app: &AppHandle, label: Option<&str>, code: i32) {
             guard.checking.store(false, Ordering::Release);
             return;
         }
-        if quit {
-            guard.approved.store(true, Ordering::Release);
-            app.exit(code);
-        } else {
+        if !quit {
+            // Destroying the last window can immediately trigger ExitRequested.
+            // Allow that event to start the final drain even with no windows.
+            guard.checking.store(false, Ordering::Release);
             if let Some(window) = windows.first() {
                 report(&app, window.destroy().map_err(Into::into));
             }
-            guard.checking.store(false, Ordering::Release);
+            return;
         }
+
+        let shutdown = workspaces(&app).begin_shutdown();
+        for window in windows {
+            let _ = window.set_enabled(false);
+            let _ = window.set_title("Sparkles — Closing workspaces…");
+        }
+        if let Err(e) = guard.finish_shutdown(shutdown, || {
+            app.dialog()
+                .message("Sparkles is still closing workspaces and will quit automatically when they finish.")
+                .title("Closing Sparkles")
+                .show(|_| {});
+        }) {
+            eprintln!("Sparkles shutdown: {e:#}");
+        }
+        app.exit(code);
     });
 }
 
