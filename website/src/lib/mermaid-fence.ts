@@ -102,7 +102,6 @@ const summaries = new Map([
   ["Evaluate guards and quota on candidate", "A dry-run preview evaluates write guards and quotas on the candidate state and rolls back, while normal writes sync to the WAL before advancing the head."],
   ["participant Comp as Compactor", "Compaction pins a snapshot and catch-up log while readers continue unblocked, builds a replacement generation, catches up new writes, and switches generations atomically."],
   ["1. RDF 1.2 Graphs and Provenance", "Four Semantic Web layers connect RDF 1.2 graphs and RDFS or OWL vocabularies through deterministic reasoning into SPARQL queries and SHACL or ShEx shape validation."],
-  ["1. RDF Graphs and IRIs", "Six chapters progress bottom-up from RDF graphs, provenance, and SPARQL through RDFS and OWL ontologies to reasoning profiles and SHACL or ShEx validation."],
   ["Transaction time (store commits)", "Transaction time advances monotonically with store commits, while valid time records real-world intervals that can be corrected retroactively."],
   ["Pattern: (?service, ops:dependsOn, ?dep)", "Evaluating a basic graph pattern finds every homomorphism mapping query variables to matching triples in the graph."],
   ["Subject (Node)", "An RDF triple connects a subject node through a directed predicate IRI to an object node or literal value."],
