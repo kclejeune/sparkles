@@ -1,9 +1,7 @@
 <script lang="ts">
-  import RenderingPreferences from './RenderingPreferences.svelte';
-  import { iriForm } from '$lib/iri-form.svelte';
   // The shell's top bar (docs/visualization/README.md, "Web UI"): the brand, the scope and
-  // search field, the connection status, the theme and the account. On a phone the status,
-  // theme, account, dataset switcher and pages move into a drawer that the menu button opens.
+  // search field, the connection status, the unified Display menu, and the account. On a phone
+  // the status, display menu, account, dataset switcher and pages move into a Sheet drawer.
   import { onMount } from 'svelte';
   import { page } from '$app/state';
   import { connectionStatus, navLink } from '$lib/shell';
@@ -13,13 +11,13 @@
   import { routes } from '$lib/routes';
   import { watchCount } from '$lib/watch-count.svelte';
   import DatasetMenu from './DatasetMenu.svelte';
+  import DisplayMenu from './DisplayMenu.svelte';
   import Icon from './Icon.svelte';
   import NavLinks from './NavLinks.svelte';
   import ScopeSearch from './ScopeSearch.svelte';
   import UserMenu from './UserMenu.svelte';
+  import * as Sheet from './ui/sheet';
 
-  let drawer: HTMLDialogElement | undefined = $state();
-  /** The drawer's contents exist only while it is open, so the page has one switcher. */
   let drawerOpen = $state(false);
   let menuButton: HTMLButtonElement | undefined = $state();
 
@@ -31,7 +29,7 @@
   const status = $derived(connectionStatus(app.online, app.checkedAt, clock, app.lastPingMs));
 
   function closeDrawer() {
-    if (drawer?.open) drawer.close();
+    drawerOpen = false;
   }
 
   afterNavigate(() => closeDrawer());
@@ -46,34 +44,6 @@
     aria-label={status.label}
     title={status.label}
   ></span>
-{/snippet}
-
-{#snippet themeButton()}
-  <select
-    class="select sm"
-    aria-label="Theme"
-    value={app.theme}
-    onchange={(e) => app.setTheme(e.currentTarget.value as typeof app.theme)}
-  >
-    <option value="system">System</option><option value="light">Light</option><option value="dark"
-      >Dark</option
-    >
-  </select>
-{/snippet}
-
-{#snippet iriButton()}
-  <!-- how IRIs are written across the app: prefixed names or in full -->
-  <button
-    class="btn ghost sm iri-toggle"
-    aria-pressed={iriForm.full}
-    title={iriForm.full
-      ? 'IRIs are shown in full. Show prefixed names instead.'
-      : iriForm.mode === 'label'
-        ? 'Entities are shown by label. Show full IRIs instead.'
-        : 'IRIs are shown as prefixed names. Show them in full instead.'}
-    onclick={() => iriForm.set(!iriForm.full)}
-    >{iriForm.full ? 'Full IRIs' : iriForm.mode === 'label' ? 'Labels' : 'Prefixed'}</button
-  >
 {/snippet}
 
 <header class="topbar">
@@ -107,62 +77,61 @@
       >
     {/if}
     <span class="wide">{@render statusDot()}</span>
-    <span class="wide">{@render iriButton()}<RenderingPreferences /></span>
-    <span class="wide">{@render themeButton()}</span>
+    <span class="wide"><DisplayMenu /></span>
     <span class="wide"><UserMenu /></span>
     <button
       bind:this={menuButton}
+      type="button"
       class="btn ghost icon menu-button"
       aria-label="Menu"
       aria-haspopup="dialog"
       aria-expanded={drawerOpen}
       onclick={() => {
         drawerOpen = true;
-        drawer?.showModal();
       }}><Icon name="menu" size={18} /></button
     >
   </div>
 </header>
 
-<dialog
-  class="drawer"
-  bind:this={drawer}
-  aria-label="Menu"
-  onclick={(e) => e.target === drawer && closeDrawer()}
-  onclose={() => {
-    drawerOpen = false;
-    menuButton?.focus();
-  }}
->
-  {#if drawerOpen}
-    <div class="drawer-body">
-      <div class="drawer-head">
-        <span class="brand"
-          ><svg viewBox="0 0 32 32" width="20" height="20" aria-hidden="true"
-            ><path
-              d="M16 3l2.9 8.1L27 14l-8.1 2.9L16 25l-2.9-8.1L5 14l8.1-2.9z"
-              fill="var(--spark)"
-            /></svg
-          ><span class="name">Sparkles</span></span
-        >
-        <button class="btn ghost icon" aria-label="Close menu" onclick={closeDrawer}
-          ><Icon name="x" size={18} /></button
-        >
-      </div>
-      <DatasetMenu variant="drawer" />
-      <NavLinks variant="drawer" onnavigate={closeDrawer} />
-      <div class="drawer-foot">
-        <UserMenu variant="drawer" />
-        <div class="row">
-          {@render statusDot()}<span class="status-text">{status.label}</span>
-          <span class="spacer"></span>
-          {@render iriButton()}<RenderingPreferences />
-          {@render themeButton()}
+<Sheet.Root bind:open={drawerOpen}>
+  <Sheet.Content
+    side="left"
+    aria-label="Menu"
+    closeLabel="Close menu"
+    class="tw:w-[min(320px,86vw)] tw:bg-surface-2 tw:p-0"
+    onCloseAutoFocus={(event) => {
+      if (menuButton?.isConnected) {
+        event.preventDefault();
+        menuButton.focus();
+      }
+    }}
+  >
+    {#if drawerOpen}
+      <div class="drawer-body">
+        <div class="drawer-head">
+          <span class="brand"
+            ><svg viewBox="0 0 32 32" width="20" height="20" aria-hidden="true"
+              ><path
+                d="M16 3l2.9 8.1L27 14l-8.1 2.9L16 25l-2.9-8.1L5 14l8.1-2.9z"
+                fill="var(--spark)"
+              /></svg
+            ><span class="name">Sparkles</span></span
+          >
+        </div>
+        <DatasetMenu variant="drawer" />
+        <NavLinks variant="drawer" onnavigate={closeDrawer} />
+        <div class="drawer-foot">
+          <UserMenu variant="drawer" />
+          <div class="row">
+            {@render statusDot()}<span class="status-text">{status.label}</span>
+            <span class="spacer"></span>
+            <DisplayMenu align="end" />
+          </div>
         </div>
       </div>
-    </div>
-  {/if}
-</dialog>
+    {/if}
+  </Sheet.Content>
+</Sheet.Root>
 
 <style>
   .watches {
@@ -283,27 +252,12 @@
     }
   }
 
-  .drawer {
-    margin: 0 auto 0 0;
-    width: min(320px, 86vw);
-    max-width: none;
-    height: 100dvh;
-    max-height: none;
-    padding: 0;
-    border: 0;
-    border-right: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-    box-shadow: var(--shadow-overlay);
-  }
-  .drawer::backdrop {
-    background: var(--scrim);
-  }
   .drawer-body {
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
     min-height: 100%;
+    overflow-y: auto;
     padding: var(--sp-2) var(--sp-3) var(--sp-4);
   }
   .drawer-head {
@@ -311,6 +265,7 @@
     align-items: center;
     justify-content: space-between;
     min-height: max(40px, var(--target-size));
+    padding-right: var(--sp-8);
   }
   .drawer-head .brand {
     width: auto;
@@ -335,21 +290,5 @@
   .status-text {
     font-size: var(--fs-sm);
     color: var(--text-2);
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    .drawer[open] {
-      animation: slide-in 160ms ease-out;
-    }
-  }
-  @keyframes slide-in {
-    from {
-      transform: translateX(-24px);
-      opacity: 0;
-    }
-  }
-  .iri-toggle {
-    min-width: 5.5rem;
-    color: var(--text-2);
-    font-size: var(--fs-sm);
   }
 </style>
