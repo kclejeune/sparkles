@@ -161,13 +161,28 @@ pub fn try_transform_rdf<Q: Borrow<Quad>, E: From<JsonLdError>>(
     form: &Form,
     options: &Options,
 ) -> std::result::Result<Value, E> {
+    try_transform_rdf_with(
+        |push| {
+            for quad in quads {
+                push(quad?.borrow())?;
+            }
+            Ok(())
+        },
+        form,
+        options,
+    )
+}
+
+/// The push form of [`try_transform_rdf`] for scans and cursors that lend one quad at
+/// a time. The producer must propagate errors from `push` and from the source.
+pub fn try_transform_rdf_with<E: From<JsonLdError>>(
+    produce: impl FnOnce(&mut dyn FnMut(&Quad) -> Result<()>) -> std::result::Result<(), E>,
+    form: &Form,
+    options: &Options,
+) -> std::result::Result<Value, E> {
     let p = Processor::new(options);
     let mut reader = rdf::Reader::new(&p);
-    for quad in quads {
-        let quad = quad?;
-        let quad: &Quad = quad.borrow();
-        reader.push(quad)?;
-    }
+    produce(&mut |quad| reader.push(quad))?;
     let expanded = reader.finish()?;
     Ok(p.write_form(expanded, form)?)
 }

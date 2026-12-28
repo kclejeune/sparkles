@@ -1578,3 +1578,31 @@ mod framing {
         }
     }
 }
+
+#[test]
+fn borrowed_quad_producers_share_the_iterator_limits_and_errors() {
+    let q = quad("http://ex/a", "http://ex/p", blank("b"));
+    let form = Form::Expanded;
+    let run =
+        |options: &Options| try_transform_rdf_with::<JsonLdError>(|push| push(&q), &form, options);
+    assert_eq!(
+        run(&options()).unwrap(),
+        transform_rdf([&q], &form, &options()).unwrap()
+    );
+    let cancelled = options().with_cancel_flag(Arc::new(AtomicBool::new(true)));
+    assert!(matches!(run(&cancelled), Err(JsonLdError::Cancelled)));
+    let mut limited = options();
+    limited.memory = Some(Arc::new(|_| false));
+    assert!(matches!(run(&limited), Err(JsonLdError::Limit { .. })));
+    let result = try_transform_rdf_with::<JsonLdError>(
+        |push| {
+            push(&q)?;
+            Err(JsonLdError::Unsupported("source stopped".into()))
+        },
+        &form,
+        &options(),
+    );
+    assert!(
+        matches!(result, Err(JsonLdError::Unsupported(message)) if message == "source stopped")
+    );
+}
