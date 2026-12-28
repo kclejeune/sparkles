@@ -100,8 +100,10 @@
     ctrl.close();
   });
 
+  // Native window close and in-app navigation share this guard.
+  const confirmLeave = $derived(ctrl.dirty || run.busy === 'run');
   beforeNavigate((navigation) => {
-    if (!ctrl.dirty && run.busy !== 'run') return;
+    if (!confirmLeave) return;
     const to = navigation.to?.url;
     const same =
       to?.pathname === page.url.pathname &&
@@ -144,7 +146,11 @@
 
 <svelte:head><title>Mappings{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
 
-<div class="page-container workbench">
+<div
+  class="page-container workbench"
+  data-confirm-leave={confirmLeave}
+  data-mapping-run={run.busy === 'run'}
+>
   <header class="page-head">
     <div>
       <h1>Mappings</h1>

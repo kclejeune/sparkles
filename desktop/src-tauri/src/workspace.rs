@@ -98,13 +98,7 @@ impl Workspaces {
     ) -> Result<(String, Session)> {
         let path = path.canonicalize()?;
         ensure!(path.is_dir(), "Expected a Sparkles data directory");
-        if let Some(server) = self.draining.get(&path) {
-            let result = server
-                .completion(SHUTDOWN_WAIT)
-                .context("Workspace is still shutting down. Try opening it again shortly.")?;
-            self.draining.remove(&path);
-            result?;
-        }
+        self.finish_close(&path, SHUTDOWN_WAIT)?;
         // Never replace or shut down a working catalog on an unsuccessful open.
         if !self.servers.contains_key(&path) {
             let server = Server::open(path.clone(), assets, bridge)?;
@@ -123,6 +117,17 @@ impl Workspaces {
             },
         );
         Ok((label, session))
+    }
+
+    fn finish_close(&mut self, path: &Path, timeout: Duration) -> Result<()> {
+        if let Some(server) = self.draining.get(path) {
+            let result = server
+                .completion(timeout)
+                .context("Workspace is still shutting down. Try opening it again shortly.")?;
+            self.draining.remove(path);
+            result?;
+        }
+        Ok(())
     }
 
     pub fn remember(&mut self, label: &str) -> Result<()> {
@@ -260,6 +265,40 @@ mod tests {
         let (_, new) = work.open(root.path(), Router::new(), Router::new())?;
         assert_ne!(old.token, new.token);
         assert!(work.draining.is_empty());
+        work.shutdown()
+    }
+
+    #[test]
+    fn overdue_maintenance_keeps_the_workspace_draining_until_catalog_release() -> Result<()> {
+        use std::sync::mpsc;
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?;
+        let mut work = Workspaces::new(path.join("recent.json"))?;
+        let (label, _) = work.open(&path, Router::new(), Router::new())?;
+        let (start, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let state = work.servers[&path].state.upgrade().unwrap();
+        state.start_task("maintenance", "main", move |_| {
+            start.send(()).unwrap();
+            let _ = resume.recv_timeout(SHUTDOWN_WAIT * 2);
+            Ok(String::new())
+        });
+        started.recv_timeout(SHUTDOWN_WAIT)?;
+        drop(state);
+        work.close(&label);
+        work.reap(sparkles_runtime::shutdown::CANCEL_WAIT + Duration::from_secs(1))?;
+        assert!(work.draining.contains_key(&path));
+        let refused = work.finish_close(&path, Duration::ZERO).unwrap_err();
+        assert!(refused.to_string().contains("still shutting down"));
+        assert!(work.draining.contains_key(&path));
+        release.send(())?;
+        let failure = work.reap(SHUTDOWN_WAIT).unwrap_err();
+        assert!(
+            failure.to_string().contains("shutdown deadline elapsed"),
+            "{failure}"
+        );
+        assert!(work.draining.is_empty());
+        work.open(&path, Router::new(), Router::new())?;
         work.shutdown()
     }
 }

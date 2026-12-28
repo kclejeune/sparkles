@@ -85,6 +85,9 @@ pub struct Server {
     pub session: Session,
     stop: Option<watch::Sender<()>>,
     done: mpsc::Receiver<Result<()>>,
+    released: mpsc::Receiver<()>,
+    #[cfg(test)]
+    pub state: std::sync::Weak<AppState>,
 }
 
 impl Server {
@@ -125,6 +128,9 @@ impl Server {
                 |e| eprintln!("Sparkles startup failed: {e:#}"),
             )?
         };
+        let released = state.catalog.release_notification();
+        #[cfg(test)]
+        let weak = Arc::downgrade(&state);
         let (finished, done) = mpsc::channel();
         thread::Builder::new()
             .name("sparkles-workspace".into())
@@ -158,6 +164,9 @@ impl Server {
             session,
             stop: Some(stop),
             done,
+            released,
+            #[cfg(test)]
+            state: weak,
         })
     }
 
@@ -168,7 +177,20 @@ impl Server {
 
     /// None means that the caller must retain this server and wait again.
     pub fn completion(&self, timeout: Duration) -> Option<Result<()>> {
-        match self.done.recv_timeout(timeout) {
+        // Managed::shutdown may return a timeout while a maintenance task still
+        // owns the catalog. Even a failed or panicked server must retain its slot
+        // until the catalog itself has released the lock. Both waits share a budget.
+        let start = std::time::Instant::now();
+        if matches!(
+            self.released.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return None;
+        }
+        match self
+            .done
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        {
             Ok(result) => Some(result),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(anyhow::anyhow!(

@@ -358,6 +358,8 @@ pub(crate) struct Inner {
     fail_next_restore_registry_sync: std::sync::atomic::AtomicBool,
     // Drop the lock only after the stores have closed.
     _lock: Option<ProcessLock>,
+    // Fields drop in declaration order. Disconnect observers only after unlocking.
+    release_observers: Mutex<Vec<std::sync::mpsc::Sender<()>>>,
 }
 
 #[derive(Clone)]
@@ -469,6 +471,15 @@ pub struct CloneRequest {
 }
 
 impl Catalog {
+    /// The receiver disconnects without sending a value after the last clone drops
+    /// and releases the directory lock. An embedded host can wait for that boundary
+    /// even when a worker outlives the server's shutdown deadline.
+    pub fn release_notification(&self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.inner.release_observers.lock().push(tx);
+        rx
+    }
+
     /// Open the catalog in `dir` and every dataset it registers. A persistent dataset in
     /// a format this release does not read, with a missing directory or CURRENT,
     /// or awaiting delete recovery stays closed and registered. [`refused`](Self::refused)
@@ -575,6 +586,7 @@ impl Catalog {
                 #[cfg(feature = "failpoints")]
                 fail_next_restore_registry_sync: std::sync::atomic::AtomicBool::new(false),
                 _lock: Some(lock),
+                release_observers: Default::default(),
             }),
         };
         let mut pending = Vec::new();
@@ -854,6 +866,7 @@ impl Catalog {
                 #[cfg(feature = "failpoints")]
                 fail_next_restore_registry_sync: std::sync::atomic::AtomicBool::new(false),
                 _lock: None,
+                release_observers: Default::default(),
             }),
         }
     }

@@ -14,15 +14,22 @@ use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
 use tokio::io::AsyncWriteExt;
 
-fn suggestion(name: &str) -> Option<&str> {
+fn suggestion(name: &str) -> Option<String> {
     let (stem, ext) = name.rsplit_once('.')?;
-    (!stem.is_empty()
-        && !stem.starts_with('.')
-        && stem
+    if stem.is_empty()
+        || !stem
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && matches!(ext, "ttl" | "nt" | "rdf" | "jsonld" | "ofn"))
-    .then_some(name)
+        || !matches!(ext, "ttl" | "nt" | "rdf" | "jsonld" | "ofn")
+    {
+        return None;
+    }
+    // A SKOS notation can start with a dot. Avoid suggesting a hidden file.
+    if stem.starts_with('.') {
+        Some(format!("entity.{ext}"))
+    } else {
+        Some(name.to_owned())
+    }
 }
 
 pub fn routes(app: AppHandle) -> Router {
@@ -81,9 +88,24 @@ async fn save(path: &Path, mut body: Body) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn leading_dot_notation_gets_a_visible_filename_in_the_requested_format() {
+        for ext in ["ttl", "nt", "rdf", "jsonld", "ofn"] {
+            assert_eq!(
+                suggestion(&format!(".42.{ext}")),
+                Some(format!("entity.{ext}"))
+            );
+        }
+        assert!(suggestion(".42.exe").is_none());
+        assert!(suggestion("../outside.ttl").is_none());
+    }
+
     #[tokio::test]
     async fn only_suggest_a_filename_and_save_the_complete_rdf() -> Result<()> {
-        assert_eq!(suggestion("Professor.ttl"), Some("Professor.ttl"));
+        assert_eq!(
+            suggestion("Professor.ttl").as_deref(),
+            Some("Professor.ttl")
+        );
         for invalid in ["../outside.ttl", "C:\\data.ttl", ".profile", "run.cmd"] {
             assert!(suggestion(invalid).is_none());
         }

@@ -89,3 +89,19 @@ test('entity anchors save the authenticated RDF bytes with the server filename',
   assert.equal(init.headers.get('X-Sparkles-Filename'), 'subject.ttl');
   assert.equal(await init.body.text(), rdf);
 });
+
+test('native close checks Browse forms, Mappings runs and the shared page guard', () => {
+  const script = readFileSync(new URL('../src-tauri/src/close-guard.js', import.meta.url), 'utf8');
+  const inspect = (...markers) => vm.runInNewContext(script, {
+    document: {
+      querySelector(selector) {
+        return selector.split(', ').some(part => markers.includes(part));
+      },
+    },
+  });
+  assert.equal(inspect(), 'clean');
+  assert.equal(inspect('[data-edit-form][data-dirty="true"]'), 'edits');
+  assert.equal(inspect('[data-confirm-leave="true"]'), 'edits');
+  assert.equal(inspect('[data-confirm-leave="true"]', '[data-mapping-run="true"]'), 'run');
+  assert.equal(inspect('[data-confirm-leave="false"]', '[data-mapping-run="false"]'), 'clean');
+});

@@ -1890,3 +1890,21 @@ fn interrupted_archive_staging_is_removed_on_open() {
     let _catalog = Catalog::open(dir.path(), Default::default()).unwrap();
     assert!(!stage.exists());
 }
+
+#[test]
+fn release_notification_follows_the_last_clone_and_unlock() {
+    use std::sync::mpsc::TryRecvError;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path(), Default::default()).unwrap();
+    let worker = catalog.clone();
+    let released = catalog.release_notification();
+    drop(catalog);
+    assert_eq!(released.try_recv(), Err(TryRecvError::Empty));
+    assert!(matches!(
+        lock_data_dir(dir.path()),
+        Err(Error::Locked { .. })
+    ));
+    drop(worker);
+    assert_eq!(released.try_recv(), Err(TryRecvError::Disconnected));
+    let _lock = lock_data_dir(dir.path()).unwrap();
+}

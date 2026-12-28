@@ -236,8 +236,10 @@
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
   });
+  // Native window close and in-app navigation share this guard.
+  const confirmLeave = $derived(!!source?.draft.dirty || pending.size > 0);
   beforeNavigate((navigation) => {
-    if (!source?.draft.dirty && !pending.size) return;
+    if (!confirmLeave) return;
     const next = navigation.to?.url;
     const sameSource =
       next?.pathname === page.url.pathname &&
@@ -677,7 +679,7 @@
 
 <svelte:head><title>SHACL shapes{target ? ` · ${target}` : ''} | Sparkles</title></svelte:head>
 
-<div class="page page-container workbench shape-page">
+<div class="page page-container workbench shape-page" data-confirm-leave={confirmLeave}>
   <header class="page-head">
     <div class="title">
       <h1>SHACL shapes</h1>
