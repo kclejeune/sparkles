@@ -416,7 +416,14 @@ fn a_success_that_does_not_describe_the_request_is_an_error() {
             common::assert_exit_code(&out, 1, &args);
             assert_eq!(common::stdout(&out), "", "{args:?} {body}");
             let error = common::stderr(&out);
-            assert!(error.contains(wanted), "{args:?} {body}: {error}");
+            let message = if format == "json" {
+                let report: serde_json::Value = serde_json::from_str(&error).unwrap();
+                assert!(report["code"].is_string() && report["hint"].is_string());
+                report["error"].as_str().unwrap().to_owned()
+            } else {
+                error
+            };
+            assert!(message.contains(wanted), "{args:?} {body}: {message}");
         }
     }
 }

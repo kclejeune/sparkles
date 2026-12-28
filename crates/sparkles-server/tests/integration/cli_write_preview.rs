@@ -314,7 +314,7 @@ fn invalid_preview_options_cannot_open_the_store() {
         &["--dry-run", "--changes", "10001"][..],
         &["--dry-run", "--changes", "-1"],
         &["--changes", "1"],
-        &["--format", "json"],
+        &["--format", "invalid"],
         &["--dry-run", "--commit-digests"],
     ] {
         let output = invoke(

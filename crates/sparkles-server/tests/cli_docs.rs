@@ -51,30 +51,33 @@ fn man_pages() {
     let o = run(&["man", "--dir", man.to_str().unwrap()]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let mut pages = vec![
-        "sparkles-infer-run.1",
         "sparkles.1",
         "sparkles-serve.1",
-        "sparkles-completions.1",
-        "sparkles-settings-edit.1",
-        "sparkles-settings-apply.1",
-        "sparkles-shacl-validate.1",
+        "sparkles-tools-completions.1",
+        "sparkles-config-edit.1",
+        "sparkles-config-apply.1",
     ];
     // these commands exist only with their features
+    if cfg!(feature = "shacl") {
+        pages.push("sparkles-graph-validate-shacl.1");
+    }
+    if cfg!(feature = "reasoning") {
+        pages.push("sparkles-graph-reason-run.1");
+    }
     if cfg!(feature = "auth") {
         pages.push("sparkles-auth-login.1");
     }
     if cfg!(feature = "memory") {
         pages.extend([
-            "sparkles-memory-consolidate.1",
-            "sparkles-memory-maintenance.1",
+            "sparkles-ai-memory-consolidate.1",
+            "sparkles-ai-memory-maintenance.1",
         ]);
     }
-    for repo_page in ["sparkles-repo-list.1", "sparkles-backup-repo-list.1"] {
-        if cfg!(feature = "backup") {
-            pages.push(repo_page);
-        } else {
-            assert!(!man.join(repo_page).exists());
-        }
+    assert!(!man.join("sparkles-repo-list.1").exists());
+    if cfg!(feature = "backup") {
+        pages.push("sparkles-backup-repo-list.1");
+    } else {
+        assert!(!man.join("sparkles-backup-repo-list.1").exists());
     }
     for page in pages {
         let text = std::fs::read_to_string(man.join(page)).unwrap_or_else(|_| panic!("{page}"));

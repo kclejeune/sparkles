@@ -127,9 +127,14 @@ fn index_paths_are_discoverable() {
             if local_index && *operation == "status" {
                 status_help(help);
             }
+            let manual = if family == "dict" {
+                "text-dict"
+            } else {
+                family
+            };
             let page = dir
                 .path()
-                .join(format!("sparkles-index-{family}-{operation}.1"));
+                .join(format!("sparkles-index-{manual}-{operation}.1"));
             assert!(page.is_file(), "{}", page.display());
             assert!(completion.contains(&format!(
                 "sparkles__subcmd__index__subcmd__{family}__subcmd__{operation}"

@@ -628,7 +628,7 @@ fn serve_and_ping_without_system_roots() {
     common::wait_ready(port);
     let ping = || {
         let mut cmd = common::cli();
-        cmd.args(["ping", &format!("http://127.0.0.1:{port}")])
+        cmd.args(["ping", "--server", &format!("http://127.0.0.1:{port}")])
             .env_remove("SSL_CERT_FILE")
             .env_remove("SSL_CERT_DIR");
         cmd

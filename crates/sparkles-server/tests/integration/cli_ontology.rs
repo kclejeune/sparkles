@@ -2328,8 +2328,12 @@ fn dl_query_and_parse_local_and_file() {
     );
     assert_ne!(o.status.code(), Some(0));
     let e = err(&o);
-    assert!(e.contains("\"code\": \"invalid-manchester\""), "{e}");
-    assert!(e.contains("\"reason\": \"unknown\""), "{e}");
+    let error: serde_json::Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(error["code"], "invalid-manchester");
+    assert_eq!(error["reason"], "unknown");
+    assert_eq!(error["start"], 0);
+    assert_eq!(error["end"], 11);
+    assert!(error["hint"].is_string());
 
     // --file works even when SPARKLES_SERVER is set in the environment
     let o = Command::new(BIN)

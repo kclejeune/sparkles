@@ -1426,7 +1426,14 @@ fn refusal_text(j: &J) -> String {
 fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
     let j = out.json();
     if let Out::Refused(j) = out {
-        eprintln!("Error: {}", refusal_text(j));
+        if crate::cli::report::structured() {
+            eprintln!(
+                "{}",
+                json!({"code":j["code"],"error":refusal_text(j),"hint":"Review the conflicting changes and validation findings."})
+            );
+        } else {
+            eprintln!("Error: {}", refusal_text(j));
+        }
     }
     if a.format == "json" {
         println!("{}", serde_json::to_string_pretty(j)?);
@@ -1434,7 +1441,7 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
     }
     if let Out::Refused(j) = out {
         print_gate(&j["gate"]);
-        if a.dry_run {
+        if a.dry_run && !j["gate"].is_null() {
             println!("the merge would be refused");
         } else {
             println!("nothing merged");
@@ -1657,7 +1664,14 @@ pub fn run_pick(pick: Pick, a: PickArgs, opts: StoreOptions) -> Result<i32> {
     let code = out.code();
     let j = out.json();
     if let Out::Refused(j) = &out {
-        eprintln!("Error: {}", refusal_text(j));
+        if crate::cli::report::structured() {
+            eprintln!(
+                "{}",
+                json!({"code":j["code"],"error":refusal_text(j),"hint":"Review the conflicting changes and validation findings."})
+            );
+        } else {
+            eprintln!("Error: {}", refusal_text(j));
+        }
     }
     if a.format == "json" {
         println!("{}", serde_json::to_string_pretty(j)?);

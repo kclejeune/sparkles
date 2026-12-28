@@ -788,7 +788,8 @@ fn a_client_certificate_without_a_token() {
     let addr = format!("127.0.0.1:{port}");
     let t0 = Instant::now();
     loop {
-        let o = run(client(&["ping", &addr, "--tls-identity"]).arg(data("software.pem")));
+        let o =
+            run(client(&["ping", "--server", &addr, "--tls-identity"]).arg(data("software.pem")));
         if o.status.success() {
             assert!(stdout(&o).contains("https://"), "{}", stdout(&o));
             break;
@@ -800,7 +801,11 @@ fn a_client_certificate_without_a_token() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!run(&mut client(&["ping", &addr])).status.success());
+    assert!(
+        !run(&mut client(&["ping", "--server", &addr]))
+            .status
+            .success()
+    );
 
     let url = format!("https://{addr}");
     let mut status = client(&["auth", "status", "--server", &url]);

@@ -425,16 +425,18 @@ fn discovery_matches_installed_help_aliases_and_completions() {
     assert_eq!(inventory["exitCodes"]["partial"], 4);
     let commands = inventory["commands"].as_array().unwrap();
     let lookup = |path: &[&str]| commands.iter().find(|item| item["path"] == json!(path));
-    assert_eq!(lookup(&["convert"]).unwrap()["aliases"], json!(["riot"]));
-    assert!(
-        lookup(&["compare"]).unwrap()["aliases"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("rdfdiff"))
-    );
-    assert_eq!(lookup(&["ping"]).is_some(), cfg!(feature = "auth"));
+    for name in ["convert", "compare"] {
+        assert_eq!(lookup(&["tools", name]).unwrap()["aliases"], json!([]));
+    }
+    for old in ["riot", "rdfdiff", "convert", "compare", "ping", "settings"] {
+        assert!(lookup(&[old]).is_none(), "{old}");
+    }
     assert_eq!(
-        lookup(&["index", "dict"]).is_some(),
+        lookup(&["server", "ready"]).is_some(),
+        cfg!(feature = "auth")
+    );
+    assert_eq!(
+        lookup(&["index", "text", "dict"]).is_some(),
         cfg!(feature = "text-cjk-dict")
     );
     assert!(lookup(&["text-index"]).is_none());
@@ -443,11 +445,10 @@ fn discovery_matches_installed_help_aliases_and_completions() {
     assert!(lookup(&["index", "vector", "list"]).is_some());
     for path in [
         &["query"][..],
-        &["config", "commands"],
-        &["settings", "edit"],
+        &["config", "check"],
         &["backup"],
         &["branch", "list"],
-        &["history"],
+        &["log"],
     ] {
         let command = lookup(path).unwrap();
         let help = ok(p, &[path, &["--help"]].concat());
@@ -679,7 +680,7 @@ fn health_probe_quiet_mode_preserves_status_and_path() {
     for (status, exit) in [("200 OK", 0), ("503 Service Unavailable", 1)] {
         let p = tempfile::tempdir().unwrap();
         let probe = HttpProbe::new(Some((status, "{}")));
-        let out = run(p.path(), None, &["ping", &probe.url, "--quiet"]);
+        let out = run(p.path(), None, &["ping", "--server", &probe.url, "--quiet"]);
         assert!(expect(&out, exit).is_empty());
         assert!(out.stdout.is_empty());
         assert_eq!(

@@ -143,7 +143,17 @@ pub(crate) fn fail(code: &str, message: impl std::fmt::Display, hint: &str, exit
     {
         error = error.replace(&token, "[redacted]");
     }
-    eprintln!("{}", json!({"code":code,"error":error,"hint":hint}));
+    // Some parsers already supply a structured diagnostic, including source spans.
+    let diagnostic = match serde_json::from_str::<serde_json::Value>(&error) {
+        Ok(mut doc) if doc["code"].is_string() && doc["error"].is_string() => {
+            if doc["hint"].is_null() {
+                doc["hint"] = hint.into();
+            }
+            doc
+        }
+        _ => json!({"code":code,"error":error,"hint":hint}),
+    };
+    eprintln!("{diagnostic}");
     std::process::exit(exit)
 }
 
