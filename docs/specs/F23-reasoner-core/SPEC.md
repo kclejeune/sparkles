@@ -1268,7 +1268,7 @@ slowdown did not reproduce on quiet `forge`, closing item 1753.
 Item 971 reads the asserted rule subgraph through F21's typed axiom model
 and translates each rule into the forward engine's triple patterns and
 built-ins. Materialization and demand evaluation share this translation.
-The tests in `crates/sparkles-reasoner/tests/swrl.rs` exercise late equality
+The tests in `crates/sparkles-reasoner/tests/integration/swrl.rs` exercise late equality
 across an inverse property chain, positive-length cycles, named aliases of
 blank nodes and literal value joins in both modes. The implementation in
 `16f7dee53` through `55cfccef0` also preserves computed RDF terms and bounds
