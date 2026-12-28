@@ -162,7 +162,10 @@ pre.mermaid:not([data-processed]), pre.mermaid[data-error] {
 	width: 92vw;
 	max-height: 92vh;
 	overflow: auto;
+	overscroll-behavior: contain;
+	-webkit-overflow-scrolling: touch;
 	border-radius: 10px;
+	background: var(--nb-card);
 	box-shadow: 0 24px 80px rgba(0, 0, 0, 0.4);
 }
 
@@ -182,6 +185,38 @@ pre.mermaid:not([data-processed]), pre.mermaid[data-error] {
 .mermaid-dialog-body pre.mermaid[data-processed] svg {
 	max-height: calc(92vh - 120px);
 	width: 100%;
+}
+
+/* On narrow screens, drop the wide desktop padding and let the expanded SVG
+   keep at least its intrinsic width inside a scrollable pan viewport instead
+   of shrinking narrower than the inline card. */
+@media (max-width: 47.999rem) {
+	.mermaid-dialog[open] {
+		padding: 0.75rem;
+	}
+
+	.mermaid-dialog-body {
+		width: calc(100vw - 1.5rem);
+		max-height: calc(100dvh - 1.5rem);
+	}
+
+	.mermaid-dialog-body .mermaid-container {
+		overflow: auto;
+		-webkit-overflow-scrolling: touch;
+	}
+
+	.mermaid-dialog-body pre.mermaid[data-processed] {
+		padding: 0.75rem;
+		overflow-x: auto;
+		-webkit-overflow-scrolling: touch;
+	}
+
+	.mermaid-dialog-body pre.mermaid[data-processed] svg {
+		width: max(100%, var(--mermaid-intrinsic-width, 520px));
+		max-width: none;
+		max-height: none;
+		height: auto;
+	}
 }
 
 .mermaid-dialog-close {

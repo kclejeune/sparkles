@@ -86,14 +86,6 @@ Every entity under `bfo:Entity` (`BFO_0000001`) falls into exactly one of two mu
 - **Continuant (`BFO_0000002`):** an entity that persists through time while maintaining its identity and is wholly present at any instant it exists. A physical server, a database role, and a runbook document have no temporal parts.
 - **Occurrent (`BFO_0000003`):** an entity that unfolds in time, marks the instantaneous start or end of an unfolding entity, or is a temporal or spatiotemporal region. Extended processes such as an outage, a deployment window, and a clinical visit have temporal parts (the first minute of an outage is a temporal part of that outage), whereas instantaneous process boundaries and zero-dimensional temporal instants occur at a single point in time without proper temporal parts.
 
-BFO subdivides continuants into three disjoint branches that separate bearers, attributes, and copyable information:
-
-- **Independent continuant (`BFO_0000004`):** an entity that can exist on its own and bear qualities or roles, such as a human organism, a physical host machine, or a datacenter site.
-- **Specifically dependent continuant (`BFO_0000020`):** an entity that inheres in one specific bearer and ceases to exist if that bearer is destroyed. This branch splits into **qualities** (`BFO_0000019`, fully exhibited in their bearer for as long as the quality exists, such as mass, memory capacity, or current temperature, though a quality need not persist for the bearer's entire lifetime) and **realizable entities**, which divide into **roles** (`BFO_0000023`, externally assigned and optional, such as a patient role or primary-replica role) and **dispositions** (`BFO_0000016`, grounded in internal physical makeup, such as fragility or a drug's active mechanism).
-- **Generically dependent continuant (`BFO_0000031`):** a pattern or information artifact that depends on some physical bearer at any time, yet copies across bearers without losing identity, such as a runbook specification, a support ticket record, or a clinical diagnosis document.
-
-Occurrents subdivide into four branches: **processes** (`BFO_0000015`, extended happenings such as an outage or surgical procedure), **process boundaries** (`BFO_0000035`, instantaneous start or end points), **temporal regions** (`BFO_0000008`, one-dimensional time intervals or zero-dimensional instants), and **spatiotemporal regions** (`BFO_0000011`, regions of spacetime occupied by processes).
-
 The hierarchy below shows how BFO separates enduring bearers, dependent roles, copyable information artifacts, and occurrents, and where `ops:Incident` and `fin:Incident` land under it:
 
 ```mermaid
@@ -101,17 +93,25 @@ flowchart TD
     entity["bfo:Entity"] --> cont["bfo:Continuant"]
     entity --> occ["bfo:Occurrent"]
     cont -. "owl:disjointWith" .-> occ
-    cont --> ic["Independent Continuant (host, human)"]
-    cont --> sdc["Specifically Dependent Continuant"]
-    cont --> gdc["Generically Dependent Continuant"]
-    sdc --> qual["Quality (temperature, capacity)"]
-    sdc --> role["Role (patient role, primary role)"]
-    sdc --> disp["Disposition (fragility)"]
+    cont --> ic["Independent<br/>Continuant<br/>(host, human)"]
+    cont --> sdc["Specifically<br/>Dependent<br/>Continuant"]
+    cont --> gdc["Generically<br/>Dependent<br/>Continuant"]
+    sdc --> qual["Quality<br/>(temp, capacity)"]
+    sdc --> role["Role<br/>(patient, primary)"]
+    sdc --> disp["Disposition<br/>(fragility)"]
     occ --> proc["Process"]
-    occ --> bound["Process Boundary / Temporal / Spatiotemporal Region"]
-    gdc --> finInc["fin:Incident (support ticket record)"]
-    proc --> opsInc["ops:Incident (live outage event)"]
+    occ --> bound["Boundary /<br/>Temporal /<br/>Spatiotemporal"]
+    gdc --> finInc["fin:Incident<br/>(support ticket)"]
+    proc --> opsInc["ops:Incident<br/>(live outage)"]
 ```
+
+BFO subdivides continuants into three disjoint branches that separate bearers, attributes, and copyable information:
+
+- **Independent continuant (`BFO_0000004`):** an entity that can exist on its own and bear qualities or roles, such as a human organism, a physical host machine, or a datacenter site.
+- **Specifically dependent continuant (`BFO_0000020`):** an entity that inheres in one specific bearer and ceases to exist if that bearer is destroyed. This branch splits into **qualities** (`BFO_0000019`, fully exhibited in their bearer for as long as the quality exists, such as mass, memory capacity, or current temperature, though a quality need not persist for the bearer's entire lifetime) and **realizable entities**, which divide into **roles** (`BFO_0000023`, externally assigned and optional, such as a patient role or primary-replica role) and **dispositions** (`BFO_0000016`, grounded in internal physical makeup, such as fragility or a drug's active mechanism).
+- **Generically dependent continuant (`BFO_0000031`):** a pattern or information artifact that depends on some physical bearer at any time, yet copies across bearers without losing identity, such as a runbook specification, a support ticket record, or a clinical diagnosis document.
+
+Occurrents subdivide into four branches: **processes** (`BFO_0000015`, extended happenings such as an outage or surgical procedure), **process boundaries** (`BFO_0000035`, instantaneous start or end points), **temporal regions** (`BFO_0000008`, one-dimensional time intervals or zero-dimensional instants), and **spatiotemporal regions** (`BFO_0000011`, regions of spacetime occupied by processes).
 
 Because `bfo:Continuant` and `bfo:Occurrent` are disjoint, any domain ontology that aligns its core classes beneath BFO inherits a built-in type checker across teams that have never met.
 

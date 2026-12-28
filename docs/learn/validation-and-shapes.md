@@ -29,12 +29,12 @@ Because inference and validation solve complementary problems, architecture deci
 
 ```mermaid
 flowchart TD
-    data["Asserted graph (ops-catalog.trig)"] --> owl["1. Open-world reasoner (OWL)"]
-    owl --> derived["Entailed types (refund-worker a RequiresHumanApproval)"]
-    data --> val["2. Closed-world validator (SHACL / ShEx)"]
+    data["Asserted graph<br/>(ops-catalog.trig)"] --> owl["1. Open-world reasoner<br/>(OWL)"]
+    owl --> derived["Entailed types<br/>(refund-worker a<br/>RequiresHumanApproval)"]
+    data --> val["2. Closed-world validator<br/>(SHACL / ShEx)"]
     derived --> val
     val -->|"conforms"| ok["Snapshot accepted"]
-    val -->|"violation"| err["Validation report (focus node + path)"]
+    val -->|"violation"| err["Validation report<br/>(focus node + path)"]
 ```
 
 Validating the entailed graph turns indirect logical facts into enforceable contracts. A shape targeting `ops:RequiresHumanApproval` checks `ops:refund-worker` for a runbook and approval group even though no asserted triple ever tagged `ops:refund-worker` with that class directly; OWL inferred the class across the telemetry alias and dependency chain, and SHACL enforced the closed-world rule on the inferred result.

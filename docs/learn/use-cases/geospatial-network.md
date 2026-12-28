@@ -12,11 +12,11 @@ Splitting spatial coordinates in a GIS database and feeder topology in a separat
 
 ```mermaid
 flowchart TD
-    fault["Outage coordinate (WKT)"] --> knn["GeoSPARQL k-NN (Hilbert R-tree)"]
+    fault["Outage coordinate (WKT)"] --> knn["GeoSPARQL k-NN<br/>(Hilbert R-tree)"]
     knn --> target["Faulted substation"]
-    reserve["Reserve station"] --> route["SERVICE path:search (Dijkstra over grid:km)"]
+    reserve["Reserve station"] --> route["SERVICE path:search<br/>(Dijkstra over grid:km)"]
     target --> route
-    route --> answer["Shortest feeder path + total km"]
+    route --> answer["Shortest feeder path<br/>+ total km"]
 ```
 
 - **Spatial assets:** `grid:Substation` nodes carry WGS 84 `geo:wktLiteral` geometries (or GeoJSON, GML, KML) indexed in a Hilbert R-tree for k-NN, bounding-box, and topological filters.

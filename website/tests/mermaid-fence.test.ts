@@ -3,6 +3,8 @@
  * through Sätteri, the Markdown processor Nimbus builds pages with.
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, test } from "node:test";
 import { markdownToHtml } from "satteri";
 import { DOC_PAGES } from "../src/lib/docs-manifest.ts";
@@ -54,4 +56,27 @@ test("every published mermaid diagram has a no-script accessible summary and pre
     diagramCount += fences.length;
   }
   assert.ok(diagramCount >= 10, `expected published mermaid diagrams, found ${diagramCount}`);
+});
+
+test("mobile mermaid dialog stylesheet avoids shrinking expanded SVGs and enables pan scrolling", () => {
+  const cssPath = path.resolve(import.meta.dirname, "../src/styles/mermaid.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+  const mobileBlock = /@media\s*\(max-width:\s*47\.999rem\)\s*\{[\s\S]*?\.mermaid-dialog-body\s+pre\.mermaid\[data-processed\]\s+svg\s*\{([^}]+)\}/.exec(
+    css,
+  );
+  assert.ok(mobileBlock, "mermaid.css should define mobile expanded-SVG rules under @media (max-width: 47.999rem)");
+  const svgRule = mobileBlock[1];
+  assert.match(svgRule, /width:\s*max\(100%,\s*var\(--mermaid-intrinsic-width/);
+  assert.match(svgRule, /max-width:\s*none/);
+  assert.match(svgRule, /max-height:\s*none/);
+  assert.match(
+    css,
+    /@media\s*\(max-width:\s*47\.999rem\)[\s\S]*?\.mermaid-dialog-body\s+pre\.mermaid\[data-processed\]\s*\{[^}]*padding:\s*0\.75rem/,
+    "mobile dialog should tighten Mermaid padding instead of keeping 3rem desktop padding",
+  );
+  assert.match(
+    css,
+    /@media\s*\(max-width:\s*47\.999rem\)[\s\S]*?\.mermaid-dialog-body\s+pre\.mermaid\[data-processed\]\s*\{[^}]*overflow-x:\s*auto/,
+    "mobile dialog should enable horizontal scrolling for wide expanded diagrams",
+  );
 });

@@ -55,9 +55,9 @@ A **reifier** is a resource (an IRI or blank node) representing a particular cla
 
 ```mermaid
 flowchart TD
-    reifier["Reifier (ops:review-42)"] -->|"rdf:reifies"| term["<<( ops:billing-api ops:dependsOn ops:ledger-db )>>"]
+    reifier["Reifier<br/>(ops:review-42)"] -->|"rdf:reifies"| term["<<( ops:billing-api<br/>ops:dependsOn<br/>ops:ledger-db )>>"]
     reifier -->|"prov:wasDerivedFrom"| doc["ops:arch-doc-42"]
-    reifier -->|"ops:verifiedOn"| dt["2026-09-15 (xsd:date)"]
+    reifier -->|"ops:verifiedOn"| dt["2026-09-15<br/>(xsd:date)"]
 ```
 
 ```turtle

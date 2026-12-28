@@ -190,18 +190,18 @@ Applying OWL 2 RL to `ops-catalog.trig` (default graph plus `ops:telemetry-feed`
 
 ```mermaid
 flowchart TD
-    a1["ops:refund-worker ops:dependsOn ops:payments-gateway"] --> s1["eq-rep-o: refund-worker dependsOn billing-api"]
-    a2["ops:payments-gateway owl:sameAs ops:billing-api"] --> s1
-    s1 --> s2["prp-trp: refund-worker dependsOn ledger-db"]
-    a3["ops:billing-api ops:dependsOn ops:ledger-db"] --> s2
-    t1["ops:dependsOn a owl:TransitiveProperty"] --> s2
-    a4["ops:ledger-db a ops:PiiStore"] --> s3["cax-sco: ledger-db a SensitiveStore"]
-    a5["ops:PiiStore rdfs:subClassOf ops:SensitiveStore"] --> s3
-    s2 --> s4["cls-svf1: refund-worker a _:r1"]
+    a1["ops:refund-worker<br/>ops:dependsOn<br/>ops:payments-gateway"] --> s1["[eq-rep-o]<br/>refund-worker<br/>dependsOn billing-api"]
+    a2["ops:payments-gateway<br/>owl:sameAs<br/>ops:billing-api"] --> s1
+    s1 --> s2["[prp-trp]<br/>refund-worker<br/>dependsOn ledger-db"]
+    a3["ops:billing-api<br/>ops:dependsOn<br/>ops:ledger-db"] --> s2
+    t1["ops:dependsOn a<br/>TransitiveProperty"] --> s2
+    a4["ops:ledger-db<br/>a ops:PiiStore"] --> s3["[cax-sco]<br/>ledger-db a<br/>SensitiveStore"]
+    a5["ops:PiiStore<br/>rdfs:subClassOf<br/>ops:SensitiveStore"] --> s3
+    s2 --> s4["[cls-svf1]<br/>refund-worker<br/>a _:r1"]
     s3 --> s4
-    t2["_:r1 onProperty ops:dependsOn, someValuesFrom ops:SensitiveStore"] --> s4
-    s4 --> s5["cax-sco: refund-worker a RequiresHumanApproval"]
-    t3["_:r1 rdfs:subClassOf ops:RequiresHumanApproval"] --> s5
+    t2["_:r1: ∃dependsOn.<br/>SensitiveStore"] --> s4
+    s4 --> s5["[cax-sco]<br/>refund-worker a<br/>RequiresHumanApproval"]
+    t3["_:r1 rdfs:subClassOf<br/>RequiresHumanApproval"] --> s5
 ```
 
 Once those rules close over the dataset, a single triple pattern returns four IRIs (`ops:billing-api`, `ops:checkout`, `ops:payments-gateway`, and `ops:refund-worker`).

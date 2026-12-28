@@ -12,13 +12,13 @@ Chunk-only vector RAG retrieves isolated paragraphs, misses themes spanning doze
 
 ```mermaid
 flowchart TD
-    docs["Uploaded documents"] --> redact["Child-process convert + redact"]
-    redact --> graphs["Audience named graphs (RDF 1.2 claims + quotes)"]
-    graphs --> local["BM25, vector, and SPARQL retrieval"]
-    graphs --> leiden["Leiden community reports (GraphRAG)"]
-    local --> acl["Engine-enforced graph grants"]
+    docs["Uploaded documents"] --> redact["Child-process<br/>convert + redact"]
+    redact --> graphs["Audience named graphs<br/>(RDF 1.2 claims + quotes)"]
+    graphs --> local["BM25, vector, and<br/>SPARQL retrieval"]
+    graphs --> leiden["Leiden community<br/>reports (GraphRAG)"]
+    local --> acl["Engine-enforced<br/>graph grants"]
     leiden --> acl
-    acl --> answer["Cited local or global answer"]
+    acl --> answer["Cited local or<br/>global answer"]
 ```
 
 - **Conversion and redaction:** Markdown, HTML, PDF, and Office files convert in an isolated Linux child process and run secret or PII redaction before storage or model calls.

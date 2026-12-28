@@ -15,10 +15,10 @@ The atomic building block of SPARQL is a **triple pattern**: a triple in which a
 Evaluating a BGP against an RDF graph searches for every **graph homomorphism** mapping the pattern's variables to RDF terms in the graph so that substituting the mapping into every triple pattern produces triples present in the graph. Each valid mapping `μ` is called a **solution mapping**, and the query returns a multiset (bag) of solution mappings.
 
 ```mermaid
-flowchart LR
-    pat["Pattern: (?service, ops:dependsOn, ?dep)"] -->|"homomorphism μ"| match1["μ1: ?service -> checkout, ?dep -> billing-api"]
-    pat -->|"homomorphism μ"| match2["μ2: ?service -> checkout, ?dep -> session-cache"]
-    pat -->|"homomorphism μ"| match3["μ3: ?service -> billing-api, ?dep -> ledger-db"]
+flowchart TD
+    pat["Pattern<br/>(?service, ops:dependsOn, ?dep)"] -->|"μ1"| match1["?service → checkout<br/>?dep → billing-api"]
+    pat -->|"μ2"| match2["?service → checkout<br/>?dep → session-cache"]
+    pat -->|"μ3"| match3["?service → billing-api<br/>?dep → ledger-db"]
 ```
 
 Because SPARQL uses **homomorphisms** instead of graph isomorphisms, two distinct variables in one pattern can bind to the exact same RDF node if the graph contains a self-loop or converging edges. Queries that require distinct endpoints state that explicitly with a filter such as `FILTER(?a != ?b)`.

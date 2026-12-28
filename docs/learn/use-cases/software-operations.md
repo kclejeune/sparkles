@@ -12,13 +12,13 @@ Splitting service catalogs, SBOMs, and tickets across separate relational tables
 
 ```mermaid
 flowchart TD
-    cve["Advisory (CVE)"] -->|"affects"| lib["Library (canonical)"]
+    cve["Advisory (CVE)"] -->|"affects"| lib["Library<br/>(canonical)"]
     alias["Library alias"] -->|"aliasOf"| lib
-    svcA["Checkout (team-commerce)"] -->|"dependsOn"| svcB["Payments (team-billing)"]
+    svcA["Checkout<br/>(team-commerce)"] -->|"dependsOn"| svcB["Payments<br/>(team-billing)"]
     svcB -->|"dependsOn"| lib
-    svcC["Webhooks (team-platform)"] -->|"dependsOn"| alias
-    svcB --> branch["Patch branch + dry-run merge"]
-    branch --> audit["Commit diff + pre-patch snapshot"]
+    svcC["Webhooks<br/>(team-platform)"] -->|"dependsOn"| alias
+    svcB --> branch["Patch branch +<br/>dry-run merge"]
+    branch --> audit["Commit diff +<br/>pre-patch snapshot"]
 ```
 
 - **Unified inventory:** `ops:Service`, `ops:owner`, canonical libraries, `ops:aliasOf`, and `ops:Advisory` live in one typed graph.

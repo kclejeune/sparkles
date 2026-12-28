@@ -87,10 +87,23 @@ function openDiagram(container: HTMLElement) {
 	// Remove the expand button from the clone
 	clone.querySelector(".mermaid-expand")?.remove();
 
-	// Let the SVG scale freely in the expanded view
+	// Let the SVG scale freely in the expanded view while preserving its
+	// intrinsic viewBox width as a floor for mobile pan/scroll enlargement.
 	const svg = clone.querySelector("svg");
 	if (svg) {
+		const viewBox = svg
+			.getAttribute("viewBox")
+			?.trim()
+			.split(/[\s,]+/)
+			.map(Number);
+		const intrinsicWidth =
+			viewBox?.length === 4 && Number.isFinite(viewBox[2]) && viewBox[2] > 0
+				? Math.ceil(viewBox[2])
+				: Math.ceil(container.querySelector("svg")?.getBoundingClientRect().width ?? 0);
 		svg.removeAttribute("style");
+		if (intrinsicWidth > 0) {
+			svg.style.setProperty("--mermaid-intrinsic-width", `${intrinsicWidth}px`);
+		}
 		svg.setAttribute("width", "100%");
 		svg.setAttribute("height", "auto");
 	}

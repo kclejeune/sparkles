@@ -12,11 +12,11 @@ Flat hierarchy tables miss existential definitions and property chains, while of
 
 ```mermaid
 flowchart TD
-    edit["Ontology edit (.ofn or workbench)"] --> classify["OWL 2 classification (strict)"]
-    classify -->|"unsatisfiable class"| debug["Minimal justification + axiom fix"]
-    classify -->|"clean"| shacl["SHACL metadata validation"]
-    shacl -->|"conforms"| release["Protected merge gate + ROBOT export"]
-    shacl -->|"violations"| meta["Fix labels or annotations"]
+    edit["Ontology edit (.ofn or workbench)"] --> classify["OWL 2 classification<br/>(strict)"]
+    classify -->|"unsatisfiable class"| debug["Minimal justification<br/>+ axiom fix"]
+    classify -->|"clean"| shacl["SHACL metadata<br/>validation"]
+    shacl -->|"conforms"| release["Protected merge gate<br/>+ ROBOT export"]
+    shacl -->|"violations"| meta["Fix labels or<br/>annotations"]
     meta --> shacl
 ```
 

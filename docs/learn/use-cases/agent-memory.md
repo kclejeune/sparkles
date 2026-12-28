@@ -12,11 +12,11 @@ Flat files, key-value stores, and chunk-only vector indexes mix outdated runbook
 
 ```mermaid
 flowchart TD
-    extract["Agent claim and quote"] --> check["Schema and entity checks"]
-    check -->|"unknown predicate"| reject["HTTP 422 (nothing written)"]
-    check -->|"valid"| claims["Per-source graph + PROV-O reifier"]
-    claims -->|"later replace"| supersede["Invalidate old reifier + wasRevisionOf"]
-    claims --> recall["Cited recall or review inbox"]
+    extract["Agent claim and quote"] --> check["Schema and<br/>entity checks"]
+    check -->|"unknown predicate"| reject["HTTP 422<br/>(nothing written)"]
+    check -->|"valid"| claims["Per-source graph<br/>+ PROV-O reifier"]
+    claims -->|"later replace"| supersede["Invalidate old reifier<br/>+ wasRevisionOf"]
+    claims --> recall["Cited recall or<br/>review inbox"]
     supersede --> recall
 ```
 

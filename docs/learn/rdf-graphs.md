@@ -23,7 +23,7 @@ Every atomic fact in RDF is a **triple** `(subject, predicate, object)` represen
 
 ```mermaid
 flowchart LR
-    subj["Subject (Source Node)"] -->|"Predicate (Edge Label IRI)"| obj["Object (Target Node or Value)"]
+    subj["Subject<br/>(Source Node)"] -->|"Predicate<br/>(Edge Label IRI)"| obj["Object<br/>(Target Node or Value)"]
 ```
 
 An **RDF graph** is a mathematical **set** of triples. Being a set carries two immediate consequences: triples have no intrinsic row order, and asserting the same triple twice produces the exact same graph with no duplicate edges.
@@ -177,16 +177,19 @@ RDF solves source isolation by grouping graphs into an **RDF dataset**:
 Recording which graph holds a triple extends `(subject, predicate, object)` into a four-tuple `(graph, subject, predicate, object)` called a **quad**, serialized line by line in [N-Quads](https://www.w3.org/TR/rdf12-n-quads/). Within a single dataset, two named graphs can assert facts about the same IRI without collapsing into one source, and replacing an upstream feed means replacing one named graph cleanly.
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph defaultGraph["Default graph (curated catalog)"]
+        direction TB
         rw["ops:refund-worker"] -->|"ops:dependsOn"| pg["ops:payments-gateway"]
         co["ops:checkout"] -->|"ops:dependsOn"| ba["ops:billing-api"]
         ba -->|"ops:dependsOn"| ld["ops:ledger-db"]
     end
     subgraph telemetryGraph["Named graph: ops:telemetry-feed"]
+        direction TB
         pg2["ops:payments-gateway"] -->|"owl:sameAs"| ba2["ops:billing-api"]
         inc["ops:inc-408"] -->|"ops:affects"| ba2
     end
+    defaultGraph ~~~ telemetryGraph
 ```
 
 **[TriG](https://www.w3.org/TR/rdf12-trig/)** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
