@@ -119,6 +119,90 @@ class StreamedTSVTests(unittest.TestCase):
                 self.record('?a\t?b\ninvalid', raw_path=path)
             self.assertFalse(os.path.exists(path + '.tmp'))
 
+    def test_streamed_tsv_blank_node_refinement_matches_canon_and_validates_labels(self):
+        # Verify W3C BLANK_NODE_LABEL grammar validation when allow_bnodes=True.
+        for valid in ("_:a", "_:0", "_:_x", "_:a.b", "_:a..b", "_:a-b_1", "_:genid_99", "_:é"):
+            with self.subTest(valid=valid):
+                self.assertEqual(ba.tsv_term(valid, allow_bnodes=True), {"type": "bnode", "value": valid[2:]})
+        for invalid in ("_:", "_:bad label", "_:a.", "_:.a", "_:-a", "_:a<b", '_:a"b', "_:\u00b2"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "invalid SPARQL TSV field"):
+                ba.tsv_term(invalid, allow_bnodes=True)
+
+        # Independent reference matching canon()'s exact 4-round coloring, hashed per row for row-sha256-v1.
+        def reference_row_digest(row_tuples):
+            labels = {t[1] for r in row_tuples for t in r if t[0] == "bnode"}
+            color = {l: "" for l in labels}
+
+            def show(t, own=None):
+                return ("bnode", "*" if t[1] == own else color[t[1]]) if t[0] == "bnode" else t
+
+            for _ in range(4):
+                sig = {l: [] for l in labels}
+                for r in row_tuples:
+                    for l in {t[1] for t in r if t[0] == "bnode"}:
+                        sig[l].append(tuple(show(t, l) for t in r))
+                color = {l: hashlib.sha256(repr(sorted(sig[l])).encode()).hexdigest()[:12] for l in labels}
+            hashes = sorted(
+                hashlib.sha256(repr(tuple(show(t) for t in r)).encode("utf-8")).hexdigest() + "\n"
+                for r in row_tuples
+            )
+            return "row-sha256-v1:" + hashlib.sha256("".join(hashes).encode()).hexdigest()
+
+        # Multi-hop chain with punctuation edge cases ("a" vs "a!"), NUL literal escape, and duplicates.
+        raw_rows = [
+            ("_:n1", '"a"'),
+            ("_:n1", '"a!"'),
+            ("_:n1", "_:n2"),
+            ("_:n2", "_:n3"),
+            ("_:n3", '"leaf"'),
+            ("_:n3", '"leaf"'),
+            ("_:n2", '"x\\u0000y"'),
+            ("<urn:plain>", '"no-bnode"'),
+            ("_:m1", '"a"'),
+            ("_:m1", "_:m2"),
+            ("_:m2", '"end"'),
+        ]
+        tsv_text = "?a\t?b\n" + "\n".join(f"{a}\t{b}" for a, b in raw_rows) + "\n"
+        rec = ba.streamed_tsv_record(
+            io.BytesIO(tsv_text.encode("utf-8")),
+            "SELECT ?a ?b { ?a ?p ?b }",
+            False,
+            allow_bnodes=True,
+        )
+        parsed_rows = [
+            (ba.term(ba.tsv_term(a, allow_bnodes=True), False), ba.term(ba.tsv_term(b, allow_bnodes=True), False))
+            for a, b in raw_rows
+        ]
+        self.assertEqual(rec["exact"], reference_row_digest(parsed_rows))
+        self.assertEqual(rec["value"], rec["exact"])
+        # Verify exact sort-key ordering on prefix/NUL/punctuation tuples.
+        sample_tuples = [
+            (("bnode", "*"), ("lit", "a", ba.XSD + "string")),
+            (("bnode", "*"), ("lit", "a\x00", ba.XSD + "string")),
+            (("bnode", "*"), ("lit", "a!", ba.XSD + "string")),
+            (("bnode", "0"), ("undef",)),
+            (("bnode", "0"), ("undef", "x")),
+        ]
+        self.assertEqual(
+            sorted(sample_tuples, key=ba._encode_row_sort_key),
+            sorted(sample_tuples),
+        )
+        # Ensure malformed blank node labels fail cleanly when streaming with allow_bnodes=True.
+        with self.assertRaisesRegex(ValueError, "invalid SPARQL TSV field"):
+            ba.streamed_tsv_record(
+                io.BytesIO(b'?a\t?b\n_:bad label\t"x"\n'),
+                "SELECT ?a ?b { ?a ?p ?b }",
+                False,
+                allow_bnodes=True,
+            )
+        with self.assertRaisesRegex(ValueError, "invalid SPARQL TSV field"):
+            ba.streamed_tsv_record(
+                io.BytesIO(b'?a\t?b\n_:a.\t"x"\n'),
+                "SELECT ?a ?b { ?a ?p ?b }",
+                False,
+                allow_bnodes=True,
+            )
+
 
 class NTriplesTests(unittest.TestCase):
     def test_duplicates_spacing_and_escapes_are_not_part_of_the_graph(self):

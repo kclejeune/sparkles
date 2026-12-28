@@ -87,6 +87,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -914,6 +915,10 @@ def fetch(req, seconds, consume=None):
         signal.signal(signal.SIGALRM, old)
 
 
+_PN_CHARS = rf"{_PN_CHARS_U_OR_DIGIT}\-\u00B7\u0300-\u036F\u203F-\u2040"
+_BLANK_NODE_LABEL = re.compile(rf"_:[{_PN_CHARS_U_OR_DIGIT}](?:[{_PN_CHARS}.]*[{_PN_CHARS}])?")
+
+
 def tsv_term(text, allow_bnodes=False):
     """A SPARQL TSV field as a SPARQL JSON term. Reject syntax we cannot compare safely."""
     if not text:
@@ -923,8 +928,8 @@ def tsv_term(text, allow_bnodes=False):
     if text.startswith("_:"):
         if not allow_bnodes:
             raise ValueError("streamed TSV fingerprints do not support blank nodes or triple terms")
-        if text == "_:":
-            raise ValueError("invalid SPARQL TSV field '_:'")
+        if not _BLANK_NODE_LABEL.fullmatch(text):
+            raise ValueError(f"invalid SPARQL TSV field {text[:80]!r}")
         return {"type": "bnode", "value": text[2:]}
     if text.startswith("<") and text.endswith(">"):
         return {"type": "uri", "value": _unescape(text[1:-1])}
@@ -943,73 +948,114 @@ def tsv_term(text, allow_bnodes=False):
     return {"type": "literal", "value": text, "datatype": XSD + datatype}
 
 
-def _bnode_label_key(label):
-    """Fixed-width ASCII key for grouping blank node labels during external sort."""
-    return hashlib.sha256(label.encode("utf-8")).hexdigest()
+def _encode_row_sort_key(row):
+    """Order-preserving binary key matching Python's lexicographic tuple-of-string-tuples sort."""
+    parts = []
+    for t in row:
+        for field in t:
+            parts.append(b"\x01")
+            parts.append(field.encode("utf-8").replace(b"\x00", b"\x00\x01"))
+            parts.append(b"\x00\x00")
+        parts.append(b"\x00")
+    return b"".join(parts)
 
 
 def _refine_bnode_rows(bnode_path, out_hash_path, directory):
     """Canonicalize blank node rows with 4-round structural color refinement on disk.
 
-    Each round writes `<label_key>\\t<row_sig_sha256>` pairs, sorts them with bounded
-    memory via external `sort`, and folds each label's sorted signature multiset into a
-    12-hex color. Appends one SHA-256 hash per colored row to `out_hash_path`.
+    Matches `canon()`'s exact per-round `sha256(repr(sorted(sig[l])))[:12]` coloring using
+    a disposable disk-backed SQLite database with a 16 MiB page cache so neither the color
+    map nor per-label signature lists grow unboundedly in RAM. Appends one SHA-256 hash per
+    colored row to `out_hash_path` (for the outer `row-sha256-v1:` digest).
     """
-    color = {}
-    with open(bnode_path, "r", encoding="utf-8") as stream:
-        for line in stream:
-            for t in json.loads(line):
-                if t[0] == "bnode":
-                    color.setdefault(_bnode_label_key(t[1]), "")
-    sig_path = os.path.join(directory, "bnode-sig")
-    for _ in range(4):
-        with open(bnode_path, "r", encoding="utf-8") as stream, open(sig_path, "wb") as sig_out:
+    db_path = os.path.join(directory, "bnode-refine.sqlite")
+    batch_size = 4096
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA cache_size = -16384")
+        conn.execute("PRAGMA temp_store = FILE")
+        conn.execute("PRAGMA journal_mode = OFF")
+        conn.execute("PRAGMA synchronous = OFF")
+        conn.execute("CREATE TABLE colors (label TEXT PRIMARY KEY, color TEXT NOT NULL)")
+
+        for _ in range(4):
+            conn.execute("DROP TABLE IF EXISTS sigs")
+            conn.execute("CREATE TABLE sigs (label TEXT NOT NULL, sort_key BLOB NOT NULL, row_repr BLOB NOT NULL)")
+
+            @functools.lru_cache(maxsize=4096)
+            def lookup_color(lbl):
+                row = conn.execute("SELECT color FROM colors WHERE label = ?", (lbl,)).fetchone()
+                return row[0] if row is not None else ""
+
+            sig_batch = []
+            with open(bnode_path, "r", encoding="utf-8") as stream:
+                for line in stream:
+                    row = tuple(tuple(t) for t in json.loads(line))
+                    labels = {t[1] for t in row if t[0] == "bnode"}
+                    for own in labels:
+                        shown = tuple(
+                            ("bnode", "*" if t[1] == own else lookup_color(t[1]))
+                            if t[0] == "bnode" else t
+                            for t in row
+                        )
+                        sig_batch.append((own, _encode_row_sort_key(shown), repr(shown).encode("utf-8")))
+                        if len(sig_batch) >= batch_size:
+                            conn.executemany("INSERT INTO sigs (label, sort_key, row_repr) VALUES (?, ?, ?)", sig_batch)
+                            sig_batch.clear()
+            if sig_batch:
+                conn.executemany("INSERT INTO sigs (label, sort_key, row_repr) VALUES (?, ?, ?)", sig_batch)
+                sig_batch.clear()
+            lookup_color.cache_clear()
+            conn.commit()
+
+            conn.execute("DROP TABLE IF EXISTS colors_next")
+            conn.execute("CREATE TABLE colors_next (label TEXT PRIMARY KEY, color TEXT NOT NULL)")
+            color_batch = []
+            read_cur = conn.execute("SELECT label, row_repr FROM sigs ORDER BY label, sort_key")
+            cur_label = None
+            hasher = None
+            for lbl, row_repr in read_cur:
+                if lbl != cur_label:
+                    if cur_label is not None:
+                        hasher.update(b"]")
+                        color_batch.append((cur_label, hasher.hexdigest()[:12]))
+                        if len(color_batch) >= batch_size:
+                            conn.executemany("INSERT INTO colors_next (label, color) VALUES (?, ?)", color_batch)
+                            color_batch.clear()
+                    cur_label = lbl
+                    hasher = hashlib.sha256(b"[")
+                else:
+                    hasher.update(b", ")
+                hasher.update(row_repr)
+            if cur_label is not None:
+                hasher.update(b"]")
+                color_batch.append((cur_label, hasher.hexdigest()[:12]))
+            if color_batch:
+                conn.executemany("INSERT INTO colors_next (label, color) VALUES (?, ?)", color_batch)
+                color_batch.clear()
+            conn.execute("DROP TABLE sigs")
+            conn.execute("DROP TABLE colors")
+            conn.execute("ALTER TABLE colors_next RENAME TO colors")
+            conn.commit()
+
+        @functools.lru_cache(maxsize=4096)
+        def final_color(lbl):
+            row = conn.execute("SELECT color FROM colors WHERE label = ?", (lbl,)).fetchone()
+            return row[0] if row is not None else ""
+
+        with open(bnode_path, "r", encoding="utf-8") as stream, open(out_hash_path, "ab") as out:
             for line in stream:
                 row = tuple(tuple(t) for t in json.loads(line))
-                seen = {}
-                for t in row:
-                    if t[0] == "bnode":
-                        seen[t[1]] = _bnode_label_key(t[1])
-                for raw_lbl, lkey in seen.items():
-                    shown = tuple(
-                        ("bnode", "*" if t[1] == raw_lbl else color[_bnode_label_key(t[1])])
-                        if t[0] == "bnode" else t
-                        for t in row
-                    )
-                    rh = hashlib.sha256(repr(shown).encode("utf-8")).hexdigest()
-                    sig_out.write(f"{lkey}\t{rh}\n".encode("ascii"))
-        new_color = {}
-        with tempfile.TemporaryFile() as errors:
-            with subprocess.Popen(
-                ["sort", "--parallel=1", "-S", "64M", "-T", directory, sig_path],
-                stdout=subprocess.PIPE, stderr=errors, env=dict(os.environ, LC_ALL="C"),
-            ) as proc:
-                cur_key = None
-                hasher = None
-                for raw_line in proc.stdout:
-                    lkey, _, rh = raw_line.rstrip(b"\n").partition(b"\t")
-                    if lkey != cur_key:
-                        if cur_key is not None:
-                            new_color[cur_key.decode("ascii")] = hasher.hexdigest()[:12]
-                        cur_key = lkey
-                        hasher = hashlib.sha256()
-                    hasher.update(rh + b"\n")
-                if cur_key is not None:
-                    new_color[cur_key.decode("ascii")] = hasher.hexdigest()[:12]
-                proc.stdout.close()
-                if proc.wait():
-                    errors.seek(0)
-                    raise ValueError("sorting blank node signatures failed: " + errors.read(200).decode(errors="replace"))
-        color = new_color
-    os.remove(sig_path)
-    with open(bnode_path, "r", encoding="utf-8") as stream, open(out_hash_path, "ab") as out:
-        for line in stream:
-            row = tuple(tuple(t) for t in json.loads(line))
-            colored = tuple(
-                ("bnode", color[_bnode_label_key(t[1])]) if t[0] == "bnode" else t
-                for t in row
-            )
-            out.write(hashlib.sha256(repr(colored).encode("utf-8")).hexdigest().encode("ascii") + b"\n")
+                colored = tuple(
+                    ("bnode", final_color(t[1])) if t[0] == "bnode" else t
+                    for t in row
+                )
+                out.write(hashlib.sha256(repr(colored).encode("utf-8")).hexdigest().encode("ascii") + b"\n")
+        final_color.cache_clear()
+    finally:
+        conn.close()
+        if os.path.exists(db_path):
+            os.remove(db_path)
 
 
 def _append_file(src_path, dst_path):
