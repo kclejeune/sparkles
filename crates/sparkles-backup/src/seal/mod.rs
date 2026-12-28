@@ -137,6 +137,16 @@ impl SecretSealer {
         }
     }
 
+    /// Stable public identifier for recovery inventories, independent of key encoding.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(b"sparkles/secrets/key-id/1\0")
+            .chain_update(self.key.bytes())
+            .finalize();
+        crate::blob::hex(&digest)
+    }
+
     /// Where this sealer keeps its key.
     pub fn key_memory(&self) -> KeyMemory {
         match self.key {

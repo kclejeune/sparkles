@@ -30,13 +30,35 @@ const LIMIT: usize = 4096;
 struct FileRule {
     limit: usize,
     refused: u32,
+    service_group: bool,
     refusal: &'static str,
 }
 const SECRET_FILE: FileRule = FileRule {
     limit: LIMIT,
+    service_group: false,
     refused: 0o077,
     refusal: "key file must not be group/world accessible",
 };
+/// Only explicitly mounted sealing keys may grant the service group read access.
+pub fn read_sealing_file(path: &str, context: &KeyContext) -> Result<Zeroizing<Vec<u8>>> {
+    read_private(
+        path,
+        context,
+        "secrets-key",
+        None,
+        FileRule {
+            service_group: true,
+            refusal: "sealing key must be private or mode 0440 with the process effective GID",
+            ..SECRET_FILE
+        },
+    )
+}
+
+#[cfg(unix)]
+fn mode_allowed(rule: FileRule, mode: u32, gid: u32, effective: u32) -> bool {
+    mode & rule.refused == 0 || (rule.service_group && mode & 0o7777 == 0o440 && gid == effective)
+}
+
 /// An identity file holds an encoded ML-KEM private key, which is larger than 4096 bytes.
 const IDENTITY_FILE: FileRule = FileRule {
     limit: 16 * 1024,
@@ -46,6 +68,7 @@ const IDENTITY_FILE: FileRule = FileRule {
 #[cfg(feature = "backup-encryption")]
 const RECIPIENT_FILE: FileRule = FileRule {
     limit: 16 * 1024,
+    service_group: false,
     refused: 0o022,
     refusal: "recipient file must not be group/world writable",
 };
@@ -114,7 +137,12 @@ fn read_private(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.permissions().mode() & rule.refused != 0 {
+        if !mode_allowed(
+            rule,
+            meta.permissions().mode(),
+            meta.gid(),
+            rustix::process::getegid().as_raw(),
+        ) {
             bail!("{}", unavailable(label, rule.refusal));
         }
         if !owner_allowed(meta.uid(), rustix::process::geteuid().as_raw()) {
@@ -672,6 +700,23 @@ mod tests {
             assert!(!error.contains("secret-needle"));
         }
     }
+    #[test]
+    fn only_external_sealing_files_allow_the_service_group() {
+        let rule = FileRule {
+            service_group: true,
+            ..SECRET_FILE
+        };
+        assert!(mode_allowed(rule, 0o440, 10001, 10001));
+        assert!(!mode_allowed(rule, 0o440, 10002, 10001));
+        for mode in [0o444, 0o450, 0o460, 0o640, 0o1440] {
+            assert!(!mode_allowed(rule, mode, 10001, 10001));
+        }
+        for rule in [SECRET_FILE, IDENTITY_FILE] {
+            assert!(!mode_allowed(rule, 0o440, 10001, 10001));
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn key_files_must_belong_to_the_effective_user_or_root() {
         assert!(owner_allowed(1000, 1000));

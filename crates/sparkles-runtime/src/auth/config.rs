@@ -946,10 +946,10 @@ impl FileConfig {
             let mut warnings = warnings;
             use std::os::unix::fs::PermissionsExt;
             if let Ok(m) = std::fs::metadata(path)
-                && m.permissions().mode() & 0o077 != 0
+                && m.permissions().mode() & 0o037 != 0
             {
                 warnings.push(format!(
-                    "{} is readable by group or others (mode {:o}); use 0600 or 0640",
+                    "{} has unsafe permissions (mode {:o}), use 0600 or 0640",
                     path.display(),
                     m.permissions().mode() & 0o777
                 ));
@@ -1331,6 +1331,23 @@ mod tests {
     use super::*;
 
     const HASH: &str = "sha256:6b3a55e0261b0304143f805a24924d0c1c44524821305f31d9277843b8a10f4e";
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_permissions_allow_group_read_without_a_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.toml");
+        std::fs::write(&path, "version = 1").unwrap();
+        for mode in [0o440, 0o640, 0o660, 0o644] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (_, warnings) = FileConfig::load(&path).unwrap();
+            assert_eq!(
+                warnings.iter().any(|w| w.contains("unsafe permissions")),
+                matches!(mode, 0o660 | 0o644)
+            );
+        }
+    }
 
     #[test]
     fn inference_modes_default_to_hide_and_reject_legacy_flag() {
