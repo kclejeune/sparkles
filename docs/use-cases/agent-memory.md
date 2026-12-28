@@ -1,44 +1,36 @@
 ---
-description: Store cited agent memory in per-source graphs with RDF 1.2 provenance, supersession chains, review queues and time-travel audits.
+description: Store cited agent memory in per-source graphs with RDF 1.2 provenance, supersession chains, review queues, and time-travel audits.
 ---
 
 # Cited agent memory
 
-Assistants using flat notes repeat stale instructions after infrastructure changes.
-Sparkles stores each claim in a per-source named graph with an RDF 1.2 provenance record
-so operators verify, supersede and audit facts with full history.
+Assistants reading flat Markdown notes repeat stale instructions as soon as infrastructure moves. Sparkles stores every agent claim in a per-source named graph with an RDF 1.2 provenance reifier (introduced in [Chapter 2](../learn/statements-and-provenance.md)), letting teams verify, supersede, and audit facts without an LLM on the memory path.
 
-## Problem
+## Problem and graph model
 
-Flat files, key-value tables and chunk-only vector indexes mix outdated runbooks with
-newer tickets, erase prior quotes on update and invent duplicate keys across sessions.
-Unreviewed extractions leak into live answers unless pending drafts stay separated from
-reviewed graphs.
-
-## Graph model
-
-Every claim passes schema checks before entering a source graph, where updates retire
-the prior reifier instead of overwriting it.
+Flat files, key-value stores, and chunk-only vector indexes mix outdated runbooks with newer tickets, overwrite prior quotes silently, and leak unreviewed extractions into live prompts. Separating each source into its own named graph and attaching PROV-O reifiers keeps every claim traceable:
 
 ```mermaid
 flowchart TD
     extract["Agent claim and quote"] --> check["Schema and entity checks"]
-    check -->|"unknown predicate"| reject["422 error (nothing written)"]
+    check -->|"unknown predicate"| reject["HTTP 422 (nothing written)"]
     check -->|"valid"| claims["Per-source graph + PROV-O reifier"]
     claims -->|"later replace"| supersede["Invalidate old reifier + wasRevisionOf"]
     claims --> recall["Cited recall or review inbox"]
     supersede --> recall
 ```
 
-- **Vocabulary checks:** undeclared predicates fail with HTTP `422` before commit.
-- **Per-source graphs:** each runbook, ticket or session writes its own named graph,
-  separating reviewed facts from pending drafts.
-- **RDF 1.2 PROV-O reifiers:** each triple carries source IRI, activity, principal,
-  timestamp and verbatim quote.
-- **Supersession chains:** replacement deletes the active triple, stamps
-  `prov:invalidatedAtTime` on the retired reifier and links `prov:wasRevisionOf`.
+- **Vocabulary checks:** write-time guards reject undeclared predicates with HTTP 422 before commit.
+- **Per-source named graphs:** each runbook, ticket, or agent session writes its own graph, isolating unreviewed drafts from reviewed knowledge.
+- **PROV-O reifiers:** each triple links to its source IRI, principal, timestamp, and verbatim quote (`spk:quote`).
+- **Supersession chains:** replacing a fact deletes the old asserted triple, stamps `prov:invalidatedAtTime` on the retired reifier, and links `prov:wasRevisionOf` to the replacement.
 
 ```trig
+PREFIX ops:  <https://ops.example/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX spk:  <urn:x-sparkles:>
+
 GRAPH <urn:ticket:ops-418> {
   ops:billing ops:primaryRegion "eu-central-1" .
   _:rev2 rdf:reifies <<( ops:billing ops:primaryRegion "eu-central-1" )>> ;
@@ -48,36 +40,38 @@ GRAPH <urn:ticket:ops-418> {
 }
 ```
 
-## Queries and workbench
+## Server workflow and workbench
 
-- **Cited recall:** returns live values with numbered citations to source graph and quote.
-- **Supersession audit and replay:** joins active and retired reifiers across graphs, or
-  reads an earlier commit directly.
-- **Review inbox:** keeps session drafts out of reviewed recall until approved.
+Agents and services write cited claims and run recency-weighted recall over HTTP (or the MCP `memory` profile):
+
+```http
+POST /{ds}/facts
+POST /{ds}/recall
+POST /{ds}/memory/timeline
+GET  /$/memory/{ds}/inbox
+```
+
+```sh
+curl -X POST http://localhost:3030/ops-demo/recall \
+  -H 'Content-Type: application/json' \
+  -d '{"seed":"https://ops.example/billing","limit":10}'
+```
+
+The browser Memory tab displays live values beside retired supersession chains, quotes, and review actions, while historical `--at` queries replay what an agent knew at any earlier commit.
 
 ![Explore Memory tab showing cited facts, review status, quotes, and supersession timeline](../images/memory-facts.png)
 
-## Status and limits
+## Tradeoffs and limits
 
-- **Cross-graph permissions:** replacements leave an older triple intact and report
-  `not-writable` if the caller lacks write access to that graph.
-- **Draft visibility:** callers must opt into reviewed-only filtering to exclude unreviewed
-  session and import graphs.
-- **Scratch-branch expiry:** MCP scratch branches persist until a retention TTL is set.
+- **Cross-graph permissions:** replacing a claim leaves an older triple intact and reports `not-writable` if the caller lacks write grants on the original source graph.
+- **Draft isolation:** callers opt into `reviewedOnly` filtering to exclude unreviewed session and import graphs from answers.
+- **Scratch-branch retention:** MCP proposal branches persist until merged, deleted, or expired by a configured TTL.
 
-## Demo and guides
+## Demo preset and related guides
 
-Start a server with UI assets, then open
-[http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
-to load `ops-demo` (shared with software operations). It includes starter queries for
-claimed billing regions, advisory exposure, monitoring aliases and regulated regions, plus
-a direct link to Billing's Memory tab.
+Open `/ui/datasets?demo=ops-demo` on a running server to seed `ops-demo` (shared with software operations) with superseded billing-region claims, starter queries, and a direct link to Billing's Memory tab.
 
-```sh
-sparkles serve
-```
-
-- [Agent memory](../ai/README.md#agent-memory)
-- [MCP server](../ai/README.md#mcp-server)
-- [Time travel and snapshots](../storage/versioning.md#time-travel-and-snapshots)
-- [Write-time validation](../reasoning/validation.md#write-time-validation)
+- [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md)
+- [MCP server and grounded Ask](../features/mcp-and-ask.md)
+- [Versions and branches](../features/versions-and-branches.md)
+- [SHACL, ShEx, and write guards](../features/validation-and-guards.md)

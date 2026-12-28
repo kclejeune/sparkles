@@ -1,46 +1,37 @@
 ---
-description: Answer document questions with span-verified RDF 1.2 claims, BM25 and GraphRAG community reports and engine-enforced audience scoping.
+description: Answer document questions with span-verified RDF 1.2 claims, BM25 and GraphRAG community reports, and engine-enforced audience scoping.
 ---
 
-# Document question answering with GraphRAG
+# Document QA and GraphRAG
 
-Document Q&A needs both verbatim citations for specific facts and synthesis across many
-reports without leaking restricted sources. Sparkles stores extracted claims and exact
-quotes in audience-scoped named graphs, indexed for BM25, vectors and community reports.
+Document question answering needs verbatim citations for specific facts alongside corpus-wide synthesis without leaking restricted sources. Sparkles converts and redacts uploads into span-verified RDF 1.2 claims inside audience-scoped named graphs, indexed for BM25, dense vectors, and Leiden GraphRAG community reports.
 
-## Problem
+## Problem and graph model
 
-Chunk-only vector RAG retrieves isolated paragraphs, loses corpus-wide themes and detaches
-claims from source revisions. Post-retrieval filtering leaks restricted facts into shared
-summaries or counts, and sending raw uploads to models risks exposing secrets before
-redaction.
-
-## Graph model
-
-Uploaded documents pass redaction into audience-scoped graphs before local retrieval and
-community clustering run under engine-enforced grants.
+Chunk-only vector RAG retrieves isolated paragraphs, misses themes spanning dozens of documents, and breaks citations when source files change. Post-retrieval access filtering leaks restricted rows into shared summaries or counts, and sending raw uploads straight to model APIs risks exposing secrets before redaction.
 
 ```mermaid
 flowchart TD
-    docs["Uploaded documents"] --> redact["Conversion and redaction"]
+    docs["Uploaded documents"] --> redact["Child-process convert + redact"]
     redact --> graphs["Audience named graphs (RDF 1.2 claims + quotes)"]
-    graphs --> local["BM25, vector and SPARQL retrieval"]
+    graphs --> local["BM25, vector, and SPARQL retrieval"]
     graphs --> leiden["Leiden community reports (GraphRAG)"]
     local --> acl["Engine-enforced graph grants"]
     leiden --> acl
     acl --> answer["Cited local or global answer"]
 ```
 
-- **Conversion and redaction:** files convert to Markdown and run secret or personal-data
-  redaction before claim extraction.
-- **Audience named graphs:** public and internal documents occupy separate graphs governed
-  by engine-enforced read grants.
-- **Span-cited RDF 1.2 claims:** each triple links via a reifier to `prov:wasDerivedFrom`
-  and `spk:quote`, indexed for BM25 and HNSW vectors.
-- **Leiden community reports:** clustering summarizes cross-document themes once review
-  branches merge to `main`.
+- **Conversion and redaction:** Markdown, HTML, PDF, and Office files convert in an isolated Linux child process and run secret or PII redaction before storage or model calls.
+- **Audience named graphs:** public and internal documents occupy distinct graphs governed by engine-enforced read grants.
+- **Span-cited RDF 1.2 claims:** each triple links via a reifier to `prov:wasDerivedFrom` and `spk:quote`, indexed for BM25 full-text and HNSW vector search.
+- **Leiden community reports:** GraphRAG clusters accepted entities and generates hierarchical summaries once review branches merge to `main`.
 
 ```trig
+PREFIX ex:   <https://docs.example/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX spk:  <urn:x-sparkles:>
+
 GRAPH <urn:docs:public> {
   ex:service-search ex:slaTarget "99.9%" .
   ex:claim-1 rdf:reifies <<( ex:service-search ex:slaTarget "99.9%" )>> ;
@@ -49,44 +40,44 @@ GRAPH <urn:docs:public> {
 }
 ```
 
-## Queries and workbench
+## Queries, ingestion, and workbench
 
-- **Span-verified hybrid search:** joins BM25 or vector hits on `spk:quote` to typed RDF
-  triples with exact passages.
-- **Local and global routing:** routes entity lookups to checked SPARQL and thematic
-  questions to Leiden community reports.
-- **Review-branch staging:** writes extracted claim proposals onto a review branch before
-  merging into `main`.
+Ingestion, community builds, and grounded Ask run over HTTP on a live server:
+
+```http
+POST /$/ingest/{ds}
+POST /$/graphrag/{ds}/build
+POST /{ds}/ask
+```
+
+Exact entity and quote lookups join BM25 full-text hits on `spk:quote` directly to typed RDF triples inside one SPARQL query:
+
+```sparql
+PREFIX spk:  <urn:x-sparkles:>
+PREFIX text: <http://jena.apache.org/text#>
+
+SELECT ?claim ?quote ?score WHERE {
+  (?claim ?score ?quote) text:query (spk:quote "replica lag" 5) .
+}
+ORDER BY DESC(?score)
+```
+
+In `auto` Ask mode, thematic questions route to map-reduce over Leiden community reports while specific lookups stay on local SPARQL. Explore's Communities view maps clusters beside their cited summaries.
 
 ![Explore overview showing seven GraphRAG communities with the selected report](../images/explore-communities.png)
 
-## Status and limits
+## Tradeoffs and limits
 
-- **Configuration requirements:** ingestion and Ask require `assistant.enabled`,
-  `assistant.ingest` and a configured model role; global answers also require
-  `graphrag.enabled` and a finished build.
-- **Redaction defaults:** secret patterns run by default; personal-data detectors are
-  opt-in.
-- **Report visibility:** reading reports requires grants covering the full build
-  footprint; restricted callers fall back to local SPARQL Ask.
-- **Review-branch lag:** summaries reflect new documents only after review branches merge
-  to `main`.
+- **Model and feature settings:** extraction, Ask, and GraphRAG builds require configured model roles and enabled assistant or GraphRAG settings; BM25 and cited SPARQL queries run without a model.
+- **Redaction defaults:** secret patterns run by default, while PII detectors are opt-in.
+- **Report visibility:** reading community reports requires grants covering the build footprint (or a dedicated named report configuration per audience); restricted callers fall back to local SPARQL Ask.
+- **Review-branch lag:** community summaries reflect newly ingested documents only after review branches merge to `main`.
 
-## Demo and guides
+## Demo preset and related guides
 
-Start a server with UI assets, then open
-[http://localhost:3030/ui/datasets?demo=docqa-demo](http://localhost:3030/ui/datasets?demo=docqa-demo)
-to load `docqa-demo`. It seeds public and internal claim graphs with a full-text index on
-`urn:x-sparkles:quote`, starter queries (all claims, public claims, BM25 search for
-`"replica lag"`) and a link to Search's Memory tab. Ask and community reports still
-require the settings above.
+Open `/ui/datasets?demo=docqa-demo` on a running server to seed `docqa-demo` with public and internal claim graphs, a full-text index on `spk:quote`, starter queries, and a direct link to Search's Memory tab.
 
-```sh
-sparkles serve
-```
-
-- [Document ingestion](../ai/graphrag-and-ingestion.md#document-ingestion)
-- [Community reports (GraphRAG)](../ai/graphrag-and-ingestion.md#community-reports-graphrag)
-- [Questions in plain language](../ai/README.md#questions-in-plain-language)
-- [Full-text search](../search/README.md#full-text-search)
-- [Graph and triple protections](../server/README.md#graph-and-triple-protections)
+- [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md)
+- [MCP server and grounded Ask](../features/mcp-and-ask.md)
+- [Text, vector, entity, and spatial search](../features/search-and-spatial.md)
+- [Access control and security](../deploy/access-control.md)

@@ -1,43 +1,33 @@
 ---
-description: Trace vulnerability blast radius across service dependencies and package aliases, stage patches on branches and audit pre-patch state.
+description: Trace vulnerability blast radius across service dependencies and package aliases, stage patches on branches, and audit pre-patch state.
 ---
 
-# Software operations and advisory triage
+# Software operations
 
-Security incidents stall when teams cannot trace which services depend on a vulnerable
-package, who owns each service and how exposure changed after patching. Sparkles keeps
-services, dependencies, aliases and advisories in one versioned graph for exact path
-traces and pre-patch audits.
+Security incidents stall when teams cannot tell which services depend on a vulnerable package, which team owns each service, and how exposure changed after patching. Expanding on the operations catalog from [Chapters 1 through 6](../learn/README.md), Sparkles stores services, dependencies, aliases, and advisories in one versioned graph for exact blast-radius queries and pre-patch audits.
 
-## Problem
+## Problem and graph model
 
-Splitting catalogs, SBOMs and tickets across relational tables turns multi-hop dependency
-walks into brittle recursive joins while hiding scanner aliases. Updating a live CMDB
-erases pre-patch exposure, and granting bots direct production writes mixes drafts with
-verified inventory.
-
-## Graph model
-
-Advisories resolve across dependencies and aliases, while candidate upgrades stage on
-branches before merging and diffing against pinned snapshots.
+Splitting service catalogs, SBOMs, and tickets across separate relational tables turns multi-hop dependency walks into brittle recursive joins while hiding scanner package aliases. Updating a live CMDB overwrites pre-patch exposure, and letting automation write straight to production mixes unreviewed changes with verified inventory.
 
 ```mermaid
 flowchart TD
-    cve["Advisory (CVE)"] -->|affects| lib["Library (canonical)"]
-    alias["Library alias"] -->|aliasOf| lib
-    svcA["Checkout (team-commerce)"] -->|dependsOn| svcB["Payments (team-billing)"]
-    svcB -->|dependsOn| lib
-    svcC["Webhooks (team-platform)"] -->|dependsOn| alias
+    cve["Advisory (CVE)"] -->|"affects"| lib["Library (canonical)"]
+    alias["Library alias"] -->|"aliasOf"| lib
+    svcA["Checkout (team-commerce)"] -->|"dependsOn"| svcB["Payments (team-billing)"]
+    svcB -->|"dependsOn"| lib
+    svcC["Webhooks (team-platform)"] -->|"dependsOn"| alias
     svcB --> branch["Patch branch + dry-run merge"]
     branch --> audit["Commit diff + pre-patch snapshot"]
 ```
 
-- **Inventory entities:** `ops:Service`, `ops:owner`, canonical libraries, `ops:aliasOf`
-  and `ops:Advisory` share one typed graph.
-- **Transitive and alias paths:** property paths and `SERVICE path:search` traverse
-  dependencies and aliases without denormalized tables.
-- **Branches and snapshots:** upgrades stage on zero-copy branches with conflict-checked
-  merges; named snapshots preserve pre-patch state for audits.
+- **Unified inventory:** `ops:Service`, `ops:owner`, canonical libraries, `ops:aliasOf`, and `ops:Advisory` live in one typed graph.
+- **Transitive and alias walks:** SPARQL property paths (or OWL transitivity) and `SERVICE path:search` traverse dependencies and scanner aliases without denormalized closure tables.
+- **Zero-copy staging:** patch upgrades stage on isolated branches with conflict-checked three-way merges and named pre-patch snapshots for compliance audits.
+
+## Queries and branch workflow
+
+Trace every exposed service and owning team across arbitrary dependency hops and package aliases:
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -51,38 +41,30 @@ SELECT ?service ?owner WHERE {
 ORDER BY ?service
 ```
 
-## Queries and workbench
+Before applying a patch batch on a live server, pin a pre-patch snapshot, stage changes on a branch, and preview conflicts or diffs over HTTP:
 
-- **Blast radius and paths:** lists exposed services, owners and ordered intermediate
-  hops including `ops:aliasOf` bridges.
-- **Merge review and audits:** compares patch branches for per-triple conflicts and diffs
-  head against pinned pre-patch snapshots.
+```http
+POST /$/snapshots/{ds}
+POST /$/branches/{ds}
+GET  /$/merge/{ds}?source=patch-1042&target=main
+GET  /{ds}/diff?from=snapshot:pre-patch&to=head
+```
+
+In the browser, `/ui/datasets/{name}/merge` groups conflicting changes by subject so reviewers inspect per-triple choices before committing.
 
 ![Merge preview comparing a branch against main with per-triple conflict choices before commit](../images/merge.png)
 
-## Status and limits
+## Tradeoffs and limits
 
-- **Predicate filter:** without `path:predicate`, traversal walks every triple in the
-  graph; name dependency and alias predicates explicitly.
-- **History retention:** point-in-time reads return `HistoryGone` once commits expire
-  past retention and lack a named snapshot.
-- **Alias reconciliation:** direct `ops:aliasOf` covers simple traversal; multi-scanner
-  reconciliation without `owl:sameAs` collapse needs the evidence profile.
+- **Explicit predicate filters:** when calling `SERVICE path:search`, always specify `path:predicate` so path traversal skips metadata triples.
+- **Snapshot retention:** point-in-time queries return `HistoryGone` once commits age past retention unless pinned by a named snapshot.
+- **Multi-scanner identity:** `ops:aliasOf` handles direct alias hops cleanly; reconciling conflicting scanner identities without collapsing nodes via `owl:sameAs` uses the evidence profile.
 
-## Demo and guides
+## Demo preset and related guides
 
-Start a server with UI assets, then open
-[http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
-to load `ops-demo`. It seeds the service catalog, monitoring graphs, OWL policy and
-billing-region claim history with starter queries (exposed services, agent claim history,
-monitoring aliases, regulated regions) and a link to Billing in Explore.
+Open `/ui/datasets?demo=ops-demo` on a running server to seed `ops-demo` with the service catalog, monitoring alias graphs, OWL deployment policy, and starter queries for advisory exposure and regulated regions.
 
-```sh
-sparkles serve
-```
-
-- [Graph analysis](../guides/analyze.md)
-- [Path search](../search/README.md#path-search)
-- [Time travel and snapshots](../storage/versioning.md#time-travel-and-snapshots)
-- [Branches and merges](../storage/versioning.md#branches-and-merges)
-- [Evidence profile](../ai/graphrag-and-ingestion.md#evidence-profile)
+- [Paths and graph algorithms](../features/paths-and-graph-algorithms.md)
+- [Versions and branches](../features/versions-and-branches.md)
+- [Reasoning and rules](../features/reasoning-and-rules.md)
+- [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md)
