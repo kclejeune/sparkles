@@ -1324,7 +1324,7 @@ async fn generated_secrets_key() {
 }
 
 /// `sparkles secrets unseal` writes the values back as plaintext, which a server that
-/// does not seal reads, and `rekey` seals them under a configured key and removes the
+/// does not seal reads, and `rekey` seals them under a configured key and retains the
 /// generated one. Both refuse a data directory whose catalog lock is held.
 #[cfg(all(feature = "backup", unix))]
 #[tokio::test(flavor = "multi_thread")]
@@ -1402,8 +1402,8 @@ async fn unseal_and_rekey() {
         .unwrap()
         .unwrap();
     assert_eq!(done.values, 1);
-    assert_eq!(done.removed_key, Some(data.join("secrets.key")));
-    assert!(!data.join("secrets.key").exists());
+    assert_eq!(done.removed_key, None);
+    assert!(data.join("secrets.key").exists());
     let (_st, app) = open_sealed(dir.path(), &models, Some(&source)).unwrap();
     test(app).await;
     assert_eq!(bearer(&m).as_deref(), Some("Bearer runtime-key-456"));
@@ -1418,8 +1418,7 @@ async fn unseal_and_rekey() {
 }
 
 /// A `rekey` that stops partway is finished by running it again. The values already
-/// sealed with the new key are kept, the old generated key stays until every value opens
-/// with the new one, and a start in between says what to do.
+/// sealed with the new key are kept, the old generated key stays for backups, and a start in between says what to do.
 #[cfg(all(feature = "backup", unix))]
 #[tokio::test(flavor = "multi_thread")]
 async fn rekey_resumes_after_a_failed_write() {
@@ -1469,8 +1468,8 @@ async fn rekey_resumes_after_a_failed_write() {
     let done = run(data.clone(), source.clone()).unwrap();
     assert_eq!(done.values, 1);
     assert_eq!(done.already, 1);
-    assert_eq!(done.removed_key, Some(data.join("secrets.key")));
-    assert!(!data.join("secrets.key").exists());
+    assert_eq!(done.removed_key, None);
+    assert!(data.join("secrets.key").exists());
     let (_st, _app) = open_sealed(dir.path(), &models, Some(&source)).unwrap();
     for (name, value) in [("a", "value-a"), ("b", "value-b")] {
         let (d, s, path) = (

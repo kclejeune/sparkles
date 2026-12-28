@@ -20327,8 +20327,8 @@ release on other platforms or when the page cannot be locked.
 `sparkles secrets unseal --data DIR` writes the sealed values of a stopped server back as
 plaintext, for a downgrade to a release that does not seal them, and
 `sparkles secrets rekey --data DIR --new-key SOURCE` seals them again under another key
-and keeps a generated `secrets.key` for ring targets. Single-key targets remove it after verification. Running
-an interrupted `rekey` again finishes it. Both run offline and hold the data directory's
+and keeps a generated `secrets.key` for historical backups with any target.
+Running an interrupted `rekey` again finishes it. Both run offline and hold the data directory's
 catalog lock, and both take `--secrets-key SOURCE` for the current key.
 
 | Method | Path | Needs | Effect |
@@ -20345,7 +20345,9 @@ prefix `sparkles/secrets/key-id/1`, a zero byte and the 32 decoded key bytes.
 `keyReloadRejected` signals a rejected key update. `staleKeyCount` counts live values
 requiring a retired key and is null for plaintext storage or an incomplete scan.
 `recoveryKit` gives the recommendation, local command and fingerprint to bind a UI
-acknowledgment to. Only the [local CLI](USAGE.md#saving-a-recovery-kit) exports a
+acknowledgment to. Its `ready` field is false without an active key or when creating
+the key succeeded but publishing the inventory failed. After fixing the storage
+error, SIGHUP or a rotation request retries publication. Only the [local CLI](USAGE.md#saving-a-recovery-kit) exports a
 generated key.
 
 No answer and no log line carries a value. A body that is not `{"value": "..."}` with a

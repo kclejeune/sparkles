@@ -918,8 +918,8 @@ impl ServeArgs {
     /// The files that a SIGHUP reads again and `--watch-config` reloads on change. The
     /// segment tier file is not one of them, since the server keeps its backend and its
     /// cache open for as long as it runs.
-    fn reloadable_files(&self) -> Vec<PathBuf> {
-        [
+    fn reloadable_files(&self) -> Result<Vec<PathBuf>> {
+        Ok([
             &self.settings,
             &self.models.model_config,
             &self.auth_config,
@@ -933,15 +933,12 @@ impl ServeArgs {
         .flatten()
         .cloned()
         .chain(self.config_files.iter().cloned())
-        .chain(self.sealing_file())
-        .collect()
+        .chain(self.sealing_file()?)
+        .collect())
     }
 
-    fn sealing_file(&self) -> Option<PathBuf> {
-        match self.secrets_key.as_deref()?.trim().split_once(':')? {
-            ("file" | "ring-file", path) => Some(path.into()),
-            _ => None,
-        }
+    fn sealing_file(&self) -> Result<Option<PathBuf>> {
+        settings::secrets::Sealing::file_path(self.secrets_key.as_deref().unwrap_or_default())
     }
 
     pub fn otel_settings(&self) -> otel::Settings {
@@ -982,8 +979,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         otel_guard,
         ..
     } = ctx;
-    let sealing_file = args.sealing_file();
-    let reloadable = args.reloadable_files();
+    let sealing_file = args.sealing_file()?;
+    let reloadable = args.reloadable_files()?;
     let ServeArgs {
         inline,
         resolver,
@@ -1872,7 +1869,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         let reload = control.clone();
         let reload_state = st.clone();
         let watch_reply = Arc::new(parking_lot::Mutex::new(None));
-        let _watcher = if watch_config && !watched.is_empty() {
+        let watcher = if watch_config && !watched.is_empty() {
             let target = control.clone();
             for path in &watched {
                 tracing::info!(target: "sparkles::config_watch", "watching {} for changes", path.display());
@@ -1907,11 +1904,15 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                 }
             });
         }
+        let observer = watcher.as_ref().map(config_watch::Watcher::observer);
         tokio::spawn(async move {
             loop {
                 reload.reload_requested().await;
                 let reply = watch_reply.lock().take();
-                let result = sources.clone().reload(reload_state.clone()).await;
+                let result = sources
+                    .clone()
+                    .reload_watched(reload_state.clone(), observer.clone())
+                    .await;
                 if let Some(reply) = reply {
                     let _ = reply.send(config_watch::handled(&result));
                 }

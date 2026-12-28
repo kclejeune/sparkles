@@ -33441,6 +33441,10 @@
               "command": {
                 "type": "string"
               },
+              "ready": {
+                "description": "The active key has a published recovery inventory. After a write failure retry with SIGHUP or rotateSecrets.",
+                "type": "boolean"
+              },
               "recommended": {
                 "type": "boolean"
               }

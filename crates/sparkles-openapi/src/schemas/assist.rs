@@ -1232,6 +1232,7 @@ fn server_settings(put: &mut dyn FnMut(&str, J)) {
         "keyReloadRejected": boolean(),
         "recoveryKit": obj_schema! {
             *"recommended": boolean(),
+            "ready": boolean() => "The active key has a published recovery inventory. After a write failure retry with SIGHUP or rotateSecrets.",
             *"command": string(),
             *"acknowledgementFingerprint": or_null(string()),
         },

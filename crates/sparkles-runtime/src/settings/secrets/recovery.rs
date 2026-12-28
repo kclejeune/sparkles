@@ -1,15 +1,18 @@
 //! The CLI has no access to the server's command line or systemd credentials.
 //! Publish only the accepted source kind, fingerprints and configured locations.
 //! A leftover secrets.key alone is never evidence that the server uses it.
-use super::{AppState, FsPath, SECRETS_KEY_FILE, sealer, sync_dir, write_atomic};
+use super::{AppState, FsPath, SECRETS_KEY_FILE, sealer, sync_dir};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sparkles_backup::{ConfigSource, RepoConfig, RepoType};
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
 const INVENTORY: &str = "secrets-recovery.json";
+const LOCK: &str = "secrets-recovery.lock";
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -51,16 +54,22 @@ fn repository_uris(repo: &RepoConfig) -> impl Iterator<Item = String> {
 
 /// Called under the server settings writer guard or before serving requests.
 pub fn record_inventory(st: &AppState) -> Result<()> {
-    record_next(st, &st.settings.server.sealing, None)
+    let sealing = &st.settings.server.sealing;
+    let result = record_next(st, sealing, None);
+    sealing
+        .state
+        .inventory_incomplete
+        .store(result.is_err(), Ordering::Release);
+    result.map(drop)
 }
 
 pub(crate) fn record_next(
     st: &AppState,
     sealing: &super::Sealing,
     backup: Option<&sparkles::backup::config::ConfigFile>,
-) -> Result<()> {
+) -> Result<Option<File>> {
     if st.data_dir.as_os_str().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let file = st.data_dir.join(INVENTORY);
@@ -86,21 +95,84 @@ pub(crate) fn record_next(
             BTreeSet::new()
         },
     };
-    if file.try_exists()? {
-        let previous = load(&file)?;
-        if previous == inventory {
-            return Ok(());
-        }
-    } else if inventory.ring_key_ids.is_empty() && inventory.repositories.is_empty() {
-        return Ok(());
+    let previous = file.try_exists()?.then(|| load(&file)).transpose()?;
+    if previous.is_none() && inventory.ring_key_ids.is_empty() && inventory.repositories.is_empty()
+    {
+        return Ok(None);
     }
-    write_atomic(&file, &serde_json::to_vec(&inventory)?, 0o600)?;
-    Ok(())
+
+    // Keep the CLI out from rename through directory sync and the in-memory
+    // generation swap. This lock is independent of the catalog lock.
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let gate = options.open(st.data_dir.join(LOCK))?;
+    gate.lock()?;
+    let metadata = gate.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= 1,
+        "invalid recovery lock"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            metadata.nlink() == 1 && metadata.mode() & 0o077 == 0,
+            "invalid recovery lock permissions"
+        );
+    }
+    if previous.as_ref() == Some(&inventory) {
+        // The bytes may already match after an interrupted directory flush.
+        sync_dir(&st.data_dir)?;
+        gate.set_len(0)?;
+        return Ok(Some(gate));
+    }
+
+    // Allocate the rollback file before changing the name so recovery needs
+    // no new blocks if a full filesystem causes the directory sync to fail.
+    let stage = |value: &Inventory| -> Result<tempfile::NamedTempFile> {
+        let mut tmp = tempfile::NamedTempFile::new_in(&st.data_dir)?;
+        serde_json::to_writer(&mut tmp, value)?;
+        tmp.as_file().sync_all()?;
+        Ok(tmp)
+    };
+    let rollback = previous.as_ref().map(stage).transpose()?;
+    let candidate = stage(&inventory)?;
+    // An interrupted publication or failed rollback must fail closed. The
+    // lock file is empty only when the CLI may use the inventory.
+    gate.set_len(1)?;
+    if let Err(error) = gate
+        .sync_all()
+        .and_then(|()| candidate.persist(&file).map(drop).map_err(|e| e.error))
+    {
+        gate.set_len(metadata.len())?;
+        return Err(error.into());
+    }
+    if let Err(error) = sync_dir(&st.data_dir).and_then(|()| gate.set_len(0)) {
+        if let Some(old) = rollback {
+            old.persist(&file)?;
+        } else {
+            std::fs::remove_file(&file)?;
+        }
+        gate.set_len(metadata.len())?;
+        // A failed flush still leaves the old generation visible. Every
+        // retry, even one with identical bytes, repeats the directory sync.
+        let _ = sync_dir(&st.data_dir);
+        return Err(error.into());
+    }
+    Ok(Some(gate))
 }
 
 fn load(path: &FsPath) -> Result<Inventory> {
-    let raw = std::fs::read(path)
-        .context("no recovery inventory. Start the server with its sealing key first")?;
+    let raw = std::fs::read(path).context(
+        "no recovery inventory. Reload the server with its sealing key and retry recovery-kit",
+    )?;
     let info: Inventory = serde_json::from_slice(&raw)
         .map_err(|_| anyhow::anyhow!("invalid secrets recovery inventory"))?;
     ensure!(
@@ -125,7 +197,19 @@ pub fn recovery_kit(data: &FsPath, out: &FsPath) -> Result<()> {
     );
     let out = parent.join(out.file_name().context("expected an output file")?);
     let file = data.join(INVENTORY);
+    let lock_inventory = || -> Result<File> {
+        let gate = File::open(data.join(LOCK))
+            .context("no recovery inventory. Reload the server and retry recovery-kit")?;
+        gate.lock_shared()?;
+        ensure!(
+            gate.metadata()?.len() == 0,
+            "incomplete recovery inventory. Reload the server and retry recovery-kit"
+        );
+        Ok(gate)
+    };
+    let gate = lock_inventory()?;
     let info = load(&file)?;
+    drop(gate);
     let active = info.ring_key_ids.first().context("no active secrets key")?;
     let generated = info.key_source == "generated";
     let local = if generated {
@@ -198,6 +282,7 @@ pub fn recovery_kit(data: &FsPath, out: &FsPath) -> Result<()> {
     serde_json::to_writer_pretty(&mut tmp, &kit)?;
     tmp.write_all(b"\n")?;
     tmp.as_file().sync_all()?;
+    let _gate = lock_inventory()?;
     ensure!(
         load(&file)? == info,
         "sealing configuration changed, retry recovery-kit"
@@ -227,6 +312,7 @@ fn unknown_inventory_or_substituted_generated_key_cannot_export() {
     let data = root.path().join("data");
     std::fs::create_dir(&data).unwrap();
     let file = data.join(INVENTORY);
+    File::create(data.join(LOCK)).unwrap();
     let out = root.path().join("kit");
     let key = sealer::generate(&data.join(SECRETS_KEY_FILE)).unwrap();
     assert!(recovery_kit(&data, &out).is_err());

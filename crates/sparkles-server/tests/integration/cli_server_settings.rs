@@ -1031,3 +1031,74 @@ fn generated_recovery_kit_is_private_exclusive_and_online() {
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("recovery-kit") && !logged.contains(key.trim()));
 }
+
+#[cfg(all(feature = "backup", unix))]
+#[test]
+fn generated_recovery_inventory_can_be_retried_without_another_secret_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let server = Server::start(&data, &[], &root.path().join("server.log"));
+    let blocked = data.join("secrets-recovery.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let secret = data.join("secrets/gw");
+    let status = || server.call("GET", "/$/server/secrets", None).1;
+    let out = root.path().join("kit");
+    let kit = || {
+        Command::new(BIN)
+            .args(["secrets", "recovery-kit", "--data-dir"])
+            .arg(&data)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        server
+            .call("PUT", "/$/server/secrets/gw", Some(json!({"value":KEY})))
+            .0,
+        204
+    );
+    let before = std::fs::read(&secret).unwrap();
+    let failed = status();
+    assert_eq!(failed["recoveryKit"]["ready"], false);
+    assert_eq!(failed["recoveryKit"]["recommended"], true);
+    assert!(!kit().status.success());
+    assert!(!out.exists());
+    let rotate = || server.call("POST", "/$/server/secrets/rotate", None);
+    assert_eq!(rotate().0, 500);
+    std::fs::remove_dir(blocked).unwrap();
+    assert_eq!(rotate().1["rotated"], 0);
+    assert_eq!(status()["recoveryKit"]["ready"], true);
+    assert_eq!(std::fs::read(secret).unwrap(), before);
+    assert!(kit().status.success());
+    let doc: J = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    assert_eq!(doc["activeKeyId"], failed["activeKeyId"]);
+}
+
+#[cfg(all(feature = "backup", unix))]
+#[test]
+fn relative_file_source_watches_the_resolved_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir_in(".").unwrap();
+    let path = root.path().join("external.key");
+    std::fs::write(&path, "ab".repeat(32)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let relative = path
+        .strip_prefix(std::env::current_dir().unwrap())
+        .unwrap_or(&path);
+    assert!(relative.is_relative());
+    let source = format!("file:{}", relative.display());
+    let server = Server::start(
+        &root.path().join("data"),
+        &["--secrets-key", &source, "--watch-config"],
+        &root.path().join("server.log"),
+    );
+    let active = || server.call("GET", "/$/server/secrets", None).1["activeKeyId"].clone();
+    let first = active();
+    assert!(first.is_string());
+    std::fs::write(&path, "cd".repeat(32)).unwrap();
+    eventually(|| {
+        let next = active();
+        next.is_string() && next != first
+    });
+}

@@ -87,18 +87,19 @@ fn offline_fixture() -> (tempfile::TempDir, PathBuf, String) {
 
 #[cfg(all(feature = "backup", unix))]
 #[test]
-fn rekey_retry_repeats_parent_sync_after_key_removal() {
+fn rekey_retry_repeats_parent_sync_and_retains_the_generated_key() {
     let (_t, data, source) = offline_fixture();
     let dir = data.join(SECRETS_DIR);
     Sealing::start(None, &data)
         .unwrap()
         .write(&dir, "a", b"value-a")
         .unwrap();
+    let old = std::fs::read(data.join(SECRETS_KEY_FILE)).unwrap();
     let probe = SyncProbe::finalization(&data, true);
     let e = rekey(&data, None, &source).unwrap_err().to_string();
     assert!(e.contains("cannot flush"), "{e}");
     assert_eq!(probe.calls(), 1);
-    assert!(!data.join(SECRETS_KEY_FILE).exists());
+    assert_eq!(std::fs::read(data.join(SECRETS_KEY_FILE)).unwrap(), old);
     let migrated = std::fs::read(dir.join("a")).unwrap();
     let e = rekey(&data, None, &source).unwrap_err().to_string();
     assert!(e.contains("cannot flush"), "{e}");
@@ -116,7 +117,7 @@ fn rekey_retry_repeats_parent_sync_after_key_removal() {
             .unwrap(),
         "value-a"
     );
-    assert!(!data.join(SECRETS_KEY_FILE).exists());
+    assert_eq!(std::fs::read(data.join(SECRETS_KEY_FILE)).unwrap(), old);
 }
 
 #[cfg(all(feature = "backup", unix))]
@@ -189,8 +190,8 @@ fn rekey_allows_an_absent_secrets_directory() {
         let probe = SyncProbe::finalization(&data, false);
         let done = rekey(&data, None, &source).unwrap();
         assert_eq!((done.values, done.already), (0, 0));
-        assert_eq!(done.removed_key, generated.then_some(key.clone()));
-        assert!(!key.exists());
+        assert_eq!(done.removed_key, None);
+        assert_eq!(key.exists(), generated);
         assert!(!data.join(SECRETS_DIR).exists());
         assert_eq!(probe.calls(), 1);
     }
@@ -431,10 +432,8 @@ fn rekey_refuses_verification_scan_errors_and_retries() {
         assert_ne!(std::fs::read(dir.join("a")).unwrap(), before);
         assert_eq!(std::fs::read(&key).unwrap(), old);
         let done = rekey(&data, None, &source).unwrap();
-        assert_eq!(
-            (done.values, done.already, done.removed_key),
-            (0, 2, Some(key))
-        );
+        assert_eq!((done.values, done.already, done.removed_key), (0, 2, None));
+        assert_eq!(std::fs::read(key).unwrap(), old);
         let target = Sealing::start(Some(&source), &data).unwrap();
         assert_eq!(target.read(&dir.join("a"), "a").unwrap(), "value-a");
         assert_eq!(target.read(&dir.join("b"), "b").unwrap(), "value-b");
@@ -789,10 +788,24 @@ fn sealing_file_modes_and_key_ring_validation() {
     let file = t.path().join("new.key");
     let chmod =
         |bits| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).unwrap();
-    for relative in ["file:local.key", "ring-file:local.json"] {
-        let error = Sealing::start(Some(relative), &data).unwrap_err();
-        assert!(error.to_string().contains("absolute"));
-    }
+    let relative = tempfile::tempdir_in(".").unwrap();
+    let local = relative.path().join("local.key");
+    std::fs::copy(&file, &local).unwrap();
+    let relative_path = local
+        .strip_prefix(std::env::current_dir().unwrap())
+        .unwrap_or(&local);
+    assert!(relative_path.is_relative());
+    let key = Sealing::start(Some(&format!("file:{}", relative_path.display())), &data).unwrap();
+    assert_eq!(
+        key.ids(),
+        Sealing::start(Some(&source), &data).unwrap().ids()
+    );
+    assert!(
+        Sealing::start(Some("ring-file:local.json"), &data)
+            .unwrap_err()
+            .to_string()
+            .contains("absolute")
+    );
     chmod(0o440);
     Sealing::start(Some(&source), &data).unwrap();
     std::fs::copy(&file, data.join(SECRETS_KEY_FILE)).unwrap();
@@ -919,4 +932,59 @@ fn migrating_to_a_ring_retains_the_generated_key_for_backups() {
     assert_eq!(ring.read(&dir.join("a"), "a").unwrap(), "value");
     let retained = Sealing::start(None, &data).unwrap();
     assert_eq!(retained.open("a", historical).unwrap().as_str(), "value");
+}
+
+#[cfg(all(feature = "backup", unix))]
+#[tokio::test]
+async fn rejected_inventory_sync_keeps_cli_and_http_on_the_accepted_ring() {
+    let (root, data, _) = offline_fixture();
+    let file = root.path().join("new.key");
+    let source = format!("ring-file:{}", file.display());
+    let set = |hex: &str| {
+        std::fs::write(
+            &file,
+            json!({"format":1,"keys":[hex.repeat(32)]}).to_string(),
+        )
+        .unwrap();
+    };
+    set("ab");
+    let mut state =
+        AppState::new(&data, Default::default(), std::time::Duration::from_secs(1)).unwrap();
+    state.settings.server.sealing = Sealing::start(Some(&source), &data).unwrap();
+    crate::settings::server::start(&mut state, None, &Default::default()).unwrap();
+    record_inventory(&state).unwrap();
+    let st = Arc::new(state);
+    let kit = |name: &str| {
+        let out = root.path().join(name);
+        recovery_kit(&data, &out).unwrap();
+        serde_json::from_slice::<Value>(&std::fs::read(out).unwrap()).unwrap()
+    };
+    let http_id = || async {
+        let Ok(Json(status)) = list(State(st.clone())).await else {
+            panic!("could not read the live secrets status");
+        };
+        status["activeKeyId"].clone()
+    };
+    let initial = kit("initial")["activeKeyId"].clone();
+    set("cd");
+    let src = crate::reload::Sources::default();
+    let probe = SyncProbe::new(&data, true);
+    assert!(src.publish(&st).is_err());
+    assert!(probe.calls() > 0);
+    assert_eq!(kit("rejected")["activeKeyId"], initial);
+    assert_eq!(http_id().await, initial);
+    probe.allow();
+    assert_eq!(src.publish(&st).unwrap(), 1);
+    let accepted = kit("accepted")["activeKeyId"].clone();
+    assert_ne!(accepted, initial);
+    assert_eq!(http_id().await, accepted);
+    drop(probe);
+
+    let identical = SyncProbe::new(&data, true);
+    assert!(src.publish(&st).is_err());
+    assert_eq!(identical.calls(), 1);
+    identical.allow();
+    assert_eq!(src.publish(&st).unwrap(), 2);
+    assert_eq!(identical.calls(), 2);
+    assert_eq!(kit("identical")["activeKeyId"], accepted);
 }

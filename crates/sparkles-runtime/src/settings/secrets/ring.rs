@@ -14,8 +14,6 @@ pub(super) enum KeySource {
         #[cfg_attr(not(feature = "backup"), allow(dead_code))]
         path: String,
         ring: bool,
-        #[cfg(feature = "backup")]
-        initial: std::sync::OnceLock<u64>,
     },
     Static(&'static str),
 }
@@ -24,18 +22,17 @@ impl KeySource {
     pub(super) fn configured(source: &str, data: &FsPath) -> anyhow::Result<Sealing> {
         let kind = match source.split_once(':') {
             Some((kind @ ("file" | "ring-file"), path)) if !path.is_empty() => {
-                anyhow::ensure!(
-                    FsPath::new(path).is_absolute(),
-                    "--secrets-key: encryption key file must be absolute"
-                );
-                let file = Self::File {
-                    path: path.into(),
-                    ring: kind == "ring-file",
-                    #[cfg(feature = "backup")]
-                    initial: Default::default(),
+                let Some(resolved) = Sealing::file_path(source)? else {
+                    anyhow::bail!("missing sealing file path");
                 };
-                let keys = file.load(data)?;
-                return Ok(Sealing::with(file, keys));
+                let file = Self::File {
+                    path: resolved
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("sealing file path is not UTF-8"))?,
+                    ring: kind == "ring-file",
+                };
+                return file.load(data);
             }
             Some(("env", _)) => "env",
             Some(("credential", _)) => "credential",
@@ -68,14 +65,16 @@ impl KeySource {
     }
 
     #[cfg(feature = "backup")]
-    pub(super) fn load(&self, data: &FsPath) -> anyhow::Result<Ring> {
+    pub(super) fn load(&self, data: &FsPath) -> anyhow::Result<Sealing> {
         use sparkles::backup::keys::decode_key;
         let bytes = self.bytes(data)?;
-        if let Self::File { initial, .. } = self {
-            initial.get_or_init(|| observation(&bytes));
-        }
+        let loaded = |keys: Ring| {
+            let next = Sealing::with(self.clone(), keys);
+            *next.state.accepted_file.write() = Some(observation(&bytes));
+            Ok(next)
+        };
         if matches!(self, Self::File { ring: false, .. }) {
-            return Ok(Arc::from([sealer::Sealer::from_key(decode_key(
+            return loaded(Arc::from([sealer::Sealer::from_key(decode_key(
                 &bytes,
                 "secrets-key",
             )?)]));
@@ -112,11 +111,11 @@ impl KeySource {
             anyhow::ensure!(ids.insert(key.fingerprint()), "duplicate secrets key");
             keys.push(key);
         }
-        Ok(keys.into())
+        loaded(keys.into())
     }
 
     #[cfg(not(feature = "backup"))]
-    pub(super) fn load(&self, _: &FsPath) -> anyhow::Result<Ring> {
+    pub(super) fn load(&self, _: &FsPath) -> anyhow::Result<Sealing> {
         anyhow::bail!("--secrets-key needs a build with the backup feature")
     }
 }
@@ -130,21 +129,36 @@ fn observation(bytes: &[u8]) -> u64 {
 }
 
 impl Sealing {
+    /// Resolve the same path for loading and watching. Keep the mount symlinks.
+    pub fn file_path(source: &str) -> anyhow::Result<Option<PathBuf>> {
+        match source.trim().split_once(':') {
+            Some(("file", path)) if !path.is_empty() => Ok(Some(std::path::absolute(path)?)),
+            Some(("ring-file", path)) => {
+                anyhow::ensure!(
+                    FsPath::new(path).is_absolute(),
+                    "ring file must be absolute"
+                );
+                Ok(Some(path.into()))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Observe only a bounded, permission-checked key input, including after
     /// a mount replacement. An unreadable file is itself a change.
-    pub(crate) fn watch_fingerprint(&self, data: &FsPath, startup: bool) -> Option<u64> {
+    pub(crate) fn watch_fingerprint(&self, data: &FsPath, accepted: bool) -> Option<u64> {
         #[cfg(feature = "backup")]
         {
             // The mount may change between reading the keys and starting
             // the watcher. Compare against the bytes actually accepted.
-            if startup && let KeySource::File { initial, .. } = &self.state.mode {
-                return initial.get().copied();
+            if accepted {
+                return *self.state.accepted_file.read();
             }
             Some(observation(&self.state.mode.bytes(data).ok()?))
         }
         #[cfg(not(feature = "backup"))]
         {
-            let _ = (data, startup);
+            let _ = (data, accepted);
             None
         }
     }
@@ -155,15 +169,15 @@ impl Sealing {
             return Ok(self.clone());
         }
         let load = || -> anyhow::Result<Self> {
-            let ring = self.state.mode.load(data)?;
+            let next = self.state.mode.load(data)?;
             let dir = data.join(super::SECRETS_DIR);
-            Self::scan(&ring, &dir)?;
+            Self::scan(&next.state.keys.read(), &dir)?;
             // A previous rotation may have stopped after rename but before
             // directory sync. Do not retire the old keys on that evidence.
             if dir.try_exists()? {
                 super::sync_dir(&dir)?;
             }
-            Ok(Self::with(self.state.mode.clone(), ring))
+            Ok(next)
         };
         load().inspect_err(|_| {
             self.state
@@ -173,8 +187,12 @@ impl Sealing {
     }
 
     pub(crate) fn publish(&self, next: Self) {
+        self.state
+            .inventory_incomplete
+            .store(false, std::sync::atomic::Ordering::Release);
         if !Arc::ptr_eq(&self.state, &next.state) {
             *self.state.keys.write() = next.state.keys.read().clone();
+            *self.state.accepted_file.write() = *next.state.accepted_file.read();
             self.state
                 .rejected
                 .store(false, std::sync::atomic::Ordering::Release);

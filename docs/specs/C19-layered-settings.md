@@ -1093,7 +1093,7 @@ was generated beside the data. `sparkles secrets unseal --data DIR` and `rekey -
 --new-key SOURCE` take `--secrets-key` for the current key, open every value before
 writing any, and refuse while a server holds the catalog lock. `unseal` keeps
 `secrets.key`, so a later start of this release seals the values again with it, and
-`rekey` removes a generated key once the values are sealed under the new one.
+`rekey` retains the generated key for historical backups with every destination.
 
 The version 1 JSON key ring extends sealing without changing the envelope.
 File reload validates the ring against live values under the settings writer guard.
@@ -1101,6 +1101,11 @@ Online rotation serializes with backup capture, retains historical keys and veri
 all values with the primary. A local version 1 recovery inventory records the
 accepted source and identifiers outside the secrets directory. The version 1 CLI
 kit reads it without stopping the server and exports only a matching generated key.
+The CLI and server share an inventory lock across publication. A failed directory
+sync restores the prior inventory. Identical retries repeat the sync. Generated
+key publication failures clear `recoveryKit.ready` until a reload or rotation
+repairs the inventory. The file watcher records the accepted sealing file bytes
+on every successful reload, including SIGHUP.
 
 Sealing needs the `backup` feature, which is a default feature, because the sealer lives
 in `sparkles-backup` as designed. A server built without `backup` keeps plaintext values
@@ -1120,8 +1125,8 @@ in `sparkles-backup`'s `seal` module.
 
 A review of this work led to follow-up fixes. `rekey` opens each value with the old key
 or, failing that, with the new one, so a run that stopped partway is finished by running
-the same command again. It reads every file back and opens it with the new key, and
-syncs the directory, before it removes the old generated key. A generated key is
+the same command again. It reads every file back, opens it with the new key and
+syncs the directory before reporting success. A generated key is
 installed and its directory synced before any value is sealed with it, directory syncs
 report their errors, and the key file is set to mode 0400 whatever the umask. Loading
 an existing generated key also syncs its parent before migration or use, so a restart
@@ -1139,7 +1144,7 @@ A second review tightened offline finalization. A rekey retry cleans stale key f
 and syncs the data directory even after an earlier attempt unlinked the generated key.
 A stopped catalog with no runtime-secret directory is a valid empty case. Opening and
 verification require complete secret enumeration, so an unreadable entry or directory
-cannot authorize key removal. The internal migration and verification plaintext owners
+cannot yield a successful migration. The internal migration and verification plaintext owners
 are zeroizing through UTF-8 validation in builds with `backup`. The generated-key
 reader allocates its full 4097-byte input bound before reading into its zeroizing
 buffer, so accepted padded key input does not grow a buffer that already holds key

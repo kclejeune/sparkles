@@ -364,6 +364,8 @@ mod sealer {
 struct SealingState {
     mode: KeySource,
     keys: RwLock<Ring>,
+    accepted_file: RwLock<Option<u64>>,
+    inventory_incomplete: std::sync::atomic::AtomicBool,
     rejected: std::sync::atomic::AtomicBool,
 }
 
@@ -444,9 +446,17 @@ impl Sealing {
             state: Arc::new(SealingState {
                 mode,
                 keys: RwLock::new(keys),
+                accepted_file: Default::default(),
+                inventory_incomplete: Default::default(),
                 rejected: Default::default(),
             }),
         }
+    }
+
+    fn inventory_incomplete(&self) -> bool {
+        self.state
+            .inventory_incomplete
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn primary_only(&self) -> Self {
@@ -510,6 +520,9 @@ impl Sealing {
             "generated the secrets key {} for the runtime secrets of this data directory",
             path.display()
         );
+        self.state
+            .inventory_incomplete
+            .store(true, std::sync::atomic::Ordering::Release);
         warn_generated(path, &s);
         *slot = Arc::from([s.clone()]);
         Ok(Some(s))
@@ -694,7 +707,7 @@ pub struct Offline {
     pub values: usize,
     /// The values that an earlier, interrupted `rekey` had sealed with the new key.
     pub already: usize,
-    /// The generated key file that `rekey` removed, since nothing uses it any more.
+    /// Kept for compatibility. Rekey retains the generated key and returns `None`.
     pub removed_key: Option<PathBuf>,
 }
 
@@ -763,9 +776,8 @@ pub fn unseal(data: &FsPath, source: Option<&str>) -> anyhow::Result<Offline> {
 /// `sparkles secrets rekey --data DIR --new-key SOURCE`: seal every stored value of a
 /// stopped server again under the key of `new_key`. Every value is opened before any is
 /// written. A value that an earlier, interrupted run sealed with the new key is kept,
-/// so running the same command again finishes it. A migration to a ring keeps the
-/// generated key for historical backups. Legacy single-key targets remove it after
-/// verification so a start without `--secrets-key` does not pick it up.
+/// so running the same command again finishes it. Every migration keeps the
+/// generated key for historical backups.
 pub fn rekey(data: &FsPath, source: Option<&str>, new_key: &str) -> anyhow::Result<Offline> {
     if new_key.trim() == "none" {
         anyhow::bail!("--new-key none would keep no key: use sparkles secrets unseal");
@@ -808,7 +820,7 @@ pub fn rekey(data: &FsPath, source: Option<&str>, new_key: &str) -> anyhow::Resu
             })?;
         written += 1;
     }
-    // every file must open with the new key before the old key goes
+    // Every file must open with the new primary before reporting success.
     let mut unsealed = Vec::new();
     #[cfg(test)]
     SCAN_PHASE.with(|phase| phase.set(ScanPhase::Verify));
@@ -833,15 +845,8 @@ pub fn rekey(data: &FsPath, source: Option<&str>, new_key: &str) -> anyhow::Resu
     if has_dir {
         sync_dir(dir).map_err(|e| anyhow::anyhow!("cannot flush {}: {e}", dir.display()))?;
     }
-    let mut removed_key = None;
-    if let KeySource::Generated(path) = &opened.current.state.mode
-        && !matches!(new.state.mode, KeySource::File { ring: true, .. })
-    {
-        match std::fs::remove_file(path) {
-            Ok(()) => removed_key = Some(path.clone()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => anyhow::bail!("cannot remove {}: {e}", path.display()),
-        }
+    // Live verification cannot establish that historical backups have expired.
+    if matches!(opened.current.state.mode, KeySource::Generated(_)) {
         remove_stale_temps(data, is_key_temp);
         #[cfg(test)]
         let previous_phase = SYNC_PHASE.with(|phase| phase.replace(SyncPhase::RekeyFinal));
@@ -853,7 +858,7 @@ pub fn rekey(data: &FsPath, source: Option<&str>, new_key: &str) -> anyhow::Resu
     Ok(Offline {
         values: written,
         already,
-        removed_key,
+        removed_key: None,
     })
 }
 
@@ -1240,6 +1245,7 @@ async fn list(State(st): St) -> ApiResult<Json<Value>> {
             "keyReloadRejected": sealing.rejected(),
             "recoveryKit": {
                 "recommended": generated,
+                "ready": !ids.is_empty() && !sealing.inventory_incomplete(),
                 "command": kit_command(&st.data_dir),
                 "acknowledgementFingerprint": generated.then(|| &ids[0]),
             },
@@ -1263,6 +1269,13 @@ async fn rotate(State(st): St, p: Option<Extension<Principal>>) -> ApiResult<Jso
                 "secrets-key-unavailable",
                 "rotation needs a valid active sealing key",
             ));
+        }
+        #[cfg(feature = "backup")]
+        if layers.sealing.inventory_incomplete() {
+            record_inventory(&st).map_err(|_| err_code(
+                StatusCode::INTERNAL_SERVER_ERROR, "recovery-incomplete",
+                "cannot publish recovery inventory. Repair the data directory and retry rotation",
+            ))?;
         }
         let rotated = layers.sealing.rotate(&dir).map_err(|_| {
             err_code(
@@ -1313,7 +1326,7 @@ async fn put_secret(
             .map_err(|e| internal(&name, e))?;
         drop(value);
         #[cfg(feature = "backup")]
-        if st.settings.server.sealing.key_source() == Some("generated")
+        if st.settings.server.sealing.inventory_incomplete()
             && let Err(e) = record_inventory(&st) {
             tracing::error!("cannot update recovery inventory: {e}");
         }

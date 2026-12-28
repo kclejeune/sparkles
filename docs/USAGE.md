@@ -7469,7 +7469,8 @@ made without the key file, such as a backup, a support archive or a copy of the
 directory that leaves `secrets.key` out. To keep the key elsewhere, create one with
 `openssl rand -hex 32 > /etc/sparkles/secrets.key`, `chmod 600` it and start the
 server with `--secrets-key file:/etc/sparkles/secrets.key`. A configured key file may
-not lie inside the data directory. `--secrets-key none` keeps stored values as
+not lie inside the data directory. Relative `file:` paths resolve against the working
+directory at startup. A `ring-file:` path must be absolute. `--secrets-key none` keeps stored values as
 plaintext files with mode 0600, as releases before sealing did.
 
 Plaintext values stored before are sealed at the next start, and a start with a key
@@ -7512,7 +7513,14 @@ restored data directory with mode 0400 as the service user before starting Spark
 A full volume snapshot already includes this key. For external sources the kit contains
 only metadata. Archive the matching keys separately. The command checks the local
 `secrets-recovery.json` inventory written by the server and refuses to infer ownership
-from a leftover key file. HTTP exposes only the recovery command and fingerprints.
+from a leftover key file. A separate `secrets-recovery.lock` coordinates the CLI
+with the server while it publishes an inventory. HTTP exposes only metadata.
+
+When a generated key exists but `recoveryKit.ready` is false, check the data
+directory for permission or storage errors. After correcting them, send SIGHUP
+or call `POST /$/server/secrets/rotate` as a server administrator. Both retry
+inventory publication without a restart or another edit. Check that
+`recoveryKit.ready` is true, then run the recovery command.
 
 #### Rotating the sealing key online
 
@@ -7554,14 +7562,14 @@ sparkles secrets rekey --data /var/lib/sparkles --new-key file:/etc/sparkles/sec
 `unseal` leaves `secrets.key` in place, so the next start of a sealing release seals
 the values again with the same key. `rekey` opens every value before it writes any. If
 it stops partway, running the same command again finishes it, because it keeps the
-values that already open with the new key. Migration to a ring leaves the generated
-`secrets.key` in place for historical backups. Migration to a single key removes it
-after every value opens with the new key. Start the server with `--secrets-key` and the
-new source afterwards. A retry also finishes stale-key cleanup and the data-directory
-sync when an earlier attempt already removed the canonical key. A stopped catalog with
-no runtime secrets can be rekeyed without creating a secrets directory. A directory or
-entry that cannot be completely enumerated stops opening or verification before key
-removal. Fix its permissions or I/O error and run the same command again.
+values that already open with the new key. Every migration leaves the generated
+`secrets.key` in place for historical backups. Keep the file until a recovery kit
+with the same fingerprint has been verified and every backup that needs it has
+expired or has separate access to the key. Start the server with `--secrets-key`
+and the new source afterwards. A retry cleans up stale temporary files and syncs
+the data directory. An empty catalog needs no secrets directory. An incomplete
+directory listing stops migration or verification. Fix its permissions or I/O
+error and run the same command again.
 
 Sealing a plaintext value in place and `rekey` write a new file and rename it over the
 old one. They do not erase the plaintext or the old key from freed disk blocks, from

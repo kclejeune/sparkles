@@ -15429,6 +15429,8 @@ export interface components {
             recoveryKit?: {
                 acknowledgementFingerprint: string | null;
                 command: string;
+                /** @description The active key has a published recovery inventory. After a write failure retry with SIGHUP or rotateSecrets. */
+                ready?: boolean;
                 recommended: boolean;
             };
             /** @description Sealing key fingerprints in primary-first order. */

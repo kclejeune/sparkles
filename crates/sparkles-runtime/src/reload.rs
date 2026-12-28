@@ -222,20 +222,31 @@ pub fn replication(args: &ReplicationCliArgs) -> Result<(ReplicationConfig, Arc<
 
 impl Sources {
     pub async fn reload(self: Arc<Self>, st: Arc<AppState>) -> Result<u64> {
+        self.reload_watched(st, None).await
+    }
+
+    pub async fn reload_watched(
+        self: Arc<Self>,
+        st: Arc<AppState>,
+        observer: Option<Arc<crate::config_watch::ReloadObserver>>,
+    ) -> Result<u64> {
         let permit = st
             .workers
             .enter()
             .ok_or_else(|| anyhow::anyhow!("server draining"))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let result = self.publish(&st);
+            let result = match observer {
+                Some(watch) => watch.reload(|| self.publish(&st)),
+                None => self.publish(&st),
+            };
             drop(st);
             result
         })
         .await?
     }
 
-    fn publish(&self, st: &Arc<AppState>) -> Result<u64> {
+    pub(crate) fn publish(&self, st: &Arc<AppState>) -> Result<u64> {
         let previous = st.generation.load_full();
         let unchanged = settings::server::unchanged_since_now(st);
         let root = self
@@ -334,7 +345,7 @@ impl Sources {
             // This is the last fallible step. A rejected generation never
             // advertises candidate keys to the local recovery command.
             #[cfg(feature = "backup")]
-            settings::secrets::recovery::record_next(
+            let _inventory_guard = settings::secrets::recovery::record_next(
                 st,
                 &next_keys,
                 backup.as_ref().map(|(_, file)| file),

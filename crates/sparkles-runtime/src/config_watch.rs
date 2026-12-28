@@ -47,6 +47,7 @@ impl Default for Timing {
 pub struct Watcher {
     handle: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    observer: Arc<ReloadObserver>,
 }
 
 impl Drop for Watcher {
@@ -62,6 +63,10 @@ impl Drop for Watcher {
 }
 
 impl Watcher {
+    pub fn observer(&self) -> Arc<ReloadObserver> {
+        self.observer.clone()
+    }
+
     /// Keep the watcher running for the life of the process.
     pub fn detach(self) {
         std::mem::forget(self);
@@ -188,6 +193,86 @@ impl From<Vec<PathBuf>> for Paths {
     }
 }
 
+// A reload can replace the watched paths. Keep observations paired with
+// the paths sampled before publication, even if the list is reordered.
+struct Snapshot {
+    paths: Vec<PathBuf>,
+    hashes: Vec<Option<u64>>,
+}
+
+/// Synchronize the polling baseline with reloads initiated outside the watcher.
+/// Only a successful publication advances it. A later file swap stays pending.
+pub struct ReloadObserver {
+    paths: Paths,
+    key: Option<(PathBuf, crate::settings::secrets::Sealing, PathBuf)>,
+    accepted: parking_lot::Mutex<Option<Snapshot>>,
+}
+
+impl ReloadObserver {
+    fn fingerprints(&self, paths: &[PathBuf], accepted: bool) -> Vec<Option<u64>> {
+        paths
+            .iter()
+            .map(|p| match &self.key {
+                Some((path, sealing, data)) if path == p => {
+                    sealing.watch_fingerprint(data, accepted)
+                }
+                _ => fingerprint(p),
+            })
+            .collect()
+    }
+
+    pub(crate) fn reload(
+        &self,
+        publish: impl FnOnce() -> anyhow::Result<u64>,
+    ) -> anyhow::Result<u64> {
+        let paths = self.paths.current();
+        let mut snapshot = self.fingerprints(&paths, true);
+        let generation = publish()?;
+        // Use the exact bytes loaded, even if a mount rolled back during publication.
+        if let Some((path, sealing, data)) = &self.key {
+            for (p, observed) in paths.iter().zip(&mut snapshot) {
+                if p == path {
+                    *observed = sealing.watch_fingerprint(data, true);
+                }
+            }
+        }
+        *self.accepted.lock() = Some(Snapshot {
+            paths,
+            hashes: snapshot,
+        });
+        Ok(generation)
+    }
+
+    fn observe(
+        &self,
+        paths: &mut Vec<PathBuf>,
+        pending: &mut Debounce,
+        now: Instant,
+        settle: Duration,
+    ) -> Option<Vec<usize>> {
+        // Apply this after any queued watcher reply. Success supersedes its
+        // older observation, including when a SIGHUP was coalesced with it.
+        if let Some(accepted) = self.accepted.lock().take() {
+            *paths = accepted.paths;
+            *pending = Debounce::new(accepted.hashes, now);
+        }
+        let current = self.paths.current();
+        if current != *paths {
+            // Preserve observations for surviving paths. Recheck new
+            // paths once to cover edits between staging and publication.
+            let old: std::collections::HashMap<_, _> =
+                paths.iter().zip(pending.handled.iter().copied()).collect();
+            let initial = current
+                .iter()
+                .map(|p| old.get(p).copied().flatten())
+                .collect();
+            *pending = Debounce::new(initial, now);
+            *paths = current;
+        }
+        pending.observe(self.fingerprints(paths, false), now, settle)
+    }
+}
+
 /// A sealing file has its own bounded, zeroizing reader. Never pass that
 /// path through the generic configuration reader, even on the first poll.
 pub fn spawn_with_key(
@@ -196,23 +281,17 @@ pub fn spawn_with_key(
     key: Option<(PathBuf, crate::settings::secrets::Sealing, PathBuf)>,
     on_change: impl Fn(&[PathBuf], tokio::sync::oneshot::Sender<bool>) + Send + 'static,
 ) -> std::io::Result<Watcher> {
-    let watch = paths.into();
-    let mut paths = watch.current();
-    let fingerprints = move |paths: &[PathBuf], startup| -> Vec<Option<u64>> {
-        paths
-            .iter()
-            .map(|p| match &key {
-                Some((path, sealing, data)) if path == p => {
-                    sealing.watch_fingerprint(data, startup)
-                }
-                _ => fingerprint(p),
-            })
-            .collect()
-    };
+    let observer = Arc::new(ReloadObserver {
+        paths: paths.into(),
+        key,
+        accepted: Default::default(),
+    });
+    let watched = observer.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     // the state to compare with is the one when this returns
-    let handled = fingerprints(&paths, true);
+    let mut paths = watched.paths.current();
+    let handled = watched.fingerprints(&paths, true);
     let handle = std::thread::Builder::new()
         .name("config-watch".into())
         .spawn(move || {
@@ -231,21 +310,8 @@ pub fn spawn_with_key(
                     }
                     reply = None;
                 }
-                let current = watch.current();
-                if current != paths {
-                    // Preserve observations for surviving paths. Recheck new
-                    // paths once to cover edits between staging and publication.
-                    let old: std::collections::HashMap<_, _> =
-                        paths.iter().zip(pending.handled.iter().copied()).collect();
-                    let initial = current
-                        .iter()
-                        .map(|p| old.get(p).copied().flatten())
-                        .collect();
-                    pending = Debounce::new(initial, Instant::now());
-                    paths = current;
-                }
                 if let Some(changed) =
-                    pending.observe(fingerprints(&paths, false), Instant::now(), timing.settle)
+                    watched.observe(&mut paths, &mut pending, Instant::now(), timing.settle)
                 {
                     let changed: Vec<PathBuf> =
                         changed.into_iter().map(|i| paths[i].clone()).collect();
@@ -256,6 +322,7 @@ pub fn spawn_with_key(
             }
         })?;
     Ok(Watcher {
+        observer,
         stop,
         handle: Some(handle),
     })
@@ -311,6 +378,47 @@ pub fn start(paths: Vec<PathBuf>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "backup", unix))]
+    #[test]
+    fn signal_reload_then_rollback_before_the_next_poll() {
+        use crate::settings::secrets::Sealing;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let key = root.path().join("key");
+        let config = root.path().join("config");
+        std::fs::write(&key, "01".repeat(32)).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&config, "before").unwrap();
+        let sealing = Sealing::start(Some(&format!("file:{}", key.display())), &data).unwrap();
+        let observer = ReloadObserver {
+            paths: Paths::new(vec![key.clone(), config.clone()]),
+            key: Some((key.clone(), sealing.clone(), data.clone())),
+            accepted: Default::default(),
+        };
+        let now = Instant::now();
+        let mut paths = observer.paths.current();
+        let mut pending = Debounce::new(observer.fingerprints(&paths, true), now);
+        std::fs::write(&config, "after").unwrap();
+        observer
+            .reload(|| {
+                std::fs::write(&key, "02".repeat(32))?;
+                sealing.publish(sealing.stage_reload(&data)?);
+                std::fs::write(&key, "01".repeat(32))?;
+                Ok(1)
+            })
+            .unwrap();
+        std::fs::write(&config, "before").unwrap();
+        assert_eq!(
+            observer.observe(&mut paths, &mut pending, now, SETTLE),
+            None
+        );
+        assert_eq!(
+            observer.observe(&mut paths, &mut pending, now + SETTLE, SETTLE),
+            Some(vec![0, 1])
+        );
+    }
+
     fn fingerprints(paths: &[PathBuf]) -> Vec<Option<u64>> {
         paths.iter().map(|p| fingerprint(p)).collect()
     }

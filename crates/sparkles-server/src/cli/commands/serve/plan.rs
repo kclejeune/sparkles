@@ -1085,7 +1085,7 @@ pub(crate) fn compile(
     } else {
         // Reload stages the key on the live sealing state so failed attempts
         // and a subsequent rollback are visible to the watcher.
-        if !reloading && a.sealing_file().is_some() {
+        if !reloading && a.sealing_file()?.is_some() {
             settings::secrets::Sealing::start(a.secrets_key.as_deref(), &a.data)?;
         }
         validate_files(a, generated_auth)?
@@ -1103,7 +1103,7 @@ pub(crate) fn compile(
     })
     .map_err(|_| anyhow::anyhow!("invalid rate limit configuration"))?;
     files.extend(a.config_files.iter().cloned());
-    let watch = watch_config_enabled(a.watch_config, !a.reloadable_files().is_empty());
+    let watch = watch_config_enabled(a.watch_config, !a.reloadable_files()?.is_empty());
     let available = if no_preflight {
         None
     } else {
@@ -1360,7 +1360,7 @@ pub(crate) fn resolver(matches: clap::ArgMatches, plan: &Value, args: &ServeArgs
             .into_iter()
             .filter_map(|(k, v)| (initial.get(&k) != Some(&v)).then_some(k))
             .collect();
-        let sealing_file = a.sealing_file();
+        let sealing_file = a.sealing_file()?;
         let mut files = a.config_files;
         files.extend(sealing_file);
         files.extend(fixed.iter().flatten().cloned());
@@ -1452,7 +1452,7 @@ mod tests {
                 let st = Arc::new(st);
                 let sources = Arc::new(Sources {
                     root: Some(resolver(m, &plan, &args)),
-                    watched: config_watch::Paths::new(args.reloadable_files()),
+                    watched: config_watch::Paths::new(args.reloadable_files().unwrap()),
                     ..Default::default()
                 });
                 let runtime = tokio::runtime::Builder::new_current_thread()

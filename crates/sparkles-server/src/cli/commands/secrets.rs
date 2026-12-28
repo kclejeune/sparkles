@@ -63,7 +63,7 @@ enum SecretsCmd {
     },
     /// Seal the stored values of a stopped server again under another key. Every value
     /// is opened before any is written. Works offline and holds the data directory's
-    /// catalog lock. A generated secrets.key is removed afterwards
+    /// catalog lock. A generated secrets.key stays for older backups
     Rekey {
         /// The stopped server's data directory
         #[arg(long, value_name = "DIR")]
@@ -109,9 +109,6 @@ pub fn run(args: SecretsArgs) -> Result<()> {
                 done.values,
                 data.join(secrets::SECRETS_DIR).display()
             );
-            if let Some(p) = done.removed_key {
-                println!("removed the old generated key {}", p.display());
-            }
             Ok(())
         }
         cmd => remote::run(cmd, &args.conn),
