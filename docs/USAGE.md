@@ -1285,7 +1285,7 @@ arguments or [check the exit status](#cli-exit-status) when scripting.
 |---|---|
 | A persistent database owned by the CLI | Use `--store DIR`. Stop any server using the directory before opening it for writes. |
 | A dataset on a running server | Use `--server URL --dataset NAME` on commands that support HTTP. For other operations, use the [HTTP API](API.md). |
-| RDF files for one query | Use `sparkles query --data FILE --query QUERY.rq` to read the files in memory. |
+| RDF files for one query | Use `sparkles query --input FILE --file QUERY.rq` to read the files in memory. |
 
 Use one target per invocation. The command lists show alternatives. Replace
 `db`, file names and URLs with the intended targets. Before writing, check the
@@ -1351,7 +1351,7 @@ sparkles load    --store db data/*.ttl.gz       # parallel bulk load (tdb2.tdblo
 sparkles load    --store db data.trix data.rt   # TriX and Jena's binary syntaxes, read like the others
 sparkles load    --store db people.csv --base http://ex.org/p/ --key id   # CSV and TSV tables, see below
 sparkles query   --store db 'SELECT ?s { ?s ?p ?o } LIMIT 10'        # --format text|json|xml|csv|tsv, --explain, --time
-sparkles query   --data file.ttl --query q.rq # query files in memory (arq --data)
+sparkles query   --input file.ttl --file q.rq # query files in memory (arq --data)
 ```
 
 A single `-` reads RDF from standard input. The required `--format` names its
@@ -1534,13 +1534,21 @@ sparkles diff     --store db --from 40 --to head --format patch > changes.rdfp
 sparkles branch snapshot create   --store db release-1 --note 'before the migration'
 sparkles branch snapshot create   --store db tmp --expires 7d
 sparkles branch snapshot create   --store db hot --at commit:40 --warm   # kept materialized
-sparkles config set retention   --store db --keep-age 7d --max-bytes 20GiB
-sparkles config set retention --schedules --store db --prefix daily- --every 1d --keep-last 7
-sparkles config set retention --catalog  --store db --keep-commits 100000 --keep-age 90d
+sparkles branch snapshot history  --store db        # show retained generations, pins and retention
 sparkles branch snapshot gc       --store db        # expire pins, make scheduled ones, collect, prune
 ```
 
-A running server does the work of `snapshot gc` every minute. `snapshot catalog` sets how
+Configure retention windows, pin schedules and the commit catalog horizon on a running
+server via `PUT /api/v1/datasets/{ds}/settings/retention` (or inspect them offline with
+`sparkles branch snapshot history`):
+
+```sh
+curl -X PUT http://localhost:3030/api/v1/datasets/db/settings/retention \
+  -H 'Content-Type: application/json' \
+  -d '{"keepAge":"7d","maxBytes":21474836480,"schedules":[{"prefix":"daily-","every":"1d","keepLast":7}],"catalog":{"keepCommits":100000,"keepAge":"90d"}}'
+```
+
+A running server does the work of `branch snapshot gc` every minute. `catalog` sets how
 long the commit catalog keeps the metadata of commits that can no longer be read. Without
 it, every commit stays listed. Over HTTP the same features are `?at=`, `GET /api/v1/datasets/{ds}/diff`,
 `/api/v1/datasets/{ds}/snapshots` and `/api/v1/datasets/{ds}/settings/retention`
@@ -2182,7 +2190,7 @@ on request and exit with status 1 when the data does not conform. The original
 
 ```sh
 sparkles graph validate shacl --store db --shapes shapes.ttl                  # a Turtle report; --format json|text
-sparkles graph validate shacl --data data.ttl --shapes shapes.shaclc --graph union
+sparkles graph validate shacl --input data.ttl --shapes shapes.shaclc --graph union
 sparkles graph validate shex --store db --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
 sparkles graph validate shacl --parse-only --file shapes.ttl > shapes.shaclc              # Turtle to SHACLC; --output turtle|nt|jsonld|rdfxml
 sparkles graph validate shex --parse-only --file people.shex --output shexr > people.ttl     # ShExC to ShExR, ShExJ or ShExC
@@ -3873,7 +3881,7 @@ sparkles dataset migrate --store db --keep-old                     # one databas
 sparkles dataset migrate --store db --check --format json
 ```
 
-`sparkles dataset migrate` works offline. With `--data` it takes the catalog lock, so it fails
+`sparkles dataset migrate` works offline. With `--data-dir` it takes the catalog lock, so it fails
 while a server holds the data directory, and it upgrades the persistent datasets that
 `config.json` registers, or those that `--dataset` names.
 
@@ -4066,8 +4074,8 @@ including the metadata service, stay refused. The local commands take the same
 and `mcp`, for example for a query from an untrusted source:
 
 ```sh
-sparkles query --data local.ttl 'SELECT * { SERVICE <http://localhost:3030/ds/sparql> { ?s ?p ?o } }'
-sparkles query --data local.ttl --outbound-block-private --query untrusted.rq
+sparkles query --input local.ttl 'SELECT * { SERVICE <http://localhost:3030/ds/sparql> { ?s ?p ?o } }'
+sparkles query --input local.ttl --outbound-block-private --file untrusted.rq
 ```
 
 With `--server`, the request runs on that server under its own policy, and these flags
@@ -5966,7 +5974,7 @@ the tool list.
 ### Open a dataset over stdio
 
 With the [one-book file](#load-and-query-rdf), configure the MCP host to run
-`sparkles ai mcp --data books.ttl --name books --profile explore` from the
+`sparkles ai mcp --input books.ttl --name books --profile explore` from the
 directory containing the file. Call `list_datasets` and check that `books`
 appears. The file loads into memory and needs no model configuration.
 
@@ -5976,12 +5984,12 @@ For persistent directories or multiple inputs, choose one of these commands.
 sparkles ai mcp --store /data/books                 # a database directory (name: books)
 sparkles ai mcp --store books=/data/books --store films=/data/films
 sparkles ai mcp --store /data/books --model-config models.json --model-secret openai=env:OPENAI_API_KEY
-sparkles ai mcp --data a.ttl b.nt --name demo     # files, in one in-memory dataset
+sparkles ai mcp --input a.ttl b.nt --name demo    # files, in one in-memory dataset
 ```
 
 To enable the `ask` tool in a standalone stdio session, open a persistent database with
 `--store` whose `assistant.json` sets `"enabled": true`, and pass `--model-config` (with
-any `--model-secret` sources its providers name). An in-memory `--data` dataset starts
+any `--model-secret` sources its providers name). An in-memory `--input` dataset starts
 with its assistant disabled, and `--url` refuses `--model-config` and `--model-secret`
 because a bridged server uses its own model configuration. Without `--allow-update`, the
 session runs read-only and keeps Ask usage and retry state in memory without writing
@@ -7414,7 +7422,7 @@ secret with its source and the providers that use it, and `DELETE
 source applies again. Reading the key from standard input, as above, keeps it out of
 the shell history and the process list.
 
-The CLI does the same with `sparkles config --scope server`, described in
+The CLI does the same with `sparkles config show --scope server` and `sparkles config set --scope server`, described in
 [Changing dataset settings from the command line](#changing-dataset-settings-from-the-command-line),
 and `sparkles server secrets`:
 

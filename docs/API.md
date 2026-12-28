@@ -8105,9 +8105,9 @@ The vocabularies and requests are kept in `governance.json` in the data director
 
 | Method | Path | Result |
 |--------|------|--------|
-| POST | `/api/v1/datasets/{ds}/revert?branch=&commit=` (`dryRun: true`) | Previews a revert. Nothing is written, and conflicts do not fail the request. |
+| POST | `/api/v1/datasets/{ds}/revert?branch=&commit=` (`dryRun: true`) | Previews a revert without writing. Returns `200` if clean, or `409` with the conflict report on unresolved conflicts. |
 | POST | `/api/v1/datasets/{ds}/revert?branch=&commit=` | Reverts. Answers `200` with the result, or `409` with the conflict report. |
-| POST | `/api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=` (`dryRun: true`) | Previews a cherry-pick. Nothing is written, and conflicts do not fail the request. |
+| POST | `/api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=` (`dryRun: true`) | Previews a cherry-pick without writing. Returns `200` if clean, or `409` with the conflict report on unresolved conflicts. |
 | POST | `/api/v1/datasets/{ds}/cherry-pick?source=&commit=&branch=` | Cherry-picks. Answers `200` with the result, or `409` with the conflict report. |
 
 A revert undoes one commit of a branch's history with a new commit of kind `revert` on
@@ -8955,14 +8955,10 @@ and `sparkles_history_cache_entries` per dataset. It also reports the counters
 * `sparkles branch snapshot create --store DB NAME [--at SEL] [--note TEXT] [--expires 7d] [--warm]`
 * `sparkles branch snapshot list|history --store DB [--format json]`
 * `sparkles branch snapshot delete --store DB NAME`
-* `sparkles config set retention --store DB [--keep-commits N] [--keep-age 7d] [--max-bytes 10GiB] [--off]`
-* `sparkles config show retention --schedules --store DB --prefix daily- --every 1d [--keep-last 7]`, or
-  `--remove PREFIX`, or no options to list the schedules
 * `sparkles branch snapshot gc --store DB`, which runs the history upkeep once and prunes the
-  commit catalog
-* `sparkles config set retention --catalog --store DB [--keep-commits N] [--keep-age 90d] [--off]`, which
-  sets the catalog horizon and prunes
-* `sparkles diff --store DB FROM [TO] [--graph IRI|default] [--format diff|json|count|patch|patch-binary]`
+  commit catalog (configure retention windows, pin schedules and catalog horizons over HTTP via
+  `PUT /api/v1/datasets/{ds}/settings/retention`)
+* `sparkles diff --store DB --from FROM [--to TO] [--graph IRI|default] [--format diff|json|count|patch|patch-binary]`
 * `sparkles query --store DB --at SEL …`, `sparkles dump --store DB --at SEL` and
   `sparkles dataset clone --store DB --to DIR --at SEL`
 
@@ -10373,7 +10369,7 @@ at the next start, and `.kept-*` for `keepReplaced`. Restore-level verifications
 
 **The data-directory lock.** `sparkles serve` holds an OS lock on
 `<data>/sparkles-server.lock` while it runs. A second server on the same data directory
-fails at startup, and an offline `sparkles backup restore --data` refuses to write into
+fails at startup, and an offline `sparkles backup restore --data-dir` refuses to write into
 it.
 
 A plaintext repository's layout (format 1) is shared by the server and the CLI:
@@ -14111,10 +14107,10 @@ type ShaclResult = {
 
 The CLI equivalent is `sparkles graph validate shacl --store DB --shapes shapes.ttl
 [--graph default|union|IRI] [--format ttl|json|text|nt|jsonld|rdfxml] [--no-inferences]`.
-Use `--data FILE` for each input file to validate in memory. The shapes file's syntax
+Use `--input FILE` for each input file to validate in memory. The shapes file's syntax
 comes from its name, and `.shaclc` and `.shc` files are SHACLC. Both the explicit and
 original `sparkles graph validate shacl --shapes` spellings exit with status 1 when the data does not
-conform. `sparkles graph validate shacl --parse-only FILE… [--in SYNTAX] [--out shaclc|turtle|nt|jsonld|rdfxml]
+conform. `sparkles graph validate shacl --parse-only --file FILE [--in SYNTAX] [--output shaclc|turtle|nt|jsonld|rdfxml]
 [--base IRI]` checks shapes files and prints them in another syntax, like Jena's
 `shacl parse`.
 
@@ -14131,7 +14127,7 @@ drafted shapes are shown:
 | `PUT /api/v1/datasets/{ds}/settings/validation` | `"shapes": { "inline": "…", "format": "text/shaclc" }` |
 | `GET /api/v1/datasets/{ds}/schema/shapes` | `format=shaclc` or `Accept: text/shaclc` |
 | `sparkles graph validate shacl`, `sparkles config show validation` | `--shapes FILE.shaclc` or `FILE.shc` |
-| `sparkles graph validate shacl --parse-only` | reads `FILE.shaclc` or `FILE.shc`, and writes SHACLC with `--out shaclc`, the default |
+| `sparkles graph validate shacl --parse-only` | reads `FILE.shaclc` or `FILE.shc` via `--file`, and writes SHACLC with `--output shaclc`, the default |
 | `sparkles graph schema --draft-shapes` | `--format shaclc` |
 | MCP `validate_shacl` | `shapesFormat: "shaclc"` |
 | MCP `draft_shapes` | `shapesFormat: "shaclc"` |
@@ -14747,7 +14743,7 @@ The other formats:
   `"outbound-bytes"` means the imports exceeded the request's outbound budget (see
   [Budgets](#budgets)).
 
-The CLI equivalent is `sparkles graph validate shex (--store DB | --data FILE…) --schema FILE
+The CLI equivalent is `sparkles graph validate shex (--store DB | --input FILE…) --schema FILE
 [--schema-format shexc|shexj|shexr] (--map FILE | --shape-map 'MAP' | --node TERM [--shape
 LABEL]) [--graph default|union|IRI]
 [--no-inferences] [--externs FILE] [--format text|json|shapemap|smap] [--only-nonconformant]
@@ -14757,7 +14753,7 @@ resolve against the schema file's directory. The command prints Jena's text repo
 default. It exits with 0 when every association conforms, with 1 when one does not or on
 a timeout or budget error, and with 2 for usage, parse and schema errors.
 
-`sparkles graph validate shex --parse-only FILE… [--in shexc|shexj|shexr] [--out shexc|shexj|shexr|text] [--base IRI]`
+`sparkles graph validate shex --parse-only --file FILE [--in shexc|shexj|shexr] [--output shexc|shexj|shexr|text] [--base IRI]`
 prints schemas as ShExC, ShExJ, ShExR (Turtle) or a structural dump. ShExJ output fails
 with exit status 2 for a numeric facet bound that no JSON number reads back as. That is a
 value that is neither a 64-bit integer nor a double, or a double such as `1.5e3`, whose JSON
@@ -16414,7 +16410,7 @@ it. `sparkles serve --mcp` serves it over Streamable HTTP at `/mcp`, where every
 runs as the HTTP request's caller (see [HTTP endpoint](#http-endpoint-mcp)).
 
 ```
-sparkles ai mcp (--store [NAME=]PATH)... | (--data FILE... [--name NAME])
+sparkles ai mcp (--store [NAME=]PATH)... | (--input FILE... [--name NAME])
              [--allow-update] [--allow-service] [--model-config FILE]
              [--model-secret NAME=SOURCE]... [--timeout SECS] [--query-memory-mb N]
              [--max-rows N] [--result-max-rows N] [--max-bytes N] [--max-concurrent N]
@@ -16428,8 +16424,8 @@ sparkles ai mcp --url URL [--token TOKEN] [--insecure-http]
 | Flag | Default | Meaning |
 |---|---|---|
 | `--store [NAME=]PATH` | | A database directory (repeatable). The name defaults to the directory's name. |
-| `--data FILE…`, `--name` | `data` | RDF files loaded into one in-memory dataset. |
-| `--text` | off | Indexes the `--data` dataset for `search_text`. A `--store` database keeps the index it has (see `sparkles index text`). |
+| `--input FILE…`, `--name` | `data` | RDF files loaded into one in-memory dataset. |
+| `--text` | off | Indexes the `--input` dataset for `search_text`. A `--store` database keeps the index it has (see `sparkles index text`). |
 | `--model-config FILE` | | Model providers and roles JSON, as for `sparkles serve`. Applies to `--store` databases with `assistant.json` enabled; `--input` disables the assistant and `--url` refuses this flag. |
 | `--model-secret NAME=SOURCE` | | Secret source (`NAME=env:VAR` or `NAME=file:PATH`, repeatable) for API keys referenced by `--model-config`. Refused with `--url`. |
 | `--timeout SECS` | `60` | Largest `timeoutSeconds` a call may ask for. Calls default to 30. |
@@ -20266,7 +20262,7 @@ endpoints and secrets here, unlike a dataset's settings, but never a key's value
 `overrides` names, for example, a budget changed at runtime with the budget of
 `--model-config`, and a declared provider removed at runtime as
 `{"path": "providers.local", "declared": {...}, "runtime": null}`.
-`sparkles config --scope server` and the **Models** and **Notifications** sections of the UI
+`sparkles config show --scope server`, `sparkles config set --scope server`, and the **Models** and **Notifications** sections of the UI
 use these routes.
 
 The `ModelsSettings` schema of the OpenAPI description gives each member of `models` with
