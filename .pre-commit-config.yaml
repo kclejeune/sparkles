@@ -18,9 +18,10 @@ repos:
 
       - id: oxfmt
         name: oxfmt (ui)
-        # oxfmt runs from ui/node_modules so it can load the project's Svelte compiler;
-        # ui/.oxfmtrc.json applies to files under ui/ and ignores pnpm-lock.yaml
-        entry: mise x -- ui/node_modules/.bin/oxfmt --no-error-on-unmatched-pattern
+        # oxfmt runs from ui/node_modules (falling back to the primary worktree's install)
+        # so it can load the project's Svelte compiler; ui/.oxfmtrc.json applies to ui/
+        # and ignores pnpm-lock.yaml
+        entry: mise x -- scripts/oxfmt-ui.sh
         language: system
         files: ^ui/.*\.(js|mjs|cjs|ts|mts|cts|jsx|tsx|svelte|json|jsonc|json5|css|scss|less|html|vue|md|mdx|ya?ml|toml|graphql)$
 

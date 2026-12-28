@@ -1475,9 +1475,9 @@ test('ontology-diff', async ({ page, request }) => {
     timeout: 30_000,
   });
   await hierarchyMode.getByRole('button', { name: 'Diff', exact: true }).click();
-  await expect(
-    page.getByRole('heading', { name: /Asserted vs\. Inferred Diff/ }),
-  ).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole('heading', { name: /Asserted vs\. Inferred Diff/ })).toBeVisible({
+    timeout: 30_000,
+  });
   const classifyBtn = page.getByRole('button', { name: 'Classify tree', exact: true });
   if (await classifyBtn.isVisible()) await classifyBtn.click();
   const diffTree = page.locator('.diff-pane').getByRole('tree');
@@ -1486,7 +1486,9 @@ test('ontology-diff', async ({ page, request }) => {
     const expand = diffTree.getByRole('button', { name: `Expand ${n}` });
     if (await expand.isVisible()) await expand.click();
   }
-  await expect(diffTree.getByRole('button', { name: 'Professor', exact: true }).first()).toBeVisible();
+  await expect(
+    diffTree.getByRole('button', { name: 'Professor', exact: true }).first(),
+  ).toBeVisible();
   await expect(page.locator('.frame [data-section="sub"]')).toContainText('teaches some Course');
   await shoot(page, 'ontology-diff');
 });
