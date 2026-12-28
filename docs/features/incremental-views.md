@@ -17,7 +17,7 @@ flowchart TD
     state --> live["SSE and WebSocket live deltas"]
 ```
 
-## Creating and querying materialized views
+## Materialized views
 
 Manage named views, rebuild suspended circuits, inspect view-graph marks, and open live subscriptions through the server API:
 
@@ -53,14 +53,14 @@ SELECT ?team ?lead WHERE {
 }
 ```
 
-### Commit-time maintenance and graph views
+### Commit-time and graph views
 
-By default, views update asynchronously on a shared worker pool (`--view-threads`). Two options change how views publish:
+By default, views update asynchronously on a shared worker pool (`--view-threads`). Views also support commit-time updates and derived named graphs:
 
 - **Commit-time maintenance:** set `"maintenance": "commit"` on a fully incremental table view so every reader sees the updated view immediately on commit. Setting `"onFailure": "reject"` refuses writes that exceed the view budget with HTTP 409 instead of suspending the view.
 - **Graph views:** set `"mode": "graph"` on a `CONSTRUCT` view to write its net changes into a reserved named graph (default `urn:x-sparkles:view:{name}`) so ordinary triple patterns, Graph Store reads, and exports see it directly. Under read-restricting policies, graph views require explicit `"declassify": true` (recorded in the audit log) before non-admin readers can read the derived graph.
 
-## Live queries over SSE and WebSockets
+## SSE and WebSocket live queries
 
 Applications subscribing to live changes connect to the live SSE route or upgrade the WebSocket route to multiplex multiple client-named subscriptions on one socket. Send a JSON subscription frame with an optional `coalesceMs` batch window or `after` resume token:
 
@@ -68,7 +68,7 @@ Applications subscribing to live changes connect to the live SSE route or upgrad
 {"id":"teams","query":"SELECT ?team WHERE { ?team a <urn:Team> }","coalesceMs":50}
 ```
 
-Streams send an initial snapshot pinned to a commit, followed by incremental row diffs (including row `position` for ordered queries). A diff that exceeds one page (10,000 rows or 1 MiB, or one wide row up to 8 MiB) triggers an atomic reset. Clients discard partial pages on disconnect and resume from the last completed `Last-Event-ID` or `resume` token. Subscriptions bind to the authorized branch name and UUID, so renaming a branch ends active streams cleanly.
+Streams send an initial snapshot pinned to a commit, followed by incremental row diffs (including row `position` for ordered queries). A diff that exceeds one page (10,000 rows or 1 MiB, or one wide row up to 8 MiB) triggers an atomic reset. Clients discard partial pages on disconnect and resume from the last completed `Last-Event-ID` or `resume` token. Subscriptions bind to the authorized branch name and UUID, so renaming a branch closes active streams.
 
 ## Provenance witnesses
 
@@ -93,7 +93,7 @@ Ad hoc unordered incremental `SELECT` queries also accept `?provenance=why` on t
 - **Budgets and timeouts:** views enforce per-view `memoryBytes` limits; exceeding memory or timing out on three consecutive commits suspends the view without altering dataset writes.
 - **Replication with marked graphs:** primaries refuse to replicate a dataset that holds an undeclassified view graph mark.
 
-## Reference and next steps
+## Reference
 
 - **HTTP routes and JSON schemas:** [HTTP and protocol API](../reference/http-api.md) documents view definitions, graph declassification, SSE/WebSocket framing, and provenance parameters.
 - **Browser previews:** [Datasets, branches, and admin](ui-datasets-and-admin.md) covers managing views in `/ui/`.

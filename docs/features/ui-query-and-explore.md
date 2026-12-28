@@ -4,7 +4,7 @@ description: Browser workspaces for SPARQL and GraphQL querying, synced visual p
 
 # Query, explore, and analytics
 
-Sparkles pairs an exact SPARQL and GraphQL editor with an interactive graph explorer over the selected dataset, branch, and commit. Start `sparkles serve` and open `/ui/datasets?demo=geo-demo` or `/ui/datasets?demo=ops-demo` to explore a populated graph immediately.
+Sparkles pairs an exact SPARQL and GraphQL editor with an interactive graph explorer over the selected dataset, branch, and commit. Start `sparkles serve` and open `/ui/datasets?demo=geo-demo` or `/ui/datasets?demo=ops-demo` to inspect a populated graph.
 
 ## Query and GraphQL editors
 
@@ -22,7 +22,7 @@ During or after execution, **Plan on pattern** maps each physical operator back 
 
 ### GraphQL playground and configuration
 
-The GraphQL workspace at `/ui/graphql` operates on the active dataset and branch across three tabs. **Playground** offers schema-aware autocompletion, variable JSON editing, tabular or JSON results, and **Show SPARQL** to inspect the generated queries. **Schema** renders and downloads the SDL. **Configuration** lets administrators draft a mapping from SHACL shapes or observed data, toggle generated mutations with **Preview changes**, and inspect stored versions with optimistic concurrency checks.
+The GraphQL workspace at `/ui/graphql` operates on the active dataset and branch. **Playground** offers schema-aware autocompletion, variable JSON editing, tabular or JSON results, and **Show SPARQL** to inspect the generated queries. **Schema** renders and downloads the SDL. **Configuration** lets administrators draft a mapping from SHACL shapes or observed data, toggle generated mutations with **Preview changes**, and inspect stored versions with optimistic concurrency checks.
 
 ## Graph exploration and analysis
 
@@ -58,7 +58,7 @@ The time slider (`Shift+H` for the graph, `H` for the selected resource) scrubs 
 
 Press `Shift+A` from any workspace to dock the **Ask** drawer beside the current screen with context-aware suggested questions, verified SPARQL previews, `[n]` row citations, and **Trace sources** links into agent memory and GraphRAG community reports.
 
-## Reference and next steps
+## Reference
 
 - **Visual overview:** [UI tour and gallery](ui-tour.md) shows screenshots across every screen.
 - **SPARQL and search guides:** [SPARQL, protocols, and execution](sparql-and-execution.md) and [Text, vector, entity, and spatial search](search-and-spatial.md) cover the underlying query syntax.

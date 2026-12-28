@@ -6,7 +6,7 @@ description: Single-binary CLI for local and remote datasets, RDF 1.2 file conve
 
 One `sparkles` binary runs the server, queries local or remote datasets, converts and diffs RDF files, formats graphs and queries, and checks projects in CI. The same formatter, linter, and query engine back local shells, editors, CI pipelines, and the browser UI.
 
-## Local and remote dataset targeting
+## Local vs. remote datasets
 
 Dataset subcommands target either a local directory (`--loc`) or a running HTTP server (`--server` with a dataset name or environment variables). Local writes hold an exclusive `sparkles.lock` on the directory, so live datasets served by `sparkles serve` are queried and updated over HTTP.
 
@@ -21,7 +21,7 @@ sparkles update --loc ./db --dry-run --file rename-department.ru
 
 Terminal commands also accept `--branch` and `--at` to inspect isolated branches or historical commits directly.
 
-## Local RDF and SPARQL file tools
+## Offline file tools
 
 Sparkles validates syntax, converts between RDF 1.2 serializations, compares graphs up to blank-node isomorphism, and checks SPARQL query or update syntax without creating a database directory.
 
@@ -35,7 +35,7 @@ sparkles uparse --file updates/retire-node.ru
 
 The standalone file tools also accept Jena-compatible subcommand aliases such as `rset`, `rsparql`, and `rupdate` so existing Jena shell scripts move over with minimal changes; see [CLI reference](../reference/cli.md) for the complete list.
 
-## Formatting with `sparkles fmt`
+## Formatting
 
 The formatter normalizes SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax while preserving comments and verifying that formatting changes no graph or query semantics.
 
@@ -53,7 +53,7 @@ In CI, fail builds when files need formatting and print a unified diff:
 sparkles fmt --check --diff queries/ shapes/
 ```
 
-## Semantic linting in CI
+## Semantic linting
 
 The linter inspects SPARQL queries, updates, RDF graphs, and SHACL shapes (including SPARQL embedded inside SHACL query predicates) for common bugs such as unused or undefined prefixes, misspelled variables, cartesian products, and redundant datatypes.
 
@@ -79,7 +79,7 @@ sparkles openapi --format yaml > openapi.yaml
 - **Single-writer lock:** opening a local directory with a writing CLI command fails while `sparkles serve` holds `sparkles.lock`; target `--server` for live datasets.
 - **Linter input bounds:** `sparkles lint` reads whole files into memory, refuses inputs above `--max-bytes`, and skips embedded SHACL checks in N-Triples, N-Quads, ambiguous blank nodes, or JSON-LD expansions above 4×.
 
-### Reference and next steps
+### Reference
 
 - **Full command and flag reference:** [CLI reference](../reference/cli.md) lists every subcommand, global option, and exit code.
 - **Configuration files:** [Config, flags, and environment](../reference/configuration.md) documents `.sparklesfmt.toml` options and environment variables.

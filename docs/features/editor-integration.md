@@ -6,12 +6,12 @@ description: Live diagnostics, formatting, quick fixes, and prefix completion in
 
 Sparkles integrates with editors through its built-in stdio language server (`sparkles lsp`) or standalone formatter (`sparkles fmt`). Both tools support SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax, require the `sparkles` binary on `PATH` (compiled with the default fmt feature), and read the nearest `.sparklesfmt.toml`.
 
-| Mode | Capabilities | Best fit |
+| Mode | Capabilities | Target editors |
 |---|---|---|
 | Language server (`sparkles lsp`) | Minimal-edit formatting, live syntax and lint diagnostics, quick fixes, prefix completion. | Neovim, Helix, VS Code, and LSP editors. |
 | Formatter command (`sparkles fmt`) | Format on save through stdin/stdout or in-place rewrites honoring `.sparklesfmtignore`. | Format-only plugins such as conform or apheleia. |
 
-## Language server capabilities
+## Language server
 
 The language server speaks LSP over standard input and output (`--stdio` is accepted as a no-op). It detects file syntax from the editor language ID, file extension, or buffer contents, and re-reads `.sparklesfmt.toml` on each request.
 
@@ -20,7 +20,7 @@ The language server speaks LSP over standard input and output (`--stdio` is acce
 - **Quick fixes:** code actions and `source.fixAll.sparkles` remove unused prefixes, fix language-tag casing, and strip redundant string datatypes; individual actions insert missing declarations for known prefixes.
 - **Encoding and line endings:** negotiates UTF-16 (default) or UTF-8 positions, accepts all line endings, and writes `\n`.
 
-## Prefix completion and dataset sync
+## Prefix completion
 
 In SPARQL, Turtle, and TriG buffers, `sparkles lsp` completes known prefixes outside strings, comments, IRIs, and variable names. After `PREFIX` or `@prefix`, completion inserts a full declaration; inside a body, it inserts the prefix name and adds the missing declaration after the last prefix or base line.
 
@@ -38,7 +38,7 @@ dataset = "production"
 
 When `[lsp]` is configured, the server fetches remote prefixes once per server and dataset in the background using `SPARKLES_TOKEN` or saved credentials. Plain HTTP is refused outside loopback addresses, and without `[lsp]` the language server makes no network calls. Config lookup stops at the nearest `.sparklesfmt.toml` (falling back to `~/.sparklesfmt.toml`) without merging parent files.
 
-## Editor setup with `sparkles lsp`
+## LSP editor setup
 
 ### Neovim
 

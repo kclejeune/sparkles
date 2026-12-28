@@ -8,7 +8,7 @@ Sparkles compiles SPARQL 1.0 through 1.2 and Apache Jena ARQ queries through one
 
 ![Query execution pipeline from one planner to collected or streaming results with disk spill](../images/querying-overview.svg)
 
-## Queries, updates, and ARQ extensions
+## SPARQL and ARQ extensions
 
 A running server exposes standard Fuseki-compatible query, update, Graph Store, explain, and stored-query endpoints on every dataset:
 
@@ -32,7 +32,7 @@ Sparkles supports full SPARQL 1.1 query algebra and all 10 update forms, RDF 1.2
 
 ### Aggregate error modes
 
-Three modes govern error handling in min, max, average, and group-concatenation aggregates (default `jena`, configurable per request or via the dataset aggregate-error settings route):
+Error handling in min, max, average, and group-concatenation aggregates is configurable per request or through the dataset aggregate-error settings route (default `jena`):
 
 | Mode | `MIN` and `MAX` on error | All-error `AVG` | `GROUP_CONCAT` on IRI or number |
 |---|---|---|---|
@@ -66,7 +66,7 @@ GET      /ols4/api/ontologies
 
 Administrators draft GraphQL schemas from SHACL shapes or observed graph data, optionally enable commit-pinned mutations with dry-run previews, and restrict readers to stored GraphQL queries. Linked-data routes publish dereferenceable HTML and RDF documents alongside an OLS4-compatible ontology API.
 
-## Streaming, disk spill, and explain plans
+## Streaming, spill, and explain
 
 One pull executor serves both eager and streamed responses. In `execution=auto` mode, Sparkles streams results with a cursor (including initial bindings) whenever every operator in the plan supports streaming, canceling work automatically when the HTTP client disconnects. Write transactions collect eagerly and reject explicit streaming modes.
 
@@ -82,7 +82,7 @@ Send a query to the explain route to inspect estimated costs, operator trees, an
 - **ARQ omissions:** Sparkles omits ARQ JavaScript functions, legacy syntax variants, and JSON-output query forms.
 - **Stream timeouts:** live HTTP streams enforce an idle timeout (60 s by default) and an optional transfer deadline.
 
-## Reference and next steps
+## Reference
 
 - **HTTP endpoints and headers:** [HTTP and protocol API](../reference/http-api.md) documents SPARQL, GraphQL, stored queries, linked data, explain, and running-query routes.
 - **Internals:** [Query planner and executor](../reference/architecture/query-engine.md) covers characteristic sets, join ordering, Leapfrog Triejoin, and memory accounting.

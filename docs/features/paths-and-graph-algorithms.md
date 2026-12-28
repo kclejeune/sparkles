@@ -8,7 +8,7 @@ Sparkles answers reachability, shortest-path, centrality, and community-detectio
 
 To inspect weighted shortest paths and algorithm lenses interactively, start `sparkles serve` and open `/ui/datasets?demo=geo-demo`.
 
-## Path search and reachability
+## Path search
 
 Use standard SPARQL property paths such as `foaf:knows+` when only connectivity between endpoints matters. Use `SERVICE path:search` when the query needs the actual connecting hops, shortest paths, k-shortest paths, or RDF 1.2 reifier-weighted costs.
 
@@ -37,9 +37,9 @@ In `/ui/explore`, press `Shift+P` to run the same path finder visually with numb
 
 ![Explore Paths panel highlighting three shortest foaf:knows paths with numbered edges](../images/path-finder.png)
 
-## Whole-graph CSR algorithms and write-back
+## CSR graph algorithms
 
-Sparkles builds cached Compressed Sparse Row (CSR) projections filtered by caller grants and memory admission budgets. Sixteen algorithms run directly inside SPARQL (`SERVICE algo:<name>`), over HTTP, via MCP, and from Python and Node.js bindings:
+Sparkles builds cached Compressed Sparse Row (CSR) projections filtered by caller grants and memory admission budgets. Algorithms run inside SPARQL (`SERVICE algo:<name>`), over HTTP, via MCP, and from Python and Node.js bindings:
 
 - **Centrality and structure:** PageRank, personalized PageRank, betweenness, k-core, triangle counting, and local clustering coefficient.
 - **Components and communities:** weakly connected components (WCC), strongly connected components (SCC), label propagation, Louvain, and Leiden.
@@ -81,7 +81,7 @@ In `/ui/explore`, press `Shift+L` to apply cancellable **Algorithm lenses** that
 
 ![Explore algorithm lenses sizing nodes by PageRank and colouring Leiden communities](../images/explore-algo-lenses.png)
 
-## Exporting projections as Arrow tables
+## Arrow projection export
 
 Export any grant-filtered CSR projection pinned to a commit as Apache Arrow tables via the export route, from Rust, or from Python helpers that register tables directly in DuckDB or write Parquet files for machine learning pipelines. Export metadata records edge direction, aggregation mode, and weight attributes alongside the node and edge tables.
 
@@ -91,7 +91,7 @@ Export any grant-filtered CSR projection pinned to a commit as Apache Arrow tabl
 - **Weight bounds:** path weights lose exact tie precision above a 2^28 ratio, and weighted betweenness requires finite positive weights; unbounded multi-target paths and cycle-closing Yen spurs run one-sided.
 - **Language and protocol scope:** openCypher queries cannot call graph algorithms, Sparkles omits standalone Datalog queries, and Node.js and JVM bindings omit Arrow projection export.
 
-## Reference and next steps
+## Reference
 
 - **Parameters and schemas:** [HTTP and protocol API](../reference/http-api.md) and [CLI reference](../reference/cli.md) list every algorithm parameter, output variable, and write-back option.
 - **Visual exploration:** [Query, explore, and analytics](ui-query-and-explore.md) covers Paths and Algorithm lenses in `/ui/explore`.

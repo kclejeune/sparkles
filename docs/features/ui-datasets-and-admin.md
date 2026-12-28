@@ -4,11 +4,11 @@ description: Browser administration for datasets, demo presets, branches, merge 
 
 # Datasets, branches, and admin
 
-Dataset owners and server administrators can operate datasets, review branch merges, govern external data sources, and configure server services directly from `/ui/`. Every control follows the caller's server and dataset grants, hiding administrative actions from read-only sessions.
+Dataset owners and server administrators manage datasets, review branch merges, govern external data sources, and configure server services directly from `/ui/`. Every control follows the caller's server and dataset grants, hiding administrative actions from read-only sessions.
 
 ## Datasets and demo presets
 
-The catalog at `/ui/datasets` lists readable datasets with quad counts, storage usage, and quick actions. Click **Load a demo dataset** or open one of four direct preset URLs to seed a ready-to-explore graph with starter queries and guided tours:
+The catalog at `/ui/datasets` lists readable datasets with quad counts, storage usage, and quick actions. Click **Load a demo dataset** or open a preset URL to load a starter graph with sample queries and guided tours:
 
 - `/ui/datasets?demo=ops-demo` loads a software operations graph for commits, branches, and incident tracing.
 - `/ui/datasets?demo=geo-demo` loads a geospatial network for MapLibre arcs and weighted shortest paths.
@@ -25,7 +25,7 @@ Opening `/ui/datasets/{name}` organizes dataset operations into **Overview**, **
 
 Every dataset overview plots its branch list and commit history graph, including merge commits and pinned snapshots. Protected branches display their configured gate suites (SHACL, ShEx, reasoning diagnostics, and pinned stored queries) and record audited gate overrides pinned to the exact candidate head.
 
-### Interactive merge resolver
+### Merge resolver
 
 Opening `/ui/datasets/{name}/merge` previews merging a source branch into a target branch. Conflicts group by graph and subject so reviewers can choose a resolution per triple or per group, inspect the signed N-Quads diff, and enter a commit message. The page sends both displayed branch heads with the merge request; if either branch moved concurrently, the server refuses the merge and the page reloads the new preview.
 
@@ -51,7 +51,7 @@ The **Watches** console at `/ui/watches` tracks asserted or inferred ontology su
 
 ## Server administration
 
-Administrators manage cluster-wide configuration and runtime health across six screens under `/ui/admin/`:
+Administrators manage cluster-wide configuration and runtime health under `/ui/admin/`:
 
 | Route | Scope |
 |---|---|
@@ -68,7 +68,7 @@ The **Models** panel configures provider allowlists, token budgets, timeouts, st
 
 ![Server Notifications panel listing webhook and ntfy channels, routes, and recent deliveries](../images/notifications-settings.png)
 
-## Reference and next steps
+## Reference
 
 - **Operations and security:** [Configuration and sizing](../deploy/configure.md), [Access control and security](../deploy/access-control.md), and [Backup, restore, and replication](../deploy/backup-and-replication.md) cover production setup.
 - **API and limits:** [HTTP and protocol API](../reference/http-api.md) documents admin routes; [Limits and tradeoffs](../reference/limits.md) covers view preview and release-board boundaries.

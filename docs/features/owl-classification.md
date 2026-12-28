@@ -12,7 +12,7 @@ To inspect asserted and inferred hierarchies in the browser, start a server and 
 
 Sparkles selects the lowest consequence-based tier required by the ontology's axioms, computing named-class hierarchies, equivalences, unsatisfiable classes, and consistency.
 
-| Tier | Covered OWL 2 constructs | Behavior under budget |
+| Tier | OWL 2 constructs | Budget fallback |
 |---|---|---|
 | Tier E (OWL 2 EL) | Intersections, existentials, property chains, transitivity, reflexivity, self restrictions, EL datatypes, keys, individuals. | Always active; selectable alone with EL-only mode. |
 | Tier H (Horn-SHIQ) | Inverses, universals, positive cardinality-1 maxima, simple-role minima, property characteristics, OWL 2 DL datatypes. | Bounded memory; falls back to EL (`horn_over_budget`). |
@@ -29,7 +29,7 @@ sparkles ontology classify dl.ofn --timeout 10 --partial --format json
 
 Responses report whole-input completeness (`complete`) separately from accepted-axiom completeness (`completeForTaken`) and list any excluded axioms or unmapped triples. Strict mode refuses incomplete runs before returning or publishing; partial mode returns proven subsumptions alongside a bounded incomplete set (CLI exit 2).
 
-## Kept taxonomies and live server workflows
+## Kept taxonomies and server API
 
 On a running server, Sparkles caches unrestricted classifications per dataset and persists checksummed `SPKCLSF` v2 taxonomies on disk so restarts reload without reclassifying. Large ontologies can run as durable background jobs with automatic post-commit refresh.
 
@@ -85,11 +85,11 @@ sparkles ontology dl-query "partOf some Cell" --loc ./db
 
 Extract bottom, top, or star locality modules to isolate the minimal subset of axioms preserving every OWL 2 DL entailment over a seed signature. Both `sparkles ontology module` and the HTTP route support an evaluation mode that compares entailment recall against neighborhood slices. Live ontology reads resolve `owl:imports` under the server's outbound URL policy and accept uploaded XML catalog files.
 
-### Parameterized axiom templates
+### Axiom templates
 
 Preview and atomically apply ROBOT-template or DOSDP/Cellfie parameterized axiom tables against a dataset through the patterns endpoints above. Failed rows abort the batch with HTTP 422 by default, or skip invalid rows when configured with `onError: "skip"`.
 
-## ROBOT pipelines and openCAESAR models
+## ROBOT pipelines and openCAESAR
 
 Sparkles mirrors ROBOT 1.9.11 commands (`reason`, `reduce`, `relax`, and `materialize`) and chains them in memory without writing intermediate files. Selecting ELK runs EL rules alone; selecting HermiT or JFact enables strict completeness by default.
 

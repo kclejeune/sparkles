@@ -4,13 +4,13 @@ description: SHACL Core, SPARQL, 1.2, and Compact Syntax, ShEx 2.2, incremental 
 
 # SHACL, ShEx, and write guards
 
-Invalid triples propagate quietly into queries and derived facts unless checked before publication. Sparkles validates RDF graphs and materialized inferences in parallel with SHACL and ShEx 2.2, blocks nonconformant commits with incremental write-time guards, checks branch merges through gate suites, and drafts starter shapes from observed data.
+Unchecked writes introduce invalid triples into queries and derived facts. Sparkles validates RDF graphs and materialized inferences in parallel with SHACL and ShEx 2.2, blocks nonconformant commits with incremental write-time guards, checks branch merges through gate suites, and drafts starter shapes from observed data.
 
 To inspect SHACL shapes and violations in the browser, start a server and open `/ui/datasets?demo=bio-demo`, which includes a `NamedClassLabelShape` graph flagging unlabeled classes.
 
 ## Validation layers
 
-Each validation layer checks data at a different stage between ad-hoc inspection and branch publication.
+Validation runs on demand, on every candidate commit, or at branch merge.
 
 | Layer | Entry point | Outcome |
 |---|---|---|
@@ -18,7 +18,7 @@ Each validation layer checks data at a different stage between ad-hoc inspection
 | Write-time commit guard | Dataset validation settings or server flag. | Rejects (HTTP 422) or warns on candidate commits. |
 | Protected-branch gate | Branch gate suite configuration. | Blocks merges or publishes a signed gate receipt. |
 
-## Ad-hoc SHACL and ShEx validation
+## Ad-hoc validation
 
 Sparkles validates asserted graphs and materialized inferences against SHACL Core, SHACL-SPARQL, SHACL 1.2 (`shnex:` node expressions, target-where filters, and list constraints), SHACL Compact Syntax (`.shaclc`), and ShEx 2.2 (ShExC, ShExJ, and ShExR).
 
@@ -51,7 +51,7 @@ SHACL Advanced Features (`shacl-af`) and `spin:rule` queries also run as a mater
 
 ![Workbench SHACL shapes editor displaying PersonShape and an EmployerShape sequence path with commit preview controls](../images/shape-editor.png)
 
-## Write-time guards and branch gates
+## Write guards and branch gates
 
 Write-time guards check candidate commits before publication and can run SHACL and ShEx together with independent modes and baselines.
 
@@ -78,7 +78,7 @@ Every validated commit records which violations were introduced and resolved. Th
 
 ![Explore showing SHACL violation badges, severity legend, and guarded fix preview](../images/validation-overlay.png)
 
-### Guards compiled from OWL axioms
+### OWL-compiled guards
 
 OWL classification evaluates domains, ranges, cardinalities, and disjointness under the open-world assumption. To enforce those axioms as closed-world commit checks, compile them into SHACL shapes via `POST /$/ontology/{ds}/guards` or the local CLI:
 
@@ -88,7 +88,7 @@ sparkles ontology guards --loc ./db > guards.ttl
 
 The compiler reports any axioms that have no closed-world SHACL counterpart. Recompile the shapes whenever the ontology changes.
 
-### Protected-branch gate suites
+### Branch gate suites
 
 Protected branches can require a gate suite before any merge or vocabulary change request commits.
 
@@ -99,7 +99,7 @@ GET /$/gate/{ds}/{name}/runs
 
 A gate suite combines pinned or inline SHACL shapes, ShEx schemas, SPARQL checks, query lint checks (`chk:LintCheck`), and two OWL checks: `chk:UnsatisfiableClassesCheck` catches newly unsatisfiable classes, and `chk:ConservativityCheck` reports any subsumption, unsatisfiable class, or individual type over the target vocabulary that a merge adds or removes. Merge previews evaluate the suite before publication and record a receipt marked stale if inputs move.
 
-## Schema discovery and drafted shapes
+## Schema discovery
 
 Sparkles tracks exact per-graph class and predicate statistics incrementally and drafts starter SHACL or ShEx shapes from observed data.
 

@@ -6,9 +6,9 @@ description: Numbered commits, point-in-time queries, named snapshots, zero-copy
 
 Every committed write in Sparkles advances a gap-free commit number on a durable dataset UUID. Past states stay queryable without locking live readers, changes can be diffed or streamed, and larger edits can run on isolated zero-copy branches before merging to `main`.
 
-To explore commits, diff graphs, and merge conflicts interactively in the browser, start `sparkles serve` and open `/ui/datasets?demo=ops-demo` to load the operations demo dataset.
+To inspect commits, diff graphs, and merge conflicts in the browser, start `sparkles serve` and open `/ui/datasets?demo=ops-demo` to load the operations demo dataset.
 
-## Working with commits and snapshots
+## Commits and snapshots
 
 Each dataset maintains a monotonic commit sequence (`1, 2, 3, ...`) with timestamps, net quad counts, optional commit messages, and chained SHA-256 digests. Graph Store reads return commit ETags so clients can send `If-Match` for optimistic concurrency control (HTTP 412 on mismatch), and updates accept a dry-run preview that checks write guards and quotas without advancing head.
 
@@ -20,7 +20,7 @@ GET  /$/commits/{dataset}
 PUT  /$/history/{dataset}
 ```
 
-Named snapshots pin a commit so background compaction keeps the data needed to reconstruct it. This sequence writes an initial book, pins commit 1 as `v1`, writes a second book, and queries both `snapshot:v1` and head on a running server:
+Named snapshots pin a commit so background compaction keeps the data needed to reconstruct it. Write an initial book, pin commit 1 as `v1`, write a second book, and query `snapshot:v1` on a running server:
 
 ```sh
 curl -X POST http://localhost:3030/catalog/update \
@@ -50,7 +50,7 @@ Queries, explains, Graph Store reads, SHACL validation, stats, and schema discov
 - **Named snapshot:** `snapshot:v1` reads the commit pinned under `v1`.
 - **Head:** `head` reads the current state when omitted.
 
-### Retention and garbage collection
+### History retention
 
 History requires no extra work on the write path: Sparkles reconstructs past states from retained base generations and WAL replay. Configure a rolling retention window and disk cap per dataset, or materialize a frequently queried snapshot as its own base generation:
 
@@ -62,7 +62,7 @@ curl -X PUT http://localhost:3030/$/history/catalog \
 
 Writable servers run history upkeep every minute to drop expired pins, create scheduled snapshots, reclaim unreferenced generations, and prune the commit catalog. Read-only servers skip upkeep. If a requested commit has aged out of every retained generation, reads fail with `HistoryGone`.
 
-## Isolating work on branches
+## Branches and merges
 
 A branch is a named, writable line of commits forked from any readable commit of another branch. Every dataset starts with `main`. Forking copies no index files: its first generation links directly to the parent base generation and replays only the parent log up to the fork point, building its own index only when compacted. Each branch maintains independent commits, snapshots, write guards, and branch-scoped blank-node IDs.
 
@@ -90,7 +90,7 @@ POST  /$/revert/{dataset}
 POST  /$/cherry-pick/{dataset}
 ```
 
-This workflow forks `staging`, edits a title without touching `main`, previews the merge, and publishes it:
+Fork `staging`, edit a title without modifying `main`, preview the merge, and publish it:
 
 ```sh
 curl -X POST http://localhost:3030/$/branches/catalog \
@@ -108,7 +108,7 @@ curl -X POST http://localhost:3030/$/merge/catalog \
 
 ![Dataset branches and commit history graph](../images/branches.png)
 
-### Conflict resolution and merge modes
+### Merge modes and conflicts
 
 When the target branch has not moved since the fork point, merging performs a fast-forward and records one merge commit on the target. When both sides have commits, Sparkles runs a three-way merge against the common base.
 
@@ -122,7 +122,7 @@ The browser merge screen at `/ui/datasets/{name}/merge` groups conflicts by grap
 
 Protect `main` by sending `{"protected":true}` to the branch settings route so writes enter only through reviewed merges. Protected branches enforce optional gate suites (SHACL, ShEx, reasoning diagnostics, and pinned stored queries) and governed change requests before committing. Single-commit rollbacks and selective ports run through the same three-way merge engine via the revert and cherry-pick routes.
 
-## Inspecting changes and syncing state
+## Diffs, patches, and sync
 
 ```http
 GET  /{dataset}/diff?from=snapshot:v1&to=head
@@ -161,7 +161,7 @@ For Git-backed review pipelines, `sparkles git export` serializes snapshots into
 - **Embedded concurrency:** direct Rust branch mutations check conflicts only on the calling thread; coordinate multi-client branch writes through the HTTP server.
 - **Cloned views:** local clones pause incremental views with reason `cloned` until resumed.
 
-## Reference and next steps
+## Reference
 
 - **HTTP endpoints and payloads:** [HTTP and protocol API](../reference/http-api.md) documents commit, snapshot, branch, merge, change-feed, patch, and Git sync routes.
 - **CLI flags and exit codes:** [CLI reference](../reference/cli.md) documents offline and `--server` subcommands and exit codes.

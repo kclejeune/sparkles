@@ -67,13 +67,13 @@ sparkles ask --loc ./catalog catalog "Which services depend on the primary billi
 
 On the 74-question Text2SPARQL'25 `db25` benchmark over DBpedia (1.01B quads, exploration enabled, measured on a shared laptop), strict accuracy ranges from 50% on Haiku 5.5 ($0.0020 per question) to 62% on Opus 5.5 ($0.0613 per question; see [Natural-language results](../benchmarks/natural-language/RESULTS.md)).
 
-### Grounding, repair, and the browser thread
+### Grounding, repair, and UI history
 
 Grounding follows visible redirects and alias links, supplies readable named-graph inventories, and declares familiar prefixes automatically. On an empty result or syntax error, Ask runs bounded exploration and repair turns before escalating to a stronger configured model role.
 
 In `/ui/ask`, active pages attach their current resource or query as context chips, stream step progress with a Stop button, and keep grant-checked history threads. Ask history re-checks Query and Info grants against the pinned snapshot before revealing saved answers.
 
-## Model providers and policies
+## Model providers
 
 Ask, document extraction, and GraphRAG community summaries read ordered provider roles configured through `/$/server/settings/models` or `--model-config`. `GET /$/models` is read-only and lists the effective providers and roles.
 

@@ -6,11 +6,11 @@ description: Cited PROV-O agent memory without an LLM, review inboxes, Markdown/
 
 Unstructured transcripts and documents lose provenance the moment facts are copied into prompts or flat vector chunks. Sparkles stores cited agent facts in per-source graphs with RDF 1.2 PROV-O reifiers, ingests documents into span-verified claims, and summarizes Leiden graph communities for global and local Ask.
 
-To explore cited facts, supersession timelines, and span-verified passages in the browser without a model or API key, start a server and open `/ui/datasets?demo=ops-demo` or `/ui/datasets?demo=docqa-demo`.
+To inspect cited facts, supersession timelines, and span-verified passages in the browser without a model or API key, start a server and open `/ui/datasets?demo=ops-demo` or `/ui/datasets?demo=docqa-demo`.
 
 ## Cited agent memory
 
-### Facts, recall, and language bindings
+### Facts, recall, and libraries
 
 Agent memory needs no LLM or API key. Each asserted fact records its source, quote, timestamp, and review status in a per-source graph so callers can audit, supersede, or retract claims independently.
 
@@ -46,7 +46,7 @@ The same operations run natively over MCP (`memory` profile) and embedded librar
 | Valid-time timeline | `POST /memory/timeline` | `entity_timeline` | `entityTimeline` |
 | Shape template | `POST /memory/template` | `shape_template` | `shapeTemplate` |
 
-### Review inboxes, sync, and maintenance
+### Review inboxes and sync
 
 Dataset memory configuration isolates unreviewed assertions from `reviewedOnly` Ask queries and surfaces pending items in `/ui/memory` and `/$/memory/{ds}/inbox` for promotion, rejection, relinking, or edits. Consolidation promotes corroborated facts and flags conflicts, retention prunes reviewed graphs, and recall decays older facts by recency.
 
@@ -74,7 +74,7 @@ curl -X POST http://localhost:3030/$/ingest/docs \
 
 Document conversion runs in an address-space-limited Linux child process, followed by server-side PII and secret redaction (`redact` by default, or `refuse` / `off`) before storage or any model call. The `extract` model role verifies quoted spans, links entities, and writes proposals onto a review branch; spreadsheets generate draft CSVW mappings.
 
-## Community reports and GraphRAG
+## GraphRAG community reports
 
 GraphRAG clusters a dataset projection with the Leiden algorithm and uses the `community` model role to generate hierarchical summaries tied back to facts, passages, and commits.
 
@@ -110,7 +110,7 @@ POST /{ds}/claims/withdraw
 POST /{ds}/temporal/select
 ```
 
-Evidence mode locks six managed graph roles (sources, proposals, decisions, supports, identities, and projections) so direct writes return HTTP 409 and changes flow exclusively through authenticated proposals, policy reviews, and withdrawals. Valid-time mode records half-open validity intervals alongside server-stamped availability timestamps, serving bounded temporal projections through `/temporal/select`, browser History controls, and embedded `project_validity` handles.
+Evidence mode locks six managed graph roles (sources, proposals, decisions, supports, identities, and projections) so direct writes return HTTP 409 and changes go only through authenticated proposals, policy reviews, and withdrawals. Valid-time mode records half-open validity intervals alongside server-stamped availability timestamps, serving bounded temporal projections through `/temporal/select`, browser History controls, and embedded `project_validity` handles.
 
 ## Tradeoffs and limits
 

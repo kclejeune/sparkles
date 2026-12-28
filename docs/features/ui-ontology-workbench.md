@@ -25,7 +25,7 @@ Press `E` on a term page to open inline edit mode on desktop or mobile. When `ma
 
 ## OWL 2 ontology editor and review
 
-The **Ontology** workbench pairs virtualized class, property, and individual trees with Manchester-syntax frames, OWL 2 EL classification, and collaborative governance. Virtualized trees stay navigable across large biomedical ontologies and paginate with **Show more** past 1,000 sibling children.
+The **Ontology** workbench pairs virtualized class, property, and individual trees with Manchester-syntax frames, OWL 2 EL classification, and review workflows. Virtualized trees stay navigable across large biomedical ontologies and paginate with **Show more** past 1,000 sibling children.
 
 Choose **Classes** then **Diff** after classifying to compare asserted parents, inferred parents, and newly added inferred edges side by side alongside indexing, saturation, and taxonomy timings.
 
@@ -67,7 +67,7 @@ Open a resource form from Explore **Edit** or `/ui/datasets/{name}/edit` to ente
 
 ![Nested SKOS label form previewing validated triple changes before saving](../images/forms-nested.png)
 
-## Reference and next steps
+## Reference
 
 - **Reasoning and validation guides:** [OWL 2 classification](owl-classification.md) and [SHACL, ShEx, and write guards](validation-and-guards.md) cover CLI and server workflows behind these screens.
 - **API and limits:** [HTTP and protocol API](../reference/http-api.md) documents ontology, SKOS, form, and mapping endpoints; [Limits and tradeoffs](../reference/limits.md) lists tree, form, and shape-editor caps.

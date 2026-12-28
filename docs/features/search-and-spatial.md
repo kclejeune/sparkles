@@ -6,9 +6,9 @@ description: BM25 full-text search, filtered HNSW vector search, hybrid reciproc
 
 Keyword search, vector similarity, ontology autocomplete, and spatial joins run directly inside SPARQL and HTTP over the same authorized snapshot and commit history as structured graph queries. On Forge, BM25 `text:query` beats Fuseki across all seven queries at 10.5M triples, and filtered HNSW cosine search over 100k 384-d vectors hits 0.9994 recall@10 at `ef=32` in 0.72 ms versus 5.39 ms exact ([full-text results](../benchmarks/full-text/RESULTS.md), [vector results](../benchmarks/vector/RESULTS.md)).
 
-To test full-text quotes or GeoSPARQL maps in the browser immediately, start `sparkles serve` and open `/ui/datasets?demo=docqa-demo` or `/ui/datasets?demo=geo-demo`.
+To try full-text quotes or GeoSPARQL maps in the browser, start `sparkles serve` and open `/ui/datasets?demo=docqa-demo` or `/ui/datasets?demo=geo-demo`.
 
-## Hybrid text and vector search
+## Text and vector search
 
 Configure text, vector, entity, and spatial indexes on a running server through the admin routes and query them inside SPARQL or dedicated search endpoints:
 
@@ -45,11 +45,11 @@ SELECT ?doc ?score ?textRank ?vecRank WHERE {
 }
 ```
 
-### Full-text and BM25F ranking
+### Full-text search
 
 The Tantivy-backed text engine implements a BM25 subset of Apache Jena `text:query`, staging writes immediately and committing on the next search or a 1-second timer. Language support covers Snowball stemmers, Lucene analyzers, ICU Thai segmentation, and Kuromoji, Nori, and SmartChinese with custom dictionaries. Optional multi-field `text:entity` ranks subjects with BM25F, and full-text queries work at retained commits and snapshots pinned with `text: true`.
 
-### Filtered HNSW vectors and embeddings
+### Vector search and embeddings
 
 Store dense vectors as `spk:vector` or `spk:vectorB64` literals with cosine, dot-product, or Euclidean distance. Ordering by similarity with `LIMIT` executes exact scoring, while `spk:vectorSearch` queries memory-mapped filtered HNSW indexes (defaulting to 8-bit scalar quantization with exact rescoring). Background embedding workers embed changed text literals automatically via OpenAI-compatible endpoints or local Candle models (BERT, XLM-RoBERTa, NomicBERT, Qwen3).
 
@@ -57,15 +57,15 @@ In `/ui/similar/map`, Sparkles projects vector indexes to 2D via PCA or force la
 
 ![Embedding map projecting 6,000 freight shipment vectors to 2D with lasso selection](../images/embedding-map.png)
 
-## Typo-tolerant ontology entity search
+## Ontology entity typeahead
 
 Ontology entity search powers interactive typeahead over OWL, RDFS, and SKOS classes, properties, and individuals via the ontology search route and the Python, Node.js, and JVM bindings. The index folds case, diacritics, and punctuation across labels, synonyms, short forms, and definitions, tolerating 1 to 2 Levenshtein edits via prefix-pruning automata with incremental updates and caller grant checks. Persistent branches warm in the background, and passing `inferences=true` includes readable materialized facts.
 
-## GeoSPARQL 1.1 and spatial maps
+## GeoSPARQL and spatial maps
 
 GeoSPARQL 1.1 and Jena spatial functions run over a checksummed Hilbert R-tree with a live memory overlay (indexing `wgs84_pos:lat` and `long` by default alongside WKT, GeoJSON, GML 3.2, and KML 2.2 literals). Supported coordinate reference systems cover CRS84, CRS84h, EPSG:4326 and 4979, Web Mercator, 120 UTM zones, custom proj4 definitions, and operator-supplied NTv2 or NADCON shift grids.
 
-Sparkles accelerates all 24 DE-9IM topological relations, geodesic WGS 84 distance calculations, spatial joins, bounding-box HTTP reads via the geo features route, and nearest-neighbour sorting:
+Sparkles indexes all 24 DE-9IM topological relations, geodesic WGS 84 distance calculations, spatial joins, bounding-box HTTP reads via the geo features route, and nearest-neighbour sorting:
 
 ```sparql
 PREFIX geo: <http://www.opengis.net/ont/geosparql#>
@@ -86,7 +86,7 @@ Query results containing geometries open an offline MapLibre **Map** tab, and Ex
 - **Full-text boundaries:** facets, synonyms, and spelling suggestions are separate extensions; restricted BM25F builds a private per-caller index, and Thai ICU segmentation can differ from Java's dictionary.
 - **GeoSPARQL scope:** Sparkles omits GML solids, 3D geometries, exact curved geometries, intersection-splitting line unions, and Jena-compatible geometry mode; R-tree files are skipped by backups and rebuilt automatically on open if missing.
 
-## Reference and next steps
+## Reference
 
 - **HTTP API and CLI:** [HTTP and protocol API](../reference/http-api.md) and [CLI reference](../reference/cli.md) document analyzer lists, quantization options, embedding workers, and CRS shift-grid configuration.
 - **Browser workspaces:** [Query, explore, and analytics](ui-query-and-explore.md) covers spatial maps, arcs, and embedding projections in `/ui/`.

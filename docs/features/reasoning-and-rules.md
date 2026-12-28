@@ -8,22 +8,20 @@ Sparkles derives implicit facts from ontologies and rule sets without mutating a
 
 To try reasoning interactively in the browser, start a server and open `/ui/datasets?demo=bio-demo`, then open the Query editor reasoning selector or inspect inferred edges in Explore.
 
-## Mode selection
+## Reasoning modes
 
-Each reasoning mode balances write overhead, memory use, and per-query latency differently.
+Materialization pays rule evaluation cost once at refresh time so later queries read inferred triples at native index speed; query-time modes store no closure and evaluate rules against live asserted snapshots.
 
-| Mode | Execution point | Best workload |
+| Mode | Execution point | Target workload |
 |---|---|---|
 | Materialized (RDFS, OWL 2 RL, Jena, Datalog) | At refresh or post-commit. | Read-heavy workloads over stable closures. |
 | RDFS on read | Query time over a schema graph. | Fuseki-compatible RDFS overlays without write cost. |
 | Query-time demand | Execution time for matched patterns. | Frequent writes, ad-hoc queries, or restricted views. |
 | OWL 2 QL rewriting | Query time via union rewrites. | Existential queries over asserted data without materialization. |
 
-Materialization pays rule evaluation cost once at refresh time so later queries read inferred triples at native index speed. Query-time modes store no closure and evaluate rules against live asserted snapshots.
-
 On the LUBM(100) workload on quiet `forge` (Intel Core i5-13500, 20 threads), Sparkles materializes 10,907,379 OWL 2 RL triples in 21.08 s versus 305.34 s total wall time for Nemo 0.10.1 (14.5× faster; see [OWL 2 RL and QL benchmarks](../benchmarks/owl-rl-ql.md)).
 
-## Materialization and derived storage
+## Materialization
 
 Materialization evaluates RDFS, OWL 2 RL, SHACL-AF, Jena, or Datalog programs and exposes derived triples in the `urn:x-sparkles:inferred` graph. When the profile is omitted, Sparkles inspects the ontology and selects simple RDFS, RDFS, or OWL 2 RL automatically up to any configured promotion ceiling.
 
@@ -53,7 +51,7 @@ curl -X PUT http://localhost:3030/$/reason/catalog/auto \
   -d '{"enabled":true}'
 ```
 
-### Graph storage and layered storage
+### Graph vs. layered storage
 
 By default, materialized triples live in a named graph (`urn:x-sparkles:inferred`) alongside asserted data. Layered storage (`storage: "layer"` over HTTP or `--storage layer` on local runs) keeps the same logical graph backed by a canonical-equality index that avoids expanding large `owl:sameAs` cliques on disk. Clear existing inferences before switching storage modes; direct updates to the inferred graph are refused.
 
