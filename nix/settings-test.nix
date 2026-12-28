@@ -99,6 +99,57 @@ let
     ];
   };
   plain = evaluate { };
+  packaged = evaluate {
+    services.sparkles = {
+      config.version = 1;
+      configFiles = [ "/etc/sparkles/datasets.yaml" ];
+      secretsKey = "ring-file:/run/keys/ring.json";
+      lockConfig = true;
+      backup.settings.version = 1;
+      replication.settings.version = 1;
+      auth.configFile = "/run/keys/auth.toml";
+      boltBind = "0.0.0.0:7687";
+      openFirewall = true;
+      gitSyncDatasetRoot.demo = "/srv/git";
+      spillDir = "/srv/spill";
+      sourceFileRoot = [ "/srv/sources" ];
+      textDicts = "/srv/dicts";
+      pdfOcrModels = "/srv/ocr";
+      pdfiumLib = "/srv/pdfium";
+      onnxruntimeLib = "/srv/onnx";
+      geoGrids = "/srv/grids";
+      geoCrs = "/srv/crs";
+      segmentTierConfig = "/etc/sparkles/tier.json";
+    };
+  };
+  unit = (service packaged).serviceConfig;
+  external = evaluate {
+    services.sparkles = {
+      configFile = "/etc/sparkles/config.jsonc";
+      secretsKey = "file:/run/keys/key";
+      backup.configFile = "/nix/store/x-backup.toml";
+      replication.configFile = "/nix/store/x-replication.toml";
+      boltBind = "[::1]:7687";
+      openFirewall = true;
+    };
+  };
+  rejected = map (opts: evaluate { services.sparkles = opts; }) [
+    { secretsKey = "ring-file:/nix/store/key"; }
+    { secretsKey = "plaintext"; }
+    { boltBind = "0.0.0.0:7687"; }
+    {
+      gitSyncRoot = "/srv/git";
+      gitSyncDatasetRoot.demo = "/srv/demo";
+    }
+    {
+      backup.settings.version = 1;
+      backup.configFile = "/etc/backup.toml";
+    }
+    {
+      config.version = 1;
+      configFile = "/etc/config.json";
+    }
+  ];
   invalidNames = map (name: evaluate { services.sparkles.settings.datasets.${name} = { }; }) [
     "ui"
     "."
@@ -174,6 +225,37 @@ in
 assert failures configured == [ ];
 assert failures merged == [ ];
 assert failures plain == [ ];
+assert failures packaged == [ ];
+assert failures external == [ ];
+assert builtins.all (config: failures config != [ ]) rejected;
+assert !(packaged.environment.etc ? "sparkles/settings.json");
+assert !pkgs.lib.hasInfix "--settings" unit.ExecStart;
+assert builtins.length (service packaged).reloadTriggers == 2;
+assert builtins.elem 7687 packaged.networking.firewall.allowedTCPPorts;
+assert !builtins.elem 7687 external.networking.firewall.allowedTCPPorts;
+assert builtins.all (path: builtins.elem path unit.ReadWritePaths) [
+  "/srv/git"
+  "/srv/spill"
+];
+assert builtins.all (path: builtins.elem path unit.ReadOnlyPaths) [
+  "/srv/sources"
+  "/srv/dicts"
+  "/srv/ocr"
+  "/srv/pdfium"
+  "/srv/onnx"
+  "/srv/grids"
+  "/srv/crs"
+  "/etc/sparkles/tier.json"
+];
+assert builtins.all (arg: pkgs.lib.hasInfix arg unit.ExecStart) [
+  "--config /nix/store/"
+  "--config /etc/sparkles/datasets.yaml"
+  "--lock-config"
+  "--secrets-key ring-file:/run/keys/ring.json"
+  "--bolt-bind 0.0.0.0:7687"
+  "--backup-config /etc/sparkles/backup.toml"
+  "--replication-config /etc/sparkles/replication.toml"
+];
 assert builtins.all (config: failures config != [ ]) invalidNames;
 assert failures storeKey != [ ];
 assert (service configured).restartTriggers == [ ];

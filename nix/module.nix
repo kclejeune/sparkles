@@ -18,6 +18,80 @@ let
     ;
 
   json = pkgs.formats.json { };
+  toml = pkgs.formats.toml { };
+  unified = import ./serve-config.nix { inherit lib pkgs cfg; };
+  generateSettings = cfg.settingsFile == null && (unified.files == [ ] || cfg.settings != { });
+  policyFile =
+    name: if cfg.${name}.settings != null then "/etc/sparkles/${name}.toml" else cfg.${name}.configFile;
+  policySettings = mkOption {
+    type = types.nullOr toml.type;
+    default = null;
+    description = "TOML settings rendered in the Nix store. Supply only credential references and keep all secret files outside the store.";
+  };
+  policyAssertions =
+    map
+      (name: {
+        assertion = cfg.${name}.settings == null || cfg.${name}.configFile == null;
+        message = "services.sparkles.${name} accepts settings or configFile exclusively.";
+      })
+      [
+        "backup"
+        "replication"
+      ];
+  pathOption =
+    description:
+    mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      inherit description;
+    };
+  readInputs = {
+    text-dicts = cfg.textDicts;
+    pdf-ocr-models = cfg.pdfOcrModels;
+    pdfium-lib = cfg.pdfiumLib;
+    onnxruntime-lib = cfg.onnxruntimeLib;
+    geo-grids = cfg.geoGrids;
+    geo-crs = cfg.geoCrs;
+    segment-tier-config = cfg.segmentTierConfig;
+  };
+  present = lib.filterAttrs (_: v: v != null);
+  serveInputs = readInputs // {
+    git-sync-root = cfg.gitSyncRoot;
+    spill-dir = cfg.spillDir;
+    bolt-bind = cfg.boltBind;
+  };
+  pathArgs = lib.concatLists (
+    lib.mapAttrsToList (flag: path: [
+      "--${flag}"
+      path
+    ]) (present serveInputs)
+  );
+  readPaths = lib.attrValues (present readInputs) ++ cfg.sourceFileRoot;
+  gitPaths =
+    lib.optional (cfg.gitSyncRoot != null) cfg.gitSyncRoot ++ lib.attrValues cfg.gitSyncDatasetRoot;
+  extraWritable = gitPaths ++ lib.optional (cfg.spillDir != null) cfg.spillDir;
+  visible =
+    path:
+    !lib.any (dir: path == dir || lib.hasPrefix "${dir}/" path) [
+      "/tmp"
+      "/var/tmp"
+      "/home"
+      "/root"
+      "/run/user"
+    ];
+  bolt =
+    if cfg.boltBind == null then
+      null
+    else
+      builtins.match "([^:]+|[[][0-9A-Fa-f:]+[]]):([1-9][0-9]{0,4})" cfg.boltBind;
+  boltPort = if bolt == null then null else lib.toInt (builtins.elemAt bolt 1);
+  boltLocal =
+    bolt != null
+    && lib.elem (builtins.head bolt) [
+      "127.0.0.1"
+      "[::1]"
+      "localhost"
+    ];
 
   rateLimits = cfg.rateLimits;
   rateLimitsFile = "/etc/sparkles/rate-limits.json";
@@ -175,6 +249,22 @@ let
     "--shutdown-grace"
     (toString cfg.shutdownGrace)
   ]
+  ++ unified.args
+  ++ pathArgs
+  ++ lib.concatLists (
+    lib.mapAttrsToList (name: path: [
+      "--git-sync-dataset-root"
+      "${name}=${path}"
+    ]) cfg.gitSyncDatasetRoot
+  )
+  ++ lib.concatMap (root: [
+    "--source-file-root"
+    root
+  ]) cfg.sourceFileRoot
+  ++ lib.optionals (cfg.pdfOcrModels != null) [
+    "--convert-memory"
+    "4096"
+  ]
   ++ lib.optional (cfg.watchConfig != null) (
     if cfg.watchConfig then "--watch-config" else "--watch-config=false"
   )
@@ -182,7 +272,7 @@ let
     "--auth-config"
     cfg.auth.configFile
   ]
-  ++ [
+  ++ lib.optionals (generateSettings || cfg.settingsFile != null) [
     "--settings"
     (if cfg.settingsFile == null then settingsFile else cfg.settingsFile)
   ]
@@ -204,9 +294,9 @@ let
     "--models-download"
     cfg.models.download
   ]
-  ++ lib.optionals (cfg.backup.configFile != null) [
+  ++ lib.optionals (policyFile "backup" != null) [
     "--backup-config"
-    cfg.backup.configFile
+    (policyFile "backup")
   ]
   ++ lib.optionals (cfg.backup.maxTasks != null) [
     "--backup-max-tasks"
@@ -294,9 +384,9 @@ let
     "--tls-client-ca"
     cfg.tls.clientCaFile
   ]
-  ++ lib.optionals (cfg.replication.configFile != null) [
+  ++ lib.optionals (policyFile "replication" != null) [
     "--replication-config"
-    cfg.replication.configFile
+    (policyFile "replication")
   ]
   ++ lib.optionals (cfg.replication.peerRosterFile != null) [
     "--peer-roster-file"
@@ -345,6 +435,7 @@ let
     )) "${cfg.dataDir}/declarative"
     ++ lib.mapAttrsToList datasetPath persistent
     ++ fsRoots
+    ++ lib.optional (cfg.spillDir != null) cfg.spillDir
     ++ lib.optional (modelsDirOutside && cfg.models.download == "on") modelsDir
   );
 
@@ -375,7 +466,32 @@ let
       "${if tls then "https" else "http"}://${host}:${toString cfg.port}";
 in
 {
-  options.services.sparkles = {
+  options.services.sparkles = unified.options // {
+    boltBind = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "127.0.0.1:7687";
+      description = "Optional Bolt HOST:PORT. Non-loopback bindings follow the HTTP authentication and firewall policy.";
+    };
+    gitSyncRoot = pathOption "Shared Git repository directory. The service may write repositories to fetch updates.";
+    gitSyncDatasetRoot = mkOption {
+      type = types.attrsOf types.path;
+      default = { };
+      description = "Git repository roots by dataset instead of gitSyncRoot. Fetches need write access.";
+    };
+    spillDir = pathOption "Service-owned local directory for spill files.";
+    textDicts = pathOption "Installed full-text dictionaries.";
+    sourceFileRoot = mkOption {
+      type = types.coercedTo types.path lib.singleton (types.listOf types.path);
+      default = [ ];
+      description = "Canonical directories available to file distribution imports.";
+    };
+    pdfOcrModels = pathOption "PP-OCR models. The module gives each conversion child 4096 MiB of address space.";
+    pdfiumLib = pathOption "PDFium library for OCR.";
+    onnxruntimeLib = pathOption "ONNX Runtime library for OCR.";
+    geoGrids = pathOption "Grid files for geospatial transformations.";
+    geoCrs = pathOption "JSON file defining additional projected coordinate reference systems.";
+    segmentTierConfig = pathOption "Segment tier configuration file.";
     enable = mkEnableOption "the Sparkles RDF / SPARQL server";
 
     package = mkPackageOption pkgs "sparkles" { };
@@ -791,18 +907,17 @@ in
     };
 
     backup = {
+      settings = policySettings;
       configFile = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr types.path;
         default = null;
         example = "/etc/sparkles/backup.toml";
         description = ''
           Backup repositories, lifecycle policies, credential sources and the limits of
           repositories registered through the API: the TOML file passed as
           `--backup-config` (see `docs/API.md`, Backup repositories). It names credential
-          files and environment variables rather than holding secrets, but like
-          {option}`auth.configFile` it must not be in the Nix store: keep it readable by
-          the service user only (agenix, sops-nix, or an `environment.etc` entry with a
-          `mode`). `systemctl reload sparkles` re-reads it. `fs` repositories may not
+          files and environment variables. A reference-only file may live in the
+          Nix store. `systemctl reload sparkles` re-reads it. `fs` repositories may not
           lie in its directory or in {option}`dataDir`; list their directories in
           {option}`backup.fsRoots`. Without it repositories can still be registered
           through the API (`fs` ones only, in a directory the service may write to: one of
@@ -915,13 +1030,14 @@ in
     };
 
     replication = {
+      settings = policySettings;
       configFile = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr types.path;
         default = null;
         example = "/etc/sparkles/replication.toml";
         description = ''
           TOML replication configuration file (`--replication-config`), reloaded on
-          SIGHUP. Must be an absolute path outside the Nix store.
+          SIGHUP. A reference-only file may live in the Nix store.
         '';
       };
 
@@ -968,17 +1084,21 @@ in
         '';
       };
 
-      minCommitWaitSeconds = optionalInt types.ints.unsigned 10 "10 s"
-        "Default maximum seconds a read waits for `minCommit` / `Sparkles-Min-Commit` (`--min-commit-wait`, capped at 60 s).";
+      minCommitWaitSeconds =
+        optionalInt types.ints.unsigned 10 "10 s"
+          "Default maximum seconds a read waits for `minCommit` / `Sparkles-Min-Commit` (`--min-commit-wait`, capped at 60 s).";
 
-      holdTtlSeconds = optionalInt types.ints.unsigned 3600 "3600 s"
-        "Seconds a primary retains history generations for a known follower (`--replication-hold-ttl`).";
+      holdTtlSeconds =
+        optionalInt types.ints.unsigned 3600 "3600 s"
+          "Seconds a primary retains history generations for a known follower (`--replication-hold-ttl`).";
 
-      captureTtlSeconds = optionalInt types.ints.unsigned 3600 "3600 s"
-        "Idle TTL in seconds for an open primary capture lease (`--replication-capture-ttl`).";
+      captureTtlSeconds =
+        optionalInt types.ints.unsigned 3600 "3600 s"
+          "Idle TTL in seconds for an open primary capture lease (`--replication-capture-ttl`).";
 
-      maxCaptures = optionalInt types.ints.positive 4 "4"
-        "Maximum concurrent open replication captures per dataset (`--replication-max-captures`).";
+      maxCaptures =
+        optionalInt types.ints.positive 4 "4"
+          "Maximum concurrent open replication captures per dataset (`--replication-max-captures`).";
     };
 
     secretsKeyFile = mkOption {
@@ -1128,162 +1248,187 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions = [
-      {
-        assertion =
-          cfg.settingsFile == null
-          || (cfg.settings == { } && lib.hasPrefix "/" cfg.settingsFile && cfg.settingsFile != settingsFile);
-        message = "An external settingsFile needs a distinct absolute path and empty generated settings.";
-      }
-      {
-        assertion =
-          let
-            paths = lib.mapAttrsToList datasetPath persistent;
-          in
-          builtins.length paths == builtins.length (lib.unique paths);
-        message = "Persistent Sparkles datasets must have distinct database paths.";
-      }
-      {
-        assertion = lib.all validDatasetName (lib.attrNames cfg.datasets);
-        message = "services.sparkles.datasets: names must match [A-Za-z0-9_.-]+ and must not be `ui`, `.` or `..`.";
-      }
-      {
-        assertion = lib.all validDatasetName settingsDatasets;
-        message = "services.sparkles.settings.datasets: names must match [A-Za-z0-9_.-]+ and must not be `ui`, `.` or `..`.";
-      }
-      {
-        assertion = cfg.models.settings == null || cfg.models.configFile == null;
-        message = "services.sparkles.models: set either settings or configFile, not both.";
-      }
-      {
-        assertion = cfg.models.configFile == null || lib.hasPrefix "/" cfg.models.configFile;
-        message = "services.sparkles.models.configFile must be an absolute path.";
-      }
-      {
-        assertion = lib.all (name: name != "" && !lib.hasInfix "=" name) (lib.attrNames cfg.models.secrets);
-        message = "services.sparkles.models.secrets: names must be nonempty and must not contain `=`.";
-      }
-      {
-        assertion = lib.all (s: (s.file != null) != (s.environment != null)) (
-          lib.attrValues cfg.models.secrets
-        );
-        message = "services.sparkles.models.secrets: set exactly one of file or environment for each credential.";
-      }
-      {
-        assertion = lib.all (
-          s: s.file == null || (lib.hasPrefix "/" s.file && !lib.hasPrefix "/nix/store" s.file)
-        ) (lib.attrValues cfg.models.secrets);
-        message = "services.sparkles.models.secrets: credential files must be absolute paths outside the Nix store.";
-      }
-      {
-        assertion = lib.all (
-          s: s.environment == null || builtins.match "[A-Za-z_][A-Za-z0-9_]*" s.environment != null
-        ) (lib.attrValues cfg.models.secrets);
-        message = "services.sparkles.models.secrets: environment must name a valid environment variable.";
-      }
-      {
-        assertion =
-          cfg.auth.configFile != null
-          || cfg.allowOpenNetwork
-          || cfg.unixSocket != null
-          || lib.elem cfg.listenAddress [
-            "127.0.0.1"
-            "::1"
-            "localhost"
-          ];
-        message = "services.sparkles: listenAddress ${cfg.listenAddress} is not loopback; set auth.configFile, or allowOpenNetwork = true to serve it without authentication.";
-      }
-      {
-        assertion =
-          cfg.auth.configFile == null
-          || (lib.hasPrefix "/" cfg.auth.configFile && !lib.hasPrefix "/nix/store" cfg.auth.configFile);
-        message = "services.sparkles.auth.configFile must be an absolute path outside the Nix store (it holds secrets).";
-      }
-      {
-        assertion =
-          cfg.secretsKeyFile == null
-          || (lib.hasPrefix "/" cfg.secretsKeyFile && !lib.hasPrefix "/nix/store" cfg.secretsKeyFile);
-        message = "services.sparkles.secretsKeyFile must be an absolute path outside the Nix store (it is a secret).";
-      }
-      {
-        assertion = (cfg.tls.certFile == null) == (cfg.tls.keyFile == null);
-        message = "services.sparkles: set both tls.certFile and tls.keyFile, or neither.";
-      }
-      {
-        assertion = !tls || cfg.unixSocket == null;
-        message = "services.sparkles: tls applies to the TCP listener, not to unixSocket.";
-      }
-      {
-        assertion =
-          cfg.tls.keyFile == null
-          || (lib.hasPrefix "/" cfg.tls.keyFile && !lib.hasPrefix "/nix/store" cfg.tls.keyFile);
-        message = "services.sparkles.tls.keyFile must be an absolute path outside the Nix store (it is a secret).";
-      }
-      {
-        assertion = cfg.tls.clientCaFile == null || tls;
-        message = "services.sparkles.tls.clientCaFile requires tls.certFile and tls.keyFile.";
-      }
-      {
-        assertion =
-          cfg.replication.tokenFile == null
-          || (
-            lib.hasPrefix "/" cfg.replication.tokenFile
-            && !lib.hasPrefix "/nix/store" cfg.replication.tokenFile
+    assertions =
+      unified.assertions
+      ++ policyAssertions
+      ++ [
+        {
+          assertion = cfg.secretsKey == null || cfg.secretsKeyFile == null;
+          message = "Choose secretsKey or the systemd credential secretsKeyFile.";
+        }
+        {
+          assertion =
+            cfg.boltBind == null
+            || (
+              bolt != null
+              && boltPort <= 65535
+              && (boltLocal || cfg.auth.configFile != null || cfg.allowOpenNetwork)
+            );
+          message = "boltBind needs HOST:PORT and non-loopback Bolt needs auth.configFile or allowOpenNetwork.";
+        }
+        {
+          assertion =
+            (cfg.gitSyncRoot == null || cfg.gitSyncDatasetRoot == { })
+            && lib.all validDatasetName (lib.attrNames cfg.gitSyncDatasetRoot);
+          message = "Choose gitSyncRoot or gitSyncDatasetRoot with valid dataset names.";
+        }
+        {
+          assertion = cfg.pdfOcrModels != null || (cfg.pdfiumLib == null && cfg.onnxruntimeLib == null);
+          message = "OCR libraries require pdfOcrModels.";
+        }
+        {
+          assertion =
+            lib.all (path: visible (toString path)) (readPaths ++ extraWritable)
+            && lib.all (
+              path:
+              path != "/"
+              && !lib.hasInfix "//" path
+              && !lib.hasInfix "/./" "${path}/"
+              && !lib.hasPrefix builtins.storeDir path
+              && !lib.hasInfix "/../" "${path}/"
+              && !lib.hasPrefix "${lib.removeSuffix "/" path}/" dataDirSlash
+            ) extraWritable;
+          message = "Sparkles paths must be visible outside private tmp and home directories. Writable roots must be outside the store and cannot contain dataDir.";
+        }
+        {
+          assertion =
+            cfg.settingsFile == null
+            || (cfg.settings == { } && lib.hasPrefix "/" cfg.settingsFile && cfg.settingsFile != settingsFile);
+          message = "An external settingsFile needs a distinct absolute path and empty generated settings.";
+        }
+        {
+          assertion =
+            let
+              paths = lib.mapAttrsToList datasetPath persistent;
+            in
+            builtins.length paths == builtins.length (lib.unique paths);
+          message = "Persistent Sparkles datasets must have distinct database paths.";
+        }
+        {
+          assertion = lib.all validDatasetName (lib.attrNames cfg.datasets);
+          message = "services.sparkles.datasets: names must match [A-Za-z0-9_.-]+ and must not be `ui`, `.` or `..`.";
+        }
+        {
+          assertion = lib.all validDatasetName settingsDatasets;
+          message = "services.sparkles.settings.datasets: names must match [A-Za-z0-9_.-]+ and must not be `ui`, `.` or `..`.";
+        }
+        {
+          assertion = cfg.models.settings == null || cfg.models.configFile == null;
+          message = "services.sparkles.models: set either settings or configFile, not both.";
+        }
+        {
+          assertion = cfg.models.configFile == null || lib.hasPrefix "/" cfg.models.configFile;
+          message = "services.sparkles.models.configFile must be an absolute path.";
+        }
+        {
+          assertion = lib.all (name: name != "" && !lib.hasInfix "=" name) (lib.attrNames cfg.models.secrets);
+          message = "services.sparkles.models.secrets: names must be nonempty and must not contain `=`.";
+        }
+        {
+          assertion = lib.all (s: (s.file != null) != (s.environment != null)) (
+            lib.attrValues cfg.models.secrets
           );
-        message = "services.sparkles.replication.tokenFile must be an absolute path outside the Nix store (it is a secret).";
-      }
-      {
-        assertion =
-          cfg.replication.configFile == null
-          || (
-            lib.hasPrefix "/" cfg.replication.configFile
-            && !lib.hasPrefix "/nix/store" cfg.replication.configFile
-          );
-        message = "services.sparkles.replication.configFile must be an absolute path outside the Nix store.";
-      }
-      {
-        assertion =
-          loadDir == null
-          || (
-            lib.hasPrefix "/" loadDir
-            && loadDir != "/"
-            && !lib.hasPrefix "${loadDir}/" "${lib.removeSuffix "/" (toString cfg.dataDir)}/"
-          );
-        message = "services.sparkles.loadDir must be an absolute directory that does not contain dataDir.";
-      }
-      {
-        assertion =
-          loadDir == null
-          || !lib.any (t: loadDir == t || lib.hasPrefix "${t}/" loadDir) [
-            "/tmp"
-            "/var/tmp"
-          ];
-        message = "services.sparkles.loadDir must not be under /tmp or /var/tmp: the service has a private temporary directory.";
-      }
-      {
-        assertion =
-          cfg.backup.configFile == null
-          || (lib.hasPrefix "/" cfg.backup.configFile && !lib.hasPrefix "/nix/store" cfg.backup.configFile);
-        message = "services.sparkles.backup.configFile must be an absolute path outside the Nix store.";
-      }
-      {
-        assertion = lib.all (
-          r:
-          lib.hasPrefix "/" r
-          && r != ""
-          && !lib.hasPrefix "${r}/" dataDirSlash
-          && !lib.hasPrefix dataDirSlash "${r}/"
-          && !lib.any (t: r == t || lib.hasPrefix "${t}/" r) [
-            "/tmp"
-            "/var/tmp"
-            "/home"
-            "/root"
-            "/run/user"
-          ]
-        ) fsRoots;
-        message = "services.sparkles.backup.fsRoots must be absolute directories outside dataDir, and not under /tmp, /var/tmp or a home directory.";
-      }
-    ];
+          message = "services.sparkles.models.secrets: set exactly one of file or environment for each credential.";
+        }
+        {
+          assertion = lib.all (
+            s: s.file == null || (lib.hasPrefix "/" s.file && !lib.hasPrefix "/nix/store" s.file)
+          ) (lib.attrValues cfg.models.secrets);
+          message = "services.sparkles.models.secrets: credential files must be absolute paths outside the Nix store.";
+        }
+        {
+          assertion = lib.all (
+            s: s.environment == null || builtins.match "[A-Za-z_][A-Za-z0-9_]*" s.environment != null
+          ) (lib.attrValues cfg.models.secrets);
+          message = "services.sparkles.models.secrets: environment must name a valid environment variable.";
+        }
+        {
+          assertion =
+            cfg.auth.configFile != null
+            || cfg.allowOpenNetwork
+            || cfg.unixSocket != null
+            || lib.elem cfg.listenAddress [
+              "127.0.0.1"
+              "::1"
+              "localhost"
+            ];
+          message = "services.sparkles: listenAddress ${cfg.listenAddress} is not loopback; set auth.configFile, or allowOpenNetwork = true to serve it without authentication.";
+        }
+        {
+          assertion =
+            cfg.auth.configFile == null
+            || (lib.hasPrefix "/" cfg.auth.configFile && !lib.hasPrefix "/nix/store" cfg.auth.configFile);
+          message = "services.sparkles.auth.configFile must be an absolute path outside the Nix store (it holds secrets).";
+        }
+        {
+          assertion =
+            cfg.secretsKeyFile == null
+            || (lib.hasPrefix "/" cfg.secretsKeyFile && !lib.hasPrefix "/nix/store" cfg.secretsKeyFile);
+          message = "services.sparkles.secretsKeyFile must be an absolute path outside the Nix store (it is a secret).";
+        }
+        {
+          assertion = (cfg.tls.certFile == null) == (cfg.tls.keyFile == null);
+          message = "services.sparkles: set both tls.certFile and tls.keyFile, or neither.";
+        }
+        {
+          assertion = !tls || cfg.unixSocket == null;
+          message = "services.sparkles: tls applies to the TCP listener, not to unixSocket.";
+        }
+        {
+          assertion =
+            cfg.tls.keyFile == null
+            || (lib.hasPrefix "/" cfg.tls.keyFile && !lib.hasPrefix "/nix/store" cfg.tls.keyFile);
+          message = "services.sparkles.tls.keyFile must be an absolute path outside the Nix store (it is a secret).";
+        }
+        {
+          assertion = cfg.tls.clientCaFile == null || tls;
+          message = "services.sparkles.tls.clientCaFile requires tls.certFile and tls.keyFile.";
+        }
+        {
+          assertion =
+            cfg.replication.tokenFile == null
+            || (
+              lib.hasPrefix "/" cfg.replication.tokenFile && !lib.hasPrefix "/nix/store" cfg.replication.tokenFile
+            );
+          message = "services.sparkles.replication.tokenFile must be an absolute path outside the Nix store (it is a secret).";
+        }
+        {
+          assertion =
+            loadDir == null
+            || (
+              lib.hasPrefix "/" loadDir
+              && loadDir != "/"
+              && !lib.hasPrefix "${loadDir}/" "${lib.removeSuffix "/" (toString cfg.dataDir)}/"
+            );
+          message = "services.sparkles.loadDir must be an absolute directory that does not contain dataDir.";
+        }
+        {
+          assertion =
+            loadDir == null
+            || !lib.any (t: loadDir == t || lib.hasPrefix "${t}/" loadDir) [
+              "/tmp"
+              "/var/tmp"
+            ];
+          message = "services.sparkles.loadDir must not be under /tmp or /var/tmp: the service has a private temporary directory.";
+        }
+        {
+          assertion = lib.all (
+            r:
+            lib.hasPrefix "/" r
+            && r != ""
+            && !lib.hasPrefix "${r}/" dataDirSlash
+            && !lib.hasPrefix dataDirSlash "${r}/"
+            && !lib.any (t: r == t || lib.hasPrefix "${t}/" r) [
+              "/tmp"
+              "/var/tmp"
+              "/home"
+              "/root"
+              "/run/user"
+            ]
+          ) fsRoots;
+          message = "services.sparkles.backup.fsRoots must be absolute directories outside dataDir, and not under /tmp, /var/tmp or a home directory.";
+        }
+      ];
 
     users.users = lib.mkMerge [
       (mkIf (cfg.user == "sparkles") {
@@ -1311,9 +1456,17 @@ in
       source = modelsSource;
     };
 
-    environment.etc."sparkles/settings.json".source = settingsSource;
+    environment.etc."sparkles/settings.json" = mkIf generateSettings { source = settingsSource; };
+    environment.etc."sparkles/backup.toml" = mkIf (cfg.backup.settings != null) {
+      source = toml.generate "sparkles-backup.toml" cfg.backup.settings;
+    };
+    environment.etc."sparkles/replication.toml" = mkIf (cfg.replication.settings != null) {
+      source = toml.generate "sparkles-replication.toml" cfg.replication.settings;
+    };
 
-    networking.firewall.allowedTCPPorts = lib.optional cfg.openFirewall cfg.port;
+    networking.firewall.allowedTCPPorts =
+      lib.optional cfg.openFirewall cfg.port
+      ++ lib.optional (cfg.openFirewall && boltPort != null && !boltLocal) boltPort;
 
     systemd.tmpfiles.settings."10-sparkles" = lib.listToAttrs (
       map (p: {
@@ -1363,11 +1516,14 @@ in
         // cfg.otel.environment
       );
       # the server reads these files again on SIGHUP, so a change reloads it
-      reloadTriggers = [
-        config.environment.etc."sparkles/settings.json".source
-      ]
-      ++ lib.optional (cfg.models.settings != null) config.environment.etc."sparkles/models.json".source
-      ++ lib.optional (rateLimits != null) config.environment.etc."sparkles/rate-limits.json".source;
+      reloadTriggers =
+        lib.optional generateSettings config.environment.etc."sparkles/settings.json".source
+        ++ lib.optional (cfg.backup.settings != null) config.environment.etc."sparkles/backup.toml".source
+        ++ lib.optional (
+          cfg.replication.settings != null
+        ) config.environment.etc."sparkles/replication.toml".source
+        ++ lib.optional (cfg.models.settings != null) config.environment.etc."sparkles/models.json".source
+        ++ lib.optional (rateLimits != null) config.environment.etc."sparkles/rate-limits.json".source;
       serviceConfig = {
         # re-reads the settings, the model configuration, the rate-limit, auth and backup
         # configurations and the TLS certificate
@@ -1383,9 +1539,10 @@ in
         WorkingDirectory = cfg.dataDir;
         StateDirectory = mkIf (cfg.dataDir == "/var/lib/sparkles") "sparkles";
         StateDirectoryMode = "0750";
-        ReadWritePaths = writablePaths;
+        ReadWritePaths = writablePaths ++ gitPaths;
         ReadOnlyPaths =
-          lib.optional (loadDir != null) loadDir
+          readPaths
+          ++ lib.optional (loadDir != null) loadDir
           ++ lib.optional (modelsDirOutside && cfg.models.download == "off") modelsDir;
         Restart = "on-failure";
         RestartSec = 5;

@@ -76,6 +76,17 @@ let
     };
   };
 
+  launcher = evaluate {
+    programs.sparkles = {
+      config.version = 1;
+      backup.configFile = "/nix/store/example-backup.toml";
+      replication.settings.version = 1;
+      configFiles = [ "/etc/sparkles/datasets.yaml" ];
+      lockConfig = true;
+      secretsKey = "file:/run/keys/key";
+    };
+  };
+  hasLauncher = hm: builtins.any (p: (p.name or "") == "sparkles-serve") hm.config.home.packages;
   brief = evaluate {
     programs.sparkles.memory.hooks = {
       harnesses = [ "claude-code" ];
@@ -96,6 +107,11 @@ let
   evalChecks =
     assert failures full == [ ];
     assert failures brief == [ ];
+    assert failures launcher == [ ];
+    assert launcher.config.xdg.configFile ? "sparkles/replication.toml";
+    assert
+      launcher.config.home.sessionVariables.SPARKLES_BACKUP_CONFIG == "/nix/store/example-backup.toml";
+    assert hasLauncher launcher && !hasLauncher serverOnly;
     assert !(serverOnly.config.xdg.configFile ? "sparkles/memory.toml");
     assert serverOnly.config.programs.sparkles.memory.server == "https://sparkles.example.lan";
     assert !(serverOnly.config.home.file ? ".sparklesfmt.toml");

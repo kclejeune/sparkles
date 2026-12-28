@@ -31,6 +31,33 @@ let
   inherit (lib) mkOption types;
   cfg = config.programs.sparkles;
   toml = pkgs.formats.toml { };
+  unified = import ./serve-config.nix { inherit lib pkgs cfg; };
+  policyPath =
+    name:
+    if cfg.${name}.configFile != null then
+      cfg.${name}.configFile
+    else if cfg.${name}.settings != { } then
+      "${config.xdg.configHome}/sparkles/${name}.toml"
+    else
+      null;
+  serveArgs =
+    unified.args
+    ++
+      lib.concatMap
+        (
+          name:
+          lib.optionals (policyPath name != null) [
+            "--${name}-config"
+            (policyPath name)
+          ]
+        )
+        [
+          "backup"
+          "replication"
+        ];
+  launcher = pkgs.writeShellScriptBin "sparkles-serve" ''
+    exec ${lib.getExe cfg.package} serve ${lib.escapeShellArgs serveArgs} "$@"
+  '';
 
   memoryConfig = lib.recursiveUpdate (lib.filterAttrs (_: v: v != null) {
     inherit (cfg.memory) server dataset;
@@ -120,7 +147,7 @@ in
 {
   _class = "homeManager";
 
-  options.programs.sparkles = {
+  options.programs.sparkles = unified.options // {
     enable = lib.mkEnableOption "the Sparkles command-line client";
 
     package = lib.mkPackageOption pkgs "sparkles" {
@@ -217,6 +244,22 @@ in
       };
     };
 
+    backup.configFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Existing backup policy for the CLI and the user launcher. Keep credentials in external files.";
+    };
+    replication.configFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Existing replication policy for the user launcher.";
+    };
+    replication.settings = mkOption {
+      inherit (toml) type;
+      default = { };
+      description = "Public replication policy rendered as TOML. Use token_file to reference an external credential.";
+    };
+
     backup.settings = mkOption {
       inherit (toml) type;
       default = { };
@@ -272,7 +315,16 @@ in
         # The package brings its completions and man pages along. Home Manager's bash,
         # zsh and fish modules load completions from the profile when their completion
         # support is on, and `programs.man` indexes the profile's man pages.
-        home.packages = [ cfg.package ];
+        home.packages = [
+          cfg.package
+        ]
+        ++ lib.optional (unified.args != [ ] || policyPath "replication" != null) launcher;
+        home.sessionVariables.SPARKLES_BACKUP_CONFIG = lib.mkIf (cfg.backup.configFile != null) (
+          toString cfg.backup.configFile
+        );
+        xdg.configFile."sparkles/replication.toml" = lib.mkIf (cfg.replication.settings != { }) {
+          source = toml.generate "sparkles-replication.toml" cfg.replication.settings;
+        };
 
         xdg.configFile."sparkles/memory.toml" = lib.mkIf writeMemory {
           source = toml.generate "sparkles-memory.toml" memoryConfig;
@@ -284,10 +336,22 @@ in
           source = toml.generate "sparklesfmt.toml" cfg.fmt.settings;
         };
 
-        assertions = map (h: {
-          assertion = !(hasHarness h) || lib.hasAttrByPath (lib.splitString "." harnessModule.${h}) options;
-          message = "programs.sparkles.memory.hooks.harnesses contains \"${h}\", but this Home Manager has no ${harnessModule.${h}} module.";
-        }) (lib.attrNames harnessModule);
+        assertions =
+          unified.assertions
+          ++
+            map
+              (name: {
+                assertion = cfg.${name}.configFile == null || cfg.${name}.settings == { };
+                message = "programs.sparkles.${name} accepts settings or configFile exclusively.";
+              })
+              [
+                "backup"
+                "replication"
+              ]
+          ++ map (h: {
+            assertion = !(hasHarness h) || lib.hasAttrByPath (lib.splitString "." harnessModule.${h}) options;
+            message = "programs.sparkles.memory.hooks.harnesses contains \"${h}\", but this Home Manager has no ${harnessModule.${h}} module.";
+          }) (lib.attrNames harnessModule);
 
         warnings = lib.concatMap (
           h:
