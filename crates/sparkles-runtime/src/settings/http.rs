@@ -458,12 +458,7 @@ pub fn apply_with(
     if r.runtime != cur.runtime {
         let owner_dataset = owner_dataset.unwrap_or(ds);
         super::log::check(owner_dataset)?;
-        store_runtime(st, owner_dataset, kind, &r.runtime).map_err(|e| {
-            match e.downcast_ref::<sparkles::Error>() {
-                Some(sparkles::Error::Invalid(m)) => bad(m.clone()),
-                _ => internal(e),
-            }
-        })?;
+        store_runtime(st, owner_dataset, kind, &r.runtime).map_err(store_error)?;
         super::log::record(
             st,
             owner_dataset,
@@ -474,6 +469,42 @@ pub fn apply_with(
         );
     }
     Ok(r)
+}
+
+fn store_error(error: anyhow::Error) -> crate::http::ApiError {
+    if let Some(reason) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .and_then(crate::config::Refusal::storage)
+    {
+        return reason.into();
+    }
+    match error.downcast_ref::<sparkles::Error>() {
+        Some(sparkles::Error::Invalid(m)) => bad(m.clone()),
+        _ => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+    }
+}
+
+#[test]
+fn resolved_dataset_settings_refuse_only_before_publication() {
+    use std::io::{Error, ErrorKind};
+    let erofs = || Error::from(ErrorKind::ReadOnlyFilesystem);
+    for error in [
+        anyhow::Error::new(erofs()),
+        anyhow::Error::new(sparkles::Error::Io(erofs())),
+    ] {
+        let (status, body) = store_error(error.context("writing settings")).into_parts();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "storage-read-only");
+    }
+    for error in [
+        sparkles::fsutil::settings_sync_error(erofs()),
+        ErrorKind::PermissionDenied.into(),
+    ] {
+        let (status, body) = store_error(error.into()).into_parts();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_ne!(body["code"], "storage-read-only");
+    }
 }
 
 fn check_ingest_confirmation(

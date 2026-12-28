@@ -136,6 +136,24 @@ pub(crate) fn write_atomic_via_then(
     sync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 
+/// Replace a settings file. Only an error before publication can be
+/// reported to a client as a storage refusal.
+pub fn write_setting(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_via(path, &path.with_extension("tmp"), bytes)?;
+    sync_settings_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+pub(crate) fn sync_settings_dir(dir: &Path) -> io::Result<()> {
+    sync_dir(dir).map_err(settings_sync_error)
+}
+
+/// A failed sync after publication cannot be reported as a refused write.
+pub fn settings_sync_error(error: io::Error) -> io::Error {
+    io::Error::other(format!(
+        "settings published but directory sync failed: {error}"
+    ))
+}
+
 /// Write and sync a temporary file, then rename it into place in the same
 /// directory. Callers must sync the parent to make the replacement durable.
 /// Returning an error means the replacement was not published.
@@ -394,6 +412,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_sync_failure_follows_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        FAIL_DIR_SYNC.set(Some(dir.path().to_owned()));
+        let error = write_setting(&path, b"{}").unwrap_err();
+        FAIL_DIR_SYNC.set(None);
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("settings published"));
+        assert_eq!(std::fs::read(path).unwrap(), b"{}");
+    }
 
     #[test]
     fn replaces_the_file_and_leaves_no_temporary_file() {

@@ -700,7 +700,7 @@ pub fn write_file(st: &AppState, ds: &Dataset, file: &'static str, v: &Value) ->
                 sparkles::formats::stamp_settings(file, &mut v);
             }
             let bytes = serde_json::to_vec_pretty(&v)?;
-            sparkles::guard::config::write_atomic(&root.join(file), &bytes)
+            sparkles::fsutil::write_setting(&root.join(file), &bytes)
                 .with_context(|| format!("writing {file} of {}", ds.name))
         }
         None => {

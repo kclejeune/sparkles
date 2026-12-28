@@ -9681,12 +9681,20 @@ impl Store {
         if self.prefixes_poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        if *cur_removed != removed {
+        let removals_changed = *cur_removed != removed;
+        if removals_changed {
             self.save_removed_prefixes(&removed)?;
             *cur_removed = removed;
         }
         if *cur != bindings {
-            self.save_prefixes(&bindings)?;
+            // Once removals are visible, a second-file failure is a partial
+            // publication even if the filesystem has become read-only.
+            self.save_prefixes(&bindings).map_err(|e| match e {
+                Error::Io(io) if removals_changed => Error::Io(std::io::Error::other(format!(
+                    "prefix removals published but saving bindings failed: {io}"
+                ))),
+                other => other,
+            })?;
             *cur = bindings;
             self.bump_query_config_revision();
         }
@@ -9728,7 +9736,7 @@ impl Store {
                     _ => {}
                 }
             } else {
-                write_atomic(&path, &serde_json::to_vec_pretty(p).unwrap())?;
+                crate::fsutil::write_setting(&path, &serde_json::to_vec_pretty(p).unwrap())?;
             }
         }
         Ok(())
@@ -9739,7 +9747,7 @@ impl Store {
             return Err(Error::Poisoned);
         }
         if let Some(root) = &self.root {
-            write_atomic(
+            crate::fsutil::write_setting(
                 &root.join("prefixes.json"),
                 &serde_json::to_vec_pretty(p).unwrap(),
             )?;

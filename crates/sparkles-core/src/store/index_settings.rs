@@ -1,6 +1,6 @@
 //! The dataset's build policy, shared by the main store and all of its branches.
 
-use super::{Generation, Store, sync_dir};
+use super::{Generation, Store};
 use crate::builder::{BuildOptions, VocabCodec};
 use crate::{Error, Result, formats, fsutil};
 use parking_lot::{Mutex, RwLock};
@@ -117,16 +117,16 @@ impl Store {
             };
             *current = settings;
             if removed {
-                sync_dir(root)?;
+                fsutil::sync_settings_dir(root)?;
             }
         } else {
             let bytes = formats::settings_to_vec(INDEX_SETTINGS_FILE, &settings)?;
             // Keep the runtime layer in step with the visible file even if syncing
             // its directory after the rename reports an error.
             let temp = root.join(INDEX_SETTINGS_TEMP_FILE);
-            fsutil::write_atomic_via_then(&path, &temp, &bytes, || {
-                *current = settings;
-            })?;
+            fsutil::replace_via(&path, &temp, &bytes)?;
+            *current = settings;
+            fsutil::sync_settings_dir(root)?;
         }
         Ok(())
     }
