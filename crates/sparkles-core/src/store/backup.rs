@@ -1836,14 +1836,24 @@ const OPTIONAL_META: [&str; 23] = [
 fn capture_dataset_configs(root: &Path, files: &mut Vec<CapturedFile>) -> Result<()> {
     super::require_real_dir(root, "dataset backup root")?;
     for (name, _) in crate::replication::registry::dataset_configs() {
-        if let Some(bytes) = super::read_real_file_opt(&root.join(name), name)? {
-            files.push(CapturedFile {
-                path: name.into(),
-                kind: FileKind::Meta,
-                len: bytes.len() as u64,
-                src: FileSource::Bytes(bytes.into()),
-            });
+        use std::io::Read;
+        let Some(mut file) = super::open_nofollow_read(&root.join(name), name)? else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if name == "git-sync.json" {
+            file.take(crate::formats::GIT_SYNC_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            crate::formats::check_git_sync_backup(&bytes)?;
+        } else {
+            file.read_to_end(&mut bytes)?;
         }
+        files.push(CapturedFile {
+            path: name.into(),
+            kind: FileKind::Meta,
+            len: bytes.len() as u64,
+            src: FileSource::Bytes(bytes.into()),
+        });
     }
     Ok(())
 }

@@ -58,7 +58,7 @@ pub const GIT_SYNC_CONFIG_VERSION: u32 = 1;
 /// On-disk filename inside a persistent dataset root.
 pub const GIT_SYNC_CONFIG_FILE: &str = "git-sync.json";
 /// Maximum serialized size of `git-sync.json` and config PUT bodies (1 MiB).
-pub const MAX_CONFIG_BYTES: usize = 1 << 20;
+pub const MAX_CONFIG_BYTES: usize = sparkles::formats::GIT_SYNC_MAX_BYTES;
 /// Maximum inbound webhook request body size (1 MiB).
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 1 << 20;
 /// Maximum configured remotes per dataset.

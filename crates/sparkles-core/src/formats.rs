@@ -1405,7 +1405,29 @@ fn settings_refusals(dir: &std::path::Path, include_indexes: bool) -> Vec<Error>
 
 /// Settings files whose owner reads at most this many bytes. The preflight reads them
 /// the same way, so a large or special file there cannot stall or exhaust it.
-const BOUNDED_SETTINGS: &[(&str, u64)] = &[("git-sync.json", 1 << 20)];
+const BOUNDED_SETTINGS: &[(&str, u64)] = &[("git-sync.json", GIT_SYNC_MAX_BYTES as u64)];
+
+/// The same ceiling applies to Git sync edits, store preflight and backups.
+pub const GIT_SYNC_MAX_BYTES: usize = 1 << 20;
+
+/// Git sync has no unversioned legacy representation. Check the envelope
+/// before archiving it or returning it to the operator for review.
+pub fn check_git_sync_backup(bytes: &[u8]) -> Result<()> {
+    if bytes.len() > GIT_SYNC_MAX_BYTES {
+        return Err(Error::Invalid(
+            "git-sync.json exceeds the size limit".into(),
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| Error::Corrupt("invalid git-sync.json".into()))?;
+    if !value["formatVersion"].is_u64() || value.get("remotes").is_some_and(|v| !v.is_object()) {
+        return Err(Error::Corrupt(
+            "git-sync.json requires an integer formatVersion and remotes must be a map".into(),
+        ));
+    }
+    check_settings("git-sync.json", &value)?;
+    Ok(())
+}
 
 /// At most `limit` bytes of the regular file at `path`, or `None` when it is larger. The
 /// file is opened without blocking, so a FIFO or a device there is an error and not a

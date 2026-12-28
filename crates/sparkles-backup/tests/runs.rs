@@ -386,7 +386,7 @@ async fn dataset_config_is_member_scoped_and_restored_before_publication() {
             }
             "query-reasoning.json" => r#"{"queryReasoningFormat":2,"default":"auto"}"#,
             "ingest.json" => r#"{"format":1,"keepText":false}"#,
-            "git-sync.json" => r#"{"formatVersion":1,"remotes":[]}"#,
+            "git-sync.json" => r#"{"formatVersion":1,"remotes":{}}"#,
             _ => r#"{"format":1}"#,
         };
         fs::write(source.join(name), value).unwrap();
@@ -713,4 +713,166 @@ async fn links_in_config_and_restore_paths_are_refused() {
             .is_err()
     );
     assert_eq!(fs::read_dir(root.join("external-dir")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn live_capture_requires_stable_keys_and_complete_fingerprints() {
+    use sparkles_backup::{Code, ConfigSnapshot, RunConfig, SecretSealer};
+    use std::cell::Cell;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (repo, _) = memory_repo().await;
+    let opts = CreateOptions {
+        name: "keys".into(),
+        ..Default::default()
+    };
+    let key = SecretSealer::from_key(SecretSealer::generate_key().unwrap());
+    let other = SecretSealer::from_key(SecretSealer::generate_key().unwrap());
+    fs::create_dir(root.join("secrets")).unwrap();
+    fs::write(
+        root.join("secrets/value"),
+        key.seal("value", b"private").unwrap(),
+    )
+    .unwrap();
+    let live = |sealers| RunConfig {
+        effective: Some(ConfigSnapshot::default()),
+        sealers,
+    };
+    for (first, second, changed) in [
+        (vec![], vec![key.clone()], true),
+        (vec![key.clone()], vec![other.clone()], true),
+        (vec![key.clone(), other.clone()], vec![key.clone()], true),
+        (vec![], vec![], false),
+        (vec![other.clone()], vec![other.clone()], false),
+    ] {
+        let called = Cell::new(false);
+        let err = repo
+            .create_run_with_config(vec![], Some(root), &opts, || {
+                live(if called.replace(true) {
+                    second.clone()
+                } else {
+                    first.clone()
+                })
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidRequest);
+        assert_eq!(err.message().contains("changed"), changed, "{err}");
+        assert!(repo.manifest("keys").await.is_err());
+    }
+    // The ordering of an unchanged set does not change which keys decrypt this run.
+    let called = Cell::new(false);
+    repo.create_run_with_config(vec![], Some(root), &opts, || {
+        let mut keys = vec![key.clone(), other.clone()];
+        if called.replace(true) {
+            keys.reverse();
+        }
+        live(keys)
+    })
+    .await
+    .unwrap();
+    let inspect = async |name: &str| {
+        let m = repo.manifest(name).await.unwrap();
+        let p = repo
+            .config_provenance(&m, &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::to_value(p).unwrap()
+    };
+    assert_eq!(
+        inspect("keys").await["requiredKeyFingerprints"],
+        serde_json::json!([key.fingerprint()])
+    );
+    repo.create_run(
+        vec![],
+        Some(root),
+        &CreateOptions {
+            name: "offline".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(inspect("offline").await["requiredKeyFingerprints"].is_null());
+}
+
+#[tokio::test]
+async fn git_sync_bounds_and_explicit_version_apply_to_capture_and_restore() {
+    use sparkles_core::formats::GIT_SYNC_MAX_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("source");
+    make_db(&db);
+    let path = db.join("git-sync.json");
+    let (repo, store) = memory_repo().await;
+    let opts = CreateOptions {
+        name: "git".into(),
+        dataset_name: "source".into(),
+        ..Default::default()
+    };
+    let valid = br#"{"formatVersion":1,"remotes":{}}"#;
+    let mut padded = valid.to_vec();
+    padded.resize(GIT_SYNC_MAX_BYTES, b' ');
+    fs::write(&path, &padded).unwrap();
+    repo.create(closed_source(&db), &opts).await.unwrap();
+    let out = dir.path().join("good");
+    repo.restore("git", &out, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(out.join("restore-paused/git-sync.json")).unwrap(),
+        padded
+    );
+    let manifest = repo.manifest("git").await.unwrap();
+    padded.push(b' ');
+    for bytes in [
+        br#"{"remotes":{}}"#.to_vec(),
+        br#"{"formatVersion":null}"#.to_vec(),
+        br#"{"formatVersion":"1"}"#.to_vec(),
+        br#"{"formatVersion":1,"remotes":[]}"#.to_vec(),
+        br#"{"formatVersion":2}"#.to_vec(),
+        padded,
+    ] {
+        fs::write(&path, &bytes).unwrap();
+        assert!(Source::from_closed_dir(&db).is_err());
+        fs::remove_file(&path).unwrap();
+        let bad = CreateOptions {
+            name: "override".into(),
+            extra: vec![("git-sync.json".into(), bytes.clone())],
+            ..opts.clone()
+        };
+        assert!(repo.create(closed_source(&db), &bad).await.is_err());
+        // A writer can supply a matching checksum for invalid settings.
+        let mut edited = manifest.clone();
+        let f = edited
+            .files
+            .iter_mut()
+            .find(|f| f.path == "git-sync.json")
+            .unwrap();
+        let blob = sparkles_backup::blob::encode(&bytes, false);
+        store
+            .put(&layout::blob_key(&blob.id), blob.bytes.into())
+            .await
+            .unwrap();
+        f.sha256.clone_from(&blob.id);
+        f.size = bytes.len() as u64;
+        f.blobs = vec![sparkles_backup::BlobRef {
+            id: blob.id,
+            size: f.size,
+        }];
+        store
+            .put(
+                &layout::manifest_key("git"),
+                serde_json::to_vec(&edited).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let target = dir.path().join("bad");
+        let err = repo
+            .restore("git", &target, &Default::default())
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("git-sync.json"), "{err}");
+        assert!(!target.exists());
+    }
 }

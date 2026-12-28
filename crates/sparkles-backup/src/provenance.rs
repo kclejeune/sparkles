@@ -13,6 +13,9 @@ pub(crate) const LIMIT: u64 = 64 << 10;
 #[serde(rename_all = "camelCase", default)]
 pub struct ConfigSnapshot {
     pub generation: u64,
+    /// Digest of a fixed projection of non-secret policy and limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration_digest: Option<String>,
     pub read_only: bool,
     pub auth_enabled: bool,
     pub backup_declared: bool,
@@ -24,11 +27,33 @@ pub struct ConfigSnapshot {
     pub sealed: bool,
 }
 
+impl ConfigSnapshot {
+    fn validate(&self) -> Result<()> {
+        if self
+            .configuration_digest
+            .as_deref()
+            .is_some_and(|d| !crate::layout::valid_blob_id(d))
+        {
+            return Err(BackupError::invalid_backup(
+                PATH,
+                "invalid configuration digest",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The sealer handles are used only to identify the keys of captured ciphertext.
 #[derive(Default)]
 pub struct RunConfig {
     pub effective: Option<ConfigSnapshot>,
     pub sealers: Vec<SecretSealer>,
+}
+
+impl RunConfig {
+    pub(crate) fn key_set(&self) -> std::collections::BTreeSet<String> {
+        self.sealers.iter().map(SecretSealer::fingerprint).collect()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,6 +81,9 @@ fn environment() -> String {
 }
 
 pub(crate) fn encode(config: RunConfig, files: &[CapturedFile]) -> Result<Vec<u8>> {
+    if let Some(snapshot) = &config.effective {
+        snapshot.validate()?;
+    }
     let mut keys = std::collections::BTreeSet::new();
     let mut sealed_values = 0;
     for f in files {
@@ -63,7 +91,7 @@ pub(crate) fn encode(config: RunConfig, files: &[CapturedFile]) -> Result<Vec<u8
             continue;
         };
         sealed_values += 1;
-        if !config.sealers.is_empty() {
+        if config.effective.is_some() || !config.sealers.is_empty() {
             let FileSource::Bytes(bytes) = &f.src else {
                 unreachable!("server capture owns its bytes")
             };
@@ -109,6 +137,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<ConfigProvenance> {
             "unsupported configuration provenance version",
         ));
     }
+    if let Some(snapshot) = &p.effective {
+        snapshot.validate()?;
+    }
     if !crate::layout::valid_blob_id(&p.environment)
         || p.required_key_fingerprints
             .iter()
@@ -135,6 +166,11 @@ impl ConfigProvenance {
         }
         if let Some(s) = &p.effective {
             lines.push(format!("Check source generation {} with {} declared datasets and {} server locks. Authentication enabled = {}, read-only = {}, backup configuration supplied = {}.", s.generation, s.declared_datasets, s.server_locks, s.auth_enabled, s.read_only, s.backup_declared));
+            if let Some(digest) = &s.configuration_digest {
+                lines.push(format!(
+                    "Compare source configuration digest {digest} with the target policy."
+                ));
+            }
             if target.is_none() {
                 lines.push("Target settings are unknown offline. Compare the archived declarations before startup.".into());
             }
@@ -193,6 +229,31 @@ impl crate::Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_digest_is_checked_and_compared_without_echoing_input() {
+        let mut source = ConfigSnapshot {
+            configuration_digest: Some("1".repeat(64)),
+            ..Default::default()
+        };
+        let run = |snapshot| RunConfig {
+            effective: Some(snapshot),
+            ..Default::default()
+        };
+        let bytes = encode(run(source.clone()), &[]).unwrap();
+        let p = decode(&bytes).unwrap();
+        source.configuration_digest = Some("2".repeat(64));
+        assert!(p.checklist(Some(&source)).join(" ").contains("differs"));
+        let uri = "https://private:password@host/?token=secret";
+        source.configuration_digest = Some(uri.into());
+        let error = encode(run(source), &[]).unwrap_err();
+        assert!(!error.message().contains("password"));
+        let mut doc = serde_json::to_value(p).unwrap();
+        doc["effective"]["configurationDigest"] = uri.into();
+        let error = decode(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
+        assert!(!error.message().contains("password"));
+    }
+
     #[test]
     fn additive_fields_are_ignored_and_never_echoed() {
         let bytes = encode(Default::default(), &[]).unwrap();

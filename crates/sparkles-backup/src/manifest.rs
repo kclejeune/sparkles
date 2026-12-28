@@ -382,6 +382,9 @@ pub(crate) fn validate_controlled(
                 format!("unsupported chunker {name:?}"),
             ));
         }
+        if f.path == "git-sync.json" && f.size > sparkles_core::formats::GIT_SYNC_MAX_BYTES as u64 {
+            return bad(&field("size"), "oversized git-sync.json".into());
+        }
         if crate::dataset_config::included(&f.path)
             && (f.kind != sparkles_core::store::FileKind::Meta || f.definition.is_some())
         {

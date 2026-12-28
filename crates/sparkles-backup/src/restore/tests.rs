@@ -10,6 +10,75 @@ use std::sync::atomic::Ordering::SeqCst;
 thread_local! {
     /// `swap_dir`'s second rename fails on this thread
     pub(super) static FAIL_SECOND_RENAME: Cell<bool> = const { Cell::new(false) };
+    static FAIL_PUBLICATION: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+pub(super) fn publication_step(step: &str) -> std::io::Result<()> {
+    if FAIL_PUBLICATION.get() == Some(step) {
+        FAIL_PUBLICATION.set(None);
+        return Err(std::io::Error::other(format!(
+            "publication failure at {step}"
+        )));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_failure_cleans_only_the_unpublished_child() {
+    let (dir, repo, _) = setup().await;
+    let volume = dir.path().join("volume");
+    let sibling = volume.join("lost+found");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(sibling.join("keep"), "unrelated").unwrap();
+    repo.create_run(
+        vec![],
+        Some(dir.path()),
+        &crate::CreateOptions {
+            name: "whole".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for step in ["rename", "sync"] {
+        let target = volume.join("catalog");
+        FAIL_PUBLICATION.set(Some(step));
+        let err = repo
+            .restore_run("whole", &target, &Default::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(step), "{err}");
+        assert_eq!(FAIL_PUBLICATION.get(), None);
+        assert_eq!(target.exists(), step == "sync");
+        assert!(entries(&volume).iter().all(|p| !p.starts_with(".restore-")));
+
+        let stage = volume.join(".database-stage");
+        let database = volume.join("database");
+        repo.restore("b1", &stage, &Default::default())
+            .await
+            .unwrap();
+        FAIL_PUBLICATION.set(Some(step));
+        let err = swap_dir(&database, &stage, false).unwrap_err();
+        assert!(err.to_string().contains(step), "{err}");
+        assert_eq!(FAIL_PUBLICATION.get(), None);
+        assert_eq!(stage.exists(), step == "rename");
+        assert_eq!(database.exists(), step == "sync");
+        if step == "rename" {
+            // The standalone stage belongs to the caller, as in the CLI.
+            remove_dir(&stage);
+            assert_eq!(entries(&volume), ["lost+found"]);
+        }
+    }
+    assert!(volume.join("catalog/config.json").is_file());
+    assert_eq!(
+        nquads(&volume.join("database")),
+        nquads(&dir.path().join("src"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling.join("keep")).unwrap(),
+        "unrelated"
+    );
+    assert_eq!(entries(&volume), ["catalog", "database", "lost+found"]);
 }
 
 /// A repository holding backup `b1` of the acceptance database (head 3, one quad).

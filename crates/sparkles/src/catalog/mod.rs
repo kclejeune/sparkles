@@ -12,7 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -908,15 +908,22 @@ impl Catalog {
     /// be missing for a moment. Such a dataset is left out of the listing.
     pub fn inspect(dir: impl AsRef<Path>) -> Result<Vec<DatasetInfo>> {
         let dir = dir.as_ref();
+        let root = RecoveryDir::open(dir)?;
         let mut out = Vec::new();
-        for e in read_registry(dir)?.datasets {
+        for e in read_registry_at(&root)?.unwrap_or_default().datasets {
             check_name(&e.name)?;
             let path =
                 (e.kind == DatasetKind::Persistent).then(|| dir.join("databases").join(&e.name));
             let id = match &path {
-                Some(p) => {
-                    let bytes = match std::fs::read(p.join("dataset.json")) {
-                        Ok(bytes) => bytes,
+                Some(_) => {
+                    // Inspect through pinned directories before any store opens.
+                    let metadata = root
+                        .child(OsStr::new("databases"))
+                        .and_then(|dbs| dbs.child(OsStr::new(&e.name)))
+                        .and_then(|db| db.open_file(OsStr::new("dataset.json"), false));
+                    let mut bytes = Vec::new();
+                    match metadata {
+                        Ok(mut file) => file.read_to_end(&mut bytes)?,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e.into()),
                     };
@@ -3091,13 +3098,7 @@ pub fn lock_data_dir(dir: &Path) -> Result<ProcessLock> {
 /// it drops it, as the store's `sparkles.lock` does, so a child forked before exec cannot
 /// keep the catalog locked after the owner has closed it.
 pub(crate) fn lock_dir(dir: &Path) -> Result<ProcessLock> {
-    let path = dir.join("catalog.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)?;
+    let mut file = RecoveryDir::open(dir)?.open_file(OsStr::new("catalog.lock"), true)?;
     match file.try_lock() {
         Ok(()) => {
             let file = ProcessLock::from_locked_file(file);
@@ -3108,7 +3109,7 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<ProcessLock> {
         }
         Err(std::fs::TryLockError::WouldBlock) => {
             let mut pid = String::new();
-            let _ = File::open(&path).and_then(|mut f| f.read_to_string(&mut pid));
+            let _ = file.read_to_string(&mut pid);
             Err(Error::Locked {
                 path: dir.to_path_buf(),
                 pid: pid.trim().parse().ok(),

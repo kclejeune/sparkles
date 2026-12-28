@@ -282,6 +282,9 @@ work in `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c
   only to the dataset quarantine. Format 3 server runs carry a checked
   `config-provenance.json` under `config-provenance/1`. Restore consumes it for
   the checklist before publication. Older runs without the feature remain readable.
+  The online projection includes a digest of selected policy flags, limits and
+  index defaults. Both samples must agree on the sealing keys and every archived
+  sealed value must resolve to a key. Offline runs can report unknown fingerprints.
   The [recovery guide](../../deploy/backup-and-replication.md#dataset-configuration-and-recovery)
   lists the settings and the procedure for mounted volumes.
 * **Offline catalog restore and `restore-paused/` quarantine.**
@@ -295,7 +298,9 @@ work in `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c
   probes or scheduled jobs. For both server and multi-dataset runs, restore also moves
   each dataset `vector.json` that configures an embedding provider to
   `restore-paused/databases/<name>/vector.json` and writes an active `vector.json` with
-  embedding settings stripped before the first open. Existing vector indexes remain
+  embedding settings stripped before the first open. Standalone restore performs
+  the same check and stores the original in the dataset's `restore-paused/vector.json`.
+  Existing vector indexes remain
   searchable while startup sends no text to an embedding provider. To resume external
   work, stop the server, review destinations and credentials and move selected files
   back to their active relative paths, reinstating `models.json` before dataset

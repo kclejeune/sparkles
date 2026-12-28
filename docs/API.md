@@ -9896,7 +9896,9 @@ turns `false`. A restore also needs `admin` on the target name, or it fails with
 seq}, quarantined: string[], check: object | null, millis}`.
 The paths in `quarantined` are relative to the restored dataset directory. Git sync,
 GraphRAG, memory and automatic ontology classification settings remain under
-`restore-paused/` until an operator reviews them.
+`restore-paused/` until an operator reviews them. When a vector index has an
+embedding provider, standalone restore also lists `restore-paused/vector.json`.
+The active index remains searchable with automatic embedding disabled.
 
 A backup of an in-memory dataset restores as a new persistent dataset or replaces a
 persistent one, like any other backup. The restored dataset's head has the backup's

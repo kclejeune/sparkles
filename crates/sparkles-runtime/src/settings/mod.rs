@@ -1222,9 +1222,29 @@ impl Settings {
             .as_ref()
             .map(|(s, m)| (s.is_some(), m.is_some()))
             .unwrap_or((self.file.is_some(), self.models_file.is_some()));
+        // Only typed policy switches, limits and durations enter this digest.
+        // Never hash input files, arbitrary JSON, names, URLs or locations.
+        let policy = serde_json::to_vec(&(
+            "sparkles/backup-policy/1",
+            st.read_only,
+            st.allow_dry_runs,
+            st.auth.is_some(),
+            st.default_timeout,
+            st.limits.query_memory_bytes,
+            st.limits.max_rows,
+            st.limits.max_rows_produced,
+            st.limits.max_result_bytes,
+            st.limits.max_dataset_bytes,
+            st.limits.max_upload_bytes,
+            st.limits.update_timeout,
+            declarations.index_defaults.patterns,
+            declarations.index_defaults.vocab_codec,
+        ))
+        .expect("typed backup policy");
         sparkles_backup::RunConfig {
             effective: Some(sparkles_backup::ConfigSnapshot {
                 generation: generation.number,
+                configuration_digest: Some(sparkles_backup::blob::blob_id(&policy)),
                 read_only: st.read_only,
                 auth_enabled: st.auth.is_some(),
                 backup_declared: st.backup.as_ref().is_some_and(|b| b.config_path.is_some()),

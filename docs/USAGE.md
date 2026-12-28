@@ -3405,6 +3405,8 @@ Server restore places backup policies, repository registrations and their storag
 notifications, watches, connections, `models.json` and dataset embedding settings under
 `restore-paused/`. Each dataset also has its own quarantine for Git sync, GraphRAG,
 memory and automatic ontology classification, including on standalone restore.
+Standalone restore keeps the original embedding configuration in the dataset's
+`restore-paused/vector.json` and leaves vector search available.
 The [recovery guide](deploy/backup-and-replication.md#dataset-configuration-and-recovery)
 covers the checklist, configuration provenance and atomic restore on a mounted volume.
 

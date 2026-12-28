@@ -292,7 +292,8 @@ pub(crate) fn capture(
     }
     drop(guard);
     if let Some(before) = before {
-        if before.effective != config().effective {
+        let after = config();
+        if before.effective != after.effective || before.key_set() != after.key_set() {
             return Err(BackupError::new(
                 Code::InvalidRequest,
                 "server configuration changed during capture, retry",
@@ -453,12 +454,12 @@ pub(crate) fn check_download(
     Ok((quarantined, provenance))
 }
 
-/// Disable both direct URLs and named providers before opening a run member.
+/// Disable both direct URLs and named providers before opening any restored store.
 /// Keep the original bytes for reinstatement and leave vector search available.
-pub(crate) fn pause_embeddings(dir: &Path, paused: &Path, name: &str) -> Result<()> {
+pub(crate) fn pause_embeddings(dir: &Path, original: &Path) -> Result<bool> {
     use sparkles_core::vector::{VectorConfigFile, config::CONFIG_FILE};
     let Some(bytes) = read(dir, CONFIG_FILE)? else {
-        return Ok(());
+        return Ok(false);
     };
     let mut config: VectorConfigFile =
         serde_json::from_slice(&bytes).map_err(|e| BackupError::invalid_backup(CONFIG_FILE, e))?;
@@ -470,13 +471,12 @@ pub(crate) fn pause_embeddings(dir: &Path, paused: &Path, name: &str) -> Result<
         .values()
         .all(|index| index.embedding.is_none())
     {
-        return Ok(());
+        return Ok(false);
     }
     for index in config.indexes.values_mut() {
         index.embedding = None;
     }
-    let original = paused.join("databases").join(name);
-    fs::create_dir_all(&original)?;
+    fs::create_dir_all(original)?;
     let active = dir.join(CONFIG_FILE);
     #[cfg(unix)]
     {
@@ -488,5 +488,5 @@ pub(crate) fn pause_embeddings(dir: &Path, paused: &Path, name: &str) -> Result<
         active,
         serde_json::to_vec_pretty(&config).expect("vector settings serialize"),
     )?;
-    Ok(())
+    Ok(true)
 }

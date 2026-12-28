@@ -2995,8 +2995,84 @@ fn remote_commands_wait_for_tasks_and_restore_the_server_offline() {
     assert_eq!(sparkles::Catalog::inspect(&restored).unwrap().len(), 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn offline_capture_refuses_links_before_writing_or_reading_through_them() {
+    use std::{fs, os::unix::fs::symlink};
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    let actual = h.join("actual");
+    fs::create_dir(&actual).unwrap();
+    let capture = || {
+        run_in(
+            h,
+            &[
+                "backup",
+                "create",
+                "--data",
+                s(&data),
+                "--whole-server",
+                "--repo",
+                "memory://",
+                "--name",
+                "nightly",
+            ],
+        )
+    };
+    symlink(&actual, &data).unwrap();
+    let output = capture();
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("symbolic links"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!actual.join("catalog.lock").exists());
+    fs::remove_file(&data).unwrap();
+    fs::create_dir(&data).unwrap();
+    let lock = data.join("catalog.lock");
+    let sentinel = actual.join("sentinel");
+    fs::write(&sentinel, "untouched").unwrap();
+    symlink(&sentinel, &lock).unwrap();
+    assert!(!capture().status.success());
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
+    fs::remove_file(lock).unwrap();
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        catalog.create("wiki", &Default::default()).unwrap();
+    }
+    // Valid metadata reached through a link must be refused even when the
+    // catalog and the dataset directory themselves are regular directories.
+    for path in [
+        "databases/wiki/dataset.json",
+        "databases/wiki",
+        "databases",
+        "config.json",
+    ] {
+        let original = data.join(path);
+        let outside = actual.join("outside");
+        fs::rename(&original, &outside).unwrap();
+        symlink(&outside, &original).unwrap();
+        assert!(!capture().status.success(), "followed {path}");
+        fs::remove_file(&original).unwrap();
+        fs::rename(&outside, &original).unwrap();
+    }
+    let output = capture();
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
 #[test]
 fn restored_server_sends_no_embeddings_until_reinstated() {
+    check_paused_startup(true);
+}
+
+#[test]
+fn restored_standalone_sends_no_embeddings_until_reinstated() {
+    check_paused_startup(false);
+}
+
+fn check_paused_startup(whole: bool) {
     use sparkles::vector::embed::mock::MockProvider;
     use std::fs;
 
@@ -3027,36 +3103,82 @@ fn restored_server_sends_no_embeddings_until_reinstated() {
     let path = "databases/wiki/vector.json";
     fs::write(data.join(path), &vectors).unwrap();
     fs::write(data.join("models.json"), models).unwrap();
+    let configs = [
+        ("git-sync.json", r#"{"formatVersion":1,"remotes":{}}"#),
+        ("graphrag.json", r#"{"format":1}"#),
+        (
+            "memory.json",
+            r#"{"format":2,"scratchBranches":{"ttl":"1d"}}"#,
+        ),
+        ("ontology-classify.json", r#"{"format":1}"#),
+    ];
+    let db = data.join("databases/wiki");
+    for (file, contents) in configs {
+        fs::write(db.join(file), contents).unwrap();
+    }
     expect(h, &["repo", "add", "src", "--path", s(&h.join("repo"))], 0);
-    expect(
-        h,
-        &[
-            "backup",
-            "create",
-            "--data",
-            s(&data),
-            "--whole-server",
-            "--repo",
-            "src",
-            "--name",
-            "nightly",
-        ],
-        0,
-    );
-    expect(
-        h,
-        &[
-            "backup",
-            "restore-server",
-            "nightly",
-            "--data",
-            s(&out),
-            "--repo",
-            "src",
-        ],
-        0,
-    );
-
+    if whole {
+        expect(
+            h,
+            &[
+                "backup",
+                "create",
+                "--data",
+                s(&data),
+                "--whole-server",
+                "--repo",
+                "src",
+                "--name",
+                "nightly",
+            ],
+            0,
+        );
+        expect(
+            h,
+            &[
+                "backup",
+                "restore-server",
+                "nightly",
+                "--data",
+                s(&out),
+                "--repo",
+                "src",
+            ],
+            0,
+        );
+    } else {
+        expect(
+            h,
+            &[
+                "backup",
+                "create",
+                "--loc",
+                s(&db),
+                "--repo",
+                "src",
+                "--name",
+                "nightly",
+            ],
+            0,
+        );
+        expect(
+            h,
+            &[
+                "backup",
+                "restore",
+                "nightly",
+                "--data",
+                s(&out),
+                "--as",
+                "wiki",
+                "--repo",
+                "src",
+            ],
+            0,
+        );
+    }
+    let restored = out.join("databases/wiki");
+    let local = restored.join("restore-paused");
     let start = || Server::start_with(&out, &["--outbound-allow-private"]);
     let wait_for_request = || {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3070,6 +3192,17 @@ fn restored_server_sends_no_embeddings_until_reinstated() {
     };
     {
         let server = start();
+        let status = server.get("/$/datasets/wiki");
+        let files = status["restoredFrom"]["quarantined"].as_array().unwrap();
+        for (file, contents) in configs {
+            assert!(!restored.join(file).exists(), "activated {file}");
+            assert_eq!(fs::read_to_string(local.join(file)).unwrap(), contents);
+            assert!(files.contains(&J::String(format!("restore-paused/{file}"))));
+        }
+        assert_eq!(
+            files.contains(&J::String("restore-paused/vector.json".into())),
+            !whole
+        );
         let index = server.get("/$/vector/wiki/names");
         if !index["embedding"].is_null() {
             wait_for_request();
@@ -3081,10 +3214,17 @@ fn restored_server_sends_no_embeddings_until_reinstated() {
     assert_eq!(mock.state().requests, 0);
     assert!(!out.join("models.json").exists());
     let paused = out.join("restore-paused");
-    assert_eq!(fs::read(paused.join(path)).unwrap(), vectors);
-    assert_eq!(fs::read(paused.join("models.json")).unwrap(), models);
-    fs::copy(paused.join(path), out.join(path)).unwrap();
-    fs::copy(paused.join("models.json"), out.join("models.json")).unwrap();
+    let original = if whole {
+        paused.join(path)
+    } else {
+        local.join("vector.json")
+    };
+    assert_eq!(fs::read(&original).unwrap(), vectors);
+    fs::copy(original, out.join(path)).unwrap();
+    if whole {
+        assert_eq!(fs::read(paused.join("models.json")).unwrap(), models);
+        fs::copy(paused.join("models.json"), out.join("models.json")).unwrap();
+    }
     let _server = start();
     wait_for_request();
     assert_eq!(mock.state().inputs, ["private text"]);

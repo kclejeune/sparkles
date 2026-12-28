@@ -4266,7 +4266,7 @@ pub(crate) fn open_nofollow_read(path: &Path, what: &str) -> Result<Option<File>
         use std::os::unix::fs::OpenOptionsExt;
         match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
         {
             Ok(file) => file,

@@ -3250,6 +3250,8 @@ fn capture_closed(
     cli: &Cli,
 ) -> Result<Source> {
     use crate::resources::export::{self, DatasetCut, Versions};
+    sparkles_backup::restore::check_directory(loc)?;
+    sparkles_backup::restore::check_directory(&loc.join("dataset.json"))?;
     let (resources, catalog_name) = license.catalog(loc)?;
     let catalog = export::read(&resources);
     let check = |main: &sparkles::store::Store,
@@ -3315,6 +3317,11 @@ fn create_catalog(
     license: &crate::resources::export::LocalArgs,
     quiet: QuietArg,
 ) -> Result<()> {
+    // The lock writes a PID. Reject linked roots and leaves before that write
+    // and before inspecting any member metadata, even for a partial selection.
+    for entry in ["catalog.lock", "config.json", "databases"] {
+        sparkles_backup::restore::check_directory(&data.join(entry))?;
+    }
     let _lock = sparkles::catalog::lock_data_dir(data).map_err(busy_catalog)?;
     if !data.join("config.json").is_file() {
         bail!("missing catalog config.json");

@@ -116,7 +116,15 @@ Standalone, multi-dataset and server restores put `git-sync.json`, `graphrag.jso
 `memory.json` and `ontology-classify.json` under `restore-paused/` inside each restored
 dataset. The `quarantined` list in the restore report and each dataset's `restore.json`
 identifies files to review. With the server stopped, check destinations, credentials and
-job policies before moving a selected file back to the dataset root.
+job policies before moving a selected file back to the dataset root. Git sync
+settings require an integer `formatVersion` and must fit within 1 MiB.
+
+Restore removes embedding providers from the active `vector.json` before the
+first open. Existing vector indexes remain searchable. A standalone restore keeps
+the original file in the dataset's `restore-paused/vector.json`. A server or
+multi-dataset restore keeps it under `restore-paused/databases/NAME/vector.json`
+in the catalog. Review the provider and restore its model configuration before
+reinstating the original file.
 
 Whole-server runs require `config-provenance/1` for a checked advisory blob. The local
 inspection command shows the recovery checklist and the known configuration facts.
@@ -127,6 +135,9 @@ sparkles backup inspect RUN --repo REPO --json
 
 Online captures record the accepted generation, counts of declarations and locks,
 policy flags and fingerprints of keys that open the captured sealed values.
+The configuration digest covers selected access flags, limits, timeouts and index
+defaults. It excludes paths, credentials and URLs. A live capture fails if the
+key set changes during capture or a sealed value has no matching key.
 Offline captures mark unavailable facts as unknown. The checklist warns
 when the Sparkles version or platform differs. Restore never installs the provenance
 file. Keep deployment inputs and historical keys separately.
@@ -149,8 +160,9 @@ sparkles backup restore NAME --repo REPO --to /data/books
 
 The staging directory and target share a parent on the volume. A single rename
 publishes the checked directory and Sparkles syncs its parent. The mount root and
-`lost+found` stay in place. Preserve an existing
-root layout until its data has been migrated. Use regular configuration files inside
+`lost+found` stay in place. If the parent sync fails after the rename, the complete
+child remains visible and its durability is uncertain. Check it before retrying.
+Preserve an existing root layout until its data has been migrated. Use regular configuration files inside
 the data directory and mount external declarations separately.
 
 ## Replication

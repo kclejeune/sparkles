@@ -259,12 +259,11 @@ impl Repository {
         if let Err(e) = o
             .ctl
             .check()
-            .and_then(|()| Ok(std::fs::rename(&stage, &target)?))
+            .and_then(|()| publish_child(&stage, &target, parent))
         {
             remove_dir(&stage);
             return Err(e);
         }
-        sync_dir(parent)?;
         Ok(report)
     }
 
@@ -480,9 +479,11 @@ impl Repository {
         drop(inventory);
         o.ctl.check()?;
 
-        if let Some(paused) = paused {
-            crate::run::pause_embeddings(tmp, paused, &m.dataset.name)?;
-        }
+        let originals = match paused {
+            Some(root) => root.join("databases").join(&m.dataset.name),
+            None => tmp.join("restore-paused"),
+        };
+        let embeddings = crate::run::pause_embeddings(tmp, &originals)?;
         let source = ForkedFrom {
             id: m.dataset.id,
             seq: m.commit.seq,
@@ -499,11 +500,14 @@ impl Repository {
             .chain(m.dataset.branch.as_ref().map(|b| b.next_ordinal))
             .max()
             .filter(|n| *n > 1);
-        let quarantined: Vec<_> = m
+        let mut quarantined: Vec<_> = m
             .files
             .iter()
             .filter_map(|f| crate::dataset_config::paused(&f.path))
             .collect();
+        if embeddings && paused.is_none() {
+            quarantined.push("restore-paused/vector.json".into());
+        }
         let record = RestoreRecord {
             quarantined: quarantined.clone(),
             restore_format: 1,
@@ -1111,6 +1115,18 @@ fn sync_file(path: &Path) -> std::io::Result<()> {
         .sync_all()
 }
 
+// A failed rename leaves the stage for the caller to remove. Once renamed
+// the complete child remains visible even if the durability barrier fails.
+fn publish_child(stage: &Path, target: &Path, parent: &Path) -> Result<()> {
+    #[cfg(test)]
+    tests::publication_step("rename")?;
+    std::fs::rename(stage, target)?;
+    #[cfg(test)]
+    tests::publication_step("sync")?;
+    sync_dir(parent)?;
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
@@ -1213,9 +1229,7 @@ fn swap_dir_with(
         .transpose()?;
     check_not_migrating(target)?;
     if !target.exists() {
-        std::fs::rename(restored, target)?;
-        sync_dir(&parent)?;
-        return Ok(());
+        return publish_child(restored, target, &parent);
     }
     let lock = lock_database(target)?;
     check_not_migrating(target)?;

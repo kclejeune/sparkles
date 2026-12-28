@@ -811,6 +811,20 @@ mod capture_tests {
         (dir, st, b, opts)
     }
 
+    #[test]
+    fn configuration_digest_tracks_policy_without_recording_deployment_paths() {
+        let (_dir, mut st, _b, _opts) = fixture();
+        let snapshot = |st: &AppState| st.settings.backup_config(st).effective.unwrap();
+        let before = snapshot(&st);
+        assert_eq!(before.configuration_digest.as_ref().unwrap().len(), 64);
+        st.data_dir = "https://private:password@host/path?token=secret".into();
+        assert_eq!(snapshot(&st), before);
+        st.default_timeout += Duration::from_secs(1);
+        let after = snapshot(&st);
+        assert_eq!(before.generation, after.generation);
+        assert_ne!(before.configuration_digest, after.configuration_digest);
+    }
+
     fn restore_members(
         b: &BackupState,
         members: Vec<(sparkles_backup::Source, CreateOptions)>,

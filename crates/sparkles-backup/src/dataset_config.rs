@@ -18,6 +18,14 @@ pub(crate) fn paused(path: &str) -> Option<String> {
 // Validate the final selection, including any memory-backed overrides. The
 // schema is a separate payload only for an uploaded (not graph-backed) setting.
 fn check_json(path: &str, bytes: &[u8], schema: bool) -> Result<()> {
+    if path == "git-sync.json" {
+        return sparkles_core::formats::check_git_sync_backup(bytes).map_err(|e| match e {
+            sparkles_core::Error::Unsupported(reason) => {
+                BackupError::new(Code::IncompatibleFormat, reason)
+            }
+            _ => BackupError::invalid_backup(path, "invalid Git sync configuration"),
+        });
+    }
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|_| BackupError::invalid_backup(path, "invalid dataset settings JSON"))?;
     sparkles_core::formats::check_settings(path, &value).map_err(|e| match e {
