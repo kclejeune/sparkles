@@ -242,7 +242,7 @@ const DISK_BYTES: &[(&str, &str)] = &[(
 )];
 
 /// The catalog's vocabularies: of the public graph, of the hidden one and of both.
-const CATALOG: [&str; 3] = ["pubres", "hidres", "mixres"];
+const CATALOG: [&str; 4] = ["pubres", "hidres", "mixres", "dsres"];
 
 fn schema(report: &str) -> Vec<String> {
     [
@@ -542,20 +542,20 @@ pub(super) fn matrix() -> Vec<Row> {
         on("/$/watches/{id}", "DELETE", Unmet),
         on("/$/watches/{id}/matches", "GET", Unmet),
         on("/$/watches/{id}/seen", "POST", Unmet),
-        on("/$/resources", "GET", Plain).get(["/$/resources", "/$/resources?format=turtle"]),
+        on("/$/resources", "GET", View).get(["/$/resources", "/$/resources?format=turtle"]),
         on("/$/resources", "POST", Open),
-        on("/$/resources/{id}", "GET", Plain)
+        on("/$/resources/{id}", "GET", View)
             .get(CATALOG.map(|r| format!("/$/resources/{r}")))
             .get(CATALOG.map(|r| format!("/$/resources/{r}?format=turtle"))),
         on("/$/resources/{id}", "PUT DELETE", Unmet),
         on("/$/resources/{id}/versions", "POST", Unmet),
         on("/$/resources/{id}/versions/{version}", "DELETE", Unmet),
         on("/$/resources/{id}/acceptance", "POST DELETE", Unmet),
-        on("/$/resources/{id}/license", "GET", Plain)
+        on("/$/resources/{id}/license", "GET", View)
             .get(CATALOG.map(|r| format!("/$/resources/{r}/license"))),
-        on("/$/resources/{id}/notice", "GET", Plain)
+        on("/$/resources/{id}/notice", "GET", View)
             .get(CATALOG.map(|r| format!("/$/resources/{r}/notice"))),
-        on("/$/resources/{id}/header", "GET", Plain)
+        on("/$/resources/{id}/header", "GET", View)
             .get(CATALOG.map(|r| format!("/$/resources/{r}/header"))),
         on("/$/resources/{id}/recipes", "GET", Plain)
             .get(CATALOG.map(|r| format!("/$/resources/{r}/recipes"))),

@@ -356,13 +356,24 @@ impl View {
             .is_none_or(|p| p.can(name, Level::Read))
     }
 
-    /// Whether the caller may know that the dataset `name` holds the graph `graph`. A
-    /// caller whose grants leave the graph out learns its name nowhere else.
+    /// Whether the caller may know that the dataset `name` holds the graph `graph`, since
+    /// its grants show it the graph through queries, Graph Store reads or the dataset's
+    /// description. A grant can cover one of these endpoints alone. The licence of a graph
+    /// applies to a caller who reads it through any of them.
     pub fn reads_graph(&self, name: &str, graph: &str) -> bool {
         self.principal.as_ref().is_none_or(|p| {
-            p.can(name, Level::Read)
-                && p.view(name, Endpoint::Info)
-                    .is_none_or(|v| v.read.allows_named_iri(graph))
+            [
+                Endpoint::Query,
+                Endpoint::GspR,
+                Endpoint::GspRw,
+                Endpoint::Info,
+            ]
+            .into_iter()
+            .any(|e| {
+                p.can_at(name, e, Level::Read)
+                    && p.view(name, e)
+                        .is_none_or(|v| v.read.allows_named_iri(graph))
+            })
         })
     }
 

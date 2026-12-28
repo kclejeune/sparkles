@@ -752,11 +752,11 @@ async fn header_read(
         }
         let mut graphs = Vec::new();
         for l in &r.input.graphs {
-            if !p.can_at(
-                &l.dataset,
-                crate::auth::Endpoint::Query,
-                crate::auth::Level::Read,
-            ) || !view.reads_graph(&l.dataset, &l.graph)
+            // the header is read with a query, so a grant for queries has to show the graph
+            use crate::auth::{Endpoint, Level};
+            if !p.can_at(&l.dataset, Endpoint::Query, Level::Read)
+                || p.view(&l.dataset, Endpoint::Query)
+                    .is_some_and(|v| !v.read.allows_named_iri(&l.graph))
             {
                 continue;
             }

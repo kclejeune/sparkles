@@ -74,6 +74,8 @@ struct Hidden {
     graph: &'static str,
     graph_mark: &'static str,
     graph_items: usize,
+    /// The licence of the source that the hidden graph was built from.
+    graph_license: &'static str,
     triple_mark: &'static str,
     triple_items: usize,
 }
@@ -82,6 +84,7 @@ const BASE: Hidden = Hidden {
     graph: SECRET,
     graph_mark: "zqgrapha",
     graph_items: 2,
+    graph_license: "ODbL-1.0",
     triple_mark: "zqtriplea",
     triple_items: 2,
 };
@@ -91,6 +94,7 @@ const OTHER_GRAPH: Hidden = Hidden {
     graph: "urn:secret:other",
     graph_mark: "zqgraphb",
     graph_items: 5,
+    graph_license: "CC-BY-NC-4.0",
     triple_mark: "zqtripleb",
     triple_items: 4,
 };
@@ -328,10 +332,21 @@ async fn server(h: Hidden) -> AuthServer {
     let grants: Vec<J> = ["cgraph", "ctriple", "cwriter"]
         .iter()
         .flat_map(|u| {
-            ["pubres", "mixres"]
+            ["pubres", "mixres", "dsres"]
                 .map(|r| json!({ "subject": format!("user:{u}"), "scope": r, "tier": "read-only" }))
         })
         .collect();
+    let source = |id: &str, license: &str| {
+        json!({ "id": id, "kind": "source", "title": format!("Title of {id}"),
+                "license": license, "versions": [{ "version": "1" }] })
+    };
+    // built from one source for each graph, whose licences then apply to the graphs
+    let hidden_source = format!("{m}src");
+    let built = json!({ "id": "dsres", "kind": "dataset", "title": "dsres", "license": "CC0-1.0",
+        "dataset": "canary", "versions": [{ "version": "1", "graphs": [
+            { "graph": PUBLIC, "sources": [{ "resource": "pubsrc", "version": "1" }] },
+            { "graph": g, "sources": [{ "resource": hidden_source, "version": "1" }] },
+        ] }] });
     let view = format!("SELECT ?s ?o WHERE {{ GRAPH <{g}> {{ ?s <{NS}knows> ?o }} }}");
     for (method, uri, body) in [
         ("PUT", "/$/text/canary", json!({})),
@@ -374,6 +389,13 @@ async fn server(h: Hidden) -> AuthServer {
             "/$/resources",
             vocabulary("mixres", "mix", mixed_ns, &[PUBLIC, g]),
         ),
+        ("POST", "/$/resources", source("pubsrc", "CC-BY-4.0")),
+        (
+            "POST",
+            "/$/resources",
+            source(&hidden_source, h.graph_license),
+        ),
+        ("POST", "/$/resources", built),
         ("PUT", "/$/source-grants", json!({ "grants": grants })),
     ] {
         set_up(method, uri, matrix::JSON, body.to_string()).await;
@@ -587,4 +609,115 @@ async fn no_answer_depends_on_hidden_data() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The catalog names the graphs of a dataset and the licences that apply to them. Each
+/// caller gets all of those of the graphs it reads, and nothing of the others.
+#[cfg(all(
+    feature = "cypher",
+    feature = "geo",
+    feature = "graphql",
+    feature = "ontology",
+    feature = "text"
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_catalog_shows_each_caller_the_graphs_it_reads() {
+    let s = server(BASE).await;
+    let get = async |user: &str, uri: &str| {
+        let r = send(&s.app, Some(user), &Probe::new("GET", uri, "", "")).await;
+        assert_eq!(r.status, StatusCode::OK, "{user} {uri}: {}", r.text());
+        r
+    };
+    // the values of `key` in the objects of a list
+    let each = |list: &J, key: &str| -> Vec<String> {
+        let list = list.as_array().unwrap_or_else(|| panic!("no list: {list}"));
+        list.iter()
+            .map(|x| x[key].as_str().unwrap().to_string())
+            .collect()
+    };
+    let public = json!({ "graph": PUBLIC, "class": "attribution", "redistributable": true,
+        "obligations": ["dsres 1", "pubsrc 1"] });
+    let secret = json!({ "graph": SECRET, "class": "share-alike", "redistributable": true,
+        "obligations": ["dsres 1", "zqgraphasrc 1"] });
+    for (user, reads_secret) in [
+        ("cgraph", false),
+        ("cwriter", false),
+        ("ctriple", true),
+        ("alice", true),
+    ] {
+        let shown = |public: J, secret: J| {
+            if reads_secret {
+                vec![public, secret]
+            } else {
+                vec![public]
+            }
+        };
+        let names = shown(json!(PUBLIC), json!(SECRET));
+        let r = get(user, "/$/resources/dsres/license").await.json();
+        assert_eq!(
+            r["graphs"],
+            json!(shown(public.clone(), secret.clone())),
+            "{user}"
+        );
+        let mut licences: Vec<(String, String)> = each(&r["obligations"], "resource")
+            .into_iter()
+            .zip(each(&r["obligations"], "license"))
+            .collect();
+        licences.sort();
+        let mut want = vec![("dsres", "CC0-1.0"), ("pubsrc", "CC-BY-4.0")];
+        if reads_secret {
+            want.push(("zqgraphasrc", "ODbL-1.0"));
+        }
+        let want: Vec<_> = want
+            .iter()
+            .map(|(r, l)| (r.to_string(), l.to_string()))
+            .collect();
+        assert_eq!(licences, want, "{user}");
+        let class = if reads_secret {
+            "share-alike"
+        } else {
+            "attribution"
+        };
+        assert_eq!(r["class"], class, "{user}");
+
+        // the title and the page of a source need a catalog grant for it, and a licence
+        // names its graphs unless it covers all that the caller reads
+        let part = |id: &str, licence: &str, class: &str, graph: &str| {
+            let mut s = if user == "alice" {
+                let page = format!("https://spdx.org/licenses/{licence}.html");
+                format!("\nTitle of {id} 1 ({id})\n  Licence: {licence} ({class})\n  {page}\n")
+            } else {
+                format!("\n{id} 1 ({id})\n  Licence: {licence} ({class})\n")
+            };
+            if reads_secret {
+                s += &format!("  Graphs: {graph}\n");
+            }
+            s
+        };
+        let mut want = "NOTICE for dsres (dsres version 1)\n\n\
+             This data combines material under the licences below.\n\n\
+             dsres 1 (dsres)\n  Licence: CC0-1.0 (open)\n  \
+             https://spdx.org/licenses/CC0-1.0.html\n"
+            .to_string();
+        want += &part("pubsrc", "CC-BY-4.0", "attribution", PUBLIC);
+        if reads_secret {
+            want += &part("zqgraphasrc", "ODbL-1.0", "share-alike", SECRET);
+        }
+        let notice = get(user, "/$/resources/dsres/notice").await.text();
+        assert_eq!(notice, want, "{user}");
+
+        let r = get(user, "/$/resources/dsres").await.json();
+        let graphs = each(&r["versions"][0]["graphs"], "graph");
+        assert_eq!(json!(graphs), json!(names), "{user}");
+        let r = get(user, "/$/resources/mixres").await.json();
+        assert_eq!(json!(each(&r["graphs"], "graph")), json!(names), "{user}");
+
+        let r = get(user, "/$/resources/mixres/header").await.json();
+        assert_eq!(json!(each(&r["graphs"], "graph")), json!(names), "{user}");
+        assert_eq!(r["graphs"][0]["header"], format!("{NS}onto"), "{user}: {r}");
+        if reads_secret {
+            // the hidden graph has no ontology header
+            assert_eq!(r["graphs"][1]["found"], false, "{user}: {r}");
+        }
+    }
 }

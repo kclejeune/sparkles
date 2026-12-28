@@ -9091,7 +9091,10 @@ depends on a hidden resource answers `409 hidden-dependency`.
 
 A record, its RDF description, its header report and its licence report leave out the
 datasets and the graphs that the caller may not read, and writing the record back keeps
-them. The entity tag covers the whole record.
+them. A graph counts as read when the caller's grants show it through queries, Graph Store
+reads or the dataset's description, so a grant for one of these endpoints is enough. The
+header report reads its graphs with queries and needs a grant for them. The entity tag
+covers the whole record.
 
 Each record carries `access` with the caller's `tier` and the `actions` it may take now. A
 list carries `access` with `admin` and `create`, the id scopes in which the caller may

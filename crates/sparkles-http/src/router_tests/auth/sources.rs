@@ -370,6 +370,123 @@ async fn a_graph_reader_gets_the_notice_of_a_hidden_source_without_its_url() {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
+/// A grant can cover one endpoint alone. The licences of a graph that it shows still apply,
+/// and a catalog grant takes none of them away.
+#[tokio::test]
+async fn a_catalog_grant_leaves_out_no_licence_of_a_graph_the_caller_reads() {
+    let user = |name: &str, grants: &[(&str, &str)]| {
+        let password = user_pw(name);
+        let grants: String = grants
+            .iter()
+            .map(|(endpoint, graph)| {
+                format!(
+                    "[[users.grants]]\ndataset = \"wiki\"\nlevel = \"read\"\n\
+                     endpoints = [\"{endpoint}\"]\ngraphs = [\"{graph}\"]\n"
+                )
+            })
+            .collect();
+        format!("[[users]]\nname = \"{name}\"\npassword = \"{password}\"\n{grants}\n")
+    };
+    let s = build_extra(
+        [
+            user("lquery", &[("query", "urn:g1")]),
+            user("lgsp", &[("gsp-r", "urn:g1")]),
+            user("linfo", &[("info", "urn:g1")]),
+            user("lboth", &[("query", "urn:g1"), ("info", "urn:g2")]),
+            user("lshacl", &[("shacl", "urn:g1")]),
+        ]
+        .concat(),
+    );
+    for id in ["src1", "src2"] {
+        add(&s, source(id, &format!("https://origin.example/{id}.nt"))).await;
+    }
+    let of = |n: u8| {
+        json!({"graph": format!("urn:g{n}"),
+            "sources": [{"resource": format!("src{n}"), "version": "1"}]})
+    };
+    let built = json!({"id": "built", "kind": "dataset", "title": "Built", "dataset": "wiki",
+        "license": "CC0-1.0", "versions": [{"version": "1", "graphs": [of(1), of(2)]}]});
+    add(&s, built).await;
+    let vocabulary = json!({"id": "voc", "kind": "vocabulary", "title": "Voc", "graphs": [
+        {"dataset": "wiki", "graph": "urn:g1"}, {"dataset": "wiki", "graph": "urn:g2"}]});
+    add(&s, vocabulary).await;
+    let graphs = |list: &J| -> Vec<String> {
+        let list = list.as_array().into_iter().flatten();
+        list.map(|g| g["graph"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let get = async |user: &str, path: &str| {
+        send(&s, user, "GET", &format!("/$/resources/{path}"), None).await
+    };
+    type Graphs = &'static [&'static str];
+    // the graphs of the licence report without a catalog grant, those with one, and those
+    // whose header is read, which takes a query
+    let none: Graphs = &[];
+    let cases: [(&str, Option<Graphs>, Graphs, Graphs); 5] = [
+        ("lquery", Some(&["urn:g1"]), &["urn:g1"], &["urn:g1"]),
+        ("lgsp", None, &["urn:g1"], none),
+        ("linfo", None, &["urn:g1"], none),
+        (
+            "lboth",
+            Some(&["urn:g1"]),
+            &["urn:g1", "urn:g2"],
+            &["urn:g1"],
+        ),
+        ("lshacl", None, none, none),
+    ];
+    let reported = |r: &R| -> (Vec<String>, Vec<String>) {
+        let r = r.json();
+        let sources = r["obligations"].as_array().unwrap().iter();
+        let sources = sources.map(|o| o["resource"].as_str().unwrap().to_string());
+        let sources = sources.filter(|id| id != "built").collect();
+        (graphs(&r["graphs"]), sources)
+    };
+    let sources = |graphs: &[&str]| -> Vec<String> {
+        graphs.iter().map(|g| g.replace("urn:g", "src")).collect()
+    };
+    for (user, want, _, _) in &cases {
+        for path in ["license", "notice"] {
+            let r = get(user, &format!("built/{path}")).await;
+            let status = want.map_or(StatusCode::NOT_FOUND, |_| StatusCode::OK);
+            assert_eq!(r.status, status, "{user} {path}: {}", r.text());
+        }
+        if let Some(want) = want {
+            let (graphs, srcs) = reported(&get(user, "built/license").await);
+            assert_eq!(graphs, *want, "{user}");
+            assert_eq!(srcs, sources(want), "{user}");
+        }
+    }
+    let grants: Vec<(String, &str)> = cases
+        .iter()
+        .flat_map(|c| ["built", "voc"].map(|id| (format!("user:{}", c.0), id)))
+        .collect();
+    let grants: Vec<(&str, &str, &str)> = grants
+        .iter()
+        .map(|(user, id)| (user.as_str(), *id, "read-only"))
+        .collect();
+    grant(&s, &grants).await;
+    for (user, _, want, headers) in &cases {
+        let (graphs_of, srcs) = reported(&get(user, "built/license").await);
+        assert_eq!(graphs_of, *want, "{user}");
+        assert_eq!(srcs, sources(want), "{user}");
+        let notice = get(user, "built/notice").await.text();
+        for n in 1..=2 {
+            let there = want.contains(&format!("urn:g{n}").as_str());
+            assert_eq!(
+                notice.contains(&format!("src{n}")),
+                there,
+                "{user}: {notice}"
+            );
+        }
+        let r = get(user, "built").await.json();
+        assert_eq!(graphs(&r["versions"][0]["graphs"]), *want, "{user}: {r}");
+        let r = get(user, "voc").await.json();
+        assert_eq!(graphs(&r["graphs"]), *want, "{user}: {r}");
+        let r = get(user, "voc/header").await.json();
+        assert_eq!(graphs(&r["graphs"]), *headers, "{user}: {r}");
+    }
+}
+
 /// An origin that sends the headers and then waits for `release` before the body.
 async fn withheld() -> (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
