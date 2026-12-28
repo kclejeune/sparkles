@@ -182,6 +182,7 @@ async fn graph_body(
     if let Some(sources) = &opts.cancellation {
         cancel = cancel.with_sources(sources.clone());
     }
+    let control = stream::StreamControl::for_export(cancel.flag(), opts.deadline);
     let ctl = sparkles::task::Control {
         cancel,
         deadline: opts.deadline,
@@ -380,7 +381,7 @@ async fn graph_body(
     let timeouts = stream_timeouts(&st);
     let (name, st) = (ds.name.clone(), Arc::downgrade(&st));
     drop(ds);
-    let body = stream::serialize_timed(limit, timeouts, write, move |end| {
+    let body = stream::serialize_controlled(limit, control, false, timeouts, write, move |end| {
         if let Some(st) = st.upgrade() {
             st.metrics
                 .add_response_bytes(Some(&name), Op::Gsp, end.bytes);
@@ -1579,10 +1580,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn gsp_stream_holds_cancellation_until_the_reader_disconnects() {
-        use std::sync::atomic::Ordering;
-        let (_dir, st, ds) = gsp_fixture();
+    fn load_stream_fixture(ds: &Dataset) {
         let value = "x".repeat(4096);
         let nt: String = (0..1024)
             .map(|i| format!("<urn:s{i}> <urn:p> \"{value}\" .\n"))
@@ -1594,6 +1592,72 @@ mod tests {
                 None,
             )])
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn gsp_unread_stream_obeys_request_deadline_and_cancellation() {
+        use sparkles::sparql::progress::Outcome;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let (_dir, st, ds) = gsp_fixture();
+        load_stream_fixture(&ds);
+        // Four MiB cannot fit in the initial buffer and the bounded channel.
+        let bound = Duration::from_secs(3);
+        assert!(stream_timeouts(&st).idle > bound);
+        for cancel_early in [false, true] {
+            let (cancel, guard) = cancel_on_drop();
+            let opts = sparkles::sparql::QueryOptions {
+                cancel: Some(cancel.clone()),
+                timeout: Some(if cancel_early {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(500)
+                }),
+                ..Default::default()
+            };
+            let (body, whole, abort) = graph_body(
+                st.clone(),
+                ds.clone(),
+                ds.store.snapshot(),
+                Export::Dataset,
+                OutFormat::Rdf(RdfFormat::NQuads),
+                None,
+                None,
+                opts,
+                guard,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("GSP failed with {}", e.0));
+            assert!(whole.is_none());
+            let (send, recv) = tokio::sync::oneshot::channel();
+            abort.unwrap().bind_registration(move |cause| {
+                let _ = send.send(cause);
+            });
+            if cancel_early {
+                cancel.store(true, Ordering::Release);
+            }
+            let outcome = tokio::time::timeout(bound, recv)
+                .await
+                .expect("unread GSP response stalled")
+                .unwrap();
+            assert_eq!(
+                outcome,
+                if cancel_early {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Timeout
+                }
+            );
+            assert!(cancel.load(Ordering::Acquire));
+            drop(body);
+        }
+    }
+
+    #[tokio::test]
+    async fn gsp_stream_holds_cancellation_until_the_reader_disconnects() {
+        use std::sync::atomic::Ordering;
+        let (_dir, st, ds) = gsp_fixture();
+        load_stream_fixture(&ds);
         let (cancel, guard) = cancel_on_drop();
         let opts = sparkles::sparql::QueryOptions {
             cancel: Some(cancel.clone()),

@@ -165,25 +165,25 @@ pub struct SwitchWriter {
     queued_producer_gate: Option<Arc<super::algo::probe::Gate>>,
 }
 
-/// Controls for a native cursor's producer, including time spent waiting for a
-/// slow reader. Eager serialization keeps its existing blocking-send path.
-///
-/// The deadline counts the query's own time. A wait for room in the channel is added to
-/// the query's deadline pause, and one wait that lasts longer than the stall bound ends
-/// the stream as a timeout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeadlineScope {
+    /// A query pauses its execution clock while waiting for the reader.
+    Query,
+    /// An export keeps its absolute deadline when it switches to streaming.
+    Stream,
+    /// Task results also time delivery of bodies below the switch threshold.
+    WholeBody,
+}
+
 #[derive(Clone)]
 pub(super) struct StreamControl {
     cancel: Arc<AtomicBool>,
     deadline: Option<Instant>,
-    /// The nanoseconds the producer spent waiting for the reader. It is the query's
-    /// deadline pause, so a wait does not count against the deadline.
+    /// Reader wait time for metrics and the query execution clock.
     wait_ns: Arc<AtomicU64>,
     /// The longest the producer may wait for room in one stretch.
     stall: Option<Duration>,
-    /// Whether `cancel` and `deadline` end the whole transfer, read or unread, and not
-    /// only its producer. Such a body is timed however small it is, so its end is
-    /// reported once it is delivered.
-    whole_body: bool,
+    scope: DeadlineScope,
     #[cfg(test)]
     clock_advance_ns: Option<Arc<AtomicU64>>,
 }
@@ -193,7 +193,13 @@ impl StreamControl {
     /// `deadline`, although its reader has stopped or its last byte is already queued.
     pub(super) fn of_task(cancel: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
         Self {
-            whole_body: true,
+            scope: DeadlineScope::WholeBody,
+            ..Self::new(cancel, deadline, Default::default(), None)
+        }
+    }
+    pub(super) fn for_export(cancel: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
+        Self {
+            scope: DeadlineScope::Stream,
             ..Self::new(cancel, deadline, Default::default(), None)
         }
     }
@@ -208,7 +214,7 @@ impl StreamControl {
             deadline,
             wait_ns: pause,
             stall,
-            whole_body: false,
+            scope: DeadlineScope::Query,
             #[cfg(test)]
             clock_advance_ns: None,
         }
@@ -227,7 +233,11 @@ impl StreamControl {
         if let Some(d) = self.deadline {
             // the deadline counts the query's own time, not the time it waited for the
             // reader, and a deadline too far out to represent never passes
-            let paused = Duration::from_nanos(self.wait_ns.load(Ordering::Relaxed));
+            let paused = if self.scope == DeadlineScope::Query {
+                Duration::from_nanos(self.wait_ns.load(Ordering::Relaxed))
+            } else {
+                Duration::ZERO
+            };
             #[cfg(test)]
             let now = self
                 .clock_advance_ns
@@ -364,7 +374,11 @@ impl SwitchWriter {
             let pause = self.control.as_ref().map(|c| c.wait_ns.clone());
             let (producer, receiver) =
                 lifetime::Producer::new(rx, timeouts, cancel, self.held.take(), pause);
-            if let Some(control) = self.control.as_ref().filter(|c| c.whole_body) {
+            if let Some(control) = self
+                .control
+                .as_ref()
+                .filter(|c| c.scope != DeadlineScope::Query)
+            {
                 producer.bind_task(control.cancel.clone(), control.deadline);
             }
             self.timed = Some(producer);
@@ -400,7 +414,10 @@ impl SwitchWriter {
     fn switch_whole_body(&mut self) -> io::Result<()> {
         if self.tx.is_none()
             && self.signal.is_some()
-            && let Some(control) = self.control.as_ref().filter(|c| c.whole_body)
+            && let Some(control) = self
+                .control
+                .as_ref()
+                .filter(|c| c.scope == DeadlineScope::WholeBody)
         {
             control.check()?;
             self.switch()?;
@@ -649,10 +666,16 @@ impl SwitchWriter {
                 Err(mpsc::error::TrySendError::Full(returned)) => {
                     item = returned;
                     let began = Instant::now();
+                    let poll = Duration::from_millis(10);
+                    let wait = self
+                        .control
+                        .as_ref()
+                        .filter(|c| c.scope != DeadlineScope::Query)
+                        .and_then(|c| c.deadline)
+                        .map_or(poll, |d| poll.min(d.saturating_duration_since(began)));
                     let capacity = workers::stalled(|| {
-                        tokio::runtime::Handle::current().block_on(async {
-                            tokio::time::timeout(Duration::from_millis(10), tx.reserve()).await
-                        })
+                        tokio::runtime::Handle::current()
+                            .block_on(async { tokio::time::timeout(wait, tx.reserve()).await })
                     });
                     if let Some(control) = &self.control {
                         let ns = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -1096,10 +1119,13 @@ fn finish_producer<D>(
         });
         return;
     }
+    // The export handler reports buffered responses itself, including their
+    // row counts. Its completion callback only owns streamed responses.
+    let report_whole = control.is_some_and(|c| c.scope != DeadlineScope::Stream);
     match (sw.tx.take(), result) {
         (None, Ok(())) => {
             let body = sw.take_buffer();
-            if control.is_some() {
+            if report_whole {
                 // a whole body delivers every row it holds
                 sw.ledger.handed_over(sw.copied);
                 on_stream_end(StreamEnd {
@@ -1120,7 +1146,7 @@ fn finish_producer<D>(
             }
         }
         (None, Err(e)) => {
-            if control.is_some() {
+            if report_whole {
                 on_stream_end(StreamEnd {
                     bytes,
                     serialize_ms,

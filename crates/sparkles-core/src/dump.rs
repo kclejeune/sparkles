@@ -51,13 +51,12 @@ const CHUNK_MAX_ENTRY_BYTES: usize = 64 << 10;
 
 /// Flush threshold for sequential / HTTP streaming exports (256 KiB).
 const SEQ_FLUSH_BYTES: usize = 256 << 10;
-/// Maximum retained buffer capacity after flushing a sequential piece (2 MiB).
-const SEQ_RETAIN_CAP: usize = 2 << 20;
-
-/// Target maximum bytes per parallel worker piece before handing off to the writer (4 MiB).
+/// Each of the workers + 4 recycled buffers holds at most 4 MiB. The pool
+/// includes the buffer at the writer and the ones still being filled.
 const PAR_PIECE_MAX_BYTES: usize = 4 << 20;
-/// Maximum retained buffer capacity when returning a buffer to the parallel pool (6 MiB).
-const PAR_RETAIN_CAP: usize = 6 << 20;
+/// Aggregate capacity of all parallel output buffers. Vocabulary decoding
+/// and per-worker term caches are separate from this queue budget.
+const PAR_QUEUE_MAX_BYTES: usize = 64 << 20;
 
 /// Poll interval while waiting on the parallel queue so cancellation/deadlines wake promptly.
 const WAIT_POLL: Duration = Duration::from_millis(25);
@@ -77,6 +76,7 @@ struct TestParallelHooks {
     worker_delay: Option<Duration>,
     piece_max_bytes: Option<usize>,
     blocked_workers: Option<std::sync::Arc<AtomicUsize>>,
+    outstanding_capacity: Option<std::sync::Arc<AtomicUsize>>,
 }
 
 /// Output syntax supported by the fast snapshot exporter.
@@ -1048,37 +1048,10 @@ impl FormatMode {
             }
             Some(TextKey::Typed(lex, dt)) => {
                 match self {
-                    Self::NQuads | Self::NTriples => {
+                    _ if self.bare_literal(lex, dt) => out.extend_from_slice(lex.as_bytes()),
+                    Self::NQuads | Self::NTriples | Self::Turtle(_) | Self::TriG(_) => {
                         write_quoted_str_swar(lex, out);
-                        if dt != "http://www.w3.org/2001/XMLSchema#string" {
-                            out.extend_from_slice(b"^^<");
-                            out.extend_from_slice(dt.as_bytes());
-                            out.push(b'>');
-                        }
-                    }
-                    Self::Turtle(p) | Self::TriG(p) => {
-                        if dt == "http://www.w3.org/2001/XMLSchema#string" {
-                            write_quoted_str_swar(lex, out);
-                        } else if let Some(suffix) = dt.strip_prefix(XSD_PREFIX) {
-                            let bare = match suffix {
-                                "boolean" => is_turtle_boolean(lex),
-                                "integer" => is_turtle_integer(lex),
-                                "decimal" => is_turtle_decimal(lex),
-                                "double" => is_turtle_double(lex),
-                                _ => false,
-                            };
-                            if bare {
-                                out.extend_from_slice(lex.as_bytes());
-                            } else {
-                                write_quoted_str_swar(lex, out);
-                                out.extend_from_slice(b"^^");
-                                p.write_iri(dt, out);
-                            }
-                        } else {
-                            write_quoted_str_swar(lex, out);
-                            out.extend_from_slice(b"^^");
-                            p.write_iri(dt, out);
-                        }
+                        self.write_datatype(dt, out);
                     }
                     Self::Thrift { .. } => {
                         thrift_write_typed_lit(lex.as_bytes(), dt.as_bytes(), out);
@@ -1090,6 +1063,30 @@ impl FormatMode {
                 TermKindBits::Literal
             }
             None => self.format_special_key(key, out),
+        }
+    }
+
+    fn bare_literal(&self, lex: &str, dt: &str) -> bool {
+        self.is_terse()
+            && match dt.strip_prefix(XSD_PREFIX) {
+                Some("boolean") => is_turtle_boolean(lex),
+                Some("integer") => is_turtle_integer(lex),
+                Some("decimal") => is_turtle_decimal(lex),
+                Some("double") => is_turtle_double(lex),
+                _ => false,
+            }
+    }
+
+    fn write_datatype(&self, dt: &str, out: &mut Vec<u8>) {
+        if dt != "http://www.w3.org/2001/XMLSchema#string" {
+            out.extend_from_slice(b"^^");
+            if let Some(p) = self.prefixes() {
+                p.write_iri(dt, out);
+            } else {
+                out.push(b'<');
+                out.extend_from_slice(dt.as_bytes());
+                out.push(b'>');
+            }
         }
     }
 
@@ -1483,6 +1480,28 @@ impl FormatMode {
 // ===========================================================================
 
 struct WorkerState {
+    terms: TermCache,
+    last_g_bytes: Vec<u8>,
+    last_s_bytes: Vec<u8>,
+    last_sp_bytes: Vec<u8>,
+    scratch: Vec<u8>,
+    group: Option<Group>,
+}
+
+impl WorkerState {
+    fn new() -> Self {
+        Self {
+            terms: TermCache::new(),
+            last_g_bytes: Vec::with_capacity(128),
+            last_s_bytes: Vec::with_capacity(128),
+            last_sp_bytes: Vec::with_capacity(256),
+            scratch: Vec::with_capacity(256),
+            group: None,
+        }
+    }
+}
+
+struct TermCache {
     hot: HotTermCache,
     vocab_scratch: Vec<u8>,
     /// Uncached `(rank, id)` collected in Pass 1 for the current 4,096-row slice.
@@ -1493,15 +1512,9 @@ struct WorkerState {
     chunk_map: FxHashMap<Id, SliceRef>,
     /// Reusable scratch for formatting one term in Pass 2 / inline / Delta.
     tmp_term: Vec<u8>,
-    /// Reusable `(g, s, p)` run-length buffers.
-    last_g_bytes: Vec<u8>,
-    last_s_bytes: Vec<u8>,
-    last_sp_bytes: Vec<u8>,
-    /// Reusable object scratch for Protobuf length calculation.
-    pb_obj_buf: Vec<u8>,
 }
 
-impl WorkerState {
+impl TermCache {
     fn new() -> Self {
         Self {
             hot: HotTermCache::new(),
@@ -1511,10 +1524,6 @@ impl WorkerState {
             chunk_arena: Vec::with_capacity(128 << 10),
             chunk_map: FxHashMap::with_capacity_and_hasher(CHUNK_ROWS, Default::default()),
             tmp_term: Vec::with_capacity(512),
-            last_g_bytes: Vec::with_capacity(128),
-            last_s_bytes: Vec::with_capacity(128),
-            last_sp_bytes: Vec::with_capacity(256),
-            pb_obj_buf: Vec::with_capacity(256),
         }
     }
 
@@ -1568,60 +1577,57 @@ impl WorkerState {
         }
     }
 
-    /// Emit an object `Id` straight into `out` (zero intermediate copy on hot/chunk/inline hit).
+    /// Resolve before publishing any part of a row. Invalid objects can then
+    /// be skipped even when a statement spans multiple output buffers.
     #[inline]
-    fn emit_object(
-        &mut self,
-        snap: &Snapshot,
-        mode: &FormatMode,
-        id: Id,
-        out: &mut Vec<u8>,
-    ) -> bool {
-        if mode.format_inline(id, out).is_some() {
-            return true;
+    fn object(&mut self, snap: &Snapshot, mode: &FormatMode, id: Id) -> Option<Object<'_>> {
+        self.tmp_term.clear();
+        if mode.format_inline(id, &mut self.tmp_term).is_some() {
+            return Some(Object::Bytes(&self.tmp_term));
         }
-        if let Some((bytes, _)) = self.hot.get(id) {
-            out.extend_from_slice(bytes);
-            return true;
+        if self.hot.contains(id) {
+            return self.hot.get(id).map(|(bytes, _)| Object::Bytes(bytes));
         }
         if let Some(&sref) = self.chunk_map.get(&id) {
-            out.extend_from_slice(&self.chunk_arena[sref.range()]);
-            return true;
+            return Some(Object::Bytes(&self.chunk_arena[sref.range()]));
         }
-        match id.tag() {
-            Tag::Delta if id.payload() < snap.dvocab_len => {
-                self.tmp_term.clear();
-                let Some(kind) = snap.generation.dvocab.with(|v| {
-                    v.get(id.payload())
-                        .map(|k| mode.format_key(k, &mut self.tmp_term))
-                }) else {
-                    return false;
-                };
-                self.hot.insert(id, &self.tmp_term, kind);
-                out.extend_from_slice(&self.tmp_term);
-                true
+        // Never wait for output while holding a delta vocabulary read lock.
+        // Keep large text literals in their unescaped form until emission.
+        let mut decode = |key: &[u8]| {
+            if key.len() > CHUNK_MAX_ENTRY_BYTES
+                && key.first() == Some(&b'"')
+                && !matches!(
+                    mode,
+                    FormatMode::Protobuf { .. } | FormatMode::Thrift { .. }
+                )
+                && TextKey::parse(key).is_some()
+            {
+                self.tmp_term.extend_from_slice(key);
+                None
+            } else {
+                Some(mode.format_key(key, &mut self.tmp_term))
             }
+        };
+        let kind = match id.tag() {
+            Tag::Delta if id.payload() < snap.dvocab_len => snap
+                .generation
+                .dvocab
+                .with(|v| v.get(id.payload()).map(&mut decode))?,
             Tag::Vocab => {
-                let Some(rank) = snap.generation.vocab.rank(id) else {
-                    return false;
-                };
-                self.tmp_term.clear();
-                let mut kind = None;
-                snap.generation.vocab.get_with_shared_prefix_in(
-                    rank.0,
+                let vocab = &snap.generation.vocab;
+                vocab.get_with_shared_prefix_in(
+                    vocab.rank(id)?.0,
                     &mut self.vocab_scratch,
-                    |_, k| {
-                        kind = Some(mode.format_key(k, &mut self.tmp_term));
-                    },
-                );
-                let Some(kind) = kind else {
-                    return false;
-                };
-                self.hot.insert(id, &self.tmp_term, kind);
-                out.extend_from_slice(&self.tmp_term);
-                true
+                    |_, k| decode(k),
+                )?
             }
-            _ => false,
+            _ => return None,
+        };
+        if let Some(kind) = kind {
+            self.hot.insert(id, &self.tmp_term, kind);
+            Some(Object::Bytes(&self.tmp_term))
+        } else {
+            Some(Object::Literal(TextKey::parse(&self.tmp_term)?))
         }
     }
 
@@ -1724,6 +1730,11 @@ impl WorkerState {
             let id = misses[cursor].1;
             cursor += 1;
 
+            // Do not expand an oversized escaped literal just to reject it
+            // from both caches. The row pass streams it in bounded spans.
+            if key.len() > CHUNK_MAX_ENTRY_BYTES {
+                return;
+            }
             tmp_term.clear();
             let kind = mode.format_key(key, tmp_term);
             if tmp_term.len() <= CHUNK_MAX_ENTRY_BYTES
@@ -1744,7 +1755,9 @@ impl WorkerState {
             self.vocab_scratch = Vec::with_capacity(4096);
         }
     }
+}
 
+impl WorkerState {
     /// Format rows `[start, end)` of `blk` (in `Perm::Gspo` column order) into `out`,
     /// flushing bounded pieces through `sink` and checking cancellation periodically.
     /// Returns the number of valid quads emitted after the last `sink.flush_piece`.
@@ -1810,8 +1823,7 @@ impl WorkerState {
     ) -> Result<u64> {
         let uses_graph = mode.uses_graph();
         let vocab = &snap.generation.vocab;
-        let flush_at = sink.flush_threshold();
-        let mut piece_emitted = 0u64;
+        let mut output = PieceWriter::new(out, sink);
 
         let mut last_g = Id::MAX;
         let mut last_g_valid = false;
@@ -1828,9 +1840,9 @@ impl WorkerState {
 
         let mut c_start = start;
         while c_start < end {
-            sink.check_cancel()?;
+            output.sink.check_cancel()?;
             let c_end = (c_start + CHUNK_ROWS).min(end);
-            self.prefetch_slice(
+            self.terms.prefetch_slice(
                 vocab,
                 mode,
                 None,
@@ -1849,16 +1861,15 @@ impl WorkerState {
                             self.last_g_bytes.extend_from_slice(b" .\n");
                             last_g_valid = true;
                         } else {
-                            let mut tmp = std::mem::take(&mut self.tmp_term);
                             let ok = self
-                                .resolve_into(snap, mode, g, &mut tmp)
+                                .terms
+                                .resolve_into(snap, mode, g, &mut self.scratch)
                                 .is_some_and(TermKindBits::is_subject_or_graph);
                             if ok {
                                 self.last_g_bytes.push(b' ');
-                                self.last_g_bytes.extend_from_slice(&tmp);
+                                self.last_g_bytes.extend_from_slice(&self.scratch);
                                 self.last_g_bytes.extend_from_slice(b" .\n");
                             }
-                            self.tmp_term = tmp;
                             last_g_valid = ok;
                         }
                     }
@@ -1872,11 +1883,10 @@ impl WorkerState {
                     last_s = s;
                     last_p = Id::MAX;
                     last_p_valid = false;
-                    let mut s_buf = std::mem::take(&mut self.last_s_bytes);
                     last_s_valid = self
-                        .resolve_into(snap, mode, s, &mut s_buf)
+                        .terms
+                        .resolve_into(snap, mode, s, &mut self.last_s_bytes)
                         .is_some_and(TermKindBits::is_subject_or_graph);
-                    self.last_s_bytes = s_buf;
                 }
                 if !last_s_valid {
                     continue;
@@ -1885,39 +1895,32 @@ impl WorkerState {
                 let p = Id(p_col[i]);
                 if p != last_p {
                     last_p = p;
-                    let mut tmp = std::mem::take(&mut self.tmp_term);
                     last_p_valid = self
-                        .resolve_into(snap, mode, p, &mut tmp)
+                        .terms
+                        .resolve_into(snap, mode, p, &mut self.scratch)
                         .is_some_and(|k| k == TermKindBits::Iri);
                     if last_p_valid {
                         self.last_sp_bytes.clear();
                         self.last_sp_bytes.extend_from_slice(&self.last_s_bytes);
                         self.last_sp_bytes.push(b' ');
-                        self.last_sp_bytes.extend_from_slice(&tmp);
+                        self.last_sp_bytes.extend_from_slice(&self.scratch);
                         self.last_sp_bytes.push(b' ');
                     }
-                    self.tmp_term = tmp;
                 }
                 if !last_p_valid {
                     continue;
                 }
 
-                let mark = out.len();
-                out.extend_from_slice(&self.last_sp_bytes);
-                if self.emit_object(snap, mode, Id(o_col[i]), out) {
-                    out.extend_from_slice(&self.last_g_bytes);
-                    piece_emitted += 1;
-                    if out.len() >= flush_at {
-                        sink.flush_piece(out, piece_emitted)?;
-                        piece_emitted = 0;
-                    }
-                } else {
-                    out.truncate(mark);
+                if let Some(object) = self.terms.object(snap, mode, Id(o_col[i])) {
+                    output.append(&self.last_sp_bytes)?;
+                    output.object(object, mode, &mut self.scratch)?;
+                    output.append(&self.last_g_bytes)?;
+                    output.emitted += 1;
                 }
             }
             c_start = c_end;
         }
-        Ok(piece_emitted)
+        Ok(output.emitted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1937,13 +1940,7 @@ impl WorkerState {
     ) -> Result<u64> {
         let uses_graph = mode.uses_graph();
         let vocab = &snap.generation.vocab;
-        let flush_at = sink.flush_threshold();
-        let mut piece_emitted = 0u64;
-
-        let mut open_g: Option<Id> = None;
-        let mut in_named_graph = false;
-        let mut open_s: Option<Id> = None;
-        let mut open_p: Option<Id> = None;
+        let mut output = PieceWriter::new(out, sink);
 
         let mut last_g = Id::MAX;
         let mut last_g_valid = !uses_graph;
@@ -1955,9 +1952,9 @@ impl WorkerState {
 
         let mut c_start = start;
         while c_start < end {
-            sink.check_cancel()?;
+            output.sink.check_cancel()?;
             let c_end = (c_start + CHUNK_ROWS).min(end);
-            self.prefetch_slice(
+            self.terms.prefetch_slice(
                 vocab,
                 mode,
                 rdf_type_id,
@@ -1978,11 +1975,10 @@ impl WorkerState {
                     if g == Id::DEFAULT_GRAPH {
                         last_g_valid = true;
                     } else {
-                        let mut tmp = std::mem::take(&mut self.last_g_bytes);
                         last_g_valid = self
-                            .resolve_into(snap, mode, g, &mut tmp)
+                            .terms
+                            .resolve_into(snap, mode, g, &mut self.last_g_bytes)
                             .is_some_and(TermKindBits::is_subject_or_graph);
-                        self.last_g_bytes = tmp;
                     }
                 }
                 if !last_g_valid {
@@ -1994,11 +1990,10 @@ impl WorkerState {
                     last_s = s;
                     last_p = Id::MAX;
                     last_p_valid = false;
-                    let mut s_buf = std::mem::take(&mut self.last_s_bytes);
                     last_s_valid = self
-                        .resolve_into(snap, mode, s, &mut s_buf)
+                        .terms
+                        .resolve_into(snap, mode, s, &mut self.last_s_bytes)
                         .is_some_and(TermKindBits::is_subject_or_graph);
-                    self.last_s_bytes = s_buf;
                 }
                 if !last_s_valid {
                     continue;
@@ -2013,6 +2008,7 @@ impl WorkerState {
                         last_p_valid = true;
                     } else {
                         last_p_valid = self
+                            .terms
                             .resolve_into(snap, mode, p, &mut last_p_bytes)
                             .is_some_and(|k| k == TermKindBits::Iri);
                     }
@@ -2021,83 +2017,47 @@ impl WorkerState {
                     continue;
                 }
 
-                let mark = out.len();
-                let prev_open_g = open_g;
-                let prev_in_named = in_named_graph;
-                let prev_open_s = open_s;
-                let prev_open_p = open_p;
-
-                if uses_graph && open_g != Some(g) {
-                    if open_s.is_some() {
-                        out.extend_from_slice(b" .\n");
-                        open_s = None;
-                        open_p = None;
-                    }
-                    if in_named_graph {
-                        out.extend_from_slice(b"}\n");
-                    }
-                    open_g = Some(g);
-                    in_named_graph = g != Id::DEFAULT_GRAPH;
-                    if in_named_graph {
-                        out.extend_from_slice(&self.last_g_bytes);
-                        out.extend_from_slice(b" {\n");
-                    }
-                }
-
-                if open_s == Some(s) {
-                    if open_p == Some(p) {
-                        out.extend_from_slice(b" , ");
-                    } else {
-                        out.extend_from_slice(if in_named_graph {
-                            b" ;\n\t\t"
+                let Some(object) = self.terms.object(snap, mode, Id(o_col[i])) else {
+                    continue;
+                };
+                let group = Group { g, s, p };
+                let named = g != Id::DEFAULT_GRAPH;
+                if self.group.is_none() {
+                    output.sink.begin_group(Opening {
+                        group,
+                        graph: if named {
+                            self.last_g_bytes.len() + 3
                         } else {
-                            b" ;\n\t"
-                        });
-                        out.extend_from_slice(&last_p_bytes);
-                        out.push(b' ');
-                        open_p = Some(p);
-                    }
-                } else {
-                    if open_s.is_some() {
-                        out.extend_from_slice(b" .\n");
-                    }
-                    if in_named_graph {
-                        out.push(b'\t');
-                    }
-                    out.extend_from_slice(&self.last_s_bytes);
-                    out.push(b' ');
-                    out.extend_from_slice(&last_p_bytes);
-                    out.push(b' ');
-                    open_s = Some(s);
-                    open_p = Some(p);
+                            0
+                        },
+                        subject: usize::from(named) + self.last_s_bytes.len() + 1,
+                        predicate: last_p_bytes.len() + 1,
+                    });
                 }
-
-                if self.emit_object(snap, mode, Id(o_col[i]), out) {
-                    piece_emitted += 1;
-                    if out.len() >= flush_at {
-                        // Pieces are concatenated in order. Keep the group open so
-                        // the sink's byte threshold cannot change the RDF syntax.
-                        sink.flush_piece(out, piece_emitted)?;
-                        piece_emitted = 0;
-                    }
-                } else {
-                    out.truncate(mark);
-                    open_g = prev_open_g;
-                    in_named_graph = prev_in_named;
-                    open_s = prev_open_s;
-                    open_p = prev_open_p;
+                let (separator, start) = group.transition(self.group);
+                output.append(separator)?;
+                if start == Start::Graph && named {
+                    output.append(&self.last_g_bytes)?;
+                    output.append(b" {\n")?;
                 }
+                if matches!(start, Start::Graph | Start::Subject) {
+                    if named {
+                        output.append(b"\t")?;
+                    }
+                    output.append(&self.last_s_bytes)?;
+                    output.append(b" ")?;
+                }
+                if start != Start::Object {
+                    output.append(&last_p_bytes)?;
+                    output.append(b" ")?;
+                }
+                output.object(object, mode, &mut self.scratch)?;
+                self.group = Some(group);
+                output.emitted += 1;
             }
             c_start = c_end;
         }
-
-        if open_s.is_some() {
-            out.extend_from_slice(b" .\n");
-        }
-        if in_named_graph {
-            out.extend_from_slice(b"}\n");
-        }
-        Ok(piece_emitted)
+        Ok(output.emitted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2117,8 +2077,7 @@ impl WorkerState {
     ) -> Result<u64> {
         let vocab = &snap.generation.vocab;
         let row_tag: u8 = if quads { 0x3C } else { 0x2C };
-        let flush_at = sink.flush_threshold();
-        let mut piece_emitted = 0u64;
+        let mut output = PieceWriter::new(out, sink);
 
         let mut last_g = Id::MAX;
         let mut last_g_valid = !quads;
@@ -2134,9 +2093,9 @@ impl WorkerState {
 
         let mut c_start = start;
         while c_start < end {
-            sink.check_cancel()?;
+            output.sink.check_cancel()?;
             let c_end = (c_start + CHUNK_ROWS).min(end);
-            self.prefetch_slice(
+            self.terms.prefetch_slice(
                 vocab,
                 mode,
                 None,
@@ -2155,16 +2114,15 @@ impl WorkerState {
                             self.last_g_bytes.extend_from_slice(&[0x00, 0x00]);
                             last_g_valid = true;
                         } else {
-                            let mut tmp = std::mem::take(&mut self.tmp_term);
                             let ok = self
-                                .resolve_into(snap, mode, g, &mut tmp)
+                                .terms
+                                .resolve_into(snap, mode, g, &mut self.scratch)
                                 .is_some_and(TermKindBits::is_subject_or_graph);
                             if ok {
                                 self.last_g_bytes.push(0x1C);
-                                self.last_g_bytes.extend_from_slice(&tmp);
+                                self.last_g_bytes.extend_from_slice(&self.scratch);
                                 self.last_g_bytes.extend_from_slice(&[0x00, 0x00]);
                             }
-                            self.tmp_term = tmp;
                             last_g_valid = ok;
                         }
                     }
@@ -2178,11 +2136,10 @@ impl WorkerState {
                     last_s = s;
                     last_p = Id::MAX;
                     last_p_valid = false;
-                    let mut s_buf = std::mem::take(&mut self.last_s_bytes);
                     last_s_valid = self
-                        .resolve_into(snap, mode, s, &mut s_buf)
+                        .terms
+                        .resolve_into(snap, mode, s, &mut self.last_s_bytes)
                         .is_some_and(TermKindBits::is_subject_or_graph);
-                    self.last_s_bytes = s_buf;
                 }
                 if !last_s_valid {
                     continue;
@@ -2191,40 +2148,33 @@ impl WorkerState {
                 let p = Id(p_col[i]);
                 if p != last_p {
                     last_p = p;
-                    let mut tmp = std::mem::take(&mut self.tmp_term);
                     last_p_valid = self
-                        .resolve_into(snap, mode, p, &mut tmp)
+                        .terms
+                        .resolve_into(snap, mode, p, &mut self.scratch)
                         .is_some_and(|k| k == TermKindBits::Iri);
                     if last_p_valid {
                         self.last_sp_bytes.clear();
                         self.last_sp_bytes.extend_from_slice(&[row_tag, 0x1C]);
                         self.last_sp_bytes.extend_from_slice(&self.last_s_bytes);
                         self.last_sp_bytes.push(0x1C);
-                        self.last_sp_bytes.extend_from_slice(&tmp);
+                        self.last_sp_bytes.extend_from_slice(&self.scratch);
                         self.last_sp_bytes.push(0x1C);
                     }
-                    self.tmp_term = tmp;
                 }
                 if !last_p_valid {
                     continue;
                 }
 
-                let mark = out.len();
-                out.extend_from_slice(&self.last_sp_bytes);
-                if self.emit_object(snap, mode, Id(o_col[i]), out) {
-                    out.extend_from_slice(&self.last_g_bytes);
-                    piece_emitted += 1;
-                    if out.len() >= flush_at {
-                        sink.flush_piece(out, piece_emitted)?;
-                        piece_emitted = 0;
-                    }
-                } else {
-                    out.truncate(mark);
+                if let Some(object) = self.terms.object(snap, mode, Id(o_col[i])) {
+                    output.append(&self.last_sp_bytes)?;
+                    output.object(object, mode, &mut self.scratch)?;
+                    output.append(&self.last_g_bytes)?;
+                    output.emitted += 1;
                 }
             }
             c_start = c_end;
         }
-        Ok(piece_emitted)
+        Ok(output.emitted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2244,8 +2194,7 @@ impl WorkerState {
     ) -> Result<u64> {
         let vocab = &snap.generation.vocab;
         let row_field: u64 = if quads { 3 } else { 2 };
-        let flush_at = sink.flush_threshold();
-        let mut piece_emitted = 0u64;
+        let mut output = PieceWriter::new(out, sink);
 
         let mut last_g = Id::MAX;
         let mut last_g_valid = !quads;
@@ -2260,9 +2209,9 @@ impl WorkerState {
 
         let mut c_start = start;
         while c_start < end {
-            sink.check_cancel()?;
+            output.sink.check_cancel()?;
             let c_end = (c_start + CHUNK_ROWS).min(end);
-            self.prefetch_slice(
+            self.terms.prefetch_slice(
                 vocab,
                 mode,
                 None,
@@ -2280,14 +2229,13 @@ impl WorkerState {
                         if g == Id::DEFAULT_GRAPH {
                             last_g_valid = true;
                         } else {
-                            let mut tmp = std::mem::take(&mut self.tmp_term);
                             let ok = self
-                                .resolve_into(snap, mode, g, &mut tmp)
+                                .terms
+                                .resolve_into(snap, mode, g, &mut self.scratch)
                                 .is_some_and(TermKindBits::is_subject_or_graph);
                             if ok {
-                                pb_write_bytes(&mut self.last_g_bytes, 4, &tmp);
+                                pb_write_bytes(&mut self.last_g_bytes, 4, &self.scratch);
                             }
-                            self.tmp_term = tmp;
                             last_g_valid = ok;
                         }
                     }
@@ -2301,11 +2249,10 @@ impl WorkerState {
                     last_s = s;
                     last_p = Id::MAX;
                     last_p_valid = false;
-                    let mut s_buf = std::mem::take(&mut self.last_s_bytes);
                     last_s_valid = self
-                        .resolve_into(snap, mode, s, &mut s_buf)
+                        .terms
+                        .resolve_into(snap, mode, s, &mut self.last_s_bytes)
                         .is_some_and(TermKindBits::is_subject_or_graph);
-                    self.last_s_bytes = s_buf;
                 }
                 if !last_s_valid {
                     continue;
@@ -2314,55 +2261,202 @@ impl WorkerState {
                 let p = Id(p_col[i]);
                 if p != last_p {
                     last_p = p;
-                    let mut tmp = std::mem::take(&mut self.tmp_term);
                     last_p_valid = self
-                        .resolve_into(snap, mode, p, &mut tmp)
+                        .terms
+                        .resolve_into(snap, mode, p, &mut self.scratch)
                         .is_some_and(|k| k == TermKindBits::Iri);
                     if last_p_valid {
                         self.last_sp_bytes.clear();
                         pb_write_bytes(&mut self.last_sp_bytes, 1, &self.last_s_bytes);
-                        pb_write_bytes(&mut self.last_sp_bytes, 2, &tmp);
+                        pb_write_bytes(&mut self.last_sp_bytes, 2, &self.scratch);
                     }
-                    self.tmp_term = tmp;
                 }
                 if !last_p_valid {
                     continue;
                 }
 
-                let mut o_buf = std::mem::take(&mut self.pb_obj_buf);
-                o_buf.clear();
-                let ok = self.emit_object(snap, mode, Id(o_col[i]), &mut o_buf);
-                if ok {
+                if let Some(Object::Bytes(object)) = self.terms.object(snap, mode, Id(o_col[i])) {
                     let body_len = self.last_sp_bytes.len()
-                        + pb_msg_len(3, o_buf.len())
+                        + pb_msg_len(3, object.len())
                         + self.last_g_bytes.len();
                     let row_len = pb_msg_len(row_field, body_len);
-                    write_varint(out, row_len as u64);
-                    pb_write_msg_header(out, row_field, body_len);
-                    out.extend_from_slice(&self.last_sp_bytes);
-                    pb_write_bytes(out, 3, &o_buf);
-                    out.extend_from_slice(&self.last_g_bytes);
-                    piece_emitted += 1;
-                    if o_buf.capacity() > (1 << 20) {
-                        o_buf = Vec::with_capacity(256);
-                    }
-                    self.pb_obj_buf = o_buf;
-                    if out.len() >= flush_at {
-                        sink.flush_piece(out, piece_emitted)?;
-                        piece_emitted = 0;
-                    }
-                } else {
-                    self.pb_obj_buf = o_buf;
+                    self.scratch.clear();
+                    write_varint(&mut self.scratch, row_len as u64);
+                    pb_write_msg_header(&mut self.scratch, row_field, body_len);
+                    output.append(&self.scratch)?;
+                    output.append(&self.last_sp_bytes)?;
+                    self.scratch.clear();
+                    pb_write_msg_header(&mut self.scratch, 3, object.len());
+                    output.append(&self.scratch)?;
+                    output.append(object)?;
+                    output.append(&self.last_g_bytes)?;
+                    output.emitted += 1;
                 }
             }
             c_start = c_end;
         }
-        Ok(piece_emitted)
+        Ok(output.emitted)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Group {
+    g: Id,
+    s: Id,
+    p: Id,
+}
+
+#[derive(PartialEq, Eq)]
+enum Start {
+    Graph,
+    Subject,
+    Predicate,
+    Object,
+}
+
+impl Group {
+    fn closing(self) -> &'static [u8] {
+        if self.g == Id::DEFAULT_GRAPH {
+            b" .\n"
+        } else {
+            b" .\n}\n"
+        }
+    }
+
+    /// Use identical punctuation within a block and across ordered visits.
+    fn transition(self, previous: Option<Self>) -> (&'static [u8], Start) {
+        match previous {
+            None => (b"", Start::Graph),
+            Some(prev) if prev.g != self.g => (prev.closing(), Start::Graph),
+            Some(prev) if prev.s != self.s => (b" .\n", Start::Subject),
+            Some(prev) if prev.p != self.p => (
+                if self.g == Id::DEFAULT_GRAPH {
+                    b" ;\n\t"
+                } else {
+                    b" ;\n\t\t"
+                },
+                Start::Predicate,
+            ),
+            _ => (b" , ", Start::Object),
+        }
+    }
+}
+
+/// A worker starts with a full header. The ordered writer replaces the
+/// repeated part with the separator selected by the last nonempty visit.
+struct Opening {
+    group: Group,
+    graph: usize,
+    subject: usize,
+    predicate: usize,
+}
+
+impl Opening {
+    fn skip(&self, start: Start) -> usize {
+        match start {
+            Start::Graph => 0,
+            Start::Subject => self.graph,
+            Start::Predicate => self.graph + self.subject,
+            Start::Object => self.graph + self.subject + self.predicate,
+        }
+    }
+}
+
+enum Object<'a> {
+    Bytes(&'a [u8]),
+    Literal(TextKey<'a>),
+}
+
+/// All output, including row headers and graph names, passes through this
+/// writer. Only completed rows are credited when a piece ends mid-statement.
+struct PieceWriter<'a, S> {
+    buf: &'a mut Vec<u8>,
+    sink: &'a mut S,
+    limit: usize,
+    emitted: u64,
+}
+
+impl<'a, S: EmitSink> PieceWriter<'a, S> {
+    fn new(buf: &'a mut Vec<u8>, sink: &'a mut S) -> Self {
+        let limit = sink.flush_threshold();
+        debug_assert!(limit > 0 && limit <= buf.capacity());
+        Self {
+            buf,
+            sink,
+            limit,
+            emitted: 0,
+        }
+    }
+
+    #[inline]
+    fn append(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while bytes.len() > self.limit - self.buf.len() {
+            let (head, rest) = bytes.split_at(self.limit - self.buf.len());
+            self.buf.extend_from_slice(head);
+            self.sink
+                .flush_piece(self.buf, std::mem::take(&mut self.emitted))?;
+            bytes = rest;
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn object(
+        &mut self,
+        object: Object<'_>,
+        mode: &FormatMode,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        match object {
+            Object::Bytes(bytes) => self.append(bytes),
+            Object::Literal(key) => self.large_literal(key, mode, scratch),
+        }
+    }
+
+    #[cold]
+    fn large_literal(
+        &mut self,
+        key: TextKey<'_>,
+        mode: &FormatMode,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut lex = match key {
+            TextKey::Simple(s) | TextKey::Lang(s, _) => s,
+            TextKey::Typed(s, dt) if mode.bare_literal(s, dt) => return self.append(s.as_bytes()),
+            TextKey::Typed(s, _) => s,
+            TextKey::Iri(_) => unreachable!(),
+        };
+        self.append(b"\"")?;
+        // A control byte expands to at most six bytes. Keep UTF-8 code
+        // points together so the SWAR pass sees complete U+FFFE/U+FFFF.
+        while !lex.is_empty() {
+            self.sink.check_cancel()?;
+            let (part, rest) = lex.split_at(lex.floor_char_boundary(8192));
+            scratch.clear();
+            write_quoted_str_swar(part, scratch);
+            self.append(&scratch[1..scratch.len() - 1])?;
+            lex = rest;
+        }
+        self.append(b"\"")?;
+        match key {
+            TextKey::Lang(_, tag) => {
+                self.append(b"@")?;
+                self.append(tag.as_bytes())
+            }
+            TextKey::Typed(_, dt) => {
+                scratch.clear();
+                mode.write_datatype(dt, scratch);
+                self.append(scratch)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
 /// Sink receiving bounded formatted byte pieces during block formatting.
 trait EmitSink {
+    fn begin_group(&mut self, _opening: Opening) {}
     fn flush_threshold(&self) -> usize;
     fn flush_piece(&mut self, buf: &mut Vec<u8>, emitted: u64) -> Result<()>;
     fn check_cancel(&self) -> Result<()>;
@@ -2386,11 +2480,7 @@ impl<W: Write + ?Sized, F: Fn(u64)> EmitSink for SeqSink<'_, W, F> {
         self.ctl.check()?;
         if !buf.is_empty() {
             self.w.write_all(buf)?;
-            if buf.capacity() > SEQ_RETAIN_CAP {
-                *buf = Vec::with_capacity(SEQ_FLUSH_BYTES);
-            } else {
-                buf.clear();
-            }
+            buf.clear();
         }
         self.total_emitted += emitted;
         if self.total_emitted >= self.next_report {
@@ -2496,8 +2586,7 @@ fn load_merged_block(
     Ok((merged, 0, len))
 }
 
-/// Use the same logical blocks for serial and parallel Turtle/TriG grouping.
-/// The serial path consumes one visit at a time, including any trailing inserts.
+/// Plan index blocks and trailing inserts in scan order.
 fn plan_visits(
     snap: &Snapshot,
     lo: Key,
@@ -2691,8 +2780,8 @@ pub fn dump_snapshot_graphs(
     Ok(total_written)
 }
 
-/// Group terse output at the same merged block boundaries for every worker
-/// count. Derived layers and large deltas use the checked streaming scan.
+/// Carry groups across nonempty visits. Derived layers and large deltas
+/// use the checked streaming scan.
 #[allow(clippy::too_many_arguments)]
 fn dump_range(
     snap: &Snapshot,
@@ -2707,13 +2796,10 @@ fn dump_range(
 ) -> Result<u64> {
     ctl.check()?;
     let (lo, hi) = range_bounds(graph);
-    let Some(visits) = (parallel || mode.is_terse())
-        .then(|| plan_visits(snap, lo, hi))
-        .flatten()
-    else {
+    let Some(visits) = parallel.then(|| plan_visits(snap, lo, hi)).flatten() else {
         return dump_sequential(snap, mode, rdf_type_id, graph, w, ctl, report);
     };
-    let workers = if parallel && visits.len() > 1 {
+    let workers = if visits.len() > 1 {
         let available = std::thread::available_parallelism().map_or(1, |n| n.get());
         #[cfg(test)]
         let available = hooks.force_workers.unwrap_or(available);
@@ -2722,32 +2808,7 @@ fn dump_range(
         1
     };
     if workers <= 1 {
-        let mut state = WorkerState::new();
-        let mut buf = Vec::with_capacity(SEQ_FLUSH_BYTES);
-        let mut sink = SeqSink {
-            w,
-            ctl,
-            report,
-            total_emitted: 0,
-            next_report: PROGRESS_STRIDE,
-        };
-        for visit in visits {
-            ctl.check()?;
-            let (blk, s, e) = load_merged_block(snap, &visit, &lo, &hi)?;
-            let tail = state.format_block_range(
-                snap,
-                mode,
-                rdf_type_id,
-                &blk,
-                s,
-                e,
-                &mut buf,
-                &mut sink,
-            )?;
-            sink.flush_piece(&mut buf, tail)?;
-        }
-        ctl.check()?;
-        return Ok(sink.total_emitted);
+        return dump_sequential(snap, mode, rdf_type_id, graph, w, ctl, report);
     }
 
     // Keep only the block plan and bounded delta keys. The queue recycles
@@ -2760,6 +2821,8 @@ fn dump_range(
     let visits = plan.as_slice();
 
     struct Piece {
+        opening: Option<Opening>,
+        last_group: Option<Group>,
         buf: Vec<u8>,
         emitted: u64,
         is_last: bool,
@@ -2868,6 +2931,7 @@ fn dump_range(
     }
 
     struct ParPieceSink<'a> {
+        opening: Option<Opening>,
         visit_idx: usize,
         piece_idx: usize,
         piece_max_bytes: usize,
@@ -2876,9 +2940,15 @@ fn dump_range(
         ctl: &'a Control,
         #[cfg(test)]
         blocked_workers: Option<&'a AtomicUsize>,
+        #[cfg(test)]
+        outstanding_capacity: Option<&'a AtomicUsize>,
     }
 
     impl EmitSink for ParPieceSink<'_> {
+        fn begin_group(&mut self, opening: Opening) {
+            self.opening = Some(opening);
+        }
+
         #[inline]
         fn flush_threshold(&self) -> usize {
             self.piece_max_bytes
@@ -2895,9 +2965,15 @@ fn dump_range(
                 if q.closed || self.abort.load(Ordering::Acquire) {
                     return Err(crate::Error::Cancelled);
                 }
+                #[cfg(test)]
+                if let Some(bytes) = self.outstanding_capacity {
+                    bytes.fetch_add(finished.capacity(), Ordering::Release);
+                }
                 q.ready.insert(
                     key,
                     Ok(Piece {
+                        opening: self.opening.take(),
+                        last_group: None,
                         buf: finished,
                         emitted,
                         is_last: false,
@@ -2936,10 +3012,15 @@ fn dump_range(
     let total_visits = visits.len();
     let max_inflight = workers + 4;
 
-    let mut initial_bufs = Vec::with_capacity(max_inflight);
-    for _ in 0..max_inflight {
-        initial_bufs.push(Vec::with_capacity(1 << 20));
-    }
+    let piece_max_bytes = PAR_PIECE_MAX_BYTES.min(PAR_QUEUE_MAX_BYTES / max_inflight);
+    #[cfg(test)]
+    let piece_max_bytes = hooks
+        .piece_max_bytes
+        .unwrap_or(piece_max_bytes)
+        .min(piece_max_bytes);
+    let initial_bufs = (0..max_inflight)
+        .map(|_| Vec::with_capacity(piece_max_bytes))
+        .collect();
 
     let next_visit = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
@@ -3028,11 +3109,9 @@ fn dump_range(
                     }
 
                     buf.clear();
-                    #[cfg(test)]
-                    let piece_max_bytes = hooks.piece_max_bytes.unwrap_or(PAR_PIECE_MAX_BYTES);
-                    #[cfg(not(test))]
-                    let piece_max_bytes = PAR_PIECE_MAX_BYTES;
+                    state.group = None;
                     let mut sink = ParPieceSink {
+                        opening: None,
                         visit_idx: idx,
                         piece_idx: 0,
                         piece_max_bytes,
@@ -3041,6 +3120,8 @@ fn dump_range(
                         ctl,
                         #[cfg(test)]
                         blocked_workers: hooks.blocked_workers.as_deref(),
+                        #[cfg(test)]
+                        outstanding_capacity: hooks.outstanding_capacity.as_deref(),
                     };
                     let res = ctl.check().and_then(|()| {
                         let (blk, s, e) = load_merged_block(snap, &visits[idx], &lo, &hi)?;
@@ -3054,8 +3135,14 @@ fn dump_range(
                             &mut buf,
                             &mut sink,
                         )?;
+                        #[cfg(test)]
+                        if let Some(bytes) = &hooks.outstanding_capacity {
+                            bytes.fetch_add(buf.capacity(), Ordering::Release);
+                        }
                         Ok(Piece {
                             buf,
+                            opening: sink.opening.take(),
+                            last_group: state.group,
                             emitted: tail_emitted,
                             is_last: true,
                         })
@@ -3073,7 +3160,9 @@ fn dump_range(
 
         // Main thread: write formatted pieces in strict ascending `(visit, piece)` order.
         let mut total_emitted = 0u64;
+        let mut previous = None;
         for expect_visit in 0..total_visits {
+            let mut skip = 0;
             let mut expect_piece = 0usize;
             loop {
                 if let Err(e) = ctl.check() {
@@ -3116,9 +3205,23 @@ fn dump_range(
                         mut buf,
                         emitted,
                         is_last,
+                        opening,
+                        last_group,
                     }) => {
-                        if !buf.is_empty()
-                            && let Err(e) = w.write_all(&buf)
+                        if let Some(opening) = opening {
+                            let (separator, start) = opening.group.transition(previous);
+                            if let Err(e) = w.write_all(separator) {
+                                write_result = Err(e.into());
+                                return;
+                            }
+                            skip = opening.skip(start);
+                        }
+                        // Even the repeated prefix can span several pieces.
+                        let omit = skip.min(buf.len());
+                        skip -= omit;
+                        previous = last_group.or(previous);
+                        if omit < buf.len()
+                            && let Err(e) = w.write_all(&buf[omit..])
                         {
                             write_result = Err(e.into());
                             return;
@@ -3126,11 +3229,11 @@ fn dump_range(
                         total_emitted += emitted;
                         report(total_emitted);
 
-                        if buf.capacity() > PAR_RETAIN_CAP {
-                            buf = Vec::with_capacity(1 << 20);
-                        } else {
-                            buf.clear();
+                        #[cfg(test)]
+                        if let Some(bytes) = &hooks.outstanding_capacity {
+                            bytes.fetch_sub(buf.capacity(), Ordering::Release);
                         }
+                        buf.clear();
                         let (lock, cv) = &queue;
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if is_last {
@@ -3151,7 +3254,12 @@ fn dump_range(
                 }
             }
         }
-        write_result = ctl.check().map(|()| total_emitted);
+        write_result = ctl.check().and_then(|()| {
+            if let Some(group) = previous {
+                w.write_all(group.closing())?;
+            }
+            Ok(total_emitted)
+        });
     });
 
     write_result
@@ -3246,6 +3354,9 @@ fn dump_sequential(
     ctl.check()?;
     flush_rows(&mut state, &mut row_cols, &mut out, &mut sink)?;
     ctl.check()?;
+    if let Some(group) = state.group {
+        sink.w.write_all(group.closing())?;
+    }
     Ok(sink.total_emitted)
 }
 
@@ -3691,6 +3802,13 @@ mod tests {
                 .read_to_end(&mut decoded)
                 .unwrap();
             assert!(decoded == plain, "decoded bytes differ for {format:?}");
+            if matches!(format, DumpFormat::Turtle { .. } | DumpFormat::TriG { .. }) {
+                let text = std::str::from_utf8(&plain).unwrap();
+                assert_eq!(text.matches("<urn:s> ").count(), 1);
+                if matches!(format, DumpFormat::TriG { .. }) {
+                    assert_eq!(text.matches("<urn:g> {").count(), 1);
+                }
+            }
         }
     }
 
@@ -3827,6 +3945,87 @@ mod tests {
     }
 
     #[test]
+    fn oversized_escaped_literals_bound_aggregate_queue_capacity() {
+        use std::sync::Arc;
+        const PIECE: usize = 1 << 20;
+        const WORKERS: usize = 2;
+        const BUDGET: usize = (WORKERS + 4) * PIECE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Each block has four literals that expand to over two pieces each.
+        // A multibyte escape straddles the first 8192-byte input span.
+        let escaped = format!("{}\\uFFFF{}", "x".repeat(8191), "\\u0001".repeat(384 << 10));
+        let mut nt = String::new();
+        for i in 0..40_000 {
+            let value = if !(4..39_996).contains(&i) {
+                &escaped
+            } else {
+                "v"
+            };
+            let suffix = match i % 3 {
+                0 => "@en",
+                1 => "^^<urn:datatype>",
+                _ => "",
+            };
+            writeln!(nt, "<urn:s{i:05}> <urn:p> \"{value}\"{suffix} .").unwrap();
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        #[derive(Default)]
+        struct Backpressure {
+            blocked: Arc<AtomicUsize>,
+            outstanding: Arc<AtomicUsize>,
+            bytes: Vec<u8>,
+        }
+        impl Write for Backpressure {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.bytes.is_empty() {
+                    wait_for_saturated_workers(&self.blocked, WORKERS);
+                    // Every buffer is now queued or in this writer.
+                    assert_eq!(self.outstanding.load(Ordering::Acquire), BUDGET);
+                }
+                assert!(buf.len() <= PIECE);
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Backpressure::default();
+        let hooks = TestParallelHooks {
+            force_workers: Some(WORKERS),
+            piece_max_bytes: Some(PIECE),
+            blocked_workers: Some(writer.blocked.clone()),
+            outstanding_capacity: Some(writer.outstanding.clone()),
+            ..Default::default()
+        };
+        let opts = DumpOptions::new(DumpFormat::NQuads);
+        let n =
+            dump_snapshot_format_inner(&snap, &mut writer, opts, &Control::none(), &hooks).unwrap();
+        assert_eq!(n, 40_000);
+        assert_eq!(writer.outstanding.load(Ordering::Acquire), 0);
+        let expected = reference_nquads(&snap);
+        assert!(expected.len() > 8 * escaped.len());
+        assert!(writer.bytes == expected);
+    }
+
+    #[test]
     fn repeated_64k_literals_bound_inflight_bytes_and_honor_limited_writer() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(
@@ -3871,7 +4070,7 @@ mod tests {
             }
         }
 
-        // 1. Sequential mode: every write stays bounded near SEQ_FLUSH_BYTES + 1 statement.
+        // Neither path overshoots its buffer even when a row straddles pieces.
         let mut obs = MaxWriteObserver {
             max_write: 0,
             total: 0,
@@ -3889,13 +4088,12 @@ mod tests {
         .unwrap();
         assert!(obs.total > (18 << 20));
         assert!(
-            obs.max_write <= SEQ_FLUSH_BYTES + (80 << 10),
+            obs.max_write <= SEQ_FLUSH_BYTES,
             "sequential write chunk exceeded bound: {} bytes",
             obs.max_write
         );
 
-        // 2. Parallel mode (forced 2 workers): every piece stays bounded near
-        // PAR_PIECE_MAX_BYTES + 1 statement even on 1-core hosts.
+        // Force parallel execution even on single-core hosts.
         let mut obs_par = MaxWriteObserver {
             max_write: 0,
             total: 0,
@@ -3917,7 +4115,7 @@ mod tests {
         .unwrap();
         assert_eq!(obs_par.total, obs.total);
         assert!(
-            obs_par.max_write <= PAR_PIECE_MAX_BYTES + (80 << 10),
+            obs_par.max_write <= PAR_PIECE_MAX_BYTES,
             "parallel piece exceeded bound: {} bytes",
             obs_par.max_write
         );
