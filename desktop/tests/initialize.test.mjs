@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+
+const origin = 'http://127.0.0.1:1234';
+const init = readFileSync(new URL('../src-tauri/src/initialize.js', import.meta.url), 'utf8')
+  .replace('__ORIGIN__', origin)
+  .replace('__TOKEN__', 'sample')
+  .replace('__LABEL__', 'workbench-1');
+
+function webview(href = origin + '/ui/', framed = false) {
+  const calls = [];
+  const window = {
+    Headers, Request, URL,
+    fetch(input, init) { calls.push([input, init]); },
+    WebSocket: class {
+      constructor(url, protocols) { this.protocols = protocols; }
+    },
+    XMLHttpRequest: class {
+      open() { this.headers = new Headers(); }
+      setRequestHeader(name, value) { this.headers.set(name, value); }
+    },
+    MutationObserver: class { observe() {} },
+    location: new URL(href),
+    document: {},
+  };
+  window.window = window;
+  window.top = framed ? {} : window;
+  vm.runInNewContext(init, window);
+  return { window, calls };
+}
+
+test('workbench fetch preserves headers and authenticates only the runtime origin', () => {
+  const { window, calls } = webview();
+  window.fetch(new Request(origin + '/$/whoami', { headers: { Accept: 'application/json' } }));
+  window.fetch('/main/data', { method: 'POST', body: 'rdf' });
+  window.fetch('http://127.0.0.1:1235/other');
+  window.fetch('https://example.com/');
+  assert.equal(calls[0][1].headers.get('Accept'), 'application/json');
+  for (const [, init] of calls.slice(0, 2)) assert.equal(init.headers.get('Authorization'), 'Bearer sample');
+  assert.equal(calls[1][1].body, 'rdf');
+  assert.equal(calls[2][1], undefined);
+  assert.equal(calls[3][1], undefined);
+});
+
+test('XHR and live queries keep the token on the same port', () => {
+  const { window } = webview();
+  const xhr = new window.XMLHttpRequest();
+  xhr.open('POST', '/main/upload');
+  assert.equal(xhr.headers.get('Authorization'), 'Bearer sample');
+  xhr.open('POST', '//127.0.0.1:4567/main/upload');
+  assert.equal(xhr.headers.has('Authorization'), false);
+  const ws = new window.WebSocket('ws://127.0.0.1:1234/main/live/ws');
+  assert.deepEqual([...ws.protocols], ['sparkles', 'sample']);
+  assert.equal(new window.WebSocket('ws://127.0.0.1:4567/').protocols, undefined);
+});
+
+test('foreign pages, API documents and subframes receive no credentials', () => {
+  for (const { window, calls } of [webview('https://example.com/ui/'), webview(origin + '/main/data'), webview(undefined, true)]) {
+    window.fetch(origin + '/$/whoami');
+    assert.equal(calls[0][1], undefined);
+  }
+});

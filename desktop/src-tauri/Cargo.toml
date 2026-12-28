@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "sparkles-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Sparkles RDF workbench"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+getrandom = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sparkles-runtime = { path = "../../crates/sparkles-runtime", default-features = false }
+sparkles-http = { path = "../../crates/sparkles-http", default-features = false, features = ["ontology", "shacl", "shex", "text", "geo", "fmt", "graphql"] }
+subtle = "2"
+tauri = { version = "2", features = ["devtools"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+
+[profile.dev]
+debug = 0
+
+[patch.crates-io]
+spargebra = { path = "../../vendor/spargebra" }
+oxrdfxml = { path = "../../vendor/oxrdfxml" }

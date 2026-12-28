@@ -75,7 +75,7 @@
   </main>
 {:else}
   <a class="skip" href="#main">Skip to content</a>
-  <div class="shell">
+  <div class="shell" data-current-dataset={app.datasetsLoaded ? (app.current ?? '') : undefined}>
     <TopBar />
     <aside class="rail">
       <NavLinks variant="rail" />

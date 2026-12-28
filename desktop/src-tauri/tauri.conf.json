@@ -1,0 +1,35 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Sparkles",
+  "version": "0.1.0",
+  "identifier": "io.github.kclejeune.sparkles",
+  "build": {
+    "beforeDevCommand": { "script": "pnpm -C ../ui build", "wait": true },
+    "beforeBuildCommand": "pnpm -C ../ui build",
+    "frontendDist": "../../ui/build"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": [],
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "publisher": "Sparkles contributors",
+    "homepage": "https://sparkles.kclj.io/",
+    "longDescription": "Open local RDF datasets, run SPARQL queries, and edit ontologies in the Sparkles workbench.",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "fileAssociations": [
+      { "ext": ["ttl"], "name": "Turtle", "mimeType": "text/turtle" },
+      { "ext": ["trig"], "name": "TriG", "mimeType": "application/trig" },
+      { "ext": ["nt"], "name": "N-Triples", "mimeType": "application/n-triples" },
+      { "ext": ["nq"], "name": "N-Quads", "mimeType": "application/n-quads" },
+      { "ext": ["rdf", "owl"], "name": "RDF/XML", "mimeType": "application/rdf+xml" },
+      { "ext": ["jsonld"], "name": "JSON-LD", "mimeType": "application/ld+json" }
+    ]
+  }
+}
