@@ -157,8 +157,12 @@ let
   # `sparkles settings check` on it, with the generated model configuration when there
   # is one, so a wrong value fails the build. The check reads only these two files.
   settingsFile = "/etc/sparkles/settings.json";
-  settingsUnchecked = json.generate "sparkles-settings.json" (unified.publicInput cfg.settings);
-  modelsSource = json.generate "sparkles-models.json" (unified.publicInput cfg.models.settings);
+  settingsUnchecked = json.generate "sparkles-settings.json" (
+    unified.publicInput "settings" cfg.settings
+  );
+  modelsSource = json.generate "sparkles-models.json" (
+    unified.publicInput "models" cfg.models.settings
+  );
   settingsSource =
     if pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform then
       pkgs.runCommand "sparkles-settings.json" { } ''
@@ -1361,9 +1365,9 @@ in
           message = "services.sparkles.models.secrets: set exactly one of file or environment for each credential.";
         }
         {
-          assertion = lib.all (
-            s: s.file == null || (lib.hasPrefix "/" s.file && !lib.hasPrefix "/nix/store" s.file)
-          ) (lib.attrValues cfg.models.secrets);
+          assertion = lib.all (s: s.file == null || unified.externalFile s.file) (
+            lib.attrValues cfg.models.secrets
+          );
           message = "services.sparkles.models.secrets: credential files must be absolute paths outside the Nix store.";
         }
         {
@@ -1385,15 +1389,11 @@ in
           message = "services.sparkles: listenAddress ${cfg.listenAddress} is not loopback; set auth.configFile, or allowOpenNetwork = true to serve it without authentication.";
         }
         {
-          assertion =
-            cfg.auth.configFile == null
-            || (lib.hasPrefix "/" cfg.auth.configFile && !lib.hasPrefix "/nix/store" cfg.auth.configFile);
+          assertion = cfg.auth.configFile == null || unified.externalFile cfg.auth.configFile;
           message = "services.sparkles.auth.configFile must be an absolute path outside the Nix store (it holds secrets).";
         }
         {
-          assertion =
-            cfg.secretsKeyFile == null
-            || (lib.hasPrefix "/" cfg.secretsKeyFile && !lib.hasPrefix "/nix/store" cfg.secretsKeyFile);
+          assertion = cfg.secretsKeyFile == null || unified.externalFile cfg.secretsKeyFile;
           message = "services.sparkles.secretsKeyFile must be an absolute path outside the Nix store (it is a secret).";
         }
         {
@@ -1405,9 +1405,7 @@ in
           message = "services.sparkles: tls applies to the TCP listener, not to unixSocket.";
         }
         {
-          assertion =
-            cfg.tls.keyFile == null
-            || (lib.hasPrefix "/" cfg.tls.keyFile && !lib.hasPrefix "/nix/store" cfg.tls.keyFile);
+          assertion = cfg.tls.keyFile == null || unified.externalFile cfg.tls.keyFile;
           message = "services.sparkles.tls.keyFile must be an absolute path outside the Nix store (it is a secret).";
         }
         {
@@ -1415,11 +1413,7 @@ in
           message = "services.sparkles.tls.clientCaFile requires tls.certFile and tls.keyFile.";
         }
         {
-          assertion =
-            cfg.replication.tokenFile == null
-            || (
-              lib.hasPrefix "/" cfg.replication.tokenFile && !lib.hasPrefix "/nix/store" cfg.replication.tokenFile
-            );
+          assertion = cfg.replication.tokenFile == null || unified.externalFile cfg.replication.tokenFile;
           message = "services.sparkles.replication.tokenFile must be an absolute path outside the Nix store (it is a secret).";
         }
         {
@@ -1479,7 +1473,7 @@ in
     environment.systemPackages = lib.optional cfg.installCli cfg.package;
 
     environment.etc."sparkles/rate-limits.json" = mkIf (rateLimits != null) {
-      source = json.generate "sparkles-rate-limits.json" (unified.publicInput rateLimits);
+      source = json.generate "sparkles-rate-limits.json" (unified.publicInput "rateLimits" rateLimits);
     };
 
     environment.etc."sparkles/models.json" = mkIf (cfg.models.settings != null) {
@@ -1488,10 +1482,12 @@ in
 
     environment.etc."sparkles/settings.json" = mkIf generateSettings { source = settingsSource; };
     environment.etc."sparkles/backup.toml" = mkIf (cfg.backup.settings != null) {
-      source = toml.generate "sparkles-backup.toml" (unified.backupInput cfg.backup.settings);
+      source = toml.generate "sparkles-backup.toml" (unified.publicInput "backup" cfg.backup.settings);
     };
     environment.etc."sparkles/replication.toml" = mkIf (cfg.replication.settings != null) {
-      source = toml.generate "sparkles-replication.toml" (unified.publicInput cfg.replication.settings);
+      source = toml.generate "sparkles-replication.toml" (
+        unified.publicInput "replication" cfg.replication.settings
+      );
     };
 
     networking.firewall.allowedTCPPorts =

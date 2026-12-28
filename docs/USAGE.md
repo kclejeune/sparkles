@@ -10854,8 +10854,11 @@ the module sets either explicitly. For a long grace in an external file, set
 
 `backup.settings` and `replication.settings` generate TOML in the Nix store.
 Each accepts `configFile` instead of inline settings. Use credential references
-in those files and keep token and key files outside the store.
-`systemctl reload sparkles` reads the policies again.
+in those files and keep token and key files outside the store. Supply private
+file names as absolute strings such as `"/run/secrets/replica"`. Both modules
+reject Nix path literals in inline declarations because serialization can
+copy the referenced files into the store. The public policy files themselves
+may live in the store. The command `systemctl reload sparkles` reads them again.
 
 `backup.maxTasks` passes `--backup-max-tasks`. `backup.fsRoots` lists the
 directories of `fs` repositories. The module creates them for the service user and makes

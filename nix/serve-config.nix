@@ -9,6 +9,26 @@ let
   json = pkgs.formats.json { };
   # Validate values before calling a generator. Build-time CLI validation
   # alone would already have copied its input into the public store.
+  # A path literal can be copied into the store when a generator coerces it.
+  # Require plain absolute runtime names, without store context or traversal.
+  externalFile =
+    v:
+    builtins.isString v
+    && !builtins.hasContext v
+    && lib.hasPrefix "/" v
+    && v != "/"
+    && !lib.any (dir: v == dir || lib.hasPrefix "${dir}/" v) [
+      builtins.storeDir
+      "/nix/store"
+    ]
+    && !lib.any (
+      part:
+      lib.elem part [
+        ""
+        "."
+        ".."
+      ]
+    ) (lib.tail (lib.splitString "/" v));
   named =
     v:
     builtins.isAttrs v
@@ -51,18 +71,54 @@ let
             "path"
             "source"
           ]
-        && builtins.isString v.path
-        && lib.hasPrefix "/" v.path
-        && !lib.hasPrefix builtins.storeDir v.path
+        && externalFile v.path
+      )
+    );
+  # Only the immediate keys of these maps are operator-chosen names. Check
+  # every value, using a wildcard for the name in its schema path.
+  objectMaps = [
+    "settings.datasets"
+    "settings.server.connections.connections"
+    "settings.server.notifications.channels"
+    "connections.connections"
+    "models.providers"
+    "models.providers.*.models"
+    "models.models.providers"
+    "models.models.providers.*.models"
+    "sources.registries"
+    "backup.credentials"
+    "backup.repositories"
+    "backup.policies"
+  ];
+  nameMaps = objectMaps ++ [
+    "settings.defaults.prefixes"
+    "settings.datasets.*.prefixes"
+    "settings.defaults.assistant.sendByProvider"
+    "settings.datasets.*.assistant.sendByProvider"
+    "settings.server.notifications.routes"
+    "rateLimits.classes"
+  ];
+  credentialParam = "(access[_-]?token|token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)";
+  safeString =
+    section: value:
+    builtins.match "[A-Za-z][A-Za-z0-9+.-]*://.*" value == null
+    || (
+      builtins.match "[^:]+://[^/?#]*@.*" value == null
+      && builtins.match ".*[?&#;]${credentialParam}=.*" (lib.toLower value) == null
+      && (
+        builtins.match "(models|connections)[.].*[.]endpoint|settings[.]server[.]notifications[.].*[.](url|baseUrl)" section
+        == null
+        || builtins.match ".*[?#].*" value == null
       )
     );
   public =
-    backup: value:
-    if builtins.isList value then
-      lib.all (public backup) value
+    section: value:
+    if builtins.isPath value || lib.isDerivation value then
+      false
+    else if builtins.isList value then
+      lib.all (public "${section}[]") value
     else if builtins.isString value then
-      # Reject authority userinfo even in nested endpoint and replica URLs.
-      builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*@.*" value == null
+      safeString section value
     else if !builtins.isAttrs value then
       true
     else
@@ -71,8 +127,32 @@ let
         let
           name = lib.toLower (builtins.replaceStrings [ "_" "-" ] [ "" "" ] field);
           v = value.${field};
+          child =
+            if lib.hasInfix "." field || field == "*" then
+              "unknown"
+            else if section == "" then
+              field
+            else
+              "${section}.${field}";
         in
-        if
+        if lib.elem section nameMaps then
+          (!lib.elem section objectMaps || builtins.isAttrs v) && public "${section}.*" v
+        else if
+          lib.elem child [
+            "auth"
+            "server.authConfig"
+            "backup.credentials.*.path"
+            "backup.repositories.*.credentials.path"
+          ]
+          || lib.elem name [
+            "tokenfile"
+            "clientkeyfile"
+            "passwordfile"
+            "secretfile"
+          ]
+        then
+          externalFile v
+        else if
           lib.elem name [
             "apikey"
             "password"
@@ -94,9 +174,14 @@ let
         then
           named v
         else if name == "credentials" then
-          backup && builtins.isAttrs v && public backup v
+          lib.elem child [
+            "backup.credentials"
+            "backup.repositories.*.credentials"
+          ]
+          && builtins.isAttrs v
+          && public child v
         else if name == "keys" then
-          backup
+          section == "backup.repositories.*.encryption"
           && builtins.isList v
           && lib.all (
             k:
@@ -147,7 +232,7 @@ let
         then
           false
         else
-          public backup v
+          public child v
       ) (builtins.attrNames value);
   safeConfig =
     cfg.config == null
@@ -189,7 +274,7 @@ let
             "backupConfig"
             "replicationConfig"
           ]
-      && public false cfg.config
+      && public "" cfg.config
     );
   checked =
     safe: value:
@@ -232,18 +317,18 @@ in
       description = "Runtime sealing key reference, file:/PATH or ring-file:/PATH. Never provide key material or a Nix path literal.";
     };
   };
-  publicInput = value: checked (public false value) value;
-  backupInput = value: checked (public true value) value;
+  inherit externalFile;
+  publicInput = section: value: checked (public section value) value;
   assertions = [
     {
       assertion =
         safeConfig
-        && public true cfg.backup.settings
-        && public false cfg.replication.settings
-        && public false (cfg.settings or null)
-        && public false (cfg.models.settings or null)
-        && public false (cfg.rateLimits or null);
-      message = "Sparkles public declarations require credential references. Supply auth, backup and replication as paths in the unified document.";
+        && public "backup" cfg.backup.settings
+        && public "replication" cfg.replication.settings
+        && public "settings" (cfg.settings or null)
+        && public "models" (cfg.models.settings or null)
+        && public "rateLimits" (cfg.rateLimits or null);
+      message = "Sparkles public declarations need credential references and URLs without credentials. Use absolute strings outside the store for private files and avoid Nix path literals.";
     }
     {
       assertion = cfg.config == null || (cfg.configFile == null && (cfg.config.version or null) == 1);
@@ -252,13 +337,7 @@ in
     {
       assertion =
         cfg.secretsKey == null
-        || (
-          builtins.match "(ring-)?file:/[^/].*" cfg.secretsKey != null
-          && !lib.hasPrefix builtins.storeDir keyPath
-          && !lib.hasInfix "/../" keyPath
-          && !lib.hasInfix "/./" keyPath
-          && !lib.hasInfix "//" keyPath
-        );
+        || (builtins.match "(ring-)?file:/[^/].*" cfg.secretsKey != null && externalFile keyPath);
       message = "Sparkles secretsKey must reference an absolute file: or ring-file: path outside the Nix store.";
     }
   ];

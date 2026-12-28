@@ -71,6 +71,7 @@ let
         };
       };
       scratch.assistant.historyDays = 7;
+      tokens.prefixes.key = "https://example.org/ns#";
     };
     server.locked = [ "models.routing" ];
   };
@@ -119,11 +120,23 @@ let
         "shutdownGrace"
       ];
       config.models = { inherit models; };
+      config.settings.datasets.tokens.prefixes.key = "https://example.org/ns#";
+      config.connections = {
+        format = 1;
+        connections.key = {
+          kind = "sqlite";
+          path = "/srv/db.sqlite";
+        };
+      };
       configFiles = [ "/etc/sparkles/datasets.yaml" ];
       secretsKey = "ring-file:/run/keys/ring.json";
       lockConfig = true;
       backup.settings = {
         version = 1;
+        credentials.key = {
+          source = "file";
+          path = "/run/secrets/storage";
+        };
         repositories.local = {
           type = "fs";
           path = "/srv/backups/local";
@@ -168,6 +181,68 @@ let
   rejected = map (opts: evaluate { services.sparkles = opts; }) [
     { secretsKey = "ring-file:/nix/store/key"; }
     { secretsKey = "plaintext"; }
+    { settings.datasets.tokens = "private"; }
+    {
+      config = {
+        version = 1;
+        auth = "/nix/store/private-auth.toml";
+      };
+    }
+    {
+      config = {
+        version = 1;
+        server.authConfig = "relative";
+      };
+    }
+    {
+      config = {
+        version = 1;
+        settings.defaults.prefixes.key = ./settings-test.nix;
+      };
+    }
+    { replication.settings.defaults.token_file = ./settings-test.nix; }
+    { replication.settings.defaults.token_file = "/nix/store/private"; }
+    { replication.settings.replica = [ { client_key_file = "relative"; } ]; }
+    {
+      backup.settings.credentials.lab = {
+        source = "file";
+        path = ./settings-test.nix;
+      };
+    }
+    {
+      backup.settings.credentials.lab = {
+        source = "file";
+        path = "/nix/store/private";
+      };
+    }
+    {
+      backup.settings.repositories.lab.credentials = {
+        source = "file";
+        path = "/run/../nix/store/private";
+      };
+    }
+    {
+      backup.settings.repositories.lab.credentials = {
+        source = "file";
+        path = "relative";
+      };
+    }
+    { models.settings.providers.key.endpoint = "https://host/api?version=2"; }
+    { settings.server.notifications.channels.key.url = "https://host/hook#private"; }
+    {
+      config = {
+        version = 1;
+        settings.datasets.tokens.password = "private";
+      };
+    }
+    {
+      config = {
+        version = 1;
+        connections.connections.key.token = "private";
+      };
+    }
+    { replication.settings.defaults.primary = "https://host/path?query=1&AcCeSs_ToKeN=private"; }
+    { replication.settings.defaults.primary = "https://host/path?api_key=private"; }
     {
       config = {
         version = 1;

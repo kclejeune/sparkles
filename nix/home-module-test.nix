@@ -79,6 +79,14 @@ let
   launcher = evaluate {
     programs.sparkles = {
       config.version = 1;
+      config.settings.datasets.tokens.prefixes.key = "https://example.org/ns#";
+      config.connections = {
+        format = 1;
+        connections.key = {
+          kind = "sqlite";
+          path = "/srv/db.sqlite";
+        };
+      };
       backup.configFile = "/nix/store/example-backup.toml";
       replication.settings.defaults.wait_seconds = 5;
       configFiles = [ "/etc/sparkles/datasets.yaml" ];
@@ -104,7 +112,47 @@ let
 
   failures = hm: builtins.filter (a: !a.assertion) hm.config.assertions;
 
+  rejected = [
+    { replication.settings.defaults.token_file = ./home-module-test.nix; }
+    { replication.settings.replica = [ { token_file = "/nix/store/private"; } ]; }
+    { replication.settings.defaults.client_key_file = "relative"; }
+    {
+      backup.settings.credentials.lab = {
+        source = "file";
+        path = ./home-module-test.nix;
+      };
+    }
+    {
+      backup.settings.repositories.lab.credentials = {
+        source = "file";
+        path = "/nix/store/private";
+      };
+    }
+    {
+      config = {
+        version = 1;
+        server.authConfig = "/nix/store/private";
+      };
+    }
+    {
+      config = {
+        version = 1;
+        settings.datasets.tokens.prefixes.key = ./home-module-test.nix;
+      };
+    }
+    {
+      config = {
+        version = 1;
+        models.providers.key.endpoint = "https://host/path?apiKey=private";
+      };
+    }
+    { replication.settings.defaults.primary = "https://host/path?Sig=private"; }
+  ];
   evalChecks =
+    # Home Manager throws when it evaluates a failed module assertion.
+    assert builtins.all (
+      opts: !(builtins.tryEval (evaluate { programs.sparkles = opts; }).config.home.username).success
+    ) rejected;
     assert failures full == [ ];
     assert failures brief == [ ];
     assert failures launcher == [ ];
