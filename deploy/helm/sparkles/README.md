@@ -37,8 +37,9 @@ Service named `sparkles` cannot override the listener with a generated
 Public declarations require file paths for authentication, backup and
 replication. Use named references such as `apiKey: {secret: gw}` for model
 credentials. The chart checks credential fields before rendering the
-ConfigMap. Inline provider endpoints and notification URLs must omit queries
-and fragments. Use a named `urlSecret` for a webhook URL that carries credentials.
+ConfigMap. Inline provider endpoints, notification URLs and source catalog
+URLs must omit queries and fragments. Use a named `urlSecret` for a webhook
+URL that carries credentials.
 Keep sensitive values out of arbitrary text, URLs and host headers.
 
 `config` renders a version 1 document as `sparkles.json`. An external ConfigMap

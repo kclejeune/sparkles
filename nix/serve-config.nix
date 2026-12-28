@@ -98,17 +98,30 @@ let
     "settings.server.notifications.routes"
     "rateLimits.classes"
   ];
-  credentialParam = "(access[_-]?token|token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)";
+  credentialParam = "(((access|session|refresh)[_-]?)?token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)";
+  # Follow the runtime's URL checks before a generator sees the value.
+  # Names and array elements use the same schema paths as the Helm chart.
+  plainUrl =
+    section:
+    builtins.match "(models|connections)[.].*[.]endpoint" section != null
+    || lib.elem section [
+      "settings.server.notifications.baseUrl"
+      "settings.server.notifications.channels.*.url"
+      "settings.server.notifications.channels.*.server"
+      "sources.registries.*.endpoint"
+      "sources.resources[].homepage"
+      "sources.resources[].licenseUrl"
+      "sources.resources[].versions[].licenseUrl"
+      "sources.resources[].versions[].distributions[].url"
+    ];
   safeString =
     section: value:
-    builtins.match "[A-Za-z][A-Za-z0-9+.-]*://.*" value == null
-    || (
-      builtins.match "[^:]+://[^/?#]*@.*" value == null
-      && builtins.match ".*[?&#;]${credentialParam}=.*" (lib.toLower value) == null
-      && (
-        builtins.match "(models|connections)[.].*[.]endpoint|settings[.]server[.]notifications[.].*[.](url|baseUrl)" section
-        == null
-        || builtins.match ".*[?#].*" value == null
+    (!plainUrl section || builtins.match ".*[?#].*" value == null)
+    && (
+      builtins.match "[A-Za-z][A-Za-z0-9+.-]*://.*" value == null
+      || (
+        builtins.match "[^:]+://[^/?#]*@.*" value == null
+        && builtins.match ".*[?&#;]${credentialParam}=.*" (lib.toLower value) == null
       )
     );
   public =

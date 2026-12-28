@@ -262,8 +262,15 @@ def main():
         "models.config.providers.key.endpoint=https://host/api?v=1",
         "config.version=1,config.settings.server.notifications.channels.key.url=https://host/hook#private",
         "settings.server.notifications.channels.key.url=https://host/hook?ToKeN=private",
+        "settings.server.notifications.baseUrl=https://host/app?session_token=DUMMY",
+        "settings.server.notifications.channels.phone.server=https://host/ntfy?refresh_token=DUMMY",
+        "config.version=1,config.sources.resources[0].versions[0].distributions[0].url=https://host/data?session_token=DUMMY",
+        "config.version=1,config.settings.server.notifications.baseUrl=https://host/app?view=1",
+        "config.version=1,config.settings.server.notifications.channels.phone.server=https://host/ntfy#topic",
+        "config.version=1,config.sources.resources[0].versions[0].distributions[0].url=https://host/data?version=1",
+        # Prefix IRIs permit queries, so these cases exercise the generic credential filter.
         *(
-            f"config.version=1,config.sources.resources[0].versions[0].distributions[0].url=https://host/path?x=1&{param}=private"
+            f"config.version=1,config.settings.defaults.prefixes.ex=https://host/path?x=1&{param}=private"
             for param in (
                 "token",
                 "API_KEY",
@@ -272,6 +279,8 @@ def main():
                 "secret",
                 "Password",
                 "access_token",
+                "SESSION_TOKEN",
+                "refreshToken",
                 "Sig",
                 "X-Amz-Signature",
             )
@@ -293,6 +302,9 @@ def main():
             check=False,
         )
         assert bad.returncode != 0, setting
+        if "DUMMY" in setting:
+            assert b"must omit queries and fragments" in bad.stderr
+            assert b"DUMMY" not in bad.stdout + bad.stderr
     compose(False)
     compose(True)
     print("Helm, Kustomize and Compose packaging checks passed")

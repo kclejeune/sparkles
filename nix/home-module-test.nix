@@ -152,7 +152,7 @@ let
     # Home Manager throws when it evaluates a failed module assertion.
     assert builtins.all (
       opts: !(builtins.tryEval (evaluate { programs.sparkles = opts; }).config.home.username).success
-    ) rejected;
+    ) (rejected ++ import ./rejected-url-configs.nix);
     assert failures full == [ ];
     assert failures brief == [ ];
     assert failures launcher == [ ];

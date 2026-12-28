@@ -178,7 +178,8 @@ let
       openFirewall = true;
     };
   };
-  rejected = map (opts: evaluate { services.sparkles = opts; }) [
+  evaluateOptions = opts: evaluate { services.sparkles = opts; };
+  rejected = map evaluateOptions [
     { secretsKey = "ring-file:/nix/store/key"; }
     { secretsKey = "plaintext"; }
     { settings.datasets.tokens = "private"; }
@@ -243,6 +244,8 @@ let
     }
     { replication.settings.defaults.primary = "https://host/path?query=1&AcCeSs_ToKeN=private"; }
     { replication.settings.defaults.primary = "https://host/path?api_key=private"; }
+    { replication.settings.defaults.primary = "https://host/path?x=1&SESSION_TOKEN=private"; }
+    { replication.settings.defaults.primary = "https://host/path?refreshToken=private"; }
     {
       config = {
         version = 1;
@@ -391,7 +394,9 @@ assert failures merged == [ ];
 assert failures plain == [ ];
 assert failures packaged == [ ];
 assert failures external == [ ];
-assert builtins.all (config: failures config != [ ]) rejected;
+assert builtins.all (config: failures config != [ ]) (
+  rejected ++ map evaluateOptions (import ./rejected-url-configs.nix)
+);
 assert !(packaged.environment.etc ? "sparkles/settings.json");
 assert !pkgs.lib.hasInfix "--settings" unit.ExecStart;
 assert builtins.length (service packaged).reloadTriggers == 2;

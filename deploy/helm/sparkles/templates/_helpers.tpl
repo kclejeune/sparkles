@@ -163,13 +163,24 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "sparkles.public" -}}
 {{- $section := .section }}
 {{- $v := .value }}
-{{- if and (kindIs "string" $v) (regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://" $v) }}
-{{- $param := "(?i)[?&#;](access[_-]?token|token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)=" }}
+{{- if kindIs "string" $v }}
+{{- $plainUrl := or (regexMatch "^(models|connections)[.].*[.]endpoint$" $section) (has $section (list
+  "settings.server.notifications.baseUrl"
+  "settings.server.notifications.channels.*.url"
+  "settings.server.notifications.channels.*.server"
+  "sources.registries.*.endpoint"
+  "sources.resources[].homepage"
+  "sources.resources[].licenseUrl"
+  "sources.resources[].versions[].licenseUrl"
+  "sources.resources[].versions[].distributions[].url")) }}
+{{- if and $plainUrl (regexMatch "[?#]" $v) }}
+{{- fail "Inline endpoints, notification URLs and source URLs must omit queries and fragments" }}
+{{- end }}
+{{- if regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://" $v }}
+{{- $param := "(?i)[?&#;](((access|session|refresh)[_-]?)?token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)=" }}
 {{- if or (regexMatch "^[^:]+://[^/?#]*@" $v) (regexMatch $param $v) }}
 {{- fail "Public ConfigMap URLs must not contain credentials" }}
 {{- end }}
-{{- if and (regexMatch "^((models|connections)[.].*[.]endpoint|settings[.]server[.]notifications[.].*[.](url|baseUrl))$" $section) (regexMatch "[?#]" $v) }}
-{{- fail "Inline endpoints and notification URLs must omit queries and fragments" }}
 {{- end }}
 {{- else if kindIs "map" $v }}
 {{- $hasKind := hasKey $v "kind" }}
