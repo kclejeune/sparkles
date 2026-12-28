@@ -1,16 +1,15 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { onMount } from 'svelte';
+  import { cliGrant, cliRequest } from '$lib/cli-grants.svelte';
   import { ApiError, errorMessage } from '$lib/api';
   import { auth } from '$lib/auth.svelte';
   import * as authApi from '$lib/auth-api';
-  import { ALL_ACCESS, interactive, loginHref, normalizeUserCode, type Scope } from '$lib/auth';
+  import { ALL_ACCESS, normalizeUserCode, type Scope } from '$lib/auth';
   import AuthCard from '$components/AuthCard.svelte';
   import Icon from '$components/Icon.svelte';
   import TokenScopeForm from '$components/TokenScopeForm.svelte';
 
-  let code = $state(normalizeUserCode(page.url.searchParams.get('code') ?? ''));
+  let code = $state('');
   let grant = $state<authApi.DeviceGrant | null>(null);
   let lookupError = $state<string | null>(null);
   let busy = $state(false);
@@ -20,55 +19,66 @@
   let expiresIn = $state('30d');
   let scope = $state<Scope>(ALL_ACCESS);
 
-  async function lookup() {
+  const access = cliGrant((lease) => {
+    code = normalizeUserCode(page.url.searchParams.get('code') ?? '');
+    grant = null;
+    lookupError = outcome = null;
+    busy = false;
+    name = 'sparkles CLI';
+    expiresIn = '30d';
+    scope = ALL_ACCESS;
+    if (code) void lookup(lease);
+  });
+
+  async function lookup(lease = access()) {
     const c = normalizeUserCode(code);
-    if (!c) return;
+    if (busy || !c || !lease?.stands()) return;
     busy = true;
     lookupError = null;
     grant = null;
     try {
-      grant = await authApi.deviceGrant(c);
+      const answer = await authApi.deviceGrant(c, cliRequest(lease));
+      if (!lease.stands()) return;
+      grant = answer;
       if (grant.label) name = grant.hostname ? `${grant.label} on ${grant.hostname}` : grant.label;
       if (grant.status !== 'pending') lookupError = `This code was already ${grant.status}.`;
     } catch (e) {
+      if (!lease.stands()) return;
       lookupError =
         e instanceof ApiError && e.status === 404
           ? 'No pending sign-in matches this code. Check the code in your terminal.'
           : errorMessage(e);
     } finally {
-      busy = false;
+      if (lease.stands()) busy = false;
     }
   }
 
   async function decide(approve: boolean) {
-    if (!grant) return;
+    const lease = access();
+    if (busy || outcome || grant?.status !== 'pending' || !lease?.stands()) return;
     busy = true;
     try {
       if (approve)
-        await authApi.approveDevice(grant.userCode, {
-          name,
-          datasets: scope.datasets,
-          server: scope.server,
-          expiresIn,
-        });
-      else await authApi.denyDevice(grant.userCode);
+        await authApi.approveDevice(
+          grant.userCode,
+          {
+            name,
+            datasets: scope.datasets,
+            server: scope.server,
+            expiresIn,
+          },
+          cliRequest(lease),
+        );
+      else await authApi.denyDevice(grant.userCode, cliRequest(lease));
+      if (!lease.stands()) return;
       outcome = approve ? 'approved' : 'denied';
     } catch (e) {
+      if (!lease.stands()) return;
       lookupError = errorMessage(e);
     } finally {
-      busy = false;
+      if (lease.stands()) busy = false;
     }
   }
-
-  onMount(async () => {
-    await auth.ensure();
-    if (!auth.enabled) return;
-    if (!interactive(auth.who)) {
-      await goto(loginHref(page.url.pathname + page.url.search), { replace: true });
-      return;
-    }
-    if (code) await lookup();
-  });
 </script>
 
 <svelte:head><title>Sign in a device | Sparkles</title></svelte:head>
@@ -81,10 +91,15 @@
     Enter the code shown in your terminal.
   {/snippet}
 
-  {#if !auth.enabled && auth.loaded}
+  {#if auth.error !== null}
+    <p role="alert">{auth.error}</p>
+    <button class="btn" disabled={auth.rechecking} onclick={() => auth.load()}>Retry</button>
+  {:else if !auth.enabled && auth.loaded}
     <p class="muted">
       This server runs without authentication, so the CLI does not need to sign in.
     </p>
+  {:else if !access()}
+    <p class="muted" role="status">Checking your permissions…</p>
   {:else if outcome === 'approved'}
     <div class="done">
       <Icon name="check" size={18} />
@@ -109,6 +124,7 @@
           placeholder="XXXX-XXXX"
           autocomplete="off"
           spellcheck="false"
+          disabled={busy}
           bind:value={code}
         />
       </label>

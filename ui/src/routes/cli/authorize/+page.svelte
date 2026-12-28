@@ -1,18 +1,10 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { onMount } from 'svelte';
+  import { cliGrant, cliRequest } from '$lib/cli-grants.svelte';
   import { errorMessage } from '$lib/api';
   import { auth } from '$lib/auth.svelte';
   import * as authApi from '$lib/auth-api';
-  import {
-    ALL_ACCESS,
-    deniedCallback,
-    interactive,
-    loginHref,
-    parseCliAuthorize,
-    type Scope,
-  } from '$lib/auth';
+  import { ALL_ACCESS, deniedCallback, parseCliAuthorize, type Scope } from '$lib/auth';
   import AuthCard from '$components/AuthCard.svelte';
   import Icon from '$components/Icon.svelte';
   import TokenScopeForm from '$components/TokenScopeForm.svelte';
@@ -25,38 +17,46 @@
   let error = $state<string | null>(null);
   let done = $state(false);
 
+  const access = cliGrant(() => {
+    name = req?.hostname ? `${req.label} on ${req.hostname}` : (req?.label ?? 'sparkles CLI');
+    expiresIn = '30d';
+    scope = ALL_ACCESS;
+    busy = done = false;
+    error = null;
+  });
+
   async function approve() {
-    if (!req) return;
+    const lease = access();
+    if (!req || busy || done || !lease?.stands()) return;
     busy = true;
     error = null;
     try {
-      const r = await authApi.authorizeCli({
-        ...req,
-        name,
-        datasets: scope.datasets,
-        server: scope.server,
-        expiresIn,
-      });
+      const r = await authApi.authorizeCli(
+        {
+          ...req,
+          name,
+          datasets: scope.datasets,
+          server: scope.server,
+          expiresIn,
+        },
+        cliRequest(lease),
+      );
+      if (!lease.stands()) return;
       done = true;
       // the CLI's own listener on 127.0.0.1 receives the one-time code
       window.location.assign(r.redirect);
     } catch (e) {
-      error = errorMessage(e);
+      if (lease.stands()) error = errorMessage(e);
     } finally {
-      busy = false;
+      if (lease.stands()) busy = false;
     }
   }
 
   function deny() {
-    if (req) window.location.assign(deniedCallback(req));
+    if (!req || busy || done || !access()?.stands()) return;
+    busy = true;
+    window.location.assign(deniedCallback(req));
   }
-
-  onMount(async () => {
-    await auth.ensure();
-    if (req) name = req.hostname ? `${req.label} on ${req.hostname}` : req.label;
-    if (auth.enabled && !interactive(auth.who))
-      await goto(loginHref(page.url.pathname + page.url.search), { replace: true });
-  });
 </script>
 
 <svelte:head><title>Authorize the CLI | Sparkles</title></svelte:head>
@@ -74,10 +74,15 @@
       This authorization link is incomplete or invalid. Run
       <span class="mono">sparkles auth login</span> again.
     </div>
+  {:else if auth.error !== null}
+    <p role="alert">{auth.error}</p>
+    <button class="btn" disabled={auth.rechecking} onclick={() => auth.load()}>Retry</button>
   {:else if !auth.enabled && auth.loaded}
     <p class="muted">
       This server runs without authentication, so the CLI does not need to sign in.
     </p>
+  {:else if !access()}
+    <p class="muted" role="status">Checking your permissions…</p>
   {:else if done}
     <div class="done">
       <Icon name="check" size={18} />
@@ -86,7 +91,7 @@
       </div>
     </div>
   {:else}
-    <TokenScopeForm who={auth.who} bind:name bind:expiresIn bind:scope />
+    {#key access()}<TokenScopeForm who={auth.who} bind:name bind:expiresIn bind:scope />{/key}
     {#if error}<p class="err" role="alert">{error}</p>{/if}
     <div class="buttons">
       <button class="btn" onclick={deny} disabled={busy}>Deny</button>

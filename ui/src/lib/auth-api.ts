@@ -91,24 +91,34 @@ export type DeviceGrant = {
   status: 'pending' | 'approved' | 'denied';
 };
 
-export const deviceGrant = (code: string) =>
-  json<DeviceGrant>(`/$/auth/device/${enc(code)}`, { cache: 'no-store' });
+export const deviceGrant = (code: string, options: TokenRequestOptions = {}) =>
+  json<DeviceGrant>(`/$/auth/device/${enc(code)}`, { cache: 'no-store', ...options });
 
-export const approveDevice = (code: string, m: Partial<MintRequest>) =>
-  json<{ approved: boolean }>(`/$/auth/device/${enc(code)}/approve`, jsonInit('POST', m));
+export const approveDevice = (
+  code: string,
+  m: Partial<MintRequest>,
+  options: TokenRequestOptions = {},
+) =>
+  json<{ approved: boolean }>(`/$/auth/device/${enc(code)}/approve`, {
+    ...jsonInit('POST', m),
+    ...options,
+  });
 
-export const denyDevice = (code: string) =>
-  json<{ denied: boolean }>(`/$/auth/device/${enc(code)}/deny`, { method: 'POST' });
+export const denyDevice = (code: string, options: TokenRequestOptions = {}) =>
+  json<{ denied: boolean }>(`/$/auth/device/${enc(code)}/deny`, { method: 'POST', ...options });
 
 /** Approve a CLI waiting on 127.0.0.1: the answer is where to send the browser. */
-export const authorizeCli = (body: {
-  port: number;
-  state: string;
-  codeChallenge: string;
-  label: string;
-  hostname: string;
-  name: string;
-  datasets: Record<string, Level>;
-  server: string[];
-  expiresIn: string;
-}) => json<{ redirect: string }>('/$/auth/cli/authorize', jsonInit('POST', body));
+export const authorizeCli = (
+  body: {
+    port: number;
+    state: string;
+    codeChallenge: string;
+    label: string;
+    hostname: string;
+    name: string;
+    datasets: Record<string, Level>;
+    server: string[];
+    expiresIn: string;
+  },
+  options: TokenRequestOptions = {},
+) => json<{ redirect: string }>('/$/auth/cli/authorize', { ...jsonInit('POST', body), ...options });
