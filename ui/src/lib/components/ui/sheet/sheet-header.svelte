@@ -14,7 +14,7 @@
   bind:this={ref}
   data-slot="sheet-header"
   class={cn(
-    'flex shrink-0 flex-col gap-sp-half border-b border-border px-sp-4 pt-sp-3 pb-sp-2-5 pr-sp-10',
+    'tw:flex tw:shrink-0 tw:flex-col tw:gap-sp-half tw:border-b tw:border-border tw:px-sp-4 tw:pt-sp-3 tw:pb-sp-2-5 tw:pr-sp-10',
     className,
   )}
   {...restProps}

@@ -13,7 +13,7 @@
 <div
   bind:this={ref}
   data-slot="dialog-header"
-  class={cn('flex flex-col gap-sp-1 pr-sp-6 text-left', className)}
+  class={cn('tw:flex tw:flex-col tw:gap-sp-1 tw:pr-sp-6 tw:text-left', className)}
   {...restProps}
 >
   {@render children?.()}

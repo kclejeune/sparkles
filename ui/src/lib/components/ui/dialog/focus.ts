@@ -8,34 +8,102 @@ const TABBABLE_SELECTOR = [
   '[contenteditable="true"]',
 ].join(',');
 
-function isElementVisible(el: HTMLElement): boolean {
-  if (el.hidden || el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+const CLOSE_BUTTON_SELECTOR = '[data-slot="dialog-close"], [data-slot="sheet-close"]';
+
+function hasNegativeTabIndex(el: HTMLElement): boolean {
+  const attr = el.getAttribute('tabindex');
+  if (attr === null) return false;
+  const parsed = Number.parseInt(attr.trim(), 10);
+  return Number.isNaN(parsed) || parsed < 0;
+}
+
+function isInDisabledFieldset(el: HTMLElement): boolean {
+  if (!el.matches('button, input, select, textarea, fieldset')) return false;
+  let fieldset = el.closest('fieldset[disabled]');
+  while (fieldset) {
+    const firstLegend = Array.from(fieldset.children).find((child) => child.tagName === 'LEGEND');
+    if (!firstLegend || !firstLegend.contains(el)) {
+      return true;
+    }
+    fieldset = fieldset.parentElement?.closest('fieldset[disabled]') ?? null;
+  }
+  return false;
+}
+
+function isDisabledControl(el: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return true;
+  if (el.matches('input[type="hidden"]')) return true;
+  try {
+    if (el.matches(':disabled')) return true;
+  } catch {
+    // ignore environments where :disabled is unsupported for some elements
+  }
+  return isInDisabledFieldset(el);
+}
+
+function isElementVisibleAndActive(el: HTMLElement): boolean {
   const view = el.ownerDocument.defaultView;
-  if (!view) return true;
-  const style = view.getComputedStyle(el);
-  return style.display !== 'none' && style.visibility !== 'hidden';
+  let cur: HTMLElement | null = el;
+  let isSelf = true;
+  while (cur) {
+    if (
+      cur.hidden ||
+      cur.hasAttribute('hidden') ||
+      cur.inert ||
+      cur.hasAttribute('inert') ||
+      cur.getAttribute('aria-hidden') === 'true'
+    ) {
+      return false;
+    }
+    if (view) {
+      const style = view.getComputedStyle(cur);
+      if (style.display === 'none') return false;
+      if (isSelf && (style.visibility === 'hidden' || style.visibility === 'collapse')) {
+        return false;
+      }
+      if (!isSelf && style.getPropertyValue('content-visibility') === 'hidden') {
+        return false;
+      }
+    }
+    isSelf = false;
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+function isUnselectedTab(el: HTMLElement): boolean {
+  return el.getAttribute('role') === 'tab' && el.getAttribute('aria-selected') === 'false';
+}
+
+function isFocusableCandidate(el: HTMLElement): boolean {
+  if (el.matches(CLOSE_BUTTON_SELECTOR)) return false;
+  if (hasNegativeTabIndex(el)) return false;
+  if (isDisabledControl(el)) return false;
+  if (isUnselectedTab(el)) return false;
+  return isElementVisibleAndActive(el);
+}
+
+function tryFocus(candidate: HTMLElement): boolean {
+  candidate.focus({ preventScroll: true });
+  return candidate.ownerDocument.activeElement === candidate;
 }
 
 /**
  * Focus the first meaningful control inside a dialog or sheet, never focusing a built-in
- * Close button (`data-slot="dialog-close"` / `data-slot="sheet-close"`) first.
- * Falls back to the container itself (`tabindex="-1"`) when no other control is focusable.
+ * Close button (`data-slot="dialog-close"` / `data-slot="sheet-close"`) or an unselected tab
+ * first. Falls back to the container itself (`tabindex="-1"`) when no other control accepts focus.
  */
 export function focusInitialDialogElement(container: HTMLElement | null): void {
   if (!container) return;
 
-  const autofocus = container.querySelector<HTMLElement>(
-    '[autofocus]:not([disabled]):not([data-slot="dialog-close"]):not([data-slot="sheet-close"])',
-  );
-  if (autofocus && isElementVisible(autofocus)) {
-    autofocus.focus({ preventScroll: true });
-    return;
+  for (const autofocus of container.querySelectorAll<HTMLElement>('[autofocus]')) {
+    if (isFocusableCandidate(autofocus) && tryFocus(autofocus)) {
+      return;
+    }
   }
 
   for (const el of container.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR)) {
-    if (el.matches('[data-slot="dialog-close"], [data-slot="sheet-close"]')) continue;
-    if (isElementVisible(el)) {
-      el.focus({ preventScroll: true });
+    if (isFocusableCandidate(el) && tryFocus(el)) {
       return;
     }
   }

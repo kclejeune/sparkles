@@ -17,7 +17,7 @@
   {loop}
   data-slot="command"
   class={cn(
-    'flex h-full w-full flex-col overflow-hidden rounded-lg bg-popover text-popover-foreground',
+    'tw:flex tw:h-full tw:w-full tw:flex-col tw:overflow-hidden tw:rounded-lg tw:bg-popover tw:text-popover-foreground',
     className,
   )}
   {...restProps}

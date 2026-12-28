@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { flushSync, mount, tick, unmount } from 'svelte';
+import { compile } from 'tailwindcss';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import ResultTable from '../ResultTable.svelte';
 import { focusInitialDialogElement } from './dialog/focus';
 import Fixture from './ui-primitives.test-fixture.svelte';
 
@@ -52,8 +54,8 @@ describe('shadcn-svelte UI primitives', () => {
     const primary = byTestId<HTMLButtonElement>('btn-primary');
     expect(primary.dataset.slot).toBe('button');
     expect(primary.type).toBe('button');
-    expect(primary.className).toContain('bg-primary');
-    expect(primary.className).toContain('text-primary-foreground');
+    expect(primary.className).toContain('tw:bg-primary');
+    expect(primary.className).toContain('tw:text-primary-foreground');
     primary.click();
     expect(onaction).toHaveBeenCalledWith('primary');
 
@@ -67,8 +69,8 @@ describe('shadcn-svelte UI primitives', () => {
 
     const badge = byTestId('badge-spark');
     expect(badge.dataset.slot).toBe('badge');
-    expect(badge.className).toContain('bg-spark-soft');
-    expect(badge.className).toContain('text-spark-ink');
+    expect(badge.className).toContain('tw:bg-spark-soft');
+    expect(badge.className).toContain('tw:text-spark-ink');
 
     const badgeLink = byTestId('badge-link');
     expect(badgeLink.tagName).toBe('A');
@@ -149,8 +151,8 @@ describe('shadcn-svelte UI primitives', () => {
 
     const bottomSheet = byTestId('bottom-sheet-content');
     expect(bottomSheet.dataset.side).toBe('bottom');
-    expect(bottomSheet.className).toContain('bottom-0');
-    expect(bottomSheet.className).toContain('rounded-t-lg');
+    expect(bottomSheet.className).toContain('tw:bottom-0');
+    expect(bottomSheet.className).toContain('tw:rounded-t-lg');
     expect(document.activeElement).toBe(bottomSheet);
 
     pressKey(bottomSheet, 'Escape');
@@ -269,24 +271,37 @@ describe('shadcn-svelte UI primitives', () => {
     expect(document.activeElement).toBe(graphsTab);
   });
 
-  it('Command filters items and CommandDialog focuses its input and restores focus on Escape', async () => {
+  it('Command wires aria-controls to CommandPrimitive.Viewport, ranks matching groups, and CommandDialog merges spacing overrides', async () => {
     const onaction = vi.fn();
     renderFixture(onaction);
 
     const input = byTestId<HTMLInputElement>('inline-command-input');
+    const list = byTestId('inline-command-list');
+    const viewport = list.querySelector<HTMLElement>('[data-slot="command-viewport"]');
+    expect(viewport).toBeTruthy();
+    expect(viewport?.id).toBeTruthy();
+    expect(input.getAttribute('aria-controls')).toBe(viewport?.id);
+
+    // Filter for "Graph": exact match in Datasets group should outrank partial match in Workspace
     input.value = 'Graph';
     input.dispatchEvent(new Event('input', { bubbles: true }));
     await settle();
 
     expect(byTestId('cmd-explore').hidden).toBe(false);
+    expect(byTestId('cmd-graph-exact').hidden).toBe(false);
     const queryItem = document.querySelector<HTMLElement>('[data-testid="cmd-query"]');
     expect(queryItem === null || queryItem.hidden || queryItem.style.display === 'none').toBe(true);
+
+    const orderedGroups = Array.from(
+      viewport!.querySelectorAll<HTMLElement>('[data-command-group]'),
+    ).map((g) => g.dataset.testid);
+    expect(orderedGroups[0]).toBe('cmd-group-datasets');
 
     byTestId('cmd-explore').click();
     await settle();
     expect(onaction).toHaveBeenCalledWith('cmd-explore');
 
-    // CommandDialog opens, focuses search input, and restores focus to trigger on Escape
+    // CommandDialog opens, focuses search input, resolves p-0/gap-0 overrides, and restores focus on Escape
     const trigger = byTestId<HTMLButtonElement>('command-dialog-trigger');
     trigger.focus();
     trigger.click();
@@ -294,6 +309,11 @@ describe('shadcn-svelte UI primitives', () => {
 
     const dialogInput = byTestId<HTMLInputElement>('cmd-dialog-input');
     expect(document.activeElement).toBe(dialogInput);
+    const dialogContent = dialogInput.closest<HTMLElement>('[data-slot="dialog-content"]');
+    expect(dialogContent?.className).toContain('tw:p-0');
+    expect(dialogContent?.className).toContain('tw:gap-0');
+    expect(dialogContent?.className).not.toContain('tw:p-sp-4');
+    expect(dialogContent?.className).not.toContain('tw:gap-sp-3');
 
     pressKey(dialogInput, 'Escape');
     await settle();
@@ -327,7 +347,72 @@ describe('shadcn-svelte UI primitives', () => {
     );
   });
 
-  it('focusInitialDialogElement respects autofocus and skips hidden or close elements', () => {
+  it('Dialog and Sheet triggers and close wrappers default to type="button" while preserving explicit overrides', async () => {
+    const onaction = vi.fn();
+    renderFixture(onaction);
+
+    const dialogTrigger = byTestId<HTMLButtonElement>('form-dialog-trigger');
+    const dialogSubmitTrigger = byTestId<HTMLButtonElement>('form-dialog-submit-trigger');
+    const sheetTrigger = byTestId<HTMLButtonElement>('form-sheet-trigger');
+    const sheetSubmitTrigger = byTestId<HTMLButtonElement>('form-sheet-submit-trigger');
+
+    expect(dialogTrigger.getAttribute('type')).toBe('button');
+    expect(dialogSubmitTrigger.getAttribute('type')).toBe('submit');
+    expect(sheetTrigger.getAttribute('type')).toBe('button');
+    expect(sheetSubmitTrigger.getAttribute('type')).toBe('submit');
+
+    // Clicking default triggers inside a <form> must open the overlay without submitting the form
+    dialogTrigger.click();
+    await settle();
+    expect(onaction).not.toHaveBeenCalledWith('form-submit');
+    const dialogContent = byTestId('form-dialog-content');
+    const builtInDialogClose = dialogContent.querySelector<HTMLButtonElement>(
+      'button[data-slot="dialog-close"][aria-label]',
+    );
+    expect(builtInDialogClose?.getAttribute('type')).toBe('button');
+    expect(byTestId<HTMLButtonElement>('form-dialog-close').getAttribute('type')).toBe('button');
+    expect(byTestId<HTMLButtonElement>('form-dialog-submit-close').getAttribute('type')).toBe(
+      'submit',
+    );
+    byTestId<HTMLButtonElement>('form-dialog-close').click();
+    await settle();
+    expect(onaction).not.toHaveBeenCalledWith('form-submit');
+
+    sheetTrigger.click();
+    await settle();
+    expect(onaction).not.toHaveBeenCalledWith('form-submit');
+    const sheetContent = byTestId('form-sheet-content');
+    const builtInSheetClose = sheetContent.querySelector<HTMLButtonElement>(
+      'button[data-slot="sheet-close"][aria-label]',
+    );
+    expect(builtInSheetClose?.getAttribute('type')).toBe('button');
+    expect(byTestId<HTMLButtonElement>('form-sheet-close').getAttribute('type')).toBe('button');
+    expect(byTestId<HTMLButtonElement>('form-sheet-submit-close').getAttribute('type')).toBe(
+      'submit',
+    );
+    byTestId<HTMLButtonElement>('form-sheet-close').click();
+    await settle();
+    expect(onaction).not.toHaveBeenCalledWith('form-submit');
+  });
+
+  it('opening a Dialog containing Tabs does not activate an unselected tab', async () => {
+    renderFixture();
+
+    const trigger = byTestId<HTMLButtonElement>('tabbed-dialog-trigger');
+    trigger.focus();
+    trigger.click();
+    await settle();
+
+    const firstTab = byTestId<HTMLButtonElement>('dialog-tab-first');
+    const secondTab = byTestId<HTMLButtonElement>('dialog-tab-second');
+    expect(firstTab.getAttribute('aria-selected')).toBe('false');
+    expect(secondTab.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(secondTab);
+    expect(byTestId('dialog-panel-second').hidden).toBe(false);
+  });
+
+  it('focusInitialDialogElement filters out tabindex="-1", disabled fieldsets, CSS-hidden/inert ancestors, and unfocusable candidates', () => {
+    // 1. Respects autofocus and skips close/hidden
     const container = document.createElement('div');
     container.tabIndex = -1;
     container.innerHTML = `
@@ -339,14 +424,161 @@ describe('shadcn-svelte UI primitives', () => {
     document.body.appendChild(container);
     focusInitialDialogElement(container);
     expect(document.activeElement).toBe(container.querySelector('[data-testid="auto"]'));
+    container.remove();
+
+    // 2. Skips tabindex="-1", disabled fieldset controls, display:none/visibility:hidden/inert ancestors, and unselected tabs
+    const filtered = document.createElement('div');
+    filtered.tabIndex = -1;
+    filtered.innerHTML = `
+      <button tabindex="-1" data-testid="neg-tabindex">Not tabbable</button>
+      <a href="/foo" tabindex="-1" data-testid="neg-link">Not tabbable link</a>
+      <button role="tab" aria-selected="false" data-testid="unselected-tab">Tab 1</button>
+      <fieldset disabled>
+        <input type="text" data-testid="in-disabled-fieldset" />
+        <button data-testid="btn-in-disabled-fieldset">Disabled by fieldset</button>
+      </fieldset>
+      <div style="display: none"><button data-testid="css-hidden-child">Hidden</button></div>
+      <div style="visibility: hidden"><button data-testid="vis-hidden-child">Vis Hidden</button></div>
+      <div inert><button data-testid="inert-child">Inert</button></div>
+      <button data-testid="valid-target">Valid</button>
+    `;
+    document.body.appendChild(filtered);
+    focusInitialDialogElement(filtered);
+    expect(document.activeElement).toBe(filtered.querySelector('[data-testid="valid-target"]'));
+    filtered.remove();
+
+    // 3. Allows a control inside the first <legend> of a disabled <fieldset> per HTML spec
+    const legendContainer = document.createElement('div');
+    legendContainer.tabIndex = -1;
+    legendContainer.innerHTML = `
+      <fieldset disabled>
+        <legend><input type="checkbox" data-testid="legend-toggle" /></legend>
+        <input type="text" data-testid="fieldset-body" />
+      </fieldset>
+    `;
+    document.body.appendChild(legendContainer);
+    focusInitialDialogElement(legendContainer);
+    expect(document.activeElement).toBe(
+      legendContainer.querySelector('[data-testid="legend-toggle"]'),
+    );
+    legendContainer.remove();
+
+    // 4. Verifies document.activeElement === candidate after .focus() before returning
+    const fallbackContainer = document.createElement('div');
+    fallbackContainer.tabIndex = -1;
+    fallbackContainer.innerHTML = `
+      <button data-testid="refuses-focus">Stubborn</button>
+      <button data-testid="accepts-focus">Good</button>
+    `;
+    document.body.appendChild(fallbackContainer);
+    const stubborn = fallbackContainer.querySelector<HTMLButtonElement>(
+      '[data-testid="refuses-focus"]',
+    )!;
+    stubborn.focus = () => {
+      // Simulate a candidate that refuses focus without throwing
+    };
+    focusInitialDialogElement(fallbackContainer);
+    expect(document.activeElement).toBe(
+      fallbackContainer.querySelector('[data-testid="accepts-focus"]'),
+    );
+    fallbackContainer.remove();
+  });
+
+  it('restores visible keyboard focus indicators on Tabs.Content and Command.Input', async () => {
+    renderFixture();
+
+    const tabPanel = byTestId('panel-overview');
+    const cmdInput = byTestId('inline-command-input');
+    for (const [name, el] of [
+      ['Tabs.Content', tabPanel],
+      ['Command.Input', cmdInput],
+    ] as const) {
+      expect(el.className, `${name} must not suppress outline via tw:outline-none`).not.toContain(
+        'tw:outline-none',
+      );
+      expect(el.className, `${name} must set solid focus-visible outline`).toContain(
+        'tw:focus-visible:outline-solid',
+      );
+      expect(el.className, `${name} must set 2px focus-visible outline`).toContain(
+        'tw:focus-visible:outline-2',
+      );
+      expect(el.className, `${name} must set ring focus-visible outline color`).toContain(
+        'tw:focus-visible:outline-ring',
+      );
+    }
+
+    // Compile the actual focus classes with Tailwind v4 and verify outline-style is solid, not none
+    const appCss = readFileSync(resolve(import.meta.dirname, '../../../app.css'), 'utf8');
+    const compiler = await compile(appCss, {
+      base: resolve(import.meta.dirname, '../../..'),
+      loadStylesheet: async (id, base) => {
+        const p = resolve(import.meta.dirname, '../../../../node_modules', id);
+        return { path: p, base, content: readFileSync(p, 'utf8') };
+      },
+    });
+    const generated = compiler.build([
+      ...tabPanel.className.split(/\s+/),
+      ...cmdInput.className.split(/\s+/),
+    ]);
+    expect(generated).toContain('--tw-outline-style: solid;');
+    expect(generated).toContain('outline-style: solid;');
+    expect(generated).not.toContain('--tw-outline-style: none;');
+  });
+
+  it('prevents Tailwind utilities from colliding with legacy ResultTable .grid container', async () => {
+    const appCss = readFileSync(resolve(import.meta.dirname, '../../../app.css'), 'utf8');
+    const compiler = await compile(appCss, {
+      base: resolve(import.meta.dirname, '../../..'),
+      loadStylesheet: async (id, base) => {
+        const p = resolve(import.meta.dirname, '../../../../node_modules', id);
+        return { path: p, base, content: readFileSync(p, 'utf8') };
+      },
+    });
+    const generated = compiler.build(['grid', 'tw:grid', 'table', 'tw:table', 'flex', 'tw:flex']);
+    expect(generated).toContain('.tw\\:grid');
+    expect(generated).not.toMatch(/(?:^|[}\s])\.grid\s*\{/);
+
+    const style = document.createElement('style');
+    style.dataset.testTokens = 'true';
+    style.textContent = generated;
+    document.head.appendChild(style);
+
+    const host = document.createElement('div');
+    host.style.height = '320px';
+    document.body.appendChild(host);
+    const instance = mount(ResultTable, {
+      target: host,
+      props: {
+        vars: ['s', 'label'],
+        rows: [
+          [
+            { type: 'uri', value: 'http://example.org/a' },
+            { type: 'literal', value: 'Alpha' },
+          ],
+          [
+            { type: 'uri', value: 'http://example.org/b' },
+            { type: 'literal', value: 'Beta' },
+          ],
+        ],
+        prefixes: {},
+      },
+    });
+    mounted.push(instance);
+    flushSync();
+
+    const gridEl = host.querySelector<HTMLElement>('[role="grid"]');
+    expect(gridEl).toBeTruthy();
+    expect(gridEl?.classList.contains('grid')).toBe(true);
+    expect(getComputedStyle(gridEl!).display).toBe('block');
+    expect(host.querySelectorAll('[role="gridcell"]').length).toBeGreaterThanOrEqual(4);
   });
 
   it('switches Sparkles light and dark CSS custom properties without Preflight regressions', () => {
     const appCss = readFileSync(resolve(import.meta.dirname, '../../../app.css'), 'utf8');
 
-    // Ensure Tailwind v4 is loaded without global Preflight resets that break native <dialog>/lists
-    expect(appCss).toContain("@import 'tailwindcss/theme.css' layer(theme);");
-    expect(appCss).toContain("@import 'tailwindcss/utilities.css' layer(utilities)");
+    // Ensure Tailwind v4 is loaded with prefix(tw) and without global Preflight resets
+    expect(appCss).toContain("@import 'tailwindcss/theme.css' layer(theme) prefix(tw);");
+    expect(appCss).toContain("@import 'tailwindcss/utilities.css' layer(utilities) prefix(tw)");
     expect(appCss).not.toContain('tailwindcss/preflight.css');
     expect(appCss).toContain('@theme inline');
     expect(appCss).toContain('--color-background: var(--bg);');

@@ -31,9 +31,12 @@
   <Dialog.Content
     {portalProps}
     {showCloseButton}
-    class={cn('max-w-[min(560px,calc(100vw-2*var(--sp-4)))] gap-0 overflow-hidden p-0', className)}
+    class={cn(
+      'tw:max-w-[min(560px,calc(100vw-2*var(--sp-4)))] tw:gap-0 tw:overflow-hidden tw:p-0',
+      className,
+    )}
   >
-    <Dialog.Header class="sr-only">
+    <Dialog.Header class="tw:sr-only">
       <Dialog.Title>{title}</Dialog.Title>
       <Dialog.Description>{description}</Dialog.Description>
     </Dialog.Header>

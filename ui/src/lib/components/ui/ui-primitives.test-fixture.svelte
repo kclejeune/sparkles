@@ -19,8 +19,12 @@
 
   let dialogOpen = $state(false);
   let readonlyDialogOpen = $state(false);
+  let tabbedDialogOpen = $state(false);
+  let tabbedDialogTab = $state('second');
   let sheetOpen = $state(false);
   let bottomSheetOpen = $state(false);
+  let formDialogOpen = $state(false);
+  let formSheetOpen = $state(false);
   let menuOpen = $state(false);
   let menuChecked = $state(false);
   let menuRadio = $state('turtle');
@@ -77,6 +81,61 @@
     </Dialog.Content>
   </Dialog.Root>
 
+  <!-- Dialog containing Tabs with a non-first active tab (must not activate unselected first tab) -->
+  <Dialog.Root bind:open={tabbedDialogOpen}>
+    <Dialog.Trigger data-testid="tabbed-dialog-trigger">Open tabbed dialog</Dialog.Trigger>
+    <Dialog.Content data-testid="tabbed-dialog-content">
+      <Dialog.Header>
+        <Dialog.Title>Tabbed settings</Dialog.Title>
+      </Dialog.Header>
+      <Tabs.Root bind:value={tabbedDialogTab} data-testid="dialog-tabs">
+        <Tabs.List>
+          <Tabs.Trigger value="first" data-testid="dialog-tab-first">First</Tabs.Trigger>
+          <Tabs.Trigger value="second" data-testid="dialog-tab-second">Second</Tabs.Trigger>
+        </Tabs.List>
+        <Tabs.Content value="first" data-testid="dialog-panel-first">First panel</Tabs.Content>
+        <Tabs.Content value="second" data-testid="dialog-panel-second">Second panel</Tabs.Content>
+      </Tabs.Root>
+    </Dialog.Content>
+  </Dialog.Root>
+
+  <!-- Form hosting Dialog and Sheet Triggers/Close buttons (must default to type="button") -->
+  <form
+    data-testid="trigger-guard-form"
+    onsubmit={(e) => {
+      e.preventDefault();
+      onaction('form-submit');
+    }}
+  >
+    <Dialog.Root bind:open={formDialogOpen}>
+      <Dialog.Trigger data-testid="form-dialog-trigger">Form dialog</Dialog.Trigger>
+      <Dialog.Trigger type="submit" data-testid="form-dialog-submit-trigger">
+        Explicit submit dialog
+      </Dialog.Trigger>
+      <Dialog.Content data-testid="form-dialog-content">
+        <Dialog.Title>Inside form</Dialog.Title>
+        <Dialog.Close data-testid="form-dialog-close">Cancel</Dialog.Close>
+        <Dialog.Close type="submit" data-testid="form-dialog-submit-close">
+          Submit & close
+        </Dialog.Close>
+      </Dialog.Content>
+    </Dialog.Root>
+
+    <Sheet.Root bind:open={formSheetOpen}>
+      <Sheet.Trigger data-testid="form-sheet-trigger">Form sheet</Sheet.Trigger>
+      <Sheet.Trigger type="submit" data-testid="form-sheet-submit-trigger">
+        Explicit submit sheet
+      </Sheet.Trigger>
+      <Sheet.Content data-testid="form-sheet-content">
+        <Sheet.Title>Sheet inside form</Sheet.Title>
+        <Sheet.Close data-testid="form-sheet-close">Cancel sheet</Sheet.Close>
+        <Sheet.Close type="submit" data-testid="form-sheet-submit-close">
+          Submit sheet close
+        </Sheet.Close>
+      </Sheet.Content>
+    </Sheet.Root>
+  </form>
+
   <!-- Side Sheet -->
   <Sheet.Root bind:open={sheetOpen}>
     <Sheet.Trigger data-testid="sheet-trigger">Open side sheet</Sheet.Trigger>
@@ -85,7 +144,7 @@
         <Sheet.Title>Edit class</Sheet.Title>
         <Sheet.Description>Ontology inspector</Sheet.Description>
       </Sheet.Header>
-      <div class="flex-1 overflow-auto p-sp-4">
+      <div class="tw:flex-1 tw:overflow-auto tw:p-sp-4">
         <input type="text" data-testid="sheet-input" aria-label="Class label" />
       </div>
       <Sheet.Footer>
@@ -101,7 +160,7 @@
       <Sheet.Header>
         <Sheet.Title>Shape constraint</Sheet.Title>
       </Sheet.Header>
-      <div class="flex-1 overflow-auto p-sp-4">
+      <div class="tw:flex-1 tw:overflow-auto tw:p-sp-4">
         <p>Compact mobile editor body.</p>
       </div>
     </Sheet.Content>
@@ -174,9 +233,9 @@
   <!-- Inline Command -->
   <Command.Root data-testid="inline-command">
     <Command.Input placeholder="Filter commands..." data-testid="inline-command-input" />
-    <Command.List>
+    <Command.List data-testid="inline-command-list">
       <Command.Empty data-testid="inline-command-empty">No commands found.</Command.Empty>
-      <Command.Group heading="Workspace">
+      <Command.Group heading="Workspace" data-testid="cmd-group-workspace">
         <Command.Item
           value="Open Query Workbench"
           data-testid="cmd-query"
@@ -191,6 +250,15 @@
           onSelect={() => onaction('cmd-explore')}
         >
           Explore Knowledge Graph
+        </Command.Item>
+      </Command.Group>
+      <Command.Group heading="Datasets" data-testid="cmd-group-datasets">
+        <Command.Item
+          value="Graph"
+          data-testid="cmd-graph-exact"
+          onSelect={() => onaction('cmd-graph-exact')}
+        >
+          Graph
         </Command.Item>
       </Command.Group>
     </Command.List>

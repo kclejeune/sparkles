@@ -22,13 +22,13 @@
     data-slot="select-content"
     {sideOffset}
     class={cn(
-      'relative z-50 max-h-72 min-w-(--bits-select-anchor-width) max-w-[calc(100vw-2*var(--gutter))] overflow-x-hidden overflow-y-auto rounded-md border border-border bg-popover text-popover-foreground shadow-popover outline-none',
+      'tw:relative tw:z-50 tw:max-h-72 tw:min-w-(--bits-select-anchor-width) tw:max-w-[calc(100vw-2*var(--gutter))] tw:overflow-x-hidden tw:overflow-y-auto tw:rounded-md tw:border tw:border-border tw:bg-popover tw:text-popover-foreground tw:shadow-popover tw:outline-none',
       className,
     )}
     {...restProps}
   >
     <SelectScrollUpButton />
-    <SelectPrimitive.Viewport class="w-full p-sp-1">
+    <SelectPrimitive.Viewport class="tw:w-full tw:p-sp-1">
       {@render children?.()}
     </SelectPrimitive.Viewport>
     <SelectScrollDownButton />

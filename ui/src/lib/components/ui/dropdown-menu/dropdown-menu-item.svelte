@@ -20,8 +20,8 @@
   data-inset={inset || undefined}
   data-variant={variant}
   class={cn(
-    'relative flex min-h-target cursor-pointer items-center gap-sp-2 rounded-sm px-sp-2 py-sp-1-5 text-base font-medium text-foreground outline-none select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-hover data-[variant=destructive]:text-danger data-[variant=destructive]:data-[highlighted]:bg-danger-soft [&_svg]:pointer-events-none [&_svg]:shrink-0',
-    inset && 'pl-7',
+    'tw:relative tw:flex tw:min-h-target tw:cursor-pointer tw:items-center tw:gap-sp-2 tw:rounded-sm tw:px-sp-2 tw:py-sp-1-5 tw:text-base tw:font-medium tw:text-foreground tw:outline-none tw:select-none tw:data-[disabled]:pointer-events-none tw:data-[disabled]:opacity-50 tw:data-[highlighted]:bg-hover tw:data-[variant=destructive]:text-danger tw:data-[variant=destructive]:data-[highlighted]:bg-danger-soft tw:[&_svg]:pointer-events-none tw:[&_svg]:shrink-0',
+    inset && 'tw:pl-7',
     className,
   )}
   {...restProps}

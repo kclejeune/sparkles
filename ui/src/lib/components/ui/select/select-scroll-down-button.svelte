@@ -13,7 +13,10 @@
 <SelectPrimitive.ScrollDownButton
   bind:ref
   data-slot="select-scroll-down-button"
-  class={cn('flex cursor-default items-center justify-center py-sp-1 text-faint', className)}
+  class={cn(
+    'tw:flex tw:cursor-default tw:items-center tw:justify-center tw:py-sp-1 tw:text-faint',
+    className,
+  )}
   {...restProps}
 >
   <Icon name="chevronDown" size={14} />

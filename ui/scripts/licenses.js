@@ -145,26 +145,75 @@ function packageDir(file) {
   return m ? m[1] : null;
 }
 
+/** The MIT License, for packages that declare it without a license file. */
+const MIT = `MIT License
+
+Copyright (c) {holders}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.`;
+
+const MIT_BODY_NORMALIZED = MIT.slice(MIT.indexOf('Permission is hereby granted'))
+  .replace(/\s+/g, ' ')
+  .trim();
+const MIT_TITLE_LINE = /^(?:the\s+)?mit\s+license(?:\s*\(mit\))?$/i;
+const COPYRIGHT_LINE = /^copyright\b/i;
+
+/**
+ * Whether `text` matches the complete standard MIT license text, allowing only an optional
+ * standard MIT title and one or more copyright-holder/year lines before the grant.
+ * @param {string} text
+ */
+export function isStandardMitText(text) {
+  const lines = text
+    .replaceAll('\r\n', '\n')
+    .split('\n')
+    .map((line) => line.trim());
+  const grantIndex = lines.findIndex((line) => /^Permission is hereby granted\b/.test(line));
+  if (grantIndex === -1) return false;
+
+  const preamble = lines.slice(0, grantIndex).filter(Boolean);
+  let sawCopyright = false;
+  for (let i = 0; i < preamble.length; i++) {
+    const line = preamble[i];
+    if (i === 0 && MIT_TITLE_LINE.test(line)) continue;
+    if (COPYRIGHT_LINE.test(line)) {
+      sawCopyright = true;
+      continue;
+    }
+    return false;
+  }
+  if (!sawCopyright) return false;
+
+  const body = lines.slice(grantIndex).join(' ').replace(/\s+/g, ' ').trim();
+  return body === MIT_BODY_NORMALIZED;
+}
+
 /**
  * Infer a permissive SPDX identifier from a package's shipped LICENSE file when
  * `package.json` omits the `license` field (e.g. `svelte-toolbelt`).
- * Only matches the full standard MIT header and grant text.
+ * Only matches when every license file in the package carries the complete standard MIT text.
  * @param {string} dir
  */
 export function inferLicenseFromFiles(dir) {
-  for (const [, text] of licenseFiles(dir)) {
-    const normalized = text.replace(/\s+/g, ' ').trim();
-    if (
-      /^MIT License\b/i.test(normalized) &&
-      normalized.includes(
-        'Permission is hereby granted, free of charge, to any person obtaining a copy',
-      ) &&
-      normalized.includes('THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND')
-    ) {
-      return 'MIT';
-    }
-  }
-  return '';
+  const candidates = licenseFiles(dir).filter(([name]) => !name.toLowerCase().startsWith('notice'));
+  if (candidates.length === 0) return '';
+  return candidates.every(([, text]) => isStandardMitText(text)) ? 'MIT' : '';
 }
 
 /**
@@ -204,29 +253,6 @@ function licenseFiles(dir) {
         .replace(/^\n+|\s+$/g, ''),
     ]);
 }
-
-/** The MIT License, for packages that declare it without a license file. */
-const MIT = `MIT License
-
-Copyright (c) {holders}
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.`;
 
 /**
  * The license texts of a package: its files, or, without any, the standard text of its

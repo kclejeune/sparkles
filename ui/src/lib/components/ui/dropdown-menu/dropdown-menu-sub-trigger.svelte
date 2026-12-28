@@ -19,12 +19,12 @@
   data-slot="dropdown-menu-sub-trigger"
   data-inset={inset || undefined}
   class={cn(
-    'flex min-h-target cursor-pointer items-center gap-sp-2 rounded-sm px-sp-2 py-sp-1-5 text-base font-medium text-foreground outline-none select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-hover data-[state=open]:bg-hover',
-    inset && 'pl-7',
+    'tw:flex tw:min-h-target tw:cursor-pointer tw:items-center tw:gap-sp-2 tw:rounded-sm tw:px-sp-2 tw:py-sp-1-5 tw:text-base tw:font-medium tw:text-foreground tw:outline-none tw:select-none tw:data-[disabled]:pointer-events-none tw:data-[disabled]:opacity-50 tw:data-[highlighted]:bg-hover tw:data-[state=open]:bg-hover',
+    inset && 'tw:pl-7',
     className,
   )}
   {...restProps}
 >
   {@render children?.()}
-  <Icon name="chevron" size={14} class="ml-auto text-faint" />
+  <Icon name="chevron" size={14} class="tw:ml-auto tw:text-faint" />
 </DropdownMenuPrimitive.SubTrigger>

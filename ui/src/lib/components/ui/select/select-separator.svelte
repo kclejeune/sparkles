@@ -13,6 +13,6 @@
 <Separator
   bind:ref
   data-slot="select-separator"
-  class={cn('pointer-events-none -mx-sp-1 my-sp-1 h-px bg-border', className)}
+  class={cn('tw:pointer-events-none tw:-mx-sp-1 tw:my-sp-1 tw:h-px tw:bg-border', className)}
   {...restProps}
 />

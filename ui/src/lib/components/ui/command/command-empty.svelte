@@ -12,6 +12,6 @@
 <CommandPrimitive.Empty
   bind:ref
   data-slot="command-empty"
-  class={cn('py-sp-6 text-center text-sm text-muted-foreground', className)}
+  class={cn('tw:py-sp-6 tw:text-center tw:text-sm tw:text-muted-foreground', className)}
   {...restProps}
 />

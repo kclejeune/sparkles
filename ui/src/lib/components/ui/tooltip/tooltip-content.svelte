@@ -22,7 +22,7 @@
     {sideOffset}
     {side}
     class={cn(
-      'z-50 w-fit max-w-xs rounded-sm border border-border-strong bg-surface-3 px-sp-2 py-1 text-xs font-medium text-foreground shadow-popover',
+      'tw:z-50 tw:w-fit tw:max-w-xs tw:rounded-sm tw:border tw:border-border-strong tw:bg-surface-3 tw:px-sp-2 tw:py-1 tw:text-xs tw:font-medium tw:text-foreground tw:shadow-popover',
       className,
     )}
     {...restProps}

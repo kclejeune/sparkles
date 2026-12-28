@@ -17,7 +17,11 @@
   bind:this={ref}
   data-slot="dropdown-menu-label"
   data-inset={inset || undefined}
-  class={cn('px-sp-2 py-sp-1 text-xs font-semibold text-faint', inset && 'pl-7', className)}
+  class={cn(
+    'tw:px-sp-2 tw:py-sp-1 tw:text-xs tw:font-semibold tw:text-faint',
+    inset && 'tw:pl-7',
+    className,
+  )}
   {...restProps}
 >
   {@render children?.()}

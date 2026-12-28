@@ -1,12 +1,14 @@
 <script lang="ts" module>
-  import { tv, type VariantProps } from 'tailwind-variants';
+  import type { VariantProps } from 'tailwind-variants';
+  import { tv } from '$lib/utils';
 
   export const tabsListVariants = tv({
-    base: 'inline-flex min-w-0 max-w-full items-stretch overflow-x-auto',
+    base: 'tw:inline-flex tw:min-w-0 tw:max-w-full tw:items-stretch tw:overflow-x-auto',
     variants: {
       variant: {
-        underline: 'gap-sp-half border-b border-border',
-        segmented: 'w-fit gap-0.5 rounded-md border border-border bg-surface-2 p-0.5',
+        underline: 'tw:gap-sp-half tw:border-b tw:border-border',
+        segmented:
+          'tw:w-fit tw:gap-0.5 tw:rounded-md tw:border tw:border-border tw:bg-surface-2 tw:p-0.5',
       },
     },
     defaultVariants: {

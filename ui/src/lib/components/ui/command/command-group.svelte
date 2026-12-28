@@ -16,13 +16,13 @@
 <CommandPrimitive.Group
   bind:ref
   data-slot="command-group"
-  class={cn('overflow-hidden text-foreground', className)}
+  class={cn('tw:overflow-hidden tw:text-foreground', className)}
   {...restProps}
 >
   {#if heading}
     <CommandPrimitive.GroupHeading
       data-slot="command-group-heading"
-      class="px-sp-2 py-sp-1 text-xs font-semibold text-faint"
+      class="tw:px-sp-2 tw:py-sp-1 tw:text-xs tw:font-semibold tw:text-faint"
     >
       {heading}
     </CommandPrimitive.GroupHeading>

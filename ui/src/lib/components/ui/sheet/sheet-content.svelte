@@ -1,16 +1,17 @@
 <script lang="ts" module>
-  import { tv, type VariantProps } from 'tailwind-variants';
+  import type { VariantProps } from 'tailwind-variants';
+  import { tv } from '$lib/utils';
 
   export const sheetVariants = tv({
-    base: 'fixed z-50 flex flex-col overflow-hidden bg-surface text-foreground shadow-modal outline-none',
+    base: 'tw:fixed tw:z-50 tw:flex tw:flex-col tw:overflow-hidden tw:bg-surface tw:text-foreground tw:shadow-modal tw:outline-none',
     variants: {
       side: {
         right:
-          'inset-y-0 right-0 h-dvh w-[min(480px,94vw)] max-w-full border-l border-border-strong',
-        left: 'inset-y-0 left-0 h-dvh w-[min(480px,94vw)] max-w-full border-r border-border-strong',
-        top: 'inset-x-0 top-0 max-h-[85dvh] w-full border-b border-border-strong rounded-b-lg',
+          'tw:inset-y-0 tw:right-0 tw:h-dvh tw:w-[min(480px,94vw)] tw:max-w-full tw:border-l tw:border-border-strong',
+        left: 'tw:inset-y-0 tw:left-0 tw:h-dvh tw:w-[min(480px,94vw)] tw:max-w-full tw:border-r tw:border-border-strong',
+        top: 'tw:inset-x-0 tw:top-0 tw:max-h-[85dvh] tw:w-full tw:border-b tw:border-border-strong tw:rounded-b-lg',
         bottom:
-          'inset-x-0 bottom-0 max-h-[85dvh] w-full border-t border-border-strong rounded-t-lg pb-[env(safe-area-inset-bottom)]',
+          'tw:inset-x-0 tw:bottom-0 tw:max-h-[85dvh] tw:w-full tw:border-t tw:border-border-strong tw:rounded-t-lg tw:pb-[env(safe-area-inset-bottom)]',
       },
     },
     defaultVariants: {
@@ -69,12 +70,13 @@
     {@render children?.()}
     {#if showCloseButton}
       <SheetPrimitive.Close
+        type="button"
         data-slot="sheet-close"
         aria-label={closeLabel}
-        class="absolute top-sp-2-5 right-sp-3 inline-flex h-ctl-sm w-ctl-sm cursor-pointer items-center justify-center rounded-md border border-transparent bg-transparent text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
+        class="tw:absolute tw:top-sp-2-5 tw:right-sp-3 tw:inline-flex tw:h-ctl-sm tw:w-ctl-sm tw:cursor-pointer tw:items-center tw:justify-center tw:rounded-md tw:border tw:border-transparent tw:bg-transparent tw:text-muted-foreground tw:transition-colors tw:hover:bg-hover tw:hover:text-foreground tw:focus-visible:outline-solid tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-ring tw:disabled:pointer-events-none tw:disabled:opacity-50"
       >
         <Icon name="x" size={14} />
-        <span class="sr-only">{closeLabel}</span>
+        <span class="tw:sr-only">{closeLabel}</span>
       </SheetPrimitive.Close>
     {/if}
   </SheetPrimitive.Content>

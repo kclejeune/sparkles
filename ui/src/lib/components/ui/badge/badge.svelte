@@ -1,18 +1,19 @@
 <script lang="ts" module>
-  import { tv, type VariantProps } from 'tailwind-variants';
+  import type { VariantProps } from 'tailwind-variants';
+  import { tv } from '$lib/utils';
 
   export const badgeVariants = tv({
-    base: 'inline-flex h-[18px] w-fit shrink-0 items-center justify-center gap-sp-1 overflow-hidden whitespace-nowrap rounded-full px-1.5 text-sm font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring [&>svg]:pointer-events-none [&>svg]:size-3',
+    base: 'tw:inline-flex tw:h-[18px] tw:w-fit tw:shrink-0 tw:items-center tw:justify-center tw:gap-sp-1 tw:overflow-hidden tw:whitespace-nowrap tw:rounded-full tw:px-1.5 tw:text-sm tw:font-semibold tw:tabular-nums tw:transition-colors tw:focus-visible:outline-solid tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-ring tw:[&>svg]:pointer-events-none tw:[&>svg]:size-3',
     variants: {
       variant: {
-        default: 'bg-surface-3 text-muted-foreground',
-        spark: 'bg-spark-soft text-spark-ink',
-        ok: 'bg-ok-soft text-ok',
-        warn: 'bg-warn-soft text-warn',
-        destructive: 'bg-danger-soft text-danger',
-        inferred: 'bg-inferred-soft text-inferred',
-        iri: 'bg-iri/14 text-iri',
-        outline: 'border border-border bg-transparent text-muted-foreground',
+        default: 'tw:bg-surface-3 tw:text-muted-foreground',
+        spark: 'tw:bg-spark-soft tw:text-spark-ink',
+        ok: 'tw:bg-ok-soft tw:text-ok',
+        warn: 'tw:bg-warn-soft tw:text-warn',
+        destructive: 'tw:bg-danger-soft tw:text-danger',
+        inferred: 'tw:bg-inferred-soft tw:text-inferred',
+        iri: 'tw:bg-iri/14 tw:text-iri',
+        outline: 'tw:border tw:border-border tw:bg-transparent tw:text-muted-foreground',
       },
     },
     defaultVariants: {
@@ -44,7 +45,7 @@
   bind:this={ref}
   data-slot="badge"
   {href}
-  class={cn(badgeVariants({ variant }), href && 'no-underline hover:underline', className)}
+  class={cn(badgeVariants({ variant }), href && 'tw:no-underline tw:hover:underline', className)}
   {...restProps}
 >
   {@render children?.()}

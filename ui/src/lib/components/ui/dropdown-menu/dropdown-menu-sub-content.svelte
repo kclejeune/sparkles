@@ -15,7 +15,7 @@
   data-slot="dropdown-menu-sub-content"
   {sideOffset}
   class={cn(
-    'z-50 min-w-[160px] overflow-hidden rounded-md border border-border bg-popover p-sp-1 text-popover-foreground shadow-popover outline-none',
+    'tw:z-50 tw:min-w-[160px] tw:overflow-hidden tw:rounded-md tw:border tw:border-border tw:bg-popover tw:p-sp-1 tw:text-popover-foreground tw:shadow-popover tw:outline-none',
     className,
   )}
   {...restProps}

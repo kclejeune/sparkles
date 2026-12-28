@@ -19,11 +19,11 @@
   data-slot="select-trigger"
   data-size={size}
   class={cn(
-    'inline-flex min-w-0 max-w-full cursor-pointer items-center justify-between gap-sp-2 whitespace-nowrap rounded-md border border-input bg-surface px-sp-2 text-foreground transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-muted-foreground aria-[invalid=true]:border-danger data-[placeholder]:text-faint data-[size=default]:h-ctl data-[size=default]:text-base data-[size=sm]:h-ctl-sm data-[size=sm]:text-sm [&>span]:truncate',
+    'tw:inline-flex tw:min-w-0 tw:max-w-full tw:cursor-pointer tw:items-center tw:justify-between tw:gap-sp-2 tw:whitespace-nowrap tw:rounded-md tw:border tw:border-input tw:bg-surface tw:px-sp-2 tw:text-foreground tw:transition-colors tw:hover:border-border-strong tw:focus-visible:outline-solid tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-ring tw:disabled:cursor-not-allowed tw:disabled:bg-surface-2 tw:disabled:text-muted-foreground tw:aria-[invalid=true]:border-danger tw:data-[placeholder]:text-faint tw:data-[size=default]:h-ctl tw:data-[size=default]:text-base tw:data-[size=sm]:h-ctl-sm tw:data-[size=sm]:text-sm tw:[&>span]:truncate',
     className,
   )}
   {...restProps}
 >
-  <span class="min-w-0 truncate">{@render children?.()}</span>
-  <Icon name="chevronDown" size={14} class="shrink-0 text-faint" />
+  <span class="tw:min-w-0 tw:truncate">{@render children?.()}</span>
+  <Icon name="chevronDown" size={14} class="tw:shrink-0 tw:text-faint" />
 </SelectPrimitive.Trigger>

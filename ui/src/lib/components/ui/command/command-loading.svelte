@@ -12,6 +12,6 @@
 <CommandPrimitive.Loading
   bind:ref
   data-slot="command-loading"
-  class={cn('py-sp-4 text-center text-sm text-muted-foreground', className)}
+  class={cn('tw:py-sp-4 tw:text-center tw:text-sm tw:text-muted-foreground', className)}
   {...restProps}
 />

@@ -13,7 +13,7 @@
   bind:ref
   data-slot="command-link-item"
   class={cn(
-    'relative flex min-h-target cursor-pointer items-center gap-sp-2 rounded-sm px-sp-2 py-sp-1-5 text-base font-medium text-foreground no-underline outline-none select-none hover:no-underline aria-selected:bg-hover aria-selected:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0',
+    'tw:relative tw:flex tw:min-h-target tw:cursor-pointer tw:items-center tw:gap-sp-2 tw:rounded-sm tw:px-sp-2 tw:py-sp-1-5 tw:text-base tw:font-medium tw:text-foreground tw:no-underline tw:outline-none tw:select-none tw:hover:no-underline tw:aria-selected:bg-hover tw:aria-selected:text-foreground tw:data-[disabled]:pointer-events-none tw:data-[disabled]:opacity-50 tw:[&_svg]:pointer-events-none tw:[&_svg]:shrink-0',
     className,
   )}
   {...restProps}

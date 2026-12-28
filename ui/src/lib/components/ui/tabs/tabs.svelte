@@ -14,6 +14,6 @@
   bind:ref
   bind:value
   data-slot="tabs"
-  class={cn('flex min-w-0 flex-col gap-sp-3', className)}
+  class={cn('tw:flex tw:min-w-0 tw:flex-col tw:gap-sp-3', className)}
   {...restProps}
 />

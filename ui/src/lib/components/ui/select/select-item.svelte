@@ -19,13 +19,13 @@
   {label}
   data-slot="select-item"
   class={cn(
-    'relative flex min-h-target w-full cursor-pointer items-center gap-sp-2 rounded-sm py-sp-1-5 pr-7 pl-sp-2 text-base font-medium text-foreground outline-none select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-hover',
+    'tw:relative tw:flex tw:min-h-target tw:w-full tw:cursor-pointer tw:items-center tw:gap-sp-2 tw:rounded-sm tw:py-sp-1-5 tw:pr-7 tw:pl-sp-2 tw:text-base tw:font-medium tw:text-foreground tw:outline-none tw:select-none tw:data-[disabled]:pointer-events-none tw:data-[disabled]:opacity-50 tw:data-[highlighted]:bg-hover',
     className,
   )}
   {...restProps}
 >
   {#snippet children({ selected, highlighted })}
-    <span class="min-w-0 flex-1 truncate">
+    <span class="tw:min-w-0 tw:flex-1 tw:truncate">
       {#if childrenProp}
         {@render childrenProp({ selected, highlighted })}
       {:else}
@@ -33,7 +33,7 @@
       {/if}
     </span>
     <span
-      class="pointer-events-none absolute right-sp-2 flex size-3.5 items-center justify-center text-primary"
+      class="tw:pointer-events-none tw:absolute tw:right-sp-2 tw:flex tw:size-3.5 tw:items-center tw:justify-center tw:text-primary"
     >
       {#if selected}
         <Icon name="check" size={13} />

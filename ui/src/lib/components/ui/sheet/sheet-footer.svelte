@@ -14,7 +14,7 @@
   bind:this={ref}
   data-slot="sheet-footer"
   class={cn(
-    'mt-auto flex shrink-0 flex-row items-center justify-end gap-sp-2 border-t border-border bg-surface-2 px-sp-4 py-sp-2-5',
+    'tw:mt-auto tw:flex tw:shrink-0 tw:flex-row tw:items-center tw:justify-end tw:gap-sp-2 tw:border-t tw:border-border tw:bg-surface-2 tw:px-sp-4 tw:py-sp-2-5',
     className,
   )}
   {...restProps}

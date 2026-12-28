@@ -12,6 +12,6 @@
 <SelectPrimitive.GroupHeading
   bind:ref
   data-slot="select-group-heading"
-  class={cn('px-sp-2 py-sp-1 text-xs font-semibold text-faint', className)}
+  class={cn('tw:px-sp-2 tw:py-sp-1 tw:text-xs tw:font-semibold tw:text-faint', className)}
   {...restProps}
 />

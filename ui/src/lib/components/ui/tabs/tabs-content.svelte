@@ -13,7 +13,7 @@
   bind:ref
   data-slot="tabs-content"
   class={cn(
-    'min-w-0 flex-1 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+    'tw:min-w-0 tw:flex-1 tw:focus-visible:outline-solid tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-ring',
     className,
   )}
   {...restProps}

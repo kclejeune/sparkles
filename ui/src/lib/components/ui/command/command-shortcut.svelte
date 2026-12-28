@@ -14,7 +14,7 @@
   bind:this={ref}
   data-slot="command-shortcut"
   class={cn(
-    'ml-auto inline-flex h-[18px] items-center rounded-sm border border-border bg-surface px-1.5 font-code text-xs font-medium text-faint',
+    'tw:ml-auto tw:inline-flex tw:h-[18px] tw:items-center tw:rounded-sm tw:border tw:border-border tw:bg-surface tw:px-1.5 tw:font-code tw:text-xs tw:font-medium tw:text-faint',
     className,
   )}
   {...restProps}

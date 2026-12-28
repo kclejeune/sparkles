@@ -13,15 +13,15 @@
 
 <div
   data-slot="command-input-wrapper"
-  class="flex h-10 items-center gap-sp-2 border-b border-border px-sp-3"
+  class="tw:flex tw:h-10 tw:items-center tw:gap-sp-2 tw:border-b tw:border-border tw:px-sp-3"
 >
-  <Icon name="search" size={14} class="shrink-0 text-faint" />
+  <Icon name="search" size={14} class="tw:shrink-0 tw:text-faint" />
   <CommandPrimitive.Input
     bind:ref
     bind:value
     data-slot="command-input"
     class={cn(
-      'flex h-full w-full min-w-0 bg-transparent text-base text-foreground outline-none placeholder:text-faint disabled:cursor-not-allowed disabled:opacity-50',
+      'tw:flex tw:h-full tw:w-full tw:min-w-0 tw:rounded-sm tw:bg-transparent tw:text-base tw:text-foreground tw:placeholder:text-faint tw:focus-visible:outline-solid tw:focus-visible:outline-2 tw:focus-visible:-outline-offset-2 tw:focus-visible:outline-ring tw:disabled:cursor-not-allowed tw:disabled:opacity-50',
       className,
     )}
     {...restProps}

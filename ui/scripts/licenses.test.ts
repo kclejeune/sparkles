@@ -1,7 +1,14 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { bundledDependencies, inferLicenseFromFiles, permissive } from './licenses.js';
+import {
+  bundledDependencies,
+  inferLicenseFromFiles,
+  isStandardMitText,
+  permissive,
+} from './licenses.js';
 
 describe('permissive', () => {
   it('accepts the allowed licenses', () => {
@@ -44,6 +51,41 @@ describe('bundledDependencies', () => {
   });
 });
 
+const VALID_MIT = `MIT License
+
+Copyright (c) 2024 Example Corp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+`;
+
+function withTempPkg(files: Record<string, string>, fn: (dir: string) => void) {
+  const dir = mkdtempSync(join(tmpdir(), 'sparkles-licenses-'));
+  try {
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(join(dir, name), content, 'utf8');
+    }
+    fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 describe('inferLicenseFromFiles', () => {
   it('recognizes a standard MIT LICENSE file when package.json omits license', () => {
     const require = createRequire(import.meta.url);
@@ -52,5 +94,56 @@ describe('inferLicenseFromFiles', () => {
     const toolbeltEntry = bitsRequire.resolve('svelte-toolbelt');
     const dir = toolbeltEntry.replace(/\/dist\/.*$/, '');
     expect(inferLicenseFromFiles(dir)).toBe('MIT');
+  });
+
+  it('accepts standard MIT variants that vary only in title and copyright lines', () => {
+    const multiHolder = VALID_MIT.replace(
+      'MIT License\n\nCopyright (c) 2024 Example Corp',
+      'The MIT License (MIT)\n\nCopyright (c) 2020-2024 Alice\nCopyright 2025 Bob <bob@example.com>',
+    );
+    const noTitle = VALID_MIT.replace('MIT License\n\n', '');
+    expect(isStandardMitText(VALID_MIT)).toBe(true);
+    expect(isStandardMitText(multiHolder)).toBe(true);
+    expect(isStandardMitText(noTitle)).toBe(true);
+
+    withTempPkg({ LICENSE: multiHolder }, (dir) => {
+      expect(inferLicenseFromFiles(dir)).toBe('MIT');
+    });
+  });
+
+  it('rejects altered grants, additional restrictions, and truncated MIT text', () => {
+    const omittedRedistribution = VALID_MIT.replace(
+      'to use, copy, modify, merge, publish, distribute, sublicense, and/or sell',
+      'to use, copy, and modify',
+    );
+    const nonCommercialGrant = VALID_MIT.replace(
+      'in the Software without restriction',
+      'in the Software for non-commercial use only',
+    );
+    const prependedRestriction = VALID_MIT.replace(
+      'Copyright (c) 2024 Example Corp\n',
+      'Copyright (c) 2024 Example Corp\nNon-commercial use only.\n',
+    );
+    const appendedRestriction = `${VALID_MIT}\nNon-commercial use only.\n`;
+    const truncatedBody = VALID_MIT.slice(0, VALID_MIT.indexOf('IN NO EVENT SHALL'));
+    const missingCopyright = VALID_MIT.replace('Copyright (c) 2024 Example Corp\n', '');
+
+    for (const [label, text] of [
+      ['omitted redistribution rights', omittedRedistribution],
+      ['altered grant (non-commercial)', nonCommercialGrant],
+      ['prepended restriction', prependedRestriction],
+      ['appended restriction', appendedRestriction],
+      ['truncated warranty disclaimer', truncatedBody],
+      ['missing copyright notice', missingCopyright],
+    ]) {
+      expect(isStandardMitText(text), label).toBe(false);
+      withTempPkg({ LICENSE: text }, (dir) => {
+        expect(inferLicenseFromFiles(dir), label).toBe('');
+      });
+    }
+
+    withTempPkg({ LICENSE: VALID_MIT, 'LICENSE-EXTRA': 'Non-commercial use only.' }, (dir) => {
+      expect(inferLicenseFromFiles(dir)).toBe('');
+    });
   });
 });

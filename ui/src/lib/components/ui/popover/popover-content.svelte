@@ -22,7 +22,7 @@
     {sideOffset}
     {align}
     class={cn(
-      'z-50 w-72 max-w-[calc(100vw-2*var(--gutter))] rounded-lg border border-border bg-popover p-sp-3 text-popover-foreground shadow-popover outline-none',
+      'tw:z-50 tw:w-72 tw:max-w-[calc(100vw-2*var(--gutter))] tw:rounded-lg tw:border tw:border-border tw:bg-popover tw:p-sp-3 tw:text-popover-foreground tw:shadow-popover tw:outline-none',
       className,
     )}
     {...restProps}

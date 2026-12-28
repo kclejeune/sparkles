@@ -10,11 +10,12 @@
    Every text colour is at least 4.5:1 on --bg, --surface and --surface-2 in both themes
    (lib/tokens.test.ts checks it). */
 
-/* Tailwind v4 without Preflight: Sparkles owns its base styles and native <dialog>/list/table
-   defaults. Primitives declare `data-slot` for scoped resets inside `@layer base`. */
+/* Tailwind v4 without Preflight and prefixed with `tw:`: Sparkles owns its base styles,
+   native <dialog>/list/table defaults, and legacy scoped class names (e.g. `.grid`, `.table`).
+   Primitives declare `data-slot` for scoped resets inside `@layer base`. */
 @layer theme, base, components, utilities;
-@import 'tailwindcss/theme.css' layer(theme);
-@import 'tailwindcss/utilities.css' layer(utilities) source('./');
+@import 'tailwindcss/theme.css' layer(theme) prefix(tw);
+@import 'tailwindcss/utilities.css' layer(utilities) prefix(tw) source('./');
 @source not './**/*.test.ts';
 @source not './**/*.test-fixture.svelte';
 

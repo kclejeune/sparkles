@@ -17,15 +17,17 @@
   bind:ref
   data-slot="dropdown-menu-radio-item"
   class={cn(
-    'relative flex min-h-target cursor-pointer items-center gap-sp-2 rounded-sm py-sp-1-5 pr-sp-2 pl-7 text-base font-medium text-foreground outline-none select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-hover',
+    'tw:relative tw:flex tw:min-h-target tw:cursor-pointer tw:items-center tw:gap-sp-2 tw:rounded-sm tw:py-sp-1-5 tw:pr-sp-2 tw:pl-7 tw:text-base tw:font-medium tw:text-foreground tw:outline-none tw:select-none tw:data-[disabled]:pointer-events-none tw:data-[disabled]:opacity-50 tw:data-[highlighted]:bg-hover',
     className,
   )}
   {...restProps}
 >
   {#snippet children({ checked })}
-    <span class="pointer-events-none absolute left-sp-2 flex size-3.5 items-center justify-center">
+    <span
+      class="tw:pointer-events-none tw:absolute tw:left-sp-2 tw:flex tw:size-3.5 tw:items-center tw:justify-center"
+    >
       {#if checked}
-        <span class="size-1.5 rounded-full bg-primary"></span>
+        <span class="tw:size-1.5 tw:rounded-full tw:bg-primary"></span>
       {/if}
     </span>
     {@render childrenProp?.()}

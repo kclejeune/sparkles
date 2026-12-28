@@ -22,7 +22,7 @@
     {sideOffset}
     {loop}
     class={cn(
-      'z-50 max-h-[min(360px,calc(100dvh-2*var(--sp-4)))] min-w-[180px] max-w-[min(340px,calc(100vw-2*var(--gutter)))] overflow-y-auto rounded-md border border-border bg-popover p-sp-1 text-popover-foreground shadow-popover outline-none',
+      'tw:z-50 tw:max-h-[min(360px,calc(100dvh-2*var(--sp-4)))] tw:min-w-[180px] tw:max-w-[min(340px,calc(100vw-2*var(--gutter)))] tw:overflow-y-auto tw:rounded-md tw:border tw:border-border tw:bg-popover tw:p-sp-1 tw:text-popover-foreground tw:shadow-popover tw:outline-none',
       className,
     )}
     {...restProps}

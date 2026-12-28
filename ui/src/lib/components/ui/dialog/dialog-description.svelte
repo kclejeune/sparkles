@@ -12,6 +12,6 @@
 <DialogPrimitive.Description
   bind:ref
   data-slot="dialog-description"
-  class={cn('text-sm text-muted-foreground', className)}
+  class={cn('tw:text-sm tw:text-muted-foreground', className)}
   {...restProps}
 />
