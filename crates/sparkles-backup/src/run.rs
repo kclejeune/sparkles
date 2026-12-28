@@ -203,12 +203,21 @@ fn meta(path: &str, bytes: Vec<u8>) -> CapturedFile {
     }
 }
 
+/// Keep both server metadata reads on one side of an online secrets rotation.
+/// Dataset capture and uploads do not hold this guard.
+pub fn secrets_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Keep the catalog row (including its revision) only for captured datasets.
 /// Memory datasets, like individual memory backups, restore as persistent.
 pub(crate) fn capture(
     root: Option<&Path>,
     members: &[(&str, uuid::Uuid)],
 ) -> Result<Vec<CapturedFile>> {
+    let _guard = secrets_guard();
     let files = capture_once(root, members)?;
     // Settings writers replace individual files atomically. Reject a changing
     // set instead of mixing revisions across a registration and its policy.

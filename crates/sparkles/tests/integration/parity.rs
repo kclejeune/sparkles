@@ -1411,6 +1411,9 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("putServerSettings", Process),
         server_only!("resetServerSettings", Process),
         server_only!("listSecrets", Process),
+        server_only!("rotateSecrets", Process),
+        server_only!("putRotateSecret", Process),
+        server_only!("deleteRotateSecret", Process),
         server_only!("putSecret", Process),
         server_only!("deleteSecret", Process),
         // C21: outbound notifications are a server-wide settings kind with its own worker

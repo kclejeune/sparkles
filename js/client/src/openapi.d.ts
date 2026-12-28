@@ -3879,6 +3879,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/server/secrets/rotate": {
+        parameters: EmptyParameters;
+        get?: never;
+        /**
+         * Store a secret named rotate
+         * @description The putSecret operation for the literal name `rotate`. Needs server `admin`.
+         */
+        put: operations["putRotateSecret"];
+        /**
+         * Re-seal runtime secrets
+         * @description Re-seals live values under the active primary and verifies them. Retain historical keys for older backups. Needs server `admin`.
+         */
+        post: operations["rotateSecrets"];
+        /**
+         * Remove a secret named rotate
+         * @description The deleteSecret operation for the literal name `rotate`. Needs server `admin`.
+         */
+        delete: operations["deleteRotateSecret"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/server/secrets/{name}": {
         parameters: EmptyParameters;
         get?: never;
@@ -15394,10 +15417,22 @@ export interface components {
         };
         /** @description The model secrets. A value is never returned. */
         SecretList: {
+            activeKeyId?: string | null;
+            keyExists?: boolean;
             /** @description Where the server keeps the key: `locked` in a locked page that core dumps leave out, or `heap` in a buffer that is zeroed on release when a protected page is unavailable. `null` until there is a key. */
             keyMemory: ("locked" | "heap") | null;
+            keyReloadRejected?: boolean;
             /** @description Where the key that seals the values comes from: `configured` for `serve --secrets-key` or the systemd credential `sparkles-secrets-key`, `generated` for the key the server keeps in `<dataDir>/secrets.key`, which it writes when it first stores a value with sealing enabled. `null` for plaintext values. */
             keySource: ("configured" | "generated") | null;
+            /** @description The provider kind without its arguments. */
+            keySourceType?: string;
+            recoveryKit?: {
+                acknowledgementFingerprint: string | null;
+                command: string;
+                recommended: boolean;
+            };
+            /** @description Sealing key fingerprints in primary-first order. */
+            ringKeyIds?: string[];
             secrets: {
                 /** @description The notification channels that name the secret (spec C21). */
                 channels?: string[];
@@ -15418,11 +15453,18 @@ export interface components {
                  */
                 source: "declared" | "runtime" | "missing";
             }[];
+            /** @description Live values requiring a retired key. Null for plaintext storage or if verification failed. */
+            staleKeyCount?: number | null;
             /**
              * @description How runtime values are kept in the data directory: `sealed` by default in builds with the `backup` feature, or `plaintext` in files with mode 0600 when the server runs with `--secrets-key none` or was built without that feature.
              * @enum {string}
              */
             storage: "sealed" | "plaintext";
+        };
+        /** @description The number of runtime values re-sealed and the result of primary verification. */
+        SecretRotation: {
+            rotated: number;
+            staleKeyCount: number;
         };
         /** @description The value of a model secret. */
         SecretValue: {
@@ -32241,6 +32283,64 @@ export interface operations {
                     "application/json": components["schemas"]["SecretList"];
                 };
             };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putRotateSecret: {
+        parameters: EmptyParameters;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SecretValue"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    rotateSecrets: {
+        parameters: EmptyParameters;
+        requestBody?: never;
+        responses: {
+            /** @description Verified rotation. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretRotation"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteRotateSecret: {
+        parameters: EmptyParameters;
+        requestBody?: never;
+        responses: {
+            /** @description Removed, or there was no runtime value. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];

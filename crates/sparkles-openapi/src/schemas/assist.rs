@@ -1217,9 +1217,24 @@ fn server_settings(put: &mut dyn FnMut(&str, J)) {
         *"status": closed_schema! { *"valid": boolean(), "error": string() },
         *"etag": string() => "The entity tag of the runtime layer, as in the `ETag` header.",
     }};
+    put_obj! { put, "SecretRotation", "The number of runtime values re-sealed and the result of primary verification.", "model-secrets" => {
+        *"rotated": int(),
+        *"staleKeyCount": int(),
+    }};
     put_obj! { put, "SecretList", "The model secrets. A value is never returned.", "model-secrets" => {
         *"storage": string_enum(&["sealed", "plaintext"]) => "How runtime values are kept in the data directory: `sealed` by default in builds with the `backup` feature, or `plaintext` in files with mode 0600 when the server runs with `--secrets-key none` or was built without that feature.",
         *"keySource": or_null(string_enum(&["configured", "generated"])) => "Where the key that seals the values comes from: `configured` for `serve --secrets-key` or the systemd credential `sparkles-secrets-key`, `generated` for the key the server keeps in `<dataDir>/secrets.key`, which it writes when it first stores a value with sealing enabled. `null` for plaintext values.",
+        "keyExists": boolean(),
+        "keySourceType": string() => "The provider kind without its arguments.",
+        "activeKeyId": or_null(string()),
+        "ringKeyIds": strings() => "Sealing key fingerprints in primary-first order.",
+        "staleKeyCount": or_null(int()) => "Live values requiring a retired key. Null for plaintext storage or if verification failed.",
+        "keyReloadRejected": boolean(),
+        "recoveryKit": obj_schema! {
+            *"recommended": boolean(),
+            *"command": string(),
+            *"acknowledgementFingerprint": or_null(string()),
+        },
         *"keyMemory": or_null(string_enum(&["locked", "heap"])) => "Where the server keeps the key: `locked` in a locked page that core dumps leave out, or `heap` in a buffer that is zeroed on release when a protected page is unavailable. `null` until there is a key.",
         *"secrets": array(obj_schema! {
             *"name": string(),

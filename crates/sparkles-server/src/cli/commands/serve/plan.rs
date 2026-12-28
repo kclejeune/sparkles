@@ -1083,6 +1083,11 @@ pub(crate) fn compile(
         .map_err(|_| anyhow::anyhow!("invalid inline settings or models"))?;
         Vec::new()
     } else {
+        // Reload stages the key on the live sealing state so failed attempts
+        // and a subsequent rollback are visible to the watcher.
+        if !reloading && a.sealing_file().is_some() {
+            settings::secrets::Sealing::start(a.secrets_key.as_deref(), &a.data)?;
+        }
         validate_files(a, generated_auth)?
     };
     let mut rate_sources = BTreeMap::new();
@@ -1355,7 +1360,9 @@ pub(crate) fn resolver(matches: clap::ArgMatches, plan: &Value, args: &ServeArgs
             .into_iter()
             .filter_map(|(k, v)| (initial.get(&k) != Some(&v)).then_some(k))
             .collect();
+        let sealing_file = a.sealing_file();
         let mut files = a.config_files;
+        files.extend(sealing_file);
         files.extend(fixed.iter().flatten().cloned());
         files.extend(
             [&a.settings, &a.models.model_config, &a.rate_limit_config]

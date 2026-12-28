@@ -33376,6 +33376,19 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#model-secrets"
         },
         "properties": {
+          "activeKeyId": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "keyExists": {
+            "type": "boolean"
+          },
           "keyMemory": {
             "description": "Where the server keeps the key: `locked` in a locked page that core dumps leave out, or `heap` in a buffer that is zeroed on release when a protected page is unavailable. `null` until there is a key.",
             "oneOf": [
@@ -33391,6 +33404,9 @@
               }
             ]
           },
+          "keyReloadRejected": {
+            "type": "boolean"
+          },
           "keySource": {
             "description": "Where the key that seals the values comes from: `configured` for `serve --secrets-key` or the systemd credential `sparkles-secrets-key`, `generated` for the key the server keeps in `<dataDir>/secrets.key`, which it writes when it first stores a value with sealing enabled. `null` for plaintext values.",
             "oneOf": [
@@ -33405,6 +33421,43 @@
                 "type": "null"
               }
             ]
+          },
+          "keySourceType": {
+            "description": "The provider kind without its arguments.",
+            "type": "string"
+          },
+          "recoveryKit": {
+            "properties": {
+              "acknowledgementFingerprint": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "command": {
+                "type": "string"
+              },
+              "recommended": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "recommended",
+              "command",
+              "acknowledgementFingerprint"
+            ],
+            "type": "object"
+          },
+          "ringKeyIds": {
+            "description": "Sealing key fingerprints in primary-first order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "secrets": {
             "items": {
@@ -33472,6 +33525,17 @@
             },
             "type": "array"
           },
+          "staleKeyCount": {
+            "description": "Live values requiring a retired key. Null for plaintext storage or if verification failed.",
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "storage": {
             "description": "How runtime values are kept in the data directory: `sealed` by default in builds with the `backup` feature, or `plaintext` in files with mode 0600 when the server runs with `--secrets-key none` or was built without that feature.",
             "enum": [
@@ -33486,6 +33550,25 @@
           "keySource",
           "keyMemory",
           "secrets"
+        ],
+        "type": "object"
+      },
+      "SecretRotation": {
+        "description": "The number of runtime values re-sealed and the result of primary verification.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#model-secrets"
+        },
+        "properties": {
+          "rotated": {
+            "type": "integer"
+          },
+          "staleKeyCount": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rotated",
+          "staleKeyCount"
         ],
         "type": "object"
       },
@@ -75269,6 +75352,170 @@
           }
         },
         "summary": "List model secrets",
+        "tags": [
+          "Server"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/server/secrets/rotate": {
+      "delete": {
+        "description": "The deleteSecret operation for the literal name `rotate`. Needs server `admin`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#model-secrets"
+        },
+        "operationId": "deleteRotateSecret",
+        "responses": {
+          "204": {
+            "description": "Removed, or there was no runtime value."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Remove a secret named rotate",
+        "tags": [
+          "Server"
+        ],
+        "x-sparkles-permission": "server-admin"
+      },
+      "post": {
+        "description": "Re-seals live values under the active primary and verifies them. Retain historical keys for older backups. Needs server `admin`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#model-secrets"
+        },
+        "operationId": "rotateSecrets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretRotation"
+                }
+              }
+            },
+            "description": "Verified rotation."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Re-seal runtime secrets",
+        "tags": [
+          "Server"
+        ],
+        "x-sparkles-permission": "server-admin"
+      },
+      "put": {
+        "description": "The putSecret operation for the literal name `rotate`. Needs server `admin`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#model-secrets"
+        },
+        "operationId": "putRotateSecret",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretValue"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Store a secret named rotate",
         "tags": [
           "Server"
         ],

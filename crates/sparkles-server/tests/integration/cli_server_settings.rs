@@ -879,3 +879,155 @@ fn rekey_guidance_never_echoes_a_command_key_source() {
         "offline-runtime-value"
     );
 }
+
+#[cfg(all(feature = "backup", unix))]
+#[test]
+fn online_ring_rotation_and_recovery_kit() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let log = root.path().join("server.log");
+    let file = root.path().join("ring.json");
+    let source = format!("ring-file:{}", file.display());
+    let a = "ab".repeat(32);
+    let b = "cd".repeat(32);
+    let ring = |keys: J| {
+        let tmp = root.path().join("replacement");
+        fs::write(&tmp, json!({"format":1,"keys":keys}).to_string()).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o440)).unwrap();
+        fs::rename(tmp, &file).unwrap();
+    };
+    ring(json!([a]));
+    let server = Server::start(&data, &["--secrets-key", &source, "--watch-config"], &log);
+    let status = || server.call("GET", "/$/server/secrets", None).1;
+    let wait = |field: &str, expected: J| {
+        let start = Instant::now();
+        loop {
+            let state = status();
+            if state[field] == expected {
+                return state;
+            }
+            assert!(start.elapsed() < Duration::from_secs(25), "{state}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let uri = "/$/server/secrets/rotate";
+    assert_eq!(server.call("PUT", uri, Some(json!({"value":KEY}))).0, 204);
+    let first = status()["activeKeyId"].clone();
+    let secret = data.join("secrets/rotate");
+    let original = fs::read(&secret).unwrap();
+    ring(json!([b]));
+    server.hup();
+    assert_eq!(wait("keyReloadRejected", json!(true))["activeKeyId"], first);
+    assert_eq!(server.call("POST", uri, None).0, 409);
+    ring(json!([b, a]));
+    let state = wait("staleKeyCount", json!(1));
+    assert_eq!(state["ringKeyIds"][1], first);
+    assert_ne!(state["activeKeyId"], first);
+    assert_eq!(state["keyReloadRejected"], false);
+    assert_eq!(state["recoveryKit"]["recommended"], false);
+    assert_eq!(
+        server.call("POST", uri, None),
+        (200, json!({"rotated":1,"staleKeyCount":0}))
+    );
+    assert_ne!(fs::read(&secret).unwrap(), original);
+    assert_eq!(server.call("POST", uri, None).1["rotated"], 0);
+    assert_eq!(status()["staleKeyCount"], 0);
+
+    // The CLI must use the accepted generation even if the mount changes,
+    // or a generated key is still present from an earlier deployment.
+    fs::write(data.join("secrets.key"), "ef".repeat(32)).unwrap();
+    fs::set_permissions(data.join("secrets.key"), fs::Permissions::from_mode(0o400)).unwrap();
+    let backup = data.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let repositories = json!({
+        "version": 1,
+        "repositories": [{
+            "name": "archive", "type": "s3", "bucket": "bucket", "prefix": "historical",
+            "endpoint": "https://kit-user:kit-password@archive.example/base?signature=kit-token#kit-fragment"
+        }]
+    });
+    fs::write(backup.join("repositories.json"), repositories.to_string()).unwrap();
+    let out = root.path().join("kit");
+    let result = Command::new(BIN)
+        .args(["secrets", "recovery-kit", "--data"])
+        .arg(&data)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let kit = fs::read_to_string(&out).unwrap();
+    let doc: J = serde_json::from_str(&kit).unwrap();
+    assert_eq!(doc["keySource"], "ring-file");
+    assert_eq!(doc["activeKeyId"], state["activeKeyId"]);
+    assert_eq!(doc["ringKeyIds"], state["ringKeyIds"]);
+    assert!(doc.get("generatedKeyHex").is_none());
+    assert_eq!(
+        doc["repositories"],
+        json!(["https://archive.example/base", "s3://bucket/historical"])
+    );
+    for content in [kit, status().to_string(), fs::read_to_string(&log).unwrap()] {
+        for forbidden in [&a, &b, &"ef".repeat(32), KEY] {
+            assert!(!content.contains(forbidden));
+        }
+    }
+    assert_eq!(server.call("DELETE", uri, None).0, 204);
+    assert!(!secret.exists());
+}
+
+#[cfg(all(feature = "backup", unix))]
+#[test]
+fn generated_recovery_kit_is_private_exclusive_and_online() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let log = root.path().join("server.log");
+    sparkles::Catalog::open(&data, Default::default())
+        .unwrap()
+        .create("kitdata", &Default::default())
+        .unwrap();
+    let s = Server::start(&data, &[], &log);
+    assert_eq!(
+        s.call("PUT", "/$/server/secrets/gw", Some(json!({"value":KEY})))
+            .0,
+        204
+    );
+    let key = std::fs::read_to_string(data.join("secrets.key")).unwrap();
+    let status = s.call("GET", "/$/server/secrets", None).1;
+    assert_eq!(status["recoveryKit"]["recommended"], true);
+    assert_eq!(
+        status["activeKeyId"],
+        status["recoveryKit"]["acknowledgementFingerprint"]
+    );
+    assert!(!status.to_string().contains(key.trim()));
+    let kit = |out: &Path| {
+        Command::new(BIN)
+            .args(["secrets", "recovery-kit", "--data-dir"])
+            .arg(&data)
+            .arg("--out")
+            .arg(out)
+            .output()
+            .unwrap()
+    };
+    let path = root.path().join("recovery.json");
+    let result = kit(&path);
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&result.stderr).contains(key.trim()));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let doc: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(doc["format"], 1);
+    assert_eq!(doc["activeKeyId"], status["activeKeyId"]);
+    assert_eq!(doc["generatedKeyHex"], key.trim());
+    assert_eq!(doc["datasets"], json!(["kitdata"]));
+    assert!(!kit(&path).status.success());
+    assert!(!kit(&data.join("bad")).status.success());
+    assert_eq!(s.call("GET", "/$/ready", None).0, 200);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("recovery-kit") && !logged.contains(key.trim()));
+}

@@ -224,6 +224,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
         &["GET", "PUT", "PATCH", "DELETE"],
     ),
     ("/$/server/secrets", &["GET"]),
+    ("/$/server/secrets/rotate", &["POST", "PUT", "DELETE"]),
     ("/$/server/secrets/{name}", &["PUT", "DELETE"]),
     // outbound notifications (C21 §8)
     ("/$/notifications", &["GET"]),
@@ -656,7 +657,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
                 }) => Dataset(Read),
         "/$/settings/{ds}/{kind}" => Dataset(Admin),
         // the model configuration and its keys: the server's outbound connections
-        "/$/server/settings/{kind}" | "/$/server/secrets" | "/$/server/secrets/{name}" => {
+        "/$/server/settings/{kind}" | "/$/server/secrets" | "/$/server/secrets/rotate" | "/$/server/secrets/{name}" => {
             Server(ServerPerm::ServerAdmin)
         }
         // the operator's notification channels and their deliveries (C21 §8)

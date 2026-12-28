@@ -1040,6 +1040,7 @@ async fn a_read_only_server_refuses_settings_writes() {
         ("DELETE", MODELS_URI, None),
         ("PUT", "/$/server/secrets/gw", Some(json!({"value": "k"}))),
         ("DELETE", "/$/server/secrets/gw", None),
+        ("POST", "/$/server/secrets/rotate", None),
     ] {
         let (s, v, _) = send(&app, method, uri, body).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}: {v}");

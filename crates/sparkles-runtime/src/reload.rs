@@ -302,6 +302,12 @@ impl Sources {
             Arc::ptr_eq(&previous, &st.generation.load()) && unchanged(),
             Transient("configuration changed during reload")
         );
+        let next_keys = st
+            .settings
+            .server
+            .sealing
+            .stage_reload(&st.data_dir)
+            .map_err(|e| rejected("invalid secrets key or unreadable values", e))?;
         let cfg = Arc::new(cfg);
         let published = previous.number + 1;
         st.replication.reconcile(st, &cfg, || {
@@ -320,10 +326,20 @@ impl Sources {
             // Reserve the checked names first, leaving both maps readable
             // until authority is exclusive. Publication can no longer fail.
             #[cfg(feature = "backup")]
-            let backup = backup
-                .map(|(registry, file)| registry.stage_configured(&file))
+            let apply_backup = backup
+                .as_ref()
+                .map(|(registry, file)| registry.stage_configured(file))
                 .transpose()
                 .map_err(|e| rejected("invalid backup registry", e))?;
+            // This is the last fallible step. A rejected generation never
+            // advertises candidate keys to the local recovery command.
+            #[cfg(feature = "backup")]
+            settings::secrets::recovery::record_next(
+                st,
+                &next_keys,
+                backup.as_ref().map(|(_, file)| file),
+            )
+            .map_err(|e| rejected("cannot publish recovery inventory", e))?;
             #[cfg(feature = "auth")]
             let auth = auth.map(|(before, apply)| {
                 before();
@@ -335,7 +351,7 @@ impl Sources {
                 .as_ref()
                 .map(|a| a.authority_registry().begin_update());
             #[cfg(feature = "backup")]
-            if let Some(apply) = backup {
+            if let Some(apply) = apply_backup {
                 apply();
             }
             previous.retired.get_or_init(|| Policies::read(st));
@@ -347,6 +363,7 @@ impl Sources {
             if let Some(apply) = rate {
                 apply();
             }
+            st.settings.server.sealing.publish(next_keys);
             models(declarations.as_ref());
             let mut generation = Generation {
                 number: published,

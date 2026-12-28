@@ -42,6 +42,7 @@ async fn a11_a12_server_admins_change_models_and_keys() {
         ("GET", "/$/server/settings/models", ""),
         ("PUT", "/$/server/secrets/gw-key", secret.as_str()),
         ("DELETE", "/$/server/secrets/gw-key", ""),
+        ("POST", "/$/server/secrets/rotate", ""),
         ("GET", "/$/server/secrets", ""),
     ] {
         let r = call_json_auth(&s.app, method, uri, Some(&carol), body).await;

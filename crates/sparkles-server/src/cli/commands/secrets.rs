@@ -39,6 +39,16 @@ enum SecretsCmd {
         /// The secret's name
         name: String,
     },
+    /// Write a private recovery kit while the server runs. External keys stay with their provider
+    #[cfg(feature = "backup")]
+    RecoveryKit {
+        /// The running server's data directory
+        #[arg(long, visible_alias = "data", value_name = "DIR")]
+        data_dir: PathBuf,
+        /// A new file outside the data directory
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
     /// Write the sealed values of a stopped server back as plaintext files with mode
     /// 0600, for a release that does not seal them. Works offline and holds the data
     /// directory's catalog lock. The key file stays
@@ -62,7 +72,7 @@ enum SecretsCmd {
         /// it, the key that serve would use
         #[arg(long, value_name = "SOURCE", env = "SPARKLES_SECRETS_KEY")]
         secrets_key: Option<String>,
-        /// The new key: file:PATH, env:VAR, credential:NAME or command:CMD. Start the
+        /// The new key: file:PATH, ring-file:PATH, env:VAR, credential:NAME or command:CMD. Start the
         /// server with --secrets-key and the same source afterwards
         #[arg(long, value_name = "SOURCE")]
         new_key: String,
@@ -72,6 +82,8 @@ enum SecretsCmd {
 pub fn run(args: SecretsArgs) -> Result<()> {
     use crate::settings::secrets;
     match args.cmd {
+        #[cfg(feature = "backup")]
+        SecretsCmd::RecoveryKit { data_dir, out } => secrets::recovery_kit(&data_dir, &out),
         SecretsCmd::Unseal { data, secrets_key } => {
             let done = secrets::unseal(&data, secrets_key.as_deref())?;
             println!(
@@ -127,6 +139,8 @@ mod remote {
     pub fn run(cmd: SecretsCmd, conn: &ConnArgs) -> Result<()> {
         let r = Remote::open(conn.server.as_deref(), conn.insecure_http)?;
         match cmd {
+            #[cfg(feature = "backup")]
+            SecretsCmd::RecoveryKit { .. } => unreachable!("local recovery never uses HTTP"),
             SecretsCmd::List => list(&r, conn.json),
             SecretsCmd::Set { name } => set(&r, &name, conn.json),
             SecretsCmd::Unset { name } => unset(&r, &name, conn.json),

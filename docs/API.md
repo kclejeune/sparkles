@@ -20291,13 +20291,14 @@ feature keeps plaintext files and refuses `--secrets-key` with any source other 
 settings file.
 
 `serve --secrets-key SOURCE`, or the environment variable `SPARKLES_SECRETS_KEY`, names
-the key, which the server reads once at the start. The source is `file:PATH`,
+the key. The source is `file:PATH`, `ring-file:PATH`,
 `env:VARIABLE`, `credential:NAME` for a file in systemd's `$CREDENTIALS_DIRECTORY`, or
 `command:PROGRAM ARGS`, which runs an absolute program without a shell and reads the key
 from its standard output. `command:` also takes a JSON argv array. The key is 32 bytes
-written as 64 hexadecimal digits or base64, and the same rules apply as to a
-[backup repository key](USAGE.md#encrypted-repositories). A key file must not be
-readable by group or others and must not lie in the data directory.
+written as 64 hexadecimal digits or base64. A ring contains 1 to 16 hex keys in
+primary-first order. Both file sources reload on SIGHUP or a watched change.
+Files must be outside the data directory and owner-only, with one exception for
+[external sealing files with mode 0440](USAGE.md#rotating-the-sealing-key-online).
 
 Without the option, the server uses the systemd credential `sparkles-secrets-key` when
 `$CREDENTIALS_DIRECTORY` holds one, then `<dataDir>/secrets.key`. When neither exists,
@@ -20326,15 +20327,26 @@ release on other platforms or when the page cannot be locked.
 `sparkles secrets unseal --data DIR` writes the sealed values of a stopped server back as
 plaintext, for a downgrade to a release that does not seal them, and
 `sparkles secrets rekey --data DIR --new-key SOURCE` seals them again under another key
-and removes a generated `secrets.key` once every value opens with the new key. Running
+and keeps a generated `secrets.key` for ring targets. Single-key targets remove it after verification. Running
 an interrupted `rekey` again finishes it. Both run offline and hold the data directory's
 catalog lock, and both take `--secrets-key SOURCE` for the current key.
 
 | Method | Path | Needs | Effect |
 |---|---|---|---|
-| GET | `/$/server/secrets` | `server-admin` | `{storage, keySource, keyMemory, secrets}`. `storage` is `sealed`, or `plaintext` with `--secrets-key none`. `keySource` is `configured` for `--secrets-key` or the systemd credential, `generated` for `<dataDir>/secrets.key`, and `null` for plaintext values. `keyMemory` is `locked` or `heap`, and `null` until there is a key. Each secret has its `name`, `source` (`declared`, `runtime` or `missing`), whether a `declared` source exists, whether it is `locked`, `setAt` for a runtime value, `overridden` when a lock ignores a stored value, and the `providers` and notification `channels` that use it. |
+| GET | `/$/server/secrets` | `server-admin` | Lists secret names, sources, locks, timestamps and consumers with storage, key and recovery metadata. |
+| POST | `/$/server/secrets/rotate` | `server-admin` | Re-seals live values with the active primary and returns `rotated` and `staleKeyCount`. A read-only server refuses the operation. |
 | PUT | `/$/server/secrets/{name}` | `server-admin` | Stores a runtime value from `{"value": "..."}`, `204`. |
 | DELETE | `/$/server/secrets/{name}` | `server-admin` | Removes the runtime value, so the declared source applies again, `204` whether or not there was one. |
+
+`keySource` remains `configured`, `generated` or `null`. The more specific
+`keySourceType` omits source arguments. `keyExists`, `activeKeyId` and `ringKeyIds`
+identify the loaded keys. The IDs are lowercase SHA-256 hex digests of the ASCII
+prefix `sparkles/secrets/key-id/1`, a zero byte and the 32 decoded key bytes.
+`keyReloadRejected` signals a rejected key update. `staleKeyCount` counts live values
+requiring a retired key and is null for plaintext storage or an incomplete scan.
+`recoveryKit` gives the recommendation, local command and fingerprint to bind a UI
+acknowledgment to. Only the [local CLI](USAGE.md#saving-a-recovery-kit) exports a
+generated key.
 
 No answer and no log line carries a value. A body that is not `{"value": "..."}` with a
 non-empty string without line breaks is `400` with the code `bad-secret`, and the error

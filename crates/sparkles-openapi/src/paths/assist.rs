@@ -765,6 +765,25 @@ pub(super) fn assist(p: &mut Paths) {
             .see("model-secrets")
             .ok("The secrets.", "SecretList");
 
+        POST "/$/server/secrets/rotate" => "rotateSecrets", "Re-seal runtime secrets"
+            .doc("Re-seals live values under the active primary and verifies them. Retain historical keys for older backups. Needs server `admin`.")
+            .see("model-secrets")
+            .ok("Verified rotation.", "SecretRotation")
+            .errors(&[409]);
+
+        PUT "/$/server/secrets/rotate" => "putRotateSecret", "Store a secret named rotate"
+            .doc("The putSecret operation for the literal name `rotate`. Needs server `admin`.")
+            .see("model-secrets")
+            .json_req("SecretValue")
+            .no_content("Stored.")
+            .errors(&[400, 409]);
+
+        DELETE "/$/server/secrets/rotate" => "deleteRotateSecret", "Remove a secret named rotate"
+            .doc("The deleteSecret operation for the literal name `rotate`. Needs server `admin`.")
+            .see("model-secrets")
+            .no_content("Removed, or there was no runtime value.")
+            .errors(&[400]);
+
         PUT "/$/server/secrets/{name}" => "putSecret", "Store a model secret"
             .doc("Stores a runtime value for the secret in the data directory with mode 0600. Builds with the default `backup` feature seal values unless the server runs with `--secrets-key none`. Builds without it keep plaintext. When sealing is enabled, the first value stored without a configured key generates `<dataDir>/secrets.key`. It overrides the `--model-secret` source, and requests that start after it use it. A secret that `server.locked` locks is a `409` with `locked-by-config`. Needs server `admin`.")
             .see("model-secrets")

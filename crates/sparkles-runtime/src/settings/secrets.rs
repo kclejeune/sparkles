@@ -14,7 +14,7 @@
 //!
 //! No route returns a value, and none is logged. The body of a `PUT` is read into a
 //! [`SecretValue`], whose `Debug` prints nothing of it, and errors about the body never
-//! quote it. `GET /$/server/secrets` reads only the names and times of the files.
+//! quote it. `GET /$/server/secrets` reports metadata and verifies the live key inventory.
 
 use super::http::who;
 use crate::auth::Principal;
@@ -24,7 +24,7 @@ use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -33,6 +33,13 @@ use std::io::Write as _;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
+
+#[cfg(feature = "backup")]
+pub(crate) mod recovery;
+mod ring;
+#[cfg(feature = "backup")]
+pub use recovery::{record_inventory, recovery_kit};
+use ring::{KeySource, Ring};
 
 type St = State<Arc<AppState>>;
 
@@ -43,10 +50,20 @@ pub const SECRETS_DIR: &str = "secrets";
 const MAX_VALUE: usize = 16 * 1024;
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/$/server/secrets", get(list)).route(
-        "/$/server/secrets/{name}",
-        put(put_secret).delete(delete_secret),
-    )
+    Router::new()
+        .route("/$/server/secrets", get(list))
+        // Literal paths take precedence for every method, including existing
+        // edits to a secret named "rotate".
+        .route(
+            "/$/server/secrets/rotate",
+            post(rotate)
+                .put(|st, p, body| put_secret(st, Path("rotate".into()), p, body))
+                .delete(|st, p| delete_secret(st, Path("rotate".into()), p)),
+        )
+        .route(
+            "/$/server/secrets/{name}",
+            put(put_secret).delete(delete_secret),
+        )
 }
 
 /// A secret's value, read from a request body. Its `Debug` prints nothing of it, it has
@@ -135,7 +152,7 @@ mod sealer {
         use sparkles::backup::keys::{KeyContext, read_key};
         let bad = || {
             anyhow::anyhow!(
-                "--secrets-key takes file:PATH, env:VAR, credential:NAME, command:CMD or none"
+                "--secrets-key takes file:PATH, ring-file:PATH, env:VAR, credential:NAME, command:CMD or none"
             )
         };
         let (kind, rest) = source.split_once(':').ok_or_else(bad)?;
@@ -143,9 +160,6 @@ mod sealer {
             return Err(bad());
         }
         let key = match kind {
-            "file" => KeySource::File {
-                path: std::path::absolute(rest)?.to_string_lossy().into_owned(),
-            },
             "env" => KeySource::Env { var: rest.into() },
             "credential" => KeySource::Credential { name: rest.into() },
             "command" => KeySource::Command {
@@ -187,6 +201,10 @@ mod sealer {
     /// The key in `path`, a file the server generated. It must be a regular file that
     /// only its owner can read, owned by the user the server runs as or by root.
     pub fn read_file(path: &Path) -> anyhow::Result<Sealer> {
+        Ok(Sealer::from_key(generated_bytes(path)?))
+    }
+
+    pub(super) fn generated_bytes(path: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
         use std::io::Read as _;
         let shown = path.display();
         let mut o = std::fs::OpenOptions::new();
@@ -225,9 +243,9 @@ mod sealer {
         f.take(4097)
             .read_to_end(&mut bytes)
             .with_context(|| format!("cannot read the secrets key {shown}"))?;
-        let key = sparkles::backup::keys::decode_key(&bytes, SECRETS_KEY_LABEL)
-            .map_err(|e| anyhow::anyhow!("{e} ({shown})"))?;
-        Ok(Sealer::from_key(key))
+        anyhow::ensure!(bytes.len() <= 4096, "secrets key exceeds 4096 bytes");
+        sparkles::backup::keys::decode_key(&bytes, SECRETS_KEY_LABEL)
+            .map_err(|e| anyhow::anyhow!("{e} ({shown})"))
     }
 
     #[cfg(test)]
@@ -342,24 +360,11 @@ mod sealer {
     }
 }
 
-/// Where the key that seals runtime values comes from.
-#[derive(Clone, Debug, Default)]
-enum Mode {
-    /// No key: values are plaintext files with mode 0600 (`--secrets-key none`, a server
-    /// without a data directory, or a build without the `backup` feature).
-    #[default]
-    Plaintext,
-    /// `--secrets-key SOURCE`, or the systemd credential `sparkles-secrets-key`.
-    Configured,
-    /// `<dataDir>/secrets.key`, generated when the first value is stored.
-    Generated(PathBuf),
-}
-
 #[derive(Debug, Default)]
 struct SealingState {
-    mode: Mode,
-    /// The sealer, once a key is read or generated.
-    sealer: RwLock<Option<sealer::Sealer>>,
+    mode: KeySource,
+    keys: RwLock<Ring>,
+    rejected: std::sync::atomic::AtomicBool,
 }
 
 /// How runtime values are kept: sealed with a key, which by default the server generates
@@ -370,11 +375,24 @@ pub struct Sealing {
     state: Arc<SealingState>,
 }
 
+fn kit_command(dir: &FsPath) -> String {
+    let dir = dir.to_string_lossy().replace('\'', "'\\''");
+    format!("sparkles secrets recovery-kit --data-dir '{dir}' --out FILE")
+}
+
+fn warn_generated(path: &FsPath, _key: &sealer::Sealer) {
+    #[cfg(feature = "backup")]
+    tracing::warn!(target: "sparkles::settings::secrets", fingerprint = %_key.fingerprint(),
+        "Back up the generated sealing key separately. Run {}", kit_command(path.parent().unwrap_or(FsPath::new("."))));
+    #[cfg(not(feature = "backup"))]
+    let _ = path;
+}
+
 impl Sealing {
-    /// The sealing of `serve` with `--secrets-key SOURCE` or without it, read once at
-    /// the start, before the server's runtime starts.
+    /// Load the initial keys before the server runtime starts. File sources
+    /// participate in subsequent configuration reloads.
     ///
-    /// `SOURCE` is `file:PATH`, `env:VAR`, `credential:NAME` (in
+    /// `SOURCE` is `file:PATH`, `ring-file:PATH`, `env:VAR`, `credential:NAME` (in
     /// `$CREDENTIALS_DIRECTORY`) or `command:CMD`, where `CMD` is a JSON argv array or an
     /// absolute program and its arguments split at spaces, run without a shell. The key
     /// is 32 bytes, as 64 hexadecimal digits, base64 or raw bytes, like a backup
@@ -385,12 +403,7 @@ impl Sealing {
     /// there is one, then `<data_dir>/secrets.key`. When neither exists, the server
     /// generates `secrets.key` when it first stores a value.
     pub fn start(source: Option<&str>, data_dir: &FsPath) -> anyhow::Result<Sealing> {
-        let configured = |source: &str| -> anyhow::Result<Sealing> {
-            Ok(Sealing::with(
-                Mode::Configured,
-                Some(sealer::configured(source, data_dir)?),
-            ))
-        };
+        let configured = |source: &str| KeySource::configured(source, data_dir);
         match source.map(str::trim) {
             Some("none") => return Ok(Sealing::default()),
             Some(source) => return configured(source),
@@ -414,21 +427,39 @@ impl Sealing {
                         path.display()
                     )
                 })?;
+                warn_generated(&path, &loaded);
                 Some(loaded)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => anyhow::bail!("cannot read the secrets key {}: {e}", path.display()),
         };
-        Ok(Sealing::with(Mode::Generated(path), sealer))
+        Ok(Sealing::with(
+            KeySource::Generated(path),
+            sealer.into_iter().collect(),
+        ))
     }
 
-    fn with(mode: Mode, sealer: Option<sealer::Sealer>) -> Sealing {
+    fn with(mode: KeySource, keys: Ring) -> Sealing {
         Sealing {
             state: Arc::new(SealingState {
                 mode,
-                sealer: RwLock::new(sealer),
+                keys: RwLock::new(keys),
+                rejected: Default::default(),
             }),
         }
+    }
+
+    fn primary_only(&self) -> Self {
+        Self::with(
+            self.state.mode.clone(),
+            self.state
+                .keys
+                .read()
+                .first()
+                .cloned()
+                .into_iter()
+                .collect(),
+        )
     }
 
     /// `"sealed"` when values are sealed, else `"plaintext"`.
@@ -438,46 +469,49 @@ impl Sealing {
 
     /// Whether stored values are sealed, or will be once a key is generated.
     pub fn sealed(&self) -> bool {
-        !matches!(self.state.mode, Mode::Plaintext)
+        !matches!(self.state.mode, KeySource::Plaintext)
     }
 
     /// `"configured"` for `--secrets-key` or the systemd credential, `"generated"` for
     /// `<dataDir>/secrets.key`, and `None` for plaintext values.
     pub fn key_source(&self) -> Option<&'static str> {
         match self.state.mode {
-            Mode::Plaintext => None,
-            Mode::Configured => Some("configured"),
-            Mode::Generated(_) => Some("generated"),
+            KeySource::Plaintext => None,
+            KeySource::File { .. } | KeySource::Static(_) => Some("configured"),
+            KeySource::Generated(_) => Some("generated"),
         }
     }
 
     /// `"locked"` or `"heap"`, where the key is kept, once there is a key.
     pub fn key_memory(&self) -> Option<&'static str> {
-        self.state.sealer.read().as_ref().map(sealer::memory)
+        self.state.keys.read().first().map(sealer::memory)
     }
 
     /// The sealer for a write: the key that was read, or a key generated now in the data
     /// directory. `None` for plaintext values.
     fn sealer_for_write(&self) -> std::io::Result<Option<sealer::Sealer>> {
         let path = match &self.state.mode {
-            Mode::Plaintext => return Ok(None),
-            Mode::Configured => return Ok(self.state.sealer.read().clone()),
-            Mode::Generated(path) => path,
+            KeySource::Plaintext => return Ok(None),
+            KeySource::File { .. } | KeySource::Static(_) => {
+                return Ok(self.state.keys.read().first().cloned());
+            }
+            KeySource::Generated(path) => path,
         };
-        if let Some(s) = self.state.sealer.read().clone() {
+        if let Some(s) = self.state.keys.read().first().cloned() {
             return Ok(Some(s));
         }
-        let mut slot = self.state.sealer.write();
-        if let Some(s) = slot.clone() {
+        let mut slot = self.state.keys.write();
+        if let Some(s) = slot.first().cloned() {
             return Ok(Some(s));
         }
         let s = sealer::generate(path)?;
         tracing::info!(
             target: "sparkles::settings::secrets",
-            "generated the secrets key {}; it seals the runtime secrets of this data directory",
+            "generated the secrets key {} for the runtime secrets of this data directory",
             path.display()
         );
-        *slot = Some(s.clone());
+        warn_generated(path, &s);
+        *slot = Arc::from([s.clone()]);
         Ok(Some(s))
     }
 
@@ -493,6 +527,10 @@ impl Sealing {
     /// The value in `stored` of the secret `name`, opened when it is sealed. The error
     /// never holds the value.
     fn open(&self, name: &str, stored: Vec<u8>) -> Result<Plain, String> {
+        Self::open_using(&self.state.keys.read(), name, stored)
+    }
+
+    fn open_using(keys: &[sealer::Sealer], name: &str, stored: Vec<u8>) -> Result<Plain, String> {
         sparkles::formats::secret_version(&stored)
             .map_err(|e| format!("cannot open secret {name}: {e}"))?;
         if !is_sealed(&stored) {
@@ -502,14 +540,17 @@ impl Sealing {
                 .map(|v| plain(v.to_owned()))
                 .map_err(|_| format!("the stored value of secret {name:?} is not text"));
         }
-        let Some(s) = self.state.sealer.read().clone() else {
+        if keys.is_empty() {
             return Err(format!(
                 "the stored value of secret {name:?} is sealed, and the server has no secrets key"
             ));
         };
-        let opened = sealer::open(&s, name, &stored).ok_or_else(|| {
-            format!("the stored value of secret {name:?} does not open with the secrets key")
-        })?;
+        let opened = keys
+            .iter()
+            .find_map(|s| sealer::open(s, name, &stored))
+            .ok_or_else(|| {
+                format!("the stored value of secret {name:?} does not open with the secrets key")
+            })?;
         std::str::from_utf8(&opened)
             .map(|v| plain(v.to_owned()))
             .map_err(|_| format!("the stored value of secret {name:?} is not text"))
@@ -517,9 +558,10 @@ impl Sealing {
 
     /// The runtime value of `name` in the file `path`, trimmed.
     pub fn read(&self, path: &FsPath, name: &str) -> Result<String, String> {
+        let keys = self.state.keys.read();
         let bytes = std::fs::read(path)
             .map_err(|_| format!("the stored value of secret {name:?} cannot be read"))?;
-        self.open(name, bytes).map(|v| v.trim().to_string())
+        Self::open_using(&keys, name, bytes).map(|v| v.trim().to_string())
     }
 
     /// Every runtime value in `dir`, opened. A value that does not open stops it, with
@@ -529,8 +571,7 @@ impl Sealing {
     }
 
     /// Like [`Sealing::open_all`], and a sealed value that does not open with this key
-    /// may open with `next`, the key of a `rekey` that stopped partway. The server never
-    /// passes `next`, so it never accepts two keys.
+    /// may open with `next`, the key of a `rekey` that stopped partway. The server only uses the active ring.
     fn open_all_with(&self, dir: &FsPath, next: Option<&Sealing>) -> anyhow::Result<Vec<Opened>> {
         let mut out = Vec::new();
         let mut failed = Vec::new();
@@ -569,23 +610,23 @@ impl Sealing {
         }
         let names = failed.join(", ");
         let shown = dir.display();
-        let has_key = self.state.sealer.read().is_some();
+        let has_key = !self.state.keys.read().is_empty();
         match &self.state.mode {
-            Mode::Configured => anyhow::bail!(
+            KeySource::File { .. } | KeySource::Static(_) => anyhow::bail!(
                 "the secrets key does not open the stored secrets {names} in {shown}: it is not the key they were sealed with, or a file was changed or renamed. If a sparkles secrets rekey was interrupted, run the same command again to finish it."
             ),
-            Mode::Generated(path) if has_key => anyhow::bail!(
+            KeySource::Generated(path) if has_key => anyhow::bail!(
                 "the secrets key {} does not open the stored secrets {names} in {shown}: it is not the key they were sealed with, or a file was changed or renamed. Start the server with --secrets-key and the key they were sealed with. If a sparkles secrets rekey was interrupted, run the same command again to finish it.",
                 path.display()
             ),
-            Mode::Generated(path) => anyhow::bail!(
+            KeySource::Generated(path) => anyhow::bail!(
                 "the stored secrets {names} in {shown} are sealed, and there is no {}: start the server with --secrets-key and the key they were sealed with, or put the key file back",
                 path.display()
             ),
-            Mode::Plaintext if !cfg!(feature = "backup") => anyhow::bail!(
+            KeySource::Plaintext if !cfg!(feature = "backup") => anyhow::bail!(
                 "the stored secrets {names} in {shown} are sealed, and this build has no backup feature to open them: use a build with it, and run sparkles secrets unseal there to go back to plaintext"
             ),
-            Mode::Plaintext => anyhow::bail!(
+            KeySource::Plaintext => anyhow::bail!(
                 "the stored secrets {names} in {shown} are sealed: start the server with --secrets-key and the key they were sealed with"
             ),
         }
@@ -722,9 +763,9 @@ pub fn unseal(data: &FsPath, source: Option<&str>) -> anyhow::Result<Offline> {
 /// `sparkles secrets rekey --data DIR --new-key SOURCE`: seal every stored value of a
 /// stopped server again under the key of `new_key`. Every value is opened before any is
 /// written. A value that an earlier, interrupted run sealed with the new key is kept,
-/// so running the same command again finishes it. When the old key was the generated
-/// `secrets.key`, the file is removed once every value opens with the new key, so that
-/// a start without `--secrets-key` does not pick it up.
+/// so running the same command again finishes it. A migration to a ring keeps the
+/// generated key for historical backups. Legacy single-key targets remove it after
+/// verification so a start without `--secrets-key` does not pick it up.
 pub fn rekey(data: &FsPath, source: Option<&str>, new_key: &str) -> anyhow::Result<Offline> {
     if new_key.trim() == "none" {
         anyhow::bail!("--new-key none would keep no key: use sparkles secrets unseal");
@@ -733,6 +774,8 @@ pub fn rekey(data: &FsPath, source: Option<&str>, new_key: &str) -> anyhow::Resu
     let lock = lock_data(data)?;
     remove_stale_temps(&data.join(SECRETS_DIR), is_secret_temp);
     let new = Sealing::start(Some(new_key), data)?;
+    // A retired key must never satisfy the completion check of a retry.
+    let new = new.primary_only();
     let dir = data.join(SECRETS_DIR);
     let has_dir = match std::fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -791,7 +834,9 @@ pub fn rekey(data: &FsPath, source: Option<&str>, new_key: &str) -> anyhow::Resu
         sync_dir(dir).map_err(|e| anyhow::anyhow!("cannot flush {}: {e}", dir.display()))?;
     }
     let mut removed_key = None;
-    if let Mode::Generated(path) = &opened.current.state.mode {
+    if let KeySource::Generated(path) = &opened.current.state.mode
+        && !matches!(new.state.mode, KeySource::File { ring: true, .. })
+    {
         match std::fs::remove_file(path) {
             Ok(()) => removed_key = Some(path.clone()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1031,9 +1076,8 @@ fn stored_names_strict(dir: &FsPath) -> anyhow::Result<BTreeSet<String>> {
         let md = entry
             .metadata()
             .with_context(|| format!("reading metadata of {}", entry.path().display()))?;
-        if md.is_file() {
-            names.insert(name);
-        }
+        anyhow::ensure!(md.is_file(), "expected a regular file for secret {name}");
+        names.insert(name);
     }
     Ok(names)
 }
@@ -1131,6 +1175,8 @@ fn no_dir() -> crate::http::ApiError {
 /// lock names.
 async fn list(State(st): St) -> ApiResult<Json<Value>> {
     blocking(move || {
+        let lock = st.settings.write_lock("", &super::MODELS);
+        let _guard = lock.lock();
         let layers = &st.settings.server;
         let d = st.settings.declared();
         let declared = layers.secret_sources();
@@ -1180,14 +1226,54 @@ async fn list(State(st): St) -> ApiResult<Json<Value>> {
             })
             .collect();
         let sealing = &layers.sealing;
+        let ids = sealing.ids();
+        let generated = sealing.key_source() == Some("generated") && !ids.is_empty();
         Ok(Json(json!({
             "storage": sealing.storage(),
             "keySource": sealing.key_source(),
             "keyMemory": sealing.key_memory(),
+            "keyExists": !ids.is_empty(),
+            "keySourceType": sealing.state.mode.kind(),
+            "activeKeyId": ids.first(),
+            "ringKeyIds": ids,
+            "staleKeyCount": layers.secrets_dir().and_then(|dir| sealing.stale_count(&dir)),
+            "keyReloadRejected": sealing.rejected(),
+            "recoveryKit": {
+                "recommended": generated,
+                "command": kit_command(&st.data_dir),
+                "acknowledgementFingerprint": generated.then(|| &ids[0]),
+            },
             "secrets": secrets,
         })))
     })
     .await
+}
+
+async fn rotate(State(st): St, p: Option<Extension<Principal>>) -> ApiResult<Json<Value>> {
+    super::http::refuse_read_only(&st)?;
+    let principal = who(p);
+    blocking(move || {
+        let lock = st.settings.write_lock("", &super::MODELS);
+        let _guard = lock.lock();
+        let layers = &st.settings.server;
+        let dir = layers.secrets_dir().ok_or_else(no_dir)?;
+        if layers.sealing.key_memory().is_none() || layers.sealing.rejected() {
+            return Err(err_code(
+                StatusCode::CONFLICT,
+                "secrets-key-unavailable",
+                "rotation needs a valid active sealing key",
+            ));
+        }
+        let rotated = layers.sealing.rotate(&dir).map_err(|_| {
+            err_code(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "rotation-failed",
+                "cannot verify or replace secrets. Keep the full ring and retry rotation",
+            )
+        })?;
+        tracing::info!(target: "sparkles::audit", event = "secrets_rotate", rotated, principal = principal.as_str());
+        Ok(Json(json!({"rotated": rotated, "staleKeyCount": 0})))
+    }).await
 }
 
 /// `PUT /$/server/secrets/{name}` with `{"value": "..."}`: store a runtime value, `204`.
@@ -1226,6 +1312,11 @@ async fn put_secret(
             .write(&dir, &name, value.bytes())
             .map_err(|e| internal(&name, e))?;
         drop(value);
+        #[cfg(feature = "backup")]
+        if st.settings.server.sealing.key_source() == Some("generated")
+            && let Err(e) = record_inventory(&st) {
+            tracing::error!("cannot update recovery inventory: {e}");
+        }
         st.settings.server.secret_edited();
         if let Err(e) = super::server::apply_with(&st, &d) {
             tracing::error!(target: "sparkles::settings::secrets", "model configuration not rebuilt after storing secret {name}: {e}");

@@ -3144,3 +3144,85 @@ async fn protected_inventory_recovers_shadowed_versions_without_overwriting() {
     std::fs::write(&file, b"{}").unwrap();
     assert!(stderr(&run("check-protected", &check(), 1)).contains("invalid Object Lock inventory"));
 }
+
+#[cfg(unix)]
+#[test]
+fn restored_server_rotates_secrets_from_a_retired_key() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    let restored = h.join("restored");
+    let ring = h.join("ring.json");
+    let source = format!("ring-file:{}", s(&ring));
+    let primary = "01".repeat(32);
+    let retired = "02".repeat(32);
+    let write_ring = |keys: J| {
+        fs::write(
+            &ring,
+            serde_json::json!({"format":1,"keys":keys}).to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&ring, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write_ring(serde_json::json!([retired]));
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        catalog.create("wiki", &Default::default()).unwrap();
+    }
+    fs::create_dir_all(data.join("secrets")).unwrap();
+    fs::write(data.join("secrets/gw"), "old-value").unwrap();
+    let start = |path: &Path| Server::start_with(path, &["--secrets-key", &source]);
+    let old = start(&data).get("/$/server/secrets")["activeKeyId"].clone();
+    expect(h, &["repo", "add", "src", "--path", s(&h.join("repo"))], 0);
+    expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--data",
+            s(&data),
+            "--whole-server",
+            "--repo",
+            "src",
+            "--name",
+            "nightly",
+        ],
+        0,
+    );
+    expect(
+        h,
+        &[
+            "backup",
+            "restore-server",
+            "nightly",
+            "--data",
+            s(&restored),
+            "--repo",
+            "src",
+        ],
+        0,
+    );
+    assert!(!restored.join("secrets-recovery.json").exists());
+    write_ring(serde_json::json!([primary, retired]));
+    {
+        let server = start(&restored);
+        let status = server.get("/$/server/secrets");
+        assert_eq!(status["ringKeyIds"][1], old);
+        assert_eq!(status["staleKeyCount"], 1);
+        let response = reqwest::blocking::Client::new()
+            .post(format!(
+                "http://127.0.0.1:{}/$/server/secrets/rotate",
+                server.port
+            ))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    write_ring(serde_json::json!([primary]));
+    assert_eq!(
+        start(&restored).get("/$/server/secrets")["staleKeyCount"],
+        0
+    );
+}

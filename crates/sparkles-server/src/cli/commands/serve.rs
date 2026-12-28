@@ -153,7 +153,7 @@ pub struct ServeArgs {
     #[arg(long, value_name = "FILE", help_heading = "Datasets and storage")]
     pub settings: Option<PathBuf>,
     /// Seal the runtime secret values of `/$/server/secrets` in the data directory
-    /// with this key, read once at the start: file:PATH, env:VAR, credential:NAME
+    /// with file:PATH, ring-file:PATH (JSON format 1, primary first), env:VAR, credential:NAME
     /// (in $CREDENTIALS_DIRECTORY) or command:CMD. The key is 32 bytes as 64
     /// hexadecimal digits or base64. Without it the server uses the credential
     /// sparkles-secrets-key, then <data>/secrets.key, which it generates when it
@@ -519,8 +519,8 @@ pub struct ServeArgs {
     #[arg(long, value_name = "PATH", help_heading = "Network and HTTP")]
     pub unix_socket: Option<PathBuf>,
     /// Reload when a file of --settings, --model-config, --auth-config,
-    /// --backup-config, --rate-limit-config, --replication-config or
-    /// --peer-roster-file changes, as on SIGHUP. The files are read every 2 s, through
+    /// --backup-config, --rate-limit-config, --replication-config, --peer-roster-file
+    /// or --secrets-key (file and ring-file) changes, as on SIGHUP. The files are read every 2 s, through
     /// symlinks, so an updated Kubernetes ConfigMap or Secret volume is seen too. On by
     /// default on Unix when one of those files is given; --watch-config=false or
     /// SPARKLES_WATCH_CONFIG=0 turns it off
@@ -933,7 +933,15 @@ impl ServeArgs {
         .flatten()
         .cloned()
         .chain(self.config_files.iter().cloned())
+        .chain(self.sealing_file())
         .collect()
+    }
+
+    fn sealing_file(&self) -> Option<PathBuf> {
+        match self.secrets_key.as_deref()?.trim().split_once(':')? {
+            ("file" | "ring-file", path) => Some(path.into()),
+            _ => None,
+        }
     }
 
     pub fn otel_settings(&self) -> otel::Settings {
@@ -974,6 +982,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         otel_guard,
         ..
     } = ctx;
+    let sealing_file = args.sealing_file();
     let reloadable = args.reloadable_files();
     let ServeArgs {
         inline,
@@ -1347,6 +1356,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     // locks of the settings file
     st.settings.server.sealing = settings::secrets::Sealing::start(secrets_key.as_deref(), &data)?;
     settings::server::start_with(&mut st, settings.as_deref(), &models, &inline)?;
+    #[cfg(feature = "backup")]
+    settings::secrets::record_inventory(&st)?;
     if let (Some(local), Some(m)) = (&st.local_models, st.models()) {
         local.validate_manifests(&m.config)?;
     }
@@ -1867,9 +1878,17 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                 tracing::info!(target: "sparkles::config_watch", "watching {} for changes", path.display());
             }
             let pending = watch_reply.clone();
-            Some(config_watch::spawn_dynamic(
+            let key = sealing_file.map(|path| {
+                (
+                    path,
+                    st.settings.server.sealing.clone(),
+                    st.data_dir.clone(),
+                )
+            });
+            Some(config_watch::spawn_with_key(
                 paths,
                 Default::default(),
+                key,
                 move |changed, reply| {
                     *pending.lock() = Some(reply);
                     tracing::info!(target: "sparkles::config_watch", ?changed, "configuration changed");

@@ -77,10 +77,6 @@ fn fingerprint(path: &Path) -> Option<u64> {
     Some(h.finish())
 }
 
-fn fingerprints(paths: &[PathBuf]) -> Vec<Option<u64>> {
-    paths.iter().map(|p| fingerprint(p)).collect()
-}
-
 /// The debounce state consumes observations, independently of thread scheduling.
 struct Debounce {
     handled: Vec<Option<u64>>,
@@ -183,11 +179,40 @@ pub fn spawn_dynamic(
     timing: Timing,
     on_change: impl Fn(&[PathBuf], tokio::sync::oneshot::Sender<bool>) + Send + 'static,
 ) -> std::io::Result<Watcher> {
+    spawn_with_key(watch, timing, None, on_change)
+}
+
+impl From<Vec<PathBuf>> for Paths {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self::new(paths)
+    }
+}
+
+/// A sealing file has its own bounded, zeroizing reader. Never pass that
+/// path through the generic configuration reader, even on the first poll.
+pub fn spawn_with_key(
+    paths: impl Into<Paths>,
+    timing: Timing,
+    key: Option<(PathBuf, crate::settings::secrets::Sealing, PathBuf)>,
+    on_change: impl Fn(&[PathBuf], tokio::sync::oneshot::Sender<bool>) + Send + 'static,
+) -> std::io::Result<Watcher> {
+    let watch = paths.into();
     let mut paths = watch.current();
+    let fingerprints = move |paths: &[PathBuf], startup| -> Vec<Option<u64>> {
+        paths
+            .iter()
+            .map(|p| match &key {
+                Some((path, sealing, data)) if path == p => {
+                    sealing.watch_fingerprint(data, startup)
+                }
+                _ => fingerprint(p),
+            })
+            .collect()
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     // the state to compare with is the one when this returns
-    let handled = fingerprints(&paths);
+    let handled = fingerprints(&paths, true);
     let handle = std::thread::Builder::new()
         .name("config-watch".into())
         .spawn(move || {
@@ -220,7 +245,7 @@ pub fn spawn_dynamic(
                     paths = current;
                 }
                 if let Some(changed) =
-                    pending.observe(fingerprints(&paths), Instant::now(), timing.settle)
+                    pending.observe(fingerprints(&paths, false), Instant::now(), timing.settle)
                 {
                     let changed: Vec<PathBuf> =
                         changed.into_iter().map(|i| paths[i].clone()).collect();
@@ -286,6 +311,10 @@ pub fn start(paths: Vec<PathBuf>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    fn fingerprints(paths: &[PathBuf]) -> Vec<Option<u64>> {
+        paths.iter().map(|p| fingerprint(p)).collect()
+    }
+
     use super::*;
     use std::sync::Mutex;
 

@@ -780,3 +780,143 @@ fn stale_temporary_files_are_removed() {
     assert!(dir.join(".x.1.tmp").is_dir());
     assert!(dir.join(".notes.tmp").exists());
 }
+
+#[cfg(all(feature = "backup", unix))]
+#[test]
+fn sealing_file_modes_and_key_ring_validation() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, data, source) = offline_fixture();
+    let file = t.path().join("new.key");
+    let chmod =
+        |bits| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).unwrap();
+    for relative in ["file:local.key", "ring-file:local.json"] {
+        let error = Sealing::start(Some(relative), &data).unwrap_err();
+        assert!(error.to_string().contains("absolute"));
+    }
+    chmod(0o440);
+    Sealing::start(Some(&source), &data).unwrap();
+    std::fs::copy(&file, data.join(SECRETS_KEY_FILE)).unwrap();
+    assert!(Sealing::start(None, &data).is_err());
+    chmod(0o444);
+    assert!(Sealing::start(Some(&source), &data).is_err());
+    let source = format!("ring-file:{}", file.display());
+    let a = "ab".repeat(32);
+    let write = |doc: Value| {
+        chmod(0o600);
+        std::fs::write(&file, doc.to_string()).unwrap();
+        chmod(0o440);
+        Sealing::start(Some(&source), &data)
+    };
+    write(json!({"format":1,"keys":[a]})).unwrap();
+    chmod(0o444);
+    assert!(Sealing::start(Some(&source), &data).is_err());
+    let error = write(json!({"format":2,"keys":[a]}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsupported") && error.contains('2') && !error.contains(&a));
+    for invalid in [
+        json!({"format":1,"keys":[]}),
+        json!({"format":1,"keys":[a,a.to_uppercase()]}),
+        json!({"format":1,"keys":[a],"extra":true}),
+        json!({"format":1,"keys":[a,"invalid"]}),
+        json!({"format":1,"keys":(0..17).map(|i|format!("{i:064x}")).collect::<Vec<_>>()}),
+    ] {
+        assert!(!write(invalid).unwrap_err().to_string().contains(&a));
+    }
+}
+
+#[cfg(all(feature = "backup", unix))]
+#[test]
+fn rotation_retries_after_interruption_and_preserves_historical_ciphertext() {
+    let (t, data, source) = offline_fixture();
+    let dir = data.join(SECRETS_DIR);
+    let old = Sealing::start(Some(&source), &data).unwrap();
+    old.write(&dir, "a", b"first").unwrap();
+    old.write(&dir, "b", b"second").unwrap();
+    let historical = std::fs::read(dir.join("a")).unwrap();
+    let file = t.path().join("new.key");
+    let source = format!("ring-file:{}", file.display());
+    let ring = |keys: Vec<String>| {
+        std::fs::write(&file, json!({"format":1,"keys":keys}).to_string()).unwrap()
+    };
+    ring(vec!["08".repeat(32), "07".repeat(32)]);
+    let current = Sealing::start(Some(&source), &data).unwrap();
+    assert_eq!(current.stale_count(&dir), Some(2));
+    let block = dir.join(format!(".b.{}.tmp", std::process::id()));
+    std::fs::create_dir(&block).unwrap();
+    assert!(current.rotate(&dir).is_err());
+    assert_eq!(current.stale_count(&dir), Some(1));
+    std::fs::remove_dir(block).unwrap();
+    ring(vec!["08".repeat(32)]);
+    assert!(current.stage_reload(&data).is_err());
+    assert_eq!(current.read(&dir.join("b"), "b").unwrap(), "second");
+    ring(vec!["08".repeat(32), "07".repeat(32)]);
+    current.publish(current.stage_reload(&data).unwrap());
+    assert_eq!(current.rotate(&dir).unwrap(), 1);
+    assert_eq!(current.rotate(&dir).unwrap(), 0);
+    assert_eq!(
+        current.open("a", historical.clone()).unwrap().as_str(),
+        "first"
+    );
+    std::fs::write(dir.join("a"), historical).unwrap();
+    let restored = Sealing::start(Some(&source), &data).unwrap();
+    restored.prepare(&dir).unwrap();
+    assert_eq!(restored.rotate(&dir).unwrap(), 1);
+    ring(vec!["08".repeat(32)]);
+    let probe = SyncProbe::new(&dir, true);
+    assert!(restored.stage_reload(&data).is_err());
+    assert_eq!(restored.ids().len(), 2);
+    probe.allow();
+    restored.publish(restored.stage_reload(&data).unwrap());
+    assert_eq!(restored.read(&dir.join("a"), "a").unwrap(), "first");
+    std::fs::write(dir.join("b"), b"sparkles-sealed-secret/9 body").unwrap();
+    assert_eq!(restored.stale_count(&dir), None);
+    assert!(restored.rotate(&dir).is_err());
+}
+
+#[cfg(all(feature = "backup", unix))]
+#[test]
+fn file_reload_observes_startup_races_and_waits_for_publication() {
+    let (root, data, source) = offline_fixture();
+    let sealing = Sealing::start(Some(&source), &data).unwrap();
+    let old = sealing.ids();
+    let file = root.path().join("new.key");
+    std::fs::write(&file, "bb".repeat(32)).unwrap();
+    assert_ne!(
+        sealing.watch_fingerprint(&data, true),
+        sealing.watch_fingerprint(&data, false)
+    );
+    let candidate = sealing.stage_reload(&data).unwrap();
+    assert_ne!(candidate.ids(), old);
+    assert_eq!(sealing.ids(), old);
+    let reader = sealing.clone();
+    sealing.publish(candidate);
+    assert_ne!(reader.ids(), old);
+    std::fs::write(&file, vec![0u8; 4097]).unwrap();
+    assert!(sealing.watch_fingerprint(&data, false).is_none());
+    assert!(sealing.stage_reload(&data).is_err());
+    assert!(reader.rejected());
+    assert_ne!(reader.ids(), old);
+}
+
+#[cfg(all(feature = "backup", unix))]
+#[test]
+fn migrating_to_a_ring_retains_the_generated_key_for_backups() {
+    let (root, data, _) = offline_fixture();
+    let dir = data.join(SECRETS_DIR);
+    let old = Sealing::start(None, &data).unwrap();
+    old.write(&dir, "a", b"value").unwrap();
+    let historical = std::fs::read(dir.join("a")).unwrap();
+    let file = root.path().join("new.key");
+    let source = format!("ring-file:{}", file.display());
+    std::fs::write(
+        &file,
+        json!({"format":1,"keys":["08".repeat(32)]}).to_string(),
+    )
+    .unwrap();
+    assert!(rekey(&data, None, &source).unwrap().removed_key.is_none());
+    let ring = Sealing::start(Some(&source), &data).unwrap();
+    assert_eq!(ring.read(&dir.join("a"), "a").unwrap(), "value");
+    let retained = Sealing::start(None, &data).unwrap();
+    assert_eq!(retained.open("a", historical).unwrap().as_str(), "value");
+}

@@ -7457,7 +7457,7 @@ that feature keeps the values as plaintext files with mode 0600 and refuses
 `--secrets-key` with any source other than `none`. The key comes from the first of
 these that exists:
 
-1. `serve --secrets-key SOURCE`, read once at the start from `file:PATH`,
+1. `serve --secrets-key SOURCE`, with `file:PATH`, `ring-file:PATH`,
    `env:VARIABLE`, `credential:NAME` or `command:PROGRAM ARGS`.
 2. The systemd credential `sparkles-secrets-key` in `$CREDENTIALS_DIRECTORY`.
 3. `<data>/secrets.key`, which the server generates with mode 0400 when it first stores
@@ -7496,6 +7496,49 @@ The first start of a release that seals by default seals the plaintext values it
 and generates `secrets.key` for them. An older release then refuses to start on the
 sealed values until `sparkles secrets unseal --data DIR` writes them back as plaintext.
 
+#### Saving a recovery kit
+
+Run `sparkles secrets recovery-kit --data-dir DIR --out FILE` on the server host.
+The command also accepts `--data DIR`. It reads the catalog without taking its lock
+and creates a new file outside the data directory with mode 0600. The file contains
+the dataset names, backup locations without URL credentials or queries, key source,
+primary fingerprint, ordered key fingerprints and recovery instructions. The inventory
+reflects the server's last accepted configuration and the registrations visible during
+export. It does not represent a transactional backup.
+
+For a generated key the kit also holds `generatedKeyHex`. Keep the kit offline.
+After restoring a server backup, write those 64 digits to `secrets.key` in the
+restored data directory with mode 0400 as the service user before starting Sparkles.
+A full volume snapshot already includes this key. For external sources the kit contains
+only metadata. Archive the matching keys separately. The command checks the local
+`secrets-recovery.json` inventory written by the server and refuses to infer ownership
+from a leftover key file. HTTP exposes only the recovery command and fingerprints.
+
+#### Rotating the sealing key online
+
+Start with `--secrets-key ring-file:/run/secrets/sparkles/ring.json`. The JSON file
+has the shape `{"format":1,"keys":["PRIMARY_HEX","RETIRED_HEX"]}`. Replace each
+placeholder with a distinct 64-digit hexadecimal key. The file holds 1 to 16 keys
+in at most 4096 bytes. The first key seals new values. All entries can open them.
+Only external `file:` and `ring-file:` sealing files may use mode 0440 with a group
+equal to the process effective GID. Root or the service user must own the file.
+Generated keys, systemd credentials and backup repository keys remain owner-only.
+
+1. Atomically replace the file with the new key first and every required old key
+   after it. Mount the directory so replacements remain visible. The configuration
+   watcher and SIGHUP both reload sealing files. Systemd credentials need a restart.
+2. Check `GET /$/server/secrets` for the expected `activeKeyId`. A rejected key
+   reload leaves the previous ring active and sets `keyReloadRejected`.
+3. Send `POST /$/server/secrets/rotate` as a server administrator. Keep the full ring
+   in place and retry the same request after an interruption. Each replacement is
+   atomic. The server verifies the result with the primary alone.
+4. A zero `staleKeyCount` covers live values only. A failed scan returns `null`.
+   Retain old keys for every backup that still needs them. Supply those keys in the
+   ring when starting a restored server and repeat the rotation.
+
+#### Changing keys offline
+
+Before moving away from a generated key, save its recovery kit for older backups.
 Two offline commands change the stored values of a stopped server. Both hold the
 catalog lock of the data directory, so they refuse to run while a server uses it, and
 both take `--secrets-key SOURCE` when the values are sealed with a key that `serve`
@@ -7511,7 +7554,8 @@ sparkles secrets rekey --data /var/lib/sparkles --new-key file:/etc/sparkles/sec
 `unseal` leaves `secrets.key` in place, so the next start of a sealing release seals
 the values again with the same key. `rekey` opens every value before it writes any. If
 it stops partway, running the same command again finishes it, because it keeps the
-values that already open with the new key. It removes a generated `secrets.key` only
+values that already open with the new key. Migration to a ring leaves the generated
+`secrets.key` in place for historical backups. Migration to a single key removes it
 after every value opens with the new key. Start the server with `--secrets-key` and the
 new source afterwards. A retry also finishes stale-key cleanup and the data-directory
 sync when an earlier attempt already removed the canonical key. A stopped catalog with

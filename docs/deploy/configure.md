@@ -73,6 +73,7 @@ returns or logs a secret value.
 
 ```http
 GET    /$/server/secrets
+POST   /$/server/secrets/rotate
 PUT    /$/server/secrets/{name}
 DELETE /$/server/secrets/{name}
 ```
@@ -81,6 +82,11 @@ Supply a 32-byte sealing key at startup with `--secrets-key` (from a file, envir
 variable, systemd credential, or helper command) or through the systemd credential
 `sparkles-secrets-key`. Without an explicit source, Sparkles generates `<data>/secrets.key`
 (mode 0400) on first secret write and seals any plaintext secret files found at startup.
+
+[Save a recovery kit](../USAGE.md#saving-a-recovery-kit) before retiring a generated key.
+An external [JSON key ring](../USAGE.md#rotating-the-sealing-key-online) supports
+online rotation and recovery of older backups. A group-readable mount needs mode
+0440 and the service's effective GID.
 
 To keep runtime values as plaintext files without sealing, pass `--secrets-key none`.
 

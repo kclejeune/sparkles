@@ -1095,6 +1095,13 @@ writing any, and refuse while a server holds the catalog lock. `unseal` keeps
 `secrets.key`, so a later start of this release seals the values again with it, and
 `rekey` removes a generated key once the values are sealed under the new one.
 
+The version 1 JSON key ring extends sealing without changing the envelope.
+File reload validates the ring against live values under the settings writer guard.
+Online rotation serializes with backup capture, retains historical keys and verifies
+all values with the primary. A local version 1 recovery inventory records the
+accepted source and identifiers outside the secrets directory. The version 1 CLI
+kit reads it without stopping the server and exports only a matching generated key.
+
 Sealing needs the `backup` feature, which is a default feature, because the sealer lives
 in `sparkles-backup` as designed. A server built without `backup` keeps plaintext values
 and refuses `--secrets-key` other than `none` at the start. At item 68 delivery, server
