@@ -40,6 +40,26 @@ The object of the second triple and the subject of the third triple are the exac
 
 Because graphs are sets of globally named edges, merging two RDF graphs whose publishers share IRIs is plain **set union** (up to blank-node renaming, defined below). If a security team publishes a separate file classifying `<https://ops.example/ledger-db>` as a PII store, taking the union of both files attaches the new classification directly to the existing node without altering any table definition.
 
+## Graph databases, ontologies, and knowledge graphs
+
+Engineering teams frequently use the terms *graph database*, *ontology*, and *knowledge graph* interchangeably, although each names a separate architectural layer.
+
+| Layer | Primary role | Scope and contents |
+|---|---|---|
+| Graph database | Storage and query engine handling indexes, transactions, and path traversal. | Stores and traverses edges efficiently without knowing what domain concepts mean. |
+| Ontology | Formal, reusable, machine-readable model of a domain. | Defines classes, properties, disjointness, and logical axioms independently of any single dataset. |
+| Knowledge graph | Populated graph of real-world facts structured by one or more ontologies. | Holds instances, relationships, provenance, and often inferred facts inside a graph database. |
+
+In a deployed stack, the three compose directly: a **graph database** stores the triples and executes queries, one or more **ontologies** define shared meaning and inference rules across datasets, and a **knowledge graph** combines real-world instance facts with those rules inside the store so queries read asserted and inferred edges together. In the operations catalog, the triples linking the checkout service, billing API, and customer ledger database become a knowledge graph once paired with an ontology defining services, PII stores, and transitive dependencies inside a graph database.
+
+### Labeled property graphs vs. RDF graphs
+
+Many graph databases implement a **labeled property graph (LPG)** model, attaching key-value maps directly to nodes and edges. That layout makes local traversal and per-edge attributes ergonomic inside a single store, while keeping node identifiers, edge labels, and property keys local to that database. RDF graphs instead identify entities and relationships with global IRIs, providing standard set-union merge semantics across independent sources alongside formal logical inference.
+
+### Application object models vs. formal ontologies
+
+Some enterprise data platforms use the term *ontology* for a closed-world application object layer that maps relational tables into typed business objects, links between records, and operational actions. That layer binds internal applications and workflows to an organization's tables inside one platform, whereas a formal Semantic Web ontology (RDFS or OWL 2) is a portable, open-world logical theory designed for cross-system integration, deterministic entailment, consistency checking, and checkable proofs.
+
 ## RDF 1.2 term kinds
 
 RDF defines four disjoint kinds of terms that can occupy triple positions, with strict positional rules:
