@@ -1,7 +1,7 @@
 # Unpublished server candidates. No registry/release/tag operations.
 #
-# Namespace builders use the attached volume. GitHub caches only
-# crate downloads for the Linux server candidates.
+# Namespace builders use the attached volume. Hosted Linux builds cache
+# crate downloads and the ARM musl build also keeps Boxington objects.
 name: Server artifact candidates
 
 on:
@@ -262,7 +262,8 @@ jobs:
         include:
           - {arch: aarch64, runner: ubuntu-24.04-arm, abi: musl}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    # Allow time for packaging and upload after a three-hour cold compile.
+    timeout-minutes: 300
     steps: *linux-steps
 
   linux-musl-x64:

@@ -1211,7 +1211,12 @@ for arg in sys.argv:
                     self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
                     self.assertIn(f"{temp}:/cache", calls[0])
                     self.assertNotIn(f"{temp}/target:/build/target", calls[0])
-                    self.assertEqual("MBX_CACHE_DIR=/cache/mbx" in calls[0], kind != "server")
+                    arm_musl = (kind, arch, abi) == ("server", "aarch64", "musl")
+                    self.assertEqual("MBX_CACHE_DIR=/cache/mbx" in calls[0], kind != "server" or arm_musl)
+                    self.assertEqual("MBX_GC_MAX_SIZE=2GiB" in calls[0], arm_musl)
+                    if arm_musl:
+                        self.assertIn("MBX_CACHE_LINKS=0", calls[0])
+                        self.assertNotIn("MBX_CACHE_DIR=/cache/mbx", calls[1])
                     if kind == "server":
                         self.assertNotIn(f"{temp}:/cache", calls[1])
                     self.assertIn("CARGO_BUILD_JOBS=2" if kind != "server" else "CARGO_BUILD_JOBS=1", calls[0])
@@ -1273,7 +1278,7 @@ for arg in sys.argv:
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "180", "180",
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "300", "180",
                          "10", "10", "10", "10", "330", "180", "20", "30", "30", "30", "30", "330"])
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))

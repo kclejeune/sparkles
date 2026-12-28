@@ -52,6 +52,10 @@ if [ -n "${SPARKLES_RELEASE_CACHE:-}" ]; then
     if [[ $kind != server ]]; then
       cache+=(-v "$SPARKLES_RELEASE_CACHE/target:/build/target")
     fi
+  elif [[ $kind == server && $target == aarch64-unknown-linux-musl ]]; then
+    # Keep the native ThinLTO memory budget. Only the object store and crate
+    # downloads survive the job, never the managed target or incremental state.
+    cache+=(-e MBX_CACHE_DIR=/cache/mbx -e MBX_CACHE_LINKS=0 -e MBX_GC_MAX_SIZE=2GiB)
   elif [ "$kind" != server ]; then
     cache+=(-e MBX_CACHE_DIR=/cache/mbx -e MBX_CACHE_LINKS=0)
   fi

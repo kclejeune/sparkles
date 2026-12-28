@@ -2025,8 +2025,11 @@ runs the same image checks. Its artifacts stay separate from the Docker
 archives used for publication.
 
 The candidate build runs Boxington in local mode. GitHub-hosted Linux builds
-cache only crate downloads. The [Namespace volume](#caches) also holds the
-compiler toolchain and Boxington store.
+cache crate downloads. The ARM musl builder also retains up to 2 GiB of
+Boxington objects under the cache key for its image and toolchain. The
+[Namespace volume](#caches) holds separate GNU and musl toolchains and
+Boxington stores. Windows jobs keep compilation outputs in the checkout
+and limit the temporary Boxington object cache to 512 MiB.
 
 The outer `server:artifact` task activates the same pinned wasm-bindgen CLI as
 `ui:wasm`, so the packer can record its version after the formatter task exits. A

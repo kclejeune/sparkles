@@ -22,6 +22,10 @@ runs:
         else
           image=$(scripts/ci-linux-artifact.sh "$KIND" "$ABI" --image)
         fi
+        # A new key lets main seed objects even with an existing downloads-only hit.
+        if [[ "$KIND-$ABI-$(uname -m)" == server-musl-aarch64 ]]; then
+          TOOLCHAIN=$TOOLCHAIN-objects
+        fi
         [[ "$image" =~ @sha256:([0-9a-f]{64})$ ]]
         echo "prefix=linux-release-$KIND-$(uname -m)-$ABI-${BASH_REMATCH[1]}-$TOOLCHAIN-" >> "$GITHUB_OUTPUT"
         echo "image=$image" >> "$GITHUB_OUTPUT"
