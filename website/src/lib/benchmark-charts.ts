@@ -1371,7 +1371,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "overview-lubm-q2",
             title: "LUBM(100) q2 · 24.3M closure",
-            subtitle: "Lower is better · log scale · paired mean",
+            subtitle: "Lower is better · log scale · mean HTTP time",
             direction: "lower",
             scale: "log",
             headline: fmtMs(spQ2),
@@ -2405,7 +2405,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "dbp-50m-births",
-            title: "births-by-decade warm latency (paired)",
+            title: "births-by-decade warm latency",
             subtitle: "Lower is better · log scale · inline decimal & date arithmetic",
             direction: "lower",
             scale: "log",
@@ -2560,8 +2560,8 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
         label: "Business Intelligence (8)",
         charts: [
           makeBsbm(bi, "bsbm-bi-q1", "q1", "BI q1 · top product types"),
-          makeBsbm(bi, "bsbm-bi-q2", "q2", "BI q2 · product similarity (paired)", true),
-          makeBsbm(bi, "bsbm-bi-q3", "q3", "BI q3 · review growth ratio (paired)", true),
+          makeBsbm(bi, "bsbm-bi-q2", "q2", "BI q2 · product similarity", true),
+          makeBsbm(bi, "bsbm-bi-q3", "q3", "BI q3 · review growth ratio", true),
           makeBsbm(bi, "bsbm-bi-q4", "q4", "BI q4 · feature price averages"),
           makeBsbm(bi, "bsbm-bi-q5", "q5", "BI q5 · review counts by country"),
           makeBsbm(bi, "bsbm-bi-q6", "q6", "BI q6 · reviewers above average"),
@@ -2576,9 +2576,9 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
           makeBsbm(explore, "bsbm-ex-q2", "q2", "Explore q2 · product details"),
           makeBsbm(explore, "bsbm-ex-q3", "q3", "Explore q3 · products with optional feature"),
           makeBsbm(explore, "bsbm-ex-q4", "q4", "Explore q4 · feature UNION search"),
-          makeBsbm(explore, "bsbm-ex-q5", "q5", "Explore q5 · similar products (paired)"),
-          makeBsbm(explore, "bsbm-ex-q7", "q7", "Explore q7 · product offers & reviews (paired)"),
-          makeBsbm(explore, "bsbm-ex-q8", "q8", "Explore q8 · recent product reviews (paired)", true),
+          makeBsbm(explore, "bsbm-ex-q5", "q5", "Explore q5 · similar products"),
+          makeBsbm(explore, "bsbm-ex-q7", "q7", "Explore q7 · product offers & reviews"),
+          makeBsbm(explore, "bsbm-ex-q8", "q8", "Explore q8 · recent product reviews", true),
           makeBsbm(explore, "bsbm-ex-q10", "q10", "Explore q10 · best offers"),
           makeBsbm(explore, "bsbm-ex-q11", "q11", "Explore q11 · offer details", true),
           makeBsbm(explore, "bsbm-ex-q12", "q12", "Explore q12 · CONSTRUCT offer export", true),
@@ -2954,7 +2954,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
       {
         label: "LUBM(100) Queries (14)",
         charts: [
-          makeLubmQ("reas-lubm-q2", "q2", "LUBM q2 · triangle join (paired)"),
+          makeLubmQ("reas-lubm-q2", "q2", "LUBM q2 · triangle join"),
           makeLubmQ("reas-lubm-q6", "q6", "LUBM q6 · all students"),
           makeLubmQ("reas-lubm-q9", "q9", "LUBM q9 · advisor-course triangle"),
           makeLubmQ("reas-lubm-q14", "q14", "LUBM q14 · undergraduate students"),
