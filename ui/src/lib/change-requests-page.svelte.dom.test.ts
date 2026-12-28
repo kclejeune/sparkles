@@ -53,6 +53,8 @@ const stamp = { by: 'user:x', at: AT };
 
 class RequestServer extends SimServer {
   writes: string[] = [];
+  /** The text of each review that arrived. */
+  reviews: (string | undefined)[] = [];
   log: string[] = [];
   /** The source commit of every request, which a push moves. */
   head = 4;
@@ -171,6 +173,7 @@ class RequestServer extends SimServer {
     const pressed = [by, ds, ...(id ? [id] : [])].join(' ');
     if (this.consent !== pressed) this.faults.push(`${line} for ${pressed}, not ${this.consent}`);
     const text = r.body as { body?: string; title?: string; verdict?: string; head?: number };
+    if (verb === 'reviews') this.reviews.push(text.body);
     const typed = text.body ?? text.title;
     if (typed && typed !== `text of ${pressed}`) this.faults.push(`${line} with the ${typed}`);
     if (text.verdict === 'approve' || verb === 'merge') {
@@ -583,5 +586,37 @@ test('a warning for one caller is not shown to the next on the same request', as
   await settle(server);
   expect(openId()).toBe('a-wiki');
   expect(detail()?.textContent).not.toContain('A branch moved.');
+  await page.end();
+});
+
+test('an approval submits the review as it was when Approve was pressed', async () => {
+  const page = await review();
+  server.holding = true;
+  press('Approve');
+  await settle(server);
+  expect(server.waiting.map((w) => w.path)).toEqual(['/wiki/diff']);
+  type(field('Review'), 'typed while the revisions are checked');
+  await settle(server);
+  server.releaseAll();
+  await settle(server);
+  expect(server.reviews).toEqual(['text of alice wiki a-wiki']);
+  expect(server.faults).toEqual([]);
+  // what was typed since then was not submitted
+  expect(field('Review')?.value).toBe('typed while the revisions are checked');
+  await page.end();
+});
+
+test.each([
+  ['Reject', 0, 'text of alice wiki a-wiki'],
+  ['Merge', 1, 'text of alice wiki b-wiki'],
+  ['Comment', 0, ''],
+  ['Approve', 0, ''],
+])('“%s” clears only a review that it submits', async (text, nth, left) => {
+  const page = await review(nth);
+  press(text);
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  expect(server.reviews).toHaveLength(left ? 0 : 1);
+  expect(field('Review')?.value).toBe(left);
   await page.end();
 });

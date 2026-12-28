@@ -74,9 +74,9 @@
   }
 
   // every caller confirmed after the first read reads them anew
-  let confirmed = auth.caller !== null;
+  let confirmed = auth.reader !== null;
   $effect(() => {
-    const now = auth.caller !== null;
+    const now = auth.reader !== null;
     if (now && !confirmed && request > 0) untrack(() => void loadRepositories());
     confirmed = now;
   });
@@ -109,7 +109,7 @@
 
   onMount(() => {
     void auth.ensure().then(() => {
-      confirmed = auth.caller !== null;
+      confirmed = auth.reader !== null;
       void loadRepositories();
     });
     api.cachedServerInfo().then(

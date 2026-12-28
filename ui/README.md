@@ -220,6 +220,10 @@ false. The leases that a component takes from `viewLeases()` also end when the c
 destroyed, and the component still passes the predicate for its dialog. `endWithCaller()`
 closes a dialog with the caller who opened it.
 
+A view that reads again for each confirmed caller follows `auth.reader`. A refused read has
+the caller read again, and when that keeps confirming the same caller, `auth.reader` stays
+null for longer after each refusal, so a view does not repeat a refused read without a pause.
+
 ```sh
 PBT_REPLAY=tpbt2_… pnpm vitest run --project dom -t '<test name>'   # replay one failure
 PBT_SEED=1 PBT_MAX_RUNS=1000 pnpm vitest run --project dom          # a longer search

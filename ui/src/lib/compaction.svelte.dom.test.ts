@@ -320,3 +320,42 @@ test('a compaction from the Server page is sent once, and not after the page clo
     await page.end();
   }
 });
+
+test('a compaction answered after its dataset was replaced is not followed', async () => {
+  const page = await open();
+  ask();
+  await settle(server);
+  server.holding = true;
+  submit();
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  replace();
+  await settle(server);
+  server.releaseAll();
+  await settle(server);
+  expect(server.polls).toBe(0);
+  expect(document.body.textContent).not.toContain('task alice-wiki');
+  expect(toasts.items.map((t) => t.text)).toEqual(['Compaction of wiki started']);
+  await page.end();
+});
+
+test.each([
+  ['its dataset is replaced', async () => replace()],
+  ['its caller loses every grant', () => takeOver('none', 'alice')],
+])('a compaction is no longer followed once %s', async (_, end) => {
+  const page = await open();
+  ask();
+  await settle(server);
+  submit();
+  await settle(server);
+  expect(document.body.textContent).toContain('task alice-wiki');
+  const { polls } = server;
+  expect(polls).toBe(1);
+  await end();
+  await settle(server);
+  vi.advanceTimersByTime(5000);
+  await settle(server);
+  expect(server.polls).toBe(polls);
+  expect(document.body.textContent).not.toContain('task alice-wiki');
+  await page.end();
+});

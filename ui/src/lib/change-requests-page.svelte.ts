@@ -45,6 +45,9 @@ const sameDraft = (draft: Draft, sent: Draft) =>
   draft.description === sent.description &&
   draft.review === sent.review;
 
+/** The review as it was typed when a decision was pressed. */
+export type TypedReview = { text: string; head: number | undefined; gen: number };
+
 export type ChangeRequestsDeps = {
   listVocabularies: typeof listVocabularies;
   listRequests: typeof listRequests;
@@ -255,17 +258,27 @@ export class ChangeRequestsPageState {
     this.#reviewGen++;
   }
 
-  /** Run `f` on the open request, then show it and the list as they are now. */
+  /** What a decision pressed now sends, whatever is typed before it goes out. */
+  typedReview(): TypedReview {
+    return {
+      text: this.reviewBody,
+      head: this.open?.sourceHead ?? undefined,
+      gen: this.#reviewGen,
+    };
+  }
+
+  /**
+   * Run `f` on the open request, then show it and the list as they are now. `sent` is the
+   * review that `f` submits, if it does.
+   */
   async act(
     f: (ds: string, r: ChangeRequest, beforeSend: () => void) => Promise<unknown>,
     done: string,
-    onMoved?: () => void,
+    { onMoved, sent }: { onMoved?: () => void; sent?: TypedReview } = {},
   ): Promise<void> {
     if (!this.ds || !this.open || this.busy) return;
     const currentDs = this.ds;
     const target = this.open;
-    const { reviewBody } = this;
-    const reviewGen = this.#reviewGen;
     const viewAtStart = this.#viewGen;
     const lease = this.#deps.lease(currentDs, () => this.#viewGen === viewAtStart);
     if (!lease) return;
@@ -275,8 +288,9 @@ export class ChangeRequestsPageState {
     try {
       await f(currentDs, target, lease.beforeSend);
       if (lease.mine()) this.#deps.toastSuccess(done);
-      // the sent review is done with, and one typed since then is not
-      if (this.#reviewGen === reviewGen && this.reviewBody === reviewBody) this.#clearReview();
+      // the sent review is done with, and one typed since then or never sent is not
+      if (sent && this.#reviewGen === sent.gen && this.reviewBody === sent.text)
+        this.#clearReview();
       if (!lease.stands()) return;
       if (this.open?.id === target.id) await this.#reload(target.id);
       if (lease.stands()) await this.refresh(false);
@@ -296,7 +310,7 @@ export class ChangeRequestsPageState {
     }
   }
 
-  review(verdict: Verdict): Promise<void> {
+  review(verdict: Verdict, sent = this.typedReview()): Promise<void> {
     return this.act(
       (d, r, beforeSend) =>
         this.#deps.reviewRequest(
@@ -304,12 +318,13 @@ export class ChangeRequestsPageState {
           r.id,
           {
             verdict,
-            body: this.reviewBody.trim() || undefined,
-            head: verdict === 'approve' ? (r.sourceHead ?? undefined) : undefined,
+            body: sent.text.trim() || undefined,
+            head: verdict === 'approve' ? sent.head : undefined,
           },
           beforeSend,
         ),
       verdict === 'approve' ? 'Approved' : verdict === 'changes' ? 'Changes asked' : 'Commented',
+      { sent },
     );
   }
 
@@ -324,7 +339,7 @@ export class ChangeRequestsPageState {
     return this.act(
       (d, r, beforeSend) => this.#deps.mergeRequest(d, r.id, { expect: { target } }, beforeSend),
       'Merged',
-      onMoved,
+      { onMoved },
     );
   }
 

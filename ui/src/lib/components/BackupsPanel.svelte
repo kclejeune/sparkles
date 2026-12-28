@@ -69,7 +69,7 @@
   }
 
   /** The confirmed caller, whose list this is. */
-  const reader = $derived(auth.holder(name, 'read'));
+  const reader = $derived(auth.readerOf(name, 'read'));
   $effect(() => {
     void name;
     void branch;

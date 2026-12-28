@@ -2,6 +2,7 @@
   // One source task: its step, the bytes that arrived, the offset a transfer resumed from and
   // its outcome. The announcement for a screen reader changes with the step and not with
   // every byte count.
+  import { onDestroy } from 'svelte';
   import { auth } from '$lib/auth.svelte';
   import { fmtRelative } from '$lib/format';
   import { routes } from '$lib/routes';
@@ -40,6 +41,17 @@
   const resumed = $derived(resumedText(task));
   const outcome = $derived(taskOutcome(task));
 
+  let destroyed = false;
+  onDestroy(() => (destroyed = true));
+  function cancel() {
+    const { id } = task;
+    const { tenure } = auth;
+    return cancelTask(id, () => {
+      if (tenure.aborted || destroyed || task.id !== id || !cancellable)
+        throw new Error('The view or the account changed, so nothing was sent.');
+    });
+  }
+
   async function act(run: () => Promise<unknown>) {
     busy = true;
     error = null;
@@ -77,9 +89,7 @@
     <span class="spacer"></span>
     <span class="faint small">{fmtRelative(task.startedAt)}</span>
     {#if cancellable && active}
-      <button class="btn sm" disabled={busy} onclick={() => act(() => cancelTask(task.id))}
-        >Cancel</button
-      >
+      <button class="btn sm" disabled={busy} onclick={() => act(cancel)}>Cancel</button>
     {:else if retry && !active}
       <button class="btn sm" disabled={busy || auth.rechecking} onclick={() => act(retry)}
         >Retry</button

@@ -273,6 +273,19 @@
   let toTop = $state(false);
   let keepParents = $state(false);
 
+  /** The forms as they open, with nothing of what an earlier caller chose or typed. */
+  function resetForm() {
+    mode = 'replace';
+    find = replace = propText = langTag = valueText = valueType = '';
+    regex = caseSensitive = valueIri = toTop = keepParents = false;
+    propKind = 'labels';
+    langKind = removeKind = 'any';
+    scope = 'graph';
+    property = 'rdfs:comment';
+    valueLang = 'en';
+    setMode = 'add';
+  }
+
   const propertyOptions = $derived(
     [...new Set([...COMMON_ANNOTATION_PROPERTIES, ...annotationProperties])].map(
       (iri) => shorten(iri, prefixes) ?? iri,
@@ -326,7 +339,7 @@
     paste = '';
     listError = null;
     picked = subtreeOf = parent = null;
-    find = replace = propText = langTag = valueText = '';
+    resetForm();
   });
   // a new commit, graph or branch makes the plan and every read in flight stale, and so does
   // a new read of the caller

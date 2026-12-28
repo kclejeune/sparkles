@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
-  import { principalKey } from '$lib/auth';
   import { cancelTask, followTask, isActive } from '$lib/backups';
   import { fmtRemaining } from '$lib/format';
+  import { taskAudience } from '$lib/tasks.svelte';
 
   let {
     task,
@@ -20,7 +20,7 @@
   let current = $state<api.Task | null>(null);
   let error = $state<string | null>(null);
   let cancelling = $state(false);
-  const t = $derived(current ?? task);
+  const t = $derived(current?.id === task.id ? current : task);
   const pct = $derived(t.progress != null ? Math.round(t.progress * 100) : null);
   /** `42% · ~14s remaining` */
   const timing = $derived(
@@ -38,15 +38,21 @@
     untrack(() => onfinish?.(task));
   }
 
-  // Only the caller who was shown the task sees it, and nobody follows it while the caller is
-  // read again.
-  const shownTo = untrack(() => principalKey(auth.who));
-  const follows = $derived(auth.caller === shownTo);
+  // Only the caller who was shown the task sees it, while they may, and nobody follows it while
+  // the caller is read again.
+  const taskId = $derived(task.id);
+  const audience = $derived.by(() => {
+    void taskId;
+    return untrack(() => taskAudience(task));
+  });
+  const visible = $derived(audience());
+  const follows = $derived(visible && auth.caller !== null);
+  const polls = $derived(visible && auth.reader !== null);
   let retry = $state(0);
   $effect(() => {
     void retry;
     if (!isActive(task)) return finish(task);
-    if (!follows) return;
+    if (!polls) return;
     error = null;
     const ctl = new AbortController();
     const update = (x: api.Task) => {
@@ -64,21 +70,33 @@
     return () => ctl.abort();
   });
 
+  /** The task on the screen, which the view can replace a moment before it shows. */
+  let shownId = untrack(() => taskId);
+  $effect(() => {
+    shownId = taskId;
+  });
+  let destroyed = false;
+  onDestroy(() => (destroyed = true));
+
   async function cancel() {
-    if (!follows) return;
-    const { tenure } = auth;
+    const { id } = t;
+    if (!follows || cancelling || id !== shownId) return;
+    const { tenure, caller } = auth;
     cancelling = true;
     try {
-      await cancelTask(t.id, () => tenure.throwIfAborted());
+      await cancelTask(id, () => {
+        if (tenure.aborted || destroyed || !follows || t.id !== id)
+          throw new Error('The view or the account changed, so nothing was sent.');
+      });
     } catch (e) {
-      if (follows) toasts.error('Could not cancel the task', e);
+      if (auth.caller === caller) toasts.error('Could not cancel the task', e);
     } finally {
       cancelling = false;
     }
   }
 </script>
 
-{#if principalKey(auth.who) === shownTo}
+{#if visible}
   <div class="task {t.state}" aria-live="polite">
     <div class="row">
       <span class="state">

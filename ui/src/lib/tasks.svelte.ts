@@ -26,6 +26,24 @@ export const taskScope = () =>
 /** The scope a list can be read for, or null while the caller is read again. */
 const readableScope = () => (auth.rechecking || auth.error !== null ? null : taskScope());
 
+/**
+ * Who may go on seeing `task`, which the present caller was just shown: the same caller, while
+ * they can read its dataset. The server also shows some tasks for other grants, such as those
+ * on a branch, and they stay only while no grant changes.
+ */
+export function taskAudience(task: api.Task): () => boolean {
+  const sees = () => {
+    if (!task.dataset) return auth.hasServer('server-admin');
+    // whoever reads the dataset that a clone or a restore makes follows the task from there
+    const makes = task.kind === 'clone' || task.kind === 'backup-restore';
+    return auth.can(task.dataset, 'read') || (makes && auth.can(task.target, 'read'));
+  };
+  return untrack(() => {
+    const [by, scope, seen] = [principalKey(auth.who), taskScope(), sees()];
+    return () => principalKey(auth.who) === by && (seen ? sees() : taskScope() === scope);
+  });
+}
+
 type Read = { by: string; tasks: api.Task[]; error: string | null; loaded: boolean };
 
 class TaskFeed {
@@ -63,18 +81,22 @@ class TaskFeed {
       interval: BUSY_MS,
       idle: IDLE_MS,
       maxIdle: MAX_IDLE_MS,
+      when: () => readableScope() !== null,
     });
   }
 
-  /** Reads the list anew for each caller confirmed after this one. */
+  /**
+   * Reads the list at once for another caller, or for other grants. The same caller confirmed
+   * again leaves the schedule alone, since a list that is refused has the caller read again.
+   */
   #watch() {
     let known = untrack(readableScope);
     return $effect.root(() => {
       $effect(() => {
         const now = readableScope();
-        if (now === known) return;
+        if (now === null || now === known) return;
         known = now;
-        if (now !== null) untrack(() => this.#start());
+        untrack(() => this.#start());
       });
     });
   }
@@ -135,8 +157,10 @@ class TaskFeed {
     const owns = () => request === this.#request && by === taskScope();
     try {
       const list = await api.listTasks(retry);
-      // a list that arrives after a new read of the caller may be another caller's
-      if (!owns() || tenure.aborted) return false;
+      if (!owns()) return false;
+      // a list that arrives after a new read of the caller may be another caller's, and the
+      // next one is due soon
+      if (tenure.aborted) return true;
       list.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
       this.#read = { by, tasks: list, loaded: true, error: null };
     } catch (e) {

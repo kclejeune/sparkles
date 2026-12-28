@@ -32,6 +32,10 @@ type CallerLoad = PromiseWithResolvers<Whoami | null> & {
 /** The failure of an action whose lease ended before its request went out. */
 const NOT_SENT = 'The view closed or changed, or the signed-in account did, so nothing was sent.';
 
+/** How long views wait to read again after a second refusal in a row, doubling up to the cap. */
+const REST_MS = 1000;
+const MAX_REST_MS = 60_000;
+
 export type Lease = {
   /** Whether the access still holds, so that the action may go on. */
   stands: () => boolean;
@@ -101,6 +105,40 @@ class AuthStore {
   holder(ds: string | null, need: Level): string | null {
     const allowed = ds === null ? this.hasServer('server-admin') : this.can(ds, need);
     return allowed ? this.caller : null;
+  }
+
+  #refusals = 0;
+  #refusedAt = 0;
+  #resting = $state(false);
+  #rest: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * The confirmed caller for whom views read. A view that reads anew for each confirmed caller
+   * follows this and not `caller`: a read that is refused has the caller read again, and when
+   * that confirms the same one every time, the views wait longer after each refusal.
+   */
+  get reader(): string | null {
+    return this.#resting ? null : this.caller;
+  }
+
+  /** `reader`, if they have `need` on `ds`. */
+  readerOf(ds: string, need: Level): string | null {
+    return this.holder(ds, need) === null ? null : this.reader;
+  }
+
+  /** The caller was read. `again` says that a refusal asked for it and it is the same one. */
+  #pace(again: boolean) {
+    clearTimeout(this.#rest);
+    this.#resting = false;
+    const now = Date.now();
+    if (!again || now - this.#refusedAt > 2 * MAX_REST_MS) this.#refusals = 0;
+    if (!again) return;
+    this.#refusedAt = now;
+    // one refusal is an ordinary change of the grants
+    if (this.#refusals++ === 0) return;
+    this.#resting = true;
+    const wait = Math.min(REST_MS * 2 ** (this.#refusals - 2), MAX_REST_MS);
+    this.#rest = setTimeout(() => (this.#resting = false), wait);
   }
 
   /**
@@ -212,7 +250,9 @@ class AuthStore {
         return;
       }
       this.config = result.config;
+      const before = principalKey(this.who);
       this.who = result.who;
+      this.#pace(load.refused && before !== null && before === principalKey(this.who));
       this.error = null;
       load.resolve(this.who);
       // Publish the refreshed caller first, so login cannot redirect an expired

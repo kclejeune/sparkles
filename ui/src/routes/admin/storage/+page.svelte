@@ -149,6 +149,8 @@
   let starting = $state(false);
   let startError = $state<string | null>(null);
   let task = $state.raw<api.Task | null>(null);
+  /** The id of the dataset that `task` compacts. */
+  let taskOf = $state.raw<string | undefined>();
   const canCompact = $derived(auth.serverAdmin && !readOnly);
 
   /** Another dataset can take the name while the confirmation is open or on its way. */
@@ -173,24 +175,26 @@
     if (!name || starting || !canCompact) return;
     const shown = view.current;
     const current = () => view.isCurrent(shown) && name === ds;
-    const lease = auth.lease(null, 'admin', () => {
-      return current() && asking && !readOnly && datasetId() === askedId;
-    });
+    const id = askedId;
+    // the dataset can be replaced under its name before the answer as well
+    const same = () => current() && datasetId() === id;
+    const lease = auth.lease(null, 'admin', () => same() && asking && !readOnly);
     if (!lease?.stands()) return;
     starting = true;
     startError = null;
     try {
       const started = await api.compact(name, lease.beforeSend);
       if (!lease.mine()) return;
-      if (!current()) {
+      if (!same()) {
         toasts.push('info', `Compaction of ${name} started`, `Task ${started.id}`);
         return;
       }
       task = started;
+      taskOf = id;
       asking = false;
       void compaction.load(name);
     } catch (e) {
-      if (current() && asking && canCompact) startError = api.errorMessage(e);
+      if (same() && asking && canCompact) startError = api.errorMessage(e);
       else if (lease.mine()) toasts.error(`Could not compact ${name}`, e);
     } finally {
       if (current()) starting = false;
@@ -257,7 +261,7 @@
     {/if}
   {:else}
     {#if !readOnly}<ServerAdminNotice action="Compacting" />{/if}
-    {#if task}
+    {#if task && taskOf === datasetId()}
       {#key task.id}<TaskProgress {task} onfinish={refresh} />{/key}
     {/if}
 

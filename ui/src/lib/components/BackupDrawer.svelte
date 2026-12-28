@@ -44,7 +44,7 @@
     error = null;
     filesShown = 12;
     // not while the caller is read again, whose answer decides who reads it next
-    if (!cur || auth.holder(cur.dataset.name, 'read') === null) return;
+    if (!cur || auth.readerOf(cur.dataset.name, 'read') === null) return;
     const ctl = new AbortController();
     const { signal } = ctl;
     b.getBackup(...b.pathOf(cur), signal).then(

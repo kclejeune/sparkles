@@ -68,7 +68,7 @@
 
   $effect(() => {
     void refreshKey;
-    void auth.caller;
+    if (auth.reader === null) return;
     untrack(() => void load());
   });
 

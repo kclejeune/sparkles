@@ -54,13 +54,14 @@
     const current = listed;
     void refreshKey;
     const by = taskScope();
-    const reading = auth.who !== null && auth.caller === null;
+    // nobody is confirmed before the first answer, during a new read and after signing out
+    const reads = auth.reader !== null;
     // the same caller keeps the task on the screen while it is read again
     const kept = untrack(() => (detail?.id === id && detail && matches(detail) ? detail : null));
     const task = current ?? kept;
     selected = task && { by, task };
     detailError = '';
-    if (!id || current || reading) return;
+    if (!id || current || !reads) return;
     let retired = false;
     const { tenure } = auth;
     const owns = () =>
@@ -100,12 +101,16 @@
   onDestroy(() => (destroyed = true));
   async function cancel(t: api.Task) {
     const { tenure, caller } = auth;
-    if (caller === null || cancelling[t.id] || !mayCancel(t)) return;
+    // the row was drawn for this list, which the page can replace before or after the press
+    const scope = dataset;
+    const listed = () =>
+      dataset === scope && shown.some((x) => x.id === t.id && x.startedAt === t.startedAt);
+    if (caller === null || cancelling[t.id] || !listed() || !mayCancel(t)) return;
     cancelling[t.id] = true;
     try {
       await cancelTask(t.id, () => {
-        tenure.throwIfAborted();
-        if (destroyed) throw new Error('The list closed, so nothing was sent.');
+        if (tenure.aborted || destroyed || !listed())
+          throw new Error('The list or the account changed, so nothing was sent.');
       });
       if (auth.caller === caller) toasts.push('info', `Cancelling ${t.kind}`, `Task ${t.id}`);
       if (!destroyed) await taskFeed.refresh();

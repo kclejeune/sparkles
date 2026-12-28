@@ -9,7 +9,7 @@ import { gen, property } from '@anomaly/tear/pbt';
 import { propTest } from '@anomaly/tear/pbt/vitest';
 import { mount, unmount } from 'svelte';
 import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
-import { setAuthHooks } from './api';
+import { setAuthHooks, type Task } from './api';
 import { app, toasts } from './app.svelte';
 import { auth } from './auth.svelte';
 import {
@@ -34,6 +34,9 @@ import {
   type Repository,
 } from './backups';
 import BackupsPanel from './components/BackupsPanel.svelte';
+import TaskList from './components/TaskList.svelte';
+import TaskProgress from './components/TaskProgress.svelte';
+import { taskFeed } from './tasks.svelte';
 import BackupsPage from '../routes/admin/backups/+page.svelte';
 
 const location = $state({ url: new URL('http://localhost/ui/admin/backups') });
@@ -108,6 +111,10 @@ class BackupServer extends SimServer {
   task = 0;
   /** What a poll of a task answers. */
   taskState = 'done';
+  /** What the task list says of its one task. */
+  listState = 'done';
+  /** The path that answers 401, although the caller stays signed in. */
+  refuses: string | null = null;
   log: string[] = [];
 
   constructor() {
@@ -130,6 +137,7 @@ class BackupServer extends SimServer {
     const line = `${method} ${path}`;
     const by = confirmed?.name ?? 'nobody';
     this.log.push(line);
+    if (path === this.refuses) return reply({ error: 'sign in' }, 401);
     if (need && !may(confirmed, need)) this.faults.push(`${line} for ${by}`);
     const other = path.match(/-(alice|bob)\b/)?.[1];
     if (other && other !== by) this.faults.push(`${line} of ${other} for ${by}`);
@@ -143,7 +151,9 @@ class BackupServer extends SimServer {
     const repo = `vault-${by}`;
     if (path === '/$/server') return reply({ readOnly: false });
     if (path === '/$/tasks')
-      return reply({ tasks: may(confirmed, 'read') ? [this.#task(`listed-${by}`, 'done')] : [] });
+      return reply({
+        tasks: may(confirmed, 'read') ? [this.#task(`listed-${by}`, this.listState)] : [],
+      });
     if (path === '/$/datasets') return reply({ datasets: app.datasets });
     if (path.startsWith('/$/prefixes/')) return reply({ prefixes: {} });
     if (path === '/$/repositories') {
@@ -215,6 +225,7 @@ class BackupServer extends SimServer {
       startedAt: AT,
       target: DS,
       message: id,
+      cancellable: true,
     };
   }
 }
@@ -764,5 +775,195 @@ test('following a task leaves no listener on its signal after each wait', async 
   expect(waits).toHaveLength(3);
   for (const [, listener] of waits)
     expect(removed.mock.calls.some(([, l]) => l === listener)).toBe(true);
+  await view.end();
+});
+
+test.each([
+  ['the task list', 'activity', '/$/tasks', ''],
+  ['a linked task', 'activity', '/$/tasks/linked-alice', '&task=linked-alice'],
+  ['the backups', 'backups', '/$/repositories/vault-alice/backups', ''],
+  ['the policies', 'policies', '/$/backup-policies', ''],
+])('%s that stays refused is not read again at once', async (_, from, path, link) => {
+  const view = await open('page', from);
+  const reads = () => server.log.filter((l) => l === `GET ${path}`).length;
+  server.refuses = path;
+  location.url = new URL(`http://localhost/ui/admin/backups?tab=${from}${link}`);
+  await takeOver('server-admin', 'alice');
+  await settle(server);
+  vi.advanceTimersByTime(20_000);
+  const before = reads();
+  // each refusal has the caller read, and the answer is Alice every time
+  for (let i = 0; i < 8; i++) {
+    await settle(server);
+    server.answerRead();
+  }
+  await settle(server);
+  expect(reads() - before, 'reads while the clock stands still').toBeLessThanOrEqual(2);
+  // the wait grows, and it ends once the server answers again
+  for (let i = 0; i < 60; i++) {
+    vi.advanceTimersByTime(1000);
+    await settle(server);
+    server.answerRead();
+    await settle(server);
+  }
+  expect(reads() - before, 'reads in a minute').toBeLessThanOrEqual(12);
+  server.refuses = null;
+  const refused = reads();
+  for (let i = 0; i < 70; i++) {
+    vi.advanceTimersByTime(1000);
+    await settle(server);
+    server.answerRead();
+  }
+  expect(reads()).toBeGreaterThan(refused);
+  await view.end();
+});
+
+test('a linked task is read for a confirmed caller only', async () => {
+  const view = await open('page', 'activity');
+  const reads = () => server.log.filter((l) => l === 'GET /$/tasks/linked').length;
+  await view.close();
+  const { who } = auth;
+  location.url = new URL('http://localhost/ui/admin/backups?tab=activity&task=linked');
+  // the first lookup of a page load
+  auth.who = null;
+  void auth.load();
+  const list = mount(TaskList, { target: document.body });
+  try {
+    await settle(server);
+    expect(auth.who).toBeNull();
+    expect(reads(), 'reads before the first answer').toBe(0);
+    server.answerRead();
+    await settle(server);
+    expect(reads()).toBe(1);
+    // signing out drops the caller, and the next one is not known yet
+    void auth.logout();
+    await settle(server);
+    expect(auth.caller).toBeNull();
+    expect(reads(), 'reads while signing out').toBe(1);
+  } finally {
+    await unmount(list);
+    auth.who = who;
+    await view.end();
+  }
+});
+
+test.each(['closing', 'another dataset', 'another filter', 'the task leaving'])(
+  'a cancel in the task list is not sent after %s',
+  async (change) => {
+    const view = await open('page');
+    await view.close();
+    server.listState = 'running';
+    const props: { dataset: string; filter?: () => boolean } = $state({ dataset: DS });
+    const list = mount(TaskList, { target: document.body, props });
+    let mounted = true;
+    try {
+      await settle(server);
+      const cancel = named('Cancel task');
+      expect(cancel).toBeDefined();
+      await whileWaiting(
+        () => cancel?.click(),
+        async () => {
+          if (change === 'another dataset') props.dataset = 'notes';
+          else if (change === 'another filter') props.filter = () => false;
+          else if (change === 'the task leaving') {
+            server.listState = 'done';
+            taskFeed.tasks = [];
+          } else {
+            mounted = false;
+            await unmount(list);
+          }
+          await settle(server);
+        },
+      );
+      expect(server.writes).toEqual([]);
+    } finally {
+      if (mounted) await unmount(list);
+      await view.end();
+    }
+  },
+);
+
+test('a cancel in the task list is sent while its task stays listed', async () => {
+  const view = await open('page');
+  await view.close();
+  server.listState = 'running';
+  const list = mount(TaskList, { target: document.body, props: { dataset: DS } });
+  await settle(server);
+  await whileWaiting(
+    () => named('Cancel task')?.click(),
+    () => taskFeed.refresh(),
+  );
+  expect(server.writes).toEqual(['DELETE /$/tasks/listed-alice']);
+  await unmount(list);
+  await view.end();
+});
+
+const running = (id: string, dataset = DS) =>
+  ({
+    id,
+    kind: 'backup',
+    dataset,
+    state: 'running',
+    startedAt: AT,
+    target: dataset,
+    cancellable: true,
+  }) as Task;
+async function follow(task: Task) {
+  const view = await open('page');
+  await view.close();
+  server.taskState = 'running';
+  const props = $state({ task });
+  const progress = mount(TaskProgress, { target: document.body, props });
+  await settle(server);
+  let mounted = true;
+  const close = async () => {
+    if (mounted) await unmount(progress);
+    mounted = false;
+  };
+  return {
+    props,
+    close,
+    async end() {
+      await close();
+      await view.end();
+    },
+  };
+}
+
+test.each(['closing', 'another task', 'a lost grant'])(
+  'a cancel of the task that is followed is not sent after %s',
+  async (change) => {
+    const view = await follow(running('1-alice'));
+    await whileWaiting(
+      () => named('Cancel')?.click(),
+      async () => {
+        if (change === 'another task') view.props.task = running('2-alice');
+        else if (change === 'closing') await view.close();
+        else await takeOver('none', 'alice');
+        await settle(server);
+      },
+    );
+    expect(server.writes).toEqual([]);
+    await view.end();
+  },
+);
+
+test('a task is followed by the same caller only while they may read its dataset', async () => {
+  const view = await follow(running('1-alice'));
+  const polls = () => server.log.filter((l) => l === 'GET /$/tasks/1-alice').length;
+  await takeOver('read', 'alice');
+  await settle(server);
+  expect(document.body.textContent).toContain('1-alice');
+  const before = polls();
+  await takeOver('none', 'alice');
+  await settle(server);
+  vi.advanceTimersByTime(5000);
+  await settle(server);
+  expect(polls()).toBe(before);
+  expect(document.body.textContent).not.toContain('1-alice');
+  expect(server.faults).toEqual([]);
+  await takeOver('read', 'alice');
+  await settle(server);
+  expect(polls()).toBeGreaterThan(before);
   await view.end();
 });

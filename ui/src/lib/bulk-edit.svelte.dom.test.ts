@@ -11,6 +11,7 @@ import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import { auth } from './auth.svelte';
 import {
   buttons,
+  choose,
   reply,
   settle,
   signIn,
@@ -287,5 +288,60 @@ test('the entity pickers start over with another caller', async () => {
   await settle(server);
   expect(document.body.textContent).not.toContain('hit-alice');
   expect(server.searches).toHaveLength(2);
+  await tab.end();
+});
+
+test('another caller finds every form as it opens', async () => {
+  const MODES = ['Find and replace', 'Set annotation', 'Remove annotation', 'Move classes'];
+  const fields = () =>
+    [...document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('form input, form select')]
+      // the parent picker is not part of the form's own state
+      .filter((f) => f.id !== 'bulk-parent');
+  const pressed = () => document.querySelector('[aria-pressed=true]')?.textContent?.trim();
+  const go = async (mode: string) => {
+    [...document.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')]
+      .find((b) => b.textContent?.trim() === mode)
+      ?.click();
+    await settle(server);
+  };
+  /** The state of every field of every form. */
+  const forms = async () => {
+    const all: Record<string, unknown[]> = {};
+    for (const mode of MODES) {
+      await go(mode);
+      all[mode] = fields().map((f) =>
+        f instanceof HTMLSelectElement
+          ? f.selectedIndex
+          : f.type === 'checkbox'
+            ? f.checked
+            : f.value,
+      );
+    }
+    return all;
+  };
+  const tab = await open();
+  type(document.querySelector<HTMLInputElement>('input[required]'), '');
+  const fresh = await forms();
+  expect(Object.values(fresh).every((f) => f.length > 0)).toBe(true);
+  // a choice can show more fields, so the last pass fills those in as well
+  for (const mode of [...MODES, ...MODES]) {
+    await go(mode);
+    for (const f of fields()) {
+      if (f instanceof HTMLSelectElement) choose(f, f.options.length - 1);
+      else if (f.type !== 'checkbox') type(f, 'urn:alice:property');
+      else if (!f.checked && !f.disabled) f.click();
+      await settle(server);
+    }
+  }
+  const filled = await forms();
+  for (const mode of MODES) expect(filled[mode]).not.toEqual(fresh[mode]);
+  await go('Set annotation');
+  server.caller = { name: 'bob', grant: 'write' };
+  void auth.recheck();
+  await settle(server);
+  server.answerRead();
+  await settle(server);
+  expect(pressed()).toBe('Find and replace');
+  expect(await forms()).toEqual(fresh);
   await tab.end();
 });

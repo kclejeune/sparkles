@@ -54,6 +54,7 @@
     const r = ctrl.open;
     const on = ctrl.ds;
     const pinned = reviewed;
+    const typed = ctrl.typedReview();
     if (!on || !r?.target || !pinned) return;
     const lease = auth.lease(on, 'read', () => ctrl.open === r && ctrl.ds === on && ds === on);
     if (!lease?.stands()) return;
@@ -78,7 +79,7 @@
         return;
       }
       await (action === 'approve'
-        ? ctrl.review('approve')
+        ? ctrl.review('approve', typed)
         : ctrl.merge(pinned.from.commit.seq, invalidateReview));
     } catch (e) {
       if (lease.stands()) {
@@ -100,12 +101,12 @@
 
   $effect(() => {
     // without read access the caller keeps nothing, and the server says what is refused
-    const reader = auth.caller !== null && ds && !auth.can(ds, 'read') ? '' : auth.caller;
+    const reader = auth.reader !== null && ds && !auth.can(ds, 'read') ? '' : auth.reader;
     const context = [ds, filter, reader] as const;
     untrack(() => void ctrl.setContext(...context));
   });
   $effect(() => {
-    if (ds && auth.caller !== null) void app.loadPrefixes(ds);
+    if (ds && auth.reader !== null) void app.loadPrefixes(ds);
   });
   const idle = $derived(!ctrl.busy && !verifying && auth.caller !== null);
 

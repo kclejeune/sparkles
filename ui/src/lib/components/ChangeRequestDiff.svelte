@@ -85,7 +85,7 @@
     query = '';
     graphFilter = 'all';
     // each confirmed caller reads the diff, and what one read is not the next one's
-    if (!currentDs || !currentSpec || auth.caller === null) return;
+    if (!currentDs || !currentSpec || auth.reader === null) return;
     const ctl = new AbortController();
     loading = true;
     untrack(() => {

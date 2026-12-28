@@ -116,7 +116,9 @@
   let includeReasoning = $state(false);
   let analysisProfile = $state('');
   let comparisonKey = '';
-  const comparing = () => `${name}\0${source}\0${target}\0${principalKey(auth.who)}`;
+  // the same caller read again compares nothing anew
+  const comparer = $derived(principalKey(auth.who));
+  const comparing = () => `${name}\0${source}\0${target}\0${comparer}`;
   /** Why the page read the branches again. */
   let note = $state<string | null>(null);
   let choices = $state<Choices>(noChoices());

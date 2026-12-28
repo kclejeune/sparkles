@@ -100,7 +100,7 @@
   }
 
   $effect(() => {
-    if (!open || !source || !target || !holds) return;
+    if (!open || !source || !target || auth.readerOf(name, 'write') === null) return;
     void load();
     return () => void runs.claim('preview');
   });

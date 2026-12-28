@@ -52,7 +52,7 @@
     if (destroyed) return;
     const latest = runs.claim('backups');
     // the rows go with the caller who read them, and nobody reads them for the next one yet
-    if (auth.caller === null) {
+    if (auth.reader === null) {
       backups = [];
       problems = [];
       loading = loaded = false;
@@ -107,7 +107,7 @@
   );
   const inventory = $derived(
     JSON.stringify([
-      auth.caller,
+      auth.reader,
       admin && !fallback ? repositories.map((r) => [r.name, b.reachable(r)]) : mine,
     ]),
   );
