@@ -18,6 +18,20 @@ Each layer of the stack addresses one of those problems:
 - **Machine-readable meaning and inference with RDFS and OWL 2:** class hierarchies, transitive properties, aliases, and logical restrictions live as triples beside the data, letting a deterministic reasoner compute entailed facts and checkable proofs instead of duplicating policy logic across services.
 - **Data contracts and validation with SHACL and ShEx:** closed-world shape languages (W3C SHACL and the W3C ShEx Community Group specification) validate required fields, datatypes, and cardinalities; paired with write-time guards, they reject invalid commits.
 
+## Engineering analogies
+
+Each Semantic Web layer maps to a familiar database, type-system, or build construct, with clear boundaries where graph and logic semantics diverge.
+
+| Concept | Closest analogy | Where it holds | Where it breaks |
+|---|---|---|---|
+| RDF triples and IRIs | Normalized rows with globally unique keys | Independent datasets merge without a central key registry. | Entities have no fixed columns, anonymous blank nodes exist, and schemas live as triples too. |
+| Named graphs and RDF 1.2 | Per-source partitions and row-level provenance tags | Isolates ingestion feeds and attaches source, confidence, and valid time to claims. | Provenance is queryable graph data instead of a sidecar audit table. |
+| SPARQL | SQL plus recursive CTEs | Joins, aggregates, filters, subqueries, and ACID updates behave like SQL. | Supports variable predicates, native property paths, and incomplete records without `NULL`-padded tables. |
+| RDFS and OWL 2 | Type system plus Datalog rules, not SQL DDL | Derives new classifications and catches logical contradictions across modules. | Uses the Open-World Assumption and No Unique-Name Assumption instead of closed record validation. |
+| SHACL and ShEx | JSON Schema, Protobuf, or SQL `CHECK` constraints | Enforces closed-world validation of required properties, datatypes, cardinalities, and patterns. | Validates arbitrary graph neighborhoods, paths, and inferred triples instead of single JSON trees. |
+| BFO and upper ontologies | Standard-library base interfaces | Independent domain models compose cleanly around shared foundational categories. | Enforces formal ontological disjointness instead of method signatures. |
+| SSSOM and SLME | Crosswalk mapping tables and tree-shaking | SSSOM maps terms without tight coupling. SLME slices a compact module for a seed signature. | SLME preserves logical entailments over the seed signature beyond syntactic symbol references. |
+
 ## Scope and running example
 
 The seven chapters below form a vendor-neutral, first-principles guide to these specifications, from triples through OWL 2 profiles, SHACL or ShEx validation, and ontology alignment. Each closes with an **In Sparkles** section linking to its feature guide.

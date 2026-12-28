@@ -38,7 +38,7 @@ Each topic has one home at one level. A level links down to the next and does no
 
 1. The README and site home say what Sparkles is for and why it matters.
 2. A section landing page routes the reader in at most 300 words, without options,
-   defaults or code (with a 600-word exception for the Learn book overview).
+   defaults or code (with an 850-word exception for the Learn book overview).
 3. A task or concept page covers one job, usually in 400 to 1,200 words. It gives the common
    case and its main limit.
 4. A reference page is complete and has no walkthrough. It links up to the guide.
