@@ -247,7 +247,10 @@ fn numeric_language_error_and_unbound_domains_keep_value_equality() {
         ("\"same\"@en", "\"same\"@EN", 1),
         ("\"a\"^^<urn:unknown>", "\"b\"^^<urn:unknown>", 0),
         ("UNDEF \"same\"", "\"same\"", 1),
-        ("\"NaN\"^^xsd:double", "\"NaN\"^^xsd:double", 1),
+        // Numeric equality is false for NaN even when both terms are identical.
+        ("\"NaN\"^^xsd:double", "\"NaN\"^^xsd:double", 0),
+        ("\"NaN\"^^xsd:float", "\"NaN\"^^xsd:float", 0),
+        ("\"INF\"^^xsd:double", "\"INF\"^^xsd:double", 1),
     ] {
         let text = values_query(left, right, "?x = ?y");
         let result = query(
