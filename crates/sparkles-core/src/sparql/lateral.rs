@@ -31,7 +31,7 @@
 
 use super::ctx::Ctx;
 use super::cursor::collect_plan;
-use super::exec::join_tables;
+use super::exec::join_tables_prepaid;
 use super::plan::{ActiveGraph, Kind, Node, Planner, collect_pattern_vars, join_est};
 use super::query_memory::QueryMemoryLease;
 use super::table::{Materialized, Table, VarId};
@@ -427,12 +427,12 @@ pub(super) fn run_group(
     vars: &[VarId],
     out: &mut Materialized<'_>,
 ) -> Result<usize> {
-    let (rows, n, _hold) = evaluate_group(ctx, spec, l, key, group_rows, vars)?;
-    if !rows.is_empty() {
-        reserve_output(ctx, out, rows.len())?;
-        out.table.append(rows);
+    let group = evaluate_group(ctx, spec, l, key, group_rows, vars)?;
+    if !group.0.is_empty() {
+        reserve_output(ctx, out, group.0.len())?;
+        out.table.append(group.0);
     }
-    Ok(n)
+    Ok(group.1)
 }
 
 #[cfg(test)]
@@ -468,8 +468,8 @@ pub(super) fn reserve_output(ctx: &Ctx, out: &mut Materialized<'_>, more: usize)
     Ok(())
 }
 
-// Sibling workers retain their results until the ordered merge. Admit the
-// product before joining, while the right plan's own leases are still held.
+// Admit the product before joining, while the right plan's own leases
+// are still held. Keep the result paid until the serial or parallel append.
 fn reserve_group(ctx: &Ctx, left: usize, right: usize, width: usize) -> Result<QueryMemoryLease> {
     let rows = super::ctx::table_bytes(left.saturating_mul(right), width);
     ctx.memory_lease(rows.saturating_add(columns_bytes(width)).saturating_add(64))
@@ -553,14 +553,14 @@ fn evaluate_group(
     let hold = reserve_group(ctx, group_rows.len(), right_rows, vars.len())?;
     let _copies = ctx.memory_lease(join_copies(group_rows.len(), l, r, right_rows, vars.len()))?;
     let rows = l.take_rows(group_rows);
-    let joined = match &spec.optional {
-        Some(expr) => {
-            let expr = expr.as_ref().map(|e| p.compile(e, &graph)).transpose()?;
-            let mut note = None;
-            super::exec::left_join(ctx, &rows, r, expr.as_ref(), &mut note)?
-        }
-        None => join_tables(ctx, &rows, r, &[], false)?,
-    };
+    let condition = spec
+        .optional
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|e| p.compile(e, &graph))
+        .transpose()?;
+    let optional = spec.optional.as_ref().map(|_| condition.as_ref());
+    let joined = join_tables_prepaid(ctx, &rows, r, optional)?;
     ctx.check_output_rows(joined.len())?;
     Ok((joined.project(vars), solutions, Some(hold)))
 }

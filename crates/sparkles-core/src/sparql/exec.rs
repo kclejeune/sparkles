@@ -6235,8 +6235,20 @@ fn join_pairs(
         let index = hash_index(ctx, l, r, &lay.shared, note)?;
         return hash_pairs(ctx, &index.join(Mode::Inner, l, r, &lay.shared), w);
     }
-    // hash join: build on the smaller side, probe preserves the larger side's order
-    let build_left = l.len() < r.len();
+    inner_hash_pairs(ctx, l, r, lay, note, |join| hash_pairs(ctx, join, w))
+}
+
+/// Use the same probe order for regular joins and prepaid groups. A
+/// product always visits the left rows first, even for a short left side.
+fn inner_hash_pairs(
+    ctx: &Ctx,
+    l: &Table,
+    r: &Table,
+    lay: &JoinLayout,
+    note: &mut Option<String>,
+    collect: impl FnOnce(&Join<'_>) -> Result<(Vec<u32>, Vec<u32>)>,
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    let build_left = !lay.shared.is_empty() && l.len() < r.len();
     let (probe, build) = if build_left { (r, l) } else { (l, r) };
     let shared: Vec<(usize, usize)> = lay
         .shared
@@ -6245,7 +6257,7 @@ fn join_pairs(
         .collect();
     let index = hash_index(ctx, probe, build, &shared, note)?;
     let join = index.join(Mode::Inner, probe, build, &shared);
-    let (lp, rp) = hash_pairs(ctx, &join, w)?;
+    let (lp, rp) = collect(&join)?;
     Ok(if build_left { (rp, lp) } else { (lp, rp) })
 }
 
@@ -6919,6 +6931,99 @@ pub(super) fn join_tables(
     merge: bool,
 ) -> Result<Table> {
     join_noted(ctx, l, r, merge, &mut None)
+}
+
+/// A substitution group holds the product's column and pair storage
+/// through projection. Check row limits without asking the ledger for
+/// that storage again. Index and expression scratch still pay separately.
+pub(super) fn join_tables_prepaid(
+    ctx: &Ctx,
+    l: &Table,
+    r: &Table,
+    optional: Option<Option<&Expr>>,
+) -> Result<Table> {
+    let lay = layout(l, r);
+    let right = if optional.is_some() {
+        r.len().max(1)
+    } else {
+        r.len()
+    };
+    let bound = l
+        .len()
+        .checked_mul(right)
+        .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+    if bound == 0 {
+        return Ok(Table::empty(lay.vars));
+    }
+    if lay.shared.is_empty() && optional.is_none() {
+        ctx.check_output_rows(bound)?;
+    }
+    let (li, rj) = match optional {
+        None => inner_hash_pairs(ctx, l, r, &lay, &mut None, |join| {
+            prepaid_pairs(ctx, join, &lay, bound, None)
+        })?,
+        Some(condition) => {
+            // take_rows discards sort metadata, so the normal OPTIONAL
+            // kernel would likewise probe in left order.
+            let index = hash_index(ctx, l, r, &lay.shared, &mut None)?;
+            let join = index.join(Mode::Optional, l, r, &lay.shared);
+            prepaid_pairs(ctx, &join, &lay, bound, condition)?
+        }
+    };
+    let mut table = materialize(l, r, &lay, &li, &rj);
+    if optional.is_none() {
+        table.sorted = kept_order(l, r, &lay, &li, &rj);
+    }
+    Ok(table)
+}
+
+/// Fill the two prepaid arrays directly. Parallel probe pieces would
+/// require a second set of arrays during concatenation. A conditional
+/// join writes its decided pairs here and owns only its candidate scratch.
+fn prepaid_pairs(
+    ctx: &Ctx,
+    join: &Join<'_>,
+    lay: &JoinLayout,
+    bound: usize,
+    condition: Option<&Expr>,
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    super::table::row_end(join.probe.len())?;
+    let (mut lp, mut rp) = (Vec::new(), Vec::new());
+    for pairs in [&mut lp, &mut rp] {
+        pairs
+            .try_reserve_exact(bound)
+            .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+    }
+    let mut at = Probe::new(0..join.probe.len());
+    let columns = condition.map(|_| hash::columns(&lay.vars, &join.probe.vars, &join.build.vars));
+    let mut warmup = Warmup::default();
+    while at.row < at.end {
+        ctx.check()?;
+        let remaining = bound - lp.len();
+        debug_assert!(
+            remaining > 0,
+            "a pending row has room for at least one pair"
+        );
+        if let (Some(expr), Some(columns)) = (condition, &columns) {
+            let per_pair = 8 + (lay.vars.len() as u64 + 1) * 8 + 1;
+            let room = (ctx.memory_room() / 4 / per_pair).clamp(1, KEYED_CHUNK as u64) as usize;
+            join.condition(
+                ctx,
+                &mut at,
+                columns,
+                &lay.vars,
+                expr,
+                room.min(remaining),
+                &mut lp,
+                &mut rp,
+                Some(&mut warmup),
+            )?;
+        } else {
+            join.pairs(ctx, &mut at, PROBE_PIECE.min(remaining), &mut lp, &mut rp)?;
+        }
+        ctx.check_output_rows(lp.len())?;
+    }
+    Ok((lp, rp))
 }
 
 /// Algorithm output uses the same pair-generation and materialization semantics.

@@ -1693,3 +1693,117 @@ fn duplicate_lookups_copy_each_outer_row_and_the_single_inner_match() {
     let (rows, ..) = assert_lateral_differential(&store, &query, true, true);
     assert_eq!(rows.len(), 2500);
 }
+
+#[test]
+fn cancellation_during_key_and_mask_rebuild_releases_both_tables() {
+    use crate::algo::memory::probe;
+    let store = Store::in_memory(StoreOptions::default());
+    // Every row has a different key and a different binding mask, so both
+    // indexes must rebuild a table larger than a polling interval.
+    let mut outer = Table::new((0..12).collect());
+    for mask in 0..2500 {
+        for (bit, col) in outer.cols.iter_mut().enumerate() {
+            col.push(if mask & (1 << bit) == 0 {
+                Id::UNDEF
+            } else {
+                Id::from_i64(1).unwrap()
+            });
+        }
+        outer.len += 1;
+    }
+    for index in ["lateral-keys", "lateral-masks"] {
+        let ctx = Ctx::new(store.snapshot());
+        let before = ctx.live_bytes();
+        let cancel = ctx.cancel.clone();
+        let _hook = probe::install(
+            move |point| {
+                if let probe::Point::Work(name, 1024) = point
+                    && name == index
+                {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+            None,
+        );
+        let result = group_outer(&ctx, &outer, &outer.vars, None);
+        assert!(ctx.cancel.load(Ordering::Acquire), "{index}");
+        assert!(matches!(result, Err(Error::Cancelled)), "{index}");
+        assert_eq!(ctx.live_bytes(), before, "{index}");
+    }
+}
+
+#[test]
+fn serial_substitution_pays_once_for_join_pairs_and_output() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for v in 1..=256 {
+        ttl.push_str(&format!("ex:a ex:p {v} .\n"));
+    }
+    let store = store_ttl(&ttl);
+    let pool = QueryPool::new(16 << 20);
+    let q = format!(
+        "{PREFIXES} SELECT * {{ VALUES ?t {{ {} }}
+        LATERAL {{ ex:a ex:p ?v FILTER(?v > ?t) }} }}",
+        "0 ".repeat(256)
+    );
+    let _guard = ResetForce(FORCE_PER_KEY.replace(true));
+    let run = |bytes, rows| {
+        reset_counters();
+        let options = QueryOptions {
+            pool: Some(pool.clone()),
+            max_memory_bytes: Some(bytes),
+            max_rows: Some(rows),
+            ..opts_default()
+        };
+        let result = query(store.snapshot(), &q, &options).map(|r| r.len());
+        assert_eq!(pool.granted(), 0);
+        result
+    };
+    // The 65,536 pairs need 512 KiB and the two output columns need
+    // 1 MiB. Two tables coexist at append. Counting the join twice
+    // instead would ask for 3 MiB before gathering a single column.
+    let budget = 5 << 19;
+    assert_eq!(run(budget, 65536).unwrap(), 65536);
+    assert_eq!(LATERAL_PLANS.get(), 1);
+    assert_eq!(LATERAL_BATCH_RUNS.get(), 0);
+    assert!(
+        matches!(run(1 << 20, 65536), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
+    );
+    assert!(
+        matches!(run(budget, 65535), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows)
+    );
+}
+
+#[test]
+fn prepaid_group_joins_preserve_shared_keys_and_optional_conditions() {
+    use super::super::exec::{join_tables, join_tables_prepaid, left_join};
+    let store = Store::in_memory(StoreOptions::default());
+    let ctx = Ctx::new(store.snapshot());
+    let k = ctx.var("k");
+    let v = ctx.var("v");
+    let mut l = Table::new(vec![k]);
+    let mut r = Table::new(vec![k, v]);
+    let one = Id::from_i64(1).unwrap();
+    let two = Id::from_i64(2).unwrap();
+    l.push_row(&[one]);
+    l.push_row(&[two]);
+    l.push_row(&[Id::UNDEF]);
+    let pass = Expr::Var(v);
+    for rows in [0, 1, 7] {
+        while r.len() < rows {
+            r.push_row(&[one, Id::from_bool(r.len().is_multiple_of(2))]);
+        }
+        for optional in [None, Some(None), Some(Some(&pass))] {
+            let want = match optional {
+                None => join_tables(&ctx, &l, &r, &[], false).unwrap(),
+                Some(expr) => left_join(&ctx, &l, &r, expr, &mut None).unwrap(),
+            };
+            let _held = ctx
+                .charge(super::super::ctx::table_bytes(l.len() * r.len().max(1), 3) + 1024)
+                .unwrap();
+            let actual = join_tables_prepaid(&ctx, &l, &r, optional).unwrap();
+            assert_eq!(actual.vars, want.vars);
+            assert_eq!(actual.len(), want.len());
+            assert_eq!(actual.cols, want.cols);
+        }
+    }
+}

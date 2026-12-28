@@ -1537,6 +1537,42 @@ fn mask_bytes(mask: u64) -> Result<u64> {
     Ok(layout.bytes())
 }
 
+type GroupIndex<'a> = super::charged::Charged<hashbrown::HashTable<usize>, Charge<'a>>;
+
+/// Both indexes contain the dense range of positions in their respective
+/// first-seen vectors. Rebuild from that range in bounded pieces instead
+/// of letting hashbrown rehash the whole table in a single reserve call.
+fn insert_index<'a>(
+    ctx: &'a Ctx,
+    index: &mut GroupIndex<'a>,
+    hash: u64,
+    rehash: impl Fn(&usize) -> u64,
+    _name: &'static str,
+) -> Result<()> {
+    use super::charged::REBUILD_CHUNK;
+    let position = index.len();
+    if position == index.capacity() {
+        ctx.check()?;
+        let room = position
+            .checked_add(1)
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+        let mut replacement = GroupIndex::empty(ctx.charge(0)?)?;
+        replacement.reserve(room, |_| unreachable!("empty index"))?;
+        for start in (0..position).step_by(REBUILD_CHUNK) {
+            #[cfg(test)]
+            crate::algo::memory::probe::at(crate::algo::memory::probe::Point::Work(_name, start));
+            ctx.check()?;
+            for i in start..(start + REBUILD_CHUNK).min(position) {
+                replacement.insert_reserved(rehash(&i), i, &rehash);
+            }
+        }
+        ctx.check()?;
+        *index = replacement;
+    }
+    index.insert_reserved(hash, position, rehash);
+    Ok(())
+}
+
 /// Store each key once. Both hash indexes point into first-seen order vectors
 /// and release their own backing as soon as grouping finishes.
 fn group_outer<'a>(
@@ -1545,8 +1581,7 @@ fn group_outer<'a>(
     vars: &[VarId],
     active: Option<&[(VarId, usize)]>,
 ) -> Result<Groups<'a>> {
-    use super::charged::{Charged, IdBuildHasher};
-    use hashbrown::HashTable;
+    use super::charged::IdBuildHasher;
     use std::hash::BuildHasher;
 
     let _cols =
@@ -1560,8 +1595,8 @@ fn group_outer<'a>(
     let mut prepaid = 0usize;
     let mut entries: Vec<Group> = Vec::new();
     let mut buckets: Vec<Bucket> = Vec::new();
-    let mut by_key = Charged::<HashTable<usize>, _>::empty(ctx.charge(0)?)?;
-    let mut by_mask = Charged::<HashTable<usize>, _>::empty(ctx.charge(0)?)?;
+    let mut by_key = GroupIndex::empty(ctx.charge(0)?)?;
+    let mut by_mask = GroupIndex::empty(ctx.charge(0)?)?;
     let hash = IdBuildHasher::default();
     let mut scratch = vec![Id::UNDEF; vars.len()];
     let key = scratch.as_mut_slice();
@@ -1612,8 +1647,7 @@ fn group_outer<'a>(
             },
         )?;
         let rehash = |&g: &usize| hash.hash_one(&entries[g].key);
-        by_key.reserve(1, rehash)?;
-        by_key.insert_reserved(h, gid, rehash);
+        insert_index(ctx, &mut by_key, h, rehash, "lateral-keys")?;
 
         if matches!(active, Some([])) {
             continue;
@@ -1635,8 +1669,7 @@ fn group_outer<'a>(
                     },
                 )?;
                 let rehash = |&i: &usize| hash.hash_one((buckets[i].mask, buckets[i].special));
-                by_mask.reserve(1, rehash)?;
-                by_mask.insert_reserved(h, i, rehash);
+                insert_index(ctx, &mut by_mask, h, rehash, "lateral-masks")?;
                 i
             }
         };

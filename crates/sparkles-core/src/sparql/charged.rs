@@ -156,7 +156,7 @@ impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher> Storage for hashbrown::
 }
 
 /// The entries a table rebuild moves between checks for cancellation.
-const REBUILD_CHUNK: usize = 1024;
+pub(super) const REBUILD_CHUNK: usize = 1024;
 
 /// The fewest entries a charged vector allocates when it grows.
 const MIN: usize = 16;
