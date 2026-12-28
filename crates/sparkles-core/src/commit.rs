@@ -2065,11 +2065,18 @@ impl Catalog {
             tracing::error!(target: "sparkles::commit", "commit catalog: write failed (failpoint); will retry");
             return;
         }
-        let mut buf = Vec::with_capacity(self.pending.len() * REC);
-        for c in &self.pending {
-            buf.extend_from_slice(&encode_record(c));
-        }
-        match f.write_all(&buf).and_then(|_| f.flush()) {
+        // The normal append already has a complete fixed-size record on
+        // the stack. Only retries need to gather several records into one write.
+        let write = if let [one] = self.pending.as_slice() {
+            f.write_all(&encode_record(one))
+        } else {
+            let mut buf = Vec::with_capacity(self.pending.len() * REC);
+            for c in &self.pending {
+                buf.extend_from_slice(&encode_record(c));
+            }
+            f.write_all(&buf)
+        };
+        match write.and_then(|_| f.flush()) {
             Ok(()) => self.pending.clear(),
             Err(e) => tracing::error!(
                 target: "sparkles::commit",
@@ -2798,6 +2805,30 @@ mod tests {
             default_graph: false,
             unvalidated: true,
         }
+    }
+
+    #[test]
+    fn catalog_appends_are_immediately_visible_and_retry_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commits.bin");
+        let id = uuid::Uuid::new_v4();
+        let mut catalog = Catalog::open(&path, id, sample_commit(0), &[]).unwrap();
+        let mut expected = encode_header(id, 0).to_vec();
+        expected.extend_from_slice(&encode_record(&sample_commit(0)));
+        assert_eq!(catalog.append(sample_commit(1)), Some(REC as u64));
+        expected.extend_from_slice(&encode_record(&sample_commit(1)));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        catalog.fail_writes = true;
+        assert_eq!(catalog.append(sample_commit(2)), None);
+        assert!(catalog.sync().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        catalog.fail_writes = false;
+        assert_eq!(catalog.append(sample_commit(3)), Some(2 * REC as u64));
+        catalog.sync().unwrap();
+        for seq in 2..=3 {
+            expected.extend_from_slice(&encode_record(&sample_commit(seq)));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
     }
 
     #[test]

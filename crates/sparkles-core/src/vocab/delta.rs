@@ -1051,6 +1051,15 @@ impl DeltaVocab {
     /// Insert (writer only). New keys stay in memory until the next
     /// [`sync`](Self::sync) or [`flush`](Self::flush) writes them.
     pub fn insert(&self, key: &[u8]) -> Result<u64> {
+        // Keep the uncontended single-probe path. When readers are active,
+        // reusing a term needs no exclusive access. Recheck a miss under
+        // the write lock, since another caller may have inserted it.
+        if let Some(mut vocab) = self.inner.try_write() {
+            return Ok(vocab.insert(key).0);
+        }
+        if let Some(id) = self.find(key) {
+            return Ok(id);
+        }
         Ok(self.inner.write().insert(key).0)
     }
 
@@ -1434,6 +1443,22 @@ mod tests {
         let v = DeltaVocab::open(&path).unwrap();
         assert_eq!(v.find(b"<a"), None);
         assert_eq!(v.find(b"<b"), Some(1024));
+    }
+
+    #[test]
+    fn an_existing_key_can_be_reused_while_a_reader_is_active() {
+        let vocab = DeltaVocab::in_memory();
+        let id = vocab.insert(b"<urn:existing").unwrap();
+        std::thread::scope(|scope| {
+            let guard = vocab.inner.read();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let v = &vocab;
+            scope.spawn(move || tx.send(v.insert(b"<urn:existing").unwrap()).unwrap());
+            let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(guard);
+            assert_eq!(result.unwrap(), id);
+        });
+        assert_eq!(vocab.len(), 1);
     }
 
     #[test]

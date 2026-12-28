@@ -4350,24 +4350,22 @@ impl Ctx {
                     return Ok(false);
                 }
                 let expected = iri.as_bytes();
-                let mut matched = false;
-                self.snap.generation.dvocab.with(|vocab| -> Result<()> {
-                    let Some(key) = vocab.get(id.payload()) else {
-                        return Ok(());
-                    };
-                    if key.first() != Some(&b'<') || key.len() - 1 != expected.len() {
-                        return Ok(());
-                    }
-                    for (a, b) in key[1..].chunks(64 << 10).zip(expected.chunks(64 << 10)) {
-                        self.check()?;
-                        if a != b {
-                            return Ok(());
+                self.snap
+                    .generation
+                    .dvocab
+                    .with_unlocked_key(id.payload(), |key| {
+                        if key.first() != Some(&b'<') || key.len() - 1 != expected.len() {
+                            return Ok(false);
                         }
-                    }
-                    matched = true;
-                    Ok(())
-                })?;
-                Ok(matched)
+                        for (a, b) in key[1..].chunks(64 << 10).zip(expected.chunks(64 << 10)) {
+                            self.check()?;
+                            if a != b {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })
+                    .unwrap_or(Ok(false))
             }
             Tag::Local => {
                 let expected = iri.as_bytes();
@@ -4421,15 +4419,13 @@ impl Ctx {
                 if id.payload() >= self.snap.dvocab_len {
                     return Ok(None);
                 }
-                self.snap.generation.dvocab.with(|vocab| {
-                    let Some(key) = vocab.get(id.payload()) else {
-                        return Ok(None);
-                    };
-                    if key.first() != Some(&b'<') {
-                        return Ok(None);
-                    }
-                    f(&key[1..]).map(Some)
-                })
+                self.snap
+                    .generation
+                    .dvocab
+                    .with_unlocked_key(id.payload(), |key| {
+                        key.strip_prefix(b"<").map(&mut f).transpose()
+                    })
+                    .unwrap_or(Ok(None))
             }
             Tag::Vocab => self
                 .with_controlled_vocab_key(self.snap.generation.vocab.rank_or_end(id).0, |key| {
@@ -4832,45 +4828,21 @@ impl Ctx {
             self.fail_memory(&error);
             return None;
         }
-        enum Fast<T> {
-            Done(T),
-            NeedGrow(usize),
-            Corrupt(Error),
-        }
-        let fast = self.snap.generation.dvocab.with(|vocab| {
-            let key = vocab.get(payload)?;
-            Some(if self.decode_envelope_covers(key.len()) {
-                match id::validate_key_framing(key) {
-                    Ok(()) => Fast::Done(decode(key)),
-                    Err(error) => Fast::Corrupt(error),
-                }
-            } else {
-                Fast::NeedGrow(key.len())
-            })
-        })?;
-        match fast {
-            Fast::Done(val) => Some(val),
-            Fast::Corrupt(error) => {
-                self.fail_memory(&error);
-                None
-            }
-            Fast::NeedGrow(len) => {
-                if !self.reserve_decode(len) {
+        // Pin the immutable bytes once. Neither growing the decode envelope
+        // nor validating and decoding a long key should hold up a writer.
+        self.snap
+            .generation
+            .dvocab
+            .with_unlocked_key(payload, |key| {
+                if !self.decode_envelope_covers(key.len()) && !self.reserve_decode(key.len()) {
                     return None;
                 }
-                let res = self.snap.generation.dvocab.with(|vocab| {
-                    let key = vocab.get(payload)?;
-                    Some(id::validate_key_framing(key).map(|()| decode(key)))
-                })?;
-                match res {
-                    Ok(val) => Some(val),
-                    Err(error) => {
-                        self.fail_memory(&error);
-                        None
-                    }
+                if let Err(error) = id::validate_key_framing(key) {
+                    self.fail_memory(&error);
+                    return None;
                 }
-            }
-        }
+                Some(decode(key))
+            })?
     }
 
     pub fn term(&self, id: Id) -> Option<Term> {
@@ -8512,6 +8484,33 @@ mod charge_tests {
             Some(Value::Str(s)) => assert_eq!(&*s, text),
             other => panic!("{other:?} for {text:?}"),
         }
+    }
+
+    #[test]
+    fn delta_decoding_and_iri_callbacks_release_the_dictionary() {
+        let store = Store::in_memory(StoreOptions::default());
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> . }",
+            &Default::default(),
+        )
+        .unwrap();
+        let ctx = Ctx::new(store.snapshot());
+        let id = ctx.snap.lookup_iri("urn:s").unwrap();
+        assert_eq!(id.tag(), Tag::Delta);
+        let vocab = &ctx.snap.generation.dvocab;
+        ctx.with_checked_iri_bytes(id, |bytes| {
+            assert!(vocab.try_write_guard_for_test().is_some());
+            assert_eq!(bytes, b"urn:s");
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        ctx.decode_delta_infallible(id.payload(), |key| {
+            assert!(vocab.try_write_guard_for_test().is_some());
+            assert_eq!(key, b"<urn:s");
+        })
+        .unwrap();
     }
 
     /// Cached values are charged to the query, and a finished eager result keeps

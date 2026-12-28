@@ -247,6 +247,83 @@ pub fn update_in(txn: &mut WriteTxn<'_>, u: &str, opts: &QueryOptions) -> Result
 /// the protocol's `using-graph-uri` and `using-named-graph-uri` from `opts`. Each list
 /// binding is a `VALUES` block written first in the WHERE group of every operation.
 pub fn parse_update(u: &str, opts: &QueryOptions) -> Result<spargebra::Update> {
+    if opts.base_iri.is_none()
+        && opts.prefixes.is_empty()
+        && opts.list_bindings.is_empty()
+        && let Some(mut parsed) = single_data(u)
+    {
+        count_parse(u);
+        protocol_dataset(&mut parsed, opts)?;
+        return Ok(parsed);
+    }
+    parse_update_full(u, opts)
+}
+
+/// Recognize one whitespace-delimited triple of plain absolute IRIs with
+/// an IRI or a simple unescaped ASCII string in the object position.
+/// The general parser owns every diagnostic, including invalid IRIs and
+/// unexpected trailing input. Bound speculative work on long requests.
+fn single_data(u: &str) -> Option<spargebra::Update> {
+    fn iri(token: &str) -> Option<NamedNode> {
+        let raw = token.strip_prefix('<')?.strip_suffix('>')?;
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/#".contains(&b))
+        {
+            return None;
+        }
+        NamedNode::new(raw).ok()
+    }
+
+    if u.len() > 4096 {
+        return None;
+    }
+    let mut tokens = u.split([' ', '\t', '\r', '\n']).filter(|s| !s.is_empty());
+    let insert = match tokens.next()? {
+        "INSERT" => true,
+        "DELETE" => false,
+        _ => return None,
+    };
+    if tokens.next()? != "DATA" || tokens.next()? != "{" {
+        return None;
+    }
+    let s = tokens.next()?;
+    let p = tokens.next()?;
+    let o = tokens.next()?;
+    if tokens.next()? != "." || tokens.next()? != "}" || tokens.next().is_some() {
+        return None;
+    }
+    let object = if let Some(text) = o.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        if !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        {
+            return None;
+        }
+        Term::Literal(oxrdf::Literal::new_simple_literal(text))
+    } else {
+        Term::NamedNode(iri(o)?)
+    };
+    let quad = spargebra::term::Quad {
+        subject: iri(s)?.into(),
+        predicate: iri(p)?,
+        object,
+        graph_name: GraphName::DefaultGraph,
+    };
+    let op = if insert {
+        GraphUpdateOperation::InsertData { data: vec![quad] }
+    } else {
+        GraphUpdateOperation::DeleteData {
+            data: vec![quad.try_into().ok()?],
+        }
+    };
+    Some(spargebra::Update {
+        base_iri: None,
+        operations: vec![op],
+    })
+}
+
+fn parse_update_full(u: &str, opts: &QueryOptions) -> Result<spargebra::Update> {
     let mut p = super::aggext::register(SparqlParser::new());
     if let Some(b) = &opts.base_iri {
         p = p
@@ -3661,6 +3738,114 @@ fn read_error(url: &str, e: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_parse_equivalent(text: &str, opts: &QueryOptions) {
+        let fast = parse_update(text, opts);
+        let full = parse_update_full(text, opts);
+        match (fast, full) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a, b, "{text:?}");
+                assert_eq!(a.to_sse().as_bytes(), b.to_sse().as_bytes(), "{text:?}");
+            }
+            (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}"), "{text:?}"),
+            (a, b) => panic!("{text:?}: {a:?} vs {b:?}"),
+        }
+    }
+
+    #[test]
+    fn single_data_matches_the_full_parser_including_protocol_options() {
+        for verb in ["INSERT", "DELETE"] {
+            for sep in [" ", "\r\n", " \t "] {
+                let input = [
+                    verb,
+                    "DATA",
+                    "{",
+                    "<urn:s1>",
+                    "<https://example.org/p>",
+                    "<urn:o-2_~>",
+                    ".",
+                    "}",
+                ]
+                .join(sep);
+                assert!(single_data(&input).is_some());
+                for opts in [
+                    QueryOptions::default(),
+                    QueryOptions {
+                        base_iri: Some("https://example.org/".into()),
+                        ..Default::default()
+                    },
+                    QueryOptions {
+                        base_iri: Some("bad iri".into()),
+                        ..Default::default()
+                    },
+                    QueryOptions {
+                        prefixes: vec![("p".into(), "bad iri".into())],
+                        ..Default::default()
+                    },
+                    QueryOptions {
+                        list_bindings: vec![("x".into(), Vec::new())],
+                        ..Default::default()
+                    },
+                    QueryOptions {
+                        named_graph_uris: vec!["bad iri".into()],
+                        ..Default::default()
+                    },
+                ] {
+                    assert_parse_equivalent(&input, &opts);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_data_rejects_other_grammar_and_ambiguous_input() {
+        for text in [
+            "PREFIX ex: <urn:> INSERT DATA { ex:s ex:p ex:o . }",
+            "INSERT DATA { _:b <urn:p> <urn:o> . }",
+            "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> . } }",
+            "INSERT DATA { <urn:s> <urn:p> <<( <urn:s> <urn:p> <urn:o> )>> . }",
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> . } # comment",
+            "INSERT DATA { <urn:s> <urn:p> \"two words\" . }",
+            "INSERT DATA { <urn:s> <urn:p> \"literal\"@en . }",
+            "INSERT DATA { <urn:s> <urn:p> \"literal\"^^<urn:type> . }",
+            "INSERT DATA { <urn:s> <urn:p> \"line\\nbreak\" . }",
+            "INSERT DATA { <s> <p> <o> . }",
+            "INSERT DATA { <urn:s> <urn:p> <urn:\\u006F> . }",
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> . }; CLEAR ALL",
+            "DELETE DATA { <urn:s> <urn:p> <urn:o> . <urn:s> <urn:p> <urn:q> . }",
+            "DELETE DATA { <urn:s> <urn:p> <urn:o> . }\0",
+        ] {
+            assert!(single_data(text).is_none(), "{text:?}");
+            assert_parse_equivalent(text, &QueryOptions::default());
+        }
+    }
+
+    #[test]
+    fn single_data_differential_mutations() {
+        let opts = QueryOptions::default();
+        for verb in ["INSERT", "DELETE"] {
+            for object in ["<urn:o>", "\"mixed-123-4\"", "\"\""] {
+                let seed = format!("{verb} DATA {{ <urn:s> <urn:p#prop> {object} . }}");
+                assert!(single_data(&seed).is_some());
+                assert_parse_equivalent(&seed, &opts);
+                for pos in 0..=seed.len() {
+                    assert_parse_equivalent(&seed[..pos], &opts);
+                    for ch in [
+                        '\0', '\u{c}', ' ', '\n', '<', '>', '#', '\\', ':', ';', 'x', '.', '%',
+                        'é', '}',
+                    ] {
+                        let mut text = seed.clone();
+                        text.insert(pos, ch);
+                        assert_parse_equivalent(&text, &opts);
+                        if pos < seed.len() {
+                            text.remove(pos + ch.len_utf8());
+                            assert_parse_equivalent(&text, &opts);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn data_only_updates() {

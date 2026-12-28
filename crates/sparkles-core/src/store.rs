@@ -1821,6 +1821,9 @@ impl Snapshot {
         if let Some(id) = self.generation.vocab.find_id(key) {
             return Some(id);
         }
+        if self.dvocab_len == 0 {
+            return None;
+        }
         self.generation
             .dvocab
             .find(key)
