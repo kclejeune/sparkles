@@ -41,7 +41,7 @@ Entailment quantifies over all possible models (often infinitely many), while de
 
 Model existence defines two distinct health checks over an ontology:
 
-- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* of *K* has *C*ᴵ ≠ ∅. When *C*ᴵ = ∅ in every model of *K*, *C* is **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`). An ontology containing an unsatisfiable class remains **consistent** as long as no axiom forces any individual into *C*. For example, defining a class as a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` makes that class unsatisfiable while leaving *K* consistent when no service is typed with it.
+- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* of *K* has *C*ᴵ ≠ ∅. When *C*ᴵ = ∅ in every model of *K*, *C* is **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`). An unsatisfiable class can coexist with an otherwise consistent ontology as long as no axiom forces an instance into *C* (absence of explicit named instances alone is not enough, because an axiom such as `⊤ ⊑ ∃R.C` forces an anonymous element into *C* and makes *K* inconsistent). Defining a class as a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` makes that class unsatisfiable while leaving *K* consistent when no assertion or axiom forces an element into it.
 - **Consistency and logical explosion:** a knowledge base *K* is **consistent** when it has at least one model and **inconsistent** when it has **zero** models (such as asserting `ops:refund-worker a ops:AutoDeployEligible` once it also belongs to `ops:RequiresHumanApproval`). Because entailment asks whether α holds in every model of *K*, an empty set of models makes *K* ⊨ α hold vacuously for **every** statement α. Logicians call this collapse **logical explosion** (*ex falso quodlibet*: from falsehood, anything follows).
 
 ### Monotonicity vs. non-monotonicity
@@ -50,15 +50,15 @@ An entailment relation is **monotonic** when adding axioms can never retract a p
 
 Closed-world checks are **non-monotonic**: adding a new triple can invalidate an earlier conclusion. In SHACL and ShEx, omitting `ops:runbook` on `ops:refund-worker` triggers a violation, and inserting that runbook triple flips the check from failing to passing.
 
-SQL `NOT EXISTS` and SPARQL `FILTER NOT EXISTS` or `MINUS` behave identically, dropping a row from the result set as soon as the missing fact arrives.
+SQL `NOT EXISTS`, SPARQL `FILTER NOT EXISTS`, and SPARQL `MINUS` are also non-monotonic (even though the two SPARQL operators differ semantically on disjoint variables, as [Chapter 3](sparql.md) explains): inserting a matching triple can remove a previously returned row.
 
 ### Soundness, completeness, and decidability
 
 Three formal guarantees evaluate any reasoning algorithm against model-theoretic entailment:
 
 - **Soundness (*K* ⊢ α ⇒ *K* ⊨ α):** every derived statement is genuinely entailed by *K*, guaranteeing zero false positives. Production reasoners treat soundness as mandatory.
-- **Completeness (*K* ⊨ α ⇒ *K* ⊢ α):** every entailed statement is derived by the algorithm, guaranteeing zero missed answers. Profile-restricted engines (such as OWL 2 RL encountering a right-hand existential) or bounded OWL 2 DL classifiers hitting a time, width, or memory cap preserve soundness while trading completeness for predictable latency, reporting `complete: false` in run metadata so callers know an incomplete run cannot certify non-entailment or consistency.
-- **Decidability:** a decision problem is decidable when an algorithm terminates with a correct yes or no answer on every valid input in finite time. Unrestricted First-Order Logic is undecidable: valid entailments are semi-decidable (proof search eventually succeeds when *K* ⊨ α holds), whereas non-entailments can run forever. OWL 2 DL (`SROIQ(D)`) restricts full First-Order Logic to stay decidable by enforcing **regularity** on property chains (ordering properties so chains avoid cyclic non-regular recursion) and **simple-role restrictions** (requiring cardinality axioms, functional and inverse-functional object properties, self-restrictions, irreflexivity, asymmetry, and property disjointness to reference only simple properties, never transitive or chained ones). Lifting those global restrictions yields OWL 2 Full, where entailment is undecidable.
+- **Completeness (*K* ⊨ α ⇒ *K* ⊢ α):** every entailed statement is derived by the algorithm, guaranteeing zero missed answers. Profile-restricted rule engines (such as OWL 2 RL encountering an outside-profile right-hand existential) or bounded OWL 2 DL classifiers hitting a time, width, or memory cap preserve soundness while trading completeness for predictable latency. Rule routers surface outside-profile warnings and counts, while bounded classifiers report partial classification runs with `complete: false` (and `completeForTaken`) so callers know an incomplete run cannot certify non-entailment or consistency.
+- **Decidability:** a decision problem is decidable when an algorithm terminates with a correct yes or no answer on every valid input in finite time. Unrestricted First-Order Logic is undecidable: valid entailments are semi-decidable (proof search eventually succeeds when *K* ⊨ α holds), whereas non-entailments can run forever. OWL 2 DL (`SROIQ(D)`) restricts full First-Order Logic to stay decidable by enforcing **regularity** on property chains (ordering properties so chains avoid cyclic non-regular recursion) and **simple-role restrictions** (requiring cardinality axioms, functional and inverse-functional object properties, self-restrictions, irreflexivity, asymmetry, and property disjointness to reference only simple properties, excluding transitive properties and the superproperties implied by property chains, even though a property appearing inside a chain's body can itself remain simple). By contrast, OWL 2 Full interprets arbitrary RDF graphs under RDF-Based Semantics without DL syntactic or global restrictions, making entailment undecidable.
 
 ## Core reasoning tasks
 
@@ -369,6 +369,6 @@ In the browser UI, the Explore **Why is this inferred?** drawer traces rule-base
 
 ![Explore graph and Why is this inferred drawer tracing Alice Ng through Manager and Employee to Person via two rdfs9 subclass steps](../images/explore-why.png)
 
-![Ontology workbench displaying the asserted class tree beside the classified inferred hierarchy with Professor under Teacher](../images/ontology-inferred.png)
+![Ontology workbench displaying the asserted class tree beside the classified inferred hierarchy](../images/ontology-inferred.png)
 
 Continue to [Chapter 6: Validation with SHACL and ShEx](validation-and-shapes.md) to pair open-world inference with closed-world structural contracts that catch missing runbooks and malformed writes.
