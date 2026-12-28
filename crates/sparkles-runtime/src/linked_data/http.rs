@@ -29,6 +29,12 @@ use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
 
+tokio::task_local! {
+    /// The HTTP form layer can consume a description before its triples are released.
+    /// Capture its writer in the request task before crossing to the blocking pool.
+    pub static JSONLD: Arc<dyn Fn(&super::Description) -> ApiResult<()> + Send + Sync>;
+}
+
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/$/ld", get(resolve_query))
@@ -320,6 +326,7 @@ async fn handle_lookup(
     let at_param = params.get("at").map(str::to_string);
     let extra = describe_extra(&params);
     let max_result_bytes = st.limits.max_result_bytes;
+    let jsonld = JSONLD.try_with(Arc::clone).ok();
 
     // Capture the admitted query memory pool grant on the async request task before
     // crossing into `spawn_blocking`, where Tokio task-locals are absent.
@@ -365,6 +372,10 @@ async fn handle_lookup(
                 // charges the output buffer against the shared request memory budget and
                 // pool grant.
                 let body = match format.rdf_format() {
+                    Some(oxrdfio::RdfFormat::JsonLd { .. }) if let Some(write) = jsonld => {
+                        write(&desc)?;
+                        RenderedBody::Rdf(Vec::new())
+                    }
                     Some(rdf_fmt) => {
                         RenderedBody::Rdf(serialize_rdf(&mut desc, rdf_fmt, max_result_bytes)?)
                     }

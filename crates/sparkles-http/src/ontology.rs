@@ -2421,6 +2421,7 @@ async fn term_read(
         return Err(bad("materialized term reads require JSON source metadata"));
     }
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    let direct = super::jsonld::Direct::current(None);
     blocking(move || {
         let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
         let page = ds
@@ -2447,6 +2448,11 @@ async fn term_read(
         let body: Vec<u8> = if ext == "ofn" {
             let header = owl::Header::default();
             owl::ofn::document(&r, &header, page.axioms.iter().map(|(a, _)| a)).into_bytes()
+        } else if matches!(fmt, RdfFormat::JsonLd { .. })
+            && let Some(direct) = direct
+        {
+            direct.triples(page.quads.iter().cloned().map(oxrdf::Triple::from))?;
+            Vec::new()
         } else {
             let mut ser = sparkles::io::with_prefixes(
                 oxrdfio::RdfSerializer::from_format(fmt),

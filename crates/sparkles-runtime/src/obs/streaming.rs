@@ -30,6 +30,14 @@ enum BodyEnd {
 }
 
 impl DeferredReport {
+    /// The handler finished producing a whole response and the form layer replaced
+    /// its body before observation began. Report the bytes the client will receive.
+    pub fn rewritten_bytes(&self, bytes: u64) {
+        if let Some(report) = &mut self.0.lock().report {
+            report.response_bytes = Some(bytes);
+        }
+    }
+
     pub fn producer_done(&self, report: RequestReport) {
         self.0.lock().report = Some(report);
         self.complete();

@@ -61,14 +61,15 @@ fn gsp_target(params: &Params) -> Target {
 }
 
 /// A serializer of a Graph Store GET body: oxrdfio's, or one of Jena's syntaxes.
-enum GraphOut<W: std::io::Write> {
+enum GraphOut<'a, W: std::io::Write> {
+    Direct(&'a mut dyn FnMut(&oxrdf::Quad) -> sparkles::Result<()>),
     Rdf(Box<oxrdfio::WriterQuadSerializer<W>>),
     Jena(jena_formats::RdfWriter<W>),
     /// a writer that has finished
     Done,
 }
 
-impl<W: std::io::Write> GraphOut<W> {
+impl<W: std::io::Write> GraphOut<'_, W> {
     fn new(fmt: OutFormat, prefixes: std::collections::BTreeMap<String, String>, w: W) -> Self {
         match fmt {
             OutFormat::Rdf(f) => GraphOut::Rdf(Box::new(
@@ -80,6 +81,7 @@ impl<W: std::io::Write> GraphOut<W> {
 
     fn triple(&mut self, t: oxrdf::Triple) -> sparkles::Result<()> {
         match self {
+            GraphOut::Direct(push) => push(&t.in_graph(oxrdf::GraphName::DefaultGraph))?,
             GraphOut::Rdf(s) => s.serialize_triple(&t)?,
             GraphOut::Jena(s) => s.triple(&t)?,
             GraphOut::Done => {}
@@ -89,6 +91,7 @@ impl<W: std::io::Write> GraphOut<W> {
 
     fn quad(&mut self, q: &oxrdf::Quad) -> sparkles::Result<()> {
         match self {
+            GraphOut::Direct(push) => push(q)?,
             GraphOut::Rdf(s) => s.serialize_quad(q)?,
             GraphOut::Jena(s) => s.quad(q)?,
             GraphOut::Done => {}
@@ -98,6 +101,7 @@ impl<W: std::io::Write> GraphOut<W> {
 
     fn finish(&mut self) -> sparkles::Result<()> {
         match std::mem::replace(self, GraphOut::Done) {
+            GraphOut::Direct(_) => {}
             GraphOut::Rdf(s) => {
                 s.finish()?;
             }
@@ -158,9 +162,9 @@ async fn graph_body(
     // an export reads every block once: keep the blocks queries use cached
     let snap = snap.without_cache_fill();
     let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
-    let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| -> sparkles::Result<()> {
+    let deadline = opts.deadline;
+    let export = move |mut s: GraphOut<'_, &mut LimitedWriter<stream::SwitchWriter>>| -> sparkles::Result<()> {
         let _prepared = prepared;
-        let mut s = GraphOut::new(fmt, prefixes, w);
         if opts.rdfs.is_some() {
             // The graph cursor runs the same per-graph rewrite as a SPARQL
             // CONSTRUCT. Keep named and default bindings disjoint in a quad export.
@@ -241,6 +245,16 @@ async fn graph_body(
         Ok(())
     };
     let limit = st.limits.max_export_bytes;
+    let direct = matches!(fmt, OutFormat::Rdf(RdfFormat::JsonLd { .. }))
+        .then(|| jsonld::Direct::current(None))
+        .flatten();
+    let cancel = cancel_guard.0.clone();
+    let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| match direct {
+        Some(direct) => direct.run(cancel, deadline, limit, None, |push| {
+            export(GraphOut::Direct(push))
+        }),
+        None => export(GraphOut::new(fmt, prefixes, w)),
+    };
     let timeouts = stream_timeouts(&st);
     let (name, st) = (ds.name.clone(), Arc::downgrade(&st));
     drop(ds);

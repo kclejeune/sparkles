@@ -525,7 +525,11 @@ async fn run_query_text(
     #[cfg(not(test))]
     let force_pool = false;
     // a query in place would hold the thread that its progress is read on
-    let force_pool = force_pool || opts.progress.is_some();
+    // A JSON-LD form processes a whole document and must stay cancellable even
+    // when a previous execution of the graph query was quick.
+    let force_pool = force_pool
+        || opts.progress.is_some()
+        || (matches!(rfmt, OutFormat::Rdf(RdfFormat::JsonLd { .. })) && jsonld::requested());
     let auto_req = cursor::AutoRequest {
         timeouts: stream_timeouts(&st),
         query: query.text,

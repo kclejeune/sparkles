@@ -326,3 +326,127 @@ async fn the_budgets_of_the_request_hold_for_the_form() {
         }
     }
 }
+
+/// Compare to the middleware's byte-body fallback, including its lenient parser.
+/// Both requests run through negotiation, the route, admission and final encoding.
+async fn compare_forms(s: &Server, path: &str) {
+    let context = enc(r#"{"name":"http://ex/name","ex":"http://ex/"}"#);
+    let frame = enc(r#"{"@context":{"ex":"http://ex/"},"@id":"http://ex/a"}"#);
+    for params in [
+        "jsonld=expand".to_owned(),
+        "jsonld=compact".to_owned(),
+        format!("jsonld=compact&jsonld-context={context}"),
+        "jsonld=flatten".to_owned(),
+        format!("jsonld=flatten&jsonld-context={context}"),
+        format!("jsonld-frame={frame}"),
+    ] {
+        let uri = format!("{path}&{params}");
+        let get = || get_accept(&s.app, &uri, None);
+        let plain = crate::jsonld::EXPECT_DIRECT.scope(false, get()).await;
+        let direct = crate::jsonld::EXPECT_DIRECT.scope(true, get()).await;
+        assert_eq!(plain.status, StatusCode::OK, "{uri}: {}", plain.text());
+        assert_eq!(direct.status, plain.status, "{uri}: {}", direct.text());
+        assert_eq!(direct.content_type, plain.content_type);
+        assert_eq!(direct.json(), plain.json(), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn direct_forms_match_plain_jsonld_for_graphs_datasets_and_cursors() {
+    let s = server_with(StoreOptions::default(), |_| {}, Some(("ds", DbType::Mem)));
+    compare_forms(&s, "/ds/data?default").await;
+    let data = r#"
+        @prefix ex: <http://ex/> .
+        ex:a a ex:Person ; ex:name "Café"@fr-CA, "A\nB" ; ex:other _:b ;
+             ex:list ("one" "two") ; ex:typed "007"^^ex:code .
+        _:b ex:name "مرحبا"@ar--rtl .
+        GRAPH ex:g { _:b ex:knows ex:a ; ex:value 23 . }
+        GRAPH ex:h { _:b ex:knows ex:a . }
+    "#;
+    load_rdf(
+        &s.state.get("ds").unwrap().store,
+        data,
+        oxrdfio::RdfFormat::TriG,
+    );
+    for path in [
+        "/ds/data?format=jsonld",
+        "/ds/data?graph=http://ex/g",
+        "/ds/data?graph=union",
+    ] {
+        compare_forms(&s, path).await;
+    }
+    let query = enc("CONSTRUCT WHERE { ?s ?p ?o }");
+    for execution in ["auto", "streaming"] {
+        compare_forms(
+            &s,
+            &format!("/ds/sparql?execution={execution}&query={query}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn direct_form_errors_match_plain_jsonld() {
+    let s = server();
+    for params in [
+        format!("jsonld-context={}", enc(r#"{"name":1}"#)),
+        format!("jsonld-frame={}", enc(r#"{"@id":42}"#)),
+    ] {
+        let uri = format!("{PEOPLE}&{params}");
+        let get = || get_accept(&s.app, &uri, None);
+        let plain = crate::jsonld::EXPECT_DIRECT.scope(false, get()).await;
+        let direct = crate::jsonld::EXPECT_DIRECT.scope(true, get()).await;
+        assert_eq!(plain.status, StatusCode::BAD_REQUEST, "{}", plain.text());
+        assert_eq!(direct.status, plain.status);
+        assert_eq!(direct.json()["code"], "invalid-jsonld");
+        assert_eq!(direct.json()["error"], plain.json()["error"]);
+    }
+    load_rdf(
+        &s.state.get("ds").unwrap().store,
+        "<http://ex/s> <http://ex/p> <<( <http://ex/a> <http://ex/p> <http://ex/b> )>> .",
+        oxrdfio::RdfFormat::NTriples,
+    );
+    for path in [
+        "/ds/data?default",
+        "/ds/sparql?query=CONSTRUCT%20WHERE%20%7B%3Fs%20%3Fp%20%3Fo%7D",
+    ] {
+        let uri = format!("{path}&jsonld=expand");
+        let plain = crate::jsonld::EXPECT_DIRECT
+            .scope(false, get_accept(&s.app, &uri, None))
+            .await;
+        let direct = get_accept(&s.app, &uri, None).await;
+        assert!(plain.status.is_server_error() || plain.status.is_client_error());
+        assert_eq!(direct.status, plain.status);
+        assert_eq!(direct.json()["code"], plain.json()["code"]);
+    }
+}
+
+#[tokio::test]
+async fn a_small_frame_cannot_bypass_the_plain_response_byte_limits() {
+    for export in [false, true] {
+        let s = server_with(
+            StoreOptions::default(),
+            |st| {
+                if export {
+                    st.limits.max_export_bytes = Some(256);
+                } else {
+                    st.limits.max_result_bytes = Some(256);
+                }
+            },
+            Some(("ds", DbType::Mem)),
+        );
+        let data = format!("<http://ex/s> <http://ex/p> \"{}\" .", "x".repeat(500));
+        load_rdf(
+            &s.state.get("ds").unwrap().store,
+            &data,
+            oxrdfio::RdfFormat::NTriples,
+        );
+        let uri = format!(
+            "/ds/data?default&jsonld-frame={}",
+            enc(r#"{"@id":"http://ex/missing"}"#)
+        );
+        let r = get_accept(&s.app, &uri, None).await;
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+        assert_eq!(r.json()["budget"], "result-bytes");
+    }
+}

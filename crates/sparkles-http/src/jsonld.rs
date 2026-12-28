@@ -1,8 +1,9 @@
-//! JSON-LD forms of RDF responses. A layer around the routes rewrites a JSON-LD body as
+//! JSON-LD forms of RDF responses. A layer around the routes selects
 //! an expanded, compacted, flattened or framed document when the request asks for one,
 //! with a `profile` parameter in `Accept` or with the `jsonld` URL parameter. It applies
 //! to every route that answers in JSON-LD: CONSTRUCT and DESCRIBE, Graph Store reads and
-//! linked data documents.
+//! linked data documents. Native producers feed quads to the transformer directly.
+//! Routes that supply only a JSON-LD body use the parser below.
 //!
 //! Contexts and frames come from the request itself or from the documents that
 //! `serve --jsonld-context` registers. The server fetches none.
@@ -41,10 +42,60 @@ struct Workspace {
     used: u64,
     /// The error of the last charge, when it was refused.
     refused: Option<Error>,
+    cursor: Option<sparkles::sparql::MemoryMeter>,
 }
 
 impl Workspace {
+    fn start(
+        memory: MemoryCharge,
+        loader: Arc<jsonld::MapLoader>,
+        cancel: Arc<AtomicBool>,
+        cancelled: Option<Arc<AtomicBool>>,
+        deadline: Instant,
+    ) -> (Arc<Mutex<Self>>, Options) {
+        let workspace = Arc::new(Mutex::new(Workspace {
+            memory,
+            used: 0,
+            refused: None,
+            cursor: None,
+        }));
+        let options = Options {
+            loader,
+            cancel: Some(Arc::new(move || {
+                cancel.load(Ordering::Relaxed)
+                    || cancelled
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Relaxed))
+                    || Instant::now() >= deadline
+            })),
+            memory: Some(Arc::new({
+                let workspace = workspace.clone();
+                move |bytes| workspace.lock().take(bytes)
+            })),
+            ..Options::default()
+        };
+        (workspace, options)
+    }
+
+    fn finish(&mut self, converted: Result<J, JsonLdError>, deadline: Instant) -> Document {
+        let mut memory = std::mem::replace(&mut self.memory, MemoryCharge::new(None, None));
+        let refused = self.refused.take();
+        let document = converted.map_err(|e| match (e, refused) {
+            // the budget of the request, rather than a limit of the algorithms
+            (JsonLdError::Limit { .. }, Some(refused)) => refused.into(),
+            (e, _) => jsonld_error(e, Instant::now() >= deadline),
+        })?;
+        memory.clear_external();
+        memory.release(self.used.saturating_sub(jsonld::estimated_size(&document)));
+        Ok((document, memory))
+    }
+
     fn take(&mut self, bytes: u64) -> bool {
+        // The graph cursor and the reader overlap until the last batch. The
+        // cursor already holds its own pool credit, but shares the request limit.
+        if let Some(cursor) = &self.cursor {
+            self.memory.set_external(cursor.live_bytes());
+        }
         self.refused = self.memory.charge(bytes).err();
         if self.refused.is_none() {
             self.used = self.used.saturating_add(bytes);
@@ -126,6 +177,7 @@ fn accepted(headers: &HeaderMap) -> Option<Mode> {
 }
 
 /// What a request asks for.
+#[derive(Clone)]
 struct Selection {
     mode: Mode,
     /// These share a registered document until the form needs its own copy.
@@ -271,6 +323,151 @@ fn document(st: &AppState, params: &Params, name: &str) -> ApiResult<Option<Arc<
     }
 }
 
+/// A handler with access to the RDF can build the document on its producer thread.
+/// The layer still owns the final encoding, after the cursor and its charges are gone.
+type Document = ApiResult<(J, MemoryCharge)>;
+
+#[derive(Clone)]
+struct RequestForm {
+    selection: Selection,
+    limits: ResponseLimits,
+    loader: Arc<jsonld::MapLoader>,
+    result: Arc<Mutex<Option<Document>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+tokio::task_local! {
+    static REQUEST_FORM: RequestForm;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static EXPECT_DIRECT: bool;
+}
+
+pub(super) struct Direct {
+    request: RequestForm,
+    memory: MemoryCharge,
+}
+
+enum Failure {
+    Source(Error),
+    Form(JsonLdError),
+}
+
+impl From<JsonLdError> for Failure {
+    fn from(e: JsonLdError) -> Self {
+        Self::Form(e)
+    }
+}
+
+pub(super) fn requested() -> bool {
+    REQUEST_FORM.try_with(|_| ()).is_ok()
+}
+
+impl Direct {
+    /// Capture the task's grant and any lower query limits before dispatch to the pool.
+    pub(super) fn current(lowered: Option<(&QueryOptions, Option<u64>)>) -> Option<Self> {
+        let mut request = REQUEST_FORM.try_with(Clone::clone).ok()?;
+        if let Some((opts, limit)) = lowered {
+            request.limits.memory_bytes = opts.max_memory_bytes;
+            request.limits.result_bytes = limit;
+            if let Some(timeout) = opts.timeout {
+                request.limits.timeout = timeout;
+            }
+        }
+        let memory = MemoryCharge::new(
+            sparkles_runtime::server_memory::current_grant(),
+            request.limits.memory_bytes,
+        );
+        Some(Self { request, memory })
+    }
+
+    pub(super) fn triples(
+        self,
+        triples: impl IntoIterator<Item = oxrdf::Triple>,
+    ) -> sparkles::Result<()> {
+        let cancel = self.request.cancel.clone();
+        self.run(cancel, None, None, None, |push| {
+            for triple in triples {
+                push(&triple.in_graph(oxrdf::GraphName::DefaultGraph))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn run(
+        self,
+        cancel: Arc<AtomicBool>,
+        deadline: Option<Instant>,
+        export_limit: Option<u64>,
+        cursor: Option<sparkles::sparql::MemoryMeter>,
+        produce: impl FnOnce(
+            &mut dyn FnMut(&oxrdf::Quad) -> sparkles::Result<()>,
+        ) -> sparkles::Result<()>,
+    ) -> sparkles::Result<()> {
+        let RequestForm {
+            selection,
+            limits,
+            loader,
+            result,
+            ..
+        } = self.request;
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + limits.timeout);
+        let (workspace, options) =
+            Workspace::start(self.memory, loader, cancel.clone(), None, deadline);
+        workspace.lock().cursor = cursor;
+        // Both limits apply to the plain representation, even if a frame omits almost
+        // every node. Count its exact escaped bytes without storing or parsing them.
+        // The plain writer also rejects triple terms with the original producer error.
+        let limit = limits.result_bytes.into_iter().chain(export_limit).min();
+        let mut counter = LimitedWriter::new(std::io::sink(), limit, Some(cancel));
+        let convert = || -> Result<J, Failure> {
+            // with_prefixes does not add a context to the plain JSON-LD serializer.
+            let form = selection.form(Vec::new(), &options)?;
+            jsonld::try_transform_rdf_with(
+                |push| {
+                    let mut plain = RdfSerializer::from_format(RdfFormat::JsonLd {
+                        profile: Default::default(),
+                    })
+                    .for_writer(&mut counter);
+                    let mut failure = None;
+                    let mut rows = 0u64;
+                    let written = produce(&mut |quad| {
+                        if rows.is_multiple_of(1024) && Instant::now() >= deadline {
+                            return Err(Error::Timeout);
+                        }
+                        rows += 1;
+                        plain.serialize_quad(quad)?;
+                        // As in the body path, a late producer failure takes precedence.
+                        if failure.is_none() {
+                            failure = push(quad).err();
+                        }
+                        Ok(())
+                    })
+                    .and_then(|()| plain.finish().map(|_| ()).map_err(Error::from));
+                    written.map_err(|e| Failure::Source(counter.classify(e)))?;
+                    if let Some(error) = failure {
+                        return Err(error.into());
+                    }
+                    // Keep the old admission threshold even without the intermediate Vec.
+                    take(&options, counter.written().saturating_mul(BODY_CHARGE))?;
+                    Ok(())
+                },
+                &form,
+                &options,
+            )
+        };
+        let converted = match convert() {
+            Ok(value) => Ok(value),
+            Err(Failure::Source(e)) => return Err(e),
+            Err(Failure::Form(e)) => Err(e),
+        };
+        *result.lock() = Some(workspace.lock().finish(converted, deadline));
+        Ok(())
+    }
+}
+
 fn is_jsonld(headers: &HeaderMap) -> bool {
     content_type(headers) == MEDIA
 }
@@ -304,7 +501,43 @@ pub(super) async fn forms(State(st): St, mut req: Request, next: Next) -> Respon
     headers.remove(header::IF_MODIFIED_SINCE);
     // the live progress of a query ends with the document, not with the answer it is made of
     let query = Rewrite::default();
-    let response = query.run(next.run(req)).await;
+    let defaults = ResponseLimits {
+        memory_bytes: st.limits.query_memory_bytes,
+        result_bytes: st.limits.max_result_bytes,
+        timeout,
+    };
+    let result = Arc::new(Mutex::new(None));
+    let handler = query.run(next.run(req));
+    let use_body = head;
+    #[cfg(test)]
+    let use_body = use_body || EXPECT_DIRECT.try_with(|direct| !direct).unwrap_or(false);
+    let response = if use_body {
+        handler.await
+    } else {
+        let (cancel, _guard) = cancel_on_drop();
+        let request = RequestForm {
+            selection: selection.clone(),
+            loader: st.jsonld_contexts.clone(),
+            limits: defaults,
+            result: result.clone(),
+            cancel,
+        };
+        let linked = request.clone();
+        let grant = sparkles_runtime::server_memory::current_grant();
+        let handler = sparkles_runtime::linked_data::http::JSONLD.scope(
+            Arc::new(move |desc| {
+                let memory = MemoryCharge::new(grant.clone(), desc.memory_charge.engine_budget()?);
+                Direct {
+                    request: linked.clone(),
+                    memory,
+                }
+                .triples(desc.triples.as_slice().iter().cloned())?;
+                Ok(())
+            }),
+            handler,
+        );
+        REQUEST_FORM.scope(request, handler).await
+    };
     let made = response.status() == StatusCode::OK && is_jsonld(response.headers());
     if head || !made {
         query.release();
@@ -313,12 +546,13 @@ pub(super) async fn forms(State(st): St, mut req: Request, next: Next) -> Respon
         return response;
     }
     let limits = response.extensions().get::<ResponseLimits>().copied();
-    let limits = limits.unwrap_or(ResponseLimits {
-        memory_bytes: st.limits.query_memory_bytes,
-        result_bytes: st.limits.max_result_bytes,
-        timeout,
-    });
-    match rewrite(&st, selection, response, head, limits, &query).await {
+    let limits = limits.unwrap_or(defaults);
+    let direct = result.lock().take();
+    #[cfg(test)]
+    if let Ok(expected) = EXPECT_DIRECT.try_with(|v| *v) {
+        assert_eq!(direct.is_some(), expected);
+    }
+    match rewrite(&st, selection, response, head, limits, &query, direct).await {
         Ok(response) => {
             query.answered(None);
             response
@@ -350,6 +584,7 @@ async fn rewrite(
     head: bool,
     limits: ResponseLimits,
     query: &Rewrite,
+    direct: Option<Document>,
 ) -> ApiResult {
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(header::ETAG);
@@ -382,46 +617,28 @@ async fn rewrite(
     let cancelled = query.cancel();
     let loader = st.jsonld_contexts.clone();
     let bytes = blocking(move || {
-        let workspace = Arc::new(Mutex::new(Workspace {
-            memory,
-            used: 0,
-            refused: None,
-        }));
-        let options = Options {
-            loader,
-            cancel: Some(Arc::new(move || {
-                cancel.load(Ordering::Relaxed)
-                    || cancelled
-                        .as_ref()
-                        .is_some_and(|c| c.load(Ordering::Relaxed))
-                    || Instant::now() >= deadline
-            })),
-            memory: Some(Arc::new({
-                let workspace = workspace.clone();
-                move |bytes| workspace.lock().take(bytes)
-            })),
-            ..Options::default()
+        let (document, mut memory) = match direct {
+            Some(result) => result?,
+            None => {
+                let (workspace, options) =
+                    Workspace::start(memory, loader, cancel, cancelled, deadline);
+                let converted = convert(&text, selection, &options);
+                workspace.lock().finish(converted, deadline)?
+            }
         };
-        let converted = convert(&text, selection, &options);
-        let (mut memory, used, refused) = {
-            let mut w = workspace.lock();
-            let memory = std::mem::replace(&mut w.memory, MemoryCharge::new(None, None));
-            (memory, w.used, w.refused.take())
-        };
-        let document = converted.map_err(|e| match (e, refused) {
-            // the budget of the request, rather than a limit of the algorithms
-            (JsonLdError::Limit { .. }, Some(refused)) => refused.into(),
-            (e, _) => jsonld_error(e, Instant::now() >= deadline),
-        })?;
-        // only the document is left, and the output needs room besides it
         memory.release((text.len() as u64).saturating_mul(BODY_CHARGE));
         drop(text);
-        memory.release(used.saturating_sub(jsonld::estimated_size(&document)));
         Ok(super::buffered::json(&document, memory, limit)?)
     })
     .await?;
     if let Some(report) = parts.extensions.get_mut::<RequestReport>() {
         report.response_bytes = Some(bytes.len() as u64);
+    }
+    if let Some(report) = parts
+        .extensions
+        .get::<sparkles_runtime::obs::DeferredReport>()
+    {
+        report.rewritten_bytes(bytes.len() as u64);
     }
     Ok(Response::from_parts(parts, bytes.into()))
 }
@@ -515,6 +732,53 @@ fn jsonld_error(e: JsonLdError, late: bool) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_conversion_observes_cancellation_and_aggregate_memory() {
+        let input = oxrdf::Quad::new(
+            oxrdf::NamedNode::new("urn:s").unwrap(),
+            oxrdf::NamedNode::new("urn:p").unwrap(),
+            oxrdf::Literal::new_simple_literal("x"),
+            oxrdf::GraphName::DefaultGraph,
+        );
+        for (cancelled, limit, status) in [
+            (true, 1 << 20, StatusCode::SERVICE_UNAVAILABLE),
+            (false, 1, StatusCode::INSUFFICIENT_STORAGE),
+        ] {
+            let result = Arc::new(Mutex::new(None));
+            let cancel = Arc::new(AtomicBool::new(cancelled));
+            let request = RequestForm {
+                selection: Selection {
+                    mode: Mode::Expanded,
+                    context: None,
+                    frame: None,
+                    explicit: true,
+                },
+                limits: ResponseLimits {
+                    memory_bytes: Some(limit),
+                    result_bytes: None,
+                    timeout: Duration::from_secs(10),
+                },
+                loader: Arc::new(jsonld::MapLoader::new()),
+                result: result.clone(),
+                cancel: cancel.clone(),
+            };
+            let direct = Direct {
+                request,
+                memory: MemoryCharge::new(None, Some(limit)),
+            };
+            direct
+                .run(cancel, None, None, None, |push| push(&input))
+                .unwrap();
+            let error = result.lock().take().unwrap().err().unwrap();
+            assert_eq!(error.status(), status);
+            if cancelled {
+                assert_eq!(error.1["code"], "cancelled");
+            } else {
+                assert_eq!(error.1["budget"], "memory");
+            }
+        }
+    }
 
     #[test]
     fn a_registered_document_is_charged_before_it_is_copied() {

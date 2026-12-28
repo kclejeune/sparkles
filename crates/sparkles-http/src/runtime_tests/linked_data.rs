@@ -432,6 +432,14 @@ async fn slash_303_hash_200_and_content_negotiation_with_vary_accept() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap_or_else(|e| panic!("failed to parse {accept}: {e}\n{}", doc.text()));
         assert!(parsed.len() >= 4, "{accept}: {parsed:?}");
+        if accept == "application/ld+json" {
+            let uri = format!("{loc}&jsonld=expand");
+            let get = || send(&app, get_req(&uri, None, None));
+            let plain = crate::jsonld::EXPECT_DIRECT.scope(false, get()).await;
+            let direct = crate::jsonld::EXPECT_DIRECT.scope(true, get()).await;
+            assert_eq!(direct.status, StatusCode::OK, "{}", direct.text());
+            assert_eq!(direct.json(), plain.json());
+        }
     }
 
     // 3. Hash IRI answers 200 OK directly (no 303 redirect) for both browser and agent.

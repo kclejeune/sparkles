@@ -177,6 +177,7 @@ pub(super) async fn describe(
     let federate = st.allow_service && p.has(ServerPerm::Federate);
     let read_only = st.read_only;
     let describe = ds.dataset.settings().describe().get();
+    let direct = super::jsonld::Direct::current(None);
     blocking(move || {
         let f = facts(&st, &ds, &p, reasoning.is_some())?;
         let enc = |s: &str| utf8_percent(s);
@@ -328,9 +329,17 @@ pub(super) async fn describe(
                 )),
             );
         }
+        let body = if matches!(format, RdfFormat::JsonLd { .. })
+            && let Some(direct) = direct
+        {
+            direct.triples(out.0)?;
+            String::new()
+        } else {
+            write(&out.0, format)
+        };
         Ok((
             [(header::CONTENT_TYPE, results::rdf_media_type(format))],
-            write(&out.0, format),
+            body,
         )
             .into_response())
     })

@@ -196,6 +196,7 @@ fn write_cursor_execution(
     prefix_map: &std::collections::BTreeMap<String, String>,
     prefixes: &[(String, String)],
     fmt: &ResolvedFormat,
+    direct: Option<jsonld::Direct>,
     sent_slot: &parking_lot::Mutex<Option<u64>>,
     plan_slot: &parking_lot::Mutex<Option<serde_json::Value>>,
     stats_slot: &parking_lot::Mutex<Option<Ended>>,
@@ -210,6 +211,41 @@ fn write_cursor_execution(
         read_receipt,
     });
     let result = match cursor {
+        QueryExecution::Graph(cursor)
+            if matches!(fmt.writer, results::Format::Rdf(RdfFormat::JsonLd { .. }))
+                && let Some(direct) = direct =>
+        {
+            let mut sent = 0u64;
+            let written = direct.run(
+                cursor.cancellation_token(),
+                cursor.deadline(),
+                None,
+                Some(cursor.memory_meter()),
+                |push| {
+                    let budget = cursor.output_budget();
+                    // Reserve the same serializer workspace as the ordinary RDF writer.
+                    let _workspace = budget.reserve(
+                        (128 << 10)
+                            + prefixes
+                                .iter()
+                                .map(|(p, iri)| (p.len() + iri.len()) as u64 * 4 + 128)
+                                .sum::<u64>(),
+                    )?;
+                    while let Some(batch) = cursor.next_batch()? {
+                        for quad in batch.quads() {
+                            if sent.is_multiple_of(1024) {
+                                budget.check()?;
+                            }
+                            push(quad)?;
+                            sent += 1;
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            *sent_slot.lock() = Some(sent);
+            written
+        }
         QueryExecution::Eager(result) => {
             let sent = results::RowCount::with_ledger(writer.get_ref().ledger());
             let written = serialize_result(
@@ -532,6 +568,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
     // `Sparkles-Describe-Truncated` as the eager answer does.
     let early = !(options.describe.max_triples.is_some() && names_describe(&query));
     let open_ds = ds.clone();
+    let direct = jsonld::Direct::current(Some((&options, limit)));
     let opening = stream::open_and_serialize_controlled::<OpenMeta, OpenState, _, _, _>(
         limit,
         early,
@@ -631,6 +668,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                 &prefix_map,
                 &prefixes,
                 &state.fmt,
+                direct,
                 &sent_slot,
                 &plan_slot,
                 &stats_slot,
@@ -724,6 +762,7 @@ pub(super) async fn run_auto_pool(
     let final_report = deferred.clone();
 
     let open_ds = ds.clone();
+    let direct = jsonld::Direct::current(Some((&options, limit)));
     let opening = stream::open_and_serialize_controlled(
         limit,
         /* early */ false,
@@ -830,6 +869,7 @@ pub(super) async fn run_auto_pool(
                 &prefix_map,
                 &prefixes,
                 &state.fmt,
+                direct,
                 &sent_slot,
                 &plan_slot,
                 &stats_slot,
@@ -1624,6 +1664,7 @@ pub(super) async fn serve(
                 &prefix_map,
                 &prefixes,
                 &write_fmt,
+                None,
                 &sent_slot,
                 &plan_slot,
                 &stats_slot,
