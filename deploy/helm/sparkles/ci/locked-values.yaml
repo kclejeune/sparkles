@@ -1,0 +1,25 @@
+server:
+  lockConfig: true
+  readOnly: true
+  outboundAllow: [inference.default.svc, indexer.default.svc]
+auth:
+  enabled: true
+  existingSecret: sparkles-auth
+existingConfigMap: sparkles-plan
+configKeys:
+  config: sparkles.yaml
+  models: models.json
+  settings: settings.json
+  rateLimits: rate-limits.json
+bolt:
+  enabled: true
+  defaultDataset: demo
+secretsKey:
+  existingSecret: sparkles-ring
+  source: ring-file
+  key: ring.json
+backup:
+  enabled: true
+  existingConfigMap: sparkles-backup
+  repositoryKeys:
+    BACKUP_KEY: {secretName: sparkles-repository, key: master}

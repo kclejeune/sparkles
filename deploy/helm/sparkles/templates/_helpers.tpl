@@ -54,7 +54,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{/* Whether the chart renders a ConfigMap of configuration files. */}}
 {{- define "sparkles.hasConfigMap" -}}
-{{- if or .Values.settings .Values.rateLimits .Values.models.config (eq .Values.models.delivery "pull") }}true{{ end }}
+{{- if or .Values.config .Values.settings .Values.rateLimits .Values.models.config (eq .Values.models.delivery "pull") }}true{{ end }}
 {{- end }}
 
 {{/* Where the auth configuration comes from: secret, configMap or inline (a Secret the chart renders). */}}
@@ -110,8 +110,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and .Values.persistence.enabled .Values.persistence.existingClaim .Values.models.persistence.enabled (eq .Values.persistence.existingClaim .Values.models.persistence.existingClaim) }}
 {{- fail "The model store and the database must use separate claims" }}
 {{- end }}
+{{- if and (eq .Values.secretsKey.source "ring-file") (not .Values.secretsKey.existingSecret) }}
+{{- fail "ring-file needs secretsKey.existingSecret" }}
+{{- end }}
+{{- if .Values.existingConfigMap }}
+{{- range $key, $inline := dict "config" .Values.config "settings" .Values.settings "models" .Values.models.config "rateLimits" .Values.rateLimits }}
+{{- if and $inline (index $.Values.configKeys $key) }}
+{{- fail (printf "choose inline or existingConfigMap for %s" $key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and .Values.bolt.enabled (or (eq .Values.bolt.port .Values.server.port) (eq .Values.bolt.port .Values.service.port)) }}
+{{- fail "Bolt needs a separate port from HTTP" }}
+{{- end }}
 {{- range .Values.server.extraArgs }}
-{{- if regexMatch "^--(port|host|unix-socket|data|shutdown-grace)(=|$)" . }}
+{{- if regexMatch "^--(port|host|unix-socket|data|shutdown-grace|bolt-bind|secrets-key)(=|$)" . }}
 {{- fail "Configure the listener, storage and termination settings through chart values" }}
 {{- end }}
 {{- end }}

@@ -16,6 +16,47 @@ helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
   -f my-values.yaml
 ```
 
+## Configuration and storage
+
+The data PVC mounts at `/var/lib/sparkles`. The server uses the `catalog` child
+so a restore can stage a sibling and rename it atomically. Follow the
+[volume migration procedure](../../README.md#container-storage-and-upgrades)
+before upgrading a claim that holds data at its root.
+
+`config` renders a version 1 document as `sparkles.json`. An external ConfigMap
+mounts at `/etc/sparkles/plan`. The following example uses an external YAML
+document, settings and two controller-managed Secrets.
+
+```yaml
+auth:
+  enabled: true
+  existingSecret: sparkles-auth
+existingConfigMap: sparkles-plan
+configKeys:
+  config: sparkles.yaml
+  settings: settings.json
+server:
+  lockConfig: true
+secretsKey:
+  existingSecret: sparkles-ring
+  source: ring-file
+  key: ring.json
+backup:
+  enabled: true
+  existingConfigMap: sparkles-backup
+  repositoryKeys:
+    BACKUP_KEY: {secretName: sparkles-repository, key: master}
+```
+
+Use a server image that supports the selected flags. The sealing key mounts
+read-only at `/run/secrets/sparkles/sealing` with mode `0440`. The pod's
+`fsGroup` and effective group must both be 10001. External Secrets Operator,
+Vault or a CSI driver that syncs to a Kubernetes Secret can supply the file.
+The server must support group-readable sealing keys. Repository key files
+remain owner-only. In `backup.toml`, use `key = { source = "env", var = "BACKUP_KEY" }`
+in the encryption key entry. Restart the pod after changing this environment
+value. Keep key material out of chart values, ConfigMaps and the data volume.
+
 ## Values
 
 | Key | Default | Description |
@@ -38,10 +79,17 @@ helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
 | `server.publicHosts` | `[]` | More `--public-host` names. The Service names and the Ingress and HTTPRoute hosts are added on their own. |
 | `server.clusterDomain` | `cluster.local` | The DNS domain of the Service names. |
 | `server.watchConfig` | `true` | `--watch-config`, which reloads the configuration files when Kubernetes updates their volumes. `false` passes `--watch-config=false`. |
+| `server.lockConfig`, `server.readOnly` | `false` | Pass `--lock-config` and `--read-only` independently. |
+| `server.outboundAllow` | `[]` | Each host or CIDR adds an `--outbound-allow` argument. |
+| `bolt.enabled`, `bolt.port` | `false`, `7687` | Bind Bolt on the pod address and expose its port through both Services. |
+| `bolt.defaultDataset`, `bolt.advertisedAddress` | `""` | Select the default database and advertised routing address. |
 | `server.extraArgs` | `[]` | More `serve` arguments. |
 | `server.extraEnv`, `server.extraEnvFrom` | `[]` | More environment for the server and the `pull` init container. |
 | `terminationGracePeriodSeconds` | `40` | Allow at least five seconds beyond `server.shutdownGrace` for cancellation. |
 | `restartOnConfigChange` | `false` | Restart the pod when the rendered ConfigMap or inline Secrets change. |
+| `config`, `existingConfigMap` | `{}`, `""` | Provide a public version 1 document inline or name a ConfigMap. |
+| `configKeys` | `config: sparkles.json` | Select external keys for `config`, `settings`, `rateLimits` and `models`. Clear `config` for sidecars alone. |
+| `secretsKey.existingSecret`, `source`, `key` | `""`, `file`, `secrets.key` | Select a Secret and key for `--secrets-key` with source `file` or `ring-file`. |
 | `settings` | `{}` | Declared dataset settings, rendered as `settings.json` (`--settings`). |
 | `rateLimits` | `{}` | The rate-limit configuration, rendered as `rate-limits.json` (`--rate-limit-config`). |
 | `models.config` | `{}` | The model configuration, rendered as `models.json` (`--model-config`). |
@@ -71,6 +119,7 @@ helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
 | `auth.existingSecret` | `""` | An existing Secret with the file. |
 | `auth.existingConfigMap` | `""` | An existing ConfigMap with the file, for one without hashes. |
 | `auth.key` | `auth.toml` | The key of the file. |
+| `backup.repositoryKeys` | `{}` | Each environment name maps to an existing Secret through `secretName` and `key`. |
 | `backup.enabled` | `false` | `--backup-config`. |
 | `backup.config`, `backup.existingSecret`, `backup.existingConfigMap`, `backup.key` | | As for `auth`, with the key `backup.toml`. |
 | `persistence.enabled` | `true` | The data on a PVC. Without it the data is in an emptyDir. |

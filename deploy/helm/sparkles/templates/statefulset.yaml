@@ -8,7 +8,7 @@
 {{- $modelSecrets = append $modelSecrets $ref.secretName }}
 {{- end }}
 {{- $modelSecrets = uniq $modelSecrets }}
-{{- $watched := or .Values.settings .Values.models.config .Values.rateLimits .Values.auth.enabled .Values.backup.enabled }}
+{{- $watched := or .Values.config .Values.existingConfigMap .Values.secretsKey.existingSecret .Values.settings .Values.models.config .Values.rateLimits .Values.auth.enabled .Values.backup.enabled }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -139,7 +139,7 @@ spec:
           args:
             - serve
             - --data
-            - /data
+            - /var/lib/sparkles/catalog
             - --host
             - 0.0.0.0
             - --port
@@ -151,6 +151,44 @@ spec:
             {{- range (include "sparkles.publicHosts" . | fromJsonArray) }}
             - --public-host
             - {{ . | quote }}
+            {{- end }}
+            {{- if .Values.config }}
+            - --config
+            - /etc/sparkles/config/sparkles.json
+            {{- end }}
+            {{- if .Values.existingConfigMap }}
+            {{- range $key, $flag := dict "config" "--config" "settings" "--settings" "models" "--model-config" "rateLimits" "--rate-limit-config" }}
+            {{- with index $.Values.configKeys $key }}
+            - {{ $flag }}
+            - /etc/sparkles/plan/{{ . }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.server.lockConfig }}
+            - --lock-config
+            {{- end }}
+            {{- if .Values.server.readOnly }}
+            - --read-only
+            {{- end }}
+            {{- range .Values.server.outboundAllow }}
+            - --outbound-allow
+            - {{ . | quote }}
+            {{- end }}
+            {{- if .Values.bolt.enabled }}
+            - --bolt-bind
+            - "0.0.0.0:{{ .Values.bolt.port }}"
+            {{- with .Values.bolt.defaultDataset }}
+            - --bolt-default-dataset
+            - {{ . | quote }}
+            {{- end }}
+            {{- with .Values.bolt.advertisedAddress }}
+            - --bolt-advertised-address
+            - {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.secretsKey.existingSecret }}
+            - --secrets-key
+            - "{{ .Values.secretsKey.source }}:/run/secrets/sparkles/sealing/{{ .Values.secretsKey.key }}"
             {{- end }}
             {{- if .Values.settings }}
             - --settings
@@ -210,6 +248,13 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           env:
+            {{- range $name, $ref := .Values.backup.repositoryKeys }}
+            - name: {{ $name | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ref.secretName | quote }}
+                  key: {{ $ref.key | quote }}
+            {{- end }}
             {{- if .Values.server.allowOpenNetwork }}
             - name: SPARKLES_ALLOW_OPEN_NETWORK
               value: "1"
@@ -232,6 +277,11 @@ spec:
             - name: http
               containerPort: {{ .Values.server.port }}
               protocol: TCP
+            {{- if .Values.bolt.enabled }}
+            - name: bolt
+              containerPort: {{ .Values.bolt.port }}
+              protocol: TCP
+            {{- end }}
           # The server listens before its datasets open. /$/ping shows that the process
           # answers, so the startup and liveness probes never restart a server that is
           # still opening datasets or degraded by one that failed to open. /$/ready
@@ -270,9 +320,19 @@ spec:
           {{- end }}
           volumeMounts:
             - name: data
-              mountPath: /data
+              mountPath: /var/lib/sparkles
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.existingConfigMap }}
+            - name: plan
+              mountPath: /etc/sparkles/plan
+              readOnly: true
+            {{- end }}
+            {{- if .Values.secretsKey.existingSecret }}
+            - name: sealing
+              mountPath: /run/secrets/sparkles/sealing
+              readOnly: true
+            {{- end }}
             {{- if $hasConfigMap }}
             - name: config
               mountPath: /etc/sparkles/config
@@ -324,6 +384,7 @@ spec:
             claimName: {{ .Values.persistence.existingClaim }}
         {{- end }}
         - name: tmp
+          {{- if or .Values.tmp.medium .Values.tmp.sizeLimit }}
           emptyDir:
             {{- with .Values.tmp.medium }}
             medium: {{ . }}
@@ -331,6 +392,23 @@ spec:
             {{- with .Values.tmp.sizeLimit }}
             sizeLimit: {{ . }}
             {{- end }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- with .Values.existingConfigMap }}
+        - name: plan
+          configMap:
+            name: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.secretsKey.existingSecret }}
+        - name: sealing
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 288 # 0440
+            items:
+              - key: {{ $.Values.secretsKey.key | quote }}
+                path: {{ $.Values.secretsKey.key | quote }}
+        {{- end }}
         {{- if $hasConfigMap }}
         - name: config
           configMap:
@@ -345,7 +423,7 @@ spec:
           {{- else }}
           secret:
             secretName: {{ ternary .Values.auth.existingSecret (printf "%s-auth" $fullname) (eq $src "secret") }}
-            defaultMode: 0400
+            defaultMode: 288 # 0440
           {{- end }}
         {{- end }}
         {{- if .Values.backup.enabled }}
@@ -357,14 +435,14 @@ spec:
           {{- else }}
           secret:
             secretName: {{ ternary .Values.backup.existingSecret (printf "%s-backup" $fullname) (eq $src "secret") }}
-            defaultMode: 0400
+            defaultMode: 288 # 0440
           {{- end }}
         {{- end }}
         {{- range $i, $s := $modelSecrets }}
         - name: model-secret-{{ $i }}
           secret:
             secretName: {{ $s }}
-            defaultMode: 0400
+            defaultMode: 288 # 0440
         {{- end }}
         {{- if $modelsVolume }}
         - name: models

@@ -42,7 +42,7 @@ if [[ -z ${SKIP_BUILD:-} ]]; then
   docker build -t "$image" "$root"
 fi
 if ! "$kind" get clusters 2> /dev/null | grep -qx "$cluster"; then
-  "$kind" create cluster --name "$cluster" --wait 120s
+  "$kind" create cluster --name "$cluster" --wait 120s ${KIND_IMAGE:+--image "$KIND_IMAGE"}
   created=1
 fi
 kctx="kind-$cluster"
@@ -52,12 +52,35 @@ k() { kubectl --context "$kctx" -n "$ns" "$@"; }
 kubectl --context "$kctx" create namespace "$ns" --dry-run=client -o yaml |
   kubectl --context "$kctx" apply -f - > /dev/null
 
+# Only the hash enters the auth Secret. Keep the ephemeral bearer out of
+# chart values, command arguments and logs.
+token=$(docker run --rm "$image" auth gen-token --name smoke 2> /dev/null)
+hash=$(printf '%s\n' "$token" | docker run --rm -i "$image" auth hash --token)
+k create secret generic smoke-auth --from-file=auth.toml=/dev/stdin --dry-run=client -o yaml << EOF |
+version = 1
+[[tokens]]
+name = "smoke"
+hash = "$hash"
+server = ["server-admin"]
+EOF
+  k apply -f - > /dev/null
+
+# Exercise env delivery without printing the repository key or projecting it
+# as a group-readable file.
+head -c 32 /dev/urandom | base64 | k create secret generic smoke-repo --from-file=master=/dev/stdin --dry-run=client -o yaml |
+  k apply -f - > /dev/null
+
+authenticated() {
+  printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - -fsS "$@"
+}
+
 repo=${image%:*}
 tag=${image##*:}
 helm --kube-context "$kctx" upgrade --install "$release" "${SPARKLES_CHART:-$root/deploy/helm/sparkles}" \
   --namespace "$ns" \
   --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
-  --set server.allowOpenNetwork=true \
+  --set auth.enabled=true --set auth.existingSecret=smoke-auth \
+  --set backup.repositoryKeys.BACKUP_KEY.secretName=smoke-repo --set backup.repositoryKeys.BACKUP_KEY.key=master \
   --set persistence.size=1Gi \
   --set-json 'settings={"defaults":{"assistant":{"enabled":false}}}' \
   --wait --timeout 5m
@@ -76,10 +99,15 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 
-curl -fsS -X POST "$base/\$/datasets" --data 'dbName=smoke&dbType=tdb2' > /dev/null
-curl -fsS -X POST "$base/smoke/data" -H 'Content-Type: text/turtle' \
+# The image runs non-root. Check the projected file after kubelet applies fsGroup.
+[[ $(k exec "$pod" -- stat -Lc '%a:%g' /etc/sparkles/auth/auth.toml) == 440:10001 ]]
+# shellcheck disable=SC2016 # Expansion belongs in the container.
+k exec "$pod" -- sh -c 'test -n "$BACKUP_KEY" && test -d /var/lib/sparkles/catalog'
+[[ $(curl -sS -o /dev/null -w '%{http_code}' -X POST "$base/\$/datasets" --data 'dbName=denied&dbType=tdb2') =~ ^40[13]$ ]]
+authenticated -X POST "$base/\$/datasets" --data 'dbName=smoke&dbType=tdb2' > /dev/null
+authenticated -X POST "$base/smoke/data" -H 'Content-Type: text/turtle' \
   --data-binary '<http://ex.org/a> <http://ex.org/p> "hello" .' > /dev/null
-answer=$(curl -fsS "$base/smoke/sparql" -H 'Accept: application/sparql-results+json' \
+answer=$(authenticated "$base/smoke/sparql" -H 'Accept: application/sparql-results+json' \
   --data-urlencode 'query=SELECT ?o { ?s ?p ?o }')
 grep -q '"hello"' <<< "$answer" || {
   echo "helm-smoke: unexpected query answer: $answer" >&2

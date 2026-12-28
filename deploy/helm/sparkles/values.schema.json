@@ -3,6 +3,16 @@
   "type": "object",
   "additionalProperties": false,
   "definitions": {
+    "fileKey": { "type": "string", "pattern": "^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)?$" },
+    "secretRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["secretName", "key"],
+      "properties": {
+        "secretName": { "type": "string", "minLength": 1 },
+        "key": { "type": "string", "minLength": 1 }
+      }
+    },
     "jsonObject": { "type": "object" },
     "accessModes": {
       "type": "array",
@@ -55,8 +65,12 @@
     },
     "podAnnotations": { "type": "object" },
     "podLabels": { "type": "object" },
-    "podSecurityContext": { "type": "object" },
-    "securityContext": { "type": "object" },
+    "podSecurityContext": {
+      "type": "object",
+      "required": ["fsGroup", "runAsGroup"],
+      "properties": { "fsGroup": { "const": 10001 }, "runAsGroup": { "const": 10001 } }
+    },
+    "securityContext": { "type": "object", "properties": { "runAsGroup": { "const": 10001 } } },
     "server": {
       "type": "object",
       "additionalProperties": false,
@@ -66,6 +80,9 @@
         "logLevel": { "type": "string" },
         "shutdownGrace": { "type": "number", "minimum": 0 },
         "allowOpenNetwork": { "type": "boolean" },
+        "lockConfig": { "type": "boolean" },
+        "readOnly": { "type": "boolean" },
+        "outboundAllow": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "publicHosts": { "type": "array", "items": { "type": "string" } },
         "clusterDomain": { "type": "string" },
         "watchConfig": { "type": "boolean" },
@@ -76,6 +93,39 @@
     },
     "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
     "restartOnConfigChange": { "type": "boolean" },
+    "config": { "type": "object", "properties": { "version": { "const": 1 } },
+      "if": { "minProperties": 1 }, "then": { "required": ["version"] } },
+    "existingConfigMap": { "type": "string" },
+    "configKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "config": { "$ref": "#/definitions/fileKey" },
+        "settings": { "$ref": "#/definitions/fileKey" },
+        "models": { "$ref": "#/definitions/fileKey" },
+        "rateLimits": { "$ref": "#/definitions/fileKey" }
+      }
+    },
+    "secretsKey": {
+      "type": "object",
+      "required": ["key", "source"],
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "key": { "$ref": "#/definitions/fileKey", "minLength": 1 },
+        "source": { "enum": ["file", "ring-file"] }
+      }
+    },
+    "bolt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "defaultDataset": { "type": "string" },
+        "advertisedAddress": { "type": "string" }
+      }
+    },
     "settings": { "$ref": "#/definitions/jsonObject" },
     "rateLimits": { "$ref": "#/definitions/jsonObject" },
     "models": {
@@ -85,15 +135,7 @@
         "config": { "$ref": "#/definitions/jsonObject" },
         "secrets": {
           "type": "object",
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["secretName", "key"],
-            "properties": {
-              "secretName": { "type": "string", "minLength": 1 },
-              "key": { "type": "string", "minLength": 1 }
-            }
-          }
+          "additionalProperties": { "$ref": "#/definitions/secretRef" }
         },
         "delivery": { "enum": ["none", "download", "pull", "image", "imageCopy"] },
         "mountPath": { "type": "string", "pattern": "^/" },
@@ -164,7 +206,22 @@
       }
     },
     "auth": { "$ref": "#/definitions/configSource" },
-    "backup": { "$ref": "#/definitions/configSource" },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "config": { "type": "string" },
+        "existingSecret": { "type": "string" },
+        "existingConfigMap": { "type": "string" },
+        "key": { "type": "string", "minLength": 1 },
+        "repositoryKeys": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "additionalProperties": { "$ref": "#/definitions/secretRef" }
+        }
+      }
+    },
     "persistence": {
       "type": "object",
       "additionalProperties": false,

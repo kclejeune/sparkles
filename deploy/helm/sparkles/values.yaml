@@ -64,6 +64,10 @@ server:
   # -- Extra `--public-host` names. The Service's DNS names and the Ingress and
   # HTTPRoute hosts are added on their own.
   publicHosts: []
+  lockConfig: false
+  readOnly: false
+  # Each host or network becomes a separate --outbound-allow.
+  outboundAllow: []
   # -- The cluster's DNS domain, for the Service names passed as `--public-host`.
   clusterDomain: cluster.local
   # -- Reload the configuration files when Kubernetes updates their volumes
@@ -84,6 +88,28 @@ terminationGracePeriodSeconds: 40
 # annotation, for those who prefer restarts to `server.watchConfig`. It covers the
 # ConfigMap and the inline auth and backup Secrets, not existing Secrets or ConfigMaps.
 restartOnConfigChange: false
+
+# Unified version 1 document, with no credentials. An external ConfigMap is
+# mounted as a directory. Set an empty config key for sidecar files alone.
+config: {}
+existingConfigMap: ""
+configKeys:
+  config: sparkles.json
+  settings: ""
+  rateLimits: ""
+  models: ""
+
+# A controller-managed Secret, mounted read-only with group 10001.
+secretsKey:
+  existingSecret: ""
+  key: secrets.key
+  source: file
+
+bolt:
+  enabled: false
+  port: 7687
+  defaultDataset: ""
+  advertisedAddress: ""
 
 # -- Declared dataset settings (`--settings`), rendered as JSON into the ConfigMap
 # (spec C19). Empty passes no `--settings`.
@@ -177,6 +203,9 @@ backup:
   existingSecret: ""
   existingConfigMap: ""
   key: backup.toml
+  # Each entry supplies a backup.toml environment key from a Secret.
+  # Example: BACKUP_KEY: {secretName: repository, key: master}
+  repositoryKeys: {}
 
 persistence:
   # -- Keep the data on a PersistentVolumeClaim. Without it the data is in an emptyDir

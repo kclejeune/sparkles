@@ -8,6 +8,10 @@ metadata:
   labels:
     {{- include "sparkles.labels" . | nindent 4 }}
 data:
+  {{- with .Values.config }}
+  sparkles.json: |
+    {{- mustToPrettyJson . | nindent 4 }}
+  {{- end }}
   {{- with .Values.settings }}
   settings.json: |
     {{- toPrettyJson . | nindent 4 }}
