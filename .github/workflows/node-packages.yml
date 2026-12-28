@@ -129,14 +129,31 @@ jobs:
     steps:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - &namespace-large
+        name: Detect Namespace caches
+        id: namespace
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        shell: bash
+        run: |
+          if [[ -d "${NSC_GIT_MIRROR:-}" ]]; then echo 'mirror=true' >> "$GITHUB_OUTPUT"; fi
+          if [[ -n "${NSC_CACHE_PATH:-}" ]] && mountpoint -q "$NSC_CACHE_PATH"; then echo 'volume=true' >> "$GITHUB_OUTPUT"; fi
+      - &mirror-checkout
+        if: steps.namespace.outputs.mirror == 'true'
+        uses: namespacelabs/nscloud-checkout-action@c79409f8642d7fca9c1169a97f84d7ada5de1f9e # v9.0.2
+        with: {persist-credentials: false, dissociate: true}
+      - &github-checkout
+        if: steps.namespace.outputs.mirror != 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with: {version: '10.34.5'}
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
-          cache: pnpm
+          cache: ${{ steps.namespace.outputs.volume != 'true' && 'pnpm' || '' }}
           cache-dependency-path: js/pnpm-lock.yaml
+      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        if: steps.namespace.outputs.volume == 'true'
+        with: {cache: pnpm}
       - name: Check release tag matches package versions
         if: startsWith(github.ref, 'refs/tags/')
         run: node js/scripts/check-version.mjs "$GITHUB_REF_NAME"
@@ -249,14 +266,19 @@ jobs:
       # the tests only run this server, so it carries no debug information
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - *namespace-large
+      - *mirror-checkout
+      - *github-checkout
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with: {version: '10.34.5'}
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
-          cache: pnpm
+          cache: ${{ steps.namespace.outputs.volume != 'true' && 'pnpm' || '' }}
           cache-dependency-path: js/pnpm-lock.yaml
+      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        if: steps.namespace.outputs.volume == 'true'
+        with: {cache: pnpm}
       - name: Configure Namespace Rust cache
         if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
         run: scripts/ci-rust-volume.sh client-server
@@ -336,7 +358,9 @@ jobs:
     # (releases) and fork pull requests use GitHub's runners.
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - *namespace-large
+      - *mirror-checkout
+      - *github-checkout
       - name: Configure Namespace Rust cache
         if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
         run: scripts/ci-rust-volume.sh node-musl

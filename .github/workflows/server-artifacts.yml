@@ -77,7 +77,9 @@ jobs:
     # The 32 GiB runner leaves 2 GiB of memory for the host.
     container: &builder-container
       image: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
-      options: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }} ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') && '--volume /cache:/cache' || '' }}
+      env:
+        NSC_GIT_MIRROR: ${{ env.NSC_GIT_MIRROR }}
+      options: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }} ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') && '--volume /cache:/cache --volume /gitmirror:/gitmirror' || '' }}
     defaults: &builder-defaults
       run:
         shell: bash
@@ -89,7 +91,19 @@ jobs:
       CARGO_BUILD_JOBS: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
       SPARKLES_ARTIFACT_BUILDER_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
     steps:
-      - &builder-checkout
+      - &namespace-large
+        name: Detect Namespace caches
+        id: namespace
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        shell: bash
+        run: |
+          if [[ -d "${NSC_GIT_MIRROR:-}" ]]; then echo 'mirror=true' >> "$GITHUB_OUTPUT"; fi
+      - &mirror-checkout
+        if: steps.namespace.outputs.mirror == 'true'
+        uses: namespacelabs/nscloud-checkout-action@c79409f8642d7fca9c1169a97f84d7ada5de1f9e # v9.0.2
+        with: {persist-credentials: false, dissociate: true}
+      - &github-checkout
+        if: steps.namespace.outputs.mirror != 'true'
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - &builder-trust
@@ -155,7 +169,9 @@ jobs:
     defaults: *builder-defaults
     env: *builder-env
     steps:
-      - *builder-checkout
+      - *namespace-large
+      - *mirror-checkout
+      - *github-checkout
       - *builder-trust
       - *builder-capacity
       - *builder-python
@@ -215,8 +231,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps: &linux-steps
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with: {persist-credentials: false}
+      - *namespace-large
+      - *mirror-checkout
+      - *github-checkout
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: server-ui, path: ui/build}
       - name: Verify production UI before compilation
@@ -396,7 +413,8 @@ jobs:
         shell: bash
     steps:
       - run: git config --global core.autocrlf false
-      - *builder-checkout
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: {persist-credentials: false}
       - *builder-rust
       - *builder-boxington
       - name: Check Windows storage and catalog

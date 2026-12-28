@@ -47,13 +47,101 @@ class RunnerPolicy(unittest.TestCase):
                     if re.search("uses: (Swatinem/rust-cache|actions/cache/(restore|save))@", step):
                         self.assertIn(HOSTED, step, name)
         ci = (WORKFLOWS / "ci.yml").read_text()
-        self.assertEqual(ci.count("vars.SPARKLES_RUNNER"), 2)
+        self.assertEqual(ci.count("vars.SPARKLES_RUNNER"), 3)
         self.assertIn('tools=$SPARKLES_NVME/nextest/$NEXTEST_VERSION', ci)
         self.assertIn("steps.nextest.outputs.warm != 'true'", ci)
         server = (WORKFLOWS / "server-artifacts.yml").read_text()
-        self.assertIn("&& '--volume /cache:/cache' || ''", server)
+        self.assertIn("&& '--volume /cache:/cache --volume /gitmirror:/gitmirror' || ''", server)
+        self.assertIn("NSC_GIT_MIRROR: ${{ env.NSC_GIT_MIRROR }}", server)
         self.assertEqual(server.count("runs-on: *builder-runner"), 2)
         self.assertLess(server.index("*builder-volume"), server.index("*builder-rust"))
+
+    def test_namespace_checkout_and_fallback(self):
+        for name, uses in (("ci", 1), ("server-artifacts", 3), ("jvm-bindings", 3),
+                           ("node-packages", 3), ("python-wheels", 2)):
+            text = (WORKFLOWS / f"{name}.yml").read_text()
+            with self.subTest(workflow=name):
+                self.assertIn("if: steps.namespace.outputs.mirror == 'true'\n"
+                              "        uses: namespacelabs/nscloud-checkout-action@"
+                              "c79409f8642d7fca9c1169a97f84d7ada5de1f9e # v9.0.2\n"
+                              "        with: {persist-credentials: false", text)
+                self.assertIn("if: steps.namespace.outputs.mirror != 'true'\n"
+                              "        uses: actions/checkout@"
+                              "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0", text)
+                self.assertEqual(text.count("*mirror-checkout\n      - *github-checkout"), uses - 1)
+                self.assertNotIn("namespace-actions/", text)
+                if name != "ci":
+                    self.assertIn("dissociate: true", text)
+                for block in re.split(r"^  [\w-]+:$", text, flags=re.M):
+                    if "id: namespace" not in block:
+                        continue
+                    runner = "SPARKLES_RUNNER_LARGE" if "SPARKLES_RUNNER_LARGE" in block else "SPARKLES_RUNNER"
+                    self.assertIn("id: namespace\n        if: runner.os == 'Linux' && runner.arch == 'X64' && "
+                                  f"runner.environment == 'self-hosted' && startsWith(vars.{runner}, 'namespace-profile-')",
+                                  block)
+                    self.assertIn("!inputs.github-hosted && ", block)
+                    self.assertIn(GUARD.replace("SPARKLES_RUNNER_LARGE", runner), block)
+
+    def test_mirror_and_cache_volume_are_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "output"
+            mountpoint = root / "mountpoint"
+            mountpoint.write_text('#!/bin/sh\ntest "$2" = "$MOUNTED"\n')
+            mountpoint.chmod(0o755)
+            for name in ("ci", "jvm-bindings", "node-packages", "python-wheels", "server-artifacts"):
+                text = (WORKFLOWS / f"{name}.yml").read_text()
+                step = text.split("id: namespace\n", 1)[1].split("\n      - ", 1)[0]
+                script = step.split("|\n", 1)[1]
+                for mirror in ("", directory):
+                    for volume in ("", str(root / "unmounted"), directory):
+                        with self.subTest(workflow=name, mirror=mirror, volume=volume):
+                            output.write_text("")
+                            env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", MOUNTED=directory,
+                                       NSC_GIT_MIRROR=mirror, NSC_CACHE_PATH=volume, GITHUB_OUTPUT=str(output))
+                            subprocess.run(["bash", "-euc", script], check=True, env=env)
+                            lines = output.read_text().splitlines()
+                            self.assertEqual("mirror=true" in lines, bool(mirror))
+                            self.assertEqual("volume=true" in lines, volume == directory and name != "server-artifacts")
+
+    def test_namespace_cache_presets_and_remote_cache_exclusions(self):
+        for name, mode, count in (("ci", None, 1), ("jvm-bindings", "gradle", 1),
+                                  ("node-packages", "pnpm", 2), ("python-wheels", "python", 2)):
+            text = (WORKFLOWS / f"{name}.yml").read_text()
+            steps = [s for s in text.split("\n      - ") if "nscloud-cache-action@" in s]
+            self.assertEqual(len(steps), count, name)
+            for step in steps:
+                self.assertIn("namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0", step)
+                self.assertIn("steps.namespace.outputs.volume == 'true'", step)
+                if mode:
+                    self.assertIn(f"cache: {mode}", step)
+                else:
+                    self.assertIn("format('{0}/.cache', github.workspace) || runner.temp }}/apache-jena-", step)
+                    self.assertEqual(text.count("JENA_HOME: *jena-home"), 2)
+            if mode == "gradle":
+                self.assertIn("cache-disabled: ${{ steps.namespace.outputs.volume == 'true' }}", text)
+            if mode == "pnpm":
+                self.assertEqual(text.count("cache: ${{ steps.namespace.outputs.volume != 'true' && 'pnpm' || '' }}"), 2)
+            if mode is None:
+                self.assertIn("steps.namespace.outputs.volume != 'true'", text.split("id: jena\n")[1].split("with:")[0])
+
+    def test_jena_volume_retries_an_incomplete_download_and_reuses_a_complete_one(self):
+        ci = (WORKFLOWS / "ci.yml").read_text()
+        script = ci.split("name: Download Apache Jena", 1)[1].split("run: |\n", 1)[1].split("\n      - ", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "apache-jena-test").mkdir()
+            curl = root / "curl"
+            curl.write_text('#!/bin/sh\necho download >> calls\nexit "$STATUS"\n')
+            curl.chmod(0o755)
+            (root / "tar").write_text("#!/bin/sh\nexit 0\n")
+            (root / "tar").chmod(0o755)
+            for status in (1, 0, 0):
+                env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", STATUS=str(status),
+                           JENA_HOME=str(root / "apache-jena-test"), JENA_VERSION="test")
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=root, env=env)
+                self.assertEqual(result.returncode, status)
+            self.assertEqual((root / "calls").read_text().splitlines(), ["download", "download"])
 
     def test_no_mount_leaves_the_environment_alone(self):
         self.assertEqual(self.setup_volume("ci", mounted=False), ({}, []))

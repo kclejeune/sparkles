@@ -1725,14 +1725,17 @@ client's test server and Python wheels. The following steps configure
 3. Enable a 50 GB NVMe [Cache Volume](https://namespace.so/docs/solutions/github-actions/caching)
    on that profile. Keep the default repository isolation. In **Show Advanced features**,
    restrict cache updates to `main`. Other branches can read a warm volume and
-   change their local copy without saving those changes.
+   change their local copy without saving those changes. In the profile's
+   caching settings, enable [Git repository checkouts](https://namespace.so/docs/solutions/github-actions/caching/git-checkouts)
+   to attach the repository's Git mirror.
 4. In GitHub **Settings**, open **Secrets and variables**, **Actions**, then
    **Variables**. Set the repository variable `SPARKLES_RUNNER_LARGE` to
    `namespace-profile-sparkles-ci`. The profile supplies both the machine
    size and the volume. Leave `SPARKLES_RUNNER` unset to keep the smaller
    binding jobs on GitHub.
 5. Dispatch **CI** on `main` and check that **Configure Namespace Rust cache**
-   reports a mounted volume. A second run can reuse the toolchain and nextest.
+   reports a mounted volume. Check that `nscloud-checkout-action` ran.
+   A second run can reuse the mirror, toolchain and nextest.
    Check **github-hosted** on a manual run to exercise the fallback.
 
 Removing the large runner variable restores `ubuntu-24.04`. Fork pull requests
@@ -1742,6 +1745,20 @@ requests. Binding release tags and release workflow calls also stay on
 GitHub. Changes, Checks, the optional feature and platform jobs, CI result,
 cache pruning and publishing all use GitHub runners.
 
+The builders use [Namespace checkout](https://namespace.so/docs/actions/nscloud-checkout-action)
+only when the profile provides a Git mirror directory. Otherwise they use
+`actions/checkout`. The manylinux job containers receive `/gitmirror` and
+`NSC_GIT_MIRROR`. Builders that launch Docker after checkout copy the Git
+objects into the checkout so Git also works inside those containers.
+
+All jobs use GitHub's artifact actions so the GitHub UI, installed tests,
+collection jobs and release workflow can read the same files.
+[Namespace uploads](https://github.com/namespace-actions/upload-artifact)
+go to separate storage. Downloading them on GitHub runners would require
+the [Namespace download action](https://github.com/namespace-actions/download-artifact)
+and [OIDC federation](https://namespace.so/docs/federation/github-actions)
+with `id-token: write`.
+
 The large GNU server builder allows 30 GiB of RAM and up to 4 GiB of swap in
 its container. Cargo uses the available CPUs. The GitHub fallback limits the
 container to four CPUs and 14 GiB of RAM and runs one Cargo job for ThinLTO.
@@ -1749,7 +1766,15 @@ The job logs its cgroup limits, memory peak and events around the build.
 
 ### Caches
 
-The profile mounts its volume at `/cache`. Before Rust setup,
+The profile mounts its volume at `/cache`. When `NSC_CACHE_PATH` names a mounted
+volume, [Namespace's cache action](https://namespace.so/docs/actions/nscloud-cache-action)
+stores the versioned Apache Jena distribution, Gradle caches, pnpm store and
+host pip cache there. Without a volume the jobs keep their usual GitHub cache
+settings. The mirror and the build cache work independently.
+
+The action's Rust preset covers Cargo dependencies and build outputs.
+Sparkles also needs separate Rustup and Boxington directories and fixed
+bind mounts for the container builds. Before Rust setup,
 `scripts/ci-rust-volume.sh` places Cargo downloads, Rustup toolchains and
 Boxington objects in separate directories for each build. The Linux CI job
 uses the following paths.
