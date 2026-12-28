@@ -1255,7 +1255,8 @@ pub(crate) fn unpublished_branch_directory(name: &str) -> bool {
 /// Physical branch directories, including retained branches, without unpublished
 /// scratch. Startup and migration use the same enumeration and transient classification
 /// as branch recovery. Directory and entry errors are never silently skipped.
-pub(crate) fn branch_directories(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+#[doc(hidden)]
+pub fn branch_directories(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
     let entries = match std::fs::read_dir(root.join("branches")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

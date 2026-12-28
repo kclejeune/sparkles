@@ -4260,7 +4260,8 @@ pub(crate) fn require_real_dir(path: &Path, what: &str) -> Result<()> {
 }
 
 /// Open an existing regular file at `path` for reading without following symbolic links.
-pub(crate) fn open_nofollow_read(path: &Path, what: &str) -> Result<Option<File>> {
+#[doc(hidden)]
+pub fn open_nofollow_read(path: &Path, what: &str) -> Result<Option<File>> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;

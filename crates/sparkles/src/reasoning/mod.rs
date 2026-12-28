@@ -309,8 +309,14 @@ pub(crate) fn try_read_record(root: &Path) -> Result<Option<ReasoningRecord>> {
 /// The record kept in a database directory, if it has one that reads. The record lives
 /// in the directory, so it survives restarts however the database is opened.
 pub fn read_record(root: &Path) -> Option<ReasoningRecord> {
-    let v: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join(RECORD_FILE)).ok()?).ok()?;
+    decode_record(root, &std::fs::read(root.join(RECORD_FILE)).ok()?)
+}
+
+/// Decode an already opened record with the same compatibility rules as
+/// [`read_record`]. Offline backups must not reopen a checked path.
+#[doc(hidden)]
+pub fn decode_record(root: &Path, bytes: &[u8]) -> Option<ReasoningRecord> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     // The store refused a newer file at open, so this fallback covers a file that does
     // not parse. A record that a newer release wrote is still not used, since it may
     // mean more than this build reads.

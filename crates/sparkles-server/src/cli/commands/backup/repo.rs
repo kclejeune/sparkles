@@ -2489,17 +2489,29 @@ fn print_backups(list: &[BackupSummary]) {
 
 /// `reasoning.json` of a closed database, as the server adds it to a backup: only when
 /// its inferences are not from a later commit than `seq`.
-fn reasoning_file(root: &Path, seq: u64) -> Option<(String, Vec<u8>)> {
-    let mut info = state::read_reasoning_file(root)?;
+fn reasoning_file(root: &Path, seq: u64) -> Result<Option<(String, Vec<u8>)>> {
+    use sparkles::reasoning::{RECORD_FILE, decode_record};
+    use std::io::Read;
+
+    sparkles_backup::restore::check_directory(root)?;
+    let Some(mut file) = sparkles::store::open_nofollow_read(&root.join(RECORD_FILE), RECORD_FILE)?
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let Some(mut info) = decode_record(root, &bytes) else {
+        return Ok(None);
+    };
     if info.commit.is_some_and(|c| c > seq) {
-        return None;
+        return Ok(None);
     }
     // Keep the legacy backup floor without downgrading routed records.
     info.reasoning_format = info.reasoning_format.max(2);
-    Some((
-        "reasoning.json".into(),
-        serde_json::to_vec_pretty(&info).ok()?,
-    ))
+    Ok(Some((
+        RECORD_FILE.into(),
+        serde_json::to_vec_pretty(&info)?,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2542,7 +2554,7 @@ fn create(
         .branch
         .as_ref()
         .map(|b| loc.join("branches").join(b.id.to_string()));
-    let extra = reasoning_file(branch_root.as_deref().unwrap_or(loc), src.commit.seq)
+    let extra = reasoning_file(branch_root.as_deref().unwrap_or(loc), src.commit.seq)?
         .into_iter()
         .collect();
     let o = sparkles_backup::CreateOptions {
@@ -2970,7 +2982,7 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
                     })?);
                     ctl.check()?;
                     let resources = Resources::at_dir(&data);
-                    let license_catalog = export::read(&resources);
+                    let license_catalog = export::read_for_backup(&resources)?;
                     let announced = AtomicBool::new(false);
                     Ok(catalog.run_policy_in_checked(
                         &p,
@@ -3253,7 +3265,7 @@ fn capture_closed(
     sparkles_backup::restore::check_directory(loc)?;
     sparkles_backup::restore::check_directory(&loc.join("dataset.json"))?;
     let (resources, catalog_name) = license.catalog(loc)?;
-    let catalog = export::read(&resources);
+    let catalog = export::read_for_backup(&resources)?;
     let check = |main: &sparkles::store::Store,
                  selected: &sparkles::store::Store,
                  commit: u64|
@@ -3338,7 +3350,7 @@ fn create_catalog(
             .path
             .context("in-memory datasets require a live --server backup")?;
         let src = capture_closed(&path, license, history, &cli)?;
-        let extra = reasoning_file(&path, src.commit.seq).into_iter().collect();
+        let extra = reasoning_file(&path, src.commit.seq)?.into_iter().collect();
         sources.push((
             src,
             sparkles_backup::CreateOptions {
@@ -3425,8 +3437,8 @@ mod tests {
                 record["resolvedProfile"] = json!("rdfs");
             }
             std::fs::write(dir.path().join("reasoning.json"), record.to_string()).unwrap();
-            assert!(reasoning_file(dir.path(), 6).is_none());
-            let (_, bytes) = reasoning_file(dir.path(), 7).unwrap();
+            assert!(reasoning_file(dir.path(), 6).unwrap().is_none());
+            let (_, bytes) = reasoning_file(dir.path(), 7).unwrap().unwrap();
             let archived: J = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(archived["reasoningFormat"], format);
             assert_eq!(archived["requestedProfile"], record["requestedProfile"]);

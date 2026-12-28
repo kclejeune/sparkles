@@ -64,8 +64,22 @@ impl From<BackupCapture> for Source {
 
 fn check_source(dir: &Path) -> Result<()> {
     crate::restore::check_directory(dir)?;
-    // Store::open also reads settings. Reject links before that first read.
-    for (name, _) in sparkles_core::replication::registry::dataset_configs() {
+    // Store::open checks settings in the entire family before selecting a
+    // branch. Refuse links before that first read, including the reasoning
+    // record that the CLI adds separately at the captured commit.
+    check_settings(dir)?;
+    crate::restore::check_directory(&dir.join("branches"))?;
+    for branch in sparkles_core::formats::branch_directories(dir)? {
+        check_settings(&branch)?;
+    }
+    Ok(())
+}
+
+fn check_settings(dir: &Path) -> Result<()> {
+    for name in sparkles_core::replication::registry::dataset_configs()
+        .map(|(name, _)| name)
+        .chain(["reasoning.json"])
+    {
         match std::fs::symlink_metadata(dir.join(name)) {
             Ok(meta) if !meta.is_file() => {
                 return Err(BackupError::invalid_backup(
@@ -144,10 +158,10 @@ impl Source {
         options: &sparkles_core::store::MemoryCaptureOptions,
         check: impl FnOnce(&Store, &Store, u64) -> Result<()>,
     ) -> Result<Source> {
-        check_source(dir)?;
         if branch == "main" {
             return Self::from_closed_dir_checked(dir, false, &Default::default(), check);
         }
+        check_source(dir)?;
         if !dir.join("CURRENT").is_file() {
             return Err(BackupError::new(
                 crate::Code::InvalidRequest,
@@ -161,6 +175,8 @@ impl Source {
                 ..Default::default()
             },
         )?;
+        let id = store.branch_id_of(branch)?;
+        crate::restore::check_directory(&dir.join("branches").join(id.to_string()))?;
         let selected = store.branch(branch)?;
         let mut cap = if selected.snapshot().generation.linked().is_some() {
             selected.materialized_backup_capture("offline", options)?

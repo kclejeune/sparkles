@@ -938,6 +938,10 @@ impl Resources {
             }
             Err(e) => return Err(Error::Unreadable(format!("{}: {e}", path.display()))),
         };
+        Self::read_file(path, file)
+    }
+
+    fn read_file(path: &Path, file: std::fs::File) -> Result<CatalogFile> {
         // read at most one byte past the limit, so an oversized file is refused without
         // reading it whole
         let mut bytes = Vec::new();

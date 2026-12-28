@@ -2997,6 +2997,101 @@ fn remote_commands_wait_for_tasks_and_restore_the_server_offline() {
 
 #[cfg(unix)]
 #[test]
+fn offline_capture_refuses_linked_license_catalogs_even_under_warn() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        catalog.create("wiki", &Default::default()).unwrap();
+    }
+    // A partial run never reaches the whole-server file capture. The license
+    // lookup itself must refuse the link before it can warn and continue.
+    let capture = |extra: &[&str]| {
+        let mut args = vec![
+            "backup",
+            "create",
+            "--data",
+            s(&data),
+            "--dataset",
+            "wiki",
+            "--repo",
+            "memory://",
+        ];
+        args.extend_from_slice(extra);
+        run_in(h, &args)
+    };
+    let external = h.join("external");
+    fs::create_dir(&external).unwrap();
+    let target = h.join("catalog");
+    fs::write(&target, r#"{"format":1,"resources":[]}"#).unwrap();
+    for (root, args) in [
+        (&data, vec![]),
+        (&external, vec!["--license-catalog", s(&external)]),
+    ] {
+        let path = root.join("resources.json");
+        symlink(&target, &path).unwrap();
+        let output = capture(&args);
+        assert!(!output.status.success());
+        let message = stderr(&output);
+        assert!(
+            message.contains("resources.json") && message.contains("symbolic link"),
+            "{message}"
+        );
+        fs::remove_file(&path).unwrap();
+        fs::copy(&target, path).unwrap();
+        let output = capture(&args);
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_capture_refuses_linked_reasoning_records_before_open() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let db = database(h);
+    let root = Path::new(&db);
+    let branch = {
+        let store = sparkles::store::Store::open(root, Default::default()).unwrap();
+        store.create_branch("work", &Default::default()).unwrap();
+        root.join("branches")
+            .join(store.branch_id_of("work").unwrap().to_string())
+    };
+    let target = h.join("record");
+    fs::write(&target, r#"{"reasoningFormat":2,"profile":"rdfs","commit":0,"inferred":1,"at":"2026-01-01T00:00:00Z"}"#).unwrap();
+    for (dir, name) in [(root, "main"), (branch.as_path(), "work")] {
+        let record = dir.join("reasoning.json");
+        let args = [
+            "backup",
+            "create",
+            "--loc",
+            &db,
+            "--branch",
+            name,
+            "--repo",
+            "memory://",
+        ];
+        symlink(&target, &record).unwrap();
+        let output = run_in(h, &args);
+        assert!(!output.status.success());
+        let message = stderr(&output);
+        assert!(
+            message.contains("reasoning.json") && message.contains("symbolic link"),
+            "{message}"
+        );
+        fs::remove_file(&record).unwrap();
+        fs::copy(&target, record).unwrap();
+        expect(h, &args, 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn offline_capture_refuses_links_before_writing_or_reading_through_them() {
     use std::{fs, os::unix::fs::symlink};
     let home = tempfile::tempdir().unwrap();

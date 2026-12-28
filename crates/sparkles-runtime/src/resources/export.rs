@@ -71,7 +71,28 @@ pub fn http(policy: Policy, blocked: bool, surface: &'static str) -> ApiResult<W
 }
 
 pub fn read(resources: &Resources) -> Option<Arc<CatalogFile>> {
-    match resources.read_for_export() {
+    export_catalog(resources.read_for_export())
+}
+
+/// An offline repository capture must reject linked files even under the
+/// warning-only license policy. Decode the checked descriptor without reopening it.
+#[cfg(feature = "backup")]
+pub fn read_for_backup(resources: &Resources) -> anyhow::Result<Option<Arc<CatalogFile>>> {
+    let Some(dir) = resources.data_dir() else {
+        return Ok(read(resources));
+    };
+    sparkles_backup::restore::check_directory(dir)?;
+    let path = dir.join(super::FILE);
+    let Some(file) = sparkles::store::open_nofollow_read(&path, super::FILE)? else {
+        return Ok(Some(Arc::default()));
+    };
+    Ok(export_catalog(
+        Resources::read_file(&path, file).map(Arc::new),
+    ))
+}
+
+fn export_catalog(result: super::Result<Arc<CatalogFile>>) -> Option<Arc<CatalogFile>> {
+    match result {
         Ok(catalog) => Some(catalog),
         Err(error) => {
             tracing::debug!(target: "sparkles::resources", detail = %super::message(&error), "export catalog read failed");
