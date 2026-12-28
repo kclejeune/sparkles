@@ -1645,6 +1645,13 @@ fn r2_finding6_thrift_decimal_scale_and_triple_nesting_bounds() {
                 xsd::DECIMAL
             )))]]
         );
+        let mut borrowed: Vec<Vec<Option<Term>>> = Vec::new();
+        parse_sparql_thrift_borrowed::<Error>(&bytes, |r| {
+            borrowed.push(r.iter().map(|c| c.map(|c| c.into_owned())).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(borrowed, rows);
     }
     for boundary in [-1000, 1000] {
         let bytes = make_thrift_decimal_row(1, boundary);
@@ -1667,6 +1674,8 @@ fn r2_finding6_thrift_decimal_scale_and_triple_nesting_bounds() {
             parse_sparql_thrift_owned::<Error>(&bytes, |_| Ok(())).is_err(),
             "scale {bad_scale} should have been rejected"
         );
+        let e = parse_sparql_thrift_borrowed::<Error>(&bytes, |_| Ok(())).unwrap_err();
+        assert!(e.to_string().contains("decimal scale"), "{e}");
     }
 
     // Deeply nested triple terms beyond MAX_TRIPLE_DEPTH (64) rejected cleanly in XML & Thrift.

@@ -1361,6 +1361,9 @@
   than the file can hold is refused before memory is allocated for them.
 - **`sparkles check`.** A block offset or first key length near the 64-bit limit is
   reported as damage instead of stopping the check with a panic.
+- **Decimals in Thrift results.** `parse_sparql_thrift_borrowed` reads a cell that holds a
+  decimal in Jena's value encoding, as `parse_sparql_thrift_owned` does. It refused such a
+  cell, or left the decimal out when the cell held another field too.
 - **Delta vocabulary.** A `delta.vocab` file cut inside the reserved bytes of its header
   reads as empty, as any other torn header does, instead of stopping `sparkles check` with
   a panic.
