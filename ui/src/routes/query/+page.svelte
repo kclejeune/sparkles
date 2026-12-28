@@ -7,7 +7,7 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
-  import { hasOpenModal, isMacPlatform, keymap, matches } from '$lib/keymap';
+  import { formatShortcut, hasOpenModal, isMacPlatform, keymap, matches } from '$lib/keymap';
   import { Kbd } from '$components/ui/kbd';
   import { launcher, useCommands, useProvider } from '$lib/launcher.svelte';
   import { askThread, useAskContext } from '$lib/ask-thread.svelte';
@@ -986,7 +986,7 @@
       (source === 'editor' && (isMac ? e.ctrlKey : e.metaKey)) ||
       e.target !== document.activeElement ||
       launcher.open ||
-      document.querySelector('dialog[open]')
+      hasOpenModal()
     )
       return;
     runCommand(source);
@@ -3795,17 +3795,6 @@
         savedOpen = optionsOpen = formatMenuOpen = false;
         return;
       }
-      // Mod+Enter runs the active query from anywhere on the Query page (outside other inputs/dialogs)
-      if (
-        matches(e, 'query.run') &&
-        !el?.closest?.('input, textarea, select, [contenteditable], .cm-editor')
-      ) {
-        if (!e.repeat && canRun('editor')) {
-          e.preventDefault();
-          void runCommand('editor');
-        }
-        return;
-      }
       // Alt+P outside the editor (whose own keymap has it): the pane, or back to the editor
       if (matches(e, 'query.pattern') && !el?.closest?.('.cm-editor')) {
         e.preventDefault();
@@ -4285,7 +4274,7 @@
           <button
             class="btn sm"
             aria-pressed={askThread.open}
-            title="Ask a question beside the editor ({keymap['ask.open']})"
+            title="Ask a question beside the editor ({formatShortcut(keymap['ask.open'])})"
             onmousedown={(e) => {
               if (!askThread.open) e.preventDefault();
             }}
@@ -4299,7 +4288,9 @@
           class="btn sm"
           aria-pressed={patternOpen}
           aria-label="Pattern"
-          title="Show the query's pattern beside the editor ({keymap['query.pattern']})"
+          title="Show the query's pattern beside the editor ({formatShortcut(
+            keymap['query.pattern'],
+          )})"
           onclick={() => (patternOpen ? (patternOpen = false) : void togglePattern('page'))}
         >
           <Icon name="graph" size={13} /><span class="lbl">Pattern</span>
@@ -4309,7 +4300,7 @@
             class="btn sm format"
             onclick={() => formatQuery()}
             disabled={!active.query.trim() || formatting}
-            title="Format ({keymap['query.format']})"
+            title="Format ({formatShortcut(keymap['query.format'])})"
           >
             <Icon name="wand" size={14} /><span class="lbl">Format</span>
           </button>
@@ -4680,7 +4671,7 @@
           {/if}
         {/if}
         <p class="faint">
-          <Kbd binding="query.run" size="xs" /> runs the active query. Type a prefix like
+          <Kbd binding="query.run" size="xs" /> in the editor runs its text. Type a prefix like
           <span class="mono">foaf:</span> for completions; missing PREFIX lines are added for you.
         </p>
       </div>
@@ -5438,7 +5429,9 @@
                   <button
                     class="btn sm"
                     aria-pressed={pathsOpen}
-                    title="Find paths between two entities ({keymap['query.paths']})"
+                    title="Find paths between two entities ({formatShortcut(
+                      keymap['query.paths'],
+                    )})"
                     onclick={() => (pathsOpen ? closePaths() : openPaths())}
                     ><Icon name="route" size={13} /> Paths</button
                   >

@@ -935,7 +935,7 @@
   <p class="sr-only" id="pattern-keys">
     Tab moves through the pattern in text order, arrow keys move to the nearest element, Shift with
     an arrow moves a node, Enter opens its panel, Delete removes it, O toggles optional, N adds a
-    node, E adds an edge from the focused node or in the focused group, F adds a filter on the
+    node, Shift+E adds an edge from the focused node or in the focused group, F adds a filter on the
     focused variable, and Escape returns to the editor.{overlay
       ? ' With the plan on the pattern, J moves through the joins in the order they run, and T switches between rows and time.'
       : ''}

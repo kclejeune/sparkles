@@ -279,7 +279,8 @@
 }
 /* Data grids keep their measured rows. Standalone controls get a full touch target. */
 @media (pointer: coarse), (max-width: 760px) {
-  :root {
+  :root,
+  :root[data-density='compact'] {
     --ctl-h: 36px;
     --ctl-h-sm: 30px;
     --target-size: 44px;
@@ -1252,12 +1253,36 @@
     background: var(--hover);
   }
   @media (pointer: coarse), (max-width: 760px) {
-    :is(.topbar, dialog, .toolbar, .workbench, .page-actions, .cell-actions) {
+    :is(
+      .topbar,
+      dialog,
+      [data-slot='sheet-content'],
+      [data-slot='dialog-content'],
+      .toolbar,
+      .workbench,
+      .page-actions,
+      .cell-actions
+    ) {
       --ctl-h: var(--target-size);
       --ctl-h-sm: var(--target-size);
     }
-    :is(.topbar, dialog, .toolbar, .workbench, .page-actions, .cell-actions) .btn {
+    :is(
+        .topbar,
+        dialog,
+        [data-slot='sheet-content'],
+        [data-slot='dialog-content'],
+        .toolbar,
+        .workbench,
+        .page-actions,
+        .cell-actions
+      )
+      .btn {
       min-width: var(--target-size);
+    }
+    [data-slot='sheet-close'],
+    [data-slot='dialog-close'] {
+      min-width: var(--target-size);
+      min-height: var(--target-size);
     }
     .dropdown-item,
     details.disclosure > summary {

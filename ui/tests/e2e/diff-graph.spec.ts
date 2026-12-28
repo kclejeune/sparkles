@@ -104,6 +104,6 @@ open('A14: the overview compares the last two commits', async ({ page }) => {
   await slider.getByRole('button', { name: 'Compare' }).click();
   const g = await (await grouped).json();
   expect(g.from.commit.seq).toBe(third);
-  await page.keyboard.press('l');
+  await page.keyboard.press('Shift+O');
   await expect(page.getByRole('row', { name: /Person.*\+600/ })).toBeVisible();
 });

@@ -138,8 +138,48 @@
       else void goto(full);
     };
 
+    const seenPending = new WeakSet<KeyboardEvent>();
+
+    // Intercept pending `G` chords in the capture phase so second keys (e.g. `G B` on the
+    // embedding map) and `Escape` take precedence over document- or element-level page handlers.
+    const onKeyDownCapture = (e: KeyboardEvent) => {
+      if (!tracker.pending || e.defaultPrevented || e.isComposing) return;
+
+      // Cancel any pending G chord immediately if focus entered a typing target, modal, or launcher.
+      if (isTypingTarget(e.target) || launcher.open || hasOpenModal()) {
+        tracker.cancel();
+        return;
+      }
+
+      seenPending.add(e);
+
+      // `?` opens the Keyboard Shortcuts help sheet and cancels the pending chord.
+      if (matches(e, 'global.shortcuts')) {
+        tracker.cancel();
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const active =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        shortcutsSheet.show(active);
+        return;
+      }
+
+      const result = tracker.handleKey(e);
+      if (result.kind === 'cancelled') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+      } else if (result.kind === 'matched') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        navigateTo(result.route.href);
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing) return;
+      if (seenPending.has(e) || e.defaultPrevented || e.isComposing) return;
 
       // Cancel any pending G chord immediately if focus entered a typing target, modal, or launcher.
       if (isTypingTarget(e.target) || launcher.open || hasOpenModal()) {
@@ -160,11 +200,6 @@
       const result = tracker.handleKey(e);
       if (result.kind === 'pending') {
         e.preventDefault();
-      } else if (result.kind === 'cancelled') {
-        e.preventDefault();
-      } else if (result.kind === 'matched') {
-        e.preventDefault();
-        navigateTo(result.route.href);
       }
     };
 
@@ -178,6 +213,7 @@
       if (tracker.pending) tracker.cancel();
     };
 
+    window.addEventListener('keydown', onKeyDownCapture, true);
     window.addEventListener('keydown', onKeyDown);
     document.addEventListener('focusin', onFocusIn, true);
     window.addEventListener('blur', onBlur);
@@ -185,6 +221,7 @@
     return () => {
       tracker.destroy();
       shortcutsSheet.pendingChord = null;
+      window.removeEventListener('keydown', onKeyDownCapture, true);
       window.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('focusin', onFocusIn, true);
       window.removeEventListener('blur', onBlur);

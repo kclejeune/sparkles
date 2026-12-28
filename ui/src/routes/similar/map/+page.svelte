@@ -43,7 +43,7 @@
   import { CommunityState } from '$lib/embedding-communities.svelte';
   import * as ex from '$lib/explore';
   import { fmtInt, fmtMs } from '$lib/format';
-  import { keymap } from '$lib/keymap';
+  import { formatShortcut, keymap } from '$lib/keymap';
   import { lensSwatch, OTHER } from '$lib/lens';
   import { displayIri } from '$lib/rdf';
   import { selection, SELECTION_CAP } from '$lib/selection.svelte';
@@ -840,7 +840,7 @@
           class="select"
           bind:value={() => colourBy, setColourBy}
           aria-label="Colour by"
-          title="{keymap['embedding.leiden']} toggles Leiden communities"
+          title="{formatShortcut(keymap['embedding.leiden'])} toggles Leiden communities"
         >
           <option value="class">Class</option>
           <option value="predicate">Predicate</option>

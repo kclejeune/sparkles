@@ -126,7 +126,7 @@ test('opening a second class of the overview keeps its spinner', async ({ page }
   await page.goto('/ui/explore?ds=org');
   const overview = page.getByTestId('overview');
   await expect(overview).toBeVisible();
-  await page.keyboard.press('l');
+  await page.keyboard.press('Shift+O');
   const open = overview.getByRole('table').getByRole('button', { name: /^Open/ });
   await expect(open.nth(1)).toBeVisible();
   const newer = await hold(page, '**/api/v1/datasets/org/graph/groups', (r) => r.fallback());

@@ -105,7 +105,7 @@
   import { getForm } from '$lib/forms-api';
   import ValidationSource from '$components/ValidationSource.svelte';
   import { type Badge, type GuardProbe, type VResult } from '$lib/validation-overlay';
-  import { keymap } from '$lib/keymap';
+  import { formatShortcut, keymap } from '$lib/keymap';
   import { load as loadPref, loadRaw, save as savePref } from '$lib/storage';
   import {
     launcher,
@@ -3013,7 +3013,9 @@
                 class="btn sm"
                 aria-pressed={pathsOpen}
                 aria-label="Paths"
-                title="Find the paths between two entities ({keymap['explore.paths']})"
+                title="Find the paths between two entities ({formatShortcut(
+                  keymap['explore.paths'],
+                )})"
                 onclick={() => (pathsOpen ? closePaths() : openPaths())}
                 ><Icon name="route" size={13} /><span class="lbl">Paths</span></button
               >
@@ -3028,7 +3030,7 @@
                     disabled={pathsOpen}
                     title={pathsOpen
                       ? 'Close the path finder to show the graph on a map'
-                      : `Show the drawn entities on a map, with arcs for their relations (${keymap['explore.map']})`}
+                      : `Show the drawn entities on a map, with arcs for their relations (${formatShortcut(keymap['explore.map'])})`}
                     onclick={() => setCanvasMode('map')}><Icon name="map" size={13} /> Map</button
                   >
                 </div>
@@ -3063,9 +3065,9 @@
                   class="btn sm facets-toggle"
                   aria-pressed={facetsOpen}
                   aria-label="Facets"
-                  title="Histograms of the properties of the entities, which brush the graph ({keymap[
-                    'explore.facets'
-                  ]})"
+                  title="Histograms of the properties of the entities, which brush the graph ({formatShortcut(
+                    keymap['explore.facets'],
+                  )})"
                   onclick={toggleFacets}
                   ><Icon name="filter" size={13} /><span class="lbl">Facets</span></button
                 >
@@ -3073,9 +3075,9 @@
                   class="btn sm"
                   aria-pressed={filtersOpen}
                   aria-label="Filters"
-                  title="Choose which edge types, classes and nodes are drawn ({keymap[
-                    'explore.filters'
-                  ]})"
+                  title="Choose which edge types, classes and nodes are drawn ({formatShortcut(
+                    keymap['explore.filters'],
+                  )})"
                   onclick={toggleFilters}
                   ><Icon name="sliders" size={13} /><span class="lbl">Filters</span></button
                 >
@@ -3083,9 +3085,9 @@
                   class="btn sm"
                   aria-pressed={graphTimeOpen}
                   aria-label="Graph history"
-                  title="Move the whole graph through the commits ({keymap[
-                    'explore.graphHistory'
-                  ]})"
+                  title="Move the whole graph through the commits ({formatShortcut(
+                    keymap['explore.graphHistory'],
+                  )})"
                   onclick={() => (graphTimeOpen ? closeGraphTime() : openGraphTime())}
                   ><Icon name="clock" size={13} /><span class="lbl">History</span></button
                 >
@@ -3626,7 +3628,9 @@
                   {/if}
                   <button
                     class="btn sm"
-                    title="Find paths from this resource ({keymap['explore.paths']})"
+                    title="Find paths from this resource ({formatShortcut(
+                      keymap['explore.paths'],
+                    )})"
                     onclick={() => openPaths({ from: n.id })}
                     ><Icon name="route" size={13} /> Paths from here</button
                   >

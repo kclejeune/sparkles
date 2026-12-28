@@ -5227,7 +5227,7 @@ graph algorithm wrote back. Numbers with more than eight distinct values are col
 to five ranges of equal count. The legend names the eight largest categories with their
 counts and puts the rest under "other".
 
-**Leiden communities** under **Colour by**, or `Shift+M`, runs the
+**Leiden communities** under **Colour by**, or `Shift+C`, runs the
 [Leiden algorithm](API.md#graph-algorithms) over the dataset and colours each point by its
 community. **Relations** chooses what joins the entities, which is every relation between
 resources, a list of predicates or a stored projection. **Resolution** gives more and

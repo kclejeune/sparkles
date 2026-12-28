@@ -81,6 +81,28 @@ describe('keymap registry uniqueness and scoping', () => {
     );
   });
 
+  it('reports every conflicting sequence when a single-key binding collides with multiple sequences sharing a prefix', () => {
+    const conflicts = findKeymapConflicts([
+      { id: 'nav.query', chord: 'G Q', scope: 'global' },
+      { id: 'nav.browse', chord: 'G B', scope: 'global' },
+      { id: 'browse.edit', chord: 'G', scope: 'browse' },
+    ]);
+    expect(conflicts).toEqual([
+      {
+        chord: 'G',
+        a: 'browse.edit',
+        b: 'nav.query',
+        reason: 'single-key binding collides with sequence prefix "G"',
+      },
+      {
+        chord: 'G',
+        a: 'browse.edit',
+        b: 'nav.browse',
+        reason: 'single-key binding collides with sequence prefix "G"',
+      },
+    ]);
+  });
+
   it('allows identical actions across distinct non-global scopes (e.g. undo/redo/history/paths)', () => {
     const entries: KeymapEntry[] = [
       { id: 'query.history', chord: 'H', scope: 'query', section: 'Query', label: 'History' },

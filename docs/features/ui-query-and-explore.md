@@ -46,7 +46,7 @@ GeoSPARQL results open a **Map** tab built on MapLibre GL JS with an offline Nat
 
 ![World map showing predicate-coloured great-circle arcs from Dubai across six continents](../images/map-arcs.png)
 
-The **Embedding map** at `/ui/similar/map` projects vector indexes to 2D using PCA or force layout, sampling above 50,000 entities and caching projections on disk for persistent datasets. Points colour by class, predicate value, or Leiden community (`Shift+M`), and lasso selection sends clusters straight to **Use in query** or **Open as graph**.
+The **Embedding map** at `/ui/similar/map` projects vector indexes to 2D using PCA or force layout, sampling above 50,000 entities and caching projections on disk for persistent datasets. Points colour by class, predicate value, or Leiden community (`Shift+C`), and lasso selection sends clusters straight to **Use in query** or **Open as graph**.
 
 ![Embedding map projecting 6,000 freight shipment vectors to 2D with lasso selection](../images/embedding-map.png)
 

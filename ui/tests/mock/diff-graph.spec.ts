@@ -256,9 +256,9 @@ test('A14: the overview compares commit 3 with commit 4', async ({ page }) => {
   const g = await (await grouped).json();
   expect(g.from.commit.seq).toBe(3);
   // the list view names the change of each class
-  await page.keyboard.press('l');
+  await page.keyboard.press('Shift+O');
   await expect(page.getByRole('row', { name: /Person.*\+600/ })).toBeVisible();
-  await page.keyboard.press('l');
+  await page.keyboard.press('Shift+O');
   await expect(slider.locator('[role="status"]')).toHaveText(
     'Commit 4: 1,200 added, 0 removed since commit 3',
   );
@@ -305,9 +305,9 @@ test('the overview plays a time-lapse from grouped diffs with its positions held
   await expect(right).toHaveAttribute('aria-valuenow', '4', { timeout: 60_000 });
   await expect(slider.locator('[role="status"]')).toHaveText('Commit 4: 1,200 added, 0 removed');
   expect(grouped.length).toBeGreaterThanOrEqual(3);
-  await page.keyboard.press('l');
+  await page.keyboard.press('Shift+O');
   await expect(page.getByRole('row', { name: /Person.*\+600/ })).toBeVisible();
-  await page.keyboard.press('l');
+  await page.keyboard.press('Shift+O');
   // Shift+H closes it and the overview reads the head again
   await page.keyboard.press('Shift+H');
   await expect(slider).toHaveCount(0);

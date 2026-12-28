@@ -1032,10 +1032,10 @@ SELECT ?person ?name WHERE {
   await page.keyboard.press('Enter');
   await expect(pane.getByTestId('pattern-live')).toContainText('waiting for an edge');
   await pane.getByRole('button', { name: 'Fit to view' }).click();
-  // E on ?person opens the predicate picker
+  // Shift+E on ?person opens the predicate picker
   await canvas.focus();
   await expect(pane.getByTestId('pattern-focus')).toContainText('?person');
-  await page.keyboard.press('e');
+  await page.keyboard.press('Shift+E');
   await pane.getByLabel('To', { exact: true }).fill('?team');
   await pane.getByLabel('Predicate', { exact: true }).focus();
   await expect(pane.getByRole('option').first()).toContainText('used by the class');

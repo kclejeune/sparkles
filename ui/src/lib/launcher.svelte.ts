@@ -10,6 +10,7 @@
 
 import { onMount, tick } from 'svelte';
 import { hasOpenModal, keymap, matches, shortcutTokens, type Binding } from './keymap';
+import { shortcutsSheet } from './shortcuts.svelte';
 
 /** One row of the launcher's list. */
 export interface LauncherItem {
@@ -376,7 +377,15 @@ export function useKeymap(
   useCommands(() => commands.map((c) => ({ ...c, shortcut: keymap[c.id] })));
   onMount(() => {
     function keydown(e: KeyboardEvent) {
-      if (e.repeat || launcher.open || hasOpenModal() || isTypingTarget(e.target)) return;
+      if (
+        e.defaultPrevented ||
+        e.repeat ||
+        launcher.open ||
+        hasOpenModal() ||
+        shortcutsSheet.pendingChord ||
+        isTypingTarget(e.target)
+      )
+        return;
       const command = commands.find(
         (c) => matches(e, c.id) && (!c.active || c.active()) && (!c.accepts || c.accepts(e)),
       );

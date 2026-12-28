@@ -14,8 +14,9 @@ import DisplayMenu from './components/DisplayMenu.svelte';
 import KeyboardShortcutsDialog from './components/KeyboardShortcutsDialog.svelte';
 import { Kbd } from './components/ui/kbd';
 import { iriForm } from './iri-form.svelte';
-import { KEYMAP_REGISTRY } from './keymap';
+import { hasOpenModal, KEYMAP_REGISTRY } from './keymap';
 import { launcher } from './launcher.svelte';
+import ScopedKeymapFixture from './ScopedKeymap.test-fixture.svelte';
 import { shortcutsSheet } from './shortcuts.svelte';
 
 const mounted: ReturnType<typeof mount>[] = [];
@@ -223,6 +224,162 @@ describe('? Keyboard Shortcuts sheet and G chord navigation', () => {
     pressKey(window, 'e');
     await settle();
     expect(onnavigate).not.toHaveBeenCalled();
+  });
+
+  it('gives pending G chords precedence over real document-level useKeymap handlers and page Escape handlers', async () => {
+    const onnavigate = vi.fn();
+    const onBox = vi.fn();
+    const onLasso = vi.fn();
+    const onEdit = vi.fn();
+    const onPageEscape = vi.fn();
+    const onDocEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onPageEscape();
+    };
+    document.addEventListener('keydown', onDocEscape);
+
+    try {
+      mountIntoBody(KeyboardShortcutsDialog, {
+        mac: false,
+        pathname: '/ui/similar/map',
+        onnavigate,
+      });
+      mountIntoBody(ScopedKeymapFixture, { onBox, onLasso, onEdit });
+
+      const target = document.createElement('button');
+      target.type = 'button';
+      target.textContent = 'Canvas focus';
+      document.body.appendChild(target);
+      target.focus();
+
+      // G then B on the embedding map navigates to Browse instead of toggling Box selection
+      pressKey(target, 'g');
+      await settle();
+      expect(shortcutsSheet.pendingChord).toBe('G');
+      pressKey(target, 'b');
+      await settle();
+      expect(onnavigate).toHaveBeenCalledWith('/ui/browse?ds=uni');
+      expect(onBox).not.toHaveBeenCalled();
+      expect(shortcutsSheet.pendingChord).toBeNull();
+
+      // G then E navigates to Explore instead of triggering browse.edit
+      onnavigate.mockClear();
+      pressKey(target, 'g');
+      await settle();
+      pressKey(target, 'e');
+      await settle();
+      expect(onnavigate).toHaveBeenCalledWith('/ui/explore?ds=uni');
+      expect(onEdit).not.toHaveBeenCalled();
+
+      // Plain B without a pending G chord still triggers embedding.box
+      pressKey(target, 'b');
+      await settle();
+      expect(onBox).toHaveBeenCalledTimes(1);
+
+      // G then Escape cancels the pending chord without letting Escape reach page handlers
+      onnavigate.mockClear();
+      pressKey(target, 'g');
+      await settle();
+      expect(shortcutsSheet.pendingChord).toBe('G');
+      pressKey(target, 'Escape');
+      await settle();
+      expect(shortcutsSheet.pendingChord).toBeNull();
+      expect(onPageEscape).not.toHaveBeenCalled();
+      expect(onnavigate).not.toHaveBeenCalled();
+
+      // Plain Escape reaches page handlers once no chord is pending
+      pressKey(target, 'Escape');
+      await settle();
+      expect(onPageEscape).toHaveBeenCalledTimes(1);
+
+      // G then G cancels cleanly without immediately re-arming a pending chord
+      pressKey(target, 'g');
+      await settle();
+      expect(shortcutsSheet.pendingChord).toBe('G');
+      pressKey(target, 'g');
+      await settle();
+      expect(shortcutsSheet.pendingChord).toBeNull();
+    } finally {
+      document.removeEventListener('keydown', onDocEscape);
+    }
+  });
+
+  it('guards visible ARIA role="dialog" and aria-modal="true" containers without data-state', async () => {
+    const onnavigate = vi.fn();
+    const onBox = vi.fn();
+    mountIntoBody(KeyboardShortcutsDialog, { mac: false, onnavigate });
+    mountIntoBody(ScopedKeymapFixture, { onBox });
+
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    expect(hasOpenModal()).toBe(false);
+
+    // Closed native dialog, closed bits-ui dialog, hidden dialogs, and non-modal inspector do not block
+    const closedNative = document.createElement('dialog');
+    closedNative.setAttribute('role', 'dialog');
+    const closedBits = document.createElement('div');
+    closedBits.setAttribute('role', 'dialog');
+    closedBits.setAttribute('data-state', 'closed');
+    const hiddenAttr = document.createElement('div');
+    hiddenAttr.setAttribute('role', 'dialog');
+    hiddenAttr.hidden = true;
+    const displayNone = document.createElement('div');
+    displayNone.setAttribute('role', 'dialog');
+    displayNone.style.display = 'none';
+    const visibilityHidden = document.createElement('div');
+    visibilityHidden.setAttribute('role', 'dialog');
+    visibilityHidden.style.visibility = 'hidden';
+    const ariaHidden = document.createElement('div');
+    ariaHidden.setAttribute('role', 'dialog');
+    ariaHidden.setAttribute('aria-hidden', 'true');
+    const nonModal = document.createElement('div');
+    nonModal.setAttribute('role', 'dialog');
+    nonModal.setAttribute('aria-modal', 'false');
+    document.body.append(
+      closedNative,
+      closedBits,
+      hiddenAttr,
+      displayNone,
+      visibilityHidden,
+      ariaHidden,
+      nonModal,
+    );
+    expect(hasOpenModal()).toBe(false);
+
+    // Visible ARIA role="dialog" without data-state (e.g. LensMenu or PatternPane sheet) blocks shortcuts
+    const lensPanel = document.createElement('div');
+    lensPanel.setAttribute('role', 'dialog');
+    lensPanel.setAttribute('aria-label', 'Lenses');
+    document.body.appendChild(lensPanel);
+    expect(hasOpenModal()).toBe(true);
+
+    pressKey(trigger, '?', { shiftKey: true });
+    pressKey(trigger, 'g');
+    pressKey(trigger, 'q');
+    pressKey(trigger, 'b');
+    await settle();
+    expect(document.querySelector('[data-testid="shortcuts-dialog"]')).toBeNull();
+    expect(shortcutsSheet.pendingChord).toBeNull();
+    expect(onnavigate).not.toHaveBeenCalled();
+    expect(onBox).not.toHaveBeenCalled();
+
+    lensPanel.remove();
+    expect(hasOpenModal()).toBe(false);
+
+    // Visible aria-modal="true" container without role="dialog" also blocks shortcuts
+    const ariaModal = document.createElement('div');
+    ariaModal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(ariaModal);
+    expect(hasOpenModal()).toBe(true);
+    ariaModal.remove();
+    expect(hasOpenModal()).toBe(false);
+
+    // Once dialogs are closed, shortcuts resume normally
+    pressKey(trigger, 'b');
+    await settle();
+    expect(onBox).toHaveBeenCalledTimes(1);
   });
 });
 

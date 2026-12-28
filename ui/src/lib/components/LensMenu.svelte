@@ -149,7 +149,7 @@
   }
 
   import { useKeymap } from '$lib/launcher.svelte';
-  import { keymap } from '$lib/keymap';
+  import { ariaKeyShortcuts, formatShortcut, keymap } from '$lib/keymap';
   useKeymap([
     {
       id: 'lens.menu',
@@ -191,7 +191,7 @@
     aria-haspopup="dialog"
     aria-expanded={open}
     aria-controls={`lens-panel-${uid}`}
-    title="Size, colour, badge and edge lenses ({keymap['lens.menu']})"
+    title="Size, colour, badge and edge lenses ({formatShortcut(keymap['lens.menu'])})"
     onclick={() => (open ? hide() : show())}
     ><Icon name="layers" size={13} /> Lenses{#if count}<span
         class="count"
@@ -239,7 +239,7 @@
               id={`lens-${uid}-${ch}`}
               class="select sm"
               value={selectValue(ch)}
-              aria-keyshortcuts={keymap[`lens.${ch}`]}
+              aria-keyshortcuts={ariaKeyShortcuts(keymap[`lens.${ch}`])}
               onchange={(e) => choose(ch, (e.currentTarget as HTMLSelectElement).value as LensId)}
             >
               {#each options(ch) as o (o.id)}
@@ -399,7 +399,8 @@
       {#if extra}{@render extra()}{/if}
       <p class="note faint">These views are computed for this picture and are not saved.</p>
       <p class="note faint keys">
-        {keymap['lens.size']} to {keymap['lens.edge']} turn a channel off and on again.
+        {formatShortcut(keymap['lens.size'])} to {formatShortcut(keymap['lens.edge'])} turn a channel
+        off and on again.
       </p>
     </div>
   {/if}

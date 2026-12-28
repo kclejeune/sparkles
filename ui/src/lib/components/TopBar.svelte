@@ -265,7 +265,7 @@
     align-items: center;
     justify-content: space-between;
     min-height: max(40px, var(--target-size));
-    padding-right: var(--sp-8);
+    padding-right: max(var(--sp-8), calc(var(--target-size) + var(--sp-2)));
   }
   .drawer-head .brand {
     width: auto;

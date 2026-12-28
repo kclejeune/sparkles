@@ -601,14 +601,37 @@ export function ariaKeyShortcuts(chord: string, mac = isMacPlatform()): string {
     .join(' ');
 }
 
-/** Whether any native `<dialog>` or bits-ui modal Dialog/Sheet/AlertDialog is currently open. */
+function isVisibleDialog(el: Element, doc: Document): boolean {
+  if (el.tagName === 'DIALOG' && !el.hasAttribute('open')) return false;
+  if (el.getAttribute('data-state') === 'closed') return false;
+  if (el.getAttribute('aria-modal') === 'false') return false;
+  if (el.closest('[hidden], [aria-hidden="true"], [data-state="closed"]')) return false;
+  const view = doc.defaultView;
+  if (view && typeof view.getComputedStyle === 'function') {
+    const style = view.getComputedStyle(el);
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse'
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether any native `<dialog>` or visible ARIA/bits-ui modal dialog is currently open. */
 export function hasOpenModal(
   doc: Document | undefined = typeof document !== 'undefined' ? document : undefined,
 ): boolean {
   if (!doc) return false;
-  return !!doc.querySelector(
-    'dialog[open], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
+  const candidates = doc.querySelectorAll(
+    'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
   );
+  for (const el of candidates) {
+    if (isVisibleDialog(el, doc)) return true;
+  }
+  return false;
 }
 
 /** Match the active route pathname to its primary keymap scope. */
@@ -718,7 +741,7 @@ export function findKeymapConflicts(
 ): KeymapConflict[] {
   const conflicts: KeymapConflict[] = [];
   const byChord = new Map<string, ConflictCheckEntry[]>();
-  const sequencePrefixes = new Map<string, ConflictCheckEntry>();
+  const sequencePrefixes = new Map<string, ConflictCheckEntry[]>();
 
   for (const entry of entries) {
     const norm = normalizeChordForCheck(entry.chord);
@@ -727,20 +750,24 @@ export function findKeymapConflicts(
     byChord.set(norm, list);
     if (isSequenceChord(norm)) {
       const prefix = norm.split(' ')[0];
-      if (!sequencePrefixes.has(prefix)) sequencePrefixes.set(prefix, entry);
+      const seqs = sequencePrefixes.get(prefix) ?? [];
+      seqs.push(entry);
+      sequencePrefixes.set(prefix, seqs);
     }
   }
 
   for (const [norm, list] of byChord) {
     if (!isSequenceChord(norm) && sequencePrefixes.has(norm)) {
-      const seq = sequencePrefixes.get(norm)!;
+      const seqs = sequencePrefixes.get(norm)!;
       for (const entry of list) {
-        conflicts.push({
-          chord: entry.chord,
-          a: entry.id,
-          b: seq.id,
-          reason: `single-key binding collides with sequence prefix "${norm}"`,
-        });
+        for (const seq of seqs) {
+          conflicts.push({
+            chord: entry.chord,
+            a: entry.id,
+            b: seq.id,
+            reason: `single-key binding collides with sequence prefix "${norm}"`,
+          });
+        }
       }
     }
     if (list.length < 2) continue;

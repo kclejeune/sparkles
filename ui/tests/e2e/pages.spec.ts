@@ -40,7 +40,7 @@ test('the explorer opens on the class overview and drills into a class', async (
   await page.goto(`/ui/explore?ds=${DATASET}`);
   // the class level from the class profiles, announced in the live region (U06 A4, A8)
   await expect(page.getByText('Class overview: 1 class, 0 predicates.')).toBeAttached();
-  await page.keyboard.press('l');
+  await page.keyboard.press('Shift+O');
   const list = page.locator('table.list');
   const person = list.locator('tbody tr', { hasText: 'Person' });
   await expect(person).toContainText('4');

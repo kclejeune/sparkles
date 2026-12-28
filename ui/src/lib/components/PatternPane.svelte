@@ -1441,7 +1441,7 @@
       <button
         class="btn ghost icon sm"
         aria-label="Close the Pattern pane"
-        title="Close (Alt+P)"
+        title="Close ({formatShortcut(keymap['query.pattern'])})"
         onclick={onclose}><Icon name="x" size={12} /></button
       >
     {/if}
