@@ -308,7 +308,7 @@ impl PyShexReport {
         self.results.iter().map(|r| r.clone_ref(py)).collect()
     }
 
-    /// The result map as JSON text (the format of `POST /{ds}/shex`).
+    /// The result map as JSON text (the format of `POST /api/v1/datasets/{ds}/validation/shex`).
     fn to_json(&self) -> &str {
         &self.json
     }

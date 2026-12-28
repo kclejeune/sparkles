@@ -64,7 +64,7 @@ def server():
             pass
 
         def do_GET(self):
-            assert self.path == "/prefix/$/openapi.json"
+            assert self.path == "/prefix/api/v1/openapi.json"
             params = lambda *keys: [{"name": key, "in": "query"} for key in keys]
             paths = {
                 "/{ds}/update": {
@@ -75,12 +75,17 @@ def server():
                         },
                     }
                 },
-                "/$/quota/{ds}": {"put": {}, "delete": {}},
-                "/{ds}/upload": {"post": {"parameters": params("receipt", "graph")}},
+                "/api/v1/datasets/{ds}/settings/{kind}": {
+                    method: {"x-sparkles-kinds": state.kinds}
+                    for method in ("put", "delete")
+                },
+                "/api/v1/datasets/{ds}/upload": {
+                    "post": {"parameters": params("receipt", "graph")}
+                },
                 "/{ds}/sparql": {"post": {"parameters": params("execution")}},
             }
             if state.advertised:
-                paths["/{ds}/upload"]["post"]["parameters"].extend(
+                paths["/api/v1/datasets/{ds}/upload"]["post"]["parameters"].extend(
                     [
                         *params("dryRun", "changes"),
                         {"name": "Sparkles-Dry-Run", "in": "header"},
@@ -133,6 +138,7 @@ def server():
 @pytest.fixture
 def wire(server):
     server.calls, server.replies = [], []
+    server.kinds = {"quota": {}}
     server.stall, server.advertised = False, True
     server.disconnected = threading.Event()
     server.gate = None
@@ -284,7 +290,12 @@ def test_explicit_refusal_replays_identical_bytes_once(wire, call, method):
     assert result.committed and result.commit == 7 and result.branch == "work"
     first, second = wire.calls
     assert first[2] == second[2]
-    assert first[0] == f"/prefix/demo@work/{method}?receipt=true"
+    expected = (
+        "/prefix/api/v1/datasets/demo@work/upload?receipt=true"
+        if method == "upload"
+        else "/prefix/demo@work/update?receipt=true"
+    )
+    assert first[0] == second[0] == expected
 
 
 @pytest.mark.parametrize(
@@ -422,6 +433,13 @@ def test_recreated_branch_is_unknown(wire):
     assert len(wire.calls) == 2
 
 
+def test_quota_requires_the_advertised_settings_kind(wire, call):
+    wire.kinds = {"describe": {}}
+    with pytest.raises(UnsupportedError):
+        call("set_quota", 100)
+    assert not wire.calls
+
+
 def test_quota_mutations_verify_effective_setting(wire, call):
     quota = {
         "dataset": "demo",
@@ -436,7 +454,9 @@ def test_quota_mutations_verify_effective_setting(wire, call):
     assert call("reset_quota") == reset
     with pytest.raises(UnknownWriteOutcome):
         call("set_quota", 101)
-    assert len(wire.calls) == 3
+    assert [path for path, _, _ in wire.calls] == [
+        "/prefix/api/v1/datasets/demo/settings/quota"
+    ] * 3
     assert json.loads(wire.calls[0][2]) == {"maxBytes": 100}
     assert wire.calls[1][2] == b""
 
@@ -470,7 +490,7 @@ def test_upload_preview_is_explicit_and_verifies_response(wire, call, marker, ki
         with pytest.raises(HttpError):
             call("preview_upload", b"data")
     [(path, sent, payload)] = wire.calls
-    assert path == "/prefix/demo@work/upload?dryRun=true"
+    assert path == "/prefix/api/v1/datasets/demo@work/upload?dryRun=true"
     assert sent["Sparkles-Dry-Run"] == "true" and b"data" in payload
 
 

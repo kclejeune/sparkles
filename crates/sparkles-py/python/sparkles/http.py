@@ -36,20 +36,28 @@ __all__ = [
 @final
 class Dataset(_Client):
     routes: ClassVar[dict[str, tuple[str, str]]] = {
-        'deleteQuota': ('DELETE', '/$/quota/{ds}'),
-        'explainPost': ('POST', '/{ds}/explain'),
-        'getAggregateErrors': ('GET', '/$/aggregate-errors/{ds}'),
-        'getDatasetStats': ('GET', '/$/stats/{ds}'),
-        'getDescribe': ('GET', '/$/describe/{ds}'),
-        'getHistory': ('GET', '/$/history/{ds}'),
-        'getQuota': ('GET', '/$/quota/{ds}'),
-        'getSchema': ('GET', '/$/schema/{ds}'),
-        'listBranches': ('GET', '/$/branches/{ds}'),
-        'openapiJson': ('GET', '/$/openapi.json'),
-        'setQuota': ('PUT', '/$/quota/{ds}'),
+        'deleteQuota': ('DELETE', '/api/v1/datasets/{ds}/settings/{kind}'),
+        'explainPost': ('POST', '/api/v1/datasets/{ds}/sparql/plan'),
+        'getAggregateErrors': ('GET', '/api/v1/datasets/{ds}/settings/{kind}'),
+        'getDatasetStats': ('GET', '/api/v1/datasets/{ds}/stats'),
+        'getDescribe': ('GET', '/api/v1/datasets/{ds}/settings/{kind}'),
+        'getHistory': ('GET', '/api/v1/datasets/{ds}/settings/{kind}'),
+        'getQuota': ('GET', '/api/v1/datasets/{ds}/settings/{kind}'),
+        'getSchema': ('GET', '/api/v1/datasets/{ds}/schema'),
+        'listBranches': ('GET', '/api/v1/datasets/{ds}/branches'),
+        'openapiJson': ('GET', '/api/v1/openapi.json'),
+        'setQuota': ('PUT', '/api/v1/datasets/{ds}/settings/{kind}'),
         'sparqlQueryPost': ('POST', '/{ds}/sparql'),
         'update': ('POST', '/{ds}/update'),
-        'upload': ('POST', '/{ds}/upload'),
+        'upload': ('POST', '/api/v1/datasets/{ds}/upload'),
+    }
+    _setting_kinds: ClassVar[dict[str, str]] = {
+        'deleteQuota': 'quota',
+        'getAggregateErrors': 'aggregate-errors',
+        'getDescribe': 'describe',
+        'getHistory': 'retention',
+        'getQuota': 'quota',
+        'setQuota': 'quota',
     }
 
     def __enter__(self) -> Dataset:

@@ -407,7 +407,7 @@ impl PyOntologies {
     }
 
     /// One page of the entities of the kinds in `kind` (all kinds by default), each a
-    /// dict with its `kind` and `iri`, as `GET /$/ontology/{ds}/entities` lists them.
+    /// dict with its `kind` and `iri`, as `GET /api/v1/datasets/{ds}/ontology/entities` lists them.
     #[pyo3(signature=(graph=None, *, kind=None, limit=100, offset=0, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, cancel=None, timeout=None), text_signature="($self, /, graph=None, *, kind=None, limit=100, offset=0, imports=True, mode='lenient', at=None, inferences=False, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn entities<'py>(
@@ -434,7 +434,7 @@ impl PyOntologies {
     }
 
     /// The entities whose labels, synonyms, short forms, IRIs or definitions match `q`,
-    /// ranked for a typeahead with typo tolerance, as `GET /$/ontology/{ds}/search`
+    /// ranked for a typeahead with typo tolerance, as `GET /api/v1/datasets/{ds}/ontology/search`
     /// answers: a dict whose `results` each have the `iri`, `kinds`, `label`,
     /// `shortForm`, `deprecated` and the `match` with its field, text and highlight, and
     /// whose `more` says whether more follow. `kind` keeps some kinds, such as `class` or
@@ -469,7 +469,7 @@ impl PyOntologies {
     }
 
     /// One level of the class, property or concept hierarchy, as
-    /// `GET /$/ontology/{ds}/hierarchy` answers it, read from the store's indexes without
+    /// `GET /api/v1/datasets/{ds}/ontology/hierarchy` answers it, read from the store's indexes without
     /// reading the whole ontology: a dict with the `node`, a page of its `children` (or
     /// of the roots when `iri` is None), each with its own numbers of `children` and
     /// `parents`, and its `ancestors` with `ancestors=True`. `kind` is `class`,
@@ -586,7 +586,7 @@ impl PyOntologies {
         answer(py, j, &[])
     }
 
-    /// What the graphs say about the entity `iri`, as `GET /$/ontology/{ds}/term` answers
+    /// What the graphs say about the entity `iri`, as `GET /api/v1/datasets/{ds}/ontology/term` answers
     /// it, read without reading the whole ontology: a dict with its `statements` and
     /// their annotations, the `axioms` they map to, the axioms of other entities that
     /// mention it (`mentions`), the statements that point at it (`incoming`), and the

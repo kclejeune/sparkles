@@ -304,6 +304,7 @@ class AsyncRows(Generic[_T]):
 
 class _Client:
     routes: ClassVar[dict[str, tuple[str, str]]]
+    _setting_kinds: ClassVar[dict[str, str]]
 
     def __init__(
         self,
@@ -374,7 +375,12 @@ class _Client:
     ) -> _Response:
         method, path = self.routes[operation]
         target = self._target
-        if path.startswith("/$/") and "{ds}" in path and self._branch != "main":
+        if operation in self._setting_kinds:
+            path = path.replace("{kind}", self._setting_kinds[operation])
+        if self._branch != "main" and (
+            operation in self._setting_kinds
+            or operation in ("listBranches", "getDatasetStats", "getSchema")
+        ):
             if operation != "listBranches":
                 raise UnsupportedError(
                     "this administration route requires the owning dataset"
@@ -453,6 +459,10 @@ class _Client:
                 entry = paths.get(path, {}).get(method.lower())
                 if not isinstance(entry, dict):
                     continue
+                if kind := self._setting_kinds.get(operation):
+                    kinds = entry.get("x-sparkles-kinds")
+                    if not isinstance(kinds, dict) or kind not in kinds:
+                        continue
                 fields = set()
                 for field in entry.get("parameters", []):
                     if "$ref" in field:

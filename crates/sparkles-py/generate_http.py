@@ -7,33 +7,41 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PACKAGE = ROOT / "python/sparkles"
+# Keep the facade's capability names stable as the server groups settings by kind.
 OPERATIONS = {
-    "openapiJson",
-    "sparqlQueryPost",
-    "update",
-    "upload",
-    "getDatasetStats",
-    "getSchema",
-    "listBranches",
-    "getQuota",
-    "getDescribe",
-    "getAggregateErrors",
-    "getHistory",
-    "explainPost",
-    "setQuota",
-    "deleteQuota",
+    "openapiJson": "openapiJson",
+    "sparqlQueryPost": "sparqlQueryPost",
+    "update": "update",
+    "upload": "nativeUpload",
+    "getDatasetStats": "nativeGetDatasetStats",
+    "getSchema": "getSchema",
+    "listBranches": "listBranches",
+    "explainPost": "explainPost",
+}
+SETTINGS = {
+    "getQuota": ("getSettings", "quota"),
+    "getDescribe": ("getSettings", "describe"),
+    "getAggregateErrors": ("getSettings", "aggregate-errors"),
+    "getHistory": ("getSettings", "retention"),
+    "setQuota": ("putSettings", "quota"),
+    "deleteQuota": ("resetSettings", "quota"),
 }
 
 
 def generate() -> str:
     spec = json.loads((ROOT.parents[1] / "docs/openapi.json").read_text())
-    routes = {}
-    for path, methods in spec["paths"].items():
-        for method, entry in methods.items():
-            if isinstance(entry, dict) and entry.get("operationId") in OPERATIONS:
-                routes[entry["operationId"]] = (method.upper(), path)
-    if routes.keys() != OPERATIONS:
-        raise ValueError(OPERATIONS - routes.keys())
+    published = {
+        entry["operationId"]: (method.upper(), path, entry)
+        for path, methods in spec["paths"].items()
+        for method, entry in methods.items()
+        if isinstance(entry, dict) and "operationId" in entry
+    }
+    routes = {key: published[op][:2] for key, op in OPERATIONS.items()}
+    for key, (op, kind) in SETTINGS.items():
+        method, path, entry = published[op]
+        if kind not in entry["x-sparkles-kinds"]:
+            raise ValueError(f"{op} does not support {kind}")
+        routes[key] = (method, path)
     source = ast.parse((PACKAGE / "_http.py").read_text())
     methods = [
         node
@@ -82,6 +90,9 @@ class Dataset(_Client):
     ]
     for key in sorted(routes):
         lines.append(f"        {key!r}: {routes[key]!r},")
+    lines.extend(["    }", "    _setting_kinds: ClassVar[dict[str, str]] = {"])
+    for key, (_, kind) in sorted(SETTINGS.items()):
+        lines.append(f"        {key!r}: {kind!r},")
     lines.extend(
         ["    }", "", "    def __enter__(self) -> Dataset:", "        return self"]
     )

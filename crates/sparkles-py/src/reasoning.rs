@@ -332,7 +332,7 @@ impl PyReasoning {
     }
 
     /// Why the dataset entails a triple, given in Turtle with the dataset's prefixes:
-    /// the JSON answer of `POST /$/reason/{ds}/explain`, with `entailed: false` when no
+    /// the JSON answer of `POST /api/v1/datasets/{ds}/reasoning/explain`, with `entailed: false` when no
     /// derivation is found.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(triple,*,mode="why",source=None,profile=None,max_trees=1,max_depth=32,max_missing=2,max_hypotheses=10,cancel=None,timeout=None))]
