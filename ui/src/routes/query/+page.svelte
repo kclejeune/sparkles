@@ -4925,7 +4925,7 @@
               Narrow the query or download the original run.
             {/if}
             {#if m.truncated && m.missingPreviewReceipt}
-              The browser stopped reading before it received the requested read receipt.
+              The requested read receipt is unavailable because the browser truncated this preview.
             {/if}
           </div>
         {:else if api.totalUnknown(m)}

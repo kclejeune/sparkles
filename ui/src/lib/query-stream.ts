@@ -103,6 +103,7 @@ export async function readPreview(res: Response, limit: Preview): Promise<Sparkl
       throw new Error(
         'The query metadata exceeds the preview byte limit. Reduce the query or row limit.',
       );
+    // A byte cutoff discards trailing metadata even if the receipt itself was fully read.
     const result: SparklesResult = JSON.parse(
       cut ? (field ? envelope + ']' : completedEnvelope) + '}' : envelope,
     );

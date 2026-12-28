@@ -515,6 +515,47 @@ fn a_crash_after_bulk_publication_recovers_a_bulk_summary() {
 }
 
 #[test]
+fn a_crash_after_the_first_bulk_load_leaves_a_history_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let options = StoreOptions {
+        bulk_threshold: 0,
+        ..opts()
+    };
+    let s = Store::open(&root, options.clone()).unwrap();
+    let log = s.change_log().unwrap();
+    log.set_background(false);
+    let source = Source::from_bytes(
+        b"<urn:s> <urn:p> <urn:o> .\n".to_vec(),
+        RdfFormat::NTriples,
+        None,
+    );
+    assert_eq!(s.load(&[source]).unwrap(), 1);
+    let head = s.head_commit();
+    assert!(head.bulk);
+    assert_eq!(head.seq, 1);
+    // The first record is still queued. No earlier record anchors recovery.
+    let status = log.status();
+    assert_eq!((status.last, status.pending), (None, 1));
+    let crash = dir.path().join("crash");
+    copy_dir(&root, &crash);
+
+    let recovered = Store::open(&crash, options).unwrap();
+    assert_eq!(recovered.head_commit().seq, 1);
+    assert_eq!(live(&recovered), live(&s));
+    assert!(recovered.commit_record(1).is_none());
+    let history = recovered.history_changes(&HistoryQuery::default()).unwrap();
+    assert!(history.changes.is_empty());
+    let [gap] = history.unrecorded.as_slice() else {
+        panic!("expected one history gap");
+    };
+    assert_eq!(
+        (gap.from, gap.to, gap.reason),
+        (1, 1, UnrecordedReason::Gap)
+    );
+}
+
+#[test]
 fn history_reaches_back_past_compactions_and_collected_generations() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");

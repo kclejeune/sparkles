@@ -546,7 +546,7 @@ export type SparklesResult = {
      * that predates receipts sends none. A browser cutoff can drop trailing metadata.
      */
     readReceipt?: unknown;
-    /** The browser cut the preview before it received a requested read receipt. */
+    /** The truncated browser preview does not contain the requested read receipt. */
     missingPreviewReceipt?: boolean;
     /** Sparkles-Graph-Scope binds the union setting and the selected graphs to this run. */
     graphScope?: string;
