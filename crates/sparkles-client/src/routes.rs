@@ -868,6 +868,12 @@ op!(
     "/api/v1/server/catalog/resources/{id}/versions/{version}/recipe"
 );
 op!(
+    GET_IMPORT_LOCK,
+    "getSourceImportLock",
+    GET,
+    "/api/v1/server/catalog/resources/{id}/versions/{version}/lock"
+);
+op!(
     FETCH_VERSION,
     "fetchResourceVersion",
     POST,
@@ -900,6 +906,7 @@ pub const ALL: &[&Op] = &[
     &HARVEST_SOURCES,
     &PLAN_LOAD,
     &GET_RECIPE,
+    &GET_IMPORT_LOCK,
     &FETCH_VERSION,
     &LOAD_SOURCE,
     &INSTALL_BUNDLE,

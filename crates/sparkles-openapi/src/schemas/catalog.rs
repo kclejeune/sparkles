@@ -459,14 +459,24 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         *"receipt": sref("Receipt"),
         *"manifest": sref("SourceLoadManifest"),
     }};
-    put_closed! { put, "SourceHarvestRequest" => {
-        "kind": string_enum(&["obo-foundry", "bioregistry", "lov", "ckan", "databus", "dcat", "qleverfile"]),
-        "document": string(),
-        "registry": string() => "A configured name or obo-foundry, in place of kind and document.",
-        "query": string() => "Match every word as a case-insensitive substring of the candidate metadata.",
-        "offset": int() => "Skip this many matching candidates.",
-        "limit": int() => "Return at most this many candidates.",
-    }};
+    put(
+        "SourceHarvestRequest",
+        one_of([
+            closed_schema! {
+                *"registry": string() => "A configured name or obo-foundry.",
+                "query": string() => "Match every word as a case-insensitive substring of the candidate metadata.",
+                "offset": int0() => "Skip this many matching candidates.",
+                "limit": int0() => "Return at most this many candidates.",
+            },
+            closed_schema! {
+                *"kind": string_enum(&["obo-foundry", "bioregistry", "lov", "ckan", "databus", "dcat", "qleverfile"]),
+                *"document": string(),
+                "query": string() => "Match every word as a case-insensitive substring of the candidate metadata.",
+                "offset": int0() => "Skip this many matching candidates.",
+                "limit": int0() => "Return at most this many candidates.",
+            },
+        ]),
+    );
     put_closed! { put, "SourceHarvestPreview" => {
         *"candidates": array(closed_schema! {
             *"id": string(),
@@ -508,4 +518,28 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         *"iri": string(),
         *"receipt": sref("Receipt"),
     }};
+}
+
+#[test]
+fn harvest_requires_exactly_one_source_and_nonnegative_pagination() {
+    let mut schema = J::Null;
+    manager_schemas(&mut |name, value| {
+        if name == "SourceHarvestRequest" {
+            schema = value;
+        }
+    });
+    let forms = schema["oneOf"].as_array().unwrap();
+    assert_eq!(forms.len(), 2);
+    assert_eq!(forms[0]["required"], json!(["registry"]));
+    assert_eq!(forms[1]["required"], json!(["kind", "document"]));
+    for field in ["kind", "document"] {
+        assert!(forms[0]["properties"].get(field).is_none());
+    }
+    assert!(forms[1]["properties"].get("registry").is_none());
+    for form in forms {
+        assert_eq!(form["additionalProperties"], false);
+        for key in ["limit", "offset"] {
+            assert_eq!(form["properties"][key]["minimum"], 0);
+        }
+    }
 }

@@ -35883,41 +35883,74 @@
         "type": "object"
       },
       "SourceHarvestRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "document": {
-            "type": "string"
-          },
-          "kind": {
-            "enum": [
-              "obo-foundry",
-              "bioregistry",
-              "lov",
-              "ckan",
-              "databus",
-              "dcat",
-              "qleverfile"
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "description": "Return at most this many candidates.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "offset": {
+                "description": "Skip this many matching candidates.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "query": {
+                "description": "Match every word as a case-insensitive substring of the candidate metadata.",
+                "type": "string"
+              },
+              "registry": {
+                "description": "A configured name or obo-foundry.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "registry"
             ],
-            "type": "string"
+            "type": "object"
           },
-          "limit": {
-            "description": "Return at most this many candidates.",
-            "type": "integer"
-          },
-          "offset": {
-            "description": "Skip this many matching candidates.",
-            "type": "integer"
-          },
-          "query": {
-            "description": "Match every word as a case-insensitive substring of the candidate metadata.",
-            "type": "string"
-          },
-          "registry": {
-            "description": "A configured name or obo-foundry, in place of kind and document.",
-            "type": "string"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "document": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "obo-foundry",
+                  "bioregistry",
+                  "lov",
+                  "ckan",
+                  "databus",
+                  "dcat",
+                  "qleverfile"
+                ],
+                "type": "string"
+              },
+              "limit": {
+                "description": "Return at most this many candidates.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "offset": {
+                "description": "Skip this many matching candidates.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "query": {
+                "description": "Match every word as a case-insensitive substring of the candidate metadata.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "document"
+            ],
+            "type": "object"
           }
-        },
-        "type": "object"
+        ]
       },
       "SourceImportLock": {
         "additionalProperties": false,
@@ -90812,6 +90845,7 @@
             "in": "query",
             "name": "limit",
             "schema": {
+              "minimum": 0,
               "type": "integer"
             }
           },
@@ -90820,6 +90854,7 @@
             "in": "query",
             "name": "offset",
             "schema": {
+              "minimum": 0,
               "type": "integer"
             }
           }

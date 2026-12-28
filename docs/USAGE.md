@@ -2933,8 +2933,8 @@ files and replaces named graphs on main. A source uses
 `urn:sparkles-source:ID`. A vocabulary includes its pinned imports and prefixes.
 A dataset uses its pinned graph recipe. Without `--version`, both commands
 select the last active version added. The option `--dry-run` previews the
-selection without downloading files or writing a commit. A remote vocabulary
-preview shows the bundle pin and its direct files. Noninteractive installs
+selection without downloading files or writing a commit. A vocabulary preview
+shows the graphs and prefixes of the root and all pinned imports. Noninteractive installs
 require `--yes`. The progress bar uses terminal stderr unless `--quiet` is set.
 Both `--json` and `--format json` select a single JSON report on stdout.
 
@@ -2943,6 +2943,10 @@ locks, manifests, recipes and reloads. The async and blocking Rust clients
 expose these catalog searches through `client.catalog()`. Fetch, load and
 install methods with the `_with_progress` suffix report each task observation.
 The callback reads byte counts and phase through `task.catalog_progress()`.
+Catalog transfers use the client timeout or six hours by default.
+`client.catalog().with_wait(&options)` takes `WaitOptions` to set the polling
+interval, absolute deadline and cancellation token. Stopping the wait leaves
+the server task running.
 
 ## Formatting
 

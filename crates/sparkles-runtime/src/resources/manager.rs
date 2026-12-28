@@ -132,8 +132,16 @@ pub fn source_list(st: &AppState, view: &View) -> ApiResult<serde_json::Value> {
 pub fn load_plan(st: &AppState, view: &View, recipe: &recipe::Recipe) -> ApiResult<recipe::Plan> {
     view.entered()?;
     let catalog = view.catalog(st.resources.read()?);
-    let plan = recipe::plan(&catalog, recipe)?;
-    load::not_retired(&catalog, &plan)?;
+    plan_install(&catalog, recipe)
+}
+
+/// Validate a new install against a visible catalog, including all dependencies.
+pub fn plan_install(
+    catalog: &super::CatalogFile,
+    recipe: &recipe::Recipe,
+) -> ApiResult<recipe::Plan> {
+    let plan = recipe::plan(catalog, recipe)?;
+    load::not_retired(catalog, &plan)?;
     Ok(plan)
 }
 

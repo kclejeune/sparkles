@@ -419,34 +419,7 @@ pub(in crate::resources) fn fetchable(
     let version = resource
         .version(&pin.version)
         .ok_or_else(|| super::super::no_such_version(&pin.resource, &pin.version))?;
-    let files = version
-        .input
-        .distributions
-        .iter()
-        .map(|d| {
-            let sha256 = d.sha256.clone().ok_or_else(|| {
-                super::super::invalid(format!("{} has no SHA-256 digest to verify", d.url))
-            })?;
-            Ok(recipe::File {
-                graph: String::new(),
-                source: pin.clone(),
-                url: d.url.clone(),
-                rdf_format: String::new(),
-                sha256,
-                byte_size: d.byte_size,
-            })
-        })
-        .collect::<super::super::Result<Vec<_>>>()?;
-    if files.is_empty() {
-        return Err(super::super::invalid("the version has no distributions").into());
-    }
-    let plan = Plan {
-        format: Format,
-        kind: DocumentKind::LoadPlan,
-        files,
-        prefixes: BTreeMap::new(),
-        recommended_indexes: BTreeMap::new(),
-    };
+    let plan = recipe::fetch_plan(pin, &version.input.distributions)?;
     not_retired(&catalog, &plan)?;
     let restricted = check_terms(view, &catalog, &plan, opts)?;
     Ok((plan, restricted))

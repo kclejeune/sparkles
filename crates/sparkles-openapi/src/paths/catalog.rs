@@ -135,8 +135,8 @@ pub(super) fn resources(p: &mut Paths) {
             .q_str("q", "Match all whitespace-separated words as case-insensitive substrings across id, title, kind, description, namespaces, licences and source URLs.")
             .q_str("registry", "Match the id prefix before a dot, dash or underscore, or text in a homepage or distribution URL.")
             .q_str("license", "Match text in the resource or version licence expressions.")
-            .q_int("limit", "Return at most this many matches. Zero returns none.")
-            .q_int("offset", "Skip this many visible matches in catalog order.")
+            .query("limit", int0(), "Return at most this many matches. Zero returns none.")
+            .query("offset", int0(), "Skip this many visible matches in catalog order.")
             .resp("200", "The catalog.", Some(rdf_or_json("ResourceList")))
             .errors(&[400, 404, 503]);
 

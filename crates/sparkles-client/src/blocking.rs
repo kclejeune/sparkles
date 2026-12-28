@@ -60,33 +60,40 @@ pub struct Client {
 }
 
 /// Blocking catalog operations on the client's private runtime.
-pub struct Catalog<'a>(&'a Client);
+pub struct Catalog<'a>(&'a Runtime, catalog::Catalog<'a>);
 
-impl Catalog<'_> {
+impl<'a> Catalog<'a> {
+    /// Apply the same transfer deadline and cancellation as the async client.
+    pub fn with_wait(self, options: &'a crate::WaitOptions) -> Self {
+        Self(self.0, self.1.with_wait(options))
+    }
+    pub fn get_import_lock(&self, id: &str, version: &str) -> Result<catalog::ImportLock> {
+        self.0.block_on(self.1.get_import_lock(id, version))
+    }
+
     pub fn list_resources(&self) -> Result<catalog::ResourceList> {
-        self.0.wait(self.0.inner.catalog().list_resources())
+        self.0.block_on(self.1.list_resources())
     }
     pub fn search_resources(&self, filter: &catalog::Search) -> Result<catalog::ResourceList> {
-        self.0.wait(self.0.inner.catalog().search_resources(filter))
+        self.0.block_on(self.1.search_resources(filter))
     }
     pub fn get_resource(&self, id: &str) -> Result<catalog::Resource> {
-        self.0.wait(self.0.inner.catalog().get_resource(id))
+        self.0.block_on(self.1.get_resource(id))
     }
     pub fn list_sources(&self) -> Result<catalog::ResourceList> {
-        self.0.wait(self.0.inner.catalog().list_sources())
+        self.0.block_on(self.1.list_sources())
     }
     pub fn harvest_sources(&self, request: &catalog::HarvestRequest) -> Result<catalog::Preview> {
-        self.0.wait(self.0.inner.catalog().harvest_sources(request))
+        self.0.block_on(self.1.harvest_sources(request))
     }
     pub fn plan_load(&self, recipe: &catalog::Recipe) -> Result<catalog::Plan> {
-        self.0.wait(self.0.inner.catalog().plan_load(recipe))
+        self.0.block_on(self.1.plan_load(recipe))
     }
     pub fn get_recipe(&self, id: &str, version: &str) -> Result<catalog::Recipe> {
-        self.0.wait(self.0.inner.catalog().get_recipe(id, version))
+        self.0.block_on(self.1.get_recipe(id, version))
     }
     pub fn fetch_version(&self, id: &str, version: &str) -> Result<catalog::FetchResult> {
-        self.0
-            .wait(self.0.inner.catalog().fetch_version(id, version))
+        self.0.block_on(self.1.fetch_version(id, version))
     }
     pub fn fetch_version_with_progress(
         &self,
@@ -94,20 +101,15 @@ impl Catalog<'_> {
         version: &str,
         progress: impl FnMut(&Task),
     ) -> Result<catalog::FetchResult> {
-        self.0.wait(
-            self.0
-                .inner
-                .catalog()
-                .fetch_version_with_progress(id, version, progress),
-        )
+        self.0
+            .block_on(self.1.fetch_version_with_progress(id, version, progress))
     }
     pub fn load_source(
         &self,
         dataset: &str,
         recipe: &catalog::Recipe,
     ) -> Result<catalog::LoadResult> {
-        self.0
-            .wait(self.0.inner.catalog().load_source(dataset, recipe))
+        self.0.block_on(self.1.load_source(dataset, recipe))
     }
     pub fn load_source_with_progress(
         &self,
@@ -115,12 +117,8 @@ impl Catalog<'_> {
         recipe: &catalog::Recipe,
         progress: impl FnMut(&Task),
     ) -> Result<catalog::LoadResult> {
-        self.0.wait(
-            self.0
-                .inner
-                .catalog()
-                .load_source_with_progress(dataset, recipe, progress),
-        )
+        self.0
+            .block_on(self.1.load_source_with_progress(dataset, recipe, progress))
     }
     pub fn install_resource(
         &self,
@@ -128,12 +126,8 @@ impl Catalog<'_> {
         id: &str,
         version: &str,
     ) -> Result<catalog::LoadResult> {
-        self.0.wait(
-            self.0
-                .inner
-                .catalog()
-                .install_resource(dataset, id, version),
-        )
+        self.0
+            .block_on(self.1.install_resource(dataset, id, version))
     }
     pub fn install_resource_with_progress(
         &self,
@@ -142,10 +136,8 @@ impl Catalog<'_> {
         version: &str,
         progress: impl FnMut(&Task),
     ) -> Result<catalog::LoadResult> {
-        self.0.wait(
-            self.0
-                .inner
-                .catalog()
+        self.0.block_on(
+            self.1
                 .install_resource_with_progress(dataset, id, version, progress),
         )
     }
@@ -180,7 +172,7 @@ impl Client {
     }
 
     pub fn catalog(&self) -> Catalog<'_> {
-        Catalog(self)
+        Catalog(&self.rt, self.inner.catalog())
     }
 
     /// Read-only ontology operations on the client's private runtime.

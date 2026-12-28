@@ -67,6 +67,48 @@ async fn catalog_local_and_remote_search_fetch_install() {
             );
             assert_eq!(list["resources"][0]["id"], "obo-go");
         }
+        // Each vocabulary imports the previous one. The last graph and
+        // prefix are visible at the root only through the middle import.
+        for (id, dependency) in [
+            ("vleaf", None),
+            ("vmiddle", Some("vleaf")),
+            ("vroot", Some("vmiddle")),
+            ("vold", None),
+            ("vbroken", Some("vold")),
+        ] {
+            let imports: Vec<_> = dependency
+                .into_iter()
+                .map(|resource| json!({"resource":resource,"version":"1"}))
+                .collect();
+            let input = json!({"kind":"vocabulary","title":id,"license":"CC0-1.0",
+                "namespaces":[{"prefix":id,"iri":format!("https://example.org/{id}/")}]});
+            let v = json!({"version":"1","imports":imports,
+                "distributions":[{"url":file,"sha256":recipe::hash(DATA.as_bytes())}]});
+            store
+                .admin()
+                .create(
+                    id,
+                    serde_json::from_value(input).unwrap(),
+                    vec![serde_json::from_value(v).unwrap()],
+                    "test",
+                )
+                .unwrap();
+        }
+        store.admin().retire("vold", "1", "test").unwrap();
+        for (id, files) in [("zempty", json!([])), ("zunpinned", json!([{"url":file}]))] {
+            store
+                .admin()
+                .create(
+                    id,
+                    serde_json::from_value(json!({"kind":"source","title":id})).unwrap(),
+                    vec![
+                        serde_json::from_value(json!({"version":"1","distributions":files}))
+                            .unwrap(),
+                    ],
+                    "test",
+                )
+                .unwrap();
+        }
         let mut sources: Value =
             serde_json::from_slice(&fs::read(data.join("resources.json")).unwrap()).unwrap();
         sources["registries"] =
@@ -135,6 +177,38 @@ async fn catalog_local_and_remote_search_fetch_install() {
             "urn:sparkles-source:obo-go"
         );
         assert_eq!(run(&["fetch", "obo-go", "--dry-run"])["dryRun"], true);
+        let bundle = run(&["install", "vroot", "--dataset", "books", "--dry-run"]);
+        let plan = &bundle["preview"]["plan"];
+        assert_eq!(plan["files"].as_array().unwrap().len(), 3);
+        for (i, id) in ["vleaf", "vmiddle", "vroot"].iter().enumerate() {
+            assert_eq!(
+                plan["files"][i]["graph"],
+                format!("urn:sparkles-vocabulary:{id}:1")
+            );
+            assert_eq!(plan["prefixes"][*id], format!("https://example.org/{id}/"));
+        }
+        for (args, expected) in [
+            (&["fetch", "zempty"][..], "no distributions"),
+            (&["fetch", "zunpinned"][..], "no SHA-256 digest"),
+            (
+                &["install", "vbroken", "--dataset", "books"][..],
+                "vold 1 is retired",
+            ),
+        ] {
+            let result = common::cli_isolated_in(dir)
+                .arg("catalog")
+                .args(args)
+                .args(&target)
+                .args(["--dry-run", "--json"])
+                .env_remove("SPARKLES_TOKEN")
+                .env_remove("SPARKLES_SERVER")
+                .output()
+                .unwrap();
+            assert!(!result.status.success(), "{args:?}");
+            assert!(result.stdout.is_empty());
+            let diagnostic = common::stderr(&result);
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+        }
         let fetched = run(&["fetch", "obo-go", "--version", "1", "--quiet"]);
         assert_eq!(fetched["receipt"]["files"][0]["byteSize"], DATA.len());
         #[cfg(target_os = "linux")]

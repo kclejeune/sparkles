@@ -305,6 +305,36 @@ fn syntax(input: &Input, d: &Distribution, name: &str) -> Result<RdfSyntax> {
         .ok_or_else(|| super::invalid(format!("{} needs a single-graph RDF syntax", d.url)))
 }
 
+/// Resolve the files a fetch must verify, without opening a source store.
+pub fn fetch_plan(pin: &Pin, distributions: &[Distribution]) -> Result<Plan> {
+    let files = distributions
+        .iter()
+        .map(|d| {
+            let sha256 = d.sha256.clone().ok_or_else(|| {
+                super::invalid(format!("{} has no SHA-256 digest to verify", d.url))
+            })?;
+            Ok(File {
+                graph: String::new(),
+                source: pin.clone(),
+                url: d.url.clone(),
+                rdf_format: String::new(),
+                sha256,
+                byte_size: d.byte_size,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if files.is_empty() {
+        return Err(super::invalid("the version has no distributions"));
+    }
+    Ok(Plan {
+        format: Format,
+        kind: DocumentKind::LoadPlan,
+        files,
+        prefixes: BTreeMap::new(),
+        recommended_indexes: BTreeMap::new(),
+    })
+}
+
 /// Plan a load without fetching anything. Each step names explicit graph targets and
 /// verifies that an input selects at least one immutable, checksum-pinned file.
 pub fn plan(catalog: &CatalogFile, recipe: &Recipe) -> Result<Plan> {

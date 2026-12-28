@@ -17,10 +17,13 @@
 //! ```
 use crate::client::{Req, read_typed};
 use crate::operations::json_body;
-use crate::{Client, Commit, Error, Result, StatusCause, StatusError, Task, routes};
+use crate::{Client, Commit, Error, Result, Task, WaitOptions, routes};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Search {
@@ -175,6 +178,20 @@ pub struct Pin {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportLock {
+    pub format: u32,
+    pub kind: String,
+    pub root: LockedPin,
+    pub imports: Vec<LockedPin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockedPin {
+    pub pin: Pin,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Input {
     pub source: Pin,
@@ -303,15 +320,23 @@ impl Task {
 
 /// The catalog on one server.
 #[derive(Clone, Copy)]
-pub struct Catalog<'a>(&'a Client);
+pub struct Catalog<'a>(&'a Client, Option<&'a WaitOptions>);
 
 impl Client {
     pub fn catalog(&self) -> Catalog<'_> {
-        Catalog(self)
+        Catalog(self, None)
     }
 }
 
-impl Catalog<'_> {
+impl<'a> Catalog<'a> {
+    /// Bound fetch, load and install calls, including submission and all polls.
+    /// Ending the wait does not cancel a task on the server. By default the
+    /// client timeout (or six hours) covers each transfer, with 150 ms polls.
+    pub fn with_wait(mut self, options: &'a WaitOptions) -> Self {
+        self.1 = Some(options);
+        self
+    }
+
     pub async fn list_resources(&self) -> Result<ResourceList> {
         self.search_resources(&Search::default()).await
     }
@@ -365,6 +390,15 @@ impl Catalog<'_> {
         read_typed(self.0.send(req).await?).await
     }
 
+    /// Read the pinned transitive imports, refusing any hidden dependency.
+    pub async fn get_import_lock(&self, id: &str, version: &str) -> Result<ImportLock> {
+        let req = self.0.op_req(
+            &routes::GET_IMPORT_LOCK,
+            &[("id", id), ("version", version)],
+        )?;
+        read_typed(self.0.send(req).await?).await
+    }
+
     pub async fn fetch_version(&self, id: &str, version: &str) -> Result<FetchResult> {
         self.fetch_version_with_progress(id, version, |_| {}).await
     }
@@ -378,7 +412,7 @@ impl Catalog<'_> {
         let req = self
             .0
             .op_req(&routes::FETCH_VERSION, &[("id", id), ("version", version)])?;
-        self.run(req, progress).await
+        self.run(async { Ok(req) }, progress).await
     }
 
     pub async fn load_source(&self, dataset: &str, recipe: &Recipe) -> Result<LoadResult> {
@@ -392,9 +426,14 @@ impl Catalog<'_> {
         recipe: &Recipe,
         progress: impl FnMut(&Task),
     ) -> Result<LoadResult> {
+        self.run(async { self.load_request(dataset, recipe) }, progress)
+            .await
+    }
+
+    fn load_request(&self, dataset: &str, recipe: &Recipe) -> Result<Req> {
         let mut req = self.0.op_req(&routes::LOAD_SOURCE, &[("ds", dataset)])?;
         req.body(json_body(recipe)?);
-        self.run(req, progress).await
+        Ok(req)
     }
 
     /// Install a vocabulary with imports and prefixes, a dataset recipe, or
@@ -416,24 +455,63 @@ impl Catalog<'_> {
         version: &str,
         progress: impl FnMut(&Task),
     ) -> Result<LoadResult> {
-        let recipe = match self.get_resource(id).await?.kind {
-            Kind::Vocabulary => {
-                let req = self.0.op_req(
-                    &routes::INSTALL_BUNDLE,
-                    &[("ds", dataset), ("id", id), ("version", version)],
-                )?;
-                return self.run(req, progress).await;
-            }
-            Kind::Source => Recipe::single(id, version, format!("urn:sparkles-source:{id}")),
-            Kind::Dataset => self.get_recipe(id, version).await?,
+        let request = async {
+            let recipe = match self.get_resource(id).await?.kind {
+                Kind::Vocabulary => {
+                    return self.0.op_req(
+                        &routes::INSTALL_BUNDLE,
+                        &[("ds", dataset), ("id", id), ("version", version)],
+                    );
+                }
+                Kind::Source => Recipe::single(id, version, format!("urn:sparkles-source:{id}")),
+                Kind::Dataset => self.get_recipe(id, version).await?,
+            };
+            self.load_request(dataset, &recipe)
         };
-        self.load_source_with_progress(dataset, &recipe, progress)
-            .await
+        self.run(request, progress).await
     }
 
     async fn run<T: DeserializeOwned>(
         &self,
+        request: impl Future<Output = Result<Req>>,
+        progress: impl FnMut(&Task),
+    ) -> Result<T> {
+        let now = Instant::now();
+        let defaults;
+        let opts = match self.1 {
+            Some(opts) => opts,
+            None => {
+                let timeout = self
+                    .0
+                    .inner
+                    .timeout
+                    .unwrap_or(Duration::from_secs(6 * 3600));
+                defaults = WaitOptions {
+                    deadline: now
+                        .checked_add(timeout)
+                        .ok_or_else(|| Error::config("deadline is too large"))?,
+                    interval: Duration::from_millis(150),
+                    cancel: Default::default(),
+                };
+                &defaults
+            }
+        };
+        let limit = opts.deadline.saturating_duration_since(now);
+        if limit.is_zero() {
+            return Err(Error::Deadline(limit));
+        }
+        tokio::select! {
+            biased;
+            _ = opts.cancel.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(opts.deadline.into()) => Err(Error::Deadline(limit)),
+            result = async { self.submit(request.await?, opts.interval, progress).await } => result,
+        }
+    }
+
+    async fn submit<T: DeserializeOwned>(
+        &self,
         mut req: Req,
+        interval: Duration,
         mut progress: impl FnMut(&Task),
     ) -> Result<T> {
         req.param("async", "true");
@@ -460,7 +538,7 @@ impl Catalog<'_> {
                 "queued" | "running" => {}
                 other => return Err(Error::parse("catalog task state", other)),
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(interval).await;
             task = self.0.task(&task.id).await?;
         }
     }
@@ -473,32 +551,18 @@ fn task_failure(mut task: Task) -> Error {
         .and_then(|d| d.get_mut("error"))
         .map(Value::take)
         .unwrap_or_default();
-    let message = body["error"]
-        .as_str()
-        .map(str::to_owned)
-        .or(task.message)
-        .unwrap_or_else(|| "catalog task failed".into());
-    Error::Status(Box::new(StatusError {
-        status: body["status"]
-            .as_u64()
-            .and_then(|s| u16::try_from(s).ok())
-            .unwrap_or(500),
-        cause: StatusCause::Other,
-        retryable: false,
-        write_outcome: None,
-        truncated: false,
-        method: "GET".into(),
-        url: format!("/api/v1/server/tasks/{}", task.id),
-        message,
-        code: body["code"].as_str().map(str::to_owned),
-        detail: body["detail"].as_str().map(str::to_owned),
-        line: None,
-        column: None,
-        request_id: None,
+    let status = body["status"]
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .and_then(|s| reqwest::StatusCode::from_u16(s).ok())
+        .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    Error::Status(crate::client::diagnostic(
+        status,
+        "GET".into(),
+        format!("/api/v1/server/tasks/{}", task.id),
         body,
-        retry_after: None,
-        preview_outcome: None,
-    }))
+        || task.message.unwrap_or_else(|| "catalog task failed".into()),
+    ))
 }
 
 #[test]
@@ -507,4 +571,49 @@ fn registry_request_omits_unspecified_filters() {
         serde_json::to_value(HarvestRequest::registry("obo")).unwrap(),
         serde_json::json!({"registry":"obo"})
     );
+}
+
+#[test]
+fn task_errors_preserve_status_diagnostics_without_authorizing_replay() {
+    use crate::StatusCause;
+    use serde_json::json;
+    for (mut body, cause) in [
+        (json!({"code":"timeout"}), StatusCause::Timeout),
+        (json!({"status":408}), StatusCause::Timeout),
+        (json!({"code":"cancelled"}), StatusCause::Cancelled),
+        (json!({"code":"writer-busy"}), StatusCause::Busy),
+        (
+            json!({"budget":"memory","limit":"42","requested":55}),
+            StatusCause::Budget {
+                kind: "memory".into(),
+                limit: 42,
+                requested: 55,
+            },
+        ),
+        (json!({"code":"other"}), StatusCause::Other),
+    ] {
+        body["writeOutcome"] = json!("unknown");
+        body["requestId"] = json!("abc");
+        body["line"] = json!("5");
+        body["column"] = json!(7);
+        body["detail"] = json!("explanation");
+        body["error"] = json!("failed");
+        body["retryable"] = json!(true);
+        let task = serde_json::from_value(json!({
+            "id":"1", "kind":"source-load", "dataset":"ds", "state":"failed",
+            "startedAt":"now", "cancellable":false, "detail":{"error":body}
+        }))
+        .unwrap();
+        let Error::Status(error) = task_failure(task) else {
+            panic!("expected status")
+        };
+        assert_eq!(error.cause, cause);
+        assert_eq!(error.write_outcome.as_deref(), Some("unknown"));
+        assert_eq!(error.request_id.as_deref(), Some("abc"));
+        assert_eq!((error.line, error.column), (Some(5), Some(7)));
+        assert_eq!(error.detail.as_deref(), Some("explanation"));
+        assert_eq!(error.message, "failed");
+        assert_eq!(error.body, body);
+        assert!(!error.retryable);
+    }
 }

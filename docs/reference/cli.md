@@ -4,8 +4,8 @@ description: Select a target, run the Sparkles CLI, and interpret command output
 
 # CLI reference
 
-`sparkles help --all` lists the installed commands. The standard build has 18 top-level
-commands and 260 operations. Feature selection can reduce that set. Use
+`sparkles help --all` lists the installed commands. The standard build has 19 top-level
+commands and 266 operations. Feature selection can reduce that set. Use
 `sparkles help --search TERM` to find a path and `sparkles help graph mapping apply`
 to inspect its arguments. The [usage guide](../USAGE.md) and
 [CLI guide](../features/cli-and-formatting.md) cover common workflows.

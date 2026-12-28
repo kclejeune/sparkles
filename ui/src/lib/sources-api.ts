@@ -26,7 +26,7 @@ export type SourceLoadPlan = Schemas['SourceLoadPlan'];
 export type SourceImportLock = Schemas['SourceImportLock'];
 export type SourceProvenance = Schemas['SourceProvenance'];
 export type SourceStorage = Schemas['SourceStorage'];
-export type HarvestKind = Schemas['SourceHarvestRequest']['kind'];
+export type HarvestKind = Extract<Schemas['SourceHarvestRequest'], { document: string }>['kind'];
 export type HarvestPreview = Schemas['SourceHarvestPreview'];
 export type LicenseReport = Schemas['LicenseReport'];
 /** A task of a source operation, whose `detail` has the position of the transfer. */

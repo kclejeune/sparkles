@@ -259,7 +259,7 @@ impl Local<'_> {
                 }
             };
             if t.dry_run {
-                let plan = recipe::plan(&c, &recipe).map_err(catalog_error)?;
+                let plan = manager::plan_install(&c, &recipe).map_err(api_error)?;
                 return Ok(json!({"dataset":dataset,"plan":plan}));
             }
             manager::LocalOperation::Load {
@@ -268,9 +268,7 @@ impl Local<'_> {
             }
         } else {
             if t.dry_run {
-                return Ok(
-                    json!({"resource":pin.resource,"version":pin.version,"files":version.input.distributions}),
-                );
+                return preview_fetch(&pin, &version.input.distributions);
             }
             manager::LocalOperation::Fetch(pin)
         };
@@ -316,6 +314,37 @@ fn single(id: &str, version: &str) -> Recipe {
     Recipe::single(id, version, format!("urn:sparkles-source:{id}"))
 }
 
+fn preview_fetch(pin: &resources::Pin, files: &[resources::Distribution]) -> Result<Value> {
+    recipe::fetch_plan(pin, files).map_err(catalog_error)?;
+    Ok(json!({"resource":pin.resource,"version":pin.version,"files":files}))
+}
+
+/// The server refuses a lock with hidden imports. Individual records alone
+/// could otherwise silently omit those imports from the preview.
+async fn remote_bundle(client: &Client, root: &Resource, pin: &resources::Pin) -> Result<Recipe> {
+    let api = client.catalog();
+    let lock: recipe::ImportLock = serde_json::from_value(json!(
+        api.get_import_lock(&pin.resource, &pin.version).await?
+    ))?;
+    let mut catalog = resources::CatalogFile::default();
+    catalog.resources.push(serde_json::from_value(json!(root))?);
+    for import in &lock.imports {
+        if import.pin != *pin {
+            let record = api.get_resource(&import.pin.resource).await?;
+            catalog
+                .resources
+                .push(serde_json::from_value(json!(record))?);
+        }
+    }
+    ensure!(
+        recipe::lock(&catalog, pin).map_err(catalog_error)? == lock,
+        "vocabulary imports changed while planning the install"
+    );
+    Ok(serde_json::from_value(json!(
+        recipe::bundle(&catalog, pin).map_err(catalog_error)?
+    ))?)
+}
+
 async fn remote_transfer(client: &Client, t: &Transfer, dataset: Option<&str>) -> Result<Value> {
     let api = client.catalog();
     let resource: Resource = api.get_resource(&t.id).await?;
@@ -324,15 +353,16 @@ async fn remote_transfer(client: &Client, t: &Transfer, dataset: Option<&str>) -
         .context("no matching active version")?;
     let version = &selected.version;
     if t.dry_run {
+        let pin = resources::Pin {
+            resource: t.id.clone(),
+            version: version.clone(),
+        };
         let Some(ds) = dataset else {
-            return Ok(json!({"resource":t.id,"version":version,"files":selected.distributions}));
+            let files: Vec<_> = serde_json::from_value(json!(selected.distributions))?;
+            return preview_fetch(&pin, &files);
         };
         let recipe = match resource.kind {
-            Kind::Vocabulary => {
-                return Ok(
-                    json!({"dataset":ds,"bundle":{"resource":t.id,"version":version},"files":selected.distributions}),
-                );
-            }
+            Kind::Vocabulary => remote_bundle(client, &resource, &pin).await?,
             Kind::Dataset => api.get_recipe(&t.id, version).await?,
             Kind::Source => single(&t.id, version),
         };

@@ -148,3 +148,103 @@ async fn live_catalog_preview_and_search() -> sparkles_client::Result<()> {
     assert_eq!(err.status(), Some(404));
     Ok(())
 }
+
+#[tokio::test]
+async fn catalog_wait_stops_during_interval_and_in_flight_poll() {
+    use sparkles_client::{CancellationToken, Error, WaitOptions};
+    use std::time::{Duration, Instant};
+
+    for blocking in [false, true] {
+        if blocking && !cfg!(feature = "blocking") {
+            continue;
+        }
+        for polling in [false, true] {
+            for cancel in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let polled = CancellationToken::new();
+                let on_poll = polled.clone();
+                let observed = CancellationToken::new();
+                let on_progress = observed.clone();
+                let app = Router::new()
+                    .route(
+                        "/api/v1/server/catalog/resources/go/versions/1/fetch",
+                        post(|| async {
+                            (
+                                StatusCode::ACCEPTED,
+                                Json(json!({
+                                    "id":"42","kind":"source-fetch","dataset":"","state":"running",
+                                    "startedAt":"now","cancellable":true
+                                })),
+                            )
+                        }),
+                    )
+                    .route(
+                        "/api/v1/server/tasks/42",
+                        get(move || async move {
+                            on_poll.cancel();
+                            std::future::pending::<StatusCode>().await
+                        }),
+                    );
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let token = CancellationToken::new();
+                let opts = WaitOptions {
+                    interval: if polling {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(30)
+                    },
+                    deadline: Instant::now()
+                        + if cancel {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::from_millis(500)
+                        },
+                    cancel: token.clone(),
+                };
+                let call = async move {
+                    let callback = move |_: &sparkles_client::Task| on_progress.cancel();
+                    #[cfg(feature = "blocking")]
+                    if blocking {
+                        return tokio::task::spawn_blocking(move || {
+                            sparkles_client::BlockingClient::new(url)
+                                .unwrap()
+                                .catalog()
+                                .with_wait(&opts)
+                                .fetch_version_with_progress("go", "1", callback)
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    Client::new(url)
+                        .unwrap()
+                        .catalog()
+                        .with_wait(&opts)
+                        .fetch_version_with_progress("go", "1", callback)
+                        .await
+                };
+                let stop = async {
+                    observed.cancelled().await;
+                    if polling {
+                        polled.cancelled().await;
+                    }
+                    if cancel {
+                        token.cancel();
+                    }
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::join!(call, stop)
+                })
+                .await
+                .expect("catalog wait stalled");
+                assert_eq!(polled.is_cancelled(), polling);
+                if cancel {
+                    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+                } else {
+                    assert!(matches!(result, Err(Error::Deadline(_))), "{result:?}");
+                }
+                server.abort();
+            }
+        }
+    }
+}

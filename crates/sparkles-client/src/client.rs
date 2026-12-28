@@ -1135,6 +1135,54 @@ async fn status_error(
     } else {
         serde_json::from_slice(&bytes).unwrap_or_default()
     };
+    let mut error = diagnostic(status, r.method.to_string(), url, body, || {
+        let t: String = String::from_utf8_lossy(&bytes)
+            .trim()
+            .chars()
+            .take(500)
+            .collect();
+        if t.is_empty() {
+            status.canonical_reason().unwrap_or("error").to_string()
+        } else {
+            t
+        }
+    });
+    if !r.safe && matches!(error.status, 301 | 302 | 303 | 307 | 308) {
+        error.message = "refusing to redirect a write".into();
+    }
+    error.truncated = truncated;
+    error.preview_outcome = preview_outcome;
+    error.retry_after = retry::retry_after(&headers);
+    error.request_id = error.request_id.or_else(|| {
+        headers
+            .get("x-request-id")?
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    });
+    error.retryable = retry::retryable_status(status, &headers, r.safe)
+        && !matches!(error.cause, StatusCause::Cancelled | StatusCause::Timeout)
+        && error.body["retryable"] != false
+        && !matches!(error.write_outcome.as_deref(), Some("committed" | "unknown"))
+        // Serde also accepts a positional array for a struct. Replay requires
+        // named fields on a complete object, with duplicate keys rejected.
+        && (r.safe
+            || (!truncated
+                && error.body.is_object()
+                && json_diagnostic(&headers)
+                && (write_refused(&bytes) || limiter_refused(classes, &headers, &bytes))));
+    Ok(error)
+}
+
+/// HTTP failures and background tasks carry the same JSON diagnostics. Only
+/// the original HTTP response can supply evidence for replaying a request.
+pub(crate) fn diagnostic(
+    status: StatusCode,
+    method: String,
+    url: String,
+    body: serde_json::Value,
+    fallback: impl FnOnce() -> String,
+) -> Box<StatusError> {
     let s = |k: &str| body.get(k).and_then(|v| v.as_str()).map(str::to_string);
     let n = |k: &str| {
         body.get(k)
@@ -1156,61 +1204,28 @@ async fn status_error(
         },
     };
     let write_outcome = s("writeOutcome");
-    let retryable = retry::retryable_status(status, &headers, r.safe)
-        && !matches!(cause, StatusCause::Cancelled | StatusCause::Timeout)
-        && body["retryable"] != false
-        && !matches!(write_outcome.as_deref(), Some("committed" | "unknown"))
-        // Serde also accepts a positional array for a struct. Replay requires
-        // named fields on a complete object, with duplicate keys rejected.
-        && (r.safe
-            || (!truncated
-                && body.is_object()
-                && json_diagnostic(&headers)
-                && (write_refused(&bytes) || limiter_refused(classes, &headers, &bytes))));
-    let status = status.as_u16();
-    let message = (!r.safe && matches!(status, 301 | 302 | 303 | 307 | 308))
-        .then(|| "refusing to redirect a write".to_owned())
-        .or_else(|| s("error"))
+    let message = s("error")
         .or_else(|| s("error_description"))
-        .unwrap_or_else(|| {
-            let t: String = String::from_utf8_lossy(&bytes)
-                .trim()
-                .chars()
-                .take(500)
-                .collect();
-            if t.is_empty() {
-                StatusCode::from_u16(status)
-                    .ok()
-                    .and_then(|c| c.canonical_reason())
-                    .unwrap_or("error")
-                    .to_string()
-            } else {
-                t
-            }
-        });
-    Ok(Box::new(StatusError {
-        status,
+        .unwrap_or_else(fallback);
+
+    Box::new(StatusError {
+        status: status.as_u16(),
         cause,
-        retryable,
+        retryable: false,
         write_outcome,
-        truncated,
-        method: r.method.to_string(),
+        truncated: false,
+        method,
         url,
         message,
         code,
         detail: s("detail"),
         line: n("line"),
         column: n("column"),
-        request_id: s("requestId").or_else(|| {
-            headers
-                .get("x-request-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        }),
-        retry_after: retry::retry_after(&headers),
+        request_id: s("requestId"),
+        retry_after: None,
         body,
-        preview_outcome,
-    }))
+        preview_outcome: None,
+    })
 }
 
 #[cfg(test)]

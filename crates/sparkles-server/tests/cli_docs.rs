@@ -90,6 +90,13 @@ fn man_pages() {
     let mut pages = vec![
         "sparkles.1",
         "sparkles-serve.1",
+        "sparkles-catalog.1",
+        "sparkles-catalog-list.1",
+        "sparkles-catalog-search.1",
+        "sparkles-catalog-sources.1",
+        "sparkles-catalog-harvest.1",
+        "sparkles-catalog-fetch.1",
+        "sparkles-catalog-install.1",
         "sparkles-tools-completions.1",
         "sparkles-config-edit.1",
         "sparkles-config-apply.1",

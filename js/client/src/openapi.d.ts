@@ -4728,7 +4728,7 @@ export interface paths {
         put?: never;
         /**
          * Preview harvested catalog entries
-         * @description Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs a read-write catalog grant.
+         * @description Supply kind and document, or a configured registry name or obo-foundry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. Needs a read-write catalog grant.
          */
         post: operations["harvestCatalogSources"];
         delete?: never;
@@ -15210,6 +15210,8 @@ export interface components {
                 /** @description The id scopes in which the caller may create resources. A scope is an id, a prefix followed by `*`, or `*`. */
                 create: string[];
             };
+            /** @description Configured registry names when requested on the sources route. */
+            registries?: string[];
             resources: components["schemas"]["Resource"][];
         };
         /** @description The descriptive members of a resource. */
@@ -16217,9 +16219,24 @@ export interface components {
             }[];
         };
         SourceHarvestRequest: {
+            /** @description Return at most this many candidates. */
+            limit?: number;
+            /** @description Skip this many matching candidates. */
+            offset?: number;
+            /** @description Match every word as a case-insensitive substring of the candidate metadata. */
+            query?: string;
+            /** @description A configured name or obo-foundry. */
+            registry: string;
+        } | {
             document: string;
             /** @enum {string} */
             kind: "obo-foundry" | "bioregistry" | "lov" | "ckan" | "databus" | "dcat" | "qleverfile";
+            /** @description Return at most this many candidates. */
+            limit?: number;
+            /** @description Skip this many matching candidates. */
+            offset?: number;
+            /** @description Match every word as a case-insensitive substring of the candidate metadata. */
+            query?: string;
         };
         SourceImportLock: {
             /** @constant */
@@ -36790,6 +36807,16 @@ export interface operations {
             query?: {
                 /** @description `json`, or the RDF syntax of the description. `Accept` decides when it is left out. */
                 format?: "json" | "turtle" | "ntriples" | "nquads" | "trig" | "rdfxml" | "jsonld";
+                /** @description Match all whitespace-separated words as case-insensitive substrings across id, title, kind, description, namespaces, licences and source URLs. */
+                q?: string;
+                /** @description Match the id prefix before a dot, dash or underscore, or text in a homepage or distribution URL. */
+                registry?: string;
+                /** @description Match text in the resource or version licence expressions. */
+                license?: string;
+                /** @description Return at most this many matches. Zero returns none. */
+                limit?: number;
+                /** @description Skip this many visible matches in catalog order. */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -37591,7 +37618,15 @@ export interface operations {
         };
     };
     listCatalogSources: {
-        parameters: EmptyParameters;
+        parameters: {
+            query?: {
+                /** @description Include configured registry names without their endpoints. */
+                registries?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
         requestBody?: never;
         responses: {
             /** @description Catalog sources. */
@@ -37631,7 +37666,10 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             413: components["responses"]["PayloadTooLarge"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
