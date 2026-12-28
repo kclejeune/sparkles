@@ -61,7 +61,15 @@ ALL = [
 # test and ui:build, which scripts/ci.sh builds for both before they start.
 RUST_TASKS = ["lint", "test", "ui:build"]
 
-# Files outside the crates that known packages read in their builds or tests.
+# These manifest-relative reads depend only on a fixture. Keep the source and
+# literal together so any other read of the same crate still adds a dependency.
+FIXTURE_READS = {
+    "sparkles-tls/tests/trust.rs": "sparkles-runtime/src/tls/testdata/ca.pem",
+    "sparkles-text/src/standard.rs": "sparkles-core/tests/data/lucene-analyzers/*",
+    "sparkles-fmt/tests/corpus/mod.rs": "sparkles-core/tests/w3c-known-failures.txt",
+}
+
+# Files that known packages read in their builds or tests.
 READ_BY = [
     ("docs/openapi.json", ["sparkles", "sparkles-client", "sparkles-openapi", "sparkles-server"]),
     ("docs/API.md", ["sparkles-server"]),
@@ -75,6 +83,8 @@ READ_BY = [
     ("js/engine/src/*", ["sparkles"]),
     ("jvm/sparkles-jena/src/*", ["sparkles"]),
 ]
+for source, fixture in FIXTURE_READS.items():
+    READ_BY.append(("crates/" + fixture, [source.split("/")[0]]))
 
 # A literal path into another crate's directory, such as `#[path = "../../sparkles-shacl/…"]`
 # or `include_str!("../../sparkles-fmt/tests/…")`, makes the reading package depend on
@@ -296,14 +306,20 @@ def workspace():
 
 
 def cross_reads(directory):
-    """The crate directory names that literal paths in the Rust files under DIRECTORY name."""
+    """The package-wide dependencies from literal paths in Rust files under DIRECTORY."""
     names = set()
     for base, dirs, files in os.walk(directory):
         dirs[:] = [d for d in dirs if d != "target"]
         for f in files:
             if f.endswith(".rs"):
-                with open(os.path.join(base, f), errors="replace") as fh:
-                    names |= set(CROSS_READ.findall(fh.read()))
+                path = os.path.join(base, f)
+                with open(path, errors="replace") as fh:
+                    text = fh.read()
+                if "../sparkles" in text:
+                    source = os.path.relpath(path, os.path.dirname(directory)).replace(os.sep, "/")
+                    if fixture := FIXTURE_READS.get(source):
+                        text = text.replace(f'"../{fixture.removesuffix("/*")}"', "")
+                    names.update(CROSS_READ.findall(text))
     names.discard(os.path.basename(directory))
     return names
 
@@ -352,8 +368,7 @@ def choose(base, files=None, rev=None, read=None):
                 owner = name
         if owner:
             chosen.setdefault(owner, f)
-            continue
-        hit = False
+        hit = owner is not None
         for pat, pkgs in READ_BY:
             if fnmatch.fnmatchcase(f, pat):
                 hit = True

@@ -192,6 +192,48 @@ class ChangedCrates(unittest.TestCase):
             self.assertIn("sparkles-shex", cc.choose("base")[0])
         self.assertIn("sparkles-shacl", cc.cross_reads(str(ROOT / "crates/sparkles-shex")))
         self.assertIn("sparkles-fmt", cc.cross_reads(str(ROOT / "crates/sparkles-server")))
+        self.assertIn("sparkles-budget", cc.cross_reads(str(ROOT / "crates/sparkles-embed")))
+
+    def test_fixture_readers_only_follow_their_inputs(self):
+        packages = {
+            "sparkles-runtime": ("crates/sparkles-runtime", set()),
+            "sparkles-http": ("crates/sparkles-http", {"sparkles-runtime"}),
+            "sparkles-mcp": ("crates/sparkles-mcp", {"sparkles-http"}),
+            "sparkles-assist": ("crates/sparkles-assist", {"sparkles-mcp"}),
+            "sparkles-server": ("crates/sparkles-server", {"sparkles-assist", "sparkles-core"}),
+            "sparkles-core": ("crates/sparkles-core", {"sparkles-tls", "sparkles-text"}),
+            "sparkles-fmt-wasm": ("crates/sparkles-fmt-wasm", {"sparkles-fmt"}),
+        }
+        for name in ("sparkles-tls", "sparkles-text", "sparkles-fmt"):
+            packages[name] = ("crates/" + name, cc.cross_reads(str(ROOT / "crates" / name)))
+
+        def selected(*files):
+            with mock.patch.object(cc, "workspace", return_value=packages):
+                return set(cc.choose("base", files=files)[0])
+
+        runtime = {"sparkles-runtime", "sparkles-http", "sparkles-mcp", "sparkles-assist", "sparkles-server"}
+        tls = "crates/sparkles-runtime/src/tls/testdata/"
+        self.assertEqual(selected("crates/sparkles-runtime/src/lib.rs"), runtime)
+        self.assertEqual(selected(tls + "ca.pem.bak"), runtime)
+        # Both paths of a rename count, even when the old fixture no longer exists.
+        self.assertEqual(selected(tls + "ca.pem", tls + "old.pem"), runtime | {"sparkles-tls", "sparkles-core"})
+
+        core = {"sparkles-core", "sparkles-server"}
+        tests = "crates/sparkles-core/tests/"
+        self.assertEqual(selected(tests + "data/lucene-analyzers-old/input"), core)
+        self.assertEqual(selected(tests + "data/lucene-analyzers/sub/input"), core | {"sparkles-text"})
+        self.assertEqual(selected(tests + "w3c-known-failures.txt.bak"), core)
+        self.assertEqual(selected(tests + "w3c-known-failures.txt"), core | {"sparkles-fmt", "sparkles-fmt-wasm"})
+
+    def test_another_read_in_the_fixture_reader_still_counts(self):
+        with tempfile.TemporaryDirectory() as root:
+            crate = Path(root) / "sparkles-tls"
+            (crate / "tests").mkdir(parents=True)
+            (crate / "tests/trust.rs").write_text(
+                'const CA: &str = "../sparkles-runtime/src/tls/testdata/ca.pem";\n'
+                '#[path = "../../sparkles-runtime/src/helper.rs"] mod helper;\n'
+            )
+            self.assertEqual(cc.cross_reads(str(crate)), {"sparkles-runtime"})
 
     def test_binding_workspaces_outside_the_main_workspace(self):
         self.assertEqual(self.choose("crates/sparkles-py/src/lib.rs"), "none")
