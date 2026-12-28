@@ -363,6 +363,13 @@ impl TextSpec {
         self.query_var.is_some()
     }
 
+    /// A scoped document is one solution. A graph variable can also be an
+    /// output slot, which adds an equality test when decoding each hit.
+    #[cfg(feature = "text")]
+    pub(crate) fn counts_documents(&self) -> bool {
+        !self.entity && !self.needs_input() && !self.dedup && self.graph_var.is_none()
+    }
+
     /// Whether a join may restrict the search to the subjects of its other side: without
     /// a limit (the top n are taken before any join) and without a rank (counted over
     /// every hit), restricting the subjects drops only hits the join drops.

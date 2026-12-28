@@ -99,6 +99,17 @@ impl Text {
         Ok(Some(count))
     }
 
+    #[cfg(feature = "text")]
+    pub(super) fn count_input(&self, ctx: &Ctx) -> Result<Option<u64>> {
+        let Kind::TextSearch(spec) = &self.node.kind else {
+            unreachable!("a text search node")
+        };
+        if self.opened || self.subjects.is_some() {
+            return Ok(None);
+        }
+        crate::text::count_documents(ctx, spec)
+    }
+
     /// The next batch of at most `cap` rows, or `None` once the hits have ended.
     #[cfg(feature = "text")]
     pub(super) fn next(&mut self, ctx: &Arc<Ctx>, cap: usize) -> Result<Option<Buffer>> {

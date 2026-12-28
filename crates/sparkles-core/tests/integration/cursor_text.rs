@@ -166,7 +166,7 @@ fn a_search_without_a_limit_reads_eagers_rows_at_every_batch_size() {
 /// batches highlighted the same way.
 #[test]
 fn highlights_are_eagers() {
-    let s = store(60, TextConfig::default());
+    let s = store(600, TextConfig::default());
     let snap = s.snapshot();
     let q = "SELECT ?s ?lit { (?s ?sc ?lit) text:query (rdfs:label \"fox\" \"highlight:s:<b> | e:</b>\") }";
     let expected = eager(&snap, q, &opts()).unwrap();
@@ -174,6 +174,21 @@ fn highlights_are_eagers() {
         expected
             .iter()
             .all(|r| matches!(&r[1], Some(Term::Literal(l)) if l.value().contains("<b>fox</b>")))
+    );
+    let parallel = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let large = parallel
+        .install(|| streamed(&snap, q, &opts(), &strict(4096)))
+        .unwrap();
+    let serial = QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        ..opts()
+    };
+    assert_eq!(
+        large.0,
+        streamed(&snap, q, &serial, &strict(4096)).unwrap().0
     );
     for rows in [1, 5, 4096] {
         let (answer, _, _) = streamed(&snap, q, &opts(), &strict(rows)).unwrap();
@@ -674,4 +689,84 @@ fn complete_subject_set_admits_long_keys_against_parent_grant() {
     }
     drop(grant);
     assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn count_documents_respects_scope_limits_and_bindings() {
+    let s = store(
+        120,
+        TextConfig {
+            max_hits: 150,
+            ..Default::default()
+        },
+    );
+    let snap = s.snapshot();
+    let counted = |body: &str, tail: &str, fast: bool, expected: usize| {
+        let q = format!("SELECT (COUNT(*) AS ?n) {{ {body} }} {tail}");
+        let (answer, _, plan) = streamed(&snap, &q, &opts(), &strict(7)).unwrap();
+        let collected = query(snap.clone(), &format!("{P}{q}"), &opts()).unwrap();
+        assert_eq!(
+            format!("{:?}", collected.plan()).contains("Tantivy Count"),
+            fast,
+            "{:#?}",
+            collected.plan()
+        );
+        let rows: Rows = collected
+            .rows()
+            .unwrap()
+            .iter()
+            .map(|r| r.values().to_vec())
+            .collect();
+        assert_eq!(answer, rows);
+        assert_eq!(
+            answer,
+            vec![vec![Some(Term::Literal(oxrdf::Literal::from(
+                expected as i64
+            )))]]
+        );
+        let text = find(&plan, "TextSearch").unwrap();
+        assert_eq!(
+            text.operator.description.contains("Tantivy Count"),
+            fast,
+            "{plan:#?}"
+        );
+    };
+    counted(
+        r#"GRAPH ex:g1 { ?s text:query "fox" }"#,
+        "LIMIT 1",
+        true,
+        120,
+    );
+    counted(
+        r#"GRAPH ex:g1 { (?s ?score) text:query (rdfs:label "fox" 9) }"#,
+        "",
+        true,
+        9,
+    );
+    counted(r#"GRAPH ex:g1 { ?s text:query "absent" }"#, "", true, 0);
+    counted(
+        r#"GRAPH ex:g1 { (?s ?score) text:query "fox" FILTER(?score < 0) }"#,
+        "",
+        false,
+        0,
+    );
+    counted(r#"?s text:query ("fox" 130)"#, "", false, 120);
+    let q = r#"SELECT (COUNT(*) AS ?n) { GRAPH ex:g1 { ?s text:query "fox" } } OFFSET 1"#;
+    assert!(
+        streamed(&snap, q, &opts(), &strict(5))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+
+    let s = store(
+        120,
+        TextConfig {
+            max_hits: 100,
+            ..Default::default()
+        },
+    );
+    let q = r#"SELECT (COUNT(*) AS ?n) { GRAPH ex:g1 { ?s text:query ("fox" 110) } }"#;
+    assert!(matches!(streamed(&s.snapshot(), q, &opts(), &strict(5)),
+        Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows && b.requested == 120 && b.limit == 100));
 }

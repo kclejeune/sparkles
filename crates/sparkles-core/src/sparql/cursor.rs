@@ -6012,6 +6012,16 @@ impl Operator {
     fn count_input_now(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<Option<u64>> {
         let began = Instant::now();
         let count = match &mut self.state {
+            #[cfg(feature = "text")]
+            State::Text(text) if self.children.is_empty() => {
+                let Some(count) = text.count_input(ctx)? else {
+                    return Ok(None);
+                };
+                if !ctx.should_redact_plan() {
+                    self.info.description.push_str(" [Tantivy Count]");
+                }
+                count
+            }
             State::Walk(walk) if self.children.is_empty() => {
                 let Some(count) = walk.count_input(ctx)? else {
                     return Ok(None);

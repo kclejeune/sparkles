@@ -67,6 +67,55 @@ pub fn search_in(
     Ok(table)
 }
 
+/// Count literal hits without ranking or retaining addresses. Only the
+/// execution snapshot can establish whether the scoped query is sufficient.
+pub(crate) fn count_documents(ctx: &Ctx, spec: &TextSpec) -> Result<Option<u64>> {
+    use tantivy::collector::{Collector, Count};
+    if !spec.counts_documents()
+        || adjustment_base(&ctx.snap).is_some()
+        || ctx.snap.mask.is_some()
+        || ctx.graphs.as_ref().is_some_and(|a| !a.reads_everything())
+    {
+        return Ok(None);
+    }
+    let Some(p) = prepare(ctx, spec, None, false)? else {
+        return Ok(Some(0));
+    };
+    let r = p.resolved;
+    if p.visible.is_some() || r.adjusted || r.overlay.is_some() || !r.uncertain.is_empty() {
+        return Ok(None);
+    }
+    let weight = p
+        .scope
+        .query
+        .weight(EnableScoring::disabled_from_searcher(&r.searcher))
+        .map_err(text_err)?;
+    let mut total = 0u64;
+    for (segment, reader) in r.searcher.segment_readers().iter().enumerate() {
+        ctx.check()?;
+        let _held = p.scope.charge_scorer(ctx, reader)?;
+        let hits = Count
+            .collect_segment(&*weight, segment as u32, reader)
+            .map_err(text_err)?;
+        total = total
+            .checked_add(hits as u64)
+            .ok_or_else(|| text_err("hit count overflow"))?;
+    }
+    ctx.check()?;
+    let max = p.sh.config.max_hits;
+    if let Some(k) = spec.limit.filter(|&k| k <= max) {
+        total = total.min(k as u64);
+    } else if total > max as u64 {
+        return Err(Error::BudgetExceeded(crate::Budget {
+            kind: crate::BudgetKind::Rows,
+            limit: max as u64,
+            requested: total,
+        }));
+    }
+    ctx.check_output_rows(usize::try_from(total).map_err(|_| text_err("hit count overflow"))?)?;
+    Ok(Some(total))
+}
+
 /// A query pins its private index and its credit together. A different snapshot,
 /// even at the same commit, can have different staged changes or a different mask.
 pub(crate) struct QueryOverlay {
@@ -786,13 +835,7 @@ impl Adjusted<'_> {
             ctx.check()?;
             for reader in searcher.segment_readers() {
                 ctx.check()?;
-                // Tantivy packs documents in 64-bit buckets, including deleted
-                // slots. Keep the charge until the segment scorer is dropped.
-                let words = u64::from(reader.max_doc()).div_ceil(64);
-                let _scorer_charge = ctx.charge(adjusted_hit_bytes(
-                    self.scope.scorer_bitsets,
-                    words * size_of::<u64>() as u64,
-                )?)?;
+                let _scorer_charge = self.scope.charge_scorer(ctx, reader)?;
                 let alive = reader.alive_bitset();
                 let visible = |doc| {
                     alive.is_none_or(|set| set.is_alive(doc))
@@ -1219,7 +1262,7 @@ fn highlight(
     // Decode and intern in input order. Workers only transform disjoint
     // literal strings and never publish temporary IDs or change the snapshot.
     if col.len() >= 64
-        && col.len() <= remember
+        && remember >= 64
         && ctx.mem_limit == u64::MAX
         && ctx.grant().is_none()
         && rayon::current_num_threads() > 1
@@ -1228,42 +1271,48 @@ fn highlight(
         type Item = (Id, oxrdf::Literal, Option<String>);
         const CHUNK: usize = 64;
         let _tables = ctx.charge(
-            (sparkles_budget::sizes::table_bytes_for::<(Id, Id)>(col.len())
+            (sparkles_budget::sizes::table_bytes_for::<(Id, Id)>(col.len().min(remember))
                 + CHUNK * size_of::<Item>()) as u64,
         )?;
         let mut done = FxHashMap::default();
-        done.reserve(col.len());
+        done.reserve(col.len().min(remember));
         let mut pending = Vec::<Item>::with_capacity(CHUNK);
-        for part in col.chunks_mut(CHUNK) {
-            ctx.check()?;
-            let decode = ctx.charge(0)?;
-            for &id in part.iter() {
-                if let std::collections::hash_map::Entry::Vacant(slot) = done.entry(id) {
-                    slot.insert(id);
-                    if let Some(oxrdf::Term::Literal(lit)) = ctx.term_checked_into(id, &decode)? {
-                        pending.push((id, lit, None));
+        // Keep a bounded memo even for eager pulls of many pages.
+        for page in col.chunks_mut(remember) {
+            done.clear();
+            for part in page.chunks_mut(CHUNK) {
+                ctx.check()?;
+                let decode = ctx.charge(0)?;
+                for &id in part.iter() {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = done.entry(id) {
+                        slot.insert(id);
+                        if let Some(oxrdf::Term::Literal(lit)) =
+                            ctx.term_checked_into(id, &decode)?
+                        {
+                            pending.push((id, lit, None));
+                        }
                     }
                 }
-            }
-            pending
-                .par_iter_mut()
-                .for_each_with(analyzer.clone(), |a, (_, lit, result)| {
-                    *result = super::highlight::highlight(lit.value(), opts, matchers, a);
-                });
-            for (id, lit, result) in pending.drain(..) {
-                if let Some(text) = result {
-                    decode.add(text.len() as u64 + 64)?;
-                    let value = match lit.language() {
-                        Some(lang) => {
-                            oxrdf::Literal::new_language_tagged_literal_unchecked(text, lang)
-                        }
-                        None => oxrdf::Literal::new_typed_literal(text, lit.datatype()),
-                    };
-                    done.insert(id, ctx.intern_term(&oxrdf::Term::Literal(value)));
+                pending
+                    .par_iter_mut()
+                    .for_each_with(analyzer.clone(), |a, (_, lit, result)| {
+                        *result = super::highlight::highlight(lit.value(), opts, matchers, a);
+                    });
+                for (id, lit, result) in pending.drain(..) {
+                    if let Some(text) = result {
+                        decode.add(text.len() as u64 + 64)?;
+                        let value = match lit.language() {
+                            Some(lang) => {
+                                oxrdf::Literal::new_language_tagged_literal_unchecked(text, lang)
+                            }
+                            None => oxrdf::Literal::new_typed_literal(text, lit.datatype()),
+                        };
+                        done.insert(id, ctx.intern_term(&oxrdf::Term::Literal(value)));
+                    }
                 }
-            }
-            for id in part {
-                *id = done[id];
+                for id in part {
+                    *id = done[id];
+                }
             }
         }
         return ctx.check();
@@ -1329,6 +1378,22 @@ struct Scoped<'a> {
     query: Box<dyn Query>,
     scorer_bitsets: usize,
     _subjects: Option<Charge<'a>>,
+}
+
+impl Scoped<'_> {
+    // Tantivy packs documents in 64-bit buckets, including deleted slots.
+    // Keep this charge until the segment scorer is dropped.
+    fn charge_scorer<'a>(
+        &self,
+        ctx: &'a Ctx,
+        reader: &tantivy::SegmentReader,
+    ) -> Result<Charge<'a>> {
+        let words = u64::from(reader.max_doc()).div_ceil(64);
+        ctx.charge(adjusted_hit_bytes(
+            self.scorer_bitsets,
+            words * size_of::<u64>() as u64,
+        )?)
+    }
 }
 
 fn subject_terms<'a>(ctx: &'a Ctx, field: Field, ids: &[Id]) -> Result<(Vec<Term>, Charge<'a>)> {
@@ -2345,6 +2410,13 @@ mod tests {
             if bytes > 0 {
                 let mut ctx = Ctx::new(snap.clone());
                 ctx.mem_limit = bytes - 1;
+                if !scoped {
+                    assert!(
+                        matches!(count_documents(&ctx, &spec), Err(Error::BudgetExceeded(b))
+                        if b.kind == crate::BudgetKind::Memory && b.requested == bytes)
+                    );
+                    assert_eq!(ctx.live_bytes(), 0);
+                }
                 let result = search_in(&ctx, &spec, &[0], subjects, false);
                 let Err(Error::BudgetExceeded(b)) = result else {
                     panic!("{query} must reserve {bytes} bytes before visiting any hits");
@@ -2355,6 +2427,9 @@ mod tests {
             }
             let mut ctx = Ctx::new(snap.clone());
             ctx.mem_limit = bytes.max(1);
+            if !scoped {
+                assert_eq!(count_documents(&ctx, &spec).unwrap(), Some(0));
+            }
             assert!(
                 search_in(&ctx, &spec, &[0], subjects, false)
                     .unwrap()

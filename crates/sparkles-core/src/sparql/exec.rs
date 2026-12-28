@@ -1911,6 +1911,39 @@ pub(super) fn apply_kernel<'ctx>(
                 }
             }
         }
+        #[cfg(feature = "text")]
+        Kind::Group { keys, aggs }
+            if inputs.whole
+                && !checked_diagnostics
+                && keys.is_empty()
+                && let [(var, agg)] = aggs.as_slice()
+                && agg.func == AggregateFunction::Count
+                && agg.expr.is_none()
+                && !agg.distinct
+                && agg.fold.is_none()
+                && agg.registered.is_none()
+                && let [search] = n.children.as_slice()
+                && search.children.is_empty()
+                && let Kind::TextSearch(spec) = &search.kind
+                && let Some(count) = crate::text::count_documents(ctx, spec)? =>
+        {
+            // Eager collection bypasses the cursor's count_input hook.
+            // Account for the same logical hits even though no table is built.
+            let rows =
+                usize::try_from(count).map_err(|_| Error::invalid("text row count overflow"))?;
+            ctx.produced(rows)?;
+            let count = i64::try_from(count).map_err(|_| Error::invalid("text count overflow"))?;
+            let mut info = describe_node(ctx, search);
+            info.actual_rows = count;
+            info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if !ctx.should_redact_plan() {
+                info.description.push_str(" [Tantivy Count]");
+            }
+            infos.push(info);
+            let mut out = Table::new(vec![*var]);
+            out.push_row(&[ctx.try_intern_value(&Value::Integer(count.into()))?]);
+            out
+        }
         Kind::Group { .. }
             if inputs.whole
                 && !checked_diagnostics
