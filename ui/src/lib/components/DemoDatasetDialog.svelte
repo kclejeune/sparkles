@@ -531,16 +531,29 @@
         <button class="btn" onclick={() => stop?.abort()}>Stop waiting</button>
       {/if}
       <button class="btn" onclick={() => (open = false)} disabled={busy}>Cancel</button>
-      <button
-        class="btn {replacing ? 'danger solid' : 'primary'}"
-        type="submit"
-        form="load-demo"
-        disabled={!busy && !canLoad}
-        aria-disabled={busy || undefined}
-      >
-        {#if busy}<span class="spinner"></span>{/if}
-        {replacing ? 'Replace with demo data' : 'Load demo data'}
-      </button>
+      {#if replacing}
+        <button
+          class="btn danger solid"
+          type="submit"
+          form="load-demo"
+          disabled={!busy && !canLoad}
+          aria-disabled={busy || undefined}
+        >
+          {#if busy}<span class="spinner"></span>{/if}
+          Replace with demo data
+        </button>
+      {:else}
+        <button
+          class="btn primary"
+          type="submit"
+          form="load-demo"
+          disabled={!busy && !canLoad}
+          aria-disabled={busy || undefined}
+        >
+          {#if busy}<span class="spinner"></span>{/if}
+          Load demo data
+        </button>
+      {/if}
     {/if}
   {/snippet}
 </Modal>

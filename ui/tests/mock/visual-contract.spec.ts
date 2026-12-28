@@ -162,9 +162,11 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
     // 3. Clear field to inspect empty-query Recent revival of `query.run`: must NOT be preselected.
     await paletteSearch(page).fill('');
     await waitPaletteFresh(page);
-    await expect(updateOpt.first()).toBeVisible();
-    await expect(updateOpt.first()).toContainText('write');
-    await expect(updateOpt.first()).toHaveAttribute('aria-selected', 'false');
+    const recentGroup = paletteList(page).getByRole('group', { name: 'Recent', exact: true });
+    const recentUpdateOpt = recentGroup.getByRole('option', { name: /Run update on scratch/ });
+    await expect(recentUpdateOpt).toBeVisible();
+    await expect(recentUpdateOpt).toContainText('write');
+    await expect(recentUpdateOpt).toHaveAttribute('aria-selected', 'false');
     await page.keyboard.press('Enter');
     await flushDispatchWindow(page);
     expect(updates).toEqual([]);
@@ -199,8 +201,10 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
   test('P0-2: Explore Branch control is styled, handles 64-char branch names, and keeps tabs unclipped at 390px', async ({
     page,
   }) => {
-    const longBranch = 'feature/' + 'long-branch-segment-'.repeat(3).slice(0, 56);
+    const longBranch = 'feature-' + 'long-branch-segment-'.repeat(3).slice(0, 56);
     expect(longBranch.length).toBe(64);
+    expect(longBranch).not.toContain('/');
+    const fetchedSiblingBranch = 'staging-ready';
 
     // Desktop: Branch picker uses shared .select styling.
     await page.setViewportSize(VIEWPORTS.LARGE);
@@ -214,7 +218,11 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
       const resp = await route.fetch();
       const body = await resp.json();
       const list = Array.isArray(body) ? body : (body.branches ?? []);
-      const withLong = [...list, { name: longBranch, head: 1 }];
+      const withLong = [
+        ...list,
+        { name: fetchedSiblingBranch, head: 1 },
+        { name: longBranch, head: 1 },
+      ];
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -226,6 +234,9 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
     await visit(page, `/ui/explore?ds=org&branch=${encodeURIComponent(longBranch)}`);
     const phoneBranchSelect = page.getByRole('combobox', { name: 'Branch', exact: true });
     await expect(phoneBranchSelect).toBeVisible();
+    await expect(phoneBranchSelect.locator(`option[value="${fetchedSiblingBranch}"]`)).toHaveCount(
+      1,
+    );
     await expect(phoneBranchSelect).toHaveValue(longBranch);
     await expect(page.getByRole('tab', { name: 'Graph' })).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Schema' })).toBeVisible();
@@ -327,6 +338,52 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
     expect(resetDot.status()).toBe(200);
     const resetDotBody = await resetDot.json();
     expect(resetDotBody.effective['my.dot']).toBeUndefined();
+
+    // Concurrent PATCHes with the same If-Match serialize cleanly (one 200, one 412).
+    const [raceA, raceB] = await Promise.all([
+      request.patch(endpoint, {
+        headers: { 'If-Match': resetDotBody.etag },
+        data: { race: 'http://example.org/race-a#' },
+      }),
+      request.patch(endpoint, {
+        headers: { 'If-Match': resetDotBody.etag },
+        data: { race: 'http://example.org/race-b#' },
+      }),
+    ]);
+    expect([raceA.status(), raceB.status()].sort()).toEqual([200, 412]);
+    const winnerBody = raceA.status() === 200 ? await raceA.json() : await raceB.json();
+    const cleanupRace = await request.delete(`${endpoint}?field=race`, {
+      headers: { 'If-Match': winnerBody.etag },
+    });
+    expect(cleanupRace.status()).toBe(200);
+
+    // Upload-learned prefixes survive subsequent GET /settings/prefixes calls.
+    const scratchPrefixes = `${baseUrl}/api/v1/datasets/scratch/settings/prefixes`;
+    expect((await request.get(scratchPrefixes)).status()).toBe(200);
+    const uploadResp = await request.post(`${baseUrl}/scratch/upload`, {
+      multipart: {
+        file: {
+          name: 'learned.ttl',
+          mimeType: 'text/turtle',
+          buffer: Buffer.from(
+            '@prefix learned: <http://example.org/learned#> .\nlearned:s learned:p "ok" .\n',
+          ),
+        },
+      },
+    });
+    expect(uploadResp.status()).toBe(200);
+    const afterUpload = await (await request.get(scratchPrefixes)).json();
+    expect(afterUpload.effective.learned).toBe('http://example.org/learned#');
+    const afterSecondGet = await (await request.get(scratchPrefixes)).json();
+    expect(afterSecondGet.effective.learned).toBe('http://example.org/learned#');
+
+    // Memory settings emits leaf source paths matching the SettingsKind contract.
+    const memResp = await request.get(`${baseUrl}/api/v1/datasets/org/settings/memory`);
+    expect(memResp.status()).toBe(200);
+    const memBody = await memResp.json();
+    expect(memBody.sources['agentGraphs']).toBe('runtime');
+    expect(memBody.sources['agents.agent-7.conversationFacts']).toBe('runtime');
+    expect(memBody.sources['agents']).toBeUndefined();
   });
 
   test('P1-4: with 12 query tabs at 1024px, active tab stays in view and + stays pinned', async ({

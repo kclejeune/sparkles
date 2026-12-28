@@ -246,7 +246,7 @@ const QUERY_RE = /(?<![\p{L}\p{N}_])(SELECT|ASK|CONSTRUCT|DESCRIBE)(?![\p{L}\p{N
 
 /** Strip leading SPARQL prologue declarations (PREFIX, BASE, VERSION) after noise stripping. */
 function stripPrologue(stripped: string): string {
-  const decl = /\s*(?:PREFIX\s+[^\s<>:{}();,]*:\s*<>|BASE\s+<>|VERSION\s+""|;)/giy;
+  const decl = /\s*(?:PREFIX\s+[^\s<>:{}();,]*:\s*<>|BASE\s*<>|VERSION\s*""|;)/giy;
   let pos = 0;
   while (decl.test(stripped)) pos = decl.lastIndex;
   return stripped.slice(pos);

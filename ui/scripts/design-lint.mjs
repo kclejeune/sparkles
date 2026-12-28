@@ -6,11 +6,12 @@
 // Any new violation (count above baseline for a file and rule) exits 1.
 //
 // Usage:
-//   node scripts/design-lint.mjs                     # strict check against baseline (+ git-base shrink check)
-//   node scripts/design-lint.mjs --check-shrink[=ref] # verify baseline did not grow vs git ref
-//   node scripts/design-lint.mjs --update-baseline   # tighten baseline (shrink-only)
-//   node scripts/design-lint.mjs --init-baseline     # create initial baseline (requires --force if present)
-//   node scripts/design-lint.mjs --json              # print violations as JSON
+//   node scripts/design-lint.mjs                        # strict check against baseline (+ auto git-base shrink check; skips base comparison if base ref has no baseline yet)
+//   node scripts/design-lint.mjs --check-shrink[=ref]   # require git ref (default DESIGN_LINT_BASE or origin/main) to resolve and contain a baseline, failing if baseline grew
+//   node scripts/design-lint.mjs --base=<ref>           # override git ref for shrink comparison (requires ref to resolve and contain a baseline)
+//   node scripts/design-lint.mjs --update-baseline      # tighten baseline (shrink-only)
+//   node scripts/design-lint.mjs --init-baseline        # create initial baseline (requires --force if present)
+//   node scripts/design-lint.mjs --json                 # print violations as JSON
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -872,21 +873,105 @@ export function compareBaselines(previousBaseline, nextBaseline) {
 }
 
 /**
- * Load the baseline file from a git ref, or null if the file did not exist at that ref.
+ * Load the baseline file from a git ref, reporting why it could not be read if absent or invalid.
  * @param {string} ref
  * @param {string} repoRoot
+ * @returns {{ ok: true, baseline: { version: number, totals: Record<string, number>, files: Record<string, Record<string, number>> } } | { ok: false, reason: 'unresolvable-ref' | 'missing-baseline' | 'invalid-baseline', error: string }}
  */
-function readBaselineFromGit(ref, repoRoot) {
+export function readBaselineFromGit(ref, repoRoot) {
+  if (!ref || !ref.trim()) {
+    return {
+      ok: false,
+      reason: 'unresolvable-ref',
+      error: 'git ref for shrink check must not be empty',
+    };
+  }
   try {
-    const raw = execFileSync('git', ['show', `${ref}:ui/scripts/design-lint-baseline.json`], {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], {
       cwd: repoRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return JSON.parse(raw);
   } catch {
-    return null;
+    return {
+      ok: false,
+      reason: 'unresolvable-ref',
+      error: `git ref "${ref}" could not be resolved`,
+    };
   }
+  let raw;
+  try {
+    raw = execFileSync('git', ['show', `${ref}:ui/scripts/design-lint-baseline.json`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return {
+      ok: false,
+      reason: 'missing-baseline',
+      error: `git ref "${ref}" does not contain ui/scripts/design-lint-baseline.json`,
+    };
+  }
+  try {
+    const baseline = JSON.parse(raw);
+    const schemaErrors = validateBaseline(baseline);
+    if (schemaErrors.length > 0) {
+      return {
+        ok: false,
+        reason: 'invalid-baseline',
+        error: `baseline at git ref "${ref}" is invalid: ${schemaErrors.join('; ')}`,
+      };
+    }
+    return { ok: true, baseline };
+  } catch (e) {
+    return {
+      ok: false,
+      reason: 'invalid-baseline',
+      error: `baseline at git ref "${ref}" is not valid JSON: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+}
+
+/**
+ * Check `baseline` for shrink-only compliance against a git ref.
+ * - When `requireBase` is true (`--check-shrink` or `--base=...`), an unresolvable ref or
+ *   missing baseline fails.
+ * - When `requireBase` is false (default auto-comparison), an unresolvable ref or missing
+ *   baseline skips cleanly so a branch introducing the baseline for the first time can pass.
+ * - A corrupt/invalid base baseline or any growth always fails.
+ * @param {{
+ *   baseline: { version: number, totals: Record<string, number>, files: Record<string, Record<string, number>> },
+ *   repoRoot: string,
+ *   shrinkRef: string,
+ *   requireBase: boolean,
+ *   readFromGit?: typeof readBaselineFromGit,
+ * }} opts
+ */
+export function checkShrinkAgainstGit({
+  baseline,
+  repoRoot,
+  shrinkRef,
+  requireBase,
+  readFromGit = readBaselineFromGit,
+}) {
+  const res = readFromGit(shrinkRef, repoRoot);
+  if (!res.ok) {
+    if (res.reason === 'invalid-baseline' || requireBase) {
+      return { ok: false, skipped: false, error: res.error, shrink: null };
+    }
+    return { ok: true, skipped: true, error: null, shrink: null };
+  }
+  const shrink = compareBaselines(res.baseline, baseline);
+  if (shrink.regressions.length > 0 || shrink.totalRegressions.length > 0) {
+    return {
+      ok: false,
+      skipped: false,
+      error: `design-lint baseline grew relative to ${shrinkRef} (shrink-only violation):`,
+      shrink,
+    };
+  }
+  return { ok: true, skipped: false, error: null, shrink };
 }
 
 function main() {
@@ -902,9 +987,10 @@ function main() {
       : baseArg
         ? baseArg.slice('--base='.length)
         : null;
-  const violations = lintProject(UI_ROOT);
+  const requireBase = Boolean(checkShrinkArg || baseArg);
 
   if (args.has('--json')) {
+    const violations = lintProject(UI_ROOT);
     console.log(JSON.stringify(violations, null, 2));
     return;
   }
@@ -916,6 +1002,7 @@ function main() {
       );
       process.exit(1);
     }
+    const violations = lintProject(UI_ROOT);
     const next = buildBaseline(violations);
     writeFileSync(DEFAULT_BASELINE_PATH, JSON.stringify(next, null, 2) + '\n');
     console.log(`Wrote baseline (${violations.length} total entries) to ${DEFAULT_BASELINE_PATH}`);
@@ -937,6 +1024,33 @@ function main() {
     process.exit(1);
   }
 
+  if (!args.has('--update-baseline')) {
+    const repoRoot = resolve(UI_ROOT, '..');
+    const shrinkRef =
+      explicitShrinkRef !== null
+        ? explicitShrinkRef
+        : (process.env.DESIGN_LINT_BASE ?? 'origin/main');
+    const shrinkCheck = checkShrinkAgainstGit({
+      baseline,
+      repoRoot,
+      shrinkRef,
+      requireBase,
+    });
+    if (!shrinkCheck.ok) {
+      console.error(shrinkCheck.error);
+      if (shrinkCheck.shrink) {
+        for (const r of shrinkCheck.shrink.totalRegressions) {
+          console.error(`  total [${r.rule}]: ${r.next} > ${shrinkRef} ${r.previous}`);
+        }
+        for (const r of shrinkCheck.shrink.regressions) {
+          console.error(`  ${r.file} [${r.rule}]: ${r.next} > ${shrinkRef} ${r.previous}`);
+        }
+      }
+      process.exit(1);
+    }
+  }
+
+  const violations = lintProject(UI_ROOT);
   const { current, regressions, improvements } = compareBaseline(violations, baseline);
 
   if (args.has('--update-baseline')) {
@@ -950,26 +1064,6 @@ function main() {
     writeFileSync(DEFAULT_BASELINE_PATH, JSON.stringify(current, null, 2) + '\n');
     console.log(`Tightened baseline (${violations.length} total entries).`);
     return;
-  }
-
-  const repoRoot = resolve(UI_ROOT, '..');
-  const shrinkRef = explicitShrinkRef ?? process.env.DESIGN_LINT_BASE ?? 'origin/main';
-  const baseBaseline = readBaselineFromGit(shrinkRef, repoRoot);
-  if (baseBaseline) {
-    const shrink = compareBaselines(baseBaseline, baseline);
-    if (shrink.regressions.length > 0 || shrink.totalRegressions.length > 0) {
-      console.error(`design-lint baseline grew relative to ${shrinkRef} (shrink-only violation):`);
-      for (const r of shrink.totalRegressions) {
-        console.error(`  total [${r.rule}]: ${r.next} > ${shrinkRef} ${r.previous}`);
-      }
-      for (const r of shrink.regressions) {
-        console.error(`  ${r.file} [${r.rule}]: ${r.next} > ${shrinkRef} ${r.previous}`);
-      }
-      process.exit(1);
-    }
-  } else if (checkShrinkArg && explicitShrinkRef) {
-    console.error(`Could not read baseline from git ref "${explicitShrinkRef}".`);
-    process.exit(1);
   }
 
   if (regressions.length > 0) {

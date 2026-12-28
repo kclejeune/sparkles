@@ -656,17 +656,39 @@ export async function handleAsk(req, res, url, seg, { datasets, send, fail, read
   if (sub === 'settings/memory') {
     const ds = datasets.get(name);
     if (!ds) return (fail(res, 404, `No such dataset: ${name}`), true);
+    const escapeSegment = (k) => k.replace(/\\/g, '\\\\').replace(/\./g, '\\.');
+    const leafPaths = (v, prefix = []) => {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const keys = Object.keys(v);
+        if (keys.length > 0) {
+          return keys.flatMap((k) => leafPaths(v[k], [...prefix, k]));
+        }
+      }
+      return prefix.length > 0 ? [prefix] : [];
+    };
+    const covers = (layer, path) => {
+      let cur = layer;
+      for (const k of path) {
+        if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return cur !== undefined;
+        if (!(k in cur)) return false;
+        cur = cur[k];
+      }
+      return true;
+    };
     const buildMemoryKind = () => {
       const effective = ds.memory ?? { agentGraphs: [], agents: {} };
+      const runtime = ds.memory ? { ...ds.memory } : {};
       const sources = {};
-      for (const k of Object.keys(effective)) sources[k] = ds.memory ? 'runtime' : 'default';
+      for (const path of leafPaths(effective)) {
+        sources[path.map(escapeSegment).join('.')] = covers(runtime, path) ? 'runtime' : 'default';
+      }
       return {
         ...effective,
         dataset: ds.name,
         kind: 'memory',
         effective,
         declared: {},
-        runtime: ds.memory ? { ...ds.memory } : {},
+        runtime,
         sources,
         locked: [],
         overridden: [],

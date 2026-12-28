@@ -425,18 +425,18 @@
     const it = g?.items[j];
     if (!g || !it) return;
     // Revalidate live write status at dispatch time; Enter requires explicit keyboard
-    // selection of the visible write item in the current open session.
-    if (via !== 'click' && isLiveWrite(g, j)) {
-      const authorized =
-        via === 'keyboard' && explicitSelection && explicitKey === itemKey(g, j) && !!it.writes;
-      if (!authorized) {
-        active = -1;
-        explicitSelection = false;
-        explicitKey = null;
-        return;
-      }
+    // selection of the visible write item in the current open session, and clicks on a
+    // row rendered as non-writing must reject any stale read-to-write transition.
+    const writeAuthorized =
+      !!it.writes &&
+      (via === 'click' ||
+        (via === 'keyboard' && explicitSelection && explicitKey === itemKey(g, j)));
+    if (isLiveWrite(g, j) && !writeAuthorized) {
+      active = -1;
+      explicitSelection = false;
+      explicitKey = null;
+      return;
     }
-    remember(g, j);
     // an item that sets the field, such as "Switch dataset or branch…"
     if (it.query !== undefined) {
       launcher.query = it.query;
@@ -445,6 +445,7 @@
     }
     launcher.query = '';
     if (it.href) {
+      remember(g, j);
       void close(false);
       input?.blur();
       void goto(it.href);
@@ -452,6 +453,10 @@
     }
     // the focus goes back first, so that a dialog the command opens takes it from there
     await close(true);
+    // Revalidate live write status immediately before invoking run, in case focus
+    // restoration or state updates flipped a read item into a write during close().
+    if (isLiveWrite(g, j) && !writeAuthorized) return;
+    remember(g, j);
     try {
       await it.run?.();
     } catch (e) {

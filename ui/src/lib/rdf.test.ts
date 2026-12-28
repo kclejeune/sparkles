@@ -127,11 +127,16 @@ describe('query text analysis', () => {
     expect(queryKind('')).toBeNull();
   });
 
-  it('handles non-ASCII/dotted prefix names and CR-only comment terminators', () => {
+  it('handles non-ASCII/dotted prefix names, tight BASE/VERSION prologues, and CR-only comment terminators', () => {
     expect(isUpdate('PREFIX select.é: <urn:example:> CLEAR ALL')).toBe(true);
     expect(queryKind('PREFIX select.é: <urn:example:> CLEAR ALL')).toBe('UPDATE');
     expect(queryKind('PREFIX select.é: <urn:example:> ASK {}')).toBe('ASK');
     expect(isUpdate('PREFIX résumé.v1: <urn:example:> INSERT DATA { <a> <b> <c> }')).toBe(true);
+    expect(isUpdate('BASE<urn:x> PREFIX select: <urn:y> CLEAR ALL')).toBe(true);
+    expect(queryKind('BASE<urn:x> PREFIX select: <urn:y> CLEAR ALL')).toBe('UPDATE');
+    expect(queryKind('BASE<urn:x> SELECT * WHERE { ?s ?p ?o }')).toBe('SELECT');
+    expect(isUpdate('VERSION"1.2"BASE<urn:x>PREFIX select:<urn:y>CLEAR ALL')).toBe(true);
+    expect(queryKind('VERSION"1.2"BASE<urn:x>PREFIX select:<urn:y>CLEAR ALL')).toBe('UPDATE');
     expect(isUpdate('# comment\rCLEAR ALL')).toBe(true);
     expect(queryKind('# SELECT * WHERE {}\rCLEAR ALL')).toBe('UPDATE');
     expect(queryKind('# DELETE DATA { <a> <b> <c> }\rASK {}')).toBe('ASK');

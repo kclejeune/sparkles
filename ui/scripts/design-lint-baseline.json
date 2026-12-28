@@ -5,7 +5,7 @@
     "no-literal-style": 1923,
     "no-raw-control": 45,
     "platform-hint": 4,
-    "primary-is-action": 6,
+    "primary-is-action": 5,
     "shortcut-conflict": 1,
     "shortcut-registry": 12
   },
@@ -203,8 +203,7 @@
     },
     "src/lib/components/DemoDatasetDialog.svelte": {
       "no-literal-style": 5,
-      "no-raw-control": 1,
-      "primary-is-action": 1
+      "no-raw-control": 1
     },
     "src/lib/components/DependencyUpgrade.svelte": {
       "no-literal-style": 3

@@ -26,6 +26,18 @@ async function settle(ms = 20) {
   flushSync();
 }
 
+async function waitForOptions(host: HTMLElement, predicate: (opts: HTMLElement[]) => boolean) {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    flushSync();
+    const opts = [...host.querySelectorAll<HTMLElement>('[role="option"]')];
+    if (predicate(opts) && !host.querySelector('.results.stale')) return opts;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  flushSync();
+  return [...host.querySelectorAll<HTMLElement>('[role="option"]')];
+}
+
 describe('P0-1: command launcher never preselects or commits a write on Ctrl+K -> Enter', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
@@ -81,13 +93,12 @@ describe('P0-1: command launcher never preselects or commits a write on Ctrl+K -
       window.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }),
       );
-      await settle(40);
+      const options = await waitForOptions(host, (opts) => opts.length > 0);
 
       const input = host.querySelector<HTMLInputElement>('input[role="combobox"]')!;
       expect(input).toBeTruthy();
       expect(launcher.open).toBe(true);
 
-      const options = [...host.querySelectorAll<HTMLElement>('[role="option"]')];
       expect(options.length).toBeGreaterThan(0);
       expect(options[0].textContent).toContain('Run update on scratch');
       expect(options[0].textContent).toContain('write');
@@ -104,8 +115,11 @@ describe('P0-1: command launcher never preselects or commits a write on Ctrl+K -
       // Even after typing >run, the write row is still not preselected
       launcher.query = '>run';
       flushSync();
-      await settle(200);
-      const filtered = [...host.querySelectorAll<HTMLElement>('[role="option"]')];
+      const filtered = await waitForOptions(
+        host,
+        (opts) =>
+          opts.length > 0 && opts[0].textContent?.includes('Run update on scratch') === true,
+      );
       expect(filtered[0]?.textContent).toContain('Run update on scratch');
       expect(filtered[0]?.getAttribute('aria-selected')).toBe('false');
 
@@ -276,6 +290,125 @@ describe('P0-1: command launcher never preselects or commits a write on Ctrl+K -
       unmount(comp);
       offProv();
       offCmd();
+    }
+  });
+
+  it('rejects stale read-to-write transitions on both click and keyboard Enter, including during close()', async () => {
+    let editorQuery = 'SELECT * WHERE { ?s ?p ?o }';
+    let flipOnReturnFocus = false;
+    const dispatched: string[] = [];
+
+    const off = launcher.command([
+      {
+        id: 'query.run',
+        label: () => (queryKind(editorQuery) === 'UPDATE' ? 'Run update on scratch' : 'Run query'),
+        icon: 'play',
+        writes: () => queryKind(editorQuery) === 'UPDATE',
+        run: () => {
+          dispatched.push(editorQuery);
+        },
+      },
+    ]);
+
+    const returnTarget = document.createElement('button');
+    returnTarget.textContent = 'Editor host';
+    returnTarget.addEventListener('focus', () => {
+      if (flipOnReturnFocus) {
+        flipOnReturnFocus = false;
+        editorQuery = 'DROP ALL';
+      }
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(returnTarget);
+    document.body.appendChild(host);
+    const comp = mount(ScopeSearch, { target: host });
+    flushSync();
+
+    try {
+      // 1. Stale read-to-write BEFORE click: row rendered as read, live writes flips true -> click refuses.
+      returnTarget.focus();
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }),
+      );
+      const [readOpt1] = await waitForOptions(
+        host,
+        (opts) => opts.length > 0 && opts[0].textContent?.includes('Run query') === true,
+      );
+      expect(readOpt1.textContent).toContain('Run query');
+      expect(readOpt1.textContent).not.toContain('write');
+
+      editorQuery = 'CLEAR ALL';
+      readOpt1.click();
+      await settle(40);
+      expect(dispatched).toEqual([]);
+      expect(launcher.open).toBe(true);
+
+      // Dismiss and reset back to read query.
+      launcher.close();
+      flushSync();
+      editorQuery = 'SELECT * WHERE { ?s ?p ?o }';
+
+      // 2. Stale read-to-write DURING await close(true) on click:
+      //    focus restoration on returnTarget flips editorQuery to DROP ALL right before run().
+      returnTarget.focus();
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }),
+      );
+      const [readOpt2] = await waitForOptions(
+        host,
+        (opts) => opts.length > 0 && opts[0].textContent?.includes('Run query') === true,
+      );
+      expect(readOpt2.textContent).toContain('Run query');
+      flipOnReturnFocus = true;
+      readOpt2.click();
+      await settle(40);
+      expect(editorQuery).toBe('DROP ALL');
+      expect(dispatched).toEqual([]);
+
+      // 3. Stale read-to-write DURING await close(true) on keyboard Enter (even after explicit ArrowDown):
+      editorQuery = 'SELECT * WHERE { ?s ?p ?o }';
+      returnTarget.focus();
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }),
+      );
+      await waitForOptions(host, (opts) => opts.length > 0);
+      const input = host.querySelector<HTMLInputElement>('input[role="combobox"]')!;
+      launcher.query = '>run';
+      flushSync();
+      await waitForOptions(
+        host,
+        (opts) => opts.length === 1 && opts[0].textContent?.includes('Run query') === true,
+      );
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      flushSync();
+      const selectedOpt = host.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')!;
+      expect(selectedOpt.textContent).toContain('Run query');
+      flipOnReturnFocus = true;
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await settle(40);
+      expect(editorQuery).toBe('DROP ALL');
+      expect(dispatched).toEqual([]);
+
+      // 4. Clicking a row that IS visibly rendered as a write still executes normally.
+      launcher.query = '';
+      flushSync();
+      returnTarget.focus();
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }),
+      );
+      const [writeOpt] = await waitForOptions(
+        host,
+        (opts) =>
+          opts.length > 0 && opts[0].textContent?.includes('Run update on scratch') === true,
+      );
+      expect(writeOpt.textContent).toContain('Run update on scratch');
+      expect(writeOpt.textContent).toContain('write');
+      writeOpt.click();
+      await settle(40);
+      expect(dispatched).toEqual(['DROP ALL']);
+    } finally {
+      unmount(comp);
+      off();
     }
   });
 });

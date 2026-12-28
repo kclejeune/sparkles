@@ -1,11 +1,17 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   buildBaseline,
+  checkShrinkAgainstGit,
   compareBaseline,
   compareBaselines,
   lintKeymapFile,
   lintScriptFile,
   lintSvelteFile,
+  readBaselineFromGit,
   validateBaseline,
 } from './design-lint.mjs';
 
@@ -216,4 +222,130 @@ describe('design-lint rules', () => {
       actual: 1,
     });
   });
+
+  it('enforces explicit --check-shrink mode vs auto-comparison mode against git refs', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'design-lint-git-'));
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], {
+        cwd: repo,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+
+    const smallBaseline = buildBaseline([
+      { file: 'src/a.svelte', line: 1, rule: 'no-raw-control', message: 'a' },
+    ]);
+    const largerBaseline = buildBaseline([
+      { file: 'src/a.svelte', line: 1, rule: 'no-raw-control', message: 'a' },
+      { file: 'src/a.svelte', line: 2, rule: 'no-raw-control', message: 'b' },
+    ]);
+
+    try {
+      git('init');
+      writeFileSync(join(repo, 'README.md'), 'init\n');
+      git('add', 'README.md');
+      git('commit', '-m', 'initial without baseline');
+      const noBaselineSha = git('rev-parse', 'HEAD');
+
+      // 1. Unresolvable ref: auto mode skips; explicit --check-shrink mode fails.
+      expect(readBaselineFromGit('refs/heads/does-not-exist', repo)).toMatchObject({
+        ok: false,
+        reason: 'unresolvable-ref',
+      });
+      expect(
+        checkShrinkAgainstGit({
+          baseline: smallBaseline,
+          repoRoot: repo,
+          shrinkRef: 'refs/heads/does-not-exist',
+          requireBase: false,
+        }),
+      ).toEqual({ ok: true, skipped: true, error: null, shrink: null });
+      expect(
+        checkShrinkAgainstGit({
+          baseline: smallBaseline,
+          repoRoot: repo,
+          shrinkRef: 'refs/heads/does-not-exist',
+          requireBase: true,
+        }),
+      ).toMatchObject({ ok: false, skipped: false });
+
+      // 2. Resolvable ref without baseline file: auto mode skips; explicit --check-shrink mode fails.
+      expect(readBaselineFromGit(noBaselineSha, repo)).toMatchObject({
+        ok: false,
+        reason: 'missing-baseline',
+      });
+      expect(
+        checkShrinkAgainstGit({
+          baseline: smallBaseline,
+          repoRoot: repo,
+          shrinkRef: noBaselineSha,
+          requireBase: false,
+        }),
+      ).toEqual({ ok: true, skipped: true, error: null, shrink: null });
+      expect(
+        checkShrinkAgainstGit({
+          baseline: smallBaseline,
+          repoRoot: repo,
+          shrinkRef: noBaselineSha,
+          requireBase: true,
+        }),
+      ).toMatchObject({ ok: false, skipped: false });
+
+      // 3. Resolvable ref with baseline: both modes fail on growth and pass when shrunk/equal.
+      mkdirSync(join(repo, 'ui/scripts'), { recursive: true });
+      writeFileSync(
+        join(repo, 'ui/scripts/design-lint-baseline.json'),
+        JSON.stringify(smallBaseline, null, 2) + '\n',
+      );
+      git('add', 'ui/scripts/design-lint-baseline.json');
+      git('commit', '-m', 'add baseline');
+      const withBaselineSha = git('rev-parse', 'HEAD');
+
+      for (const requireBase of [false, true]) {
+        expect(
+          checkShrinkAgainstGit({
+            baseline: smallBaseline,
+            repoRoot: repo,
+            shrinkRef: withBaselineSha,
+            requireBase,
+          }).ok,
+        ).toBe(true);
+        const grew = checkShrinkAgainstGit({
+          baseline: largerBaseline,
+          repoRoot: repo,
+          shrinkRef: withBaselineSha,
+          requireBase,
+        });
+        expect(grew.ok).toBe(false);
+        expect(grew.shrink?.totalRegressions).toHaveLength(1);
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+
+    // 4. CLI check: explicit --check-shrink without =ref must fail when DESIGN_LINT_BASE cannot resolve.
+    const scriptPath = resolve(process.cwd(), 'scripts/design-lint.mjs');
+    expect(() =>
+      execFileSync(process.execPath, [scriptPath, '--check-shrink'], {
+        cwd: process.cwd(),
+        env: { ...process.env, DESIGN_LINT_BASE: 'refs/heads/nonexistent-design-lint-ref' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    ).toThrow();
+    // Auto mode without --check-shrink skips when DESIGN_LINT_BASE cannot resolve.
+    const autoOut = execFileSync(process.execPath, [scriptPath], {
+      cwd: process.cwd(),
+      env: { ...process.env, DESIGN_LINT_BASE: 'refs/heads/nonexistent-design-lint-ref' },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    expect(autoOut).toContain('design-lint passed');
+  }, 20_000);
 });

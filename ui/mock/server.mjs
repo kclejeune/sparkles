@@ -2048,7 +2048,12 @@ async function handleUpload(req, res, ds, url) {
   const parts = parseMultipart(body, req.headers['content-type'] ?? '');
   if (asksDryRun(req, url.searchParams)) {
     // the files load into a copy, which is the state the write would leave
-    const copy = { ...ds, store: new ox.Store(ds.store.match()), prefixes: { ...ds.prefixes } };
+    const copy = {
+      ...ds,
+      store: new ox.Store(ds.store.match()),
+      prefixes: { ...ds.prefixes },
+      ...(ds.prefixLearned ? { prefixLearned: { ...ds.prefixLearned } } : {}),
+    };
     if (!loadParts(res, copy, url, parts)) return;
     const limit = Number(url.searchParams.get('changes') ?? 50);
     return sendPreview(res, ds, ds.store.match(), copy.store, limit);
@@ -2119,8 +2124,12 @@ function loadParts(res, ds, url, parts) {
       send(res, 400, { ...parseErr(e), error: `Failed to parse ${part.filename}` });
       return null;
     }
-    for (const [, pfx, iri] of text.matchAll(/@prefix\s+([\w-]*):\s*<([^>]+)>/gi))
-      ds.prefixes[pfx] = iri;
+    for (const [, pfx, iri] of text.matchAll(/@prefix\s+([\w-]*):\s*<([^>]+)>/gi)) {
+      ds.prefixLearned = { ...ds.prefixLearned, [pfx]: iri };
+      if (!ds.prefixRuntime || !(pfx in ds.prefixRuntime)) {
+        ds.prefixes[pfx] = iri;
+      }
+    }
   }
   return tables;
 }
@@ -3299,6 +3308,7 @@ const server = http.createServer(async (req, res) => {
         }
         if (sub === 'settings' && extra === 'prefixes') {
           ds.prefixDefaults ??= { ...ds.prefixes };
+          ds.prefixLearned ??= {};
           ds.prefixRuntime ??= {};
           ds.prefixRev = ds.prefixRev ?? 1;
           const escapeFieldPath = (k) => k.replace(/\\/g, '\\\\').replace(/\./g, '\\.');
@@ -3322,14 +3332,14 @@ const server = http.createServer(async (req, res) => {
               .map((t) => t.trim())
               .some((t) => t === '*' || t.replace(/^W\//, '') === etag);
           const currentEtag = () => `"mock-prefixes-${ds.name}-${ds.prefixRev}"`;
+          const basePrefixes = () => ({ ...ds.prefixDefaults, ...ds.prefixLearned });
           const buildPrefixesKind = () => {
-            const effective = { ...ds.prefixDefaults };
+            const effective = basePrefixes();
             const runtime = { ...ds.prefixRuntime };
             for (const [k, v] of Object.entries(runtime)) {
               if (v === null) delete effective[k];
               else effective[k] = v;
             }
-            ds.prefixes = { ...effective };
             const sources = {};
             for (const k of Object.keys(effective)) {
               sources[escapeFieldPath(k)] = k in runtime ? 'runtime' : 'default';
@@ -3350,36 +3360,50 @@ const server = http.createServer(async (req, res) => {
               etag: currentEtag(),
             };
           };
-          const sendPrefixes = () => {
+          const sendPrefixes = (syncPrefixes = false) => {
             const payload = buildPrefixesKind();
+            if (syncPrefixes) ds.prefixes = { ...payload.effective };
             return send(res, 200, payload, 'application/json', { ETag: payload.etag });
           };
-          if (req.method === 'GET') return sendPrefixes();
+          if (req.method === 'GET') return sendPrefixes(false);
           if (!isAdmin(req)) return fail(res, 403, `admin access to /${name} needed`);
           const ifMatch = req.headers['if-match'];
-          if (ifMatch !== undefined && !etagMatches(ifMatch, currentEtag())) {
-            return send(res, 412, {
-              error: `the prefixes settings of ${ds.name} changed since ${ifMatch}; read them again`,
-              code: 'precondition-failed',
-            });
-          }
           if (req.method === 'PATCH') {
-            const patch = JSON.parse((await readBody(req)).toString() || '{}');
+            const raw = (await readBody(req)).toString();
+            if (ifMatch !== undefined && !etagMatches(ifMatch, currentEtag())) {
+              return send(res, 412, {
+                error: `the prefixes settings of ${ds.name} changed since ${ifMatch}; read them again`,
+                code: 'precondition-failed',
+              });
+            }
+            let patch;
+            try {
+              patch = JSON.parse(raw || '{}');
+            } catch {
+              return fail(res, 400, 'invalid JSON body');
+            }
             if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
               return fail(res, 400, 'the body must be a JSON object');
             }
+            const base = basePrefixes();
             for (const [k, v] of Object.entries(patch)) {
               if (v === null) {
-                if (k in ds.prefixDefaults) ds.prefixRuntime[k] = null;
+                if (k in base) ds.prefixRuntime[k] = null;
                 else delete ds.prefixRuntime[k];
               } else if (typeof v === 'string') {
                 ds.prefixRuntime[k] = v;
               }
             }
             ds.prefixRev++;
-            return sendPrefixes();
+            return sendPrefixes(true);
           }
           if (req.method === 'DELETE') {
+            if (ifMatch !== undefined && !etagMatches(ifMatch, currentEtag())) {
+              return send(res, 412, {
+                error: `the prefixes settings of ${ds.name} changed since ${ifMatch}; read them again`,
+                code: 'precondition-failed',
+              });
+            }
             const field = url.searchParams.get('field');
             if (field !== null) {
               const parts = parseFieldPath(field);
@@ -3389,7 +3413,7 @@ const server = http.createServer(async (req, res) => {
               ds.prefixRuntime = {};
             }
             ds.prefixRev++;
-            return sendPrefixes();
+            return sendPrefixes(true);
           }
           return fail(res, 405, 'method not allowed');
         }
