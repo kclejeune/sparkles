@@ -1,32 +1,16 @@
 ---
-description: What Sparkles is, its current experimental status, and starting paths for engineers, AI builders, and curators.
+description: What Sparkles is, its experimental status, and fast paths for Fuseki migrators, AI builders, ontologists, and self-hosting engineers.
 ---
 
-# Sparkles overview
+# Get started
 
-Teams and AI agents sharing knowledge need software to agree on what facts mean across
-sources. Sparkles stores RDF facts, the ontologies and shapes that constrain them, and the
-version history of both in one database. Callers query the graph, trace supporting facts and
-rules, and preview changes before merging.
+Sparkles is an Apache-2.0 Rust RDF database that bundles a columnar quad store, SPARQL 1.2 and read-only openCypher engines, OWL 2 reasoning, SHACL and ShEx validation, versioned branches, embedded search, an MCP server, and a browser workbench in one binary. It speaks Apache Jena Fuseki HTTP protocols and embeds as a library in Rust, Python, JVM, and Node.js applications.
 
-One Rust binary bundles the RDF store, OWL 2 reasoner, SHACL and ShEx validators,
-full-text and vector indexes, an MCP server, and a browser workbench. It speaks SPARQL and
-Apache Jena Fuseki HTTP protocols and embeds in Rust, Python, JVM, and Node.js.
+Sparkles is experimental and built from source. On-disk formats and APIs can change across releases without an automatic upgrade path, so retain source data and rebuild steps. Start with [Installation](install.md) and the [Quick start](quick-start.md), or inspect the [Feature index](../FEATURES.md) and [Limits and tradeoffs](../reference/limits.md).
 
-Sparkles is experimental and built from source. On-disk formats and APIs can change without
-a migration path, so keep source data and rebuild steps. See the
-[feature index](../FEATURES.md) and [known limitations](../guides-limitations.md)
-for scope and gaps.
+## Fast paths
 
-## Starting paths
-
-- **Application and data engineers:** follow the [quick start](../GETTING-STARTED.md), pick a package in [installation](install.md), and read [storage and loading](../storage/README.md) or the [architecture overview](how-it-works.md).
-- **AI and agent builders:** work through [Learn the Semantic Web](../learn/README.md), connect cited memory in [MCP, Ask and memory](../ai/README.md), and inspect [use cases](../use-cases/README.md).
-- **Ontologists and curators:** tour the [ontology workbench](../visualization/ontology-workbench.md), review [reasoning and rules](../reasoning/README.md), and enforce shapes in [SHACL and ShEx](../reasoning/validation.md).
-
-## Design principles
-
-A shared model stays accurate when changes can be tested before merge. Sparkles versions
-schemas beside data and keeps reasoning and validation fast enough to run while an edit is
-open. See [design principles](../FEATURES.md#design-principles) and
-[engine comparison](../COMPARISON.md) for the tradeoffs.
+- **Apache Jena and Fuseki migrators:** inspect existing server configs in [Apache Jena and Fuseki](../compare/fuseki-and-jena.md), check endpoint coverage in [HTTP and protocol API](../reference/http-api.md), or embed directly with the [JVM library](../reference/libraries/jvm.md).
+- **AI, agent, and GraphRAG builders:** wire coding and research agents through [MCP server and grounded Ask](../features/mcp-and-ask.md), store cited facts with [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md), and call the store from [Python](../reference/libraries/python.md) or [Node.js](../reference/libraries/node.md).
+- **Ontology and knowledge engineers:** curate classes and shapes in the [Ontology and schema workbench](../features/ui-ontology-workbench.md), compare inference modes in [Reasoning and rules](../features/reasoning-and-rules.md) and [OWL 2 classification](../features/owl-classification.md), and enforce write contracts in [SHACL, ShEx, and write guards](../features/validation-and-guards.md).
+- **Self-hosting and operations engineers:** select a packaging target in [Choose a deployment](../deploy/choose-a-deployment.md), lock down network listeners in [Access control and security](../deploy/access-control.md), and set up recovery drills in [Backup, restore, and replication](../deploy/backup-and-replication.md).

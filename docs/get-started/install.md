@@ -1,174 +1,91 @@
 ---
-description: Run a Sparkles server with Docker Compose, Kubernetes, Nix, or a source build, or embed the engine as a library.
+description: Install Sparkles with Nix, Docker Compose, or a Cargo source build, select compile-time features, or add a language library.
 ---
 
 # Installation
 
-One `sparkles` binary provides the Fuseki-compatible HTTP server, the `/ui/` workbench, and
-offline CLI tools. Sparkles is experimental and built from source, so check format
-compatibility before upgrading an existing store.
+One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone storage commands such as bulk loading, backups, dumps, and integrity checks. Sparkles is experimental and built from source, so verify format compatibility before upgrading an existing data directory.
 
-## Server packages
+## Container and Nix packages
 
-### Docker Compose
+### Nix
 
-The repository includes a multi-stage `Dockerfile` and `compose.yaml` with health checks
-and optional OCR and model-pull profiles. This minimal `compose.yaml` binds loopback and
-persists datasets in a named volume.
+Run the server directly from the flake, which bundles `sparkles`, the web UI, shell completions, and man pages.
 
-```yaml
-services:
-  sparkles:
-    build: .
-    command:
-      - serve
-      - --data
-      - /data
-      - --host
-      - 0.0.0.0
-      - --port
-      - "3030"
-    environment:
-      # Safe only while ports bind 127.0.0.1. Remove this line and mount --auth-config before exposing the port.
-      SPARKLES_ALLOW_OPEN_NETWORK: "1"
-    ports:
-      - "127.0.0.1:3030:3030"
-    volumes:
-      - sparkles-data:/data
-    stop_grace_period: 30s
-
-volumes:
-  sparkles-data:
+```sh
+nix run github:kclejeune/sparkles -- serve --data ./data
 ```
 
-Build and start the container, wait for `/$/ready`, and open `http://localhost:3030/ui/`.
+The flake publishes prebuilt artifacts through `cache.kclj.io` for supported Linux and macOS targets. To build a headless binary without Node.js or the browser workbench, select the `sparkles-cli` package:
+
+```sh
+nix build github:kclejeune/sparkles#sparkles-cli
+```
+
+For production NixOS services and Home Manager client setups, see [Choose a deployment](../deploy/choose-a-deployment.md).
+
+### Docker and Compose
+
+The repository includes a multi-stage `Dockerfile` and `compose.yaml` with health checks and opt-in `ocr` and `models-pull` profiles. Build and start the container from a repository checkout, then wait for the readiness probe:
 
 ```sh
 docker compose up --build -d
 curl --retry 5 -fsS http://localhost:3030/$/ready
 ```
 
-See the [Docker guide](../USAGE.md#docker) for image variants, authentication mounts, and
-backup volumes.
+The default `compose.yaml` binds the container port strictly to `127.0.0.1:3030` on the host and sets `SPARKLES_ALLOW_OPEN_NETWORK=1` so the server accepts traffic across the container bridge. Remove that variable and mount an authentication file before exposing port `3030` beyond loopback.
 
-### Kubernetes (Helm)
-
-The chart in `deploy/helm/sparkles` deploys a single-replica StatefulSet with a
-`ReadWriteOnce` volume, read-only root filesystem, and live configuration reload. Push the
-image to a registry first, then install with a `values.yaml` file and auth Secret.
-
-```yaml
-# values.yaml
-image:
-  repository: registry.example.org/sparkles
-  tag: "0.1.0"
-persistence:
-  enabled: true
-  size: 20Gi
-auth:
-  enabled: true
-  existingSecret: sparkles-auth
-```
+To build the OCR image variant that adds pinned PDFium and ONNX Runtime libraries for scanned PDF ingestion, target the `ocr` stage:
 
 ```sh
-kubectl create namespace sparkles
-kubectl -n sparkles create secret generic sparkles-auth --from-file=auth.toml
-helm install sparkles deploy/helm/sparkles -n sparkles -f values.yaml
-kubectl -n sparkles port-forward svc/sparkles 3030:3030
+docker build --target ocr -t sparkles:ocr .
 ```
 
-The chart refuses to render unless authentication or open-network mode is explicitly set.
-See [Kubernetes (Helm)](../USAGE.md#kubernetes-helm) for Ingress, Gateway API, local
-models, and resource sizing.
-
-### Nix and NixOS
-
-Run the server directly from the flake, which bundles `sparkles`, the web UI, shell
-completions, and man pages.
-
-```sh
-nix run github:kclejeune/sparkles -- serve --data ./data
-```
-
-On NixOS, import `sparkles.nixosModules.default` for a hardened `services.sparkles`
-systemd service with declarative datasets and optional nginx proxy.
-
-```nix
-{
-  inputs.sparkles.url = "github:kclejeune/sparkles";
-  outputs = { nixpkgs, sparkles, ... }: {
-    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
-      modules = [
-        sparkles.nixosModules.default
-        {
-          services.sparkles = {
-            enable = true;
-            datasets = {
-              catalog = { };
-              scratch.type = "mem";
-            };
-            auth.configFile = "/run/secrets/sparkles-auth.toml";
-            nginx = {
-              enable = true;
-              virtualHost = "sparql.example.org";
-            };
-          };
-        }
-      ];
-    };
-  };
-}
-```
-
-See [Deploying on NixOS](../USAGE.md#deploying-on-nixos) for TLS, model credentials, and
-MCP options.
-
-## Embedded libraries and HTTP clients
-
-Applications that own a store directory embed the engine in process, while multi-client
-services call a running server over HTTP. All packages build from this repository; see
-[libraries and bindings](../integrations/README.md#libraries-and-bindings) for ownership
-rules and compatibility.
-
-| Target | Packages | Reference |
-|---|---|---|
-| Rust | `sparkles` (embedded), `sparkles-client` (HTTP) | [Rust bindings](../reference/bindings.md#rust-sparkles-and-sparkles-client) |
-| Python | abi3 wheel for CPython 3.10+ (`sparkles`, `sparkles.aio`, `rdflib`) | [Python bindings](../reference/bindings.md#python-sparkles-sparklesaio-and-rdflib) |
-| JVM / Jena | `sparkles-jena` (`DatasetGraph`) | [JVM bindings](../reference/bindings.md#jvm-sparkles-jena) |
-| JS / TS | `@sparkles-rdf/engine` (Node.js), `@sparkles-rdf/client` (HTTP) | [JS/TS bindings](../reference/bindings.md#javascript-and-typescript-sparkles-rdfengine-and-sparkles-rdfclient) |
+Kubernetes Helm charts, NixOS modules, and container hardening live in [Choose a deployment](../deploy/choose-a-deployment.md) and [Access control and security](../deploy/access-control.md).
 
 ## Source build
 
-Source builds require the Rust toolchain pinned in `rust-toolchain.toml` and system CA
-certificates on Linux. The optional `/ui/` workbench requires Node.js and pnpm before
-compiling the server.
+Compiling from source requires the Rust toolchain pinned in `rust-toolchain.toml` and system CA certificates on Linux. Building the embedded `/ui/` workbench also requires Node.js 24 and pnpm 10 before compiling the Rust server.
 
 ```sh
 git clone https://github.com/kclejeune/sparkles
 cd sparkles
-pnpm -C ui install && pnpm -C ui build  # optional web UI
-cargo build --release -p sparkles-server
+pnpm -C ui install && pnpm -C ui build
+cargo build --release --locked -p sparkles-server
 export PATH="$PWD/target/release:$PATH"
 sparkles --help
 ```
 
-With the optional UI build enabled, start the server and open
-`http://localhost:3030/ui/datasets?demo=ops-demo` to open the **Load a demo dataset**
-dialog, then click **Load demo data**.
+Skip the `pnpm` step if the host does not need the browser workbench; the server compiles cleanly and serves a placeholder page at `/ui/`. Contributors working inside this repository use `mbx` in place of raw `cargo` to share the host build cache.
+
+## Cargo feature selection
+
+The default `sparkles-server` build enables every standard subsystem, including OWL 2 reasoning, SHACL and ShEx validation, full-text and GeoSPARQL indexes, GraphQL, read-only openCypher and Bolt, MCP, encrypted backups, TLS, `embed-local` for in-process Candle embeddings, and `pdf-ocr` for scanned PDF ingestion. Local embeddings and OCR stay idle until an operator supplies model files and runtime configuration.
+
+To compile a smaller server binary with only selected subsystems, disable default features and list what the deployment needs:
 
 ```sh
-sparkles serve --data ./data
+cargo build --release --locked -p sparkles-server \
+  --no-default-features --features "reasoning shacl auth tls"
 ```
 
-Set up [shell completions and man pages](../guides/developer-tooling.md#completions-and-man-pages)
-to inspect options from the terminal.
+The Docker build accepts the same controls through `--build-arg NO_DEFAULT_FEATURES=1` and `--build-arg FEATURES="..."`.
 
-- **Failed build:** match the installed Rust channel to `rust-toolchain.toml` and verify Linux CA certificates.
-- **Port in use:** pass a different port with `--port 3031`.
-- **Locked database:** stop the owning server or [send the command to it](../reference/cli.md#target-selection-and-ownership).
+For embedded Rust applications, the `sparkles` library crate enables no optional features by default. Enable `full` or individual Cargo features such as reasoning, ontology, search, or backups in `Cargo.toml`; see the [Rust library](../reference/libraries/rust.md) reference for the complete feature list.
+
+## Libraries and HTTP clients
+
+Applications that own a local database directory embed the engine in process, while multi-client services connect to a running server over HTTP. All packages build from this repository; see [Libraries overview](../reference/libraries/README.md) for concurrency rules and feature parity.
+
+| Language | Packages | Reference |
+|---|---|---|
+| Rust | `sparkles` (embedded), `sparkles-client` (HTTP) | [Rust library](../reference/libraries/rust.md) |
+| Python | `sparkles-rdf` (`sparkles`, `sparkles.aio`, `rdflib` store; CPython 3.10+) | [Python library](../reference/libraries/python.md) |
+| Node.js and TypeScript | `@sparkles-rdf/engine` (Node.js 22.12+ native addon), `@sparkles-rdf/client` (HTTP) | [Node.js library](../reference/libraries/node.md) |
+| JVM and Apache Jena | `sparkles-jena` (`DatasetGraph` over JNI, Java 17+) | [JVM library](../reference/libraries/jvm.md) |
 
 ## Next steps
 
-Follow the [quick start](../GETTING-STARTED.md) to load a service graph, and
-[configure access control](../deploy/README.md#access-control) before exposing a server to
-a network.
+- **First walkthrough:** load data, preview an update, and open the workbench in the [Quick start](quick-start.md).
+- **Production setups:** compare containers, Helm, and NixOS in [Choose a deployment](../deploy/choose-a-deployment.md).
+- **Terminal tooling:** install shell completions and man pages from [CLI, formatting, and linting](../features/cli-and-formatting.md).
