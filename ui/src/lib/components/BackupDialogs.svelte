@@ -80,7 +80,7 @@
     if (!del || deleting || !canDelete(del) || confirmText !== del.name) return;
     const target = del;
     const owns = runs.claim('delete');
-    const lease = auth.lease(target.dataset.name, 'admin', owns);
+    const lease = auth.lease(target.dataset.name, 'admin', () => owns() && del === target);
     if (!lease) return;
     deleting = true;
     error = null;

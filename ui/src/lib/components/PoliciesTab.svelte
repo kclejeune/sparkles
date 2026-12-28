@@ -46,7 +46,7 @@
     previews.abortAll();
   });
   /** The server administrator's access for one action, while the tab is open. */
-  const lease = () => auth.lease(null, 'admin', () => !destroyed);
+  const lease = (goesOn = () => true) => auth.lease(null, 'admin', () => !destroyed && goesOn());
 
   async function load() {
     const access = lease();
@@ -86,7 +86,7 @@
 
   async function toggle(p: b.Policy) {
     const access = lease();
-    if (!access) return;
+    if (!access || busy[p.name]) return;
     busy[p.name] = true;
     try {
       await b.updatePolicy(p.name, { ...inputOf(p), enabled: !p.enabled }, access.beforeSend);
@@ -101,7 +101,7 @@
 
   async function run(p: b.Policy) {
     const access = lease();
-    if (!access) return;
+    if (!access || busy[p.name]) return;
     busy[p.name] = true;
     try {
       const t = await b.runPolicy(p.name, access.beforeSend);
@@ -123,7 +123,7 @@
 
   async function remove() {
     const p = deleting;
-    const access = lease();
+    const access = lease(() => deleting === p);
     if (!p || deleteBusy || !access) return;
     deleteBusy = true;
     deleteError = null;
@@ -167,9 +167,9 @@
   let confirmApply = $state(false);
 
   async function applyNow() {
-    const access = lease();
-    if (!retention?.result || !access) return;
     const shown = retention;
+    const access = lease(() => retention === shown);
+    if (!shown?.result || applying || !access) return;
     const p = shown.policy;
     confirmApply = false;
     applying = true;

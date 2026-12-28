@@ -3,7 +3,7 @@
 
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
-import { untrack } from 'svelte';
+import { onDestroy, untrack } from 'svelte';
 import { setAuthHooks } from './api';
 import * as authApi from './auth-api';
 import {
@@ -30,7 +30,7 @@ type CallerLoad = PromiseWithResolvers<Whoami | null> & {
 };
 
 /** The failure of an action whose lease ended before its request went out. */
-const NOT_SENT = 'The signed-in account or its access changed, so nothing was sent.';
+const NOT_SENT = 'The view closed or changed, or the signed-in account did, so nothing was sent.';
 
 export type Lease = {
   /** Whether the access still holds, so that the action may go on. */
@@ -255,6 +255,17 @@ class AuthStore {
 }
 
 export const auth = new AuthStore();
+
+/**
+ * `auth.lease` for the component being created: each lease also ends when the component is
+ * destroyed, besides what `goesOn` says of the dialog that asked for it.
+ */
+export function viewLeases() {
+  let destroyed = false;
+  onDestroy(() => (destroyed = true));
+  return (ds: string | null, need: Level, goesOn = () => true) =>
+    auth.lease(ds, need, () => !destroyed && goesOn());
+}
 
 /**
  * Ends a dialog with the caller who opened it. `end` runs when another caller takes over, or

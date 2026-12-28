@@ -537,20 +537,21 @@ export async function followTask(
 ): Promise<Task> {
   const interval = opts.intervalMs ?? 700;
   for (;;) {
+    const t = await getTask(id, opts.signal);
+    // an answer that was already on the way is older than what the next follower reads
     if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const t = await getTask(id);
     onUpdate(t);
     if (!isActive(t)) return t;
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(resolve, interval);
-      opts.signal?.addEventListener(
-        'abort',
-        () => {
-          clearTimeout(timer);
-          reject(new DOMException('Aborted', 'AbortError'));
-        },
-        { once: true },
-      );
+      const abort = () => {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      const timer = setTimeout(() => {
+        opts.signal?.removeEventListener('abort', abort);
+        resolve();
+      }, interval);
+      opts.signal?.addEventListener('abort', abort, { once: true });
     });
     // no polling while the page is hidden; the next state comes when it is shown again
     await whenVisible(opts.signal);

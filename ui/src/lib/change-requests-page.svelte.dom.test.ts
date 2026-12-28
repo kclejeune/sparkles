@@ -261,6 +261,8 @@ type Action =
   | SimAction
   | { do: 'pick' | 'filter'; nth: number }
   | { do: 'press'; text: string }
+  /** Two buttons pressed before the page shows what the first one did. */
+  | { do: 'both'; texts: [string, string] }
   | { do: 'write'; what: 'review' | 'draft' }
   | { do: 'dataset' | 'move' };
 
@@ -272,6 +274,13 @@ const actions = gen.array(
     [8, gen.record({ do: gen.constant('pick'), nth: gen.int(0, 3) })],
     [1, gen.record({ do: gen.constant('filter'), nth: gen.int(0, 2) })],
     [4, gen.record({ do: gen.constant('write'), what: gen.constantFrom('review', 'draft') })],
+    [
+      2,
+      gen.record({
+        do: gen.constant('both'),
+        texts: gen.tuple(gen.constantFrom(...ACTS), gen.constantFrom(...ACTS)),
+      }),
+    ],
     [
       10,
       gen.record({
@@ -305,6 +314,9 @@ async function step(action: Action) {
       break;
     case 'press':
       press(action.text);
+      break;
+    case 'both':
+      action.texts.forEach(press);
       break;
     case 'write':
       write(action.what);
@@ -476,5 +488,100 @@ test('a warning about one request is not shown on another', async () => {
   pick(1);
   await settle(server);
   expect(detail()?.textContent).not.toContain(warning);
+  await page.end();
+});
+
+test.each([
+  ['Approve', 'Reject', 'Approved'],
+  ['Approve', 'Comment', 'Approved'],
+  ['Reject', 'Approve', 'Closed'],
+  ['Comment', 'Ask for changes', 'Commented'],
+])('“%s” and “%s” pressed at once send the first', async (first, second, done) => {
+  const page = await review();
+  press(first);
+  press(second);
+  server.holding = true;
+  await settle(server);
+  while (server.waiting.length) {
+    server.release(0);
+    await settle(server);
+  }
+  expect(server.writes).toHaveLength(1);
+  expect(toasts.items.map((t) => t.text)).toEqual([done]);
+  expect(server.faults).toEqual([]);
+  await page.end();
+});
+
+test('a draft typed while an earlier one is opened stays', async () => {
+  const page = await review();
+  server.holding = true;
+  press('Open request');
+  await settle(server);
+  choose(document.querySelectorAll('select')[0], 2);
+  await settle(server);
+  type(field('Title'), 'the next one');
+  server.releaseAll();
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  expect(field('Title')?.value).toBe('the next one');
+  await page.end();
+});
+
+test('a review sent by one caller does not clear the same text of the next', async () => {
+  const page = await review();
+  type(field('Review'), 'looks right');
+  await settle(server);
+  server.honorsAbort = false;
+  server.holding = true;
+  press('Comment');
+  await settle(server);
+  expect(server.waiting).toHaveLength(1);
+  server.holding = false;
+  await takeOver('admin', 'bob');
+  await settle(server);
+  pick(0);
+  await settle(server);
+  expect(openId()).toBe('a-wiki');
+  type(field('Review'), 'looks right');
+  server.releaseAll();
+  await settle(server);
+  expect(field('Review')?.value).toBe('looks right');
+  await page.end();
+});
+
+test('a stalled check of revisions holds back no decision on another dataset', async () => {
+  const page = await review();
+  server.honorsAbort = false;
+  server.holding = true;
+  press('Approve');
+  await settle(server);
+  expect(server.waiting.map((w) => w.path)).toEqual(['/wiki/diff']);
+  server.holding = false;
+  location.url = at('notes');
+  await settle(server);
+  pick(0);
+  await settle(server);
+  press('Reject');
+  await settle(server);
+  expect(server.writes).toEqual(['PATCH /$/change-requests/notes/a-notes']);
+  server.releaseAll();
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  expect(server.faults).toEqual([]);
+  await page.end();
+});
+
+test('a warning for one caller is not shown to the next on the same request', async () => {
+  const page = await review();
+  server.head++;
+  press('Approve');
+  await settle(server);
+  expect(detail()?.textContent).toContain('A branch moved.');
+  await takeOver('admin', 'bob');
+  await settle(server);
+  pick(0);
+  await settle(server);
+  expect(openId()).toBe('a-wiki');
+  expect(detail()?.textContent).not.toContain('A branch moved.');
   await page.end();
 });

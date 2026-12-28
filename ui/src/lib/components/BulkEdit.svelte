@@ -314,17 +314,19 @@
     plan = null;
     error = null;
   }
-  // the entities one caller listed may be ones that another cannot see
-  let listed = untrack(() => principalKey(auth.who));
+  // the entities one caller listed may be ones that another cannot see, and so may the typed
+  // text. The pickers start over with their owner.
+  const owner = $derived(principalKey(auth.who));
+  let listed = untrack(() => owner);
   $effect(() => {
-    const who = principalKey(auth.who);
-    if (who === listed) return;
-    listed = who;
+    if (owner === listed) return;
+    listed = owner;
     entities = [];
     pasteBad = [];
     paste = '';
     listError = null;
     picked = subtreeOf = parent = null;
+    find = replace = propText = langTag = valueText = '';
   });
   // a new commit, graph or branch makes the plan and every read in flight stale, and so does
   // a new read of the caller
@@ -698,15 +700,17 @@
         {:else}
           <div class="row wrap">
             <div class="adder grow">
-              <EntityPicker
-                id="bulk-parent"
-                label="New parent class"
-                ds={target}
-                {prefixes}
-                bind:value={parent}
-                search={searchClasses}
-                disabled={toTop}
-              />
+              {#key owner}
+                <EntityPicker
+                  id="bulk-parent"
+                  label="New parent class"
+                  ds={target}
+                  {prefixes}
+                  bind:value={parent}
+                  search={searchClasses}
+                  disabled={toTop}
+                />
+              {/key}
             </div>
           </div>
           <div class="row wrap">
@@ -809,27 +813,31 @@
       </p>
       <div class="adders">
         <div class="adder">
-          <EntityPicker
-            id="bulk-add-entity"
-            label="Add an entity"
-            ds={target}
-            {prefixes}
-            bind:value={picked}
-            search={searchKind}
-            onpicked={() => {
-              if (picked?.term.type === 'uri' && addEntities([picked.term.value])) picked = null;
-            }}
-          />
+          {#key owner}
+            <EntityPicker
+              id="bulk-add-entity"
+              label="Add an entity"
+              ds={target}
+              {prefixes}
+              bind:value={picked}
+              search={searchKind}
+              onpicked={() => {
+                if (picked?.term.type === 'uri' && addEntities([picked.term.value])) picked = null;
+              }}
+            />
+          {/key}
         </div>
         <div class="adder row">
-          <EntityPicker
-            id="bulk-subtree"
-            label="Add a class and its subclasses"
-            ds={target}
-            {prefixes}
-            bind:value={subtreeOf}
-            search={searchClasses}
-          />
+          {#key owner}
+            <EntityPicker
+              id="bulk-subtree"
+              label="Add a class and its subclasses"
+              ds={target}
+              {prefixes}
+              bind:value={subtreeOf}
+              search={searchClasses}
+            />
+          {/key}
           <button
             class="btn sm"
             disabled={!subtreeOf || listBusy || reader === null}

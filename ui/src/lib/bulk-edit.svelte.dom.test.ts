@@ -35,6 +35,7 @@ const source = () => `${view.target} ${view.commit} ${server.confirmed?.name}`;
 class OntologyServer extends SimServer {
   edits: string[] = [];
   log: string[] = [];
+  searches: string[] = [];
 
   constructor() {
     super(['onto']);
@@ -45,7 +46,10 @@ class OntologyServer extends SimServer {
     const [, , kind, name, what] = path.split('/');
     const branch = url.searchParams.get('branch');
     const target = branch ? `${name}@${branch}` : name;
-    if (kind !== 'ontology' || what !== 'axioms') return reply({ results: [] });
+    if (kind !== 'ontology' || what !== 'axioms') {
+      this.searches.push(`${path}${url.search}`);
+      return reply({ results: [{ iri: `urn:hit-${by}`, label: `hit-${by}`, kinds: ['class'] }] });
+    }
     const at = url.searchParams.get('at');
     this.log.push(`${path} ${at}`);
     if (!by) this.faults.push(`${method} ${path} for nobody`);
@@ -140,6 +144,9 @@ const actions = gen.array(
 async function step(action: Action) {
   switch (action.do) {
     case 'find':
+      // the form starts over with its caller
+      type(document.querySelector<HTMLInputElement>('input[required]'), 'old');
+      await settle(server);
       buttons('Find')[0]?.click();
       break;
     case 'preview':
@@ -209,6 +216,9 @@ test('another caller is offered neither the plan nor the entities of the last on
   await settle(server);
   expect(planned()).toBeUndefined();
   expect(document.querySelector('.chips')).toBeNull();
+  const find = document.querySelector<HTMLInputElement>('input[required]');
+  expect(find?.value).toBe('');
+  type(find, 'old');
   await step({ do: 'find' });
   await step({ do: 'preview' });
   expect(server.edits.join()).toContain('old onto 4 bob');
@@ -234,5 +244,48 @@ test('a read that fails late does not discard the one that replaced it', async (
   await step({ do: 'find' });
   expect(planned()).toContain('old onto 5 alice');
   expect(reads(), 'the axioms of a commit are read once').toBe(2);
+  await tab.end();
+});
+
+test('the entity pickers start over with another caller', async () => {
+  const picker = (id: string) => document.querySelector<HTMLInputElement>(`#${id}`)!;
+  const enter = (id: string, text: string) => {
+    picker(id).dispatchEvent(new Event('focus'));
+    type(picker(id), text);
+  };
+  const become = async (name: 'alice' | 'bob') => {
+    server.caller = { name, grant: 'write' };
+    void auth.recheck();
+    await settle(server);
+    server.answerRead();
+    await settle(server);
+  };
+  const tab = await open();
+  server.honorsAbort = false;
+  enter('bulk-add-entity', 'something');
+  vi.advanceTimersByTime(300);
+  await settle(server);
+  expect(document.body.textContent).toContain('hit-alice');
+  await become('alice');
+  expect(picker('bulk-add-entity').value).toBe('something');
+  // one search is answered late, and one waits for its delay
+  server.holding = true;
+  enter('bulk-add-entity', 'something else');
+  vi.advanceTimersByTime(300);
+  enter('bulk-subtree', 'secret class');
+  await settle(server);
+  expect(server.searches).toHaveLength(2);
+  server.caller = { name: 'bob', grant: 'write' };
+  void auth.recheck();
+  await settle(server);
+  server.answerRead();
+  await settle(server);
+  expect(picker('bulk-add-entity').value).toBe('');
+  expect(picker('bulk-subtree').value).toBe('');
+  server.releaseAll();
+  vi.advanceTimersByTime(300);
+  await settle(server);
+  expect(document.body.textContent).not.toContain('hit-alice');
+  expect(server.searches).toHaveLength(2);
   await tab.end();
 });

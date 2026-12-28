@@ -37,6 +37,14 @@ export const emptyDraft = (): Draft => ({
   review: true,
 });
 
+/** Whether `draft` still says what was sent. The first vocabulary is sent for none chosen. */
+const sameDraft = (draft: Draft, sent: Draft) =>
+  (draft.vocabulary || sent.vocabulary) === sent.vocabulary &&
+  draft.source === sent.source &&
+  draft.title === sent.title &&
+  draft.description === sent.description &&
+  draft.review === sent.review;
+
 export type ChangeRequestsDeps = {
   listVocabularies: typeof listVocabularies;
   listRequests: typeof listRequests;
@@ -93,6 +101,8 @@ export class ChangeRequestsPageState {
   #viewGen = 0;
   #createGen = 0;
   #busyGen = 0;
+  /** Counts the reviews begun: each opened request and each caller starts with an empty one. */
+  #reviewGen = 0;
   /** Whose requests of which dataset the page holds. */
   #owner: string | null = null;
   /** No caller is confirmed, so the page reads and sends nothing. */
@@ -136,7 +146,7 @@ export class ChangeRequestsPageState {
       return;
     }
     this.open = null;
-    this.reviewBody = '';
+    this.#clearReview();
     this.requests = [];
     this.next = null;
     this.partial = false;
@@ -233,11 +243,16 @@ export class ChangeRequestsPageState {
       const loaded = await this.#deps.getRequest(currentDs, r.id);
       if (gen !== this.#detailGen || this.ds !== currentDs) return;
       this.open = loaded;
-      this.reviewBody = '';
+      this.#clearReview();
     } catch (e) {
       if (gen !== this.#detailGen || this.ds !== currentDs) return;
       this.#deps.toastError('Could not open the change request', e);
     }
+  }
+
+  #clearReview(): void {
+    this.reviewBody = '';
+    this.#reviewGen++;
   }
 
   /** Run `f` on the open request, then show it and the list as they are now. */
@@ -250,6 +265,7 @@ export class ChangeRequestsPageState {
     const currentDs = this.ds;
     const target = this.open;
     const { reviewBody } = this;
+    const reviewGen = this.#reviewGen;
     const viewAtStart = this.#viewGen;
     const lease = this.#deps.lease(currentDs, () => this.#viewGen === viewAtStart);
     if (!lease) return;
@@ -260,7 +276,7 @@ export class ChangeRequestsPageState {
       await f(currentDs, target, lease.beforeSend);
       if (lease.mine()) this.#deps.toastSuccess(done);
       // the sent review is done with, and one typed since then is not
-      if (this.open?.id === target.id && this.reviewBody === reviewBody) this.reviewBody = '';
+      if (this.#reviewGen === reviewGen && this.reviewBody === reviewBody) this.#clearReview();
       if (!lease.stands()) return;
       if (this.open?.id === target.id) await this.#reload(target.id);
       if (lease.stands()) await this.refresh(false);
@@ -315,7 +331,8 @@ export class ChangeRequestsPageState {
   async submit(): Promise<void> {
     if (!this.ds || this.creating) return;
     const currentDs = this.ds;
-    const sent = this.draft;
+    const draft = this.draft;
+    const sent = { ...draft, vocabulary: draft.vocabulary || this.editable[0]?.id || '' };
     const submitViewGen = this.#viewGen;
     const submitDetailGen = this.#detailGen;
     const owner = this.#owner;
@@ -327,17 +344,18 @@ export class ChangeRequestsPageState {
       const r = await this.#deps.createRequest(
         currentDs,
         {
-          vocabulary: this.draft.vocabulary || this.editable[0]?.id || '',
-          source: this.draft.source.trim(),
-          title: this.draft.title.trim(),
-          description: this.draft.description,
-          review: this.draft.review,
+          vocabulary: sent.vocabulary,
+          source: sent.source.trim(),
+          title: sent.title.trim(),
+          description: sent.description,
+          review: sent.review,
         },
         lease.beforeSend,
       );
       if (lease.mine()) this.#deps.toastSuccess('Change request opened');
-      // an opened request leaves no draft that would open it again
-      if (this.draft === sent) this.draft = emptyDraft();
+      // an opened request leaves no draft that would open it again, and one that was edited
+      // or begun since then stays
+      if (this.draft === draft && sameDraft(draft, sent)) this.draft = emptyDraft();
       if (this.#viewGen !== submitViewGen || !lease.stands()) return;
       await this.refresh(false);
       if (

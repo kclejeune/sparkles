@@ -59,6 +59,8 @@
   onMount(() => watchTabStrips());
   onMount(() => watchTables());
 
+  // The views in the layout mount before it does, and what they read belongs to a caller.
+  void auth.ensure();
   onMount(() => {
     void auth.ensure().then(() => auth.guard());
     // While the page is visible: the connection status every 30 s, and the dataset list

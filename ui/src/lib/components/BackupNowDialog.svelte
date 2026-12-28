@@ -62,14 +62,15 @@
     e.preventDefault();
     if (busy || !dataset || !repository || !nameOk) return;
     const owns = runs.claim('submit');
-    const lease = auth.lease(dataset, 'admin', owns);
+    const asked = dataset;
+    const lease = auth.lease(asked, 'admin', () => owns() && dataset === asked);
     if (!lease) return;
     busy = true;
     error = null;
     try {
-      const what = `Backing up ${dataset} into ${repository}`;
+      const what = `Backing up ${asked} into ${repository}`;
       const t = await b.createBackup(
-        dataset,
+        asked,
         {
           repository,
           ...(name ? { name } : {}),

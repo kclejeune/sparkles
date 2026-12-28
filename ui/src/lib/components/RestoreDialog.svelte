@@ -93,6 +93,17 @@
       : choices,
   );
   const live = $derived(cur ? app.datasets.find((d) => d.name === cur.dataset.name) : undefined);
+  // a replacement is confirmed for the dataset that had the name then, not for a later one
+  let confirmedId: string | undefined;
+  const confirmsLive = () => confirmText === live?.name && confirmedId === live?.id;
+  const identified = $derived(JSON.stringify([live?.id, live?.type]));
+  $effect(() => {
+    void identified;
+    untrack(() => {
+      confirmText = '';
+      keepReplaced = false;
+    });
+  });
   const sameLineage = $derived(!!cur && !!live && live.id === cur.dataset.id);
   const canReplace = $derived(!!live && live.type === 'persistent' && auth.can(live.name, 'admin'));
   const replaceWhy = $derived(
@@ -148,9 +159,14 @@
   async function submit() {
     if (!cur || busy || readOnly || !targetOk) return;
     const owns = runs.claim('submit');
-    const lease = auth.lease(cur.dataset.name, 'admin', owns);
-    if (!lease) return;
-    const sub = { backup: cur, replace: mode === 'replace', target: finalTarget };
+    const replace = mode === 'replace';
+    const lease = auth.lease(
+      cur.dataset.name,
+      'admin',
+      () => owns() && backup != null && (!replace || (canReplace && confirmsLive())),
+    );
+    if (!lease?.stands()) return;
+    const sub = { backup: cur, replace, target: finalTarget };
     submitted = sub;
     busy = true;
     error = null;
@@ -335,7 +351,13 @@
             <span>Type <span class="mono">{live.name}</span> to confirm</span>
             <input
               class="input mono"
-              bind:value={confirmText}
+              bind:value={
+                () => confirmText,
+                (typed) => {
+                  confirmText = typed;
+                  confirmedId = live?.id;
+                }
+              }
               placeholder={live.name}
               autocomplete="off"
               spellcheck="false"

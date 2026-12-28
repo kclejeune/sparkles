@@ -4,7 +4,7 @@
   import { onMount } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
-  import { auth } from '$lib/auth.svelte';
+  import { auth, viewLeases } from '$lib/auth.svelte';
   import { fmtBytes, fmtDuration, fmtInt, fmtTime } from '$lib/format';
   import { fmtSeconds, hitRatio, requestRows, type RequestRow } from '$lib/metrics';
   import { connectionStatus } from '$lib/shell';
@@ -120,9 +120,11 @@
     };
   });
 
+  const viewLease = viewLeases();
+
   async function compactNow(ds: string) {
-    const lease = auth.lease(ds, 'admin');
-    if (!lease) return;
+    const lease = viewLease(ds, 'admin');
+    if (!lease || busy[ds]) return;
     busy[ds] = true;
     try {
       const t = await api.compact(ds, lease.beforeSend);

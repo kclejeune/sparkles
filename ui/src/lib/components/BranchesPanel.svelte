@@ -63,18 +63,25 @@
   /** Whether a confirmed caller may change the branches now. */
   const holds = $derived(canEdit && auth.holder(name, 'admin') !== null);
 
-  /** One change of a branch, or null when the present caller may not make it. */
-  function action() {
-    const ds = name;
+  /**
+   * The dataset whose branches, forms and dialogs are on the screen. The page can name another
+   * one a moment before they are replaced.
+   */
+  let onScreen = untrack(() => name);
+
+  /**
+   * One change of a branch, or null when the present caller may not make it. It is not sent
+   * once `asked` no longer holds, as when its dialog closed.
+   */
+  function action(asked = () => true) {
+    const ds = onScreen;
     const shown = () => !destroyed && name === ds;
-    const lease = auth.lease(ds, 'admin', () => shown() && canEdit);
-    if (!lease || !canEdit || busy) return null;
+    const lease = auth.lease(ds, 'admin', () => shown() && canEdit && asked());
+    if (!lease?.stands() || busy) return null;
     const owns = runs.claim('action');
     busy = true;
     return {
       ds,
-      /** Whether the panel still shows the dataset. */
-      shown,
       mine: lease.mine,
       beforeSend: lease.beforeSend,
       done: () => {
@@ -82,6 +89,18 @@
       },
     };
   }
+
+  // the page follows a renamed or deleted branch for the caller who changed it, once that
+  // caller is confirmed
+  let follow = $state.raw<{ ds: string; from: string; to: string; mine: () => boolean } | null>(
+    null,
+  );
+  $effect(() => {
+    if (follow === null || auth.caller === null) return;
+    const { ds, from, to, mine } = follow;
+    follow = null;
+    if (mine() && name === ds && current === from) untrack(() => onselect?.(to));
+  });
 
   // a change is read back once a caller is confirmed
   let changed = $state<string | null>(null);
@@ -94,7 +113,7 @@
 
   // another dataset has none of the forms and dialogs of this one
   $effect(() => {
-    void name;
+    onScreen = name;
     return () => {
       runs.abortAll();
       busy = formOpen = false;
@@ -125,9 +144,9 @@
   async function create(e: Event) {
     e.preventDefault();
     if (!nameOk || taken || !atOk) return;
-    const act = action();
-    if (!act) return;
     const submitted = form;
+    const act = action(() => formOpen && form === submitted);
+    if (!act) return;
     try {
       const b = await api.createBranch(
         act.ds,
@@ -184,7 +203,7 @@
   async function rename() {
     if (!renaming || !renameOk) return;
     const r = renaming;
-    const act = action();
+    const act = action(() => renaming === r);
     if (!act) return;
     try {
       const b = await api.updateBranch(act.ds, r.branch.name, { name: renameName }, act.beforeSend);
@@ -196,7 +215,7 @@
           'Update access grants',
           `${b.grantsChanged} grants still use the old name. Update them to give access to ${b.name}.`,
         );
-      if (act.shown() && current === r.branch.name) onselect?.(b.name);
+      follow = { ds: act.ds, from: r.branch.name, to: b.name, mine: act.mine };
       changed = act.ds;
     } catch (e) {
       if (renaming === r) r.error = api.errorMessage(e);
@@ -225,13 +244,13 @@
   async function remove() {
     if (!deleting) return;
     const d = deleting;
-    const act = action();
+    const act = action(() => deleting === d);
     if (!act) return;
     try {
       await api.deleteBranch(act.ds, d.branch.name, d.warning != null, act.beforeSend);
       if (act.mine()) toasts.push('success', `Deleted branch ${d.branch.name}`);
       if (deleting === d) deleting = null;
-      if (act.shown() && current === d.branch.name) onselect?.(MAIN);
+      follow = { ds: act.ds, from: d.branch.name, to: MAIN, mine: act.mine };
       changed = act.ds;
     } catch (e) {
       if (deleting !== d) {
@@ -426,7 +445,7 @@
                       class="btn ghost sm"
                       aria-label="Merge {b.name}"
                       title="Merge {b.name} into {b.upstream ?? MAIN}"
-                      onclick={() => (merging = { ds: name, source: b.name })}
+                      onclick={() => (merging = { ds: onScreen, source: b.name })}
                       ><Icon name="merge" size={12} /> Merge</button
                     >
                   {/if}

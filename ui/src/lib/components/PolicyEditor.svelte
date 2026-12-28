@@ -2,7 +2,7 @@
   import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
-  import { auth } from '$lib/auth.svelte';
+  import { viewLeases } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import {
     DEFAULT_NAME_TEMPLATE,
@@ -17,6 +17,7 @@
     scheduleToPreset,
     type SchedulePreset,
   } from '$lib/backups-format';
+  import { LatestRun } from '$lib/supersede';
   import Modal from './Modal.svelte';
   import SchedulePreview from './SchedulePreview.svelte';
 
@@ -80,13 +81,19 @@
   let error = $state<string | null>(null);
   const runId = crypto.randomUUID();
 
+  /** The save of the open editor. One of an earlier policy leaves this one alone. */
+  const runs = new LatestRun();
+  const lease = viewLeases();
   $effect(() => {
-    if (open) untrack(reset);
+    if (!open) return;
+    untrack(reset);
+    return () => runs.abortAll();
   });
 
   function reset() {
     const p = editing;
     error = null;
+    busy = false;
     name = p?.name ?? '';
     repository = p?.repository ?? repositories.find((r) => !r.readonly)?.name ?? '';
     const names = new Set(datasets.map((d) => d.name));
@@ -203,22 +210,25 @@
   async function save(e: Event) {
     e.preventDefault();
     if (!valid || busy || fromConfig) return;
-    const lease = auth.lease(null, 'admin');
-    if (!lease) return;
+    const owns = runs.claim('save');
+    const access = lease(null, 'admin', () => owns() && open);
+    if (!access) return;
+    const edited = editing;
     busy = true;
     error = null;
     try {
-      const p = editing
-        ? await b.updatePolicy(editing.name, input(), lease.beforeSend)
-        : await b.createPolicy(input(), lease.beforeSend);
-      if (lease.mine()) toasts.push('success', `${editing ? 'Saved' : 'Created'} policy ${p.name}`);
+      const p = edited
+        ? await b.updatePolicy(edited.name, input(), access.beforeSend)
+        : await b.createPolicy(input(), access.beforeSend);
+      if (access.mine()) toasts.push('success', `${edited ? 'Saved' : 'Created'} policy ${p.name}`);
       if (destroyed) return;
       onsaved?.(p);
-      open = false;
+      if (owns()) open = false;
     } catch (err) {
-      error = api.errorMessage(err);
+      if (owns()) error = api.errorMessage(err);
+      else if (access.mine()) toasts.error('Could not save the policy', err);
     } finally {
-      busy = false;
+      if (owns()) busy = false;
     }
   }
 

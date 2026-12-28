@@ -26,7 +26,13 @@ import {
   type Request,
   type SimAction,
 } from './auth-sim';
-import type { BackupSummary, Policy, PolicyRun, Repository } from './backups';
+import {
+  followTask,
+  type BackupSummary,
+  type Policy,
+  type PolicyRun,
+  type Repository,
+} from './backups';
 import BackupsPanel from './components/BackupsPanel.svelte';
 import BackupsPage from '../routes/admin/backups/+page.svelte';
 
@@ -136,7 +142,8 @@ class BackupServer extends SimServer {
 
     const repo = `vault-${by}`;
     if (path === '/$/server') return reply({ readOnly: false });
-    if (path === '/$/tasks') return reply({ tasks: [] });
+    if (path === '/$/tasks')
+      return reply({ tasks: may(confirmed, 'read') ? [this.#task(`listed-${by}`, 'done')] : [] });
     if (path === '/$/datasets') return reply({ datasets: app.datasets });
     if (path.startsWith('/$/prefixes/')) return reply({ prefixes: {} });
     if (path === '/$/repositories') {
@@ -162,6 +169,8 @@ class BackupServer extends SimServer {
         next: older ? null : `cursor-${by}`,
       });
     }
+    if (path.startsWith('/$/tasks/') && !may(confirmed, 'read'))
+      return reply({ error: 'refused' }, 403);
     if (path.startsWith('/$/tasks/'))
       return method === 'DELETE'
         ? reply(null, 202)
@@ -198,7 +207,15 @@ class BackupServer extends SimServer {
   }
 
   #task(id: string, state: string) {
-    return { id, kind: 'backup-restore', dataset: DS, state, startedAt: AT, target: DS };
+    return {
+      id,
+      kind: 'backup-restore',
+      dataset: DS,
+      state,
+      startedAt: AT,
+      target: DS,
+      message: id,
+    };
   }
 }
 
@@ -473,6 +490,10 @@ const DIALOGS = [
   ['verification', 'page', 'Verify'],
   ['backup', 'panel', 'Back up now'],
   ['policy deletion', 'policies', 'Delete'],
+  ['policy change', 'policies', 'Edit'],
+  ['repository removal', 'repositories', 'Remove'],
+  ['repository change', 'repositories', 'Edit'],
+  ['garbage collection', 'repositories', 'Run GC'],
 ] as const;
 const named = (text: string) =>
   [...document.querySelectorAll('button')].find((b) =>
@@ -484,8 +505,25 @@ async function prepare(from: (typeof DIALOGS)[number][1], text: string) {
   await settle(server);
   expect(openDialog()).toBeDefined();
   await confirm();
+  // the policy editor asks for its schedule a moment after it opens
+  vi.advanceTimersByTime(1000);
   await settle(server);
   return view;
+}
+/** Send while the CSRF token is awaited, do `change`, and let the token arrive. */
+async function whileWaiting(send: () => void, change: () => unknown) {
+  const token = Promise.withResolvers<void>();
+  setAuthHooks({ csrf: () => undefined, ready: () => token.promise });
+  try {
+    send();
+    await settle(server);
+    expect(server.writes).toEqual([]);
+    await change();
+    token.resolve();
+    await settle(server);
+  } finally {
+    setAuthHooks({ csrf: () => auth.who?.csrfToken, ready: () => auth.ensure() });
+  }
 }
 
 for (const [ending, end] of Object.entries(ENDINGS)) {
@@ -591,5 +629,140 @@ test('a restore is followed again after the same caller is confirmed, and report
   await takeOver('server-admin', 'alice');
   await settle(server);
   expect(toasts.items.filter((t) => t.text.startsWith('Restored'))).toHaveLength(1);
+  await view.end();
+});
+
+test('the activity list shows no task of an earlier caller', async () => {
+  const view = await open('page', 'activity');
+  expect(shownNames()).toEqual(['alice']);
+  // a list for Alice that is still on its way when Bob takes over
+  server.honorsAbort = false;
+  server.holding = true;
+  vi.advanceTimersByTime(20_000);
+  await settle(server);
+  expect(server.waiting.map((w) => w.path)).toContain('/$/tasks');
+  server.holding = false;
+  await takeOver('none');
+  await settle(server);
+  expect(shownNames()).toEqual([]);
+  server.releaseAll();
+  await settle(server);
+  expect(shownNames()).toEqual([]);
+  // the next caller's own list does not wait for the backoff of the last one
+  await takeOver('read');
+  await settle(server);
+  expect(shownNames()).toEqual(['bob']);
+  expect(server.faults).toEqual([]);
+  await view.end();
+});
+
+test('a task opened by its link is not shown to the next caller', async () => {
+  const view = await open('page', 'activity');
+  location.url = new URL('http://localhost/ui/admin/backups?tab=activity&task=linked-alice');
+  await settle(server);
+  expect(document.querySelector('#tasks')?.textContent).toContain('backup-restore');
+  server.caller = { name: 'bob', grant: 'none' };
+  void auth.recheck();
+  await settle(server);
+  expect(document.querySelector('#tasks')?.textContent).toContain('backup-restore');
+  server.answerRead();
+  await settle(server);
+  expect(document.querySelector('#tasks')?.textContent).not.toContain('backup-restore');
+  await view.end();
+});
+
+const datasets = (id: string | null) =>
+  (app.datasets = (
+    id === null ? [] : [{ name: DS, id, type: 'persistent', head: 9, quads: 5 }]
+  ) as typeof app.datasets);
+test.each([
+  ['another dataset takes', 'id-other'],
+  ['no dataset has', null],
+])('a replacement is not sent once %s the name', async (_, id) => {
+  const view = await prepare('page', 'Restore');
+  const field = () => openDialog()?.querySelector<HTMLInputElement>('input.mono');
+  // the same dataset listed anew keeps the confirmation
+  datasets('id-wiki');
+  await settle(server);
+  expect(field()?.value).toBe(DS);
+  await whileWaiting(submit, () => datasets(id));
+  expect(server.writes).toEqual([]);
+  await view.end();
+});
+
+test('a replacement confirmed for one dataset is not submitted for the next', async () => {
+  const view = await prepare('page', 'Restore');
+  datasets('id-other');
+  submit();
+  await settle(server);
+  expect(server.writes).toEqual([]);
+  expect(openDialog()?.querySelector<HTMLInputElement>('input[placeholder=wiki]')?.value).toBe('');
+  await confirm();
+  await settle(server);
+  submit();
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  await view.end();
+});
+
+test('a policy change is not sent after its editor closes', async () => {
+  const view = await prepare('policies', 'Edit');
+  await whileWaiting(submit, async () => {
+    openDialog()?.querySelector<HTMLButtonElement>('[aria-label=Close]')?.click();
+    await settle(server);
+    expect(openDialog()).toBeUndefined();
+  });
+  expect(server.writes).toEqual([]);
+  await view.end();
+});
+
+test('a late state of a task does not replace the one read after it', async () => {
+  const view = await prepare('page', 'Restore');
+  server.taskState = 'running';
+  server.honorsAbort = false;
+  submit();
+  server.holding = true;
+  await settle(server);
+  server.holding = false;
+  // the restore itself is answered, and its first poll is late
+  while (server.waiting.some((w) => w.method === 'POST')) {
+    server.holding = true;
+    server.release(0);
+    await settle(server);
+    if (server.waiting.some((w) => w.path.startsWith('/$/tasks/'))) break;
+  }
+  server.holding = false;
+  expect(server.waiting.some((w) => w.path.startsWith('/$/tasks/'))).toBe(true);
+  server.taskState = 'done';
+  await takeOver('server-admin', 'alice');
+  await settle(server);
+  expect(document.body.textContent).toContain(`/${DS} is ready.`);
+  server.releaseAll();
+  await settle(server);
+  expect(document.body.textContent).toContain(`/${DS} is ready.`);
+  expect(document.querySelector('[role=progressbar]')).toBeNull();
+  await view.end();
+});
+
+test('following a task leaves no listener on its signal after each wait', async () => {
+  const view = await open('page');
+  server.taskState = 'running';
+  const { signal } = new AbortController();
+  const added = vi.spyOn(signal, 'addEventListener');
+  const removed = vi.spyOn(signal, 'removeEventListener');
+  const states: string[] = [];
+  const done = followTask('1-alice', (t) => states.push(t.state), { signal });
+  for (let i = 0; i < 3; i++) {
+    await settle(server);
+    if (i === 2) server.taskState = 'done';
+    vi.advanceTimersByTime(700);
+  }
+  await done;
+  expect(states).toEqual(['running', 'running', 'running', 'done']);
+  // only the waits listen here, since the simulated server ends with each answer
+  const waits = added.mock.calls.filter(([, , o]) => (o as AddEventListenerOptions)?.once);
+  expect(waits).toHaveLength(3);
+  for (const [, listener] of waits)
+    expect(removed.mock.calls.some(([, l]) => l === listener)).toBe(true);
   await view.end();
 });

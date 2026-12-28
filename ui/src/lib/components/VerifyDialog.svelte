@@ -75,21 +75,22 @@
   );
 
   async function start() {
-    if (!target || busy) return;
+    const asked = target;
+    if (!asked || busy) return;
     const owns = runs.claim('start');
-    const lease = auth.lease(scope, 'admin', owns);
+    const lease = auth.lease(scope, 'admin', () => owns() && target === asked);
     if (!lease) return;
     busy = true;
     error = null;
     try {
       const started =
-        target.kind === 'repository'
+        asked.kind === 'repository'
           ? await b.verifyRepository(
-              target.repository,
+              asked.repository,
               level === 'data' ? 'data' : 'exists',
               lease.beforeSend,
             )
-          : await b.verifyBackup(...b.pathOf(target.backup), level, lease.beforeSend);
+          : await b.verifyBackup(...b.pathOf(asked.backup), level, lease.beforeSend);
       if (owns()) task = started;
     } catch (e) {
       if (owns()) error = api.errorMessage(e);

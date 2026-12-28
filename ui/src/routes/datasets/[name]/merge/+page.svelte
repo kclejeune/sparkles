@@ -116,6 +116,7 @@
   let includeReasoning = $state(false);
   let analysisProfile = $state('');
   let comparisonKey = '';
+  const comparing = () => `${name}\0${source}\0${target}\0${principalKey(auth.who)}`;
   /** Why the page read the branches again. */
   let note = $state<string | null>(null);
   let choices = $state<Choices>(noChoices());
@@ -166,7 +167,7 @@
     void analysisProfile;
     if (!auth.loaded) return;
     // what one caller compared and chose is not the next one's
-    const key = `${name}\0${source}\0${target}\0${principalKey(auth.who)}`;
+    const key = comparing();
     untrack(() => {
       preview = null;
       dry = null;
@@ -322,11 +323,25 @@
       auth.holder(name, 'write') !== null,
   );
 
+  // a merged branch opens for the caller who merged it, once that caller is confirmed
+  let arrival = $state.raw<{ href: string; due: () => boolean } | null>(null);
+  $effect(() => {
+    if (arrival === null || auth.caller === null) return;
+    const { href, due } = arrival;
+    arrival = null;
+    if (due()) untrack(() => void goto(href));
+  });
+
   async function merge() {
-    if (!preview || !ready) return;
+    // the page can name another comparison a moment before it shows it
+    if (!preview || !ready || comparisonKey !== comparing()) return;
     const [ds, from, into] = [name, source, target];
     const owns = runs.claim('merge');
-    const lease = auth.lease(ds, 'write', () => owns() && !readOnly);
+    const lease = auth.lease(
+      ds,
+      'write',
+      () => owns() && !readOnly && comparisonKey === comparing(),
+    );
     if (!lease) return;
     merging = true;
     error = null;
@@ -356,7 +371,7 @@
           `Merged ${from} into ${into}`,
           r.commit ? `commit ${r.commit.seq} · ${mergeChanges(r)}` : mergeChanges(r),
         );
-      if (owns()) goto(datasetHref(into));
+      if (owns()) arrival = { href: datasetHref(into), due: () => owns() && lease.mine() };
     } catch (e) {
       if (!owns()) {
         if (lease.mine()) toasts.error(`Could not merge ${from} into ${into}`, e);

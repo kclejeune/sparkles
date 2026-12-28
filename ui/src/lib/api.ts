@@ -1086,7 +1086,8 @@ export async function listTasks(retry?: PollRetry): Promise<Task[]> {
   return Array.isArray(body) ? body : (body?.tasks ?? []);
 }
 
-export const getTask = (id: string) => json<Task>(`/$/tasks/${enc(id)}`);
+export const getTask = (id: string, signal?: AbortSignal) =>
+  json<Task>(`/$/tasks/${enc(id)}`, { signal });
 
 /** `DELETE /$/tasks/{id}`: stop a cancellable task. */
 export const cancelTask = (id: string) =>

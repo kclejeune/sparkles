@@ -232,7 +232,7 @@ const retarget = (nth: number) => choose(openDialog()?.querySelector('select'), 
 
 type Action =
   | SimAction
-  | { do: 'dataset' | 'fill' | 'submit' | 'create' | 'close' }
+  | { do: 'dataset' | 'fill' | 'submit' | 'create' | 'close' | 'race' }
   | { do: 'open'; text: string; nth: number }
   | { do: 'protect' | 'target'; nth: number };
 
@@ -252,6 +252,7 @@ const actions = gen.array(
     [3, gen.constant({ do: 'fill' })],
     [7, gen.constant({ do: 'submit' })],
     [2, gen.constant({ do: 'create' })],
+    [2, gen.constant({ do: 'race' })],
     [2, gen.constant({ do: 'close' })],
     [1, gen.record({ do: gen.constant('protect'), nth: gen.int(0, 2) })],
   ] as [number, ReturnType<typeof gen.constant<Action>>][]),
@@ -263,6 +264,14 @@ async function step(action: Action) {
     case 'dataset':
       view = { name: view.name === 'wiki' ? 'notes' : 'wiki', branch: 'main' };
       break;
+    case 'race': {
+      // the page names the other dataset, and the press comes before the panel shows it
+      const consent = `${server.confirmed?.name} ${view.name}`;
+      view = { name: view.name === 'wiki' ? 'notes' : 'wiki', branch: 'main' };
+      submit();
+      server.consent = consent;
+      break;
+    }
     case 'open': {
       const found = labelled(action.text, openDialog() ?? document);
       press(found[action.nth % found.length || 0]);
@@ -469,3 +478,74 @@ test('a change answered while the caller is read again is read back afterwards',
   expect(server.faults).toEqual([]);
   await panel.end();
 });
+
+test.each(WRITES)('“%s” pressed as the page changes the dataset sends nothing', async (text) => {
+  const panel = await prepare(text);
+  void toNotes();
+  send();
+  await settle(server);
+  expect(server.writes).toEqual([]);
+  expect(server.faults).toEqual([]);
+  await panel.end();
+});
+
+test('a protection pressed as the page changes the dataset sends nothing', async () => {
+  const panel = await open();
+  void toNotes();
+  press(labelled('Protect')[1]);
+  await settle(server);
+  expect(server.writes).toEqual([]);
+  await panel.end();
+});
+
+test.each(WRITES)('“%s” is not sent once it is cancelled', async (text) => {
+  const panel = await prepare(text);
+  const token = Promise.withResolvers<void>();
+  setAuthHooks({ csrf: () => undefined, ready: () => token.promise });
+  try {
+    send();
+    await settle(server);
+    (openDialog()
+      ? openDialog()!.querySelector<HTMLButtonElement>('[aria-label=Close]')
+      : buttons('Cancel')[0]
+    )?.click();
+    await settle(server);
+    token.resolve();
+    await settle(server);
+    // the form of a new branch has no way to close while it is sent
+    expect(server.writes).toHaveLength(text === 'New branch' ? 1 : 0);
+  } finally {
+    setAuthHooks({ csrf: () => auth.who?.csrfToken, ready: () => auth.ensure() });
+    await panel.end();
+  }
+});
+
+test.each(['Rename', 'Delete'])(
+  '“%s” moves the page only for the caller who pressed it',
+  async (text) => {
+    for (const next of ['alice', 'bob'] as const) {
+      const panel = await prepare(text);
+      if (text === 'Delete') {
+        // the first press learns of the unmerged commits
+        submit();
+        await settle(server);
+      }
+      view.branch = 'dev-wiki';
+      await settle(server);
+      server.holding = true;
+      submit();
+      await settle(server);
+      server.caller = { name: next, grant: 'server-admin' };
+      void auth.recheck();
+      await settle(server);
+      server.releaseAll();
+      await settle(server);
+      expect(view.branch, 'while the caller is read').toBe('dev-wiki');
+      server.answerRead();
+      await settle(server);
+      const moved = text === 'Rename' ? 'new-wiki' : 'main';
+      expect(view.branch, next).toBe(next === 'alice' ? moved : 'dev-wiki');
+      await panel.end();
+    }
+  },
+);

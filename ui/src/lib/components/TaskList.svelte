@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
@@ -9,7 +9,7 @@
   import { fmtRelative, fmtRemaining } from '$lib/format';
   import { mayCancelSource } from '$lib/source-tasks.svelte';
   import { isSourceTask } from '$lib/sources';
-  import { followTasks, taskActive, taskFeed } from '$lib/tasks.svelte';
+  import { followTasks, taskActive, taskFeed, taskScope } from '$lib/tasks.svelte';
 
   let {
     dataset,
@@ -42,7 +42,9 @@
     url.hash = 'tasks';
     return url.pathname + url.search + url.hash;
   }
-  let detail = $state<api.Task | null>(null);
+  /** The selected task, and whose it is. */
+  let selected = $state.raw<{ by: string; task: api.Task } | null>(null);
+  const detail = $derived(selected?.by === taskScope() ? selected.task : null);
   let detailError = $state('');
   const listed = $derived(taskFeed.tasks.find((t) => t.id === taskId && matches(t)));
   $effect(() => {
@@ -51,19 +53,28 @@
     const path = page.url.href;
     const current = listed;
     void refreshKey;
-    detail = current ?? null;
+    const by = taskScope();
+    const reading = auth.who !== null && auth.caller === null;
+    // the same caller keeps the task on the screen while it is read again
+    const kept = untrack(() => (detail?.id === id && detail && matches(detail) ? detail : null));
+    const task = current ?? kept;
+    selected = task && { by, task };
     detailError = '';
-    if (!id || current) return;
+    if (!id || current || reading) return;
     let retired = false;
-    const owns = () => !retired && dataset === scope && id === taskId && path === page.url.href;
+    const { tenure } = auth;
+    const owns = () =>
+      !retired && !tenure.aborted && dataset === scope && id === taskId && path === page.url.href;
     api.getTask(id).then(
       (t) => {
         if (!owns()) return;
-        if (t.id === id && matches(t)) detail = t;
+        if (t.id === id && matches(t)) selected = { by, task: t };
         else detailError = 'This task belongs to a different target.';
       },
       (e) => {
-        if (owns()) detailError = api.errorMessage(e);
+        if (!owns()) return;
+        selected = null;
+        detailError = api.errorMessage(e);
       },
     );
     return () => {
@@ -85,15 +96,21 @@
         (t.dataset ? auth.can(t.dataset, 'admin') : auth.hasServer('server-admin'));
   let cancelling = $state<Record<string, boolean>>({});
 
+  let destroyed = false;
+  onDestroy(() => (destroyed = true));
   async function cancel(t: api.Task) {
-    if (!mayCancel(t)) return;
+    const { tenure, caller } = auth;
+    if (caller === null || cancelling[t.id] || !mayCancel(t)) return;
     cancelling[t.id] = true;
     try {
-      await cancelTask(t.id);
-      toasts.push('info', `Cancelling ${t.kind}`, `Task ${t.id}`);
-      await taskFeed.refresh();
+      await cancelTask(t.id, () => {
+        tenure.throwIfAborted();
+        if (destroyed) throw new Error('The list closed, so nothing was sent.');
+      });
+      if (auth.caller === caller) toasts.push('info', `Cancelling ${t.kind}`, `Task ${t.id}`);
+      if (!destroyed) await taskFeed.refresh();
     } catch (e) {
-      toasts.error(`Could not cancel task ${t.id}`, e);
+      if (auth.caller === caller) toasts.error(`Could not cancel task ${t.id}`, e);
     } finally {
       cancelling[t.id] = false;
     }

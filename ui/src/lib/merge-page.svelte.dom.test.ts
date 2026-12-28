@@ -158,3 +158,32 @@ test('a merge message does not pass to another caller', async () => {
   expect(visited).toHaveLength(1);
   await close();
 });
+
+test.each(['alice', 'bob'] as const)(
+  'a merge answered while the caller is read opens the branch for the caller who merged, with %s confirmed',
+  async (next) => {
+    const close = await open();
+    server.holding = true;
+    mergeButton()?.click();
+    await settle(server);
+    server.caller = { name: next, grant: 'write' };
+    void auth.recheck();
+    await settle(server);
+    server.releaseAll();
+    await settle(server);
+    expect(visited).toEqual([]);
+    server.answerRead();
+    await settle(server);
+    expect(visited).toEqual(next === 'alice' ? ['/ui/datasets/wiki'] : []);
+    await close();
+  },
+);
+
+test('a merge pressed as the page changes the comparison sends nothing', async () => {
+  const close = await open();
+  location.url = compare('other');
+  mergeButton()?.click();
+  await settle(server);
+  expect(server.merges).toEqual([]);
+  await close();
+});

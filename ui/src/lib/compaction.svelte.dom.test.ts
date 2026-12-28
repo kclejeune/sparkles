@@ -22,6 +22,7 @@ import {
   type Request,
   type SimAction,
 } from './auth-sim';
+import ServerPage from '../routes/admin/server/+page.svelte';
 import StoragePage from '../routes/admin/storage/+page.svelte';
 
 const DATASETS = ['wiki', 'notes'];
@@ -65,7 +66,12 @@ class StorageServer extends SimServer {
     const [, , kind, ds] = path.split('/');
     const { confirmed } = this;
     const by = confirmed?.name ?? 'nobody';
-    if (kind === 'server') return reply({ readOnly: false });
+    if (path === '/$/server') return reply({ readOnly: false, datasets: [] });
+    if (kind === 'ready')
+      return reply({
+        status: 'ready',
+        datasets: DATASETS.map((name) => ({ name, deltaQuads: 1e9, walBytes: 0 })),
+      });
     if (kind === 'compaction') return reply(status(ds));
     if (kind === 'tasks' && ds) {
       this.polls++;
@@ -112,13 +118,13 @@ beforeEach(() => {
 
 const openDialog = () => [...document.querySelectorAll('dialog')].find((d) => d.open);
 
-async function open() {
+async function open(Page: typeof StoragePage | typeof ServerPage = StoragePage) {
   server = new StorageServer();
   toasts.items = [];
   show('wiki');
   await signIn(server);
   const timers = vi.getTimerCount();
-  const component = mount(StoragePage, { target: document.body });
+  const component = mount(Page, { target: document.body });
   await settle(server);
   let mounted = true;
   const close = async () => {
@@ -262,4 +268,55 @@ test('another administrator neither confirms nor follows the compaction', async 
   expect(server.polls).toBe(1);
   expect(server.faults).toEqual([]);
   await page.end();
+});
+
+const replace = () =>
+  void (app.datasets = app.datasets.map((d) => ({ ...d, id: `${d.id}-2` })) as typeof app.datasets);
+
+test('a compaction is not sent for a dataset that took the name', async () => {
+  const page = await open();
+  const token = Promise.withResolvers<void>();
+  // confirmed before the page shows the change
+  ask();
+  await settle(server);
+  replace();
+  submit();
+  await settle(server);
+  expect(server.writes).toEqual([]);
+  expect(openDialog()).toBeUndefined();
+  ask();
+  await settle(server);
+  setAuthHooks({ csrf: () => undefined, ready: () => token.promise });
+  try {
+    submit();
+    await settle(server);
+    replace();
+    token.resolve();
+    await settle(server);
+    expect(server.writes).toEqual([]);
+  } finally {
+    setAuthHooks({ csrf: () => auth.who?.csrfToken, ready: () => auth.ensure() });
+    await page.end();
+  }
+});
+
+test('a compaction from the Server page is sent once, and not after the page closes', async () => {
+  const page = await open(ServerPage);
+  const compact = () =>
+    [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Compact');
+  expect(compact()).toBeDefined();
+  server.consent = 'alice wiki';
+  const token = Promise.withResolvers<void>();
+  setAuthHooks({ csrf: () => undefined, ready: () => token.promise });
+  try {
+    compact()?.click();
+    await settle(server);
+    await page.close();
+    token.resolve();
+    await settle(server);
+    expect(server.writes).toEqual([]);
+  } finally {
+    setAuthHooks({ csrf: () => auth.who?.csrfToken, ready: () => auth.ensure() });
+    await page.end();
+  }
 });

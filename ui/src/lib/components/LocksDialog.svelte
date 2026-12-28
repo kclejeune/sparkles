@@ -1,7 +1,7 @@
 <script lang="ts">
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
-  import { auth } from '$lib/auth.svelte';
+  import { auth, viewLeases } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { fmtRelative, fmtTime } from '$lib/format';
   import { LatestRun } from '$lib/supersede';
@@ -19,6 +19,7 @@
   let breaking = $state<string | null>(null);
 
   const runs = new LatestRun();
+  const lease = viewLeases();
 
   async function load() {
     if (!repository || auth.lease(null, 'admin') === null) return;
@@ -41,24 +42,26 @@
     error = null;
     if (!repository) return;
     void load();
+    return () => runs.abortAll();
   });
 
   async function breakIt(l: b.LockInfo) {
-    if (!repository) return;
+    const shown = repository;
+    if (!shown || breaking !== null) return;
     const warn = l.stale
       ? ''
       : '\n\nThis lock is not stale. Its holder may still be working, and breaking the lock can let garbage collection delete blobs the holder needs.';
     if (!confirm(`Break the ${l.kind} ${l.operation} lock held by ${l.holder.host}?${warn}`))
       return;
-    const lease = auth.lease(null, 'admin');
-    if (!lease) return;
+    const access = lease(null, 'admin', () => repository === shown);
+    if (!access) return;
     breaking = l.id;
     try {
-      await b.breakLock(repository, l.id, lease.beforeSend);
-      if (lease.mine()) toasts.push('success', 'Lock broken', l.id);
-      await load();
+      await b.breakLock(shown, l.id, access.beforeSend);
+      if (access.mine()) toasts.push('success', 'Lock broken', l.id);
+      if (access.stands()) await load();
     } catch (e) {
-      if (lease.mine()) toasts.error('Could not break the lock', e);
+      if (access.mine()) toasts.error('Could not break the lock', e);
     } finally {
       breaking = null;
     }

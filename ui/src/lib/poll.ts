@@ -197,19 +197,17 @@ export function whenVisible(signal?: AbortSignal): Promise<void> {
   if (typeof document === 'undefined' || document.visibilityState !== 'hidden')
     return Promise.resolve();
   return new Promise((resolve, reject) => {
+    const abort = () => {
+      document.removeEventListener('visibilitychange', done);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
     const done = () => {
       if (document.visibilityState === 'hidden') return;
       document.removeEventListener('visibilitychange', done);
+      signal?.removeEventListener('abort', abort);
       resolve();
     };
     document.addEventListener('visibilitychange', done);
-    signal?.addEventListener(
-      'abort',
-      () => {
-        document.removeEventListener('visibilitychange', done);
-        reject(new DOMException('Aborted', 'AbortError'));
-      },
-      { once: true },
-    );
+    signal?.addEventListener('abort', abort, { once: true });
   });
 }

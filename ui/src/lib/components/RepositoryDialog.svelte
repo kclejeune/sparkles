@@ -1,9 +1,10 @@
 <script lang="ts">
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
-  import { auth } from '$lib/auth.svelte';
+  import { viewLeases } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { REPO_NAME } from '$lib/backups-format';
+  import { LatestRun } from '$lib/supersede';
   import Modal from './Modal.svelte';
   import TestReportView from './TestReportView.svelte';
 
@@ -41,6 +42,9 @@
   let downMbps = $state<number | null>(null);
   let verify = $state(true);
 
+  /** Work of the open dialog, which ends as it closes or starts over. */
+  const runs = new LatestRun();
+  const lease = viewLeases();
   let busy = $state(false);
   let error = $state<string | null>(null);
   /** After adding: the repository and its connection test. */
@@ -71,6 +75,8 @@
     upMbps = r?.maxUploadBytesPerSec ? r.maxUploadBytesPerSec / MB : null;
     downMbps = r?.maxDownloadBytesPerSec ? r.maxDownloadBytesPerSec / MB : null;
     verify = true;
+    busy = false;
+    return () => runs.abortAll();
   });
 
   const isEdit = $derived(editing != null);
@@ -112,20 +118,22 @@
 
   async function submit(e: Event) {
     e.preventDefault();
-    const lease = auth.lease(null, 'admin');
-    if (!valid || busy || !lease) return;
+    if (!valid || busy) return;
+    const owns = runs.claim('write');
+    const access = lease(null, 'admin', () => owns() && open);
+    if (!access) return;
     busy = true;
     error = null;
     try {
       if (editing) {
-        const r = await b.updateRepository(editing.name, config(), lease.beforeSend);
-        if (lease.mine()) toasts.push('success', `Saved repository ${r.name}`);
+        const r = await b.updateRepository(editing.name, config(), access.beforeSend);
+        if (access.mine()) toasts.push('success', `Saved repository ${r.name}`);
         onsaved?.(r);
-        if (lease.stands()) open = false;
+        if (access.stands()) open = false;
       } else {
-        const r = await b.addRepository(config(), verify, lease.beforeSend);
+        const r = await b.addRepository(config(), verify, access.beforeSend);
         onsaved?.(r);
-        if (!lease.stands()) return;
+        if (!access.stands()) return;
         if (r.test) added = r;
         else {
           toasts.push('success', `Added repository ${r.name}`);
@@ -133,27 +141,29 @@
         }
       }
     } catch (err) {
-      if (lease.stands()) error = api.errorMessage(err);
+      if (access.stands()) error = api.errorMessage(err);
     } finally {
-      busy = false;
+      if (owns()) busy = false;
     }
   }
 
   async function removeAgain() {
-    const lease = auth.lease(null, 'admin');
-    if (!added || !lease) return;
+    const gone = added;
+    if (!gone || busy) return;
+    const owns = runs.claim('write');
+    const access = lease(null, 'admin', () => owns() && open && added === gone);
+    if (!access) return;
     busy = true;
     try {
-      const gone = added;
-      await b.removeRepository(gone.name, lease.beforeSend);
-      if (lease.mine())
+      await b.removeRepository(gone.name, access.beforeSend);
+      if (access.mine())
         toasts.push('info', `Removed ${gone.name}`, 'Its location was not changed.');
       onsaved?.(gone);
       if (added === gone) added = null;
     } catch (err) {
-      if (lease.stands()) error = api.errorMessage(err);
+      if (access.stands()) error = api.errorMessage(err);
     } finally {
-      busy = false;
+      if (owns()) busy = false;
     }
   }
 </script>

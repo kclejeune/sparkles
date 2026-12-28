@@ -49,13 +49,21 @@
 
   const targets = $derived(branches.filter((b) => b.name !== source));
 
-  /** Resolve the conflicts on the merge page. */
-  function openPage() {
-    // closing the dialog clears the source
-    const href = mergeHref(resolve('/datasets/[name]', { name }), source, target);
-    open = false;
-    goto(href);
-  }
+  /** What the preview compares. The page can name another dataset before the dialog closes. */
+  const pair = $derived(JSON.stringify([name, source, target]));
+  let previewed = '';
+
+  /** The conflicts wait for the merge page, which opens while a caller is confirmed. */
+  let leaving = $state(false);
+  $effect(() => {
+    if (!leaving || !open || !holds) return;
+    untrack(() => {
+      // closing the dialog clears the source
+      const href = mergeHref(resolve('/datasets/[name]', { name }), source, target);
+      leaving = open = false;
+      goto(href);
+    });
+  });
 
   // a new source starts at its upstream
   $effect(() => {
@@ -65,7 +73,7 @@
       target = branches.find((b) => b.name === from)?.upstream ?? MAIN;
       preview = null;
       error = note = null;
-      merging = false;
+      merging = leaving = false;
     });
     // a closed dialog waits for no preview and no merge
     return () => runs.abortAll();
@@ -73,13 +81,15 @@
 
   async function load() {
     const owns = runs.claim('preview');
+    const compared = pair;
     loading = true;
     try {
       const p = await api.mergePreview(name, source, target, runs.signal('preview'));
       if (!owns()) return;
       preview = p;
+      previewed = compared;
       error = null;
-      if (remainingConflicts(p) > 0) openPage();
+      if (remainingConflicts(p) > 0) leaving = true;
     } catch (e) {
       if (!owns()) return;
       preview = null;
@@ -101,10 +111,10 @@
   );
 
   async function merge() {
-    if (!preview || !canMerge) return;
+    if (!open || !preview || !canMerge || previewed !== pair) return;
     const [ds, from, into] = [name, source, target];
     const owns = runs.claim('merge');
-    const lease = auth.lease(ds, 'write', owns);
+    const lease = auth.lease(ds, 'write', () => owns() && open && name === ds);
     if (!lease) return;
     merging = true;
     note = null;
@@ -137,7 +147,7 @@
         e instanceof api.ApiError &&
         (e.code === 'merge-conflict' || e.code === 'gate-failed')
       )
-        openPage();
+        leaving = true;
       else if (e instanceof api.ApiError && e.code === 'head-moved') {
         note = `${source} or ${target} changed since the preview. Check the new preview and merge again.`;
         void load();
@@ -163,7 +173,7 @@
     </label>
 
     {#if targets.find((b) => b.name === target)?.protected}
-      <button class="btn sm" onclick={openPage}>Review gate and merge options</button>
+      <button class="btn sm" onclick={() => (leaving = true)}>Review gate and merge options</button>
     {/if}
     {#if loading && !preview}
       <p class="faint row"><span class="spinner"></span> Comparing the branches…</p>

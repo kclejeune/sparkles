@@ -49,7 +49,10 @@
     if (!follows) return;
     error = null;
     const ctl = new AbortController();
-    followTask(task.id, (x) => (current = x), { signal: ctl.signal }).then(
+    const update = (x: api.Task) => {
+      if (!ctl.signal.aborted) current = x;
+    };
+    followTask(task.id, update, { signal: ctl.signal }).then(
       (x) => {
         if (!ctl.signal.aborted) finish(x);
       },

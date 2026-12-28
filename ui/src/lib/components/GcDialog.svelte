@@ -1,8 +1,9 @@
 <script lang="ts">
   import * as api from '$lib/api';
-  import { auth } from '$lib/auth.svelte';
+  import { viewLeases } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { fmtBytes, fmtInt, fmtMs, fmtRelative } from '$lib/format';
+  import { LatestRun } from '$lib/supersede';
   import Modal from './Modal.svelte';
   import TaskRecovery from './TaskRecovery.svelte';
   import TaskProgress from './TaskProgress.svelte';
@@ -23,29 +24,37 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
 
+  /** The request of the open dialog. One of an earlier dialog leaves this one alone. */
+  const runs = new LatestRun();
+  const lease = viewLeases();
   $effect(() => {
     if (!repository) return;
     graceHours = 24;
     dry = null;
     real = null;
     error = null;
+    busy = false;
+    return () => runs.abortAll();
   });
 
   async function start(dryRun: boolean) {
-    const lease = auth.lease(null, 'admin');
-    if (!repository || busy || !lease) return;
+    const shown = repository;
+    if (!shown || busy) return;
+    const owns = runs.claim('start');
+    const access = lease(null, 'admin', () => owns() && repository === shown);
+    if (!access) return;
     busy = true;
     error = null;
     try {
-      const task = await b.runGc(repository.name, { dryRun, graceHours }, lease.beforeSend);
+      const task = await b.runGc(shown.name, { dryRun, graceHours }, access.beforeSend);
       // the dialog closed with the access
-      if (!lease.stands()) return;
+      if (!access.stands()) return;
       if (dryRun) dry = { task, report: null };
       else real = { task, report: null };
     } catch (e) {
-      if (lease.stands()) error = api.errorMessage(e);
+      if (access.stands()) error = api.errorMessage(e);
     } finally {
-      busy = false;
+      if (owns()) busy = false;
     }
   }
 

@@ -2,7 +2,10 @@
 // waits for tasks to finish subscribes here, so the endpoint has a single timer however
 // many of them are mounted. It polls fast while a task runs and backs off while none does.
 
+import { untrack } from 'svelte';
 import * as api from './api';
+import { principalKey } from './auth';
+import { auth } from './auth.svelte';
 import { poll, type Poller, type PollRetry } from './poll';
 
 /** While a task is queued or running. */
@@ -17,16 +20,64 @@ export const taskActive = (t: api.Task) => t.state === 'running' || t.state === 
 
 type Listener = (tasks: api.Task[]) => void;
 
+/** Whose tasks a list holds: the caller with the grants that decide what the server lists. */
+export const taskScope = () =>
+  JSON.stringify([principalKey(auth.who), auth.who?.server, auth.who?.datasets]);
+/** The scope a list can be read for, or null while the caller is read again. */
+const readableScope = () => (auth.rechecking || auth.error !== null ? null : taskScope());
+
+type Read = { by: string; tasks: api.Task[]; error: string | null; loaded: boolean };
+
 class TaskFeed {
-  tasks = $state<api.Task[]>([]);
-  error = $state<string | null>(null);
-  /** Whether `tasks` is a list the server answered since the poller started. */
-  loaded = $state(false);
+  #read = $state.raw<Read>({ by: '', tasks: [], error: null, loaded: false });
+  /** What was read for the present caller. Nobody sees the tasks of an earlier one. */
+  #own = $derived.by((): Read => {
+    const by = taskScope();
+    return this.#read.by === by ? this.#read : { by, tasks: [], error: null, loaded: false };
+  });
   #listeners = new Set<Listener>();
   /** The subscribers that wait for a task that is not listed yet. */
   #searches = 0;
   #request = 0;
   #poller: Poller | null = null;
+  #unwatch: (() => void) | null = null;
+
+  get tasks(): api.Task[] {
+    return this.#own.tasks;
+  }
+  set tasks(tasks: api.Task[]) {
+    this.#read = { ...this.#own, tasks };
+  }
+  get error(): string | null {
+    return this.#own.error;
+  }
+  /** Whether `tasks` is a list the server answered since the poller started. */
+  get loaded(): boolean {
+    return this.#own.loaded;
+  }
+
+  #start() {
+    this.#request++;
+    this.#poller?.stop();
+    this.#poller = poll((retry) => this.#load(retry), {
+      interval: BUSY_MS,
+      idle: IDLE_MS,
+      maxIdle: MAX_IDLE_MS,
+    });
+  }
+
+  /** Reads the list anew for each caller confirmed after this one. */
+  #watch() {
+    let known = untrack(readableScope);
+    return $effect.root(() => {
+      $effect(() => {
+        const now = readableScope();
+        if (now === known) return;
+        known = now;
+        if (now !== null) untrack(() => this.#start());
+      });
+    });
+  }
 
   /**
    * Calls `fn` with every new list (and with the current one, if loaded) while
@@ -34,21 +85,20 @@ class TaskFeed {
    */
   subscribe(fn: Listener): () => void {
     this.#listeners.add(fn);
-    if (!this.#poller)
-      this.#poller = poll((retry) => this.#load(retry), {
-        interval: BUSY_MS,
-        idle: IDLE_MS,
-        maxIdle: MAX_IDLE_MS,
-      });
-    else if (this.loaded) fn(this.tasks);
+    if (!this.#poller) {
+      this.#start();
+      this.#unwatch = this.#watch();
+    } else if (this.loaded) fn(this.tasks);
     return () => {
       this.#listeners.delete(fn);
       if (this.#listeners.size === 0) {
         this.#request++;
         this.#poller?.stop();
         this.#poller = null;
+        this.#unwatch?.();
+        this.#unwatch = null;
         // the list ages from here on, and the next subscriber must not take it as current
-        this.loaded = false;
+        this.#read = { ...this.#read, loaded: false };
       }
     };
   }
@@ -78,16 +128,20 @@ class TaskFeed {
 
   async #load(retry: PollRetry): Promise<boolean> {
     const request = ++this.#request;
+    // a subscriber's own effect does not follow the caller through this
+    const by = untrack(readableScope);
+    if (by === null) return false;
+    const { tenure } = auth;
+    const owns = () => request === this.#request && by === taskScope();
     try {
       const list = await api.listTasks(retry);
-      if (request !== this.#request) return false;
+      // a list that arrives after a new read of the caller may be another caller's
+      if (!owns() || tenure.aborted) return false;
       list.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
-      this.tasks = list;
-      this.loaded = true;
-      this.error = null;
+      this.#read = { by, tasks: list, loaded: true, error: null };
     } catch (e) {
-      if (request !== this.#request) return false;
-      this.error = api.errorMessage(e);
+      if (!owns()) return false;
+      this.#read = { ...this.#own, error: api.errorMessage(e) };
       return false;
     }
     for (const fn of this.#listeners) fn(this.tasks);
@@ -108,7 +162,15 @@ export function followTasks(
   const running = new Set<string>();
   const seen = new Set<string>();
   let first = true;
+  let by = taskScope();
   return taskFeed.subscribe((list) => {
+    // the tasks of another caller are new to this one, and none of them just finished
+    if (by !== taskScope()) {
+      by = taskScope();
+      first = true;
+      running.clear();
+      seen.clear();
+    }
     for (const t of list) {
       if (!mine(t)) continue;
       if (taskActive(t)) running.add(t.id);

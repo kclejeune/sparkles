@@ -1,6 +1,7 @@
 <script lang="ts">
   // A combobox over Explore's label search that also takes a pasted IRI or prefixed name,
   // and with `literals` a quoted literal (the WAI-ARIA combobox pattern with a listbox).
+  import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
   import * as api from '$lib/api';
   import type { Term } from '$lib/api';
@@ -90,6 +91,11 @@
     err = null;
     hits = [];
   }
+
+  onDestroy(() => {
+    stopSearch();
+    clearTimeout(blurTimer);
+  });
 
   function onInput() {
     stopSearch();

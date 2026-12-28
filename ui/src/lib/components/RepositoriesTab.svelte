@@ -1,7 +1,7 @@
 <script lang="ts">
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
-  import { auth } from '$lib/auth.svelte';
+  import { viewLeases } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { fmtBytesPerSec, fmtRatio, insecureEndpoint, repoLocation } from '$lib/backups-format';
   import { fmtBytes, fmtInt, fmtRelative, fmtTime } from '$lib/format';
@@ -30,6 +30,7 @@
     onchanged: () => void;
   } = $props();
 
+  const lease = viewLeases();
   let dialogOpen = $state(false);
   let editing = $state<b.Repository | null>(null);
   let testing = $state<string | null>(null);
@@ -60,15 +61,15 @@
   }
 
   async function runTest(r: b.Repository) {
-    const lease = auth.lease(null, 'admin');
-    if (!lease) return;
+    const access = lease(null, 'admin');
+    if (!access || testing !== null) return;
     testing = r.name;
     try {
-      const report = await b.testRepository(r.name, lease.beforeSend);
-      if (lease.stands()) test = { repo: r.name, report };
+      const report = await b.testRepository(r.name, access.beforeSend);
+      if (access.stands()) test = { repo: r.name, report };
       onchanged();
     } catch (e) {
-      if (lease.mine()) toasts.error(`Could not test ${r.name}`, e);
+      if (access.mine()) toasts.error(`Could not test ${r.name}`, e);
     } finally {
       testing = null;
     }
@@ -81,13 +82,13 @@
 
   async function remove() {
     const r = removing;
-    const lease = auth.lease(null, 'admin');
-    if (!r || !lease) return;
+    const access = lease(null, 'admin', () => removing === r);
+    if (!r || removeBusy || !access) return;
     removeBusy = true;
     removeError = null;
     try {
-      await b.removeRepository(r.name, lease.beforeSend);
-      if (lease.mine()) toasts.push('success', `Removed ${r.name}`);
+      await b.removeRepository(r.name, access.beforeSend);
+      if (access.mine()) toasts.push('success', `Removed ${r.name}`);
       if (removing === r) removing = null;
       onchanged();
     } catch (e) {

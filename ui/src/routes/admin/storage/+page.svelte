@@ -151,10 +151,20 @@
   let task = $state.raw<api.Task | null>(null);
   const canCompact = $derived(auth.serverAdmin && !readOnly);
 
+  /** Another dataset can take the name while the confirmation is open or on its way. */
+  const datasetId = () => app.datasets.find((d) => d.name === ds)?.id;
+  let askedId: string | undefined;
+  function ask() {
+    startError = null;
+    askedId = datasetId();
+    asking = true;
+  }
+
   // the confirmation and the task belong to the caller who asked for them
   endWithCaller({
     open: () => asking,
     access: () => ({ ds: null, need: 'admin' }),
+    may: () => datasetId() === askedId,
     end: () => (asking = false),
   });
 
@@ -163,8 +173,10 @@
     if (!name || starting || !canCompact) return;
     const shown = view.current;
     const current = () => view.isCurrent(shown) && name === ds;
-    const lease = auth.lease(null, 'admin', () => current() && asking && !readOnly);
-    if (!lease) return;
+    const lease = auth.lease(null, 'admin', () => {
+      return current() && asking && !readOnly && datasetId() === askedId;
+    });
+    if (!lease?.stands()) return;
     starting = true;
     startError = null;
     try {
@@ -222,13 +234,8 @@
     </div>
     <PageActions>
       {#if canCompact}
-        <button
-          class="btn"
-          disabled={!ds || c?.state === 'running'}
-          onclick={() => {
-            startError = null;
-            asking = true;
-          }}><Icon name="layers" size={14} /> Compact…</button
+        <button class="btn" disabled={!ds || c?.state === 'running'} onclick={ask}
+          ><Icon name="layers" size={14} /> Compact…</button
         >
       {/if}
       <button class="btn" data-primary onclick={refresh} disabled={!ds}>
