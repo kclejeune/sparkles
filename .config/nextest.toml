@@ -87,6 +87,15 @@ test-group = "storage-intensive"
 filter = "binary(integration) & test(cli_memory::memory_import_sync_and_brief)"
 threads-required = "num-test-threads"
 
+# These Windows storage tests ran past the two-minute slow threshold.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = """\
+test(=store::index_format_tests::a_partial_compaction_too_large_for_its_limit_falls_back_to_a_full_build) | \
+test(=store::branch_tests::a21_random_histories_follow_the_three_way_rule)\
+"""
+priority = 100
+
 # The slowest tests start first in two priority tiers so a shard does not end with a
 # multi-minute test running alone after the shorter tests have finished. Tier 1 (priority 75)
 # covers tests >= 110 s in CI (and heavy sparkles-reasoner tests that already compile at

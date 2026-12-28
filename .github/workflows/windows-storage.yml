@@ -37,7 +37,7 @@ env:
 
 jobs:
   windows-storage:
-    name: Windows storage
+    name: Build Windows storage tests
     runs-on: windows-2025
     timeout-minutes: 90
     defaults:
@@ -45,7 +45,8 @@ jobs:
         shell: bash
     steps:
       # Avoid real-time scanning overhead during checkout, cache restore, compile and tests.
-      - name: Exclude workspace and temp directory from Windows Defender
+      - &defender
+        name: Exclude workspace and temp directory from Windows Defender
         shell: pwsh
         run: |
           try {
@@ -53,8 +54,10 @@ jobs:
           } catch {
             Write-Host "Skipping Defender exclusions: $_"
           }
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
+      - &line-endings
+        run: git config --global core.autocrlf false
+      - &checkout
+        uses: actions/checkout@v5
         with: { persist-credentials: false }
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with: { cache: false, rustflags: "" }
@@ -73,17 +76,51 @@ jobs:
           version: 2.5.1
           cache-links: false
           empty-volume-fallback: false
-      - uses: taiki-e/install-action@v2
+      - &nextest
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       # Build the three libraries together so they share one sparkles-core feature set.
-      - name: Storage, catalog and backup tests
+      - name: Archive storage, catalog and backup libraries
         run: |
-          mbx nextest run --locked \
+          mbx nextest archive --locked \
             --config 'profile.dev.package.sparkles-core.opt-level=0' \
             --config 'profile.test.package.sparkles-core.opt-level=0' \
             --config 'profile.test.debug=0' \
             -p sparkles-core -p sparkles -p sparkles-backup --lib \
+            --archive-file "$RUNNER_TEMP/storage.tar.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-storage-tests
+          path: ${{ runner.temp }}/storage.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  test-storage:
+    needs: windows-storage
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    steps:
+      - *defender
+      - *line-endings
+      - *checkout
+      - *nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-storage-tests
+          path: ${{ runner.temp }}
+      - name: Storage, catalog and backup tests
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          cargo-nextest nextest run --archive-file "$RUNNER_TEMP/storage.tar.zst" \
+            --workspace-remap . --extract-to . --partition "count:$SHARD" \
             -E 'package(sparkles-backup) | (package(sparkles-core) & (test(~store::) | test(~disk::))) | (package(sparkles) & test(~catalog::))'
 
   prune-caches:

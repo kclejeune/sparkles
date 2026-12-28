@@ -1625,7 +1625,9 @@ versions. Substitution tests remain separate because their semantics differ.
 `windows-2025` daily at 04:43 UTC and on manual `workflow_dispatch`. It excludes the
 workspace and temp directories from Windows Defender when available, disables dev LTO,
 and overrides `sparkles-core` to `opt-level = 0` without test debug info to shorten
-Windows build times. It caches only dependencies through `Swatinem/rust-cache` and
+Windows build times. Two runners split the tests in one nextest archive by count.
+Windows-specific priorities start the long compaction and branch history tests early.
+The build caches only dependencies through `Swatinem/rust-cache` and
 prunes superseded `v0-rust-windows-storage-` entries on `main`.
 
 `advisories.yml` scans the dependencies that a release ships for known advisories. It runs
