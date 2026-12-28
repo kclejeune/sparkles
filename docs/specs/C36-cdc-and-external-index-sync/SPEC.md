@@ -80,16 +80,19 @@ deliveries.
 Each connector entry records:
 
 - `connectorId`: stable configured connector name.
-- `configRevision`: monotonically increasing revision (or canonical config digest) of the
-  connector's graph/predicate filters, visibility mode, projection selector and sink
-  mapping, incremented whenever any of those settings change.
+- `configRevision`: strictly monotonically increasing 64-bit integer revision of the
+  connector's effective configuration (covering graph/predicate filters, visibility mode,
+  projection selector, sink mapping, `maxQuadsPerBatch` and `maxBytesPerBatch`),
+  incremented whenever any of those settings change. Using a strictly monotonic integer
+  (never an unordered digest) guarantees total ordering for external versioned sinks.
 - `datasetId`, `branch` and `branchLineage`: pinned dataset UUID, branch name and branch
   lineage digest/origin identity so branch resets, clones and restores are distinguished
   even when commit sequence numbers overlap.
 - `ackedCommit`: last fully acknowledged commit sequence.
-- `inFlightCommit` and `ackedBatchSeq`: optional partial-batch progress when a large
-  commit spans multiple bounded sub-batches (`null` once `batch.final` is acknowledged
-  and `ackedCommit` advances).
+- `inFlightCommit`, `ackedBatchSeq`, `inFlightMaxQuadsPerBatch`,
+  `inFlightMaxBytesPerBatch` and `inFlightGrantEpoch`: optional partial-batch progress
+  and pinned chunking/authorization parameters when a large commit spans multiple bounded
+  sub-batches (`null` once `batch.final` is acknowledged and `ackedCommit` advances).
 - `ackedPayloadDigest`: visibility-safe SHA-256 digest of the last acknowledged
   authorized event payload (computed strictly over the connector's post-filter canonical
   payload, or `null` when empty), rather than relying on `annotations.bin` store-wide
@@ -113,15 +116,23 @@ and branch lineage metadata:
   `ackedCommit` without retained history, the connector enters `resync-required`, emits
   an operator alert through C21 notifications and refuses to skip commits silently until
   an operator triggers a full snapshot resync or explicit cursor reset.
-- If `inFlightCommit` is set (`ackedCommit + 1`) and `configRevision` is unchanged,
-  replay reconstructs the exact deterministic chunk boundaries for `inFlightCommit` and
-  resumes from `ackedBatchSeq + 1` (or batch `0` if no sub-batch checkpoint survived),
-  re-emitting identical delivery keys and `payloadDigest` values for any uncheckpointed
-  batch so downstream deduplication absorbs retries without gaps or duplicates.
-- If `configRevision` changed while `inFlightCommit` was partially checkpointed, the
-  worker refuses mid-commit continuation and either replays `inFlightCommit` cleanly from
-  batch `0` under the new `configRevision` (for sink-formatting changes) or transitions to
-  `resync-required` (when filter or projection scope changed).
+- If `inFlightCommit` is set (`ackedCommit + 1`), mid-commit continuation from
+  `ackedBatchSeq + 1` is permitted **only** when `configRevision`,
+  `inFlightMaxQuadsPerBatch`, `inFlightMaxBytesPerBatch` and `inFlightGrantEpoch` all
+  match the active configuration and effective authorization view verbatim. Under that
+  exact match, replay reconstructs the identical deterministic chunk boundaries for
+  `inFlightCommit` and resumes from `ackedBatchSeq + 1` (or batch `0` if no sub-batch
+  checkpoint survived), re-emitting identical delivery keys and `payloadDigest` values
+  for any uncheckpointed batch so downstream deduplication absorbs retries without gaps
+  or duplicates.
+- If `configRevision`, either batch-size limit (`maxQuadsPerBatch` or `maxBytesPerBatch`)
+  or the effective authorization view (`grantEpoch`) changed while `inFlightCommit` was
+  partially checkpointed, the worker **refuses** continuation at `ackedBatchSeq + 1` so
+  shifted chunk boundaries can never skip quads. For batch-limit or sink-formatting
+  changes with an unchanged authorization and filter scope, the worker replays
+  `inFlightCommit` cleanly from batch `0` under the incremented `configRevision`; when
+  filter, projection or authorization scope changed, the worker pauses or transitions to
+  `resync-required`.
 
 ### 2.2 Event envelope and idempotency
 
@@ -339,6 +350,14 @@ projection:
   `branchLineage`) without colliding, and a bulk-load commit (which has no
   `annotations.bin` commit digest under CI) checkpoints and replays cleanly via
   `(datasetId, branch, branchLineage, commit)` and visibility-safe `payloadDigest`.
+- **A11 (Mid-commit restart with changed batch limits or authorization view):** After
+  acknowledging batch `0` (1,000 quads) of a 3,000-quad commit under
+  `maxQuadsPerBatch=1000`, restarting the connector with `maxQuadsPerBatch=2000`
+  increments `configRevision`, refuses continuation at `ackedBatchSeq + 1`, and replays
+  the entire commit from batch `0` under the new monotonic `configRevision` with zero
+  skipped quads and strictly advancing external versions. Restarting mid-commit after a
+  `grantEpoch` change similarly refuses continuation and pauses or enters
+  `resync-required`.
 
 ## Provenance
 
