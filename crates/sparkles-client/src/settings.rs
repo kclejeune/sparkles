@@ -5,11 +5,27 @@ use crate::admin_types::{
     TieringStatus,
 };
 use crate::client::{CallOptions, Req, call_options};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::operations::json_body;
 use crate::routes::Op;
 use crate::{AdminOptions, Dataset, routes};
 use serde_json::Value;
+
+// Only these variants return SettingsKind and support resetting a single field.
+pub(crate) const LAYERED_KINDS: &[&str] = &[
+    "assistant",
+    "backup",
+    "evidence",
+    "forms",
+    "gate",
+    "graphrag",
+    "index",
+    "ingest",
+    "memory",
+    "paths",
+    "prefixes",
+    "temporal",
+];
 
 /// Selectors and controls of the operations on one kind of settings.
 #[derive(Clone, Debug, Default)]
@@ -50,6 +66,11 @@ impl Dataset {
         kind: &str,
         options: &SettingsOptions,
     ) -> Result<Req> {
+        if !LAYERED_KINDS.contains(&kind) {
+            return Err(Error::config(format!(
+                "{kind:?} is not a layered settings kind"
+            )));
+        }
         let mut request = self.admin(op, &[("kind", kind)], &options.call)?;
         if let Some(branch) = &options.branch {
             request.param("branch", branch.clone());
@@ -60,8 +81,9 @@ impl Dataset {
         Ok(request)
     }
 
-    /// One kind of settings, such as `prefixes` or `index`, with its effective values and
-    /// where each comes from.
+    /// One layered kind, such as `prefixes` or `index`, with its effective values and
+    /// where each comes from. The generic settings methods refuse other kinds
+    /// before dispatch. Use the dedicated methods for quotas and validation.
     pub async fn settings_kind(
         &self,
         kind: &str,

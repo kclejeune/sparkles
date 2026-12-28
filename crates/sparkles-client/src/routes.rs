@@ -1360,6 +1360,30 @@ mod tests {
     }
 
     #[test]
+    fn layered_kinds_match_every_settings_method() {
+        let doc = openapi();
+        let allowed: BTreeSet<_> = crate::settings::LAYERED_KINDS.iter().copied().collect();
+        for op in [
+            &GET_SETTINGS,
+            &PUT_SETTINGS,
+            &PATCH_SETTINGS,
+            &RESET_SETTINGS,
+        ] {
+            let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
+            let schemas = response_schemas(&doc, op);
+            let kinds = operation["x-sparkles-kinds"].as_object().unwrap();
+            let layered: BTreeSet<_> = kinds
+                .iter()
+                .filter_map(|(name, variant)| {
+                    let index = variant["responseVariant"].as_u64()? as usize;
+                    (schemas[index] == "SettingsKind").then_some(name.as_str())
+                })
+                .collect();
+            assert_eq!(allowed, layered, "{}", op.id);
+        }
+    }
+
+    #[test]
     fn settings_variants_match_their_kinds() {
         let doc = openapi();
         for (kind, request, response) in [

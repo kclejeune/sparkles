@@ -796,3 +796,109 @@ async fn the_blocking_methods_mirror_the_async_ones() {
         ]
     );
 }
+
+#[tokio::test]
+async fn layered_settings_reject_other_kinds_before_dispatch() {
+    let (client, mock) = start().await;
+    let ds = client.dataset("ds");
+    let options = SettingsOptions::new();
+    for kind in ["quota", "validation", "compaction", "unknown"] {
+        mock.reply(200, SETTINGS);
+        assert!(matches!(
+            ds.put_settings(kind, &json!({}), &options).await,
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            ds.patch_settings(kind, &json!({}), &options).await,
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            ds.settings_kind(kind, &options).await,
+            Err(Error::Config(_))
+        ));
+        for field in [None, Some("maxBytes")] {
+            assert!(matches!(
+                ds.reset_settings(kind, field, &options).await,
+                Err(Error::Config(_))
+            ));
+        }
+    }
+    assert!(mock.lines().is_empty());
+}
+
+#[tokio::test]
+async fn merge_previews_keep_the_candidate_report_and_direct_results() {
+    let (client, mock) = start().await;
+    let ds = client.dataset("ds");
+    let options = MergePreviewOptions::new().entailments(true);
+    let mut merge: Value = serde_json::from_str(MERGED).unwrap();
+    merge["merged"] = json!(false);
+    let report = json!({
+        "merge": merge, "dryRun": true, "committed": false, "wouldCommit": true,
+        "outcome": "commit", "storage": {"allowed": true}, "head": 8,
+        "commit": {"seq": 9}, "changes": {"sample": []},
+        "entailments": {
+            "entailmentDiffFormat": 1, "added": 3, "removed": 0, "byClass": {}, "byPredicate": {},
+            "from": {"selector": "before", "commit": 8}, "to": {"selector": "after", "commit": 9},
+            "sample": {"added": [], "removed": []}, "sampleTruncated": true,
+            "findingsComplete": true, "newFindings": [], "warnings": []
+        }
+    });
+    mock.reply(200, report.to_string());
+    let result = ds.preview_merge("topic", &options).await.unwrap();
+    assert_eq!(result.preview_outcome.as_deref(), Some("commit"));
+    assert_eq!(result.entailments.as_ref().unwrap().added, 3);
+    assert_eq!(result.extra["storage"]["allowed"], true);
+    assert_eq!(result.extra["head"], 8);
+    assert_eq!(result.extra["previewCommit"]["seq"], 9);
+    assert_eq!(result.extra["previewChanges"]["sample"], json!([]));
+    assert_eq!(result.changes.inserted, Some(2));
+    assert!(result.commit.is_none());
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["changes"]["inserted"],
+        2
+    );
+    assert_eq!(mock.request().json()["entailments"], true);
+
+    mock.reply(
+        200,
+        json!({
+            "merge": merge, "outcome": "rejected", "wouldCommit": false,
+            "validation": {"conforms": false}, "storage": {"allowed": true},
+            "code": "validation-failed", "error": "validation failed"
+        })
+        .to_string(),
+    );
+    let result = ds
+        .preview_revert("7", None, &PickPreviewOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(result.preview_outcome.as_deref(), Some("rejected"));
+    assert_eq!(result.extra["validation"]["conforms"], false);
+    assert_eq!(result.extra["wouldCommit"], false);
+    assert_eq!(result.extra["code"], "validation-failed");
+
+    mock.reply(
+        200,
+        json!({
+            "merge": merge, "outcome": "storage-refused", "storage": {"allowed": false},
+            "entailments": null, "entailmentsUnavailable": "no candidate"
+        })
+        .to_string(),
+    );
+    let result = ds.preview_merge("topic", &options).await.unwrap();
+    assert_eq!(result.preview_outcome.as_deref(), Some("storage-refused"));
+    assert!(result.entailments.is_none());
+    assert_eq!(
+        result.entailments_unavailable.as_deref(),
+        Some("no candidate")
+    );
+    assert_eq!(result.extra["storage"]["allowed"], false);
+
+    merge["upToDate"] = json!(true);
+    merge["entailmentsUnavailable"] = json!("unchanged");
+    mock.reply(200, merge.to_string());
+    let result = ds.preview_merge("topic", &options).await.unwrap();
+    assert!(result.up_to_date);
+    assert_eq!(result.entailments_unavailable.as_deref(), Some("unchanged"));
+}

@@ -1,8 +1,8 @@
 //! Typed change feeds, dataset clones, branch settings, merges, cherry-picks and reverts.
 
 use crate::admin_types::{
-    Branch, BranchPatch, BranchSettings, ChangeFeed, CloneRequest, ConflictReport, MergeRequest,
-    MergeResult, PickRequest,
+    Branch, BranchPatch, BranchSettings, ChangeFeed, CloneRequest, ConflictReport, EntailmentDiff,
+    MergeRequest, MergeResult, PickRequest,
 };
 use crate::client::{CallOptions, Req, call_options};
 use crate::error::{Error, Result};
@@ -202,6 +202,10 @@ impl Dataset {
     }
 
     /// What merging the branch `source` would do (`POST /api/v1/datasets/{ds}/merge`), without writing.
+    /// A candidate report sets `preview_outcome` and includes the write assessment
+    /// in `extra`, including `storage` and any `validation`. Its candidate commit and
+    /// sampled changes are `previewCommit` and `previewChanges` to keep them separate
+    /// from the merge's own commit and counts.
     pub async fn preview_merge(
         &self,
         source: &str,
@@ -225,17 +229,47 @@ impl Dataset {
         mut request: Req,
         body: &impl serde::Serialize,
     ) -> Result<MergeResult> {
-        // A dry run wraps the merge fields. An up-to-date target returns them directly.
+        // Up-to-date targets and unresolved conflicts return the merge fields directly.
         #[derive(serde::Deserialize)]
         #[serde(untagged)]
         enum Preview {
-            Report { merge: MergeResult },
-            Unchanged(MergeResult),
+            Report {
+                merge: MergeResult,
+                outcome: Option<String>,
+                entailments: Option<Box<EntailmentDiff>>,
+                #[serde(rename = "entailmentsUnavailable")]
+                unavailable: Option<String>,
+                #[serde(flatten)]
+                fields: serde_json::Map<String, serde_json::Value>,
+            },
+            Direct(MergeResult),
         }
         request.body(json_body(body)?);
         request.safe = true;
         match self.admin_send(request).await? {
-            Preview::Report { merge } | Preview::Unchanged(merge) => Ok(merge),
+            Preview::Direct(merge) => Ok(merge),
+            Preview::Report {
+                mut merge,
+                outcome,
+                entailments,
+                unavailable,
+                mut fields,
+            } => {
+                if let Some(outcome) = outcome {
+                    merge.preview_outcome = Some(outcome);
+                }
+                if entailments.is_some() || unavailable.is_some() {
+                    merge.entailments = entailments.map(|diff| *diff);
+                    merge.entailments_unavailable = unavailable;
+                }
+                for (key, alias) in [("commit", "previewCommit"), ("changes", "previewChanges")] {
+                    if let Some(value) = fields.remove(key) {
+                        merge.extra.insert(alias.into(), value);
+                    }
+                }
+                merge.extra.extend(fields);
+                Ok(merge)
+            }
         }
     }
 
