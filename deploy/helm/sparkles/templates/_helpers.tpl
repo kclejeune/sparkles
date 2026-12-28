@@ -137,7 +137,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- fail "Bolt needs a separate port from HTTP" }}
 {{- end }}
 {{- range .Values.server.extraArgs }}
-{{- if regexMatch "^--(port|host|unix-socket|data|shutdown-grace|bolt-bind|secrets-key)(=|$)" . }}
+{{- if regexMatch "^--(port|host|unix-socket|data|data-dir|shutdown-grace|bolt-bind|secrets-key)(=|$)" . }}
 {{- fail "Configure the listener, storage and termination settings through chart values" }}
 {{- end }}
 {{- end }}

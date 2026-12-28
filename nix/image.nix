@@ -59,7 +59,7 @@ dockerTools.streamLayeredImage {
     Entrypoint = [ (lib.getExe sparkles) ];
     Cmd = [
       "serve"
-      "--data"
+      "--data-dir"
       "/data"
       "--host"
       "0.0.0.0"
@@ -74,15 +74,17 @@ dockerTools.streamLayeredImage {
       "PDFIUM_LIB_PATH=${pdfium}/lib/libpdfium.so"
       "ORT_DYLIB_PATH=${lib.getLib onnxruntime}/lib/libonnxruntime.so"
     ];
-    # `sparkles ping` asks for GET /$/ready, as the Dockerfile's sparkles-healthcheck does
+    # `sparkles server ready` asks for GET /api/v1/server/ready, as the Dockerfile's sparkles-healthcheck does
     Healthcheck = {
       Test = [
         "CMD"
         (lib.getExe sparkles)
-        "ping"
+        "server"
+        "ready"
         "--quiet"
         "--timeout"
         "4"
+        "--server"
         "127.0.0.1:3030"
       ];
       Interval = 30000000000;

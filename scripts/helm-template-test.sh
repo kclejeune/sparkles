@@ -47,11 +47,11 @@ sts=$(yq 'select(.kind == "StatefulSet")' <<< "$out")
 [[ $(yq '.spec.replicas' <<< "$sts") == 1 ]] || fail "open: replicas"
 [[ $(yq '.spec.volumeClaimTemplates[0].spec.accessModes[0]' <<< "$sts") == ReadWriteOnce ]] || fail "open: access mode"
 [[ $(yq '.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem' <<< "$sts") == true ]] || fail "open: read-only root"
-[[ $(yq '.spec.template.spec.containers[0].readinessProbe.httpGet.path' <<< "$sts") == '/$/ready' ]] || fail "open: readiness"
+[[ $(yq '.spec.template.spec.containers[0].readinessProbe.httpGet.path' <<< "$sts") == '/api/v1/server/ready' ]] || fail "open: readiness"
 [[ $(yq '.spec.template.spec.containers[0].startupProbe.failureThreshold' <<< "$sts") == 360 ]] || fail "open: startup budget"
 # a slow or degraded start is live: only readiness waits for the datasets
-[[ $(yq '.spec.template.spec.containers[0].startupProbe.httpGet.path' <<< "$sts") == '/$/ping' ]] || fail "open: startup probe"
-[[ $(yq '.spec.template.spec.containers[0].livenessProbe.httpGet.path' <<< "$sts") == '/$/ping' ]] || fail "open: liveness probe"
+[[ $(yq '.spec.template.spec.containers[0].startupProbe.httpGet.path' <<< "$sts") == '/api/v1/server/live' ]] || fail "open: startup probe"
+[[ $(yq '.spec.template.spec.containers[0].livenessProbe.httpGet.path' <<< "$sts") == '/api/v1/server/live' ]] || fail "open: liveness probe"
 [[ $(yq '.spec.template.spec.volumes[] | select(.name == "tmp") | has("emptyDir")' <<< "$sts") == true ]] || fail "open: /tmp volume"
 [[ $(yq '.spec.template.spec.volumes[] | select(.name == "config") | .configMap.name' <<< "$sts") == t-sparkles ]] || fail "open: config volume"
 if yq '.spec.template.spec.containers[0].volumeMounts[] | select(.name == "config") | has("subPath")' <<< "$sts" | grep -q true; then
@@ -92,7 +92,7 @@ after=$(render -f "$chart/ci/full-values.yaml" --set-json 'settings={"defaults":
 # pull: init container with the manifest, server downloads off, store read-only
 out=$(render -f "$chart/ci/models-pull-values.yaml")
 init=$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.initContainers[] | select(.name == "models-pull") | .args | join(" ")' <<< "$out")
-[[ $init == "models pull --manifest /etc/sparkles/config/models-manifest.json --dir /models" ]] || fail "pull: init args: $init"
+[[ $init == "ai models pull --manifest /etc/sparkles/config/models-manifest.json --dir /models" ]] || fail "pull: init args: $init"
 args=$(server_args <<< "$out")
 has_arg "$args" --models-dir pull
 has_arg "$args" off pull
@@ -151,6 +151,8 @@ refuse() {
 }
 refuse --set server.allowOpenNetwork=true --set terminationGracePeriodSeconds=20
 refuse --set auth.enabled=true
+refuse --set server.allowOpenNetwork=true --set 'server.extraArgs={--data-dir,/tmp/other}'
+refuse --set server.allowOpenNetwork=true --set 'server.extraArgs={--data-dir=/tmp/other}'
 refuse --set server.allowOpenNetwork=true --set models.delivery=image
 refuse --set server.allowOpenNetwork=true --set models.delivery=pull
 refuse --set server.allowOpenNetwork=true --set ocr.enabled=true

@@ -83,7 +83,7 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - serve
-            - --data
+            - --data-dir
             - /var/lib/sparkles/catalog
             - --host
             - 0.0.0.0
@@ -111,15 +111,15 @@ spec:
             - name: http
               containerPort: 3030
               protocol: TCP
-          # The server listens before its datasets open. /$/ping shows that the process
+          # The server listens before its datasets open. /api/v1/server/live shows that the process
           # answers, so the startup and liveness probes never restart a server that is
-          # still opening datasets or degraded by one that failed to open. /$/ready
+          # still opening datasets or degraded by one that failed to open. /api/v1/server/ready
           # answers 503 while datasets open, while one is failed (unless
           # --ready-ignore-failed) and once the server drains, so only the readiness
           # probe gates traffic. Both need no credentials with auth.
           startupProbe:
             httpGet:
-              path: /$/ping
+              path: /api/v1/server/live
               port: http
               scheme: HTTP
             periodSeconds: 5
@@ -127,7 +127,7 @@ spec:
             timeoutSeconds: 4
           readinessProbe:
             httpGet:
-              path: /$/ready
+              path: /api/v1/server/ready
               port: http
               scheme: HTTP
             periodSeconds: 10
@@ -135,7 +135,7 @@ spec:
             timeoutSeconds: 4
           livenessProbe:
             httpGet:
-              path: /$/ping
+              path: /api/v1/server/live
               port: http
               scheme: HTTP
             periodSeconds: 30

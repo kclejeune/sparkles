@@ -33,7 +33,7 @@ def verify(spec):
     assert spec["enableServiceLinks"] is False
     container = spec["containers"][0]
     args = container["args"]
-    assert args[args.index("--data") + 1] == CATALOG
+    assert args[args.index("--data-dir") + 1] == CATALOG
     mounts = {m["name"]: m for m in container["volumeMounts"]}
     assert mounts["data"]["mountPath"] == VOLUME
     assert all(
@@ -115,7 +115,7 @@ def compose(locked):
         service = services[name]
         assert service["read_only"] and service["stop_grace_period"] == "47s"
         args = service["command"]
-        assert args[args.index("--data") + 1] == CATALOG
+        assert args[args.index("--data-dir") + 1] == CATALOG
         assert args[args.index("--config") + 1] == "/etc/sparkles/config/custom.yaml"
         assert not any(arg.startswith("--watch-config") for arg in args)
         assert ("--pdf-ocr-models" in args) == (name == "sparkles-ocr")
@@ -227,7 +227,7 @@ def main():
     assert server["ports"][0]["containerPort"] == 3131
     assert "port: 3131" in manifest
     for flag in (
-        "--data",
+        "--data-dir",
         "--host",
         "--port",
         "--timeout",

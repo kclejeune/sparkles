@@ -1,11 +1,9 @@
-#!/usr/bin/env python3
 """Test an extracted candidate on a native runner or in a clean container; never build."""
 import argparse
 import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tempfile
@@ -14,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location("server_artifact", Path(__file__).with_name("server-artifact.py"))
 artifact = importlib.util.module_from_spec(SPEC)
@@ -103,7 +102,7 @@ class Runtime(Queries):
                     "--env", "LD_LIBRARY_PATH=", "--publish", "127.0.0.1::3030",
                     *trust,
                     "--entrypoint", "/opt/sparkles/bin/sparkles", self.image,
-                    "--memory-profile", "small", "serve", "--data", "/data",
+                    "--memory-profile", "small", "serve", "--data-dir", "/data",
                     "--host", "0.0.0.0", "--port", "3030", "--allow-open-network",
                     *(["--otel", "--otel-logs"] if minimal else []))
         self.docker("start", self.name)
@@ -114,8 +113,8 @@ class Runtime(Queries):
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             try:
-                self.request("/$/ready")
-                self.binary("ping", "--quiet", "--timeout", "4", "127.0.0.1:3030")
+                self.request("/api/v1/server/ready")
+                self.binary("server", "ready", "--quiet", "--timeout", "4", "--server", "127.0.0.1:3030")
                 return
             except (urllib.error.URLError, TimeoutError, ConnectionError):
                 state = self.docker("inspect", "--format={{.State.Running}}", self.name).stdout.strip()
@@ -145,7 +144,7 @@ def exercise(process, generation):
         triples = "".join(f'<urn:sparkles:smoke:{i:02}> <{PREDICATE}> "{i}"^^<{XSD}> .\n'
                           for i in range(10)).encode()
         for dataset, kind in (("ephemeral", "mem"), ("durable", "persistent")):
-            process.request("/$/datasets", json.dumps({"dbName": dataset, "dbType": kind}).encode(),
+            process.request("/api/v1/datasets", json.dumps({"dbName": dataset, "dbType": kind}).encode(),
                             "application/json")
             process.request(f"/{dataset}/data", triples, "application/n-triples")
             process.answers(dataset)
@@ -176,7 +175,7 @@ class Native(Queries):
 
     def start(self):
         with self.logs.open("wb") as log:
-            self.child = subprocess.Popen([self.exe, "--memory-profile", "small", "serve", "--data",
+            self.child = subprocess.Popen([self.exe, "--memory-profile", "small", "serve", "--data-dir",
                                            self.data, "--host", "127.0.0.1", "--port", "0"],
                                           cwd=self.data, env=self.env, stdout=log, stderr=log)
         deadline = time.monotonic() + 120
@@ -185,8 +184,8 @@ class Native(Queries):
             if match:
                 self.base = f"http://127.0.0.1:{int(match[1])}"
                 try:
-                    self.request("/$/ready")
-                    self.binary("ping", self.base)
+                    self.request("/api/v1/server/ready")
+                    self.binary("server", "ready", "--server", self.base)
                     return
                 except (urllib.error.URLError, TimeoutError, ConnectionError):
                     pass
@@ -238,13 +237,13 @@ def smoke(archive, checksums, version, runtime, output, target=artifact.TARGET):
                     artifact.require(process.binary("--version").strip() == f"sparkles {version}",
                                      "installed version mismatch")
                     artifact.require(process.binary("--help").strip(), "missing installed help")
-                    artifact.require(".TH" in process.binary("man"), "missing installed man page")
+                    artifact.require(".TH" in process.binary("tools", "man"), "missing installed man page")
                     for shell in ("bash", "zsh", "fish"):
-                        artifact.require(process.binary("completions", shell).strip(), "missing completion")
-                    artifact.require(json.loads(process.binary("openapi")) ==
+                        artifact.require(process.binary("tools", "completions", shell).strip(), "missing completion")
+                    artifact.require(json.loads(process.binary("tools", "openapi")) ==
                                      json.loads((root / artifact.DOC / "openapi.json").read_text()),
                                      "installed OpenAPI differs from archive")
-                    info, _ = process.request("/$/server")
+                    info, _ = process.request("/api/v1/server")
                     info = json.loads(info)
                     artifact.require(info["version"] == version and info["formats"], "missing server identity")
                     receipt[f"server_{generation}"] = {"version": info["version"], "formats": info["formats"]}

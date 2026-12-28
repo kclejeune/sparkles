@@ -101,7 +101,7 @@ development overlay uses ephemeral storage and allows unauthenticated access.
 The NixOS module `services.sparkles` runs Sparkles under systemd with data in
 `/var/lib/sparkles`, hardened service isolation, systemd `LoadCredential` secret delivery,
 and optional nginx reverse-proxy wiring. At build time, Nix checks declared settings with
-`sparkles settings check` so invalid values fail before deployment.
+`sparkles config check` so invalid values fail before deployment.
 
 The Home Manager module `programs.sparkles` installs the CLI, shell completions, man
 pages, and workstation configuration without running a background server or storing login

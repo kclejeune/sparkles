@@ -100,7 +100,7 @@ COPY ui/package.json ui/pnpm-lock.yaml ./
 RUN --mount=type=cache,id=sparkles-pnpm-store,target=/pnpm/store \
     pnpm install --frozen-lockfile --store-dir /pnpm/store
 COPY ui ./
-# the formatter in the page; without it the UI would format through POST /$/format
+# the formatter in the page; without it the UI would format through POST /api/v1/tools/format
 COPY --from=fmt-wasm /out/wasm src/lib/wasm
 RUN pnpm build
 
@@ -211,7 +211,7 @@ ENTRYPOINT ["sparkles"]
 # --auth-config the server refuses to start on it unless SPARKLES_ALLOW_OPEN_NETWORK=1 says
 # that the operator keeps the port private, as compose.yaml does by publishing it on the
 # host's loopback address only (docs/USAGE.md#docker).
-CMD ["serve", "--data", "/data", "--host", "0.0.0.0", "--port", "3030"]
+CMD ["serve", "--data-dir", "/data", "--host", "0.0.0.0", "--port", "3030"]
 
 # The OCR variant. The libraries' license notices are in /usr/share/doc/pdfium and
 # /usr/share/doc/onnxruntime.

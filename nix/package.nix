@@ -150,7 +150,7 @@ let
       # the unit tests are their own derivation (`tests`)
       doCheck = false;
 
-      # shell completions and man pages (`sparkles completions`, `sparkles man`)
+      # shell completions and man pages (`sparkles tools completions`, `sparkles tools man`)
       nativeBuildInputs = [ installShellFiles ];
 
       # the licenses and notices of the linked crates (Apache-2.0 asks for NOTICE files to
@@ -162,12 +162,12 @@ let
       # only a build that can run it installs them
       + lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
         installShellCompletion --cmd sparkles \
-          --bash <($out/bin/sparkles completions bash) \
-          --zsh <($out/bin/sparkles completions zsh) \
-          --fish <($out/bin/sparkles completions fish)
-        $out/bin/sparkles man --dir man
+          --bash <($out/bin/sparkles tools completions bash) \
+          --zsh <($out/bin/sparkles tools completions zsh) \
+          --fish <($out/bin/sparkles tools completions fish)
+        $out/bin/sparkles tools man --dir man
         installManPage man/*.1
-        $out/bin/sparkles openapi > $out/share/doc/sparkles/openapi.json
+        $out/bin/sparkles tools openapi > $out/share/doc/sparkles/openapi.json
       '';
 
       passthru = {

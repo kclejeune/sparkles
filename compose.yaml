@@ -8,7 +8,7 @@
 #                `sparkles` first and start it alone:
 #                  docker compose stop sparkles
 #                  docker compose --profile ocr up --build -d sparkles-ocr
-#   models-pull  `models-pull`, a one-shot run of `sparkles models pull` that fetches the
+#   models-pull  `models-pull`, a one-shot run of `sparkles ai models pull` that fetches the
 #                pinned snapshots of ./models-manifest.json into the volume
 #                `sparkles-models`, which the servers mount read-only at /models:
 #                  docker compose --profile models-pull run --rm models-pull
@@ -51,7 +51,7 @@ x-server: &server
   restart: unless-stopped
   # more than the server's --shutdown-grace (20 s), so requests in flight can finish
   stop_grace_period: ${SPARKLES_STOP_GRACE_PERIOD:-30s}
-  # the image's health check, spelled out: GET /$/ready inside the container
+  # the image's health check, spelled out: GET /api/v1/server/ready inside the container
   healthcheck:
     test: ["CMD", "sparkles-healthcheck"]
     interval: 30s
@@ -97,7 +97,7 @@ services:
       args: *build-args
     command:
       - serve
-      - --data
+      - --data-dir
       - /var/lib/sparkles/catalog
       - --config
       - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
@@ -138,7 +138,7 @@ services:
       args: *build-args
     command:
       - serve
-      - --data
+      - --data-dir
       - /var/lib/sparkles/catalog
       - --config
       - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
@@ -164,6 +164,7 @@ services:
       context: .
       args: *build-args
     command:
+      - ai
       - models
       - pull
       - --manifest

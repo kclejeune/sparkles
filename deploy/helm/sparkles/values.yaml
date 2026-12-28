@@ -131,7 +131,7 @@ models:
   secrets: {}
   # -- How local models reach the server's model store (`--models-dir`). `none` passes
   # no store flags. `download` lets the server fetch pinned snapshots itself
-  # (`--models-download on`). `pull` runs `sparkles models pull --manifest` in an init
+  # (`--models-download on`). `pull` runs `sparkles ai models pull --manifest` in an init
   # container, with the server's downloads off. `image` mounts an OCI image of models
   # read-only as an image volume, and `imageCopy` copies one in an init container where
   # image volumes are not available. All but `none` need a build with the `models`
@@ -277,9 +277,9 @@ resources:
 probes:
   # -- HTTPS when `server.extraArgs` turns on `--tls-cert`.
   scheme: HTTP
-  # -- `GET /$/ping` until the process listens, within `failureThreshold ×
+  # -- `GET /api/v1/server/live` until the process listens, within `failureThreshold ×
   # periodSeconds`. The server listens before its datasets open, so the readiness probe
-  # (`GET /$/ready`) is what waits for them, and a slow or degraded start is never
+  # (`GET /api/v1/server/ready`) is what waits for them, and a slow or degraded start is never
   # restarted. Add `--ready-ignore-failed` to `server.extraArgs` to keep a server with
   # a failed dataset in the Service.
   startup:

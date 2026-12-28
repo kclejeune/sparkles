@@ -1,5 +1,5 @@
 # Static SvelteKit build of the web UI (served by the server under /ui/). With `fmtWasm`
-# (nix/fmt-wasm.nix) it formats in the browser; without, through POST /$/format.
+# (nix/fmt-wasm.nix) it formats in the browser; without, through POST /api/v1/tools/format.
 {
   lib,
   stdenvNoCC,

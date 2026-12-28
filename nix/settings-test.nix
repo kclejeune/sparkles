@@ -406,7 +406,7 @@ assert builtins.elem 3131 packaged.networking.firewall.allowedTCPPorts;
 assert builtins.all (flag: !pkgs.lib.hasInfix flag unit.ExecStart) [
   "--port "
   "--host "
-  "--data "
+  "--data-dir "
   "--timeout "
   "--shutdown-grace "
   "--watch-config"

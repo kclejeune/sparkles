@@ -10316,7 +10316,7 @@ The Nix OCR image takes PDFium and ONNX Runtime from nixpkgs (`pdfium` and
 `onnxruntime`). It is about 700 MB, against about 390 MB for the Nix default image, because
 nixpkgs builds ONNX Runtime with OpenVINO and its other dependencies. The Nix images hold no
 Debian packages and no shell, so they have no `sparkles-healthcheck` script. Their health
-check runs `sparkles ping` on port 3030 directly, and `SPARKLES_HEALTHCHECK_PORT` and
+check runs `sparkles server ready` on port 3030 directly, and `SPARKLES_HEALTHCHECK_PORT` and
 `SPARKLES_HEALTHCHECK_URL` have no effect on it.
 
 ### Compose profiles
@@ -10384,7 +10384,7 @@ configuration as described in [API.md](API.md#configuration). The image hashes p
 for it:
 
 ```sh
-docker compose run --rm -T sparkles auth hash < password.txt
+docker compose run --rm -T sparkles auth config hash < password.txt
 ```
 
 Then mount the file, pass `--auth-config` and remove `SPARKLES_ALLOW_OPEN_NETWORK`.
@@ -10392,7 +10392,7 @@ Then mount the file, pass `--auth-config` and remove `SPARKLES_ALLOW_OPEN_NETWOR
 reads:
 
 ```yaml
-    command: [serve, --data, /var/lib/sparkles/catalog, --host, 0.0.0.0, --port, "3030",
+    command: [serve, --data-dir, /var/lib/sparkles/catalog, --host, 0.0.0.0, --port, "3030",
               --log-format, "${SPARKLES_LOG_FORMAT:-text}",
               --config, /etc/sparkles/config/sparkles.json, --auth-config, /etc/sparkles/auth.toml]
     volumes:
@@ -10407,7 +10407,7 @@ The file must be readable by uid 10001 and should not be readable by others, so 
 HTTPS, because plain HTTP sends passwords and tokens in the clear. Use a reverse proxy in
 front of the container, or `--tls-cert` and `--tls-key` on mounted files ([TLS](#tls)).
 
-The image's health check runs `sparkles ping`, which asks for `/$/ready` over plain HTTP
+The image's health check runs `sparkles server ready`, which asks for `/api/v1/server/ready` over plain HTTP
 and then over HTTPS. On the loopback address it accepts the server's certificate without
 checking the name, since the certificate names the public host. A server with
 `--tls-client-auth required` also needs `SPARKLES_TLS_IDENTITY` in the container's
@@ -10430,7 +10430,7 @@ variables from the environment or from an `.env` file next to it:
 | `SPARKLES_BUILD_JOBS` | all cores | Parallel compile jobs of the image build. |
 
 The server logs to stderr, which `docker compose logs` shows. The container's health
-check asks for `GET /$/ready` every 30 seconds, and every 2 seconds during the first five
+check asks for `GET /api/v1/server/ready` every 30 seconds, and every 2 seconds during the first five
 minutes until the first success, so that a large database can open first. The container
 is therefore unhealthy, but keeps running, while a dataset is failed, unless the server
 has `--ready-ignore-failed`. On
@@ -10479,7 +10479,7 @@ such as 6 for graphs managed through `managed.json`, 7 for durable source holds 
 To move a refused database to this build, or to return to an older build, dump it with
 `sparkles dump` from a build that reads it and load the dump with the target build.
 [Upgrading databases](#upgrading-databases) describes the supported versions and
-`sparkles migrate`.
+`sparkles dataset migrate`.
 
 ### Backing up the container's data
 
@@ -10585,9 +10585,9 @@ emptyDir where large request bodies are spooled. `tmp.sizeLimit` bounds it.
 The probes need no credentials and follow the model of
 [endpoints and operations](#endpoints-and-operations):
 
-- The startup and liveness probes use `GET /$/ping`, so Kubernetes never restarts a server
+- The startup and liveness probes use `GET /api/v1/server/live`, so Kubernetes never restarts a server
   that is still opening datasets or is degraded. The startup probe runs every 5 seconds.
-- The readiness probe uses `/$/ready`, so the Service sends requests only once the
+- The readiness probe uses `/api/v1/server/ready`, so the Service sends requests only once the
   datasets are open. A dataset that failed to open keeps the server unready. Add
   `--ready-ignore-failed` to `server.extraArgs` to keep routing requests to the others.
 
@@ -10660,7 +10660,7 @@ changed value restarts the pod. It does not cover existing Secrets and ConfigMap
 Local embedding models are data. The image never contains them, and the server reads
 them from its model store (`--models-dir`, `<data>/models` by default) as snapshots
 pinned to a revision. `models.delivery` chooses how the snapshots reach the store, and
-each choice other than `none` needs a build that has the `sparkles models` command.
+each choice other than `none` needs a build that has the `sparkles ai models` command.
 
 `download` passes `--models-download on`, and the server fetches the pinned snapshots
 that the model configuration names when it first needs them. The store is
@@ -10668,7 +10668,7 @@ that the model configuration names when it first needs them. The store is
 `models.persistence.enabled`. The pod then needs outbound access to Hugging Face.
 
 `pull` keeps the server offline. An init container runs
-`sparkles models pull --manifest` with the manifest from `models.manifest`, and the
+`sparkles ai models pull --manifest` with the manifest from `models.manifest`, and the
 server mounts the store read-only with `--models-download off`. Snapshots that are
 already present and verified need no network, so with `models.persistence.enabled` only
 the first start downloads. Without it, the store is an emptyDir that each start fills
@@ -10692,10 +10692,10 @@ later. The chart mounts `models.image.path` of the image with `subPath`, which i
 volumes accept from Kubernetes 1.33. Where image volumes are not available, `imageCopy`
 copies the same image's store into an emptyDir, or into a PVC, in an init container
 before the server starts. The copy runs `sh` and `cp` from the model image. Build the
-image from a store that `sparkles models pull` filled:
+image from a store that `sparkles ai models pull` filled:
 
 ```sh
-sparkles models pull Qwen/Qwen3-Embedding-0.6B@<40-hex commit> --dir models
+sparkles ai models pull Qwen/Qwen3-Embedding-0.6B@<40-hex commit> --dir models
 cat > Containerfile <<'EOF'
 FROM busybox:1.37.0
 COPY models /models
@@ -10815,7 +10815,7 @@ is the client.
 directory only. The service gets the directory read-only. It must not contain `dataDir`
 or lie under `/tmp`.
 
-`mcp.enable = true` passes `--mcp` and serves the [MCP tools](#over-http) at `/$/mcp`.
+`mcp.enable = true` passes `--mcp` and serves the [MCP tools](#over-http) at `/mcp`.
 `mcp.allowUpdate` passes `--mcp-allow-update`, and `mcp.datasets` passes one
 `--mcp-dataset` per name or pattern. Other `--mcp-*` flags go in `extraArgs`.
 
@@ -10895,13 +10895,13 @@ keys = [
 ```
 
 The server seals the keys that administrators store at runtime through
-`sparkles secrets set` or the UI, as [Model secrets](API.md#model-secrets) describes.
+`sparkles server secrets set` or the UI, as [Model secrets](API.md#model-secrets) describes.
 Without `secretsKeyFile` it seals them with a key that it generates in the data
 directory, `/var/lib/sparkles/secrets.key`. `secretsKeyFile` keeps the key outside the
 data directory instead. The module passes the file with `LoadCredential` and the server
 reads it with `--secrets-key credential:secrets-key`. Values stored before are sealed at
 the next start, and values sealed with a generated key need
-`sparkles secrets rekey --data /var/lib/sparkles --new-key file:PATH` with the service
+`sparkles server secrets rekey --data-dir /var/lib/sparkles --new-key file:PATH` with the service
 stopped before the server starts with the new key:
 
 ```nix
@@ -10912,7 +10912,7 @@ services.sparkles.secretsKeyFile = config.sops.secrets."sparkles-secrets-key".pa
 `compaction.auto` control server-wide [automatic compaction](#automatic-compaction):
 `compaction.auto.enable = false` passes `--no-auto-compact`, and
 `compaction.auto.maxRunning` passes `--auto-compact-max-running`. Per-dataset
-thresholds are configured through `PUT /$/compaction/{ds}`:
+thresholds are configured through `PUT /api/v1/datasets/{ds}/settings/compaction`:
 
 ```nix
 services.sparkles = {
@@ -11000,7 +11000,7 @@ change providers and store keys at runtime, as
 [Changing models and keys at runtime](#changing-models-and-keys-at-runtime) describes,
 unless `services.sparkles.settings.server.locked` locks them. A common split declares
 the providers in Nix, locks the parts that the deployment owns, and lets administrators
-tune the rest with `sparkles settings --global`, `sparkles secrets` or the **Models**
+tune the rest with `sparkles config set --scope server`, `sparkles server secrets` or the **Models**
 section of the UI:
 
 ```nix
@@ -11028,10 +11028,10 @@ services.sparkles = {
 ```
 
 An administrator can then lower the budget with
-`sparkles settings set --global models.providers.claude.budget.tokensPerDay=500000`.
+`sparkles config set --scope server models.providers.claude.budget.tokensPerDay=500000`.
 The change is kept in the data directory and survives reloads, restarts and new
 deployments. A change of the endpoint is refused with `409` and the code
-`locked-by-config`, and `sparkles secrets set anthropic` is refused too, since the
+`locked-by-config`, and `sparkles server secrets set anthropic` is refused too, since the
 locked secret always reads its file. Locking `models.providers.claude` keeps the whole
 provider as declared, and the build refuses a lock path that names no field, such as
 `models.providers.claude.endpont`.
@@ -11048,7 +11048,7 @@ these options.
 ### Local embedding models on NixOS
 
 The flake builds a model store in the Nix store from snapshot manifests, the
-`sparkles-manifest.json` files that `sparkles models pull` writes. Each file of each
+`sparkles-manifest.json` files that `sparkles ai models pull` writes. Each file of each
 snapshot is a fixed-output download of the Hub's URL, checked against the SHA-256 in
 the manifest, so the build needs no other hash and the store is read-only.
 `services.sparkles.models.dir` passes it to the server as `--models-dir`:
@@ -11057,7 +11057,7 @@ the manifest, so the build needs no other hash and the store is read-only.
 { inputs, pkgs, ... }:
 let
   models = inputs.sparkles.legacyPackages.${pkgs.stdenv.hostPlatform.system}.modelSnapshots {
-    # pulled once with `sparkles models pull … --dir ./models` and copied into the
+    # pulled once with `sparkles ai models pull … --dir ./models` and copied into the
     # configuration's repository
     manifests = [ ./models/minilm.sparkles-manifest.json ];
   };
@@ -11079,7 +11079,7 @@ in
 A manifest may also be written in Nix as an attribute set with `repo`, `revision` and
 `files`, each file with `path`, `size` and `sha256`. The helper takes `endpoint` for a
 Hub mirror. It cannot fetch gated or private repositories, which need a mirror or a
-store filled with `sparkles models pull` and a token.
+store filled with `sparkles ai models pull` and a token.
 
 `services.sparkles.models.download = "on"` lets the server download missing snapshots
 itself. A `models.dir` outside the Nix store and the data directory is then added to
@@ -11144,10 +11144,10 @@ The option does not create datasets. An entry whose name matches no dataset wait
 applies as soon as a dataset with that name is created, without a restart.
 
 A declared value is a default and not a fixed value. A dataset admin can change any
-field that is not locked through `PATCH /$/settings/{dataset}/{kind}` or
-`PUT /$/settings/{dataset}/{kind}`. The server keeps the change in the dataset's directory, or in the process for an
+field that is not locked through `PATCH /api/v1/datasets/{dataset}/settings/{kind}` or
+`PUT /api/v1/datasets/{dataset}/settings/{kind}`. The server keeps the change in the dataset's directory, or in the process for an
 in-memory dataset, and it overrides the declared value across reloads, restarts and
-new deployments. Clearing it with `DELETE /$/settings/{dataset}/{kind}?field=PATH`
+new deployments. Clearing it with `DELETE /api/v1/datasets/{dataset}/settings/{kind}?field=PATH`
 brings the declared value back. A change to a locked field is refused with `409` and
 the code `locked-by-config`. The module never writes into dataset directories.
 
@@ -11157,7 +11157,7 @@ reloads the service with SIGHUP when the system switches, so the server keeps ru
 and keeps its runtime values. A reload during the start waits until the server has
 opened its datasets.
 
-The build runs `sparkles settings check` on the generated file, together with the
+The build runs `sparkles config check` on the generated file, together with the
 generated model configuration when `models.settings` is set, so a misspelled kind, a
 value the server does not accept, an `endpoint` or `apiKey` member, or a provider that
 the model configuration lacks fails `nixos-rebuild` before anything is deployed. The
@@ -11169,7 +11169,7 @@ Datasets declared in `services.sparkles.datasets` cannot be deleted through the 
 which answers `409` with the code `declared-dataset`. Remove them from the module
 instead.
 
-`sparkles memory init` still installs the memory vocabulary and validation shapes when
+`sparkles ai memory init` still installs the memory vocabulary and validation shapes when
 importing harness memory.
 
 ### Shutdown
@@ -11192,7 +11192,7 @@ importing the module adds nothing to your lock file.
 
 The same `config`, `configFile`, `configFiles`, `lockConfig` and `secretsKey`
 options as on NixOS install a `sparkles-serve` launcher when set. It starts
-only on invocation and accepts additional arguments such as `--data DIR`.
+only on invocation and accepts additional arguments such as `--data-dir DIR`.
 `backup` and `replication` each accept `settings` or `configFile` for the
 launcher. The ordinary `sparkles` command keeps its client defaults.
 
@@ -11222,9 +11222,9 @@ these files:
 
 | Option | File | Read by |
 | --- | --- | --- |
-| `memory.server`, `memory.dataset`, `memory.settings` | `$XDG_CONFIG_HOME/sparkles/memory.toml` | `sparkles memory` |
+| `memory.server`, `memory.dataset`, `memory.settings` | `$XDG_CONFIG_HOME/sparkles/memory.toml` | `sparkles ai memory` |
 | `backup.settings` | `$XDG_CONFIG_HOME/sparkles/backup.toml` | `sparkles backup`, including `backup repo` |
-| `fmt.settings` | `~/.sparklesfmt.toml` | `sparkles fmt`, `lint` and `lsp` |
+| `fmt.settings` | `~/.sparklesfmt.toml` | `sparkles tools fmt`, `lint` and `lsp` |
 
 `memory.toml` is written only when `memory.dataset` or `memory.settings` is set.
 `memory.server` defaults to the top-level `server`. The CLI has no general default-server
@@ -11258,7 +11258,7 @@ machine. A headless account can export `SPARKLES_TOKEN` instead, for example fro
 secret file in its shell profile.
 
 `memory.hooks.harnesses = [ "claude-code" "codex" ]` declares what
-`sparkles memory setup` would merge into the agents' settings. It needs Home Manager's
+`sparkles ai memory setup` would merge into the agents' settings. It needs Home Manager's
 `programs.claude-code` or `programs.codex` enabled. The module adds the memory hooks and
 the extraction skill there, and for Codex with a server it adds the Sparkles MCP server.
 `memory.hooks.briefOnly` keeps only the session start hook, and

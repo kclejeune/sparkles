@@ -209,25 +209,25 @@ pkgs.runCommand "sparkles-home-module"
     ' "$files/.config/sparkles/memory.toml" "$expectedMemory"
 
     # The CLI reads memory.toml: setup reports the server it names
-    sparkles memory setup codex --json > codex.json || fail "memory setup rejected memory.toml"
+    sparkles ai memory setup codex --format json > codex.json || fail "memory setup rejected memory.toml"
     jq -e '.mcp | contains("https://sparkles.example.lan")' codex.json > /dev/null \
       || fail "memory setup did not read the server of memory.toml"
 
     # The hooks and the skill match what the CLI's own setup prints
-    sparkles memory setup claude-code --json > claude.json
+    sparkles ai memory setup claude-code --format json > claude.json
     jq -S .hooks.hooks claude.json > want
     jq -S .hooks "$files/.claude/settings.json" > got
-    same || fail "Claude Code hooks differ from sparkles memory setup claude-code"
+    same || fail "Claude Code hooks differ from sparkles ai memory setup claude-code"
     jq -S .hooks.hooks codex.json > want
     jq -S .hooks "$files/.codex/hooks.json" > got
-    same || fail "Codex hooks differ from sparkles memory setup codex"
+    same || fail "Codex hooks differ from sparkles ai memory setup codex"
     jq -jr .skill.text claude.json > want
     diff -u want "$files/.claude/skills/sparkles-memory-extract/SKILL.md" \
       || fail "the Claude Code skill differs"
     grep -q 'sparkles-memory-extract' "$files"/.codex/skills/sparkles-memory-extract/SKILL.md \
       || fail "the Codex skill is missing"
 
-    sparkles memory setup claude-code --brief --transcripts --json | jq -S .hooks.hooks > want
+    sparkles ai memory setup claude-code --brief --transcripts --format json | jq -S .hooks.hooks > want
     jq -S .hooks "$briefFiles/.claude/settings.json" > got
     same || fail "brief-only hooks differ"
     [ ! -e "$briefFiles/.claude/skills/sparkles-memory-extract" ] \
@@ -235,15 +235,15 @@ pkgs.runCommand "sparkles-home-module"
     [ ! -e "$briefFiles/.config/sparkles/memory.toml" ] || fail "memory.toml without a dataset"
 
     # The CLI reads backup.toml
-    sparkles repo list --json > repos.json || fail "repo list rejected backup.toml"
+    sparkles backup repo list --format json > repos.json || fail "repo list rejected backup.toml"
     grep -q '"local"' repos.json || fail "repo list does not show the repository of backup.toml"
 
     # The formatter and the linter read ~/.sparklesfmt.toml
     cp "$files/.sparklesfmt.toml" "$HOME/.sparklesfmt.toml"
     cd "$HOME"
     printf 'PREFIX ex: <http://example.org/>\nSELECT * WHERE { ?s ?p ?o }\n' > q.rq
-    sparkles fmt --stdin-filepath q.rq < q.rq > /dev/null || fail "fmt rejected .sparklesfmt.toml"
-    if sparkles lint q.rq > lint.txt 2>&1; then
+    sparkles tools fmt --stdin-filepath q.rq < q.rq > /dev/null || fail "fmt rejected .sparklesfmt.toml"
+    if sparkles tools lint q.rq > lint.txt 2>&1; then
       cat lint.txt
       fail "lint did not raise unused-prefix to an error"
     fi

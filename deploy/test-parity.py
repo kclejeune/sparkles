@@ -62,20 +62,21 @@ def check(plan):
     assert service["ports"] == [f"{addr}:{port}"]
     assert service["stop_grace_period"] == f"{grace + 15}s"
     assert service["restart"] == "unless-stopped" and "deploy" not in service
-    assert service["healthcheck"]["test"][-1] == addr
+    probe = ["server", "ready", "--quiet", "--timeout", "4", "--server"]
+    assert service["healthcheck"]["test"] == ["CMD", "sparkles", *probe, addr]
     sts = helm(packages["helm"])
     pod = sts["template"]["spec"]
     assert sts["replicas"] == 1 and pod["terminationGracePeriodSeconds"] == grace + 15
     container = pod["containers"][0]
     assert "memory" not in container["resources"].get("limits", {})
-    assert container["readinessProbe"]["httpGet"]["path"] == "/$/ready"
-    assert container["livenessProbe"]["httpGet"]["path"] == "/$/ping"
+    assert container["readinessProbe"]["httpGet"]["path"] == "/api/v1/server/ready"
+    assert container["livenessProbe"]["httpGet"]["path"] == "/api/v1/server/live"
     assert container["ports"][0]["containerPort"] == port
     unit = nix(packages["nix"])
     assert unit["timeout"] == grace + 15 and unit["restart"] == "on-failure"
-    assert unit["probe"].endswith(addr)
+    assert shlex.split(unit["probe"])[1:] == [*probe, f"http://{addr}"]
     for args in (service["command"], container["args"], shlex.split(unit["args"])):
-        assert args[args.index("--data") + 1] == CATALOG
+        assert args[args.index("--data-dir") + 1] == CATALOG
         assert "--settings" not in args
         assert args[args.index("--host") + 1] == srv["host"]
         assert args[args.index("--port") + 1] == str(port)

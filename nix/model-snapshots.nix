@@ -1,11 +1,11 @@
 # A model store (spec F12) built in the Nix store from snapshot manifests: each file of
 # each snapshot is a fixed-output `fetchurl` of the Hub's resolve URL, checked against
 # the SHA-256 that the manifest records. The result has the layout of
-# `sparkles models pull`, `<owner>/<name>/<revision>/` with the files and
+# `sparkles ai models pull`, `<owner>/<name>/<revision>/` with the files and
 # `sparkles-manifest.json`, and serves as `serve --models-dir` or
 # `services.sparkles.models.dir`.
 #
-# A manifest is the `sparkles-manifest.json` that `sparkles models pull` writes (a path,
+# A manifest is the `sparkles-manifest.json` that `sparkles ai models pull` writes (a path,
 # or the same value as an attribute set): `repo`, a pinned `revision` and `files` with
 # `path`, `size` and `sha256`. Gated or private repositories need a mirror or a
 # `fetchurl` with credentials, which this helper does not provide.

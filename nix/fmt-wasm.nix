@@ -1,7 +1,7 @@
 # The formatter for the browser (crates/sparkles-fmt-wasm): the WebAssembly module and its
 # JavaScript bindings, as scripts/build-fmt-wasm.sh builds them for `mise run ui:wasm`. The
 # UI package builds them in when given them (`fmtWasm`); without them the UI formats
-# through POST /$/format.
+# through POST /api/v1/tools/format.
 #
 # Like nix/package.nix, the build is in two layers (crane): the dependencies, compiled for
 # wasm32-unknown-unknown with the `fmt-wasm` profile from the manifests and Cargo.lock

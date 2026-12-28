@@ -16,7 +16,7 @@ services:
     <<: *locked
     command:
       - serve
-      - --data
+      - --data-dir
       - /var/lib/sparkles/catalog
       - --config
       - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
@@ -35,7 +35,7 @@ services:
     <<: *locked
     command:
       - serve
-      - --data
+      - --data-dir
       - /var/lib/sparkles/catalog
       - --config
       - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}

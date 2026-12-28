@@ -1,15 +1,14 @@
-#!/usr/bin/env python3
 """Check the non-root image, its health probe and installed query path.
 
 The checks run no shell in the container, so they also cover the Nix images, which have none."""
 import argparse
 import importlib.util
 import json
-from pathlib import Path
 import subprocess
 import tempfile
 import time
 import uuid
+from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location("installed", Path(__file__).with_name("server-installed-smoke.py"))
 installed = importlib.util.module_from_spec(SPEC)
@@ -23,8 +22,8 @@ def pdf():
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
-        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+         b"/Resources << /Font << /F1 5 0 R >> >> >>"),
         b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
@@ -68,7 +67,7 @@ def smoke(image, version, ocr=False):
         require(docker("exec", name, "sparkles", "--version") == f"sparkles {version}", "wrong version")
         queries = installed.Queries()
         queries.base = "http://" + docker("port", name, "3030/tcp")
-        queries.request("/$/ready")
+        queries.request("/api/v1/server/ready")
         installed.exercise(queries, 0)
         if ocr:
             holds(env["PDFIUM_LIB_PATH"])
@@ -80,8 +79,8 @@ def smoke(image, version, ocr=False):
                 triples = Path(work) / "init.nt"
                 triples.write_text("<urn:a> <urn:b> <urn:c> .\n")
                 docker("cp", triples, f"{name}:/tmp/init.nt")
-                docker("exec", name, "sparkles", "load", "--create", "--loc", "/tmp/document", "/tmp/init.nt")
-                result = json.loads(docker("exec", name, "sparkles", "ingest", "--loc", "/tmp/document",
+                docker("exec", name, "sparkles", "load", "--create", "--store", "/tmp/document", "/tmp/init.nt")
+                result = json.loads(docker("exec", name, "sparkles", "ai", "ingest", "--store", "/tmp/document",
                                            "--no-extract", "--json", "docs", "/tmp/page.pdf"))
                 require(len(result["result"]["pages"]) == 1, "PDF conversion failed")
     finally:

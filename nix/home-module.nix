@@ -2,11 +2,11 @@
 #
 # What the CLI reads per user, and what this module does with it:
 #
-# - `$XDG_CONFIG_HOME/sparkles/memory.toml` is the configuration of `sparkles memory`
+# - `$XDG_CONFIG_HOME/sparkles/memory.toml` is the configuration of `sparkles ai memory`
 #   (server, dataset, skip-projects, transcripts, redact, claude-dir, codex-dir). The
 #   module writes it from `memory.server`, `memory.dataset` and `memory.settings`.
 # - `$XDG_CONFIG_HOME/sparkles/backup.toml` names backup repositories, credentials
-#   sources and policies for `sparkles repo` and `sparkles backup`. The module writes it
+#   sources and policies for `sparkles backup repo` and `sparkles backup`. The module writes it
 #   from `backup.settings`. `SPARKLES_BACKUP_CONFIG` or `--backup-config` replace it.
 # - `$XDG_CONFIG_HOME/sparkles/credentials.toml` holds the tokens that
 #   `sparkles auth login` saves, with the default server of the login. The CLI rewrites
@@ -18,7 +18,7 @@
 # - `SPARKLES_MEMORY_DATASET` replaces the dataset of memory.toml for one shell.
 # - The package installs bash, zsh and fish completions and the man pages, which Home
 #   Manager's shell modules and `programs.man` pick up from the profile.
-# - `sparkles memory setup` prints Claude Code and Codex hooks and a skill. The module
+# - `sparkles ai memory setup` prints Claude Code and Codex hooks and a skill. The module
 #   declares the same through `programs.claude-code` and `programs.codex`.
 {
   config,
@@ -67,7 +67,7 @@ let
   hooks = cfg.memory.hooks;
   hasHarness = h: lib.elem h hooks.harnesses;
 
-  # The hooks of `sparkles memory setup HARNESS [--brief] [--transcripts]`, which the
+  # The hooks of `sparkles ai memory setup HARNESS [--brief] [--transcripts]`, which the
   # flake's `home-module` check compares with the CLI's own output.
   briefHook = harness: [
     {
@@ -76,7 +76,7 @@ let
         {
           type = "command";
           timeout = 10;
-          command = "sparkles memory brief --hook ${harness} --if-reachable";
+          command = "sparkles ai memory brief --hook ${harness} --if-reachable";
         }
       ];
     }
@@ -88,7 +88,7 @@ let
           type = "command";
           timeout = 10;
           command =
-            "sparkles memory sync --from-hook ${harness} --if-reachable --quiet --detach"
+            "sparkles ai memory sync --from-hook ${harness} --if-reachable --quiet --detach"
             + lib.optionalString hooks.transcripts " --transcripts";
         }
       ];
@@ -106,7 +106,7 @@ let
             {
               type = "command";
               async = true;
-              command = "sparkles memory sync --from-hook claude-code --if-reachable --quiet";
+              command = "sparkles ai memory sync --from-hook claude-code --if-reachable --quiet";
             }
           ];
         }
@@ -123,7 +123,7 @@ let
             {
               type = "command";
               timeout = 10;
-              command = "sparkles memory sync --from-hook codex --instructions-only --if-reachable --quiet --detach";
+              command = "sparkles ai memory sync --from-hook codex --instructions-only --if-reachable --quiet --detach";
             }
           ];
         }
@@ -135,7 +135,7 @@ let
   # The extraction skill, as the installed CLI prints it.
   skill = pkgs.runCommand "sparkles-memory-extract-skill" { nativeBuildInputs = [ pkgs.jq ]; } ''
     export HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/config"
-    ${lib.getExe cfg.package} memory setup claude-code --json | jq -jr .skill.text > $out
+    ${lib.getExe cfg.package} ai memory setup claude-code --format json | jq -jr .skill.text > $out
   '';
   withSkill = !hooks.briefOnly;
 
@@ -175,7 +175,7 @@ in
         type = types.nullOr types.str;
         default = cfg.server;
         defaultText = lib.literalExpression "config.programs.sparkles.server";
-        description = "The server of `sparkles memory`, written as `server` in memory.toml.";
+        description = "The server of `sparkles ai memory`, written as `server` in memory.toml.";
       };
 
       dataset = mkOption {
@@ -183,7 +183,7 @@ in
         default = null;
         example = "slurp";
         description = ''
-          The dataset that `sparkles memory` imports into and reads from, written as
+          The dataset that `sparkles ai memory` imports into and reads from, written as
           `dataset` in memory.toml. memory.toml is written only when this or
           {option}`memory.settings` is set.
         '';
@@ -218,7 +218,7 @@ in
           example = [ "claude-code" ];
           description = ''
             Coding agents that get the memory hooks and the extraction skill of
-            `sparkles memory setup`, through Home Manager's `programs.claude-code` and
+            `sparkles ai memory setup`, through Home Manager's `programs.claude-code` and
             `programs.codex` modules. The hooks sync memory files as the agent writes
             them, sync the project when a session ends and print the brief when a
             session starts. They exit 0 when the server cannot be reached. With
@@ -281,11 +281,11 @@ in
       '';
       description = ''
         The backup config file {file}`$XDG_CONFIG_HOME/sparkles/backup.toml` of
-        `sparkles repo` and `sparkles backup`. It names repositories, policies and where
+        `sparkles backup repo` and `sparkles backup`. It names repositories, policies and where
         credentials and keys come from, such as environment variables or files. It holds
         references to secrets and never the secrets themselves, because the file is
         copied into the world-readable Nix store. A config managed here is read-only, so
-        `sparkles repo add` and `repo remove` cannot edit it. The CLI warns that the file
+        `sparkles backup repo add` and `repo remove` cannot edit it. The CLI warns that the file
         is readable by others, which is expected for a file in the store.
       '';
     };
@@ -300,7 +300,7 @@ in
         }
       '';
       description = ''
-        The options of `sparkles fmt`, `sparkles lint` and `sparkles lsp`, written to
+        The options of `sparkles tools fmt`, `sparkles tools lint` and `sparkles tools lsp`, written to
         {file}`~/.sparklesfmt.toml`. The CLI finds the nearest `.sparklesfmt.toml` or
         `sparklesfmt.toml` above each file, so this one applies to files under the home
         directory that have no nearer config. Files are never merged, so a project's own
@@ -380,6 +380,7 @@ in
           settings.mcp_servers.sparkles = lib.mkIf (withSkill && cfg.memory.server != null) {
             command = "sparkles";
             args = [
+              "ai"
               "mcp"
               "--url"
               cfg.memory.server

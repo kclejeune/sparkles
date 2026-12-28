@@ -154,7 +154,7 @@ let
     ];
 
   # The settings file of `serve --settings`. The build runs the server's own
-  # `sparkles settings check` on it, with the generated model configuration when there
+  # `sparkles config check` on it, with the generated model configuration when there
   # is one, so a wrong value fails the build. The check reads only these two files.
   settingsFile = "/etc/sparkles/settings.json";
   settingsUnchecked = json.generate "sparkles-settings.json" (
@@ -166,7 +166,7 @@ let
   settingsSource =
     if pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform then
       pkgs.runCommand "sparkles-settings.json" { } ''
-        ${lib.getExe cfg.package} settings check ${settingsUnchecked} ${
+        ${lib.getExe cfg.package} config check ${settingsUnchecked} ${
           lib.optionalString (cfg.models.settings != null) "--model-config ${modelsSource}"
         }
         cp ${settingsUnchecked} $out
@@ -222,7 +222,7 @@ let
         ]
       else
         [
-          "--loc"
+          "--mount"
           "${name}=${datasetPath name ds}"
         ]
     ) cfg.datasets
@@ -246,7 +246,7 @@ let
   ++ lib.optional cfg.unionDefaultGraph "--union-default-graph"
   ++ [ "serve" ]
   ++ lib.optionals (!(declared ? data)) [
-    "--data"
+    "--data-dir"
     cfg.dataDir
   ]
   ++ lib.optionals (!(declared ? host)) [
@@ -578,7 +578,7 @@ in
       description = ''
         Datasets served at `/<name>` (`/<name>/sparql`, `/<name>/update`, `/<name>/data`, …).
         Persistent datasets survive restarts; `mem` datasets start empty on every start.
-        Datasets can also be created at runtime through `/$/datasets` or the web UI.
+        Datasets can also be created at runtime through `/api/v1/datasets` or the web UI.
       '';
       type = types.attrsOf (
         types.submodule {
@@ -634,8 +634,8 @@ in
         `server.locked` list is accepted for locks of server-wide settings.
 
         `prefixes` declares namespace prefixes, as a map from a name to an IRI. The
-        query editor and `sparkles lsp` complete them, results are written with them,
-        and `GET /$/prefixes/{ds}` lists them. A dataset admin can add, change and
+        query editor and `sparkles tools lsp` complete them, results are written with them,
+        and `GET /api/v1/datasets/{ds}/prefixes` lists them. A dataset admin can add, change and
         remove prefixes at runtime unless a lock such as `prefixes.kclj` keeps them, and
         prefixes of loaded data never replace a declared one.
 
@@ -666,7 +666,7 @@ in
 
         The module generates `/etc/sparkles/settings.json` and passes it as
         `--settings`. A change reloads the service (SIGHUP) instead of restarting it.
-        The build runs `sparkles settings check` on the file, together with the
+        The build runs `sparkles config check` on the file, together with the
         generated {option}`models.settings` when they are set, so a wrong value fails
         the build. The file must not contain `endpoint` or `apiKey` members, which
         belong in {option}`models`.
@@ -718,14 +718,14 @@ in
 
     mcp = {
       enable = mkEnableOption ''
-        the Model Context Protocol endpoint `/$/mcp` for LLM agents (`--mcp`). Each call
+        the Model Context Protocol endpoint `/mcp` for LLM agents (`--mcp`). Each call
         runs as the request's caller and sees only the datasets it may read'';
 
       allowUpdate = mkOption {
         type = types.bool;
         default = false;
         description = ''
-          Offer the `sparql_update` tool at `/$/mcp` (`--mcp-allow-update`) to callers that
+          Offer the `sparql_update` tool at `/mcp` (`--mcp-allow-update`) to callers that
           may write to a dataset. It has no effect with {option}`readOnly`.
         '';
       };
@@ -986,8 +986,8 @@ in
         description = ''
           Compact datasets automatically when their policy says so. `false` passes
           `--no-auto-compact`, which turns it off for every dataset. Manual compaction
-          (`POST /$/compact/{ds}`) still works. Per-dataset policy thresholds are
-          configured via `PUT /$/compaction/{ds}`. See the Automatic compaction section
+          (`POST /api/v1/datasets/{ds}/compact`) still works. Per-dataset policy thresholds are
+          configured via `PUT /api/v1/datasets/{ds}/settings/compaction`. See the Automatic compaction section
           of `docs/USAGE.md`.
         '';
       };
@@ -1127,7 +1127,7 @@ in
       example = "/run/secrets/sparkles-secrets-key";
       description = ''
         A file holding the 32-byte key that seals the runtime values of
-        `/$/server/secrets` in the data directory, as 64 hexadecimal digits or base64,
+        `/api/v1/server/secrets` in the data directory, as 64 hexadecimal digits or base64,
         such as a sops-nix or agenix secret. systemd passes it to the service with
         `LoadCredential`, so it need not be readable by the service user, and the
         module passes `--secrets-key credential:secrets-key`. Values stored without
@@ -1145,14 +1145,14 @@ in
     };
 
     metrics = {
-      fusekiNames = mkEnableOption "Fuseki's Prometheus metric names on `/$/metrics`, next to the Sparkles names";
+      fusekiNames = mkEnableOption "Fuseki's Prometheus metric names on `/api/v1/server/metrics`, next to the Sparkles names";
 
       listenAddress = mkOption {
         type = types.nullOr types.str;
         default = null;
         example = "127.0.0.1:9464";
         description = ''
-          Also serve `/$/metrics` on this `HOST:PORT`, with the same authentication as the
+          Also serve `/api/v1/server/metrics` on this `HOST:PORT`, with the same authentication as the
           main listener. Without {option}`auth.configFile`, an address that is not
           loopback needs {option}`allowOpenNetwork`. The firewall is not opened for it.
         '';
@@ -1248,7 +1248,7 @@ in
           {option}`auth.configFile`: nginx would forward its own `Authorization` header,
           which the server would then reject.
           The server must be served at the root of the host (the UI lives at `/ui/`, the
-          admin API at `/$/`).
+          admin API at `/api/v1/`).
         '';
       };
 
@@ -1515,10 +1515,12 @@ in
         DynamicUser = true;
         ExecStart = lib.escapeShellArgs [
           (lib.getExe cfg.package)
-          "ping"
+          "server"
+          "ready"
           "--quiet"
           "--timeout"
           "4"
+          "--server"
           upstream
         ];
       };

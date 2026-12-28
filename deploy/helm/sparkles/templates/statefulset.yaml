@@ -103,6 +103,7 @@ spec:
           image: {{ include "sparkles.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
+            - ai
             - models
             - pull
             - --manifest
@@ -162,7 +163,7 @@ spec:
           args:
             - serve
             {{- if not (hasKey $declared "data") }}
-            - --data
+            - --data-dir
             - /var/lib/sparkles/catalog
             {{- end }}
             {{- if not (hasKey $declared "host") }}
@@ -313,15 +314,15 @@ spec:
               containerPort: {{ .Values.bolt.port }}
               protocol: TCP
             {{- end }}
-          # The server listens before its datasets open. /$/ping shows that the process
+          # The server listens before its datasets open. /api/v1/server/live shows that the process
           # answers, so the startup and liveness probes never restart a server that is
-          # still opening datasets or degraded by one that failed to open. /$/ready
+          # still opening datasets or degraded by one that failed to open. /api/v1/server/ready
           # answers 503 while datasets open, while one is failed (unless
           # --ready-ignore-failed) and once the server drains, so only the readiness
           # probe gates traffic. Both need no credentials with auth.
           startupProbe:
             httpGet:
-              path: /$/ping
+              path: /api/v1/server/live
               port: http
               scheme: {{ .Values.probes.scheme }}
             periodSeconds: {{ .Values.probes.startup.periodSeconds }}
@@ -329,7 +330,7 @@ spec:
             timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
           readinessProbe:
             httpGet:
-              path: /$/ready
+              path: /api/v1/server/ready
               port: http
               scheme: {{ .Values.probes.scheme }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
@@ -337,7 +338,7 @@ spec:
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
           livenessProbe:
             httpGet:
-              path: /$/ping
+              path: /api/v1/server/live
               port: http
               scheme: {{ .Values.probes.scheme }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}

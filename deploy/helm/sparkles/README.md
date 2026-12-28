@@ -113,7 +113,7 @@ value. Keep key material out of chart values, ConfigMaps and the data volume.
 | `rateLimits` | `{}` | The rate-limit configuration, rendered as `rate-limits.json` (`--rate-limit-config`). |
 | `models.config` | `{}` | The model configuration, rendered as `models.json` (`--model-config`). |
 | `models.secrets` | `{}` | `NAME: {secretName, key}` entries, each passed as `--model-secret NAME=file:...` from a mounted Secret. |
-| `models.delivery` | `none` | `none`, `download`, `pull`, `image` or `imageCopy`. Every value other than `none` needs a build with `sparkles models`. |
+| `models.delivery` | `none` | `none`, `download`, `pull`, `image` or `imageCopy`. Every value other than `none` needs a build with `sparkles ai models`. |
 | `models.mountPath` | `/models` | Where the model store is mounted (`--models-dir`). |
 | `models.manifest` | `{models: []}` | The manifest of `pull`, rendered as `models-manifest.json`. |
 | `models.persistence.enabled` | `false` | A PVC of its own for the store. |
@@ -160,9 +160,9 @@ value. Keep key material out of chart values, ConfigMaps and the data volume.
 | `podDisruptionBudget.maxUnavailable` | `0` | With one pod, this blocks node drains. |
 | `resources` | requests 500m and 1Gi, no limit | |
 | `probes.scheme` | `HTTP` | `HTTPS` with `--tls-cert`. |
-| `probes.startup` | every 5 s, 360 failures | `GET /$/ping`, which answers once the process listens and before its datasets open. |
-| `probes.readiness` | every 10 s, 3 failures | `GET /$/ready`, which waits for the datasets and fails while one is failed unless `--ready-ignore-failed` is set. |
-| `probes.liveness` | every 30 s, 4 failures | `GET /$/ping`. |
+| `probes.startup` | every 5 s, 360 failures | `GET /api/v1/server/live`, which answers once the process listens and before its datasets open. |
+| `probes.readiness` | every 10 s, 3 failures | `GET /api/v1/server/ready`, which waits for the datasets and fails while one is failed unless `--ready-ignore-failed` is set. |
+| `probes.liveness` | every 30 s, 4 failures | `GET /api/v1/server/live`. |
 | `nodeSelector`, `tolerations`, `affinity` | | |
 | `extraVolumes`, `extraVolumeMounts` | `[]` | Such as a backup directory. |
 
@@ -170,4 +170,6 @@ value. Keep key material out of chart values, ConfigMaps and the data volume.
 
 `scripts/helm-template-test.sh` lints the chart with each `ci/*-values.yaml` file and
 checks the rendered manifests. `scripts/helm-smoke.sh` installs the chart into a kind
-cluster with a locally built image and checks a query and a configuration reload.
+cluster with a locally built image. It checks that the server reads both keys from a
+mode `0440` ring and rejects an authenticated settings change with HTTP 409 and
+`locked-by-config`. It also tests a SPARQL query and a ConfigMap reload without a restart.
