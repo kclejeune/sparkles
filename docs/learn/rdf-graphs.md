@@ -54,7 +54,7 @@ A knowledge graph does not strictly require a formal ontology or a dedicated gra
 
 ### Labeled property graphs vs. RDF graphs
 
-Many graph databases implement a **labeled property graph (LPG)** model, attaching key-value maps directly to nodes and edges. That layout makes local traversal and per-edge attributes ergonomic, and LPG deployments scope node identifiers, edge labels, and property keys to one store unless teams establish external naming conventions. RDF graphs instead identify named entities and relationships with global IRIs (while allowing unnamed resources through blank nodes), providing standard merge semantics across independent sources (preserving graph names and standardizing blank nodes apart) alongside formal logical semantics.
+Many graph databases implement a **labeled property graph (LPG)** model, attaching key-value maps directly to nodes and edges. That layout makes local traversal and per-edge attributes ergonomic, and LPG deployments scope node identifiers, edge labels, and property keys to one store unless teams establish external naming conventions. RDF graphs instead identify named entities and relationships with global IRIs (while allowing unnamed resources through blank nodes), providing standard merge semantics across independent sources (standardizing blank nodes apart before taking the union) alongside formal logical semantics.
 
 ### Application object models vs. formal ontologies
 
