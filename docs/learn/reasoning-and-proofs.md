@@ -78,7 +78,7 @@ W3C standardized multiple OWL 2 profiles because no single algorithm stays fast 
 
 Complexity in knowledge representation is measured along two dimensions: **data complexity** fixes the TBox ontology and measures cost as the ABox grows to millions of triples, whereas **combined complexity** measures cost as both the TBox axioms and the ABox grow together.
 
-RDFS and the OWL 2 profiles span four complexity classes:
+RDFS, the OWL 2 profiles, and full OWL 2 DL occupy four data- and combined-complexity regimes:
 
 - **AC⁰ data complexity (OWL 2 QL):** for a fixed query and TBox ontology, answering conjunctive queries lies in `AC⁰` (the class of problems solvable by constant-depth, polynomial-size Boolean circuits as the ABox grows). In database terms, the reasoner rewrites the query into a finite union of conjunctive queries (a non-recursive first-order, SQL, or SPARQL query) evaluated directly against asserted triples without materialization.
 - **PTIME data complexity (RDFS and OWL 2 RL):** forward-chaining Datalog rules derive new triples strictly among individuals already named in the ABox. Because rules never invent new anonymous individuals, the total number of derivable triples is polynomially bounded by the ABox size and the fixpoint terminates in polynomial time.
@@ -188,7 +188,7 @@ Choose OWL 2 QL when instance data is huge or mutates constantly, materializatio
 
 ### OWL 2 RL
 
-**OWL 2 RL** (Rule Language) runs as **forward-chaining rules over instance graphs** where operational data drives entailment. Its semantics are defined directly as a standardized set of first-order Datalog rules (the OWL 2 RL/RDF ruleset) covering `owl:sameAs`, transitivity, inverses, symmetry, property chains, functional properties, existential restrictions on the left-hand side of subclass axioms, and disjointness contradiction checks.
+**OWL 2 RL** (Rule Language) supports **forward-chaining rule execution over instance graphs** where operational data drives entailment. W3C standardizes the OWL 2 RL/RDF ruleset, a partial axiomatization of the OWL 2 RDF-Based Semantics expressed as first-order Datalog rules covering `owl:sameAs`, transitivity, inverses, symmetry, property chains, functional properties, existential restrictions on the left-hand side of subclass axioms, and disjointness contradiction checks.
 
 Applying OWL 2 RL to `ops-catalog.trig` (default graph plus `ops:telemetry-feed`) and the operations ontology from [Chapter 4](vocabularies-and-ontologies.md) derives `ops:refund-worker a ops:RequiresHumanApproval` in five deterministic rule applications, linking the worker to `ops:ledger-db` through the blank-node restriction `_:r1`:
 

@@ -43,7 +43,7 @@ Classic reification carries structural and query costs:
 
 ## RDF 1.2 triple terms and reifiers
 
-[W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/) replaces classic reification with **triple terms** and **reifiers**.
+[W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/) introduces an alternative to classic reification using **triple terms** and **reifiers**, while retaining the legacy `rdf:Statement` vocabulary.
 
 ### Triple terms
 

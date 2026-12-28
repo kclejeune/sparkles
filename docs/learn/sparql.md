@@ -251,7 +251,7 @@ LIMIT 10
 
 ## Query forms
 
-Each SPARQL query form returns a different result shape:
+SPARQL defines four query forms producing tabular bindings, a boolean answer, or an RDF graph:
 
 - **`SELECT`:** projects chosen variables and computed expressions into a tabular result set (serialized as JSON, XML, CSV, or TSV).
 - **`ASK`:** returns a single boolean (`true` or `false`) testing whether at least one solution matches, stopping as soon as the first witness is found.
