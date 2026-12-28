@@ -31,9 +31,22 @@ struct Search<A: Account> {
 }
 
 impl<A: Account> Search<A> {
-    fn visit(&mut self, node: u64, pc: usize) -> Result<()> {
+    fn reset(&mut self) -> Result<()> {
+        self.stack.clear();
+        // Clearing writes the whole control array. After a large walk,
+        // allow one smaller walk to reuse it, then release sparse tables
+        // so a run of leaves cannot keep clearing a hub-sized allocation.
+        if self.seen.capacity() > self.seen.len().saturating_mul(4).max(256) {
+            self.seen.clear_free()?;
+        } else {
+            self.seen.clear();
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, ctx: &Ctx, node: u64, pc: usize) -> Result<()> {
         if !self.seen.contains(&(node, pc)) {
-            self.seen.reserve(1)?;
+            self.seen.reserve_checked(1, || ctx.check())?;
             self.seen.insert_reserved((node, pc));
             self.stack.push(Frame { node, pc, from: 0 })?;
         }
@@ -46,12 +59,12 @@ impl<A: Account> Search<A> {
             let Frame { node, pc, from } = frame;
             let (perm, lo, hi, exclude, next) = match &path.code[pc] {
                 PathStep::Accept => {
-                    self.visit(node, path.first)?;
+                    self.visit(ctx, node, path.first)?;
                     return Ok(Some(node));
                 }
                 PathStep::Split(a, b) => {
-                    self.visit(node, *b)?;
-                    self.visit(node, *a)?;
+                    self.visit(ctx, node, *b)?;
+                    self.visit(ctx, node, *a)?;
                     continue;
                 }
                 PathStep::Link(p, rev, next) => (
@@ -112,7 +125,7 @@ impl<A: Account> Search<A> {
                 if let Some(from) = y.checked_add(1) {
                     self.stack.push(Frame { from, ..frame })?;
                 }
-                self.visit(y, next)?;
+                self.visit(ctx, y, next)?;
             }
         }
         Ok(None)
@@ -261,10 +274,9 @@ impl<A: Account> Walk<A> {
                     self.chunk.next().expect("nonempty start chunk")
                 };
                 self.active = Some((start, if repeated { Some(start) } else { bound(dest) }));
-                self.search.stack.clear();
-                self.search.seen.clear();
+                self.search.reset()?;
                 self.search
-                    .visit(start, if spec.min == 0 { 0 } else { path.first })?;
+                    .visit(ctx, start, if spec.min == 0 { 0 } else { path.first })?;
             }
             let (start, target) = self.active.unwrap();
             while let Some(y) = self.search.next(ctx, path, graph)? {
@@ -564,6 +576,42 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_growth_restores_the_visited_set_and_its_credit() {
+        let s = store(DATA);
+        let mut ctx = Ctx::new(s.snapshot());
+        ctx.mem_limit = 1 << 20;
+        let before = ctx.memory_room();
+        let mut seen = Charged::<hashbrown::HashSet<(u64, usize), IdBuildHasher>, _>::empty(
+            ctx.charge(0).unwrap(),
+        )
+        .unwrap();
+        seen.reserve(3000).unwrap();
+        let capacity = seen.capacity();
+        for i in 0..capacity {
+            seen.insert_reserved((i as u64, 1));
+        }
+        let filled = ctx.memory_room();
+        let mut checks = 0;
+        let err = seen
+            .reserve_checked(1, || {
+                assert!(ctx.memory_room() < filled);
+                checks += 1;
+                if checks == 2 {
+                    ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                ctx.check()
+            })
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::Cancelled));
+        assert_eq!(checks, 2);
+        assert_eq!(ctx.memory_room(), filled);
+        assert_eq!(seen.capacity(), capacity);
+        assert!((0..capacity).all(|i| seen.contains(&(i as u64, 1))));
+        drop(seen);
+        assert_eq!(ctx.memory_room(), before);
+    }
+
+    #[test]
     fn state_refusal_releases_prior_growth() {
         let s = store(DATA);
         let mut ctx = Ctx::new(s.snapshot());
@@ -573,8 +621,8 @@ mod tests {
             stack: Charged::empty(ctx.charge(0).unwrap()).unwrap(),
             seen: Charged::empty(ctx.charge(0).unwrap()).unwrap(),
         };
-        search.visit(0, 1).unwrap();
-        let result = (1..1000).try_for_each(|node| search.visit(node, 1));
+        search.visit(&ctx, 0, 1).unwrap();
+        let result = (1..1000).try_for_each(|node| search.visit(&ctx, node, 1));
         assert!(matches!(result, Err(crate::Error::BudgetExceeded(_))));
         drop(search);
         assert_eq!(ctx.memory_room(), before);

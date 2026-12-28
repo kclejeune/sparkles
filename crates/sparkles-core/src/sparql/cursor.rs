@@ -3739,17 +3739,26 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
         node: &Node,
         charge_node: bool,
         include_root: bool,
-        seen_specs: &mut FxHashSet<usize>,
+        seen_shared: &mut FxHashSet<usize>,
         seen_patterns: &mut FxHashSet<usize>,
         seen_view_patterns: &mut FxHashSet<usize>,
     ) -> u64 {
+        // All shared allocations stay live during this walk, so the same
+        // address set can identify both EXISTS specs and path programs.
         let mut extra = match &node.kind {
+            Kind::Path { spec, .. } if charge_node => spec.compound.as_ref().map_or(0, |path| {
+                if seen_shared.insert(Arc::as_ptr(path) as usize) {
+                    path.backing_bytes()
+                } else {
+                    0
+                }
+            }),
             Kind::Filter(exprs) | Kind::CountFilterScan { filter: exprs, .. } => {
                 exprs.iter().fold(0u64, |acc, e| {
                     acc.saturating_add(expr_extra_bytes(
                         e,
                         charge_node,
-                        seen_specs,
+                        seen_shared,
                         seen_patterns,
                         seen_view_patterns,
                     ))
@@ -3764,14 +3773,14 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
             | Kind::RangeJoin { expr: e, .. } => expr_extra_bytes(
                 e,
                 charge_node,
-                seen_specs,
+                seen_shared,
                 seen_patterns,
                 seen_view_patterns,
             ),
             Kind::LeftJoin { expr: Some(e) } => expr_extra_bytes(
                 e,
                 charge_node,
-                seen_specs,
+                seen_shared,
                 seen_patterns,
                 seen_view_patterns,
             ),
@@ -3779,7 +3788,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                 acc.saturating_add(expr_extra_bytes(
                     e,
                     charge_node,
-                    seen_specs,
+                    seen_shared,
                     seen_patterns,
                     seen_view_patterns,
                 ))
@@ -3792,7 +3801,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                     acc.saturating_add(expr_extra_bytes(
                         e,
                         charge_node,
-                        seen_specs,
+                        seen_shared,
                         seen_patterns,
                         seen_view_patterns,
                     ))
@@ -3801,7 +3810,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                     &top.fallback,
                     charge_node,
                     true,
-                    seen_specs,
+                    seen_shared,
                     seen_patterns,
                     seen_view_patterns,
                 )),
@@ -3809,7 +3818,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                 acc.saturating_add(expr_extra_bytes(
                     e,
                     charge_node,
-                    seen_specs,
+                    seen_shared,
                     seen_patterns,
                     seen_view_patterns,
                 ))
@@ -3820,7 +3829,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                     total = total.saturating_add(expr_extra_bytes(
                         e,
                         charge_node,
-                        seen_specs,
+                        seen_shared,
                         seen_patterns,
                         seen_view_patterns,
                     ));
@@ -3830,7 +3839,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                         total = total.saturating_add(expr_extra_bytes(
                             v,
                             charge_node,
-                            seen_specs,
+                            seen_shared,
                             seen_patterns,
                             seen_view_patterns,
                         ));
@@ -3839,7 +3848,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                         total = total.saturating_add(expr_extra_bytes(
                             e,
                             charge_node,
-                            seen_specs,
+                            seen_shared,
                             seen_patterns,
                             seen_view_patterns,
                         ));
@@ -3854,7 +3863,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                     branch,
                     false,
                     true,
-                    seen_specs,
+                    seen_shared,
                     seen_patterns,
                     seen_view_patterns,
                 ))
@@ -3866,7 +3875,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
                 child,
                 charge_node,
                 false,
-                seen_specs,
+                seen_shared,
                 seen_patterns,
                 seen_view_patterns,
             ));
@@ -3882,14 +3891,14 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
         }
     }
 
-    let mut seen_specs = FxHashSet::default();
+    let mut seen_shared = FxHashSet::default();
     let mut seen_patterns = FxHashSet::default();
     let mut seen_view_patterns = FxHashSet::default();
     walk_node(
         node,
         true,
         true,
-        &mut seen_specs,
+        &mut seen_shared,
         &mut seen_patterns,
         &mut seen_view_patterns,
     )
@@ -3897,8 +3906,8 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
 
 /// Bytes copied when cloning a cached [`Node`] into a cursor (`exists_streams`, `drain`).
 /// Counts all owned node, table, expression, and `Kind` storage via [`super::checked_layout`],
-/// while excluding `Arc`-shared `ExistsSpec`, `PreparedGraphNames`, `PreparedGraphBranches`,
-/// and `Value` backing that `Node::clone` shares.
+/// while excluding `Arc`-shared `CompoundPath`, `ExistsSpec`, `PreparedGraphNames`,
+/// `PreparedGraphBranches`, and `Value` backing that `Node::clone` shares.
 fn cloned_plan_bytes(node: &Node) -> u64 {
     fn node_count(node: &Node) -> u64 {
         let extra = match &node.kind {
@@ -10026,6 +10035,65 @@ mod retained_variable_tests {
             drop(ctx);
             assert_eq!(pool.granted(), 0, "depth {depth}: pool grant leaked");
         }
+    }
+
+    #[test]
+    fn compound_program_is_shared_with_a_tightly_budgeted_drain() {
+        use crate::io::{RdfFormat, Source};
+        use crate::store::Store;
+        let store = Store::in_memory(Default::default());
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:s> <urn:p> <urn:o> .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let excluded = (1..768)
+            .map(|i| format!("<urn:q{i}>"))
+            .collect::<Vec<_>>()
+            .join("|");
+        let q = format!("SELECT ?o {{ <urn:s> (!(<urn:p>|{excluded}))+ ?o }}");
+        let parsed = super::super::parse_query(&q, None, &[]).unwrap();
+        let opts = QueryOptions {
+            max_memory_bytes: Some(64 << 20),
+            ..Default::default()
+        };
+        let prepared = super::super::prepare_query(store.snapshot(), &parsed, &opts, None).unwrap();
+        let ctx = &prepared.ctx;
+        ctx.share_batch_credit().unwrap();
+        let mut path = &prepared.node;
+        while !matches!(path.kind, Kind::Path { .. }) {
+            path = &path.children[0];
+        }
+        let mut shallow = path.clone();
+        let Kind::Path { spec, .. } = &mut shallow.kind else {
+            unreachable!()
+        };
+        let program = spec.compound.take().unwrap();
+        assert_eq!(program.excluded.len(), 768);
+        // Compare two clones so spare capacity in the original plan's
+        // description does not contribute to the difference.
+        assert_eq!(
+            plan_bytes(&path.clone()),
+            plan_bytes(&shallow) + program.backing_bytes()
+        );
+        let copy = cloned_plan_bytes(&shallow);
+        assert_eq!(cloned_plan_bytes(path), copy);
+        // Two candidates can retain the same Arc at the same time.
+        let mut pair = Node::empty(Vec::new());
+        pair.children = vec![path.clone(), shallow];
+        let once = plan_bytes(&pair);
+        pair.children[1] = path.clone();
+        assert_eq!(plan_bytes(&pair), once);
+        drop(pair);
+        let _cached = OwnedCharge::new(ctx, plan_bytes(path)).unwrap();
+        // The only edge is excluded, so the walk needs no output batch.
+        // Leave less than the exclusion array beyond the cloned node.
+        let _pressure = OwnedCharge::new(ctx, ctx.memory_remaining() - copy - 4096).unwrap();
+        let before = ctx.live_bytes();
+        drain(ctx, path, &mut |_| panic!("excluded edge")).unwrap();
+        assert_eq!(ctx.live_bytes(), before);
     }
 
     #[test]

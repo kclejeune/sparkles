@@ -155,7 +155,7 @@ impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher> Storage for hashbrown::
     }
 }
 
-/// The rows a rebuild of a [`Rows`] table moves between checks for cancellation.
+/// The entries a table rebuild moves between checks for cancellation.
 const REBUILD_CHUNK: usize = 1024;
 
 /// The fewest entries a charged vector allocates when it grows.
@@ -551,6 +551,37 @@ impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher, A: Account>
         }
         let grown = table_growth::<T>(self.value.len(), self.value.capacity(), more);
         self.grow(grown, grown, |s| s.try_reserve(more).map_err(|_| no_room()))
+    }
+
+    /// Grow a set of copyable keys in bounded chunks. Keep the old table
+    /// intact until the last check so interruption releases only the new one.
+    pub(super) fn reserve_checked(
+        &mut self,
+        more: usize,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()>
+    where
+        T: Copy,
+        S: Clone,
+    {
+        let grown = self.growth(more);
+        if grown == 0 {
+            return Ok(());
+        }
+        self.grow(grown, grown, |old| {
+            let room = old.len().checked_add(more).ok_or_else(no_room)?;
+            let mut fresh = hashbrown::HashSet::with_hasher(old.hasher().clone());
+            fresh.try_reserve(room).map_err(|_| no_room())?;
+            for (i, &key) in old.iter().enumerate() {
+                if i.is_multiple_of(REBUILD_CHUNK) {
+                    check()?;
+                }
+                fresh.insert(key);
+            }
+            check()?;
+            *old = fresh;
+            Ok(())
+        })
     }
 
     /// Add an entry to room that [`Self::reserve`] made. Returns whether it was new.

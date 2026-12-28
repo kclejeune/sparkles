@@ -468,6 +468,16 @@ pub struct CompoundPath {
     pub(super) identity: Identity,
 }
 
+impl CompoundPath {
+    const HEADER_BYTES: u64 = (size_of::<Self>() + 2 * size_of::<usize>()) as u64;
+
+    pub(super) fn backing_bytes(&self) -> u64 {
+        Self::HEADER_BYTES
+            .saturating_add((self.code.capacity() * size_of::<PathStep>()) as u64)
+            .saturating_add((self.excluded.capacity() * size_of::<u64>()) as u64)
+    }
+}
+
 /// Where a step can succeed without traversing an edge.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Identity {
@@ -7155,14 +7165,15 @@ impl<'a> Planner<'a> {
         let mut excluded = self.planning_vec()?;
         code.push(PathStep::Accept)?;
         let first = compile(self, inner, reverse, 0, &mut code, &mut excluded)?;
-        self.admit_payload(|layout| {
-            layout.slots::<CompoundPath>(1)?;
-            layout.slots::<usize>(2)
-        })?;
         let (code, instructions) = code.into_parts();
         let (excluded, terms) = excluded.into_parts();
-        for credit in [instructions, terms].into_iter().flatten() {
-            self.retain_planning(credit);
+        // Join selection can retire the input nodes while a candidate still
+        // shares the program. Keep its credit outside the input node layouts.
+        if let Some(shared) = self.branch_shared_payload.borrow_mut().as_mut() {
+            shared.grow_by(CompoundPath::HEADER_BYTES)?;
+            for credit in [instructions, terms].into_iter().flatten() {
+                shared.merge(credit);
+            }
         }
         Ok(Some(Arc::new(CompoundPath {
             code,

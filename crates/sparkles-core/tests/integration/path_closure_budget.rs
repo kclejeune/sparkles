@@ -139,6 +139,39 @@ fn unbound_alternative_charges_the_walk_from_a_hub() {
         };
         assert!(rows[0][0].starts_with("\"20000\""), "{mode:?}: {rows:?}");
     }
+
+    // Star emits an identity for every leaf, so we can observe the retained
+    // state between starts. The hub sorts first and grows a multi-MiB table.
+    // Holding that table across all leaves would clear it 20,000 times.
+    let QueryExecution::Select(mut cursor) = query_execution(
+        store.snapshot(),
+        "SELECT ?s ?t WHERE { ?s (<urn:r>|<urn:d>)* ?t }",
+        &ample,
+        &sparkles_core::sparql::CursorOptions {
+            batch_rows: 128,
+            ..Default::default()
+        },
+        ExecutionMode::Streaming,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let meter = cursor.memory_meter();
+    let mut rows = 0;
+    let mut hub_bytes = 0;
+    while let Some(batch) = cursor.next_batch().unwrap() {
+        rows += batch.len();
+        if rows <= 20_001 {
+            hub_bytes = hub_bytes.max(meter.live_bytes());
+        } else if rows > 20_002 {
+            assert!(
+                meter.live_bytes() < 1 << 20,
+                "leaf at row {rows} retained hub state"
+            );
+        }
+    }
+    assert!(hub_bytes > 2 << 20);
+    assert_eq!(rows, 40_001);
 }
 
 #[test]

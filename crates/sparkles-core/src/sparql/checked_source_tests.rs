@@ -5005,6 +5005,37 @@ fn checked_exists_rebinding_retains_projected_view_patterns_credit() {
 }
 
 #[test]
+fn checked_join_retains_shared_compound_program_credit() {
+    use plan::{ActiveGraph, Kind, Node, Planner};
+
+    fn program_bytes(node: &Node) -> u64 {
+        if let Kind::Path { spec, .. } = &node.kind {
+            return spec.compound.as_ref().unwrap().backing_bytes();
+        }
+        node.children.iter().map(program_bytes).sum()
+    }
+
+    let data = physical_default(&store());
+    let ctx = validation_query_context(&data, opts()).unwrap();
+    let prep = ctx.source_preparation.as_ref().unwrap();
+    let query = "SELECT ?s ?o { { ?s (<urn:p>/^<urn:p>)+ ?o } { ?s <urn:p> ?v } }";
+    let Query::Select { pattern, .. } = parse_query(query, None, &[]).unwrap() else {
+        unreachable!();
+    };
+    let mut planner = Planner::new(&ctx);
+    let plan = planner
+        .plan(&pattern, &ActiveGraph::Default, Vec::new())
+        .unwrap();
+    let held = planner.take_root_payload().unwrap();
+    drop(planner);
+    let shared = program_bytes(&plan);
+    assert!(shared > 0);
+    let mut owned = checked_layout::Layout::retained(prep);
+    owned.node(&plan).unwrap();
+    assert_eq!(held.bytes(), owned.bytes() + shared);
+}
+
+#[test]
 fn checked_graph_branches_not_double_charged_in_plan_bytes() {
     use plan::{ActiveGraph, Planner};
     use std::fmt::Write;
