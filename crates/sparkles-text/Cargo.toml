@@ -31,7 +31,6 @@ tempfile = { workspace = true, optional = true }
 windows-sys.workspace = true
 
 [features]
-default = []
 text = [
     "dep:tantivy",
     "dep:scoped-tls-hkt",

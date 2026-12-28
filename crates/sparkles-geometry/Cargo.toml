@@ -27,7 +27,6 @@ rand.workspace = true
 tempfile.workspace = true
 
 [features]
-default = []
 geo = [
     "dep:georust",
     "dep:geo-index",

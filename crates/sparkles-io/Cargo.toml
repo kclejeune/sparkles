@@ -41,7 +41,6 @@ proptest.workspace = true
 sparesults.workspace = true
 
 [features]
-default = []
 # zstd inputs, dumps and backups (libzstd, a C build)
 zstd = ["dep:zstd"]
 # brotli inputs, dumps and backups (pure Rust)
