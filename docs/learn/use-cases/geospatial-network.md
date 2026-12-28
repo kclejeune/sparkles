@@ -20,7 +20,7 @@ flowchart TD
 ```
 
 - **Spatial assets:** `grid:Substation` nodes carry WGS 84 `geo:wktLiteral` geometries (or GeoJSON, GML, KML) indexed in a Hilbert R-tree for k-NN, bounding-box, and topological filters.
-- **Weighted RDF 1.2 edges:** directed `grid:feeds` edges store numeric `grid:km` lengths directly as RDF 1.2 annotations (introduced in [Chapter 2](../learn/statements-and-provenance.md)), avoiding intermediate edge-wrapper nodes.
+- **Weighted RDF 1.2 edges:** directed `grid:feeds` edges store numeric `grid:km` lengths directly as RDF 1.2 annotations (introduced in [Chapter 2](../statements-and-provenance.md)), avoiding intermediate edge-wrapper nodes.
 - **Single-commit routing:** `SERVICE path:search` runs Dijkstra or Yen's k-shortest paths over edge weights against the same snapshot read by the GeoSPARQL subquery.
 
 ```turtle
@@ -71,7 +71,7 @@ ORDER BY ?hop
 
 Running weakly connected components and betweenness centrality over the same commit flags isolated islands and single-point feeder choke points. In Explore, the offline MapLibre GL JS view (`Shift+M`) plots located stations with predicate-colored great-circle arcs.
 
-![Explore Map view rendering located links as predicate-colored great-circle arcs](../images/map-arcs.png)
+![Explore Map view rendering located links as predicate-colored great-circle arcs](../../images/map-arcs.png)
 
 ## Tradeoffs and limits
 
@@ -83,7 +83,7 @@ Running weakly connected components and betweenness centrality over the same com
 
 Open `/ui/datasets?demo=geo-demo` on a running server to seed `geo-demo` with four substations, weighted feeders, starter proximity and routing queries, and a direct link to Explore's map view.
 
-- [Text, vector, entity, and spatial search](../features/search-and-spatial.md)
-- [Paths and graph algorithms](../features/paths-and-graph-algorithms.md)
-- [Query, explore, and analytics](../features/ui-query-and-explore.md)
-- [GeoSPARQL benchmarks](../benchmarks/spatial/README.md)
+- [Text, vector, entity, and spatial search](../../features/search-and-spatial.md)
+- [Paths and graph algorithms](../../features/paths-and-graph-algorithms.md)
+- [Query, explore, and analytics](../../features/ui-query-and-explore.md)
+- [GeoSPARQL benchmarks](../../benchmarks/spatial/README.md)

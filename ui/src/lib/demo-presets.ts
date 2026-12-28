@@ -1,6 +1,6 @@
 // The demo datasets the Datasets page loads in one step: a small RDF document, starter
 // queries that return rows on it, and the page to look at next. They follow the worked
-// examples of docs/use-cases, so a reader can try a page without a terminal. Every name,
+// examples of docs/learn/use-cases, so a reader can try a page without a terminal. Every name,
 // place and figure is made up.
 
 import type { TextConfig } from './api';

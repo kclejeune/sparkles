@@ -5,7 +5,7 @@ description: HTTP request and response contracts for Fuseki-compatible SPARQL an
 # Sparkles HTTP API
 
 Sparkles accepts standard SPARQL and Graph Store requests from Fuseki clients.
-Check the [Fuseki migration guide](compare/fuseki-and-jena.md) for
+Check the [Fuseki migration guide](get-started/migration/fuseki-and-jena.md) for
 configuration, limits and unsupported extensions. The `/$/…` extensions provide dataset administration, history, search
 configuration, validation and agent services. The sections below are grouped by area,
 from the server and its datasets through queries, history, search, reasoning and

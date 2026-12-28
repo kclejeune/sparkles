@@ -64,7 +64,7 @@ ORDER BY DESC(?score)
 
 In `auto` Ask mode, thematic questions route to map-reduce over Leiden community reports while specific lookups stay on local SPARQL. Explore's Communities view maps clusters beside their cited summaries.
 
-![Explore overview showing seven GraphRAG communities with the selected report](../images/explore-communities.png)
+![Explore overview showing seven GraphRAG communities with the selected report](../../images/explore-communities.png)
 
 ## Tradeoffs and limits
 
@@ -77,7 +77,7 @@ In `auto` Ask mode, thematic questions route to map-reduce over Leiden community
 
 Open `/ui/datasets?demo=docqa-demo` on a running server to seed `docqa-demo` with public and internal claim graphs, a full-text index on `spk:quote`, starter queries, and a direct link to Search's Memory tab.
 
-- [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md)
-- [MCP server and grounded Ask](../features/mcp-and-ask.md)
-- [Text, vector, entity, and spatial search](../features/search-and-spatial.md)
-- [Access control and security](../deploy/access-control.md)
+- [Agent memory, GraphRAG, and ingestion](../../features/agent-memory-and-graphrag.md)
+- [MCP server and grounded Ask](../../features/mcp-and-ask.md)
+- [Text, vector, entity, and spatial search](../../features/search-and-spatial.md)
+- [Access control and security](../../deploy/access-control.md)

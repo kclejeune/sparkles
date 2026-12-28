@@ -38,4 +38,4 @@ Chapters 1 through 6 build on one small software-operations graph: services, dat
 | 4. [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) | Schema-as-data, RDFS hierarchies, SKOS, OWL 2 axioms, and the open-world assumption. |
 | 5. [Inference, profiles, and proofs](reasoning-and-proofs.md) | Materialization versus query-time rules, proof trees, contradictions, and OWL 2 profiles. |
 | 6. [Validation with SHACL and ShEx](validation-and-shapes.md) | Closed-world contracts, SHACL shapes, ShEx schemas, and write-time guards. |
-| 7. [Applied use cases](../use-cases/README.md) | Five complete architectures tying Chapters 1 through 6 together. |
+| 7. [Applied use cases](use-cases/README.md) | Five complete architectures tying Chapters 1 through 6 together. |

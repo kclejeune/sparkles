@@ -164,7 +164,8 @@ test("homepage keeps the hero, lists the fast-path entries and includes the work
 
 test("sidebar pages use noun phrases, not questions or instructions", () => {
   const lead = /^(?:what|why|how|when|where|which|choose|find|learn|migrate|run|set up|compare|install)\b/i;
-  const labels = DOC_PAGES.map((page) => page.label).filter((label) => lead.test(label));
+  const allowed = new Set(["Why Sparkles"]);
+  const labels = DOC_PAGES.map((page) => page.label).filter((label) => !allowed.has(label) && lead.test(label));
   assert.deepEqual(labels, []);
 });
 

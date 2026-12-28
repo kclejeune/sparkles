@@ -4,7 +4,7 @@ description: Curate OWL 2 biomedical ontologies with tiered classification, Manc
 
 # Biomedical ontologies
 
-A single misplaced logical axiom in a disease or anatomy ontology silently drops conditions from clinical cohorts and drug-safety queries. Sparkles combines native OWL 2 classification ([Chapter 5](../learn/reasoning-and-proofs.md)), Manchester DL Query, SHACL metadata validation ([Chapter 6](../learn/validation-and-shapes.md)), and ROBOT-compatible release chains in one versioned store.
+A single misplaced logical axiom in a disease or anatomy ontology silently drops conditions from clinical cohorts and drug-safety queries. Sparkles combines native OWL 2 classification ([Chapter 5](../reasoning-and-proofs.md)), Manchester DL Query, SHACL metadata validation ([Chapter 6](../validation-and-shapes.md)), and ROBOT-compatible release chains in one versioned store.
 
 ## Problem and graph model
 
@@ -56,7 +56,7 @@ sparkles ontology reason --server http://localhost:3030 --dataset bio-demo \
 
 The browser Ontology Workbench compares stated and inferred trees side by side and highlights minimal justifications for unsatisfiable classes.
 
-![Ontology Diff view in Workbench marking an inferred parent edge beside the asserted class tree](../images/ontology-diff.png)
+![Ontology Diff view in Workbench marking an inferred parent edge beside the asserted class tree](../../images/ontology-diff.png)
 
 ## Tradeoffs and limits
 
@@ -68,7 +68,7 @@ The browser Ontology Workbench compares stated and inferred trees side by side a
 
 Open `/ui/datasets?demo=bio-demo` on a running server to seed `bio-demo` with the heart-disorder ontology, a `NamedClassLabelShape` SHACL graph, starter queries, and a direct link to `Myocarditis` in the ontology editor.
 
-- [OWL 2 classification](../features/owl-classification.md)
-- [SHACL, ShEx, and write guards](../features/validation-and-guards.md)
-- [Ontology and schema workbench](../features/ui-ontology-workbench.md)
-- [OWL 2 EL benchmarks](../benchmarks/owl-el.md)
+- [OWL 2 classification](../../features/owl-classification.md)
+- [SHACL, ShEx, and write guards](../../features/validation-and-guards.md)
+- [Ontology and schema workbench](../../features/ui-ontology-workbench.md)
+- [OWL 2 EL benchmarks](../../benchmarks/owl-el.md)

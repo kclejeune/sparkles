@@ -46,7 +46,7 @@ public APIs may change across commits; inspect any installed binary with
 
 ## Compatibility boundaries with peer engines
 
-Detailed migration steps live in [Migrating to Sparkles](compare/migration.md), and
+Detailed migration steps live in [Migrating to Sparkles](get-started/migration/README.md), and
 measured performance comparisons live in [Engine comparison](COMPARISON.md).
 
 ### Apache Jena and Fuseki

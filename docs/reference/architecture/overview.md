@@ -42,7 +42,7 @@ Jena, Fuseki, nor QLever is embedded in the Rust engine; only the JVM binding
 
 Fuseki configuration import (`sparkles config import fuseki`) translates supported
 assembler files into Sparkles flags and settings. Sparkles does not read TDB2 or Lucene
-files directly; see [Apache Jena and Fuseki migration](../../compare/fuseki-and-jena.md).
+files directly; see [Apache Jena and Fuseki migration](../../get-started/migration/fuseki-and-jena.md).
 
 ## Facade boundaries and concurrency model
 

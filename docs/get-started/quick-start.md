@@ -135,4 +135,4 @@ Open any starter query to inspect execution phase timings, tabular results, and 
 - **Versioning and branches:** learn snapshots, time-travel queries, and three-way merges in [Versions and branches](../features/versions-and-branches.md).
 - **RDF and SPARQL fundamentals:** build on the operations graph through six chapters in [The Semantic Web book](../learn/README.md).
 - **Production hardening:** configure authentication, TLS, and resource budgets in [Access control and security](../deploy/access-control.md) and [Configuration and sizing](../deploy/configure.md).
-- **Existing stores:** move data and clients off Fuseki, QLever, Oxigraph, GraphDB, Stardog, or Neo4j in [Migrating to Sparkles](../compare/migration.md).
+- **Existing stores:** move data and clients off Fuseki, QLever, Oxigraph, GraphDB, Stardog, or Neo4j in [Migrating to Sparkles](migration/README.md).

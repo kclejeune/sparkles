@@ -4,7 +4,7 @@ description: Store cited agent memory in per-source graphs with RDF 1.2 provenan
 
 # Cited agent memory
 
-Assistants reading flat Markdown notes repeat stale instructions as soon as infrastructure moves. Sparkles stores every agent claim in a per-source named graph with an RDF 1.2 provenance reifier (introduced in [Chapter 2](../learn/statements-and-provenance.md)), letting teams verify, supersede, and audit facts without an LLM on the memory path.
+Assistants reading flat Markdown notes repeat stale instructions as soon as infrastructure moves. Sparkles stores every agent claim in a per-source named graph with an RDF 1.2 provenance reifier (introduced in [Chapter 2](../statements-and-provenance.md)), letting teams verify, supersede, and audit facts without an LLM on the memory path.
 
 ## Problem and graph model
 
@@ -59,7 +59,7 @@ curl -X POST http://localhost:3030/ops-demo/recall \
 
 The browser Memory tab displays live values beside retired supersession chains, quotes, and review actions, while historical `--at` queries replay what an agent knew at any earlier commit.
 
-![Explore Memory tab showing cited facts, review status, quotes, and supersession timeline](../images/memory-facts.png)
+![Explore Memory tab showing cited facts, review status, quotes, and supersession timeline](../../images/memory-facts.png)
 
 ## Tradeoffs and limits
 
@@ -71,7 +71,7 @@ The browser Memory tab displays live values beside retired supersession chains, 
 
 Open `/ui/datasets?demo=ops-demo` on a running server to seed `ops-demo` (shared with software operations) with superseded billing-region claims, starter queries, and a direct link to Billing's Memory tab.
 
-- [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md)
-- [MCP server and grounded Ask](../features/mcp-and-ask.md)
-- [Versions and branches](../features/versions-and-branches.md)
-- [SHACL, ShEx, and write guards](../features/validation-and-guards.md)
+- [Agent memory, GraphRAG, and ingestion](../../features/agent-memory-and-graphrag.md)
+- [MCP server and grounded Ask](../../features/mcp-and-ask.md)
+- [Versions and branches](../../features/versions-and-branches.md)
+- [SHACL, ShEx, and write guards](../../features/validation-and-guards.md)

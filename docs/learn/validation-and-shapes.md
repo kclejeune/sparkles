@@ -142,4 +142,4 @@ Protected branches extend that check into a **gate suite** combining SHACL, ShEx
 
 See [SHACL, ShEx, and write guards](../features/validation-and-guards.md) for live server guard setup, OWL-compiled guards, data quality timelines, and schema drafting.
 
-Continue to [Chapter 7: Applied use cases](../use-cases/README.md) to see how RDF 1.2, SPARQL, reasoning, and validation combine across five real-world architectures.
+Continue to [Chapter 7: Applied use cases](use-cases/README.md) to see how RDF 1.2, SPARQL, reasoning, and validation combine across five real-world architectures.

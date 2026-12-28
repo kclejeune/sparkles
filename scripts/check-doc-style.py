@@ -63,14 +63,12 @@ CONFORMING = (
     "docs/CAPABILITIES.md",
     "docs/COMPARISON.md",
     "docs/FEATURES.md",
-    "docs/compare",
     "docs/contributing",
     "docs/deploy",
     "docs/features",
     "docs/get-started",
     "docs/learn",
     "docs/reference/README.md",
-    "docs/use-cases",
 )
 
 # Working notes, specs, engineering records and raw runs are not product documentation.
@@ -89,14 +87,14 @@ TASK_WORDS = 1200
 BUDGETS = {
     "docs/README.md": LANDING_WORDS,
     "docs/get-started/README.md": LANDING_WORDS,
-    "docs/use-cases/README.md": LANDING_WORDS,
+    "docs/learn/use-cases/README.md": LANDING_WORDS,
     "docs/features/README.md": LANDING_WORDS,
     "docs/learn/README.md": LANDING_WORDS,
     "docs/deploy/README.md": LANDING_WORDS,
     "docs/reference/README.md": LANDING_WORDS,
 }
 # Directories that hold only task and concept pages.
-TASK_DIRS = ("docs/compare/", "docs/get-started/", "docs/use-cases/", "docs/features/", "docs/learn/", "docs/deploy/")
+TASK_DIRS = ("docs/get-started/", "docs/features/", "docs/learn/", "docs/deploy/")
 
 CELL_WORDS = 35
 ROW_WORDS = 80
@@ -187,8 +185,8 @@ DASH = re.compile(r"—|(?<=\s)(?:–|--)(?=\s)")
 LABEL = re.compile(r"^(?:\*\*[^*\n]+(?:[:.]\*\*|\*\*:)|[ \t]*(?:[-*+]|\d+[.)])[ \t]+\*\*[^*\n]+\.\*\*)(?=\s)", re.MULTILINE)
 CONTRAST = re.compile(r"\brather than\b|, not\b", re.IGNORECASE)
 
-# The names of the site's sections, which readers know as labels.
-SECTION_NAMES = {"get started", "learn", "compare", "deploy"}
+# The names of the site's sections and standard intro labels, which readers know as labels.
+SECTION_NAMES = {"get started", "learn", "compare", "deploy", "why sparkles"}
 QUESTION = re.compile(r"(?:what|why|how(?!-)|when|where|who|which|whether|is|are|does|can|should)\b|.*\?$", re.IGNORECASE)
 # The second list holds verbs that are also nouns, so an article or preposition decides.
 INSTRUCTION = re.compile(

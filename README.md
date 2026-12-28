@@ -24,7 +24,7 @@ Pick a focused path to try one part of Sparkles, or follow the [quick start](doc
 |---|---|---|
 | Ontology curators | Tour the [ontology workbench](docs/features/ui-ontology-workbench.md) and [UI tour](docs/features/ui-tour.md) to edit OWL 2 classes, SKOS vocabularies, and SHACL shapes on branches. | Run [OWL 2 reasoning](docs/features/reasoning-and-rules.md) and gate merges with [SHACL and ShEx](docs/features/validation-and-guards.md). |
 | Application developers | Follow the [quick start](docs/get-started/quick-start.md) or run the [local and HTTP quickstart](#getting-started) below, then check [installation options](docs/get-started/install.md). | Configure production servers in [Deploy](docs/deploy/README.md) or embed a library from [language libraries](docs/reference/libraries/README.md). |
-| AI developers | Connect cited memory and scoped MCP tools in [MCP server and grounded Ask](docs/features/mcp-and-ask.md) and read the [agent memory use case](docs/use-cases/agent-memory.md). | Review [document QA and GraphRAG](docs/use-cases/document-qa-graphrag.md) and check memory grants before enabling writes. |
+| AI developers | Connect cited memory and scoped MCP tools in [MCP server and grounded Ask](docs/features/mcp-and-ask.md) and read the [agent memory use case](docs/learn/use-cases/agent-memory.md). | Review [document QA and GraphRAG](docs/learn/use-cases/document-qa-graphrag.md) and check memory grants before enabling writes. |
 
 ## Design principles
 
@@ -33,7 +33,7 @@ querying, reasoning, and authoring:
 
 - **Shared core across CLI, server, and bindings:** storage, querying, reasoning,
   validation, search, and versioning run in one Jena-inspired Rust core, giving the CLI,
-  [Fuseki-compatible HTTP server](docs/compare/fuseki-and-jena.md), MCP
+  [Fuseki-compatible HTTP server](docs/get-started/migration/fuseki-and-jena.md), MCP
   server, and [Apache Jena, rdflib, and RDF/JS libraries](docs/reference/libraries/README.md)
   identical semantics.
 - **Performance as a foundation:** compressed columnar storage, streaming execution with
@@ -175,18 +175,18 @@ any server holding `sparkles.lock` before running a local command on the same di
 and pass a different `--port` if port `3030` is busy.
 
 Continue with the [quick start](docs/get-started/quick-start.md) to preview a graph change
-before committing, or browse [applied use cases](docs/use-cases/README.md).
+before committing, or browse [applied use cases](docs/learn/use-cases/README.md).
 
 ## Documentation
 
 | Section | Contents |
 |---|---|
-| [Get started](docs/get-started/README.md) | Product overview, [installation](docs/get-started/install.md), [quick start](docs/get-started/quick-start.md), and [migration guides](docs/compare/migration.md). |
+| [Get started](docs/get-started/README.md) | Product overview, [why Sparkles](docs/get-started/why-sparkles.md), [installation](docs/get-started/install.md), [quick start](docs/get-started/quick-start.md), and [migration guides](docs/get-started/migration/README.md). |
 | [Features](docs/features/README.md) | Web workbench, storage, branches, SPARQL, search, reasoning, validation, AI, CLI, and LSP. |
 | [Deployment and configuration](docs/deploy/README.md) | Deployment options, configuration, access control, backups, replication, monitoring, and upgrades. |
 | [Reference](docs/reference/README.md) | [CLI](docs/reference/cli.md), [HTTP API](docs/reference/http-api.md), [configuration](docs/reference/configuration.md), [libraries](docs/reference/libraries/README.md), [architecture](docs/reference/architecture/overview.md), [standards](docs/CAPABILITIES.md), and [limits](docs/reference/limits.md). |
 | [Benchmarks](docs/BENCHMARKS.md) | Headline numbers, [engine comparison](docs/COMPARISON.md), per-workload suites, and [running benchmarks](docs/BENCHMARKING.md). |
-| [Learn](docs/learn/README.md) | Six-chapter Semantic Web book covering RDF 1.2, SPARQL, OWL, proofs, SHACL, ShEx, and [use cases](docs/use-cases/README.md). |
+| [Learn](docs/learn/README.md) | Six-chapter Semantic Web book covering RDF 1.2, SPARQL, OWL, proofs, SHACL, ShEx, and [use cases](docs/learn/use-cases/README.md). |
 | [Development & roadmap](docs/DEVELOPMENT.md) | Repository layout, builds, test suites, [roadmap](docs/ROADMAP.md), and [design specs](docs/specs/README.md). |
 
 Browse [the full documentation index](docs/README.md) or read the published site at <https://sparkles.kclj.io>.

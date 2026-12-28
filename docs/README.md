@@ -12,8 +12,8 @@ with a database, an OWL 2 reasoner, and an ontology workbench. The same pages ar
 
 ### Get started
 
-[Overview](get-started/README.md), [installation](get-started/install.md),
-[quick start](get-started/quick-start.md), and [migration guides](compare/migration.md).
+[Overview](get-started/README.md), [why Sparkles](get-started/why-sparkles.md), [installation](get-started/install.md),
+[quick start](get-started/quick-start.md), and [migration guides](get-started/migration/README.md).
 
 ### Features
 
@@ -38,7 +38,7 @@ reports.
 ### Learn
 
 [The Semantic Web book](learn/README.md) across six sequential chapters plus
-[applied use cases](use-cases/README.md).
+[applied use cases](learn/use-cases/README.md).
 
 ## Contributing
 

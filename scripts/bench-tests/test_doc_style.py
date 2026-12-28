@@ -94,7 +94,7 @@ class PageRules(unittest.TestCase):
                       "Configure", "Load the data", "Test the query", "Install a server", "Browse the guides", "Use it with Jena"):
             with self.subTest(title=title):
                 self.assertEqual(found(page(f"## {title}\n")), [(3, "title")])
-        for title in ("Get started", "Limits", "Use cases", "How-to guides", "Load balancing", "Install", "Test suites", "Preview limits", "Restore points", "Find results", "Write previews",
+        for title in ("Get started", "Why Sparkles", "Limits", "Use cases", "How-to guides", "Load balancing", "Install", "Test suites", "Preview limits", "Restore points", "Find results", "Write previews",
                       "Open standards", "Restoring a backup", "Query path", "Compare"):
             with self.subTest(title=title):
                 self.assertEqual(found(page(f"## {title}\n")), [])

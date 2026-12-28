@@ -19,8 +19,8 @@ previews the workbench, and highlights benchmark charts without repeating guide 
 
 ### Get Started
 
-- Owns `docs/get-started/` (`README.md`, `install.md`, `quick-start.md`) and the migration
-  playbooks under `docs/compare/`.
+- Owns `docs/get-started/` (`README.md`, `why-sparkles.md`, `install.md`, `quick-start.md`)
+  and the migration playbooks under `docs/get-started/migration/`.
 - Provides user-type fast paths, direct install commands, a three-minute quick start, and
   per-engine migration checklists.
 
@@ -58,7 +58,7 @@ previews the workbench, and highlights benchmark charts without repeating guide 
 ### Learn
 
 - Owns `docs/learn/` (a six-chapter sequential Semantic Web book on one running operations
-  graph) and `docs/use-cases/` (Chapter 7 applied architectures), plus
+  graph) and `docs/learn/use-cases/` (Chapter 7 applied architectures), plus
   `docs/examples/resource-catalog/`.
 
 ## Moving or retiring pages

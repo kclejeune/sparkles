@@ -4,7 +4,7 @@ description: Trace vulnerability blast radius across service dependencies and pa
 
 # Software operations
 
-Security incidents stall when teams cannot tell which services depend on a vulnerable package, which team owns each service, and how exposure changed after patching. Expanding on the operations catalog from [Chapters 1 through 6](../learn/README.md), Sparkles stores services, dependencies, aliases, and advisories in one versioned graph for exact blast-radius queries and pre-patch audits.
+Security incidents stall when teams cannot tell which services depend on a vulnerable package, which team owns each service, and how exposure changed after patching. Expanding on the operations catalog from [Chapters 1 through 6](../README.md), Sparkles stores services, dependencies, aliases, and advisories in one versioned graph for exact blast-radius queries and pre-patch audits.
 
 ## Problem and graph model
 
@@ -52,7 +52,7 @@ GET  /{ds}/diff?from=snapshot:pre-patch&to=head
 
 In the browser, `/ui/datasets/{name}/merge` groups conflicting changes by subject so reviewers inspect per-triple choices before committing.
 
-![Merge preview comparing a branch against main with per-triple conflict choices before commit](../images/merge.png)
+![Merge preview comparing a branch against main with per-triple conflict choices before commit](../../images/merge.png)
 
 ## Tradeoffs and limits
 
@@ -64,7 +64,7 @@ In the browser, `/ui/datasets/{name}/merge` groups conflicting changes by subjec
 
 Open `/ui/datasets?demo=ops-demo` on a running server to seed `ops-demo` with the service catalog, monitoring alias graphs, OWL deployment policy, and starter queries for advisory exposure and regulated regions.
 
-- [Paths and graph algorithms](../features/paths-and-graph-algorithms.md)
-- [Versions and branches](../features/versions-and-branches.md)
-- [Reasoning and rules](../features/reasoning-and-rules.md)
-- [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md)
+- [Paths and graph algorithms](../../features/paths-and-graph-algorithms.md)
+- [Versions and branches](../../features/versions-and-branches.md)
+- [Reasoning and rules](../../features/reasoning-and-rules.md)
+- [Agent memory, GraphRAG, and ingestion](../../features/agent-memory-and-graphrag.md)
