@@ -111,7 +111,7 @@ jobs:
         run: |
           mbx fmt --all --check
           mbx fmt --manifest-path crates/sparkles-py/Cargo.toml --check
-          mbx fmt --manifest-path crates/sparkles-ffi/Cargo.toml --check
+          mbx fmt --manifest-path crates/sparkles-ffi/Cargo.toml -p sparkles-ffi -p sparkles-ffi-bindgen --check
           mbx fmt --manifest-path crates/sparkles-node/Cargo.toml --check
       - name: shfmt and shellcheck
         if: ${{ !cancelled() }}

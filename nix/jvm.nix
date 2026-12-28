@@ -47,6 +47,13 @@ let
     strictDeps = true;
     sourceRoot = "source/crates/sparkles-ffi";
     cargoVendorDir = ffiVendorDir;
+    # Keep the generator's features out of the cdylib in both layers. Crane installs
+    # the library and binary from the combined Cargo build log.
+    buildPhaseCargoCommand = ''
+      cargoBuildLog=$(mktemp cargoBuildLogXXXX.json)
+      cargoWithProfile build --locked -p sparkles-ffi --lib --message-format json-render-diagnostics > "$cargoBuildLog"
+      cargoWithProfile build --locked -p sparkles-ffi-bindgen --message-format json-render-diagnostics >> "$cargoBuildLog"
+    '';
   };
 
   ffiDeps = craneLib.buildDepsOnly (
@@ -56,7 +63,6 @@ let
         bindingCrate = "sparkles-ffi";
         cargoLock = ../crates/sparkles-ffi/Cargo.lock;
       };
-      buildPhaseCargoCommand = "cargoWithProfile build --locked --features bindgen";
       doCheck = false;
     }
   );
@@ -72,8 +78,6 @@ let
       src = ffiSrc;
       postPatch = sources.bindingExampleStubs ffiDeps.src;
       cargoArtifacts = ffiDeps;
-      # one build makes the library and the generator; the feature only adds the generator
-      cargoExtraArgs = "--locked --features bindgen";
       # the crate's tests run in `mise run jvm:rust-test`; the jar's check exercises the library
       doCheck = false;
 

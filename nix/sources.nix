@@ -56,6 +56,8 @@ let
       ../crates/sparkles-reasoner/vocab
     ];
     sparkles-ffi = [
+      ../crates/sparkles-ffi/bindgen/Cargo.toml
+      ../crates/sparkles-ffi/bindgen/src
       ../crates/sparkles-ffi/bindgen.toml
       ../crates/sparkles-ffi/uniffi.toml
     ];
@@ -1232,9 +1234,6 @@ let
   missingBindingDeps = missingFromClosure {
     crates = bindingDepCrates;
     roots = bindingRoots;
-    extraFeatures = {
-      sparkles-ffi = [ "bindgen" ];
-    };
   };
   missingFmtWasm = missingFromClosure {
     crates = fmtWasmCrates;
@@ -1312,6 +1311,7 @@ let
             vendorManifestFileset
             (crateManifestFileset bindingCrate)
           ]
+          ++ lib.optional (bindingCrate == "sparkles-ffi") (crateManifestFileset "sparkles-ffi/bindgen")
           ++ map crateManifestFileset bindingDepCrates
         );
       };

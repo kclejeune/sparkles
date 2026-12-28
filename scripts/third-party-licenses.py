@@ -236,7 +236,7 @@ DATA_NOTICES = {
 }
 
 
-def metadata(target, manifest=os.path.join(ROOT, "Cargo.toml"), locked=True):
+def metadata(target, manifest=os.path.join(ROOT, "Cargo.toml"), locked=True, features=()):
     """`cargo metadata` for a platform. Without `locked`, cargo may add what the
     manifest needs to its lock file first."""
     out = subprocess.run(
@@ -246,6 +246,7 @@ def metadata(target, manifest=os.path.join(ROOT, "Cargo.toml"), locked=True):
             "--format-version",
             "1",
             *(["--locked"] if locked else []),
+            *features,
             "--filter-platform",
             target,
             "--manifest-path",
@@ -498,7 +499,10 @@ def main():
         crate = os.path.join(ROOT, "crates", "sparkles-ffi")
         pkgs = {}
         for t in BINDING_TARGETS:
-            meta = metadata(t, os.path.join(crate, "Cargo.toml"), locked=check)
+            # Metadata unifies workspace features. Enable only the library's defaults
+            # so the jar's notices exclude the generator's CLI and Cargo dependencies.
+            meta = metadata(t, os.path.join(crate, "Cargo.toml"), locked=check,
+                            features=("--no-default-features", "--features", "sparkles-ffi/default"))
             for p in linked(meta, "sparkles-ffi"):
                 pkgs[p["id"]] = p
         text = render(pkgs.values(), JAR_INTRO, "crates/sparkles-ffi/Cargo.lock")

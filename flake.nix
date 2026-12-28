@@ -286,7 +286,7 @@
                 cargoExtraArgs = "--all";
                 postBuild = ''
                   cargo fmt --manifest-path crates/sparkles-py/Cargo.toml -- --check
-                  cargo fmt --manifest-path crates/sparkles-ffi/Cargo.toml -- --check
+                  cargo fmt --manifest-path crates/sparkles-ffi/Cargo.toml -p sparkles-ffi -p sparkles-ffi-bindgen -- --check
                   cargo fmt --manifest-path crates/sparkles-node/Cargo.toml -- --check
                 '';
               };

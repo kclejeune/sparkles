@@ -1,0 +1,22 @@
+[package]
+name = "sparkles-ffi-bindgen"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+uniffi.workspace = true
+
+# The license inventory resolves only the library's defaults across this workspace.
+[features]
+default = ["cli"]
+cli = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[lints]
+workspace = true

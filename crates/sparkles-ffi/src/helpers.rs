@@ -29,7 +29,6 @@ pub fn build_info() -> FfiResult<Vec<u8>> {
         "text",
         "geo",
         "mimalloc",
-        "bindgen",
         "algorithm-test-probe",
     ];
     encode(&sparkles_binding_support::build_info::build_info(

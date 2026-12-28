@@ -166,6 +166,8 @@ ffi = [
   "crates/sparkles-ffi/*.toml",
   "crates/sparkles-ffi/Cargo.lock",
   "crates/sparkles-ffi/src/**",
+  "crates/sparkles-ffi/bindgen/Cargo.toml",
+  "crates/sparkles-ffi/bindgen/src/**",
   "crates/sparkles-ffi/examples/**",
   "crates/sparkles-ffi/include/**",
   "crates/sparkles-ffi/tests/**",
@@ -459,7 +461,7 @@ depends = ["ui:fmt", "node:fmt"]
 run = [
   "mbx fmt --all",
   "mbx fmt --manifest-path crates/sparkles-py/Cargo.toml",
-  "mbx fmt --manifest-path crates/sparkles-ffi/Cargo.toml",
+  "mbx fmt --manifest-path crates/sparkles-ffi/Cargo.toml -p sparkles-ffi -p sparkles-ffi-bindgen",
   "mbx fmt --manifest-path crates/sparkles-node/Cargo.toml",
 ]
 
@@ -474,7 +476,7 @@ outputs = []
 run = [
   "mbx fmt --all --check",
   "mbx fmt --manifest-path crates/sparkles-py/Cargo.toml --check",
-  "mbx fmt --manifest-path crates/sparkles-ffi/Cargo.toml --check",
+  "mbx fmt --manifest-path crates/sparkles-ffi/Cargo.toml -p sparkles-ffi -p sparkles-ffi-bindgen --check",
   "mbx fmt --manifest-path crates/sparkles-node/Cargo.toml --check",
 ]
 

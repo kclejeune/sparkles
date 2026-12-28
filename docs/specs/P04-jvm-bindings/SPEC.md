@@ -84,7 +84,7 @@ crates/sparkles-ffi/            the cdylib crate, its own workspace and Cargo.lo
   uniffi.toml                   Kotlin package, library name, cleaner settings
   src/lib.rs                    uniffi::setup_scaffolding!, the exported objects
   src/encode.rs                 the batch encoding of §2.4
-  src/bin/uniffi-bindgen.rs     the bindings generator, built from the same lock
+  bindgen/src/main.rs           the bindings generator, built from the same lock
 jvm/                            the Gradle build (settings.gradle.kts, wrapper, catalog)
   sparkles-jena/                the library
     src/main/kotlin/            the Jena integration and the public API
@@ -116,8 +116,9 @@ The crate uses UniFFI's procedural macros (`uniffi::setup_scaffolding!`,
 next to the Rust code that implements it, and a test cannot drift from a second file.
 UniFFI is pinned to the 0.32 series, which was current when this spec was written
 (0.32.2, released on 2026-09-23). The generated Kotlin and the scaffolding must come from
-the same UniFFI version, and the crate's `uniffi-bindgen` binary guarantees that because
-it is built from the crate's own lock.
+the same UniFFI version. The library and the `sparkles-ffi-bindgen` package share a
+lockfile. Separate Cargo invocations keep the generator's CLI and metadata dependencies
+out of the library.
 
 The cargo features have the server's names, as in P01: `reasoning`, `shacl`, `shex`,
 `text` and `geo`, all on by default, with `zstd` and `brotli` always on. A build without a

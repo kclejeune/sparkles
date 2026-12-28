@@ -36,7 +36,7 @@ class BindingWorkflows(unittest.TestCase):
             for workflow in (JVM, NODE):
                 self.assertIn(f"crates/{crate}/**", workflow.split("  pull_request:")[0])
 
-    def test_jvm_dev_uses_one_build_and_release_keeps_bindgen_separate(self):
+    def test_jvm_dev_and_release_keep_bindgen_separate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
@@ -52,12 +52,12 @@ class BindingWorkflows(unittest.TestCase):
                 subprocess.run(["bash", "scripts/jvm-native.sh"], cwd=root, env=env, check=True)
                 calls = (root / "calls").read_text().splitlines()
                 (root / "calls").unlink()
-                self.assertEqual(len(calls), 1 if profile == "dev" else 2)
-                self.assertIn("--features bindgen --bin uniffi-bindgen", calls[0])
-                self.assertIn(f"--profile {profile} --lib", calls[-1])
-                self.assertIn("--features algorithm-test-probe", calls[-1])
-                if profile == "release":
-                    self.assertNotIn("bindgen", calls[-1])
+                self.assertEqual(len(calls), 2)
+                self.assertIn("-p sparkles-ffi-bindgen", calls[0])
+                self.assertNotIn("--features", calls[0])
+                self.assertIn(f"-p sparkles-ffi --profile {profile} --lib", calls[1])
+                self.assertIn("--features algorithm-test-probe", calls[1])
+                self.assertNotIn("bindgen", calls[1])
 
     def test_jvm_consumers_use_generated_kotlin_from_linux(self):
         self.assertIn("matrix.platform == 'linux-x86_64'", JVM)

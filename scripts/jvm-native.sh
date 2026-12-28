@@ -24,20 +24,14 @@ profile="${JVM_PROFILE:-release}"
 dir=debug
 [ "$profile" = dev ] || dir="$profile"
 
-# In development, compile the engine once for the library and the generator.
-# Release libraries retain their own features and use an unoptimized generator.
+# Separate builds keep UniFFI's CLI and Cargo metadata features out of the library.
+mbx build --locked --manifest-path "$crate/Cargo.toml" --target-dir target -p sparkles-ffi-bindgen
 features=()
-if [ "$profile" = dev ]; then
-  features+=(--features bindgen --bin uniffi-bindgen)
-else
-  mbx build --locked --manifest-path "$crate/Cargo.toml" --target-dir target \
-    --features bindgen --bin uniffi-bindgen
-fi
 if [ "${SPARKLES_JVM_TEST_ALGORITHM_PROBE:-0}" = 1 ]; then
   features+=(--features algorithm-test-probe)
 fi
 mbx build --locked --manifest-path "$crate/Cargo.toml" --target-dir target \
-  --profile "$profile" --lib "${features[@]}"
+  -p sparkles-ffi --profile "$profile" --lib "${features[@]}"
 
 lib="target/$dir/libsparkles_ffi.so"
 [ -e "$lib" ] || lib="target/$dir/libsparkles_ffi.dylib"

@@ -19,16 +19,9 @@ publish = false
 name = "sparkles_ffi"
 crate-type = ["cdylib", "lib"]
 
-[[bin]]
-# the bindings generator, built from this crate's own lock so that the generated Kotlin
-# and the library's scaffolding come from the same UniFFI version
-name = "uniffi-bindgen"
-path = "src/bin/uniffi-bindgen.rs"
-required-features = ["bindgen"]
-
 [dependencies]
 tempfile = "3"
-uniffi = "=0.32.2"
+uniffi.workspace = true
 sparkles = { path = "../sparkles", features = ["zstd", "brotli"] }
 sparkles-binding-support = { path = "../sparkles-binding-support" }
 oxrdf = { version = "0.3", features = ["rdfc-10", "rdf-12"] }
@@ -62,12 +55,17 @@ text = ["sparkles/text"]
 geo = ["sparkles/geo"]
 # mimalloc as the global allocator of the library's own allocations, as in the server
 mimalloc = ["dep:sparkles-alloc"]
-# the uniffi-bindgen binary
-bindgen = ["uniffi/cli"]
 # Private isolated-process test probe. It is absent from default builds.
 algorithm-test-probe = []
 
 [workspace]
+# Share the lockfile but select each package separately to keep generator features
+# out of the native library.
+members = ["bindgen"]
+default-members = ["."]
+
+[workspace.dependencies]
+uniffi = { version = "=0.32.2", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

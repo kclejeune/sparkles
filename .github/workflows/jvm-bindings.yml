@@ -188,9 +188,7 @@ jobs:
       - name: Run native and Jena contract tests
         shell: bash
         run: |
-          features=()
-          if [[ "$JVM_PROFILE" == dev ]]; then features+=(--features bindgen); fi
-          mbx test --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target --lib "${features[@]}"
+          mbx test --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target -p sparkles-ffi --lib
           cd jvm
           ./gradlew --no-daemon --console=plain :sparkles-jena:test :sparkles-jena:testUniffi :sample-java:build
       - name: Collect the mbx store to its size limit
