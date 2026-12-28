@@ -1,11 +1,44 @@
-"""Keep the Nix production exclusions tied to standalone Rust test modules."""
+"""Check Nix production source exclusions and cache publishing policy."""
 
+import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class NixWorkflowTests(unittest.TestCase):
+    def test_nimbus_token_requires_exact_repository_and_ref(self):
+        workflow = (ROOT / ".github/workflows/nix.yml").read_text()
+        self.assertEqual(workflow.count("secrets.NIMBUS_AUTH_TOKEN"), 1)
+        self.assertIn(
+            "NIMBUS_AUTH_TOKEN: ${{ steps.trust.outputs.publish == 'true' && secrets.NIMBUS_AUTH_TOKEN || '' }}",
+            workflow,
+        )
+        step = workflow.split("id: trust\n", 1)[1].split("\n      - ", 1)[0]
+        command = textwrap.dedent(step.split("run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            for repo, ref, expected in [
+                ("kclejeune/sparkles", "refs/heads/main", "true"),
+                ("kclejeune/sparkles", "refs/heads/Main", "false"),
+                ("kclejeune/sparkles", "refs/tags/main", "false"),
+                ("kclejeune/sparkles", "refs/pull/1/merge", "false"),
+                ("kclejeune/Sparkles", "refs/heads/main", "false"),
+                ("fork/sparkles", "refs/heads/main", "false"),
+            ]:
+                with self.subTest(repo=repo, ref=ref):
+                    output.write_text("")
+                    env = dict(PATH=os.environ["PATH"], GITHUB_OUTPUT=str(output),
+                               GITHUB_REPOSITORY=repo, GITHUB_REF=ref)
+                    subprocess.run(["bash", "-eu", "-c", command], env=env, check=True)
+                    self.assertEqual(output.read_text(), f"publish={expected}\n")
 
 
 class NixSourceTests(unittest.TestCase):

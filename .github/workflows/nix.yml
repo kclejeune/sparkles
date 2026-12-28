@@ -48,6 +48,17 @@ jobs:
       BUILD_JOBS: ${{ matrix.system == 'aarch64-darwin' && '1' || '2' }}
       EVAL_MAX_MEMORY: ${{ matrix.system == 'aarch64-darwin' && '4096' || '8192' }}
     steps:
+      # Actions compares strings case-insensitively. Check the exact names in
+      # Bash before any step can receive the Nimbus token.
+      - name: Check cache publishing eligibility
+        id: trust
+        shell: bash
+        run: |
+          publish=false
+          if [ "$GITHUB_REPOSITORY" = kclejeune/sparkles ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            publish=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
@@ -81,7 +92,7 @@ jobs:
         env:
           # Manual dispatch on another ref or in a fork is build-only.
           NIMBUS_ENDPOINT: ${{ vars.NIMBUS_ENDPOINT }}
-          NIMBUS_AUTH_TOKEN: ${{ github.repository == 'kclejeune/sparkles' && github.ref == 'refs/heads/main' && secrets.NIMBUS_AUTH_TOKEN || '' }}
+          NIMBUS_AUTH_TOKEN: ${{ steps.trust.outputs.publish == 'true' && secrets.NIMBUS_AUTH_TOKEN || '' }}
         run: |
           build=(nix-fast-build --flake ".#${CACHE_SET}.${{ matrix.system }}" --no-nom --skip-cached
             --eval-workers 1 --eval-max-memory-size "$EVAL_MAX_MEMORY" -j "$BUILD_JOBS")
