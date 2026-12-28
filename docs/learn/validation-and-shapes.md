@@ -6,7 +6,7 @@ description: Learn closed-world RDF validation from first principles, covering w
 
 Production systems need hard data contracts: every published record must carry required fields, valid datatypes, and bounded cardinalities, and malformed writes must fail before they enter the store. RDFS and OWL 2 do not enforce those contracts, because the **Open-World Assumption (OWA)** treats a missing triple as unknown information and **No Unique-Name Assumption (No-UNA)** leaves distinct IRIs open to merging. Validating a concrete graph snapshot against structural rules (the role SQL `NOT NULL` constraints and JSON Schema fill in application systems) requires a separate **closed-world validation** layer.
 
-In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL reasoning over `ops-catalog.trig` and `ops:telemetry-feed` derived that `ops:refund-worker` belongs to `ops:RequiresHumanApproval` and flagged a contradiction when a stale script tagged it for auto-deployment, yet raised no complaints about its missing runbook (`ops:runbook`). By the end of this chapter, SHACL and ShEx contracts validate both asserted service records and OWL-inferred approval-gated classes before non-conforming commits can land.
+In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL reasoning over `ops-catalog.trig` and `ops:telemetry-feed` derived that `ops:refund-worker` requires human approval and flagged an auto-deployment contradiction, while leaving the missing `ops:runbook` triple unreported. SHACL and ShEx contracts close that gap, validating both asserted service records and OWL-inferred approval-gated classes before non-conforming commits enter the store.
 
 ## Inference vs. validation
 

@@ -4,9 +4,9 @@ description: Learn RDF from first principles, covering global IRIs, triples as d
 
 # 1. Graphs, IRIs, and triples
 
-Software systems accumulate facts about the same real-world entities in separate places. A service catalog records which team owns each service, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in relational tables or JSON documents forces engineers to reconcile local numeric keys (`service_id = 42` in one database means something unrelated in another) and migrate schemas whenever a new attribute arrives.
+Software systems scatter facts about the same entities across separate stores: a service catalog records team ownership, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in relational tables or JSON documents requires reconciling local numeric keys (`service_id = 42` in one database means something unrelated in another) and running schema migrations whenever a new attribute arrives.
 
-The **Resource Description Framework (RDF)**, defined in [W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/), is the data model designed to merge facts across organizational boundaries without a shared central schema or key registry. By the end of this chapter, those separate service, database, and telemetry records combine into one connected graph where a checkout service, a billing API, and a customer ledger database join directly through shared global identifiers while keeping live telemetry isolated in its own named graph.
+The **Resource Description Framework (RDF)**, defined in [W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/), merges facts across organizational boundaries without a central schema or key registry. Global IRIs, triple sets, typed literals, blank nodes, and named graphs join the checkout service, billing API, and customer ledger database into one connected dataset while isolating live telemetry in its own named graph.
 
 ## Global identity and IRIs
 

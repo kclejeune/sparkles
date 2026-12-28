@@ -4,11 +4,9 @@ description: Learn vocabularies and ontologies from first principles, covering s
 
 # 4. Vocabularies, RDFS, and OWL
 
-Domain rules rarely stay inside one query. When ten dashboards, audit scripts, and agents each hard-code their own definitions of transitive dependencies, entity aliases, or subtype hierarchies inside individual queries, one team forgets reverse aliases, another forgets a newly introduced store subclass, and answers drift apart silently.
+Domain rules duplicated across dashboards, audit scripts, and agents drift silently as teams omit reverse aliases or newly added store subclasses. SQL DDL and JSON Schema enforce closed record templates, whereas an **ontology** stores shared logical definitions inside the graph itself so every query and consumer derives the same classification (see [Graph databases, ontologies, and knowledge graphs](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs) in Chapter 1 for how ontologies relate to graph databases, knowledge graphs, and application object layers).
 
-An **ontology** moves those domain definitions out of ad-hoc queries and into the graph itself as formal logical statements. Unlike SQL DDL or JSON Schema, which validate record shapes against a closed template, an ontology defines shared meaning so every query and consumer derives the same classification. See [Graph databases, ontologies, and knowledge graphs](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs) in Chapter 1 for how formal ontologies compose with graph databases and knowledge graphs and differ from closed-world application object layers.
-
-This chapter builds on the shared operations dataset (`ops-catalog.trig` and `ops:telemetry-feed`) from [Chapter 1](rdf-graphs.md), where the refund worker (`ops:refund-worker`) omits a runbook and depends on a payments gateway that telemetry equates via `owl:sameAs` to the billing API and onward to the customer ledger PII store. At the end of [Chapter 3](sparql.md), determining whether the refund worker touches sensitive data required a hand-written property path alternating dependency and alias edges in both directions; by the end of this chapter, a compact OWL 2 TBox encodes the entire deployment policy once so both the refund worker and checkout service qualify for human approval automatically.
+In [Chapter 3](sparql.md), tracing whether the refund worker reaches the customer ledger across `ops-catalog.trig` and `ops:telemetry-feed` required a hand-written property path alternating dependency and `owl:sameAs` edges in both directions. Encoding those definitions once in an OWL 2 TBox classifies both `ops:refund-worker` and `ops:checkout` for human approval directly from the graph.
 
 ## Schemas vs. ontologies
 

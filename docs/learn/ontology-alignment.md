@@ -4,11 +4,11 @@ description: Learn ontology alignment from first principles, covering semantic c
 
 # 7. Ontology alignment
 
-Independent teams rarely coordinate their schemas before building knowledge graphs. A platform engineering group models deployed services and live outages, a finance group models commercial service contracts and support tickets, and an external standards consortium publishes a regulatory vocabulary. Merging those RDF graphs by set union succeeds syntactically because IRIs do not collide, yet reasoning over the combined graph breaks as soon as two teams equate terms whose labels match while their underlying categories conflict.
+Independent teams rarely coordinate schemas before building knowledge graphs. Platform engineering models deployed services and live outages, finance models commercial service contracts and support tickets, and a standards consortium publishes a regulatory vocabulary. Merging those RDF graphs by set union succeeds syntactically because IRIs do not collide, yet reasoning fails as soon as two vocabularies equate terms whose labels match while their categories conflict.
 
-**Ontology alignment** is the discipline of connecting independently authored vocabularies without corrupting their logical consequences. Safe alignment combines five practices: grounding domain classes under a shared upper ontology whose disjointness catches category errors early, choosing the weakest mapping relation on a spectrum from reviewable metadata to strict equivalence, importing minimal logical slices instead of monolithic upstream files, isolating conflicts with minimal justifications, and governing shared identifiers across versions.
+**Ontology alignment** connects independently authored vocabularies without corrupting their logical consequences. Safe alignment grounds domain classes under a shared upper ontology to expose category errors, selects the weakest sufficient mapping relation from reviewable metadata to equivalence, imports minimal logical modules instead of monolithic upstream files, isolates conflicts with minimal justifications, and governs shared identifiers across versions.
 
-Three vocabularies ground every example in this chapter:
+The examples below align the operations, vendor billing, and compliance vocabularies:
 
 - **Operations ontology (`ops:`, `https://ops.example/`):** carried forward from Chapters 1 through 6, where `ops:Service` denotes a deployed software component and `ops:Incident` denotes an active outage process.
 - **Vendor billing ontology (`fin:`, `https://finance.example/`):** models commercial contracts (`fin:Service`) and customer support ticket records (`fin:Incident`).

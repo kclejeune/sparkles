@@ -4,9 +4,9 @@ description: Learn semantic reasoning from first principles, covering logic foun
 
 # 5. Inference, profiles, and proofs
 
-An ontology written in [Chapter 4](vocabularies-and-ontologies.md) sits inert as passive triples until a **reasoner** computes its logical consequences. Much as a static type checker deduces implicit types and catches impossible definitions before deployment, a deterministic reasoner derives every entailed fact under the chosen profile, flags contradictions, and outputs inspectable proof trees.
+Ontological axioms from [Chapter 4](vocabularies-and-ontologies.md) carry no operational effect as passive triples until a **reasoner** computes their logical consequences. Like a static type checker that deduces implicit types and rejects impossible definitions before deployment, a deterministic reasoner derives entailed facts under a chosen profile, detects contradictions, and emits inspectable proof trees.
 
-Choosing a reasoner also involves an algorithmic tradeoff between expressive power and computational cost, which is why W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (EL, QL, and RL) beside RDFS and full OWL 2 DL, summarized in the [OWL 2 Overview](https://www.w3.org/TR/owl2-overview/). By the end of this chapter, each profile runs on a concrete modeling problem, and combining the operations TBox from [Chapter 4](vocabularies-and-ontologies.md) with `ops-catalog.trig` and `ops:telemetry-feed` from [Chapter 1](rdf-graphs.md) produces a five-rule proof that `ops:refund-worker` requires human approval.
+Expressive power trades directly against worst-case complexity, which is why W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (EL, QL, and RL) alongside RDFS and full OWL 2 DL, summarized in the [OWL 2 Overview](https://www.w3.org/TR/owl2-overview/). Evaluating those profiles over the operations TBox, `ops-catalog.trig`, and `ops:telemetry-feed` grounds each algorithmic tradeoff and produces a five-rule proof that `ops:refund-worker` requires human approval.
 
 ## Logic foundations
 

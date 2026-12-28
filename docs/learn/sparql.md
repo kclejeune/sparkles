@@ -4,9 +4,9 @@ description: Learn SPARQL 1.2 from first principles, covering graph homomorphism
 
 # 3. Querying and updating with SPARQL
 
-Once facts from multiple sources live in one RDF dataset, answering real questions means traversing multi-hop relationships, handling optional attributes on incomplete records, scoping reads to specific named graphs, and inspecting statement annotations. **SPARQL** (SPARQL Protocol and RDF Query Language), defined in the W3C [SPARQL 1.2 Query Language](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/) specifications (extending SPARQL 1.1 with RDF 1.2 triple terms and annotations), is the query and update language built for that graph model: instead of hand-coding table joins and recursive SQL queries over fixed schemas, a query declares a graph pattern and lets the engine find every matching subgraph. By the end of this chapter, queries traverse multi-hop dependencies across `ops-catalog.trig` and `ops:telemetry-feed`, read attached provenance reviews, aggregate exposure counts, and migrate edges inside one atomic transaction.
+Querying a multi-source RDF dataset requires traversing variable-depth paths, matching optional attributes on incomplete records, scoping reads to named graphs, and inspecting statement annotations. Relational queries over fixed schemas rely on hand-coded joins and recursive CTEs for those tasks, whereas **SPARQL** ([SPARQL 1.2 Query Language](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/), extending SPARQL 1.1 with RDF 1.2 triple terms and annotations) evaluates declarative graph patterns directly against the dataset.
 
-Examples across Chapters 3 through 6 query the `ops-catalog.trig` dataset from [Chapter 1](rdf-graphs.md) together with the dependency annotation on `ops:billing-api` from [Chapter 2](statements-and-provenance.md).
+Against `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), the `ops:billing-api` review annotation from [Chapter 2](statements-and-provenance.md), and `ops:telemetry-feed`, SPARQL queries traverse transitive dependencies, read provenance metadata, aggregate exposure counts, and migrate edges atomically.
 
 ## Basic graph patterns and homomorphisms
 
