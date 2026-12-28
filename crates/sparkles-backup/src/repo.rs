@@ -17,6 +17,8 @@
 //!   `PutMode::Create` fails with `Error::NotImplemented`, so single-writer
 //!   repositories must use HEAD then `PutMode::Overwrite`.
 //! * `RetryConfig::default()` is 10 retries within 3 minutes, the spec's policy.
+//!   Public manifest PUTs are single-attempt at both retry layers. A replay
+//!   could recreate a pruned name after its claim and blobs are gone.
 //! * SSE: `AmazonS3ConfigKey::ServerSideEncryption` = `AES256` for SSE-S3;
 //!   `AmazonS3Builder::with_sse_kms_encryption(key_id)` for SSE-KMS.
 //!
@@ -700,6 +702,7 @@ pub(crate) fn s3_builder(
 #[cfg(feature = "s3")]
 fn s3_store(cfg: &RepoConfig, outbound: Option<&OutboundPolicy>) -> Result<Arc<dyn ObjectStore>> {
     let store = s3_builder(cfg, outbound)?
+        .with_http_connector(publication::Connector)
         .build()
         .map_err(|e| invalid("s3", crate::error::redact_urls(&e.to_string())))?;
     Ok(prefixed(Arc::new(store), cfg.prefix.as_deref()))
@@ -727,6 +730,7 @@ fn cloud_store(
         let gcs = b
             .with_bucket_name(cfg.bucket.clone().unwrap_or_default())
             .with_retry(object_store::RetryConfig::default())
+            .with_http_connector(publication::Connector)
             .build()
             .map_err(|e| invalid("gcs", crate::error::redact_urls(&e.to_string())))?;
         return Ok(prefixed(Arc::new(gcs), cfg.prefix.as_deref()));
@@ -740,6 +744,7 @@ fn cloud_store(
         let az = b
             .with_container_name(cfg.bucket.clone().unwrap_or_default())
             .with_retry(object_store::RetryConfig::default())
+            .with_http_connector(publication::Connector)
             .build()
             .map_err(|e| invalid("azure", crate::error::redact_urls(&e.to_string())))?;
         return Ok(prefixed(Arc::new(az), cfg.prefix.as_deref()));
@@ -1768,6 +1773,56 @@ async fn attach_or_init(
         .ok_or_else(|| BackupError::internal("the repository marker vanished"))
 }
 
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
+pub(crate) mod publication {
+    use async_trait::async_trait;
+    use object_store::ClientOptions;
+    use object_store::client::{
+        HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
+        HttpService, ReqwestConnector,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // object_store clones the request, including its extensions, for each HTTP
+    // attempt. All clones share one permission to send this manifest PUT.
+    #[derive(Clone, Default)]
+    pub(super) struct ManifestPut(Arc<AtomicBool>);
+
+    pub(crate) fn check(request: &HttpRequest) -> Result<(), HttpError> {
+        if let Some(sent) = request.extensions().get::<ManifestPut>()
+            && sent.0.swap(true, Ordering::Relaxed)
+        {
+            return Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                std::io::Error::other("manifest PUT outcome unknown, refusing a retry"),
+            ));
+        }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Connector;
+
+    impl HttpConnector for Connector {
+        fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+            let network = ReqwestConnector::default().connect(options)?;
+            Ok(HttpClient::new(Transport(network)))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Transport(HttpClient);
+
+    #[async_trait]
+    impl HttpService for Transport {
+        async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            check(&request)?;
+            self.0.execute(request).await
+        }
+    }
+}
+
 mod instrumented {
     //! [`RepoStore`]: request counting and local retries around a backend store.
 
@@ -2036,6 +2091,20 @@ mod instrumented {
             payload: PutPayload,
             opts: PutOptions,
         ) -> Result<PutResult> {
+            // A timeout can leave a create pending even after another PUT
+            // succeeds. Only a fresh publication with its own claim may retry.
+            if crate::layout::backup_name_of(location).is_some() {
+                #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
+                let opts = {
+                    let mut opts = opts;
+                    opts.extensions
+                        .insert(super::publication::ManifestPut::default());
+                    opts
+                };
+                let result = self.inner.put_opts(location, payload, opts).await;
+                self.stats.record(RequestOp::Put, ok(&result));
+                return result;
+            }
             self.retry(RequestOp::Put, || {
                 self.inner.put_opts(location, payload.clone(), opts.clone())
             })

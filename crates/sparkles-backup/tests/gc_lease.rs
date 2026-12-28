@@ -510,3 +510,55 @@ async fn unreadable_or_unknown_claim_prevents_retirement() {
         storage.delete(&claim).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn ambiguous_manifest_put_cannot_outlive_its_claim() {
+    use object_store::ObjectStore;
+    let (repo, storage) = common::memory_repo().await;
+    let mut backend = common::Faulty::new(storage.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let key = layout::manifest_key("backup");
+    backend.interrupted_put = Some(common::InterruptedPut {
+        target: key.clone(),
+        step: common::WriteStep::GatewayTimeout,
+        paused: tx,
+        renames: AtomicUsize::new(0),
+    });
+    let writer = common::open_on(Arc::new(backend), &common::memory_config("writer")).await;
+    let source = common::synthetic(vec![("CURRENT", FileKind::Meta, b"one".to_vec())]);
+    let opts = common::opts("backup", "db");
+    let mut create = Box::pin(writer.create(source, &opts));
+    let (body, resume) = tokio::select! {
+        step = rx.recv() => step.unwrap(),
+        _ = &mut create => panic!("missing manifest PUT"),
+    };
+    // The gateway times out while the service still holds the request.
+    // A second request would succeed immediately.
+    rx.close();
+    resume.send(()).unwrap();
+    let result = create.await;
+    if result.is_err() {
+        // An explicit new backup must acquire an independent claim.
+        save(&repo, &Trace::default(), "backup", b"one").await;
+    }
+    assert!(repo.delete("backup").await.unwrap());
+    repo.gc(&GcOptions {
+        grace: Duration::ZERO,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // The first request now finds the name available again.
+    storage
+        .put_opts(&key, body.into(), object_store::PutMode::Create.into())
+        .await
+        .unwrap();
+    let late = repo.manifest("backup").await.unwrap();
+    storage
+        .head(&layout::blob_key(&late.files[0].blobs[0].id))
+        .await
+        .expect("late manifest references a collected blob");
+    assert_eq!(result.unwrap_err().code(), Code::RepositoryUnavailable);
+    assert_eq!(common::count(storage.as_ref(), "gc/publishing").await, 1);
+}

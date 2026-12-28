@@ -671,21 +671,28 @@ API registry. An API registration with a config name fails with `409 repository-
 | Segments per append-only file before consolidation | 64 | §5.4 |
 | Lock refresh / stale age / wait | 5 min / 30 min / 10 min | §5.7 |
 
-**Retries.** `object_store::RetryConfig` handles transient errors (5xx, throttling,
-connection resets) with exponential backoff, up to 10 retries within 3 min per request.
-Backups add two rules on top:
+**Retries.** The repository and its HTTP transport send each public manifest
+PUT at most once. A retry could succeed and release the claim while the
+original PUT can still publish the same name after pruning. A new backup
+attempt takes its own claim.
 
-* a blob whose download fails its hash is fetched again up to 2 times, then fails;
-* an upload that fails after retries fails the task. Blobs already uploaded stay and are
-  reused by the next attempt.
+For other cloud requests, `object_store::RetryConfig` handles transient errors
+with exponential backoff, up to 10 retries within 3 minutes per request.
+Sparkles fetches a blob again up to twice if its hash fails. A blob upload
+that exhausts its retries fails the task. A later attempt can reuse the
+blobs already uploaded.
 
 **Cancellation.** `DELETE /$/tasks/{id}`, or Ctrl-C in the CLI, sets the task's cancel
 flag. The task checks it between object requests and every 8 MiB of streamed data.
 
-**Partial failures.** The manifest is written last, with `PutMode::Create`. A failed or
-cancelled backup therefore never has a visible manifest. It leaves only unreferenced
-blobs, which GC collects after the grace period. A failed restore removes its temporary
-directory. An in-place restore cancelled before the swap leaves the dataset untouched.
+**Partial failures.** A failure or cancellation before publication admission
+leaves no visible manifest from that attempt. Once admitted, the manifest
+PUT can complete even after a timeout, cancellation or lease loss. An
+unresolved claim keeps its blobs and encryption epoch indefinitely. GC can
+collect unclaimed, unreferenced blobs after the grace period.
+
+A failed restore removes its temporary directory. An in-place restore
+cancelled before the swap leaves the dataset untouched.
 Once the swap has started, the restore cannot be cancelled (`cancellable: false`).
 
 ### 2.11 Observability
@@ -1072,7 +1079,7 @@ present.
    It is invisible to backup listings. Local capacity checks reserve space
    for both copies. Copy and run creation use the same publication protocol.
 7. Check the shared lease after the claim is durable. If that check fails,
-   remove the claim and stop. Otherwise send the conditional create for
+   remove the claim and stop. Otherwise send one conditional create for
    `backups/<name>.json`. Another writer winning the name returns
    `409 backup-exists`. A request already admitted can finish after lease loss.
 8. Remove the claim after success or a resolved conflict. Cache a successful
@@ -1082,7 +1089,8 @@ A claim never expires with its lease. A crash, an ambiguous storage error or
 a failed cleanup can leave the claim in place. GC keeps its blobs and key
 retirement keeps its encryption epoch. This costs one extra manifest PUT and
 a DELETE on the normal path, plus a LIST per sweep and a GET per outstanding
-claim. The storage service must provide consistent listings and reads. All
+claim. Storage services must provide consistent listings and reads. Custom
+stores and intermediaries must never replay public manifest PUTs. All
 collectors must understand claims before writers rely on them.
 
 ### 5.6 Listing and the manifest cache
@@ -1430,8 +1438,11 @@ use `memory://`. The S3 tests run against MinIO when `SPARKLES_TEST_S3_ENDPOINT`
 * A wrapper store that fails every `PUT` of `blobs/*` after the second → the task
   `failed`, no manifest, and `sparkles_backup_operations_total{operation="create",
   result="failed"}` is 1.
-* A wrapper that fails twice with a retryable 503, then succeeds → the backup succeeds,
-  and `object_requests_total{result="error"}` is 2.
+* A wrapper fails a blob upload twice with a retryable 503, then succeeds.
+  The backup succeeds and `object_requests_total{result="error"}` is 2.
+* A gateway times out on the public manifest PUT. Only one request reaches
+  the backend. After another backup takes the name, pruning and GC must
+  leave the original blobs intact for the delayed PUT.
 
 **A10. Verify levels.**
 * Delete one immutable blob file under `/tmp/r/blobs/…`. `POST …/b1/verify

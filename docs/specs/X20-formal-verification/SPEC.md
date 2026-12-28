@@ -181,7 +181,9 @@ breaks the writer lease and completes the pending PUT after a full sweep.
 Everystate 0.4.13 and TLC 2.19 each generate 2,575,394 states and find
 505,798 distinct states at depth 57. Both report `LiveChunks` when the
 collector skips the final lease check, fails to retire the address or
-ignores a pending publication claim.
+ignores a pending publication claim. Both also catch a retried manifest
+PUT that releases the claim while the first request is pending. The
+repository and its HTTP transport send each public manifest PUT once.
 
 ### Overlapping group commits
 

@@ -179,7 +179,10 @@ reading the backups it creates.
 Before running garbage collection, upgrade all writers and collectors together
 and let earlier requests finish. Existing backups need no conversion. Keep
 both `gc/retired/` and `gc/publishing/` with the repository. Exclude both
-prefixes from lifecycle expiration.
+prefixes from lifecycle expiration. Configure proxies and custom stores
+to forward each public manifest PUT at most once. A gateway retry can
+recreate a pruned backup after its blobs have been collected.
+
 Each marker reserves a blob address permanently so a delayed delete cannot
 remove a new backup of the same content. Restoring a backup that reuses
 retired content requires a reader that supports `blob-generation/1`.

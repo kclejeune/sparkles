@@ -2,7 +2,7 @@
 
 The three bounded TLA+ models check [WAL recovery](CommitRecovery.tla),
 [overlapping group commits](GroupCommit.tla) and [backup collection](BackupGC.tla).
-The [gate](../scripts/check-tla.py) runs each model and a seeded fault with
+The [gate](../scripts/check-tla.py) runs each model and its seeded faults with
 everystate and TLC. It checks the generated and distinct state counts and
 search depth, then requires exit 12, the named invariant and the expected
 counterexample from both checkers. Each Rust test records fresh observations
@@ -69,9 +69,20 @@ to reuse the target of a pending request.
 `LoseWriter` removes the lease without cancelling the admitted PUT. `Acquire`
 reads the claims and `Relist` checks visible manifests. `Publish` can run
 between those scans or after deletion. [UnclaimedPublish.cfg](UnclaimedPublish.cfg)
-makes the collector ignore the claim. The model assumes consistent listings
-and cooperating clients. Each logical manifest create has one completion.
-It abstracts each delete request to one key and omits S3 retention rules.
+makes the collector ignore the claim.
+
+The repository bypasses its retry loop for public manifests. The cloud
+transport shares one send permission across the HTTP client's attempts.
+After an ambiguous error, the claim stays in place. The model allows
+`Publish` to release it as soon as the PUT completes, which gives the
+collector more freedom to delete. [RetriedPublish.cfg](RetriedPublish.cfg)
+enables `RetryPublish`, which releases the claim on a successful retry.
+After pruning and collection, `LatePublish` can then expose a missing blob.
+
+The model assumes consistent listings and cooperating clients. Custom
+stores and gateways must not replay manifest requests independently.
+The model abstracts each delete request to one key and omits S3 retention
+rules.
 
 The [tests](../crates/sparkles-backup/tests/gc_lease.rs) observe the handoff
 between locks and the start of the exclusive re-list. The checker infers the

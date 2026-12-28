@@ -225,6 +225,12 @@ before the final lease check. The collector reads claims before re-listing
 visible manifests. The tests suspend a PUT through a full sweep and also
 complete it between the claim listing and the claim read.
 
+A gateway timeout also exposed a retry that released the claim while the
+first PUT was pending. The repository now sends the manifest once. The
+[S3 test](../../../crates/sparkles-backup/tests/s3_controls.rs) counts
+requests after a 504 response. The collection regression completes the
+original PUT after another backup takes the name and is pruned.
+
 Repository zstd remains reserved, and fixed 32 MiB chunking remains the repository
 default with FastCDC vocabulary chunking opt-in. Wave D4 (`8def2b1d9`) added
 reproducible measurement harnesses for both decisions (`compaction_upload_gate` in

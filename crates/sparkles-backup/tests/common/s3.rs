@@ -130,6 +130,8 @@ struct Backend {
     legal_hold: Option<String>,
     deny_delete: Option<String>,
     retry_delete: Option<String>,
+    timeout_manifest: bool,
+    manifest_puts: usize,
     restored: bool,
     clock_offset_hours: i64,
     clock_offset_minutes: i64,
@@ -251,6 +253,12 @@ impl Backend {
         }
         match method {
             "PUT" => {
+                if key.starts_with(&format!("{ROOT}/backups/")) {
+                    self.manifest_puts += 1;
+                    if self.timeout_manifest && self.manifest_puts == 1 {
+                        return Response::status(504);
+                    }
+                }
                 if headers.get("if-none-match").is_some_and(|mode| mode == "*")
                     && self.objects.contains_key(&key)
                 {

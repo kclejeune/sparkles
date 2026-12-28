@@ -213,6 +213,7 @@ impl RetentionHead {
 #[async_trait]
 impl HttpService for Transport {
     async fn call(&self, mut request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        crate::repo::publication::check(&request)?;
         if let Some(options) = request.extensions_mut().remove::<WriteHeaders>() {
             let headers = request.headers_mut();
             if let Some(class) = options.storage_class {

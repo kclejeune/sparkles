@@ -612,3 +612,29 @@ async fn protected_restore_rejects_changed_manifest_under_the_trusted_version_id
     assert!(err.message().contains("inventory"), "{err}");
     assert!(!target.exists());
 }
+
+#[tokio::test]
+async fn s3_does_not_retry_an_ambiguous_manifest_put() {
+    let (_temp, repo, state) = open(S3WritePolicy {
+        storage_class: Some(StorageClass::StandardIa),
+        object_lock: None,
+    })
+    .await;
+    state.lock().unwrap().timeout_manifest = true;
+    let source = synthetic(vec![("CURRENT", FileKind::Meta, b"one".to_vec())]);
+    let result = repo.create(source, &opts("backup", "db")).await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.manifest_puts, 1);
+    assert_eq!(result.unwrap_err().code(), Code::RepositoryUnavailable);
+    assert!(
+        !store
+            .objects
+            .contains_key(&format!("{ROOT}/backups/backup.json"))
+    );
+    assert!(
+        store
+            .objects
+            .keys()
+            .any(|k| k.starts_with(&format!("{ROOT}/gc/publishing/")))
+    );
+}

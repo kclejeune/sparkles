@@ -61,7 +61,9 @@ check("BackupGC", (2575394, 505798, 57),
       ("StaleDelete", "LiveChunks", "Upload LoseWriter Mark Acquire Relist Break Upload Retire Admit Retry"),
       ("ReusePending", "LiveChunks", "Upload LoseWriter Mark Acquire Relist Retire Admit Break Upload Retry"),
       ("UnclaimedPublish", "LiveChunks",
-       "Upload AdmitPublish LoseWriter Mark Acquire Relist Publish Retire Admit Retry"))
+       "Upload AdmitPublish LoseWriter Mark Acquire Relist Publish Retire Admit Retry"),
+      ("RetriedPublish", "LiveChunks",
+       "Upload AdmitPublish Mark RetryPublish Prune Acquire Relist Retire Admit Retry LatePublish"))
 check("GroupCommit", (1920, 1161, 20),
       ("FailedTicket", "TicketSafety",
        "Enqueue Seal Enqueue Write Sync Handoff Seal Write Publish Ack SyncError AckFailed"))

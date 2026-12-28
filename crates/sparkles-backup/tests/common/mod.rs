@@ -152,6 +152,7 @@ pub type PutHook = dyn Fn(&Key, &PutOptions) -> Option<object_store::Error> + Se
 /// Where to suspend a targeted PUT while the test exercises lease contention.
 pub enum WriteStep {
     BeforeWrite,
+    GatewayTimeout,
     ShortWrite(Key),
     BeforeRename(Key),
 }
@@ -274,6 +275,13 @@ impl ObjectStore for Faulty {
             let bytes = Bytes::from(payload.clone());
             match &write.step {
                 WriteStep::BeforeWrite => write.pause(bytes).await,
+                WriteStep::GatewayTimeout => {
+                    if !write.paused.is_closed() {
+                        assert_eq!(opts.mode, PutMode::Create);
+                        write.pause(bytes).await;
+                        return Err(generic("504 Gateway Timeout"));
+                    }
+                }
                 WriteStep::ShortWrite(temp) => {
                     let prefix = bytes.slice(..bytes.len() / 2);
                     self.inner.put(temp, prefix.into()).await?;

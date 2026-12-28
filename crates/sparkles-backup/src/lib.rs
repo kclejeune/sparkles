@@ -94,7 +94,9 @@ pub struct OpenEnv {
     /// directory, empty for the CLI
     pub server_id: String,
     /// use this store instead of building one from the configuration: tests wrap
-    /// stores to inject failures or share one `InMemory` between two handles
+    /// stores to inject failures or share one `InMemory` between two handles.
+    /// A custom store must not replay PUTs to public manifest keys. A retry
+    /// can outlive the claim protecting the original request.
     pub store: Option<Arc<dyn ObjectStore>>,
     /// where `s3`, `gcs` and `azure` repositories may connect: every address their
     /// endpoint resolves to must pass it, and connections go to exactly those
