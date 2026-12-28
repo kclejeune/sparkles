@@ -175,7 +175,7 @@ More broadly, evaluating a fixed BGP join has polynomial **data complexity** (pr
 
 Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, so the query above cannot see `ops:telemetry-feed`.
 
-Even after merging that telemetry graph into the active default graph, a plain `ops:dependsOn+` path still misses `ops:refund-worker`, because standard SPARQL treats `owl:sameAs` as an ordinary predicate instead of an equality rule. Because W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#entailmentRegimesAndPropertyPaths) evaluate arbitrary-length property paths directly over the active graph, following aliases across `ops:dependsOn+` requires either an explicit path alternation or querying a materialized OWL closure ([Chapter 5](reasoning-and-proofs.md)).
+Even after merging that telemetry graph into the active default graph, a plain `ops:dependsOn+` path still misses `ops:refund-worker`, because standard SPARQL treats `owl:sameAs` as an ordinary predicate instead of an equality rule. Because W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations) evaluate arbitrary-length property paths directly over the active graph, following aliases across `ops:dependsOn+` requires either an explicit path alternation or querying a materialized OWL closure ([Chapter 5](reasoning-and-proofs.md)).
 
 ### Querying named graphs
 
