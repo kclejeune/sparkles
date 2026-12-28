@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { bundledDependencies, permissive } from './licenses.js';
+import { bundledDependencies, inferLicenseFromFiles, permissive } from './licenses.js';
 
 describe('permissive', () => {
   it('accepts the allowed licenses', () => {
@@ -41,5 +41,16 @@ describe('bundledDependencies', () => {
     // pbf through @mapbox/vector-tile as well: listed once
     expect(names.filter((n) => n === 'pbf')).toHaveLength(1);
     expect(names.some((n) => n.startsWith('@types/'))).toBe(false);
+  });
+});
+
+describe('inferLicenseFromFiles', () => {
+  it('recognizes a standard MIT LICENSE file when package.json omits license', () => {
+    const require = createRequire(import.meta.url);
+    const bitsEntry = require.resolve('bits-ui');
+    const bitsRequire = createRequire(bitsEntry);
+    const toolbeltEntry = bitsRequire.resolve('svelte-toolbelt');
+    const dir = toolbeltEntry.replace(/\/dist\/.*$/, '');
+    expect(inferLicenseFromFiles(dir)).toBe('MIT');
   });
 });

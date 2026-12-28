@@ -30,6 +30,7 @@
     "@sveltejs/adapter-static": "^4.0.2",
     "@sveltejs/kit": "^3.7.0",
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.3",
     "graphology-types": "^0.24.8",
     "happy-dom": "21.0.4",
@@ -37,6 +38,7 @@
     "oxigraph": "^0.5.11",
     "svelte": "^5.57.1",
     "svelte-check": "^4.7.6",
+    "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
     "vite": "^8.3.8",
     "vitest": "^5.0.3"
@@ -51,12 +53,16 @@
     "@fontsource-variable/instrument-sans": "^5.3.0",
     "@fontsource-variable/jetbrains-mono": "^5.3.0",
     "@lezer/highlight": "^1.2.5",
+    "bits-ui": "^2.24.4",
+    "clsx": "^2.1.1",
     "cytoscape": "^3.34.3",
     "cytoscape-fcose": "^2.2.0",
     "graphology": "^0.26.0",
     "graphology-layout-forceatlas2": "^0.10.1",
     "maplibre-gl": "^6.11.2",
-    "sigma": "^3.0.3"
+    "sigma": "^3.0.3",
+    "tailwind-merge": "^3.7.3",
+    "tailwind-variants": "^4.2.1"
   },
   "pnpm": {
     "ignoredOptionalDependencies": [

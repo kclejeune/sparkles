@@ -146,6 +146,28 @@ function packageDir(file) {
 }
 
 /**
+ * Infer a permissive SPDX identifier from a package's shipped LICENSE file when
+ * `package.json` omits the `license` field (e.g. `svelte-toolbelt`).
+ * Only matches the full standard MIT header and grant text.
+ * @param {string} dir
+ */
+export function inferLicenseFromFiles(dir) {
+  for (const [, text] of licenseFiles(dir)) {
+    const normalized = text.replace(/\s+/g, ' ').trim();
+    if (
+      /^MIT License\b/i.test(normalized) &&
+      normalized.includes(
+        'Permission is hereby granted, free of charge, to any person obtaining a copy',
+      ) &&
+      normalized.includes('THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND')
+    ) {
+      return 'MIT';
+    }
+  }
+  return '';
+}
+
+/**
  * @param {string} dir
  * @returns {Package}
  */
@@ -157,7 +179,7 @@ function readPackage(dir) {
       ? pkg.license
       : Array.isArray(pkg.licenses)
         ? pkg.licenses.map((/** @type {{ type: string }} */ l) => l.type).join(' OR ')
-        : '';
+        : inferLicenseFromFiles(dir);
   // `author`: a string ("Name <mail> (url)") or { name }
   const author = (typeof pkg.author === 'string' ? pkg.author : (pkg.author?.name ?? ''))
     .replace(/\s*[<(].*$/, '')

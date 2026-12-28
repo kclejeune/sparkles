@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import tailwindcss from '@tailwindcss/vite';
 import type { ProxyOptions } from 'vite';
 import { defineConfig } from 'vitest/config';
 import { licenses, licensesWorker } from './scripts/licenses.js';
@@ -23,6 +24,7 @@ const proxy: Record<string, ProxyOptions> = {
 export default defineConfig({
   // licenses.txt: the license notices of the npm packages in the bundle
   plugins: [
+    tailwindcss(),
     sveltekit({
       preprocess: vitePreprocess(),
       // The Rust server embeds ui/build and serves it under /ui/ (and redirects / → /ui/).
