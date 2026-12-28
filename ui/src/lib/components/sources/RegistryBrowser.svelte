@@ -33,9 +33,12 @@
 
   let {
     onregistries,
+    onregister,
   }: {
     /** Reports configured registry names back to the parent page for catalog filter suggestions. */
     onregistries?: (names: string[]) => void;
+    /** Opens the manual registration dialog prefilled from a registry candidate. */
+    onregister?: (candidate: HarvestCandidate) => void;
   } = $props();
 
   const lease = sourceLeases();
@@ -53,6 +56,7 @@
   let query = $state('');
   let pageSize = $state(20);
   let offset = $state(0);
+  let displayedOffset = $state(0);
 
   let candidates = $state.raw<HarvestCandidate[]>([]);
   let hasNext = $state(false);
@@ -77,9 +81,21 @@
     auth.serverAdmin || app.datasets.some((d) => auth.can(d.name, 'write')),
   );
 
-  // Close action dialog if write privileges are revoked.
+  // Close action dialog and clear in-flight/cached harvest results if write privileges are revoked.
   $effect(() => {
-    if (!canHarvest) actionDialog = null;
+    if (!canHarvest) {
+      actionDialog = null;
+      runs.abort('harvest');
+      searching = false;
+      searched = false;
+      candidates = [];
+      hasNext = false;
+      offset = 0;
+      displayedOffset = 0;
+      searchError = null;
+      lastSearchedRegistry = '';
+      lastSearchedQuery = '';
+    }
   });
 
   async function loadRegistries() {
@@ -97,10 +113,23 @@
       registriesLoaded = true;
       onregistries?.(names);
       const nextOptions = registryOptions(names);
+      const prevRegistry = selectedRegistry;
       if (!userPickedRegistry && names.length > 0) {
         selectedRegistry = nextOptions[0].name;
       } else if (!nextOptions.some((o) => o.name === selectedRegistry)) {
         selectedRegistry = nextOptions[0]?.name ?? BUILTIN_REGISTRY;
+      }
+      if (selectedRegistry !== prevRegistry) {
+        runs.abort('harvest');
+        searching = false;
+        offset = 0;
+        displayedOffset = 0;
+        searched = false;
+        candidates = [];
+        hasNext = false;
+        searchError = null;
+        lastSearchedRegistry = '';
+        lastSearchedQuery = '';
       }
     } catch (e) {
       if (!owns()) return;
@@ -143,16 +172,38 @@
       if (!owns() || !access.stands()) return;
       hasNext = preview.candidates.length > limit;
       candidates = preview.candidates.slice(0, limit);
+      displayedOffset = offset;
       searched = true;
       lastSearchedRegistry = reqRegistry;
       lastSearchedQuery = reqQuery;
     } catch (e) {
       if (!owns() || !access.stands()) return;
       sourceCatalog.noteFailure(e);
-      searchError = sourceError(e);
+      searchError = sourceError(e, { registry: true });
     } finally {
       if (owns()) searching = false;
     }
+  }
+
+  function onRegistryChange() {
+    runs.abort('harvest');
+    searching = false;
+    userPickedRegistry = true;
+    offset = 0;
+    displayedOffset = 0;
+    searched = false;
+    candidates = [];
+    hasNext = false;
+    searchError = null;
+    lastSearchedRegistry = '';
+    lastSearchedQuery = '';
+  }
+
+  function onQueryInput() {
+    runs.abort('harvest');
+    searching = false;
+    offset = 0;
+    searchError = null;
   }
 
   function onSubmit(event: SubmitEvent) {
@@ -164,9 +215,12 @@
     startedTaskIds = new Set([...startedTaskIds, task.id]);
   }
 
-  const pageNumber = $derived(Math.floor(offset / pageSize) + 1);
-  const rangeStart = $derived(candidates.length ? offset + 1 : 0);
-  const rangeEnd = $derived(offset + candidates.length);
+  const queryDirty = $derived(
+    !searched || selectedRegistry !== lastSearchedRegistry || query.trim() !== lastSearchedQuery,
+  );
+  const pageNumber = $derived(Math.floor(displayedOffset / pageSize) + 1);
+  const rangeStart = $derived(candidates.length ? displayedOffset + 1 : 0);
+  const rangeEnd = $derived(displayedOffset + candidates.length);
 </script>
 
 <div class="stack">
@@ -216,14 +270,7 @@
         class="select"
         bind:value={selectedRegistry}
         disabled={!canHarvest || loadingRegistries}
-        onchange={() => {
-          userPickedRegistry = true;
-          offset = 0;
-          searched = false;
-          candidates = [];
-          hasNext = false;
-          searchError = null;
-        }}
+        onchange={onRegistryChange}
       >
         {#each options as opt (opt.name)}
           <option value={opt.name}>
@@ -239,6 +286,7 @@
         class="input"
         type="search"
         bind:value={query}
+        oninput={onQueryInput}
         disabled={!canHarvest}
         placeholder="Title, ID, licence, description…"
       />
@@ -251,7 +299,8 @@
         bind:value={pageSize}
         disabled={!canHarvest || searching}
         onchange={() => {
-          if (searched) void runSearch(0);
+          offset = 0;
+          if (searched && !queryDirty) void runSearch(0);
         }}
       >
         <option value={10}>10</option>
@@ -432,7 +481,7 @@
       </ul>
     {/if}
 
-    {#if searched && (offset > 0 || hasNext || candidates.length > 0)}
+    {#if searched && (displayedOffset > 0 || hasNext || candidates.length > 0)}
       <nav class="pager" aria-label="Registry preview pagination">
         <span class="small muted" role="status">
           {#if candidates.length}
@@ -445,16 +494,16 @@
           <button
             type="button"
             class="btn sm"
-            disabled={searching || offset === 0}
-            onclick={() => void runSearch(Math.max(0, offset - pageSize))}
+            disabled={searching || queryDirty || displayedOffset === 0}
+            onclick={() => void runSearch(Math.max(0, displayedOffset - pageSize))}
           >
             Previous
           </button>
           <button
             type="button"
             class="btn sm"
-            disabled={searching || !hasNext}
-            onclick={() => void runSearch(offset + pageSize)}
+            disabled={searching || queryDirty || !hasNext}
+            onclick={() => void runSearch(displayedOffset + pageSize)}
           >
             Next
           </button>
@@ -471,6 +520,7 @@
     registry={lastSearchedRegistry || selectedRegistry}
     onclose={() => (actionDialog = null)}
     onstarted={onStarted}
+    {onregister}
   />
 {/if}
 

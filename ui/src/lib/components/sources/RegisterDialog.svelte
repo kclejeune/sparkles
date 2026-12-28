@@ -1,11 +1,14 @@
 <script lang="ts">
   // Register a resource, by hand or from the metadata that a registry publishes. A metadata
   // preview parses the pasted document on the server and registers nothing.
+  import { onDestroy, untrack } from 'svelte';
   import { sourceLeases } from '$lib/source-leases.svelte';
   import { errorMessage } from '$lib/api';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import {
     BUILTIN_REGISTRY,
+    candidateDefaultKind,
+    candidateOptionalMeta,
     emptyVersion,
     mayCreate,
     registryOptions,
@@ -17,18 +20,54 @@
     versionProblem,
   } from '$lib/sources';
   import * as api from '$lib/sources-api';
+  import { LatestRun } from '$lib/supersede';
   import Modal from '$components/Modal.svelte';
   import ResourceFields from './ResourceFields.svelte';
   import VersionFields from './VersionFields.svelte';
 
   const lease = sourceLeases();
-  let { onclose, ondone }: { onclose: () => void; ondone: (id: string) => void } = $props();
+  const runs = new LatestRun();
+  onDestroy(() => runs.abortAll());
 
-  let id = $state('');
-  let kind = $state<api.Resource['kind']>('source');
-  let draft = $state(resourceDraft());
-  let withVersion = $state(true);
-  let version = $state(emptyVersion());
+  let {
+    initial = null,
+    onclose,
+    ondone,
+  }: {
+    initial?: api.HarvestCandidate | null;
+    onclose: () => void;
+    ondone: (id: string) => void;
+  } = $props();
+
+  const initialSeed = untrack(() => initial);
+  const initialMeta = initialSeed ? candidateOptionalMeta(initialSeed) : {};
+
+  let id = $state(initialSeed?.id ?? '');
+  let kind = $state<api.Resource['kind']>(
+    initialSeed ? candidateDefaultKind(initialSeed) : 'source',
+  );
+  let draft = $state(
+    resourceDraft(
+      initialSeed
+        ? {
+            title: initialSeed.title,
+            license: initialMeta.license,
+            description: initialMeta.description,
+          }
+        : undefined,
+    ),
+  );
+  let withVersion = $state(
+    initialSeed ? initialSeed.version !== null || initialSeed.distributions.length > 0 : true,
+  );
+  let version = $state(
+    initialSeed
+      ? versionDraft({
+          version: initialSeed.version,
+          distributions: initialSeed.distributions,
+        })
+      : emptyVersion(),
+  );
   let busy = $state(false);
   let error = $state<string | null>(null);
 
@@ -55,8 +94,13 @@
 
   async function ensureRegistries() {
     if (registriesLoaded) return;
+    const owns = runs.claim('registries');
     try {
-      const res = await api.listCatalogSources({ registries: true });
+      const res = await api.listCatalogSources(
+        { registries: true },
+        { signal: runs.signal('registries') },
+      );
+      if (!owns()) return;
       configuredRegistries = res.registries ?? [];
       registriesLoaded = true;
       const choices = registryOptions(configuredRegistries);
@@ -68,16 +112,25 @@
     }
   }
 
+  function cancelPreview() {
+    runs.abort('preview');
+    previewing = false;
+    candidates = null;
+    previewError = null;
+  }
+
   async function preview() {
-    if (previewing) return;
     const access = lease(() => scopes.length > 0);
     if (!access) return;
+    const owns = runs.claim('preview');
+    const source = harvestSource;
     previewing = true;
     previewError = null;
     candidates = null;
     try {
+      const signal = runs.signal('preview');
       const result =
-        harvestSource === 'registry'
+        source === 'registry'
           ? await api.harvestCatalogRegistry(
               {
                 registry: harvestRegistry,
@@ -86,19 +139,23 @@
                 offset: 0,
               },
               access.beforeSend,
+              { signal },
             )
-          : await api.harvest(harvestKind, document, access.beforeSend);
-      if (access.stands()) candidates = result.candidates;
+          : await api.harvest(harvestKind, document, access.beforeSend, undefined, { signal });
+      if (!owns() || !access.stands()) return;
+      candidates = result.candidates;
     } catch (e) {
-      previewError = sourceError(e);
+      if (!owns() || !access.stands()) return;
+      previewError = sourceError(e, { registry: source === 'registry' });
     } finally {
-      previewing = false;
+      if (owns()) previewing = false;
     }
   }
 
   async function readFile(input: HTMLInputElement) {
     const file = input.files?.[0];
     if (!file) return;
+    cancelPreview();
     try {
       document = await file.text();
     } catch (e) {
@@ -151,8 +208,7 @@
             class="select"
             bind:value={harvestSource}
             onchange={() => {
-              candidates = null;
-              previewError = null;
+              cancelPreview();
               if (harvestSource === 'registry') void ensureRegistries();
             }}
           >
@@ -165,7 +221,7 @@
         <div class="two">
           <label class="field"
             >Registry
-            <select class="select" bind:value={harvestRegistry}>
+            <select class="select" bind:value={harvestRegistry} onchange={cancelPreview}>
               {#each registryChoices as opt (opt.name)}
                 <option value={opt.name}>
                   {opt.name}{opt.configured ? '' : ' (built-in)'}
@@ -179,6 +235,7 @@
               class="input"
               type="search"
               bind:value={harvestQuery}
+              oninput={cancelPreview}
               placeholder="Optional keywords"
             /></label
           >
@@ -194,7 +251,7 @@
       {:else}
         <label class="field"
           >Document format
-          <select class="select" bind:value={harvestKind}>
+          <select class="select" bind:value={harvestKind} onchange={cancelPreview}>
             <option value="dcat">DCAT</option>
             <option value="obo-foundry">OBO Foundry registry</option>
             <option value="bioregistry">Bioregistry</option>
@@ -204,8 +261,11 @@
           </select></label
         >
         <label class="field"
-          >Document <textarea class="textarea mono" rows="4" bind:value={document}
-          ></textarea></label
+          >Document <textarea
+            class="textarea mono"
+            rows="4"
+            bind:value={document}
+            oninput={cancelPreview}></textarea></label
         >
         <div class="row">
           <label class="btn sm file-btn"

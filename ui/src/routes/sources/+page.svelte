@@ -18,7 +18,7 @@
     storageFigures,
     usageByDataset,
   } from '$lib/sources';
-  import { searchCatalogResources, type Resource } from '$lib/sources-api';
+  import { searchCatalogResources, type HarvestCandidate, type Resource } from '$lib/sources-api';
   import { LatestRun } from '$lib/supersede';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
   import Icon from '$components/Icon.svelte';
@@ -58,9 +58,11 @@
   const hasAnyFilter = $derived(serverQueryActive || kind !== '');
 
   let serverRows = $state.raw<Resource[] | null>(null);
+  let serverRowsGrants = $state<string | null>(null);
   let serverHasNext = $state(false);
   let serverTotal = $state<number | null>(null);
   let searching = $state(false);
+  let searchPending = $state(false);
   let searchError = $state<string | null>(null);
 
   const searchRuns = new LatestRun();
@@ -70,18 +72,27 @@
     searchRuns.abortAll();
   });
 
+  function clearServerSearchState() {
+    clearTimeout(debounceTimer);
+    searchPending = false;
+    searchRuns.abort('search');
+    searching = false;
+    serverRows = null;
+    serverRowsGrants = null;
+    serverHasNext = false;
+    serverTotal = null;
+    searchError = null;
+  }
+
   async function runServerSearch(nextOffset = offset) {
     clearTimeout(debounceTimer);
+    searchPending = false;
     if (!serverQueryActive) {
-      searchRuns.abortAll();
-      serverRows = null;
-      serverHasNext = false;
-      serverTotal = null;
-      searching = false;
-      searchError = null;
+      clearServerSearchState();
       return;
     }
     const owns = searchRuns.claim('search');
+    const reqGrants = sourceCatalog.grants;
     searching = true;
     searchError = null;
     const reqOffset = Math.max(0, nextOffset);
@@ -98,7 +109,8 @@
         },
         { signal: searchRuns.signal('search') },
       );
-      if (!owns()) return;
+      if (!owns() || sourceCatalog.grants !== reqGrants) return;
+      serverRowsGrants = reqGrants;
       if (reqKind) {
         const filtered = list.resources.filter((r) => r.kind === reqKind);
         serverTotal = filtered.length;
@@ -110,7 +122,7 @@
         serverRows = list.resources.slice(0, reqLimit);
       }
     } catch (e) {
-      if (!owns()) return;
+      if (!owns() || sourceCatalog.grants !== reqGrants) return;
       sourceCatalog.noteFailure(e);
       searchError = sourceError(e);
     } finally {
@@ -121,12 +133,23 @@
   function scheduleSearch(immediate = false) {
     offset = 0;
     clearTimeout(debounceTimer);
+    searchRuns.abort('search');
+    searching = false;
+    searchError = null;
     if (!serverQueryActive) {
-      void runServerSearch(0);
+      clearServerSearchState();
       return;
     }
-    if (immediate) void runServerSearch(0);
-    else debounceTimer = setTimeout(() => void runServerSearch(0), 200);
+    if (immediate) {
+      searchPending = false;
+      void runServerSearch(0);
+    } else {
+      searchPending = true;
+      debounceTimer = setTimeout(() => {
+        searchPending = false;
+        void runServerSearch(0);
+      }, 200);
+    }
   }
 
   function clearFilters() {
@@ -135,36 +158,49 @@
     licenseFilter = '';
     kind = '';
     offset = 0;
-    void runServerSearch(0);
+    clearServerSearchState();
   }
 
   function goToOffset(nextOffset: number) {
+    if (searching || searchPending) return;
     offset = Math.max(0, nextOffset);
     if (serverQueryActive) void runServerSearch(offset);
   }
 
-  // Keep active server search results synchronized after catalog refreshes or mutations.
+  // Synchronously clear cached server search results when grants change, and keep active
+  // searches synchronized after catalog refreshes or mutations.
+  let syncedGrants = untrack(() => sourceCatalog.grants);
   $effect(() => {
-    void [sourceCatalog.epoch, sourceCatalog.grants];
-    if (serverQueryActive) untrack(() => void runServerSearch(offset));
+    const grants = sourceCatalog.grants;
+    void sourceCatalog.epoch;
+    const grantsChanged = grants !== syncedGrants;
+    syncedGrants = grants;
+    untrack(() => {
+      if (grantsChanged) clearServerSearchState();
+      if (serverQueryActive && sourceCatalog.visible) void runServerSearch(offset);
+    });
   });
 
+  const authorizedServerRows = $derived(
+    serverRows !== null && serverRowsGrants === sourceCatalog.grants ? serverRows : null,
+  );
   const localMatching = $derived.by(() =>
     kind ? sourceCatalog.resources.filter((r) => r.kind === kind) : sourceCatalog.resources,
   );
   const rows = $derived(
-    serverQueryActive && serverRows !== null
-      ? serverRows
+    serverQueryActive
+      ? (authorizedServerRows ?? [])
       : localMatching.slice(offset, offset + pageSize),
   );
+  const pagerBusy = $derived(searching || searchPending);
   const hasPrev = $derived(offset > 0);
   const hasNext = $derived(
-    serverQueryActive && serverRows !== null
-      ? serverHasNext
+    serverQueryActive
+      ? authorizedServerRows !== null && serverHasNext
       : offset + pageSize < localMatching.length,
   );
   const knownTotal = $derived(
-    serverQueryActive && serverRows !== null ? serverTotal : localMatching.length,
+    serverQueryActive ? (authorizedServerRows !== null ? serverTotal : null) : localMatching.length,
   );
   const pageNumber = $derived(Math.floor(offset / pageSize) + 1);
   const rangeStart = $derived(rows.length ? offset + 1 : 0);
@@ -188,10 +224,14 @@
   const canRegister = $derived((sourceCatalog.access?.create ?? []).length > 0);
   const canLoad = $derived(sourceCatalog.resources.some((r) => allows(r, 'load')));
   let registering = $state(false);
+  let registerCandidate = $state.raw<HarvestCandidate | null>(null);
   let loading = $state(false);
   // a lost grant closes the dialog for good, so that a later grant does not bring it back
   $effect(() => {
-    if (!canRegister) registering = false;
+    if (!canRegister) {
+      registering = false;
+      registerCandidate = null;
+    }
     if (!canLoad) loading = false;
   });
   let refreshing = $state(false);
@@ -209,7 +249,10 @@
             id: 'sources.register',
             label: 'Register a source…',
             icon: 'plus',
-            run: () => void (registering = true),
+            run: () => {
+              registerCandidate = null;
+              registering = true;
+            },
           },
         ]
       : []),
@@ -262,7 +305,14 @@
         </button>
       {/if}
       {#if canRegister}
-        <button class="btn primary" data-primary onclick={() => (registering = true)}>
+        <button
+          class="btn primary"
+          data-primary
+          onclick={() => {
+            registerCandidate = null;
+            registering = true;
+          }}
+        >
           <Icon name="plus" size={14} /> Register source
         </button>
       {/if}
@@ -292,7 +342,15 @@
     {#if view === 'tasks'}
       <SourceTaskPanel limit={50} />
     {:else if view === 'registries'}
-      <RegistryBrowser onregistries={(names) => (knownRegistries = names)} />
+      <RegistryBrowser
+        onregistries={(names) => (knownRegistries = names)}
+        onregister={canRegister
+          ? (candidate) => {
+              registerCandidate = candidate;
+              registering = true;
+            }
+          : undefined}
+      />
     {:else}
       <SourceFigures {figures} label="Storage of the sources you can see" />
       {@render coverage()}
@@ -402,8 +460,8 @@
               class="select"
               bind:value={pageSize}
               onchange={() => {
-                offset = 0;
-                if (serverQueryActive) void runServerSearch(0);
+                if (serverQueryActive) scheduleSearch(true);
+                else offset = 0;
               }}
             >
               <option value={20}>20</option>
@@ -425,7 +483,7 @@
           </div>
         {/if}
         <section class="panel" aria-label="Resources">
-          {#if searching}
+          {#if pagerBusy}
             <p class="note faint" role="status">
               <span class="spinner" aria-hidden="true"></span> Searching catalog…
             </p>
@@ -483,19 +541,19 @@
                   <button
                     type="button"
                     class="btn sm"
-                    disabled={!hasPrev || searching}
+                    disabled={!hasPrev || pagerBusy}
                     onclick={() => goToOffset(offset - pageSize)}>Previous</button
                   >
                   <button
                     type="button"
                     class="btn sm"
-                    disabled={!hasNext || searching}
+                    disabled={!hasNext || pagerBusy}
                     onclick={() => goToOffset(offset + pageSize)}>Next</button
                   >
                 </div>
               </nav>
             {/if}
-          {:else if !searching}
+          {:else if !pagerBusy && !searchError}
             <p class="panel-body faint">
               {#if offset > 0}
                 No resources on page {fmtInt(pageNumber)}.
@@ -517,9 +575,14 @@
 
 {#if registering && canRegister}
   <RegisterDialog
-    onclose={() => (registering = false)}
+    initial={registerCandidate}
+    onclose={() => {
+      registering = false;
+      registerCandidate = null;
+    }}
     ondone={(id) => {
       registering = false;
+      registerCandidate = null;
       void goto(routes.source(id));
     }}
   />

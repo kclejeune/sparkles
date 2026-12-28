@@ -212,6 +212,15 @@ export const RESOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const VERSION_ID = /^(?!\.{1,2}$)[A-Za-z0-9._+-]{1,64}$/;
 const SHA256 = /^[0-9a-f]{64}$/i;
 
+/** Whether `value` is a valid 64-character hexadecimal SHA-256 digest. */
+export const isValidSha256 = (value: string | null | undefined): boolean =>
+  typeof value === 'string' && SHA256.test(value.trim());
+
+/** Whether every distribution in `distributions` carries a valid SHA-256 digest. */
+export const distributionsPinned = (
+  distributions: readonly Pick<HarvestDistribution, 'sha256'>[],
+): boolean => distributions.length > 0 && distributions.every((d) => isValidSha256(d.sha256));
+
 export type DistributionDraft = {
   url: string;
   sha256: string;
@@ -622,16 +631,21 @@ const REFUSALS: Record<string, string> = {
   'version-retired': 'The version is retired and cannot be loaded, fetched or promoted.',
 };
 
-/** What a refused or failed source request means, with the server's own words after it. */
-export function sourceError(e: unknown): string {
+/**
+ * What a refused or failed source request means, with the server's own words after it.
+ * Pass `{ registry: true }` only for external registry harvest requests so 408/502/503
+ * responses from ordinary catalog requests do not blame an external registry.
+ */
+export function sourceError(e: unknown, options?: { registry?: boolean }): string {
   if (!(e instanceof ApiError)) return errorMessage(e);
+  const registry = options?.registry === true;
   const known =
     (e.code && REFUSALS[e.code]) ||
     (e.status === 412
       ? 'It changed since you opened it. Review the current state and try again.'
-      : e.status === 408
+      : registry && e.status === 408
         ? 'The external registry timed out. Try again.'
-        : e.status === 502 || e.status === 503
+        : registry && (e.status === 502 || e.status === 503)
           ? 'The external registry could not be reached.'
           : e.status === 507
             ? 'The server has no room for the files.'

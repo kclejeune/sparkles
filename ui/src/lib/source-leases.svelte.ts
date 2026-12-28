@@ -18,13 +18,24 @@ export function sourceLeases() {
 }
 
 /** A retry may outlive the dialog, but must still target the same dataset. */
-export function sourceTarget(ds: string, operation: 'load' | 'reload' | 'mirror') {
+export function sourceTarget(
+  ds: string,
+  operation: 'load' | 'reload' | 'mirror',
+  reviewedStay?: number | null,
+  reviewedDatasetId?: string,
+) {
   const need = operation === 'mirror' ? 'admin' : 'write';
-  const stay = app.datasetStay(ds);
+  const stay = reviewedStay === undefined ? app.datasetStay(ds) : reviewedStay;
+  const datasetId =
+    reviewedDatasetId === undefined
+      ? app.datasets.find((d) => d.name === ds)?.id
+      : reviewedDatasetId;
   return () => () => {
+    const currentId = app.datasets.find((d) => d.name === ds)?.id;
     if (
       stay === null ||
       stay !== app.datasetStay(ds) ||
+      (datasetId !== undefined && currentId !== datasetId) ||
       auth.holder(ds, need) === null ||
       (operation !== 'load' && graphRestricted(auth.who, ds))
     )

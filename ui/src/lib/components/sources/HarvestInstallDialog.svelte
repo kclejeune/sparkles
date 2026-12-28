@@ -17,8 +17,10 @@
     candidateDefaultKind,
     candidateOptionalMeta,
     distributionFormatLabel,
+    distributionsPinned,
     findVersion,
     graphProblem,
+    isValidSha256,
     loadRecipeOf,
     mayCreate,
     RESOURCE_ID,
@@ -39,6 +41,7 @@
     sourceUnauthorized,
     type HarvestCandidate,
     type Resource,
+    type ResourceVersion,
     type SourceLoadPlan,
     type SourceRecipe,
     type SourceTask,
@@ -51,12 +54,14 @@
     registry = '',
     onclose,
     onstarted,
+    onregister,
   }: {
     candidate: HarvestCandidate;
     mode?: 'fetch' | 'install';
     registry?: string;
     onclose: () => void;
     onstarted?: (task: SourceTask) => void;
+    onregister?: (candidate: HarvestCandidate) => void;
   } = $props();
 
   const lease = sourceLeases();
@@ -93,13 +98,20 @@
   const registrationStep = $derived<RegistrationStep>(
     !existing ? 'create-resource' : !existingVersion ? 'add-version' : 'reuse-version',
   );
+  const effectiveKind = $derived<Resource['kind']>(existing ? existing.kind : kind);
+  const effectiveDistributions = $derived(
+    registrationStep === 'reuse-version'
+      ? (existingVersion?.distributions ?? [])
+      : candidate.distributions,
+  );
+  const missingDigests = $derived(
+    effectiveDistributions.length > 0 && !distributionsPinned(effectiveDistributions),
+  );
 
   const formProblem = $derived.by(() => {
     if (!id.trim()) return 'Enter a resource ID.';
     if (!RESOURCE_ID.test(id))
       return 'An ID has 1 to 64 letters, digits, dots, hyphens or underscores and starts with a letter or digit.';
-    if (!candidate.distributions.length)
-      return 'This registry entry lists no downloadable distributions.';
     if (registrationStep === 'create-resource') {
       if (!mayCreate(scopes, id))
         return scopes.length
@@ -116,8 +128,25 @@
       if (!allowsVersion(existing, existingVersion, needed))
         return `Your access does not allow ${needed === 'fetch' ? 'fetching' : 'loading'} ${id} ${version}.`;
     }
-    const vProblem = versionProblem(builtVersion, sourceCatalog.admin);
-    if (vProblem) return vProblem;
+    if (actionMode === 'install' && effectiveKind === 'dataset') {
+      return existing
+        ? `Resource ${id} has kind dataset and cannot be installed as a recipe input. Switch to Fetch instead.`
+        : 'Dataset-kind resources cannot be installed as recipe inputs. Choose Source or Vocabulary, or switch to Fetch.';
+    }
+    if (!effectiveDistributions.length) {
+      return registrationStep === 'reuse-version'
+        ? `Registered version ${version} of ${id} lists no downloadable distributions.`
+        : 'This registry entry lists no downloadable distributions.';
+    }
+    if (registrationStep !== 'reuse-version') {
+      const vProblem = versionProblem(builtVersion, sourceCatalog.admin);
+      if (vProblem) return vProblem;
+    }
+    if (missingDigests) {
+      return registrationStep === 'reuse-version'
+        ? `Registered version ${version} of ${id} is missing verified SHA-256 digests and cannot be ${actionMode === 'fetch' ? 'fetched' : 'installed'}. Register a version with verified SHA-256 checksums first.`
+        : 'Unpinned registry candidates lack verified SHA-256 checksums and cannot be fetched or installed directly. Register this resource with verified SHA-256 checksums first.';
+    }
     if (actionMode === 'install') {
       const gProblem = graphProblem(targetGraph);
       if (gProblem) return gProblem;
@@ -163,27 +192,101 @@
     ifMatch?: string;
   };
 
+  class PreviewDriftError extends Error {}
+
+  function fileSignatures(
+    files: readonly Pick<PlannedFile, 'url' | 'sha256' | 'byteSize' | 'graph'>[],
+  ): string[] {
+    return files
+      .map((f) =>
+        JSON.stringify([
+          f.graph ?? '',
+          f.url,
+          (f.sha256 ?? '').trim().toLowerCase(),
+          f.byteSize ?? null,
+        ]),
+      )
+      .sort();
+  }
+
+  function filesMatch(
+    a: readonly Pick<PlannedFile, 'url' | 'sha256' | 'byteSize' | 'graph'>[],
+    b: readonly Pick<PlannedFile, 'url' | 'sha256' | 'byteSize' | 'graph'>[],
+  ): boolean {
+    if (a.length !== b.length) return false;
+    const left = fileSignatures(a);
+    const right = fileSignatures(b);
+    return left.every((entry, idx) => entry === right[idx]);
+  }
+
+  function registeredFilesFor(
+    v: ResourceVersion,
+    opMode: 'fetch' | 'install',
+    graph: string,
+  ): PlannedFile[] {
+    return (v.distributions ?? []).map((d) => ({
+      url: d.url,
+      format: distributionFormatLabel(d),
+      byteSize: d.byteSize ?? null,
+      sha256: d.sha256?.trim().toLowerCase(),
+      graph: opMode === 'install' ? graph : undefined,
+    }));
+  }
+
   let previewData = $state.raw<DryRunPreview | null>(null);
   let confirmed = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
 
-  function allowedToRun(p: DryRunPreview): boolean {
-    void app.datasets;
+  function catalogStepMatches(p: DryRunPreview): boolean {
     const current = sourceCatalog.find(p.resourceId);
     const currentVer = current ? findVersion(current, p.version) : undefined;
-    const catalogOk = !current
-      ? mayCreate(scopes, p.resourceId)
+    const currentStep: RegistrationStep = !current
+      ? 'create-resource'
       : !currentVer
-        ? allows(current, 'add-version')
-        : allowsVersion(current, currentVer, p.mode === 'fetch' ? 'fetch' : 'load');
-    if (!catalogOk) return false;
+        ? 'add-version'
+        : 'reuse-version';
+    if (currentStep !== p.registrationStep) return false;
+    if (currentStep === 'create-resource') {
+      if (p.mode === 'install' && p.kind === 'dataset') return false;
+      return mayCreate(scopes, p.resourceId);
+    }
+    if (currentStep === 'add-version') {
+      if (!current) return false;
+      if (p.mode === 'install' && current.kind === 'dataset') return false;
+      return allows(current, 'add-version');
+    }
+    if (!current || !currentVer) return false;
+    if (p.mode === 'install' && current.kind === 'dataset') return false;
+    if (!allowsVersion(current, currentVer, p.mode === 'fetch' ? 'fetch' : 'load')) return false;
+    if (!distributionsPinned(currentVer.distributions ?? [])) return false;
+    return filesMatch(p.files, registeredFilesFor(currentVer, p.mode, p.targetGraph));
+  }
+
+  function datasetTargetMatches(
+    p: DryRunPreview,
+    stay: number | null,
+    datasetId: string | undefined,
+    createdByRun: boolean,
+    creatingNow: boolean,
+  ): boolean {
     if (p.mode === 'fetch') return true;
-    return p.createDataset
-      ? auth.serverAdmin && app.datasetStay(p.dataset) === null
-      : p.stay !== null &&
-          app.datasetStay(p.dataset) === p.stay &&
-          auth.holder(p.dataset, 'write') !== null;
+    void app.datasets;
+    if (p.createDataset && !createdByRun) {
+      if (creatingNow) return auth.serverAdmin;
+      return auth.serverAdmin && app.datasetStay(p.dataset) === null;
+    }
+    const currentId = app.datasets.find((d) => d.name === p.dataset)?.id;
+    return (
+      stay !== null &&
+      app.datasetStay(p.dataset) === stay &&
+      (datasetId === undefined || currentId === datasetId) &&
+      auth.holder(p.dataset, 'write') !== null
+    );
+  }
+
+  function allowedToRun(p: DryRunPreview): boolean {
+    return catalogStepMatches(p) && datasetTargetMatches(p, p.stay, p.datasetId, false, false);
   }
 
   async function runDryRun(event: SubmitEvent) {
@@ -199,32 +302,38 @@
         ? app.datasets.find((d) => d.name === dsName)?.id
         : undefined;
     const step = registrationStep;
+    const resolvedKind = effectiveKind;
+    const trimmedGraph = targetGraph.trim();
     const vDraft = $state.snapshot(builtVersion);
     const vBody = versionInput(vDraft);
+    const previewFiles: PlannedFile[] =
+      step === 'reuse-version' && existingVersion
+        ? registeredFilesFor(existingVersion, actionMode, trimmedGraph)
+        : candidate.distributions.map((d) => ({
+            url: d.url,
+            format: distributionFormatLabel(d),
+            byteSize: d.byteSize ?? null,
+            sha256: d.sha256?.trim().toLowerCase(),
+            graph: actionMode === 'install' ? trimmedGraph : undefined,
+          }));
 
     const candidatePreview: DryRunPreview = {
       mode: actionMode,
       registrationStep: step,
       resourceId: id.trim(),
-      kind,
+      kind: resolvedKind,
       title: title.trim(),
       license: license.trim(),
       description: description.trim(),
       version: version.trim(),
       versionDraft: vDraft,
       versionBody: vBody,
-      files: candidate.distributions.map((d) => ({
-        url: d.url,
-        format: distributionFormatLabel(d),
-        byteSize: d.byteSize ?? null,
-        sha256: d.sha256,
-        graph: actionMode === 'install' ? targetGraph.trim() : undefined,
-      })),
+      files: previewFiles,
       dataset: dsName,
       createDataset: actionMode === 'install' && createDataset,
       stay,
       datasetId,
-      targetGraph: targetGraph.trim(),
+      targetGraph: trimmedGraph,
       replaced: [],
     };
 
@@ -251,14 +360,21 @@
         if (step === 'reuse-version') {
           const serverPlan = await planLoad(recipe, access.beforeSend);
           if (!access.stands()) return;
-          candidatePreview.plan = serverPlan;
-          candidatePreview.files = serverPlan.files.map((f) => ({
-            url: f.url ?? f.sha256 ?? candidatePreview.resourceId,
-            format: distributionFormatLabel({ url: f.url ?? '' }),
+          const serverFiles: PlannedFile[] = serverPlan.files.map((f) => ({
+            url: f.url,
+            format: f.rdfFormat || distributionFormatLabel({ url: f.url }),
             byteSize: f.byteSize ?? null,
-            sha256: f.sha256,
+            sha256: f.sha256?.trim().toLowerCase(),
             graph: f.graph,
           }));
+          if (!filesMatch(candidatePreview.files, serverFiles)) {
+            void sourceCatalog.changed();
+            error =
+              'The registered version changed on the server. Review the updated catalog and preview again.';
+            return;
+          }
+          candidatePreview.plan = serverPlan;
+          candidatePreview.files = serverFiles;
         }
 
         if (!candidatePreview.createDataset) {
@@ -278,6 +394,9 @@
             dataset = '';
             error = 'The dataset changed. Select it again and run the dry-run preview.';
             return;
+          }
+          if (candidatePreview.datasetId === undefined && branches.datasetId) {
+            candidatePreview.datasetId = branches.datasetId;
           }
           const main = branches.branches.find((b) => b.name === 'main');
           const stats = await api.datasetStats(
@@ -325,15 +444,51 @@
   async function execute() {
     if (busy || !previewData || (previewData.replaced.length > 0 && !confirmed)) return;
     const plan = previewData;
-    const access = lease();
-    if (!access || !allowedToRun(plan)) return;
+    const viewAccess = lease();
+    if (!viewAccess) return;
+
+    let catalogRegisteredByRun = false;
+    let creatingDatasetNow = false;
+    let datasetCreatedByRun = false;
+    let targetStay: number | null = plan.stay;
+    let targetDatasetId: string | undefined = plan.datasetId;
+    const completedMutations: string[] = [];
+
+    const catalogStillValid = () => {
+      if (!catalogRegisteredByRun) return catalogStepMatches(plan);
+      const current = sourceCatalog.find(plan.resourceId);
+      const currentVer = current ? findVersion(current, plan.version) : undefined;
+      if (!current || !currentVer) return false;
+      if (plan.mode === 'install' && current.kind === 'dataset') return false;
+      if (!allowsVersion(current, currentVer, plan.mode === 'fetch' ? 'fetch' : 'load'))
+        return false;
+      return (
+        distributionsPinned(currentVer.distributions ?? []) &&
+        filesMatch(plan.files, registeredFilesFor(currentVer, plan.mode, plan.targetGraph))
+      );
+    };
+
+    const datasetStillValid = () =>
+      datasetTargetMatches(
+        plan,
+        targetStay,
+        targetDatasetId,
+        datasetCreatedByRun,
+        creatingDatasetNow,
+      );
+
+    const execAccess = lease(() => catalogStillValid() && datasetStillValid());
+    if (!execAccess) {
+      previewData = null;
+      confirmed = false;
+      error = 'The catalog, dataset, or your access changed. Preview the plan again.';
+      return;
+    }
 
     busy = true;
     error = null;
     try {
-      const current = sourceCatalog.find(plan.resourceId);
-      const currentVer = current ? findVersion(current, plan.version) : undefined;
-      if (!current) {
+      if (plan.registrationStep === 'create-resource') {
         const draft = resourceDraft({
           title: plan.title,
           license: plan.license || undefined,
@@ -341,16 +496,27 @@
         });
         await createResource(
           resourceCreate(plan.resourceId, plan.kind, draft, plan.versionDraft),
-          access.beforeSend,
+          execAccess.beforeSend,
         );
-        if (!access.stands()) return;
+        completedMutations.push(`registered ${plan.kind} ${plan.resourceId} (${plan.version})`);
+        catalogRegisteredByRun = true;
+        if (!viewAccess.stands()) return;
         await sourceCatalog.changed();
-        if (!access.stands()) return;
-      } else if (!currentVer) {
-        await addVersion(plan.resourceId, plan.versionBody, access.beforeSend);
-        if (!access.stands()) return;
+        if (!viewAccess.stands()) return;
+      } else if (plan.registrationStep === 'add-version') {
+        await addVersion(plan.resourceId, plan.versionBody, execAccess.beforeSend);
+        completedMutations.push(`added version ${plan.version} to ${plan.resourceId}`);
+        catalogRegisteredByRun = true;
+        if (!viewAccess.stands()) return;
         await sourceCatalog.changed();
-        if (!access.stands()) return;
+        if (!viewAccess.stands()) return;
+      }
+
+      if (!catalogStillValid()) {
+        throw new PreviewDriftError('The catalog state changed from the reviewed preview.');
+      }
+      if (!datasetStillValid()) {
+        throw new PreviewDriftError('The target dataset changed since the dry-run preview.');
       }
 
       if (plan.mode === 'fetch') {
@@ -359,9 +525,9 @@
           'fetch',
           (send) => fetchVersion(plan.resourceId, plan.version, send),
           undefined,
-          access.beforeSend,
+          execAccess.beforeSend,
         );
-        if (access.stands()) {
+        if (viewAccess.stands()) {
           onstarted?.(task);
           onclose();
         }
@@ -376,27 +542,33 @@
           {},
           {
             onUnauthorized: sourceUnauthorized(),
-            beforeSend: () => {
-              access.beforeSend();
-              if (!previewData || !allowedToRun(plan))
-                throw new Error('The plan must be previewed again.');
-            },
+            beforeSend: execAccess.beforeSend,
           },
         );
-        if (!access.stands()) return;
+        completedMutations.push(`created dataset ${ds}`);
+        creatingDatasetNow = true;
         dataset = ds;
         createDataset = false;
+        if (!viewAccess.stands()) return;
         await app.refreshDatasets();
-        if (!access.stands()) return;
-        if (!sourceCatalog.permits([plan.resourceId], 'load'))
-          throw new Error(
-            `The dataset ${ds} was created, but your access to ${plan.resourceId} changed, so nothing was loaded.`,
-          );
+        if (!viewAccess.stands()) return;
         const listed = app.datasets.find((d) => d.name === ds);
-        if (!listed || (made.id && made.id !== listed.id))
-          throw new Error(
-            `The dataset ${ds} was created, but its identity could not be confirmed. Preview again.`,
+        const createdStay = app.datasetStay(ds);
+        if (!listed || createdStay === null || (made.id && made.id !== listed.id)) {
+          creatingDatasetNow = false;
+          throw new PreviewDriftError(
+            `The identity of the newly created dataset ${ds} could not be confirmed.`,
           );
+        }
+        targetStay = createdStay;
+        targetDatasetId = listed.id ?? made.id;
+        datasetCreatedByRun = true;
+        creatingDatasetNow = false;
+        if (!catalogStillValid()) {
+          throw new PreviewDriftError(
+            `Your access or catalog state for ${plan.resourceId} changed, so nothing was loaded.`,
+          );
+        }
       }
 
       const recipe =
@@ -409,40 +581,63 @@
             files: '',
           },
         ]);
-      await planLoad(recipe, access.beforeSend);
-      if (!access.stands()) return;
+      const livePlan = await planLoad(recipe, execAccess.beforeSend);
+      if (!viewAccess.stands()) return;
+      if (!datasetStillValid()) {
+        throw new PreviewDriftError(
+          'The target dataset changed while planning the load, so nothing was loaded.',
+        );
+      }
+      if (!filesMatch(plan.files, livePlan.files)) {
+        throw new PreviewDriftError(
+          'The resolved files no longer match the reviewed preview, so nothing was loaded.',
+        );
+      }
 
       const task = await startSourceTask(
         [plan.resourceId],
         'load',
         (send) => loadRecipe(ds, recipe, plan.ifMatch, send),
-        sourceTarget(ds, 'load'),
-        access.beforeSend,
+        sourceTarget(ds, 'load', targetStay, targetDatasetId),
+        execAccess.beforeSend,
       );
-      if (access.stands()) {
+      if (viewAccess.stands()) {
         onstarted?.(task);
         onclose();
       }
     } catch (e) {
-      if (!access.stands()) return;
+      if (!viewAccess.stands()) return;
       sourceCatalog.noteFailure(e);
-      error = sourceError(e);
-      if (e instanceof api.ApiError && e.status === 412) previewData = null;
+      const reason = sourceError(e);
+      if (completedMutations.length > 0) {
+        previewData = null;
+        confirmed = false;
+        error = `Partially completed (${completedMutations.join('; ')}), but the remaining step failed: ${reason} Run a fresh preview before retrying.`;
+      } else if (e instanceof PreviewDriftError) {
+        previewData = null;
+        confirmed = false;
+        error = `${reason} Run a fresh preview before retrying.`;
+      } else {
+        if (
+          (e instanceof api.ApiError && (e.status === 412 || e.status === 409)) ||
+          !allowedToRun(plan)
+        ) {
+          if (e instanceof api.ApiError && e.status === 409) void sourceCatalog.changed();
+          previewData = null;
+          confirmed = false;
+        }
+        error = reason;
+      }
     } finally {
       busy = false;
     }
   }
 
   $effect(() => {
-    if (!previewData || allowedToRun(previewData)) return;
-    if (
-      busy &&
-      previewData.createDataset &&
-      sourceCatalog.permits([previewData.resourceId], 'load')
-    )
-      return;
+    if (!previewData || busy || allowedToRun(previewData)) return;
     previewData = null;
-    error = 'The dataset or your access changed. Preview the plan again.';
+    confirmed = false;
+    error = 'The catalog, dataset, or your access changed. Preview the plan again.';
   });
 
   const totalBytes = $derived(
@@ -590,17 +785,25 @@
       {/if}
 
       <div class="dist-summary">
-        <span class="small muted"
-          >Distributions ({fmtCount(candidate.distributions.length, 'file')})</span
-        >
+        <span class="small muted">
+          {registrationStep === 'reuse-version' ? 'Registered distributions' : 'Distributions'} ({fmtCount(
+            effectiveDistributions.length,
+            'file',
+          )})
+        </span>
         <ul>
-          {#each candidate.distributions as d, i (i)}
+          {#each effectiveDistributions as d, i (i)}
             <li>
               <span class="mono wrap">{d.url}</span>
-              <span class="badge">{distributionFormatLabel(d)}</span>
-              <span class="faint small"
-                >{d.byteSize != null ? fmtBytes(d.byteSize) : 'Size unknown'}</span
-              >
+              <div class="row-inline">
+                <span class="badge">{distributionFormatLabel(d)}</span>
+                <span class="faint small"
+                  >{d.byteSize != null ? fmtBytes(d.byteSize) : 'Size unknown'}</span
+                >
+                {#if !isValidSha256(d.sha256)}
+                  <span class="badge warn">no SHA-256</span>
+                {/if}
+              </div>
             </li>
           {/each}
         </ul>
@@ -679,6 +882,25 @@
     </div>
   {/if}
 
+  {#if !previewData && formProblem}
+    <div id="harvest-form-problem" class="validation-box" role="alert">
+      <span>{formProblem}</span>
+      {#if missingDigests && onregister && scopes.length > 0}
+        <button
+          type="button"
+          class="btn sm"
+          onclick={() => {
+            const target = candidate;
+            onclose();
+            onregister(target);
+          }}
+          disabled={busy}
+        >
+          Register with checksums…
+        </button>
+      {/if}
+    </div>
+  {/if}
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
 
   {#snippet actions()}
@@ -716,6 +938,7 @@
         class="btn primary"
         form="harvest-action-form"
         disabled={busy || !!formProblem}
+        aria-describedby={formProblem ? 'harvest-form-problem' : undefined}
       >
         {#if busy}<span class="spinner"></span>{/if} Preview plan
       </button>
@@ -772,6 +995,18 @@
   .plan-banner {
     padding: var(--sp-2) var(--sp-3);
     border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--surface-2);
+    font-size: var(--fs-sm);
+  }
+  .validation-box {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--warn);
     border-radius: var(--r);
     background: var(--surface-2);
     font-size: var(--fs-sm);

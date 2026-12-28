@@ -13,9 +13,11 @@ import {
   catalogRegistrySuggestions,
   currentVersion,
   distributionFormatLabel,
+  distributionsPinned,
   emptyVersion,
   graphProblem,
   graphsOf,
+  isValidSha256,
   loadRecipeOf,
   lockResources,
   mayCreate,
@@ -276,16 +278,48 @@ describe('tasks', () => {
 
 it.each([
   [new ApiError(403, 'forbidden'), 'Your access does not allow this. forbidden'],
-  [new ApiError(408, 'timed out'), 'The external registry timed out. Try again.'],
+  [new ApiError(408, 'timed out'), 'timed out'],
   [new ApiError(412, 'stale'), 'It changed since you opened it.'],
   [new ApiError(409, 'x', { code: 'version-retired' }), 'The version is retired'],
-  [new ApiError(502, 'bad gateway'), 'The external registry could not be reached.'],
-  [new ApiError(503, 'unavailable'), 'The external registry could not be reached.'],
+  [new ApiError(502, 'bad gateway'), 'bad gateway'],
+  [new ApiError(503, 'unavailable'), 'unavailable'],
   [new ApiError(507, 'x', { code: 'source-quota' }), 'The source store is full.'],
   [new ApiError(507, 'x'), 'The server has no room for the files.'],
   [new ApiError(500, 'broken'), 'broken'],
 ])('explains %s', (e, text) => {
   expect(sourceError(e)).toContain(text);
+});
+
+describe('scoped registry error wording and digest checks', () => {
+  it('scopes 408/502/503 external-registry wording strictly to registry requests', () => {
+    for (const err of [
+      new ApiError(408, 'timed out'),
+      new ApiError(502, 'bad gateway'),
+      new ApiError(503, 'unavailable'),
+    ]) {
+      expect(sourceError(err)).not.toContain('external registry');
+    }
+    expect(sourceError(new ApiError(408, 'timed out'), { registry: true })).toContain(
+      'The external registry timed out. Try again.',
+    );
+    expect(sourceError(new ApiError(502, 'bad gateway'), { registry: true })).toContain(
+      'The external registry could not be reached.',
+    );
+    expect(sourceError(new ApiError(503, 'unavailable'), { registry: true })).toContain(
+      'The external registry could not be reached.',
+    );
+  });
+
+  it('validates SHA-256 digests on distributions', () => {
+    expect(isValidSha256(digest('a'))).toBe(true);
+    expect(isValidSha256(digest('A'))).toBe(true);
+    expect(isValidSha256('')).toBe(false);
+    expect(isValidSha256(undefined)).toBe(false);
+    expect(isValidSha256('abc')).toBe(false);
+    expect(distributionsPinned([])).toBe(false);
+    expect(distributionsPinned([{ sha256: digest('1') }])).toBe(true);
+    expect(distributionsPinned([{ sha256: digest('1') }, {}])).toBe(false);
+  });
 });
 
 describe('external registries and catalog search helpers', () => {

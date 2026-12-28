@@ -25,6 +25,13 @@ export class LatestRun {
     return this.#controllers.get(key)?.signal;
   }
 
+  /** Cancel and invalidate the current execution for `key`, leaving other keys untouched. */
+  abort(key: string): void {
+    this.#latest.delete(key);
+    this.#controllers.get(key)?.abort();
+    this.#controllers.delete(key);
+  }
+
   /** Retire the view, including replies already queued when cancellation arrives. */
   abortAll(): void {
     this.#latest.clear();
