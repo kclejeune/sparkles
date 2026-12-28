@@ -1568,7 +1568,8 @@ prints a line, and `--no-streaks` turns them off.
 
 The workflows in `.github/workflows` use GitHub's standard runners by default.
 The [larger runner configuration](#larger-runners) moves selected Linux x86_64
-builds to Namespace. Both configurations run the same Rust checks in one job.
+builds to Namespace. On both Namespace and GitHub-hosted runners, `Clippy (linux-amd64)`
+and `Rust (linux-amd64)` run in parallel when the change selects both jobs.
 
 The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, tags matching
 `v*`, merge groups, pull requests and manual dispatches. Only pull requests can narrow the Rust checks.
@@ -1577,7 +1578,8 @@ The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, tags matchi
 |---|---|
 | Changes | The selector finds affected Rust checks and the trusted base for the API inventory. |
 | Checks | The job checks formatting, scripts, documentation paths, licenses, API compatibility and generated clients. It builds and tests the UI. |
-| Rust | The job runs nextest, doctests, Clippy, WebAssembly tests, PKCS#11 handshakes and Jena clients. |
+| Rust | The job runs nextest, doctests, PKCS#11 handshakes and Jena clients. |
+| Clippy | The job checks the workspace, the wasm32 formatter and each binding with and without default features. It also runs the WebAssembly tests. |
 | CI result | The job rejects missing decisions, unexpected skips, cancellations and failures. |
 | Features | The **compatibility-features** input selects six server configurations. |
 | Other platforms | The **all-platforms** input adds Clippy, nextest and doctests on Linux arm64 and macOS arm64. |
@@ -1587,22 +1589,21 @@ rename detection disabled. It uses reverse dependencies from `scripts/changed-cr
 to identify changes that reach libraries with doctests. Workspace sources select
 workspace tests and Clippy. Binding source changes alone select Clippy. The UI JSON
 fixtures and binding sources read by Rust tests also select the workspace tests.
-Ordinary documentation, website, deployment or Nix changes alone skip the Rust job.
+Ordinary documentation, website, deployment or Nix changes alone skip both Linux Rust jobs.
 Shared inputs, manifests, workflows, unknown paths and selection errors select
 every check.
 
-The Linux job runs `scripts/ci-rust.sh` under one Boxington target lease. Cargo
-resolves features across the workspace. The first nextest invocation excludes the
-timing group. The second runs only that group with one test thread. The transcript
-import integration test reserves all test slots while it sends 5 MiB through the
-server with its usual 30 second query deadline.
+Each Linux Rust job runs `scripts/ci-rust.sh` under its own Boxington target lease.
+In the test job, Cargo resolves features across the workspace. The first nextest
+invocation excludes the timing group. The second runs only that group with one
+test thread. The transcript import integration test reserves all test slots while
+it sends 5 MiB through the server with its usual 30 second query deadline.
 
 Each invocation moves its JUnit report outside the target before the next one
 starts. The job uploads both reports as `junit-linux-amd64` for seven days and
 lists retries in the summary. A failure leaves the remaining checks enabled and
-the first failing status determines the script's exit code. Clippy checks the
-workspace, the formatter for wasm32 and each binding with and without default
-features. SoftHSM and Apache Jena exercise the local `target/debug/sparkles` binary.
+the first failing status determines the script's exit code.
+SoftHSM and Apache Jena exercise the local `target/debug/sparkles` binary.
 If neither suite produced a report or the binary is missing, the job rebuilds
 the CLI. A failed rebuild marks both client checks as blocked and preserves
 the first failure status.
@@ -1612,8 +1613,9 @@ and Oxigraph's JSON-LD documents through `scripts/fetch-test-suites.sh`. Raising
 the pinned commits may require updates to the known-failure lists.
 
 The memory sampler in `scripts/ci-memory.sh` reports memory, swap, load and the
-largest compilers every 30 seconds. The Rust commands have a 160 minute limit
-within the 180 minute job so failures leave time for diagnostics and uploads.
+largest compilers every 30 seconds. The test commands have a 160 minute limit
+within the 180 minute job. Clippy has a 40 minute limit within its 45 minute job.
+Both limits leave time for diagnostics and uploads.
 On runners with less than 24 GiB of RAM, `scripts/ci-swap.sh` requests 2 GiB
 of swap. It uses zram when the root filesystem is on device mapper and a swap
 file elsewhere. The job removes its own swap on exit.

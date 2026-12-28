@@ -2,38 +2,85 @@
 use std::path::Path;
 use std::process::Command;
 
-fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+/// The variables that make Git use another repository than the one of its directory. A hook
+/// or a shell may set them. `GIT_CONFIG_*` stays, since it can carry `safe.directory`.
+const REPOSITORY_VARIABLES: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+fn git(package: &Path, args: &[&str]) -> Option<String> {
+    let mut command = Command::new("git");
+    command.current_dir(package).args(args);
+    for name in REPOSITORY_VARIABLES {
+        command.env_remove(name);
+    }
+    let output = command.output().ok()?;
     output
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn revision() -> Option<String> {
-    // Do not mistake a source distribution unpacked in another repo for that repo.
-    if !Path::new("../../.git").exists() {
+/// Rebuild when the file `name` of the Git directory changes. False when there is none.
+fn watch(package: &Path, name: &str) -> bool {
+    // Ask Git for the path since a linked worktree has its own HEAD and shares the refs.
+    let Some(path) = git(package, &["rev-parse", "--git-path", name]) else {
+        return false;
+    };
+    let found = package.join(&path).is_file();
+    if found {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    found
+}
+
+// An archive unpacked inside another repository must not inherit its revision.
+fn in_checkout(package: &Path) -> bool {
+    let root = package.join("../..");
+    root.join(".git").exists()
+        && root.join("Cargo.toml").is_file()
+        && matches!(
+            (root.join("crates/sparkles-server").canonicalize(), package.canonicalize()),
+            (Ok(expected), Ok(actual)) if expected == actual
+        )
+}
+
+/// The commit of the checkout that holds the directory `package` of this crate.
+fn revision(package: &Path) -> Option<String> {
+    if !in_checkout(package) {
         return None;
     }
-    // Ask Git for the paths since a linked checkout has its own HEAD and shares refs.
-    for name in ["HEAD", "packed-refs"]
-        .into_iter()
-        .map(str::to_owned)
-        .chain(git(&["symbolic-ref", "-q", "HEAD"]))
-    {
-        let path = git(&["rev-parse", "--git-path", &name])?;
-        let path = Path::new(&path);
-        if path.is_file() {
-            println!("cargo:rerun-if-changed={}", path.display());
-        } else if name.starts_with("refs/") {
-            // A packed branch gets a new loose ref on the next commit. Its
-            // containing directory might itself not have been created yet.
-            if let Some(parent) = path.ancestors().find(|p| p.is_dir()) {
+    // The reflog of HEAD changes with every commit and checkout of this worktree. The refs
+    // are shared with every linked worktree, so watching them would rebuild the server,
+    // and fail a build that is running, whenever another worktree commits or fetches.
+    if !watch(package, "logs/HEAD") {
+        // Without a reflog, HEAD and its branch are all there is to watch.
+        watch(package, "packed-refs");
+        if let Some(branch) = git(package, &["symbolic-ref", "-q", "HEAD"])
+            && !watch(package, &branch)
+        {
+            // A packed branch gets a loose ref on the next commit, in a directory that
+            // might not exist yet.
+            let path = git(package, &["rev-parse", "--git-path", &branch])?;
+            if let Some(parent) = Path::new(&path)
+                .ancestors()
+                .find(|p| package.join(p).is_dir())
+            {
                 println!("cargo:rerun-if-changed={}", parent.display());
             }
         }
     }
-    git(&["rev-parse", "--verify", "HEAD"])
+    watch(package, "HEAD");
+    git(package, &["rev-parse", "--verify", "HEAD"])
 }
 
 fn build_identity() {
@@ -41,7 +88,7 @@ fn build_identity() {
     let commit = std::env::var("SPARKLES_BUILD_COMMIT")
         .ok()
         .filter(|value| !value.is_empty())
-        .or_else(revision)
+        .or_else(|| revision(Path::new(".")))
         .unwrap_or_else(|| "unknown".into());
     assert!(
         commit == "unknown"

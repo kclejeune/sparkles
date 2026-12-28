@@ -51,7 +51,6 @@ libc.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 sparkles = { workspace = true, features = ["failpoints"] }
 sparkles-runtime = { workspace = true, features = ["failpoints"] }
