@@ -288,7 +288,7 @@ The five levels trade expressivity against algorithmic guarantees along a clear 
 | OWL 2 EL | Classifying huge existential TBoxes. | PTIME combined | Disjunction, negation, universals, inverses, max cardinality. |
 | OWL 2 QL | Query rewriting with zero materialization. | AC⁰ data | Transitivity, property chains, equality, left-hand conjunction. |
 | OWL 2 RL | Forward-chaining rules over instance graphs. | PTIME data | Right-hand existentials, right-hand disjunction. |
-| OWL 2 DL | Full decidable `SROIQ(D)` modeling. | N2ExpTime combined (consistency, satisfiability, subsumption) | Simple-role and regularity rules; needs budgets on hard inputs. |
+| OWL 2 DL | Full decidable `SROIQ(D)` modeling. | N2ExpTime combined (core tasks) | Simple-role and regularity rules; needs budgets on hard inputs. |
 
 ## Practical reasoner optimizations
 
@@ -330,20 +330,20 @@ A **derivation tree** traces an inferred triple step by step back to the exact r
 
 ```text
 derivation 1 of 1 (depth 4):
-  ops:refund-worker a ops:RequiresHumanApproval               [cax-sco]
-    _:r1 rdfs:subClassOf ops:RequiresHumanApproval            (asserted in TBox)
-    ops:refund-worker a _:r1                                  [cls-svf1]
-      _:r1 owl:onProperty ops:dependsOn                       (asserted in TBox)
-      _:r1 owl:someValuesFrom ops:SensitiveStore              (asserted in TBox)
-      ops:ledger-db a ops:SensitiveStore                      [cax-sco]
-        ops:PiiStore rdfs:subClassOf ops:SensitiveStore       (asserted in TBox)
-        ops:ledger-db a ops:PiiStore                          (asserted in default)
-      ops:refund-worker ops:dependsOn ops:ledger-db           [prp-trp]
-        ops:dependsOn a owl:TransitiveProperty                (asserted in TBox)
-        ops:refund-worker ops:dependsOn ops:billing-api       [eq-rep-o]
-          ops:payments-gateway owl:sameAs ops:billing-api     (asserted in ops:telemetry-feed)
-          ops:refund-worker ops:dependsOn ops:payments-gateway (asserted in default)
-        ops:billing-api ops:dependsOn ops:ledger-db           (asserted in default)
+  ops:refund-worker a ops:RequiresHumanApproval    [cax-sco]
+    _:r1 rdfs:subClassOf ops:RequiresHumanApproval (TBox)
+    ops:refund-worker a _:r1                       [cls-svf1]
+      _:r1 owl:onProperty ops:dependsOn            (TBox)
+      _:r1 owl:someValuesFrom ops:SensitiveStore   (TBox)
+      ops:ledger-db a ops:SensitiveStore           [cax-sco]
+        ops:PiiStore rdfs:subClassOf ops:SensitiveStore (TBox)
+        ops:ledger-db a ops:PiiStore               (default)
+      ops:refund-worker ops:dependsOn ops:ledger-db [prp-trp]
+        ops:dependsOn a owl:TransitiveProperty     (TBox)
+        ops:refund-worker ops:dependsOn ops:billing-api [eq-rep-o]
+          ops:payments-gateway owl:sameAs ops:billing-api (telemetry)
+          ops:refund-worker ops:dependsOn ops:payments-gateway (default)
+        ops:billing-api ops:dependsOn ops:ledger-db (default)
 ```
 
 Retracting `ops:telemetry-feed` removes the `owl:sameAs` premise and invalidates the proof cleanly. Conversely, a **Why-not** diagnosis reports which candidate rules matched partially and which exact missing premise prevented an expected triple from deriving.
@@ -361,9 +361,11 @@ Sparkles implements both rule-based ABox reasoning and native Rust TBox classifi
 - **Rule-based reasoning (RDFS, OWL 2 RL, OWL 2 QL, SWRL, Jena rules, Datalog):** supports forward materialization into `urn:x-sparkles:inferred` (or layered canonical-equality storage), query-time demand derivation, OWL 2 QL rewriting, derivation trees, Why-not diagnostics, and entailment diffs. By default, reasoning reads only the default graph, so multi-graph examples configure named graphs such as `ops:telemetry-feed` explicitly in the reasoning inputs. See [Reasoning and rules](../features/reasoning-and-rules.md).
 - **Tiered OWL 2 classification (`EL`, `Horn-SHIQ`, `DL`):** selects the lowest required consequence-based tier in native Rust (with bounded memory, work, and width caps and one-way fallbacks on overrun), caches kept taxonomies on disk, answers Manchester DL Queries, extracts locality modules, and isolates minimal unsatisfiability justifications. See [OWL 2 classification](../features/owl-classification.md).
 
-In the browser UI, the Explore **Why is this inferred?** drawer traces rule-based derivations on the graph, and the Ontology Workbench displays the classified inferred class tree beside asserted definitions:
+In the browser UI, the Explore **Why is this inferred?** drawer traces rule-based derivations step by step on the graph:
 
 ![Explore graph and Why is this inferred drawer tracing Alice Ng through Manager and Employee to Person via two rdfs9 subclass steps](../images/explore-why.png)
+
+The Ontology Workbench displays the classified inferred class tree beside asserted definitions so authors verify subsumptions directly:
 
 ![Ontology workbench displaying the asserted class tree beside the classified inferred hierarchy](../images/ontology-inferred.png)
 

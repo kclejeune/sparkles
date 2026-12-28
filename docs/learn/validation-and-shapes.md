@@ -15,7 +15,7 @@ Ontologies and shape languages answer opposite questions about the same RDF data
 - **Open-world reasoning (RDFS / OWL 2):** treats the graph as an incomplete description of the world. A missing `ops:runbook` triple is unknown, and two distinct owner IRIs might refer to the same team via `owl:sameAs`.
 - **Closed-world validation (SHACL / ShEx):** treats a concrete graph snapshot as complete for the contract being checked, and treats distinct RDF terms as distinct values (Closed-World Assumption plus Unique-Name Assumption). A missing `ops:runbook` fails immediately with a structured violation naming the offending focus node and property path.
 
-| Question | Mechanism | Outcome on missing `ops:runbook` |
+| Question | Mechanism | Missing `ops:runbook` |
 |---|---|---|
 | What else follows logically from the graph? | RDFS / OWL reasoner | Treated as unknown; no error. |
 | Does this snapshot satisfy required fields and types? | SHACL / ShEx validator | Violation naming focus node and path. |
@@ -129,6 +129,27 @@ SHACL embeds target selection inside the shapes graph (`sh:targetClass`), bindin
 
 This separation fits data-exchange boundaries where one RDF graph serves multiple consumers with different structural expectations: an ingestion pipeline validates strict completeness against one shape map, while a lightweight export validates a minimal subset against another.
 
+```mermaid
+flowchart TD
+    subgraph shaclTrack["SHACL (targets inside shapes)"]
+        direction TB
+        sd["Data graph"] --> sv["SHACL validator"]
+        sg["Shapes graph<br/>(sh:targetClass)"] --> sv
+        sv --> sr["Validation report"]
+    end
+    subgraph shexTrack["ShEx (decoupled shape maps)"]
+        direction TB
+        xd["Data graph"] --> xv1["ShEx run 1"]
+        xs["Reusable ShEx<br/>schema"] --> xv1
+        xm1["Ingest shape map"] --> xv1
+        xv1 --> xr1["Strict report"]
+        xs --> xv2["ShEx run 2"]
+        xm2["Export shape map"] --> xv2
+        xv2 --> xr2["Subset report"]
+    end
+    shaclTrack ~~~ shexTrack
+```
+
 > **Check your intuition:** Suppose one RDF dataset must satisfy a strict completeness schema on internal ingest and a narrower subset schema when exported to an external partner. Which validation mechanism keeps node targeting separate from shape structure?
 >
 > **Answer:** ShEx with external shape maps. Because a ShEx schema defines structural blueprints without hard-coding global `sh:targetClass` bindings, each pipeline supplies its own shape map over the same dataset cleanly.
@@ -212,7 +233,11 @@ sparkles shacl validate --loc ./ops-book --shapes ops-shapes.ttl --format text
 
 ```text
 conforms: false (1 result)
-  [Violation] MinCountConstraintComponent focus=<https://ops.example/refund-worker> path=<https://ops.example/runbook> shape=_:b2 : Every service needs exactly one runbook IRI.
+  [Violation] MinCountConstraintComponent
+    focus: <https://ops.example/refund-worker>
+    path:  <https://ops.example/runbook>
+    shape: _:b2
+    msg:   Every service needs exactly one runbook IRI.
 ```
 
 Run the corresponding ShEx check over `ops:Service` instances with an inline shape map (pair `{FOCUS a ops:RequiresHumanApproval}@ops:ApprovalGatedShape` on an entailed graph to check approval groups):
@@ -225,9 +250,11 @@ sparkles shex validate --loc ./ops-book \
 
 Sparkles also enforces SHACL and ShEx schemas as incremental write-time guards (returning HTTP 422 on violation), compiles OWL-derived constraints into closed-world guards, and ships a multi-shape demo in `docs/demo/network.shex` and `docs/demo/network.smap`. See [SHACL, ShEx, and write guards](../features/validation-and-guards.md).
 
-In the browser UI, the Dataset **Validate** panel runs SHACL and ShEx schemas alongside OWL 2 RL consistency checks, and the Explore validation overlay highlights SHACL violations directly on graph nodes with guard-checked fix previews:
+In the browser UI, the Dataset **Validate** panel runs SHACL and ShEx schemas alongside OWL 2 RL consistency checks:
 
 ![Dataset Validate panel with SHACL and ShEx tabs showing nonconformant shape-map validation results beside OWL 2 RL consistency checks](../images/validate.png)
+
+The Explore validation overlay highlights SHACL violations directly on graph nodes with guard-checked fix previews:
 
 ![Explore graph validation overlay showing SHACL violation badges, severity legend, and a guard-checked fix preview](../images/validation-overlay.png)
 

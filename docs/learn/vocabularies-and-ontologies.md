@@ -44,10 +44,10 @@ Relational tables enforce the **Unique-Name Assumption (UNA)**: two distinct pri
 
 OWL 2 makes **no Unique-Name Assumption (No-UNA)**: two different IRIs (such as `ops:payments-gateway` and `ops:billing-api` from the operations catalog and telemetry feed) might denote two separate services, or they might be two names for the exact same service minted by different systems. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical consequences (such as functional or inverse-functional properties, keys, or disjoint classes) prove them equal or distinct, a reasoner leaves their identity open.
 
-| Situation in the graph | Closed-world relational view | Open-world OWL 2 view |
+| Case | Closed-world (SQL) | Open-world (OWL 2) |
 |---|---|---|
-| Omitted triple (`ops:refund-worker ops:runbook ?x`) | Treated as absent or false; required constraints fail immediately. | Treated as unknown (OWA); another feed can supply the fact later. |
-| Two distinct IRIs (`ops:payments-gateway`, `ops:billing-api`) | Treated as two separate entities by primary key (UNA). | Identity stays open (No-UNA) until `owl:sameAs`, `owl:differentFrom`, or axioms decide it. |
+| Missing `ops:runbook` on `ops:refund-worker` | Treated as absent or false; required constraints fail immediately. | Treated as unknown (OWA); another feed can supply the fact later. |
+| Two IRIs (`ops:payments-gateway`, `ops:billing-api`) | Treated as two separate entities by primary key (UNA). | Identity stays open (No-UNA) until `owl:sameAs`, `owl:differentFrom`, or axioms decide it. |
 
 No-UNA turns cross-system entity resolution into a first-class logical operation. When `ops:telemetry-feed` asserts `ops:payments-gateway owl:sameAs ops:billing-api`, every fact about one IRI applies to the other without rewriting historical records or mutating upstream feeds.
 

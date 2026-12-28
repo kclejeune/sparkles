@@ -110,6 +110,10 @@ const summaries = new Map([
   ["1. Open-world reasoner<br/>(OWL)", "Open-world OWL reasoning derives new types from the asserted graph before closed-world SHACL or ShEx validation accepts or rejects the commit."],
   ["Open-World Assumption (OWL)", "OWL treats a missing triple as unknown under the Open-World Assumption and allows two IRIs to denote the same entity unless separated with owl:differentFrom."],
   ["Generically<br/>Dependent<br/>Continuant", "Basic Formal Ontology splits bfo:Entity into disjoint Continuant and Occurrent branches, placing support ticket records (fin:Incident) under generically dependent continuants and live outages (ops:Incident) under processes, so under naive equivalence both incident classes become unsatisfiable."],
+  ["Upper and Bridge<br/>Alignments", "Semantic Web architecture connecting RDF 1.2 graphs, OWL 2 ontologies, and alignment bridges through open-world reasoning into SPARQL queries and closed-world SHACL or ShEx validation."],
+  ["Active Default Graph", "SPARQL dataset routing showing FROM merging stored graphs into the active default graph for plain triple patterns and FROM NAMED exposing named graph slots to GRAPH clauses."],
+  ["SHACL (targets inside shapes)", "Comparison of SHACL, where target declarations live inside the shapes graph, against ShEx, where one reusable schema pairs with separate ingest and export shape maps."],
+  ["Same upper-ontology<br/>category?", "Decision tree for choosing an ontology mapping relation from domain predicates and SSSOM metadata up to one-way subclass bridges and vetted OWL equivalence axioms."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.

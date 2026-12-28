@@ -190,6 +190,16 @@ ORDER BY ?g ?s ?p
 
 Dataset clauses shape what the query sees before `WHERE` runs: `FROM <iri>` merges the specified graphs into the query's default graph, and `FROM NAMED <iri>` restricts which graphs `GRAPH ?g` can visit.
 
+```mermaid
+flowchart TD
+    dg["Stored default graph<br/>(catalog)"] -->|"FROM merges"| adg["Active Default Graph"]
+    tf["Named graph:<br/>ops:telemetry-feed"] -->|"FROM merges"| adg
+    tf -->|"FROM NAMED"| slots["Named Graph Slots"]
+    ar["Named graph:<br/>ops:archive"] -->|"FROM NAMED"| slots
+    adg --> bgp["Plain BGP<br/>{ ?s ?p ?o }"]
+    slots --> gclause["GRAPH ?g<br/>{ ?s ?p ?o }"]
+```
+
 ### RDF 1.2 annotations and triple terms
 
 SPARQL 1.2 mirrors Turtle 1.2's annotation braces `{| ... |}` and triple terms `<<( ?s ?p ?o )>>`, allowing one query to read both live edges and their attached provenance reifiers:

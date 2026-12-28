@@ -33,7 +33,8 @@ DisjointClasses(:Cell :Organ)
 EquivalentClasses(:CardiacDisorder
   ObjectIntersectionOf(:Disorder ObjectSomeValuesFrom(:locatedIn :Heart)))
 SubClassOf(:Myocarditis
-  ObjectIntersectionOf(:Disorder ObjectSomeValuesFrom(:locatedIn :CardiacMuscleCell)))
+  ObjectIntersectionOf(:Disorder
+    ObjectSomeValuesFrom(:locatedIn :CardiacMuscleCell)))
 ```
 
 ## Classification, queries, and release workflow
