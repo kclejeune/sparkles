@@ -1,18 +1,31 @@
 ---
-description: Query and update RDF 1.2 graphs with SPARQL patterns, joins, filters, optional edges, paths, named graphs, aggregates, annotations, and atomic updates.
+description: Learn SPARQL 1.2 from first principles, covering graph homomorphisms, joins, three-valued filter logic, OPTIONAL versus MINUS, property paths, named graphs, aggregates, all four query forms, and atomic updates.
 ---
 
 # 3. Querying and updating with SPARQL
 
-SPARQL is the W3C query and update language for RDF. A SPARQL query writes a graph pattern with variables starting with `?` (or `$`), and the engine binds those variables to every matching subgraph in the dataset.
+An RDF dataset stores facts as sets of directed edges across a default graph and named graphs. Instead of writing rigid SQL table scans and explicit foreign-key joins, **SPARQL** (SPARQL Protocol and RDF Query Language) matches graph patterns directly across nodes, paths, named graphs, and RDF 1.2 annotations. By the end of this chapter, queries traverse multi-hop dependencies across `ops-catalog.trig` and `ops:telemetry-feed`, read attached provenance reviews, aggregate exposure counts, and migrate edges inside one atomic transaction.
 
-Every example in this chapter runs against the `ops-catalog.trig` dataset loaded into `./ops-book` in [Chapter 1](rdf-graphs.md), with the `ops:billing-api` dependency annotation from [Chapter 2](statements-and-provenance.md).
+Examples across Chapters 3 through 6 query the `ops-catalog.trig` dataset from [Chapter 1](rdf-graphs.md) together with the dependency annotation on `ops:billing-api` from [Chapter 2](statements-and-provenance.md).
 
-## Patterns, joins, and filtering
+## Basic graph patterns and homomorphisms
 
-### Basic graph patterns
+The atomic building block of SPARQL is a **triple pattern**: a triple in which any position (subject, predicate, or object) may be replaced by a query **variable** starting with `?` or `$`. A set of triple patterns inside `WHERE { ... }` forms a **basic graph pattern (BGP)**.
 
-A basic graph pattern lists one or more triple patterns inside `WHERE { ... }`. Whenever two patterns share a variable name, SPARQL joins them automatically without foreign keys or explicit `JOIN` clauses.
+Evaluating a BGP against an RDF graph searches for every **graph homomorphism** mapping the pattern's variables to RDF terms in the graph so that substituting the mapping into every triple pattern produces triples present in the graph. Each valid mapping `μ` is called a **solution mapping**, and the query returns a multiset (bag) of solution mappings.
+
+```mermaid
+flowchart LR
+    pat["Pattern: (?service, ops:dependsOn, ?dep)"] -->|"homomorphism μ"| match1["μ1: ?service -> checkout, ?dep -> billing-api"]
+    pat -->|"homomorphism μ"| match2["μ2: ?service -> checkout, ?dep -> session-cache"]
+    pat -->|"homomorphism μ"| match3["μ3: ?service -> billing-api, ?dep -> ledger-db"]
+```
+
+Because SPARQL uses **homomorphisms** instead of graph isomorphisms, two distinct variables in one pattern can bind to the exact same RDF node if the graph contains a self-loop or converging edges. Queries that require distinct endpoints state that explicitly with a filter such as `FILTER(?a != ?b)`.
+
+## Joins through shared variables
+
+Repeating the same variable name across multiple triple patterns requires `μ` to assign that variable one identical RDF term everywhere it appears. Shared variables therefore express relational **inner equijoins** with no explicit `JOIN ... ON` clause:
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
@@ -22,23 +35,46 @@ SELECT ?service ?label ?dep WHERE {
   ?service a ops:Service ;
            rdfs:label ?label ;
            ops:dependsOn ?dep .
-  FILTER(LANG(?label) = "en")
 }
 ORDER BY ?service ?dep
 ```
 
-`FILTER` narrows solutions using boolean expressions such as language checks, numeric comparisons, or regular expressions.
+Here `?service` joins three separate edge lookups: class membership, label, and dependency. A service that lacks any one of those edges fails to produce a complete homomorphism and drops out of the result.
 
-### Optional edges, negation, and alternatives
+Because BGP results form a **multiset** rather than a strict set, projecting away a variable that differed across two matches can yield duplicate rows (for instance, `SELECT ?service` when `ops:checkout` has two labels and two dependencies). Adding `SELECT DISTINCT` collapses duplicate solution rows.
 
-Plain patterns act as inner joins: querying `?service ops:runbook ?runbook` drops `ops:refund-worker` because it has no runbook. Four pattern combinators handle incomplete or branching graph structures:
+## Filters and three-valued logic
 
-- **`OPTIONAL`:** keeps left-hand matches even when the optional block fails to match, leaving its variables unbound.
-- **`MINUS`:** removes solutions from the left side that match the right-hand pattern on shared variables.
-- **`UNION`:** merges solutions from two alternative graph patterns.
-- **`BIND`:** computes a new variable value per row from existing bindings.
+Graph patterns match exact RDF terms, while `FILTER` evaluates boolean expressions over bound values: numeric comparisons, language-tag checks, string matching, regular expressions, and datatype tests.
 
-This query lists every service's English label, preserves missing runbooks with `OPTIONAL`, and excludes services owned by `ops:team-platform` with `MINUS`:
+```sparql
+PREFIX ops:  <https://ops.example/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT ?service ?label ?slo WHERE {
+  ?service a ops:Service ;
+           rdfs:label ?label ;
+           ops:sloTarget ?slo .
+  FILTER(LANG(?label) = "en" && ?slo >= 99.95)
+}
+ORDER BY DESC(?slo)
+```
+
+SPARQL filters evaluate under **three-valued logic**: every filter expression produces **true**, **false**, or **error**. Errors arise when an operator receives an unbound variable or incompatible datatypes, such as comparing an `xsd:date` literal with `99.95`.
+
+Three-valued logic prevents a single unexpected literal in an open, schema-free graph from aborting an entire query:
+
+- **Filter retention:** a `FILTER` keeps a solution only when its expression evaluates to **true**. Both **false** and **error** discard the solution silently.
+- **Negation of errors:** logical negation preserves errors (`!error = error`). Consequently, `FILTER(?slo < 99.95)` and `FILTER(!(?slo < 99.95))` both discard any service whose `?slo` is unbound or typed as a string.
+- **Explicit bound checks:** use `BOUND(?var)` inside a filter whenever missing values must pass through an alternative branch.
+
+## Optional patterns, negation, and alternatives
+
+Plain triple patterns behave as inner joins: querying `?service ops:runbook ?runbook` drops `ops:refund-worker` immediately because no runbook triple exists for it. Four algebraic operators handle incomplete graphs, exclusions, branching schemas, and computed values.
+
+### Left outer joins with `OPTIONAL`
+
+Wrapping a subpattern in `OPTIONAL { ... }` computes a **left outer join**. Every solution from the left-hand pattern is preserved; when the optional pattern matches compatibly, its bindings extend the row, and when it fails to match, its variables stay unbound:
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
@@ -48,13 +84,38 @@ SELECT ?name ?runbook WHERE {
   ?service a ops:Service ;
            rdfs:label ?name .
   OPTIONAL { ?service ops:runbook ?runbook }
-  MINUS    { ?service ops:owner ops:team-platform }
   FILTER(LANG(?name) = "en")
 }
 ORDER BY ?name
 ```
 
-`UNION` combines distinct classes into one normalized output column:
+`ops:refund-worker` appears in the result with an unbound `?runbook` cell instead of vanishing.
+
+### Negation with `MINUS` and `FILTER NOT EXISTS`
+
+SPARQL offers two negation forms whose semantics diverge on subtle cases:
+
+- **Set-difference negation (`MINUS`):** evaluates the left and right patterns independently, then removes any left-hand solution that is compatible with a right-hand solution **and shares at least one bound variable** with it. If the two patterns share no variables in common, `MINUS` removes nothing.
+- **Correlated negation (`FILTER NOT EXISTS`):** substitutes each left-hand solution into the inner pattern and keeps the row only when no match exists in the graph. It handles outer-variable correlation and disjoint-variable checks cleanly.
+
+The following query lists non-platform services with missing runbooks using both forms:
+
+```sparql
+PREFIX ops:  <https://ops.example/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT ?name WHERE {
+  ?service a ops:Service ;
+           rdfs:label ?name .
+  MINUS { ?service ops:owner ops:team-platform }
+  FILTER NOT EXISTS { ?service ops:runbook ?r }
+  FILTER(LANG(?name) = "en")
+}
+```
+
+### Alternatives and computed bindings
+
+`UNION` merges the solution multisets of two alternative patterns, while `BIND` computes a new variable per row and `VALUES` supplies an inline table of constant bindings:
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -67,20 +128,23 @@ SELECT ?store ?kind WHERE {
 ORDER BY ?kind
 ```
 
-## Property paths and recursion
+## Property paths and variable-depth traversal
 
-Fixed two-hop patterns break as soon as another microservice sits between `ops:checkout` and `ops:ledger-db`. A **property path** uses regular-expression operators over predicates to traverse chains of arbitrary depth:
+Fixed-hop triple patterns break whenever a service topology grows deeper. Writing `?s ops:dependsOn ?m . ?m ops:dependsOn ?db` misses both one-hop and three-hop dependencies.
 
-| Operator | Meaning |
+A **property path** generalizes a predicate into a regular expression over directed graph edges:
+
+| Operator | Semantics |
 |---|---|
-| `p+` | One or more `p` edges in sequence. |
-| `p*` | Zero or more `p` edges (includes the starting node). |
+| `p+` | One or more `p` edges in sequence (arbitrary positive depth). |
+| `p*` | Zero or more `p` edges (includes the starting node itself). |
 | `p?` | Zero or one `p` edge. |
 | `p/q` | A `p` edge followed directly by a `q` edge. |
-| `^p` | A `p` edge traversed backwards from object to subject. |
+| `^p` | A `p` edge traversed in reverse, from object to subject. |
 | `p\|q` | Either a `p` edge or a `q` edge. |
+| `!p` | Any single predicate IRI other than `p`. |
 
-Find every service that reaches a PII store across any number of dependencies:
+Finding every service that reaches a PII store across any number of hops takes one path expression:
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -95,13 +159,17 @@ ORDER BY ?service
 
 Both `ops:billing-api` (one hop) and `ops:checkout` (two hops) match `ops:ledger-db`.
 
-## Named graphs, aggregates, and annotations
+Path semantics directly control runtime cost. Fixed operators (`/` and `|`) expand into joins and unions that preserve path multiplicity. Arbitrary-length operators (`+` and `*`) evaluate **reachability** (returning each reachable pair once) specifically because counting every distinct walk across a graph with cycles would be infinite or exponential, whereas reachability completes in polynomial time (`O(|V| + |E|)` per start node via breadth-first search).
 
-By default, queries read only the default graph, so `ops:refund-worker` does not reach `ops:ledger-db` because the `owl:sameAs` alias lives inside `ops:telemetry-feed`.
+More broadly, evaluating a fixed BGP join has polynomial **data complexity** (proportional to graph size raised to the pattern's join width), while combined complexity (varying both query and graph) is NP-complete for conjunctive BGPs and PSPACE-complete once deeply nested `OPTIONAL` blocks enter. Query planners avoid intermediate blowups by ordering selective triple patterns first and keeping star joins localized around shared subject variables.
 
-### Named graphs and `GRAPH`
+## Named graphs and RDF 1.2 annotations
 
-Wrap a pattern in `GRAPH ?g { ... }` to inspect named graphs and bind their IRIs:
+Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, which is why the query above misses `ops:refund-worker`: the alias linking `ops:payments-gateway` to `ops:billing-api` resides inside the named graph `ops:telemetry-feed`.
+
+### Querying named graphs
+
+The `GRAPH` clause switches matching to a named graph. Passing a concrete IRI targets one source; passing a variable `?g` iterates over every named graph in the dataset and binds `?g` to each graph's IRI:
 
 ```sparql
 SELECT ?g ?s ?p ?o WHERE {
@@ -110,37 +178,11 @@ SELECT ?g ?s ?p ?o WHERE {
 ORDER BY ?g ?s ?p
 ```
 
-Combining the default graph (`<urn:x-arq:DefaultGraph>`) with `ops:telemetry-feed` in `FROM` clauses and traversing aliases in either direction reveals that `ops:refund-worker` reaches a PII store:
+Dataset clauses shape what the query sees before `WHERE` runs: `FROM <iri>` merges the specified graphs into the query's default graph, and `FROM NAMED <iri>` restricts which graphs `GRAPH ?g` can visit.
 
-```sparql
-PREFIX ops: <https://ops.example/>
-PREFIX owl: <http://www.w3.org/2002/07/owl#>
+### Matching RDF 1.2 annotations and triple terms
 
-ASK
-FROM <urn:x-arq:DefaultGraph>
-FROM ops:telemetry-feed
-WHERE {
-  ops:refund-worker (ops:dependsOn|owl:sameAs|^owl:sameAs)+/a ops:PiiStore
-}
-```
-
-### Aggregates and RDF 1.2 annotations
-
-Grouping with `GROUP BY` feeds aggregate functions (`COUNT`, `SUM`, averages, extrema, and string concatenation), while `HAVING` filters groups after aggregation:
-
-```sparql
-PREFIX ops: <https://ops.example/>
-
-SELECT ?service (COUNT(DISTINCT ?dep) AS ?deps) WHERE {
-  ?service a ops:Service ;
-           ops:dependsOn+ ?dep .
-}
-GROUP BY ?service
-HAVING(COUNT(DISTINCT ?dep) > 1)
-ORDER BY DESC(?deps)
-```
-
-SPARQL 1.2 also matches annotation syntax directly to pull provenance metadata off an edge:
+SPARQL 1.2 mirrors Turtle 1.2's annotation braces `{| ... |}` and triple terms `<<( ?s ?p ?o )>>`, allowing one query to read both live edges and their attached provenance reifiers:
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
@@ -153,14 +195,50 @@ SELECT ?dep ?doc ?verified WHERE {
 }
 ```
 
-## Query forms and atomic updates
+To inspect unasserted historical claims (such as retired ownership records from [Chapter 2](statements-and-provenance.md)), match `rdf:reifies` directly against a triple-term pattern without asserting the base triple pattern:
 
-SPARQL defines four query forms, including `SELECT`:
+```sparql
+PREFIX ops:  <https://ops.example/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 
-- **`SELECT`:** returns a table of variable bindings.
-- **`ASK`:** returns a boolean indicating whether at least one solution exists.
-- **`CONSTRUCT`:** builds a new RDF graph by filling a triple template for each solution.
-- **`DESCRIBE`:** returns an RDF graph describing the named or bound resources (concise bounded descriptions plus reifiers by default in Sparkles).
+SELECT ?claim ?oldOwner ?ended WHERE {
+  ?claim rdf:reifies <<( ops:billing-api ops:owner ?oldOwner )>> ;
+         prov:invalidatedAtTime ?ended .
+}
+```
+
+## Grouping, aggregates, and solution modifiers
+
+`GROUP BY` partitions solutions into groups sharing identical grouping keys, enabling standard aggregate functions (count, sum, average, extrema, sample, and string concatenation via `GROUP_CONCAT`).
+
+A grouped query may project only its grouping variables and aggregate expressions. `HAVING` filters groups *after* aggregation completes, whereas `FILTER` inside `WHERE` filters individual rows before grouping.
+
+Solution modifiers such as `ORDER BY`, `OFFSET`, and `LIMIT` run last on the projected sequence:
+
+```sparql
+PREFIX ops: <https://ops.example/>
+
+SELECT ?service (COUNT(DISTINCT ?dep) AS ?depCount) WHERE {
+  ?service a ops:Service ;
+           ops:dependsOn+ ?dep .
+}
+GROUP BY ?service
+HAVING(COUNT(DISTINCT ?dep) > 1)
+ORDER BY DESC(?depCount)
+LIMIT 10
+```
+
+## The four query forms
+
+SPARQL defines four query forms tailored to different consumers:
+
+- **`SELECT`:** projects chosen variables and computed expressions into a tabular result set (serialized as JSON, XML, CSV, or TSV).
+- **`ASK`:** returns a single boolean (`true` or `false`) testing whether at least one solution matches, stopping as soon as the first witness is found.
+- **`CONSTRUCT`:** instantiates an RDF triple template once per solution mapping and returns the resulting **RDF graph** (a set of deduplicated triples). Because `CONSTRUCT` outputs valid RDF, queries compose cleanly into multi-stage data pipelines.
+- **`DESCRIBE`:** returns an RDF graph describing one or more named or bound resources. The W3C standard deliberately leaves the exact subgraph boundary to the server, most commonly a **Concise Bounded Description** (all outgoing triples of the resource, recursively expanding blank nodes).
+
+The following `CONSTRUCT` query derives a compact summary graph classifying which store kinds each service reaches:
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -174,15 +252,15 @@ WHERE {
 }
 ```
 
-SPARQL Update modifies graphs atomically inside one transaction. `INSERT DATA` and `DELETE DATA` mutate literal triples, while `DELETE ... INSERT ... WHERE` rewrites matched patterns atomically:
+## Atomic mutations with SPARQL Update
 
-```sparql
-PREFIX ops: <https://ops.example/>
+Reading a graph and writing back changes in two separate steps creates race conditions and half-migrated states. **SPARQL Update** modifies graphs atomically inside one transaction.
 
-INSERT DATA {
-  ops:refund-worker ops:runbook <https://runbooks.example/refund> .
-}
-```
+- **Ground mutations (`INSERT DATA` and `DELETE DATA`):** add or remove explicit triples or quads without evaluating a `WHERE` clause.
+- **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the snapshot before modification, apply all deletions, and apply all insertions as one atomic step.
+- **Graph management (`LOAD`, `CLEAR`, `DROP`, and graph copy/move operations):** manage whole named graphs in bulk.
+
+Replacing a retired database edge with a new dependency executes atomically so no concurrent reader observes zero database dependencies:
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -192,10 +270,42 @@ INSERT { ops:billing-api ops:dependsOn ops:token-vault }
 WHERE  { ops:billing-api ops:dependsOn ops:ledger-db }
 ```
 
-In Sparkles, every committed update creates a numbered commit; reifiers attached to deleted triples stay in the graph as historical provenance unless explicitly removed.
+Deleting an asserted triple removes only that edge; any `rdf:reifies` provenance reifiers attached to its triple term stay in the graph as historical audit evidence unless deleted explicitly.
 
-## Next steps
+Combining these operators across `ops-catalog.trig` answers the full operational picture: property paths trace multi-hop exposure to `ops:ledger-db`, optional patterns expose the missing runbook on `ops:refund-worker`, named-graph clauses reach into `ops:telemetry-feed`, annotation patterns read architecture reviews, and atomic updates rewrite live edges safely.
 
-For SPARQL 1.2 execution options, Jena ARQ extensions, federated `SERVICE` queries, and query explain plans, see [SPARQL, protocols, and execution](../features/sparql-and-execution.md).
+## Optional intuition check
 
-Continue to [Chapter 4: Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) to encode dependency rules and class definitions directly inside the graph so callers do not repeat path and alias logic in every query.
+Pause on two classic SPARQL evaluation traps.
+
+### Unbound variables in negated filters
+
+In `ops-catalog.trig`, `ops:refund-worker` has no `ops:sloTarget` triple. Does it survive `FILTER(?slo < 99.95)` or `FILTER(!(?slo < 99.95))`?
+
+Neither. Evaluating a comparison on an unbound `?slo` yields *error* under three-valued logic, negating *error* still yields *error*, and `FILTER` drops both *false* and *error*. Use `BOUND(?slo)` explicitly when missing values must stay in the result.
+
+### Shared variables in `MINUS`
+
+Suppose a left-hand pattern binds only `?service`, followed by `MINUS { ?other ops:owner ops:team-platform }`. How many rows does `MINUS` remove?
+
+Zero. Set-difference negation with `MINUS` removes a left-hand solution only when it is compatible with a right-hand solution *and* shares at least one bound variable with it. When variable names are disjoint, use `FILTER NOT EXISTS` or align the shared variable name.
+
+## In Sparkles
+
+Sparkles executes SPARQL 1.2 queries and atomic updates over local directories and HTTP endpoints. Its default `DESCRIBE` implementation returns Concise Bounded Descriptions together with attached RDF 1.2 reifiers, and the special IRI `<urn:x-arq:DefaultGraph>` lets a `FROM` clause merge the store's default graph with a named graph such as `ops:telemetry-feed`:
+
+```sparql
+PREFIX ops: <https://ops.example/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+
+ASK
+FROM <urn:x-arq:DefaultGraph>
+FROM ops:telemetry-feed
+WHERE {
+  ops:refund-worker (ops:dependsOn|owl:sameAs|^owl:sameAs)+/a ops:PiiStore
+}
+```
+
+For execution options, Jena ARQ extensions, federated `SERVICE` calls, and query plans, see [SPARQL, protocols, and execution](../features/sparql-and-execution.md).
+
+Hand-coding `(ops:dependsOn|owl:sameAs|^owl:sameAs)+` inside every query duplicates domain policy across every caller. Continue to [Chapter 4: Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) to encode class hierarchies, equivalence rules, and formal definitions directly in the graph.

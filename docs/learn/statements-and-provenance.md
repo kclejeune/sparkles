@@ -1,14 +1,57 @@
 ---
-description: Attach edge metadata, citations, and validity intervals using RDF 1.2 triple terms, reifiers, annotation syntax, PROV-O, and valid-time modeling.
+description: Learn RDF 1.2 statement metadata from first principles, covering edge provenance limits, classic reification, triple terms, reifiers, annotation syntax, PROV-O, and bitemporal modeling.
 ---
 
 # 2. RDF 1.2, provenance, and time
 
-Plain triples state what is true right now, without saying who claimed it, which document backed it, or when it held. When an architecture review verifies that `ops:billing-api` depends on `ops:ledger-db`, attaching the source document and review date to the edge keeps every downstream query and agent answer auditable.
+Plain triples record what a graph asserts right now, with no place to say who stated a fact, which document backed it, or when it held in the world. Unlike relational audit tables or property-graph edge maps that separate metadata from the core model, RDF 1.2 embeds provenance directly inside the graph. By the end of this chapter, the `ops:billing-api` dependency carries an auditable architecture review and ownership changes retain full bitemporal history without breaking live queries.
 
-## Triple terms and reifiers
+## The edge-metadata problem
 
-RDF 1.2 introduces **triple terms**, written `<<( s p o )>>`, which place an entire triple in object position. A **reifier** is a node (an IRI or blank node) linked to one or more triple terms via `rdf:reifies`.
+A binary relation `(subject, predicate, object)` has three slots and no fourth slot for edge attributes. Two intuitive workarounds break down quickly:
+
+- **Attaching metadata to the subject:** adding `ops:billing-api ops:verifiedOn "2026-09-15"^^xsd:date` fails as soon as `ops:billing-api` has two outgoing dependencies verified on different dates. There is no link connecting the date to the specific edge `ops:dependsOn ops:ledger-db`.
+- **One named graph per triple:** wrapping every individual edge in its own singleton named graph works in theory, yet named graphs are already needed to partition ingestion feeds, security boundaries, and bulk replacements. Minting millions of one-triple graphs fragments graph management and mixes feed provenance with per-claim audit metadata.
+
+An RDF graph therefore needs a first-class mechanism for making **statements about statements** inside a graph.
+
+## Classic RDF reification and its limits
+
+RDF 1.0 introduced **standard reification**, which represents a statement as an intermediate resource of type `rdf:Statement` with three structural edges pointing to its subject, predicate, and object:
+
+```turtle
+PREFIX ops:  <https://ops.example/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
+
+ops:billing-api ops:dependsOn ops:ledger-db .
+
+ops:review-42 a rdf:Statement ;
+    rdf:subject ops:billing-api ;
+    rdf:predicate ops:dependsOn ;
+    rdf:object ops:ledger-db ;
+    prov:wasDerivedFrom ops:arch-doc-42 ;
+    ops:verifiedOn "2026-09-15"^^xsd:date .
+```
+
+Classic reification solves the addressing problem at a high structural cost:
+
+- **Four-triple overhead:** every annotated edge requires four extra triples before attaching a single provenance attribute, quadrupling graph size on heavily cited datasets.
+- **No structural integrity:** standard RDF imposes no constraint guaranteeing that an `rdf:Statement` node has exactly one subject, one predicate, and one object. Malformed graphs can omit a component or attach two conflicting `rdf:object` edges to one statement node.
+- **Expensive query joins:** finding metadata for a dependency requires a four-way self-join matching the statement node's type and three component edges alongside the base triple.
+
+## RDF 1.2 triple terms and reifiers
+
+RDF 1.2 resolves classic reification's bloat and fragility by introducing two complementary primitives: **triple terms** and **reifiers**.
+
+### Triple terms
+
+A **triple term**, written `<<( s p o )>>`, promotes an entire triple into an atomic RDF term that can appear in **object position**. Because a triple term is a single immutable value, it is always complete: it has exactly one subject, one predicate, and one object, and stores index it as one term ID.
+
+### Reifiers and `rdf:reifies`
+
+A **reifier** is a resource (an IRI or blank node) representing a particular claim, occurrence, review, or citation. The built-in predicate `rdf:reifies` links a reifier to the triple term it describes:
 
 ```mermaid
 flowchart TD
@@ -16,8 +59,6 @@ flowchart TD
     reifier -->|"prov:wasDerivedFrom"| doc["ops:arch-doc-42"]
     reifier -->|"ops:verifiedOn"| dt["2026-09-15 (xsd:date)"]
 ```
-
-In Turtle 1.2, an explicit reifier describes a claim independently of whether the underlying triple is currently asserted:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -32,15 +73,17 @@ ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>> ;
     ops:verifiedOn "2026-09-15"^^xsd:date .
 ```
 
-Using a distinct reifier per review avoids conflating sources. If a second audit verifies the same dependency a month later from a different ticket, a new reifier (`ops:review-57`) attaches its own date and source to the same triple term without overwriting `ops:review-42`.
+Separating the **reifier** from the **triple term** prevents metadata conflation. Suppose a second audit (`ops:review-57`) verifies the exact same dependency edge a month later from a different ticket. If metadata were attached directly to the triple term itself, both sources and both verification dates would pool on one node, making it impossible to tell which ticket corresponded to which date. With distinct reifiers pointing to the same triple term, `ops:review-42` and `ops:review-57` preserve two independent provenance records cleanly.
 
-### Unasserted claims
+### Asserted versus unasserted claims
 
-Writing a reifier without asserting the base triple records an unverified proposal, a disputed statement, or a retired edge. If `ops:billing-api` migrates off `ops:ledger-db`, deleting the asserted triple leaves `ops:review-42` intact as historical evidence that the dependency was once reviewed without matching ordinary dependency queries.
+Writing a `rdf:reifies` triple does **not** assert the embedded triple as true in the graph. The asserted edge `ops:billing-api ops:dependsOn ops:ledger-db .` and the reification triple `ops:review-42 rdf:reifies <<( ... )>> .` are logically independent.
 
-### Annotation syntax
+This separation solves a recurring knowledge-graph problem: recording disputed, proposed, or retired claims without polluting live queries. When `ops:billing-api` later migrates off `ops:ledger-db`, removing the single asserted triple immediately removes the service from active dependency queries, while `ops:review-42` stays intact as historical evidence that the dependency once passed review.
 
-When a triple is both asserted and annotated at the same time, Turtle 1.2 provides compact annotation braces `{| ... |}` directly after the object:
+## Turtle 1.2 annotation syntax
+
+When a graph asserts a triple and attaches provenance to it at the same time, repeating the subject, predicate, and object inside `<<( ... )>>` is verbose. Turtle 1.2 defines **annotation syntax** using `{| ... |}` directly after the object:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -52,17 +95,27 @@ ops:billing-api ops:dependsOn ops:ledger-db
        ops:verifiedOn "2026-09-15"^^xsd:date |} .
 ```
 
-That block expands to the exact same four triples as an explicit blank-node reifier: the asserted dependency edge, the `rdf:reifies` link to the triple term, and the two metadata statements. Use an explicit IRI reifier (`~ ops:review-42 {| ... |}`) whenever another graph will reference or supersede that specific claim.
+The parser expands that block mechanically into four ordinary triples: the asserted base triple, a fresh blank-node reifier linked via `rdf:reifies` to the triple term, and the two annotation triples on that reifier.
+
+An anonymous blank-node reifier works for read-only metadata, while an explicit IRI reifier (written with `~` before the annotation block) lets later claims cite, audit, or supersede that exact claim:
+
+```turtle
+ops:billing-api ops:dependsOn ops:ledger-db ~ ops:review-42
+    {| prov:wasDerivedFrom ops:arch-doc-42 ;
+       ops:verifiedOn "2026-09-15"^^xsd:date |} .
+```
 
 ## Source provenance with PROV-O
 
-The W3C **PROV-O** vocabulary (`http://www.w3.org/ns/prov#`) gives reifiers standard provenance predicates understood across tools:
+The W3C **PROV-O** ontology (`http://www.w3.org/ns/prov#`) defines a standard vocabulary for provenance centered on three classes: **entities** (artifacts or claims), **activities** (reviews, pipelines, or migrations), and **agents** (people, teams, or automated services). Five PROV-O predicates give reifiers interoperable audit trails:
 
-- **Source linkage (`prov:wasDerivedFrom`):** connects a claim reifier to the ticket, document, or transcript passage that supports it.
-- **Attribution (`prov:wasAttributedTo`):** identifies the person, service, or agent that asserted the claim.
-- **Generation and invalidation (`prov:generatedAtTime`, `prov:invalidatedAtTime`):** stamps when a claim was recorded and when a newer claim superseded it.
+- **Source derivation (`prov:wasDerivedFrom`):** connects a claim reifier to the document, ticket, or text passage supporting it.
+- **Attribution (`prov:wasAttributedTo`):** identifies the human author, team, or automated pipeline that produced the claim.
+- **Generation time (`prov:generatedAtTime`):** timestamps when the claim was created or recorded.
+- **Invalidation time (`prov:invalidatedAtTime`):** timestamps when the claim ceased to be active.
+- **Revision lineage (`prov:wasRevisionOf`):** chains a replacement claim back to the earlier claim it superseded.
 
-In the operations graph, an agent updating service ownership preserves the old claim and points the replacement at it:
+When ownership of `ops:billing-api` transfers from `ops:team-core` to `ops:team-payments`, the graph withdraws the old asserted triple. It then stamps the old claim as invalidated and asserts a new claim pointing back to its predecessor:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -80,23 +133,58 @@ ops:billing-api ops:owner ops:team-payments ~ ops:claim-2
        prov:generatedAtTime "2026-09-10T09:00:00Z"^^xsd:dateTime |} .
 ```
 
-Because `ops:claim-1` is no longer asserted as a live triple, ownership queries return only `ops:team-payments`, while provenance queries still trace why ownership changed.
+Live queries for `ops:billing-api ops:owner ?team` match only `ops:team-payments` because `ops:claim-1` is unasserted, while audit queries follow `prov:wasRevisionOf` to reconstruct the full ownership history.
 
 ## Valid time and transaction time
 
-Graphs change along two independent timelines that need separate representations.
+Time-varying knowledge graphs move along two orthogonal axes. Collapsing them into one `updatedAt` timestamp breaks retroactive corrections and compliance audits.
 
-| Dimension | Question answered | Where it lives |
+| Dimension | Question answered | Mutability |
 |---|---|---|
-| Transaction time | What did the database know at commit 42? | Store commit history and snapshots. |
-| Valid time | When did the fact hold in the real world? | Explicit timestamps or interval nodes on claims. |
+| Transaction time | What did the database know at commit `T`? | Monotonic and append-only; never backdated. |
+| Valid time | When did the fact hold in the real world? | Editable retroactively as corrections arrive. |
 
-Transaction time advances monotonically with every write commit. Suppose an engineer corrects a backdated service transfer on Tuesday for an ownership change that took effect the previous Monday. Transaction time records Tuesday (when the database learned of the change); valid time records Monday (when the new team took ownership).
+Consider an ownership transfer that took effect on Monday morning (`2026-09-07T00:00:00Z`), though an engineer did not record the change in the catalog until Tuesday afternoon (`2026-09-08T14:00:00Z`).
 
-Modeling valid time explicitly attaches half-open intervals (`[start, end)`) with explicit UTC offsets to each claim node, distinguishing unknown endpoints from unbounded ones. Querying a historical commit answers audit questions ("what did the deployment gate see on Monday?"), while filtering valid-time intervals answers domain questions ("who owned billing on Monday, given everything known today?").
+- **Audit question (transaction time):** "Who did the deployment gate believe owned `ops:billing-api` on Monday at noon?" Answer: `ops:team-core`, because the Tuesday commit had not happened yet.
+- **Domain question (valid time):** "Given everything known today, who owned `ops:billing-api` on Monday at noon?" Answer: `ops:team-payments`, because the backdated valid-time interval starts on Monday.
 
-## Next steps
+```mermaid
+flowchart LR
+    subgraph tx["Transaction time (store commits)"]
+        c1["Commit 1 (Mon): team-core"] --> c2["Commit 2 (Tue): correction recorded"]
+    end
+    subgraph vt["Valid time (real-world intervals)"]
+        v1["[2026-01-01, 2026-09-07): team-core"] --> v2["[2026-09-07, unbounded): team-payments"]
+    end
+```
 
-Sparkles manages transaction-time commits, snapshots, and branches natively in [Versions and branches](../features/versions-and-branches.md), and builds PROV-O claim graphs and valid-time projections in [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md).
+Modeling valid time in RDF attaches explicit start and end timestamps to claim reifiers using **half-open intervals** `[validFrom, validUntil)` with explicit UTC offsets. Half-open intervals prevent boundary ambiguity when consecutive states meet at the exact transition instant (`2026-09-07T00:00:00Z` belongs solely to the new interval).
 
-Continue to [Chapter 3: Querying and updating with SPARQL](sparql.md) to match patterns, traverse paths, inspect annotations, and apply atomic updates over the operations graph.
+Distinguishing an omitted `validUntil` (still open or unbounded) from an explicit unknown marker prevents queries from treating incomplete historical records as active forever.
+
+Re-integrated into the operations dataset, RDF 1.2 turns the plain dependency catalog from Chapter 1 into an auditable record: active edges answer operational queries directly, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain inspectable via `rdf:reifies`, and separate timelines distinguish store commits from real-world effective dates.
+
+## Optional intuition check
+
+Pause on two subtle distinctions in statement metadata.
+
+### Reification versus assertion
+
+Suppose a dataset contains only `ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>>` and its PROV-O metadata, with no standalone triple for the dependency itself. Does a query for `ops:billing-api ops:dependsOn ?dep` return `ops:ledger-db`?
+
+No. Reifying a triple term describes a statement without asserting it as true. Removing an asserted edge hides it from live dependency queries while keeping `ops:review-42` intact as historical provenance.
+
+### Backdated corrections and timelines
+
+Service ownership transfers in reality on Monday, and an engineer records that transfer in the store on Tuesday. Which timeline answers "which team did Monday's automated deployment gate see"?
+
+Transaction time. On Monday, Tuesday's commit did not exist yet, so replaying Monday's store commit returns the old team, whereas querying valid time on Tuesday returns the new team for Monday's real-world interval.
+
+## In Sparkles
+
+Sparkles indexes RDF 1.2 triple terms natively in its dictionary and supports Turtle 1.2, TriG 1.2, N-Triples 1.2, and N-Quads 1.2 alongside SPARQL 1.2 annotation queries. Every write creates an immutable transaction-time commit that queries can replay by revision or branch, while PROV-O reifiers and valid-time intervals live inside the graph itself.
+
+See [Versions and branches](../features/versions-and-branches.md) for transaction-time snapshots, diffs, and branch isolation, and [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md) for PROV-O claim pipelines and valid-time projections.
+
+Continue to [Chapter 3: Querying and updating with SPARQL](sparql.md) to match graph patterns, traverse variable-depth paths, query RDF 1.2 annotations, and apply atomic updates.

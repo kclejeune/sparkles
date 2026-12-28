@@ -1,41 +1,40 @@
 ---
-description: A sequential six-chapter guide to RDF 1.2, SPARQL, RDFS, OWL 2, deterministic reasoning, SHACL, ShEx, and applied knowledge graph designs.
+description: A first-principles textbook covering RDF 1.2, provenance, SPARQL, RDFS, OWL 2 ontologies, description-logic reasoning profiles, SHACL, ShEx, and applied knowledge graphs.
 ---
 
 # The Semantic Web book
 
-A refund worker depends on a payments gateway. A separate telemetry feed identifies that gateway as the billing API, which reads a customer ledger. Connecting those records reveals a dependency on sensitive data and changes the deployment rule.
+A refund worker depends on a payments gateway. A separate telemetry feed identifies that gateway as the billing API, which reads a customer ledger. Connecting those records reveals indirect exposure to sensitive data and changes deployment policy.
 
-Traditional schemas bind identifiers to one table or service. The Semantic Web assigns global identifiers to entities and relationships so independent systems merge facts without a central mapping table, and stores schemas as triples alongside the data they describe.
+Relational databases and JSON documents tie identifiers to one application schema. The W3C Semantic Web stack uses global identifiers so datasets merge by set union, attaches provenance to statements, encodes schemas as formal logic, and validates concrete snapshots with shape languages.
 
-## The Semantic Web stack
+## Bottom-up progression
 
-Four layers turn raw graph edges into verified query answers and enforced contracts.
+Each chapter defines its primitives before building higher layers, keeping every W3C specification independent of any single tool. Each chapter closes with a short Sparkles note linking to feature guides.
 
 ```mermaid
 flowchart TD
-    data["1. RDF 1.2 Graphs and Provenance"] --> sparql["2. SPARQL Queries and Updates"]
-    vocab["3. RDFS and OWL Vocabularies"] --> reasoner["4. Reasoner (Profiles and Proofs)"]
-    data --> reasoner
-    reasoner --> sparql
-    data --> shapes["4. SHACL and ShEx Shapes"]
-    reasoner --> shapes
+    ch1["1. RDF Graphs and IRIs"] --> ch2["2. RDF 1.2 Provenance and Time"]
+    ch2 --> ch3["3. SPARQL Queries and Updates"]
+    ch1 --> ch4["4. Vocabularies, RDFS, and OWL 2"]
+    ch4 --> ch5["5. Reasoning, Profiles, and Proofs"]
+    ch5 --> ch3
+    ch5 --> ch6["6. SHACL and ShEx Validation"]
+    ch2 --> ch6
 ```
-
-Because reasoning derives new facts before queries or shape checks run, a contract requiring a runbook catches gaps on services inferred from indirect dependencies.
 
 ## Shared running example
 
-Chapters 1 through 6 build on one small software-operations graph: services, data stores, runbooks, and a telemetry feed. Every Turtle, TriG, SPARQL, OWL, SHACL, and ShEx snippet runs directly in Sparkles. Install the binary from [Install](../get-started/install.md), or start a server and open `/ui/datasets?demo=ops-demo` to explore a preset operations graph in the browser.
+Chapters 1 through 6 develop one software-operations graph describing services, data stores, runbooks, incidents, and a telemetry feed. Every Turtle, TriG, SPARQL, OWL, SHACL, and ShEx example follows standard W3C syntax and runs in any conformant engine, including Sparkles (see [Install](../get-started/install.md)).
 
 ## Chapter guide
 
-| Chapter | Topic |
+| Chapter | Concepts covered |
 |---|---|
-| 1. [Graphs, IRIs, and triples](rdf-graphs.md) | Triples, global IRIs, Turtle, literals, blank nodes, named graphs, and standard vocabularies. |
-| 2. [RDF 1.2, provenance, and time](statements-and-provenance.md) | Triple terms, reifiers, annotation syntax, PROV-O citations, and valid time. |
-| 3. [Querying and updating with SPARQL](sparql.md) | Patterns, joins, filters, paths, named graphs, aggregates, and atomic updates. |
-| 4. [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) | Schema-as-data, RDFS hierarchies, SKOS, OWL 2 axioms, and the open-world assumption. |
-| 5. [Inference, profiles, and proofs](reasoning-and-proofs.md) | Materialization versus query-time rules, proof trees, contradictions, and OWL 2 profiles. |
-| 6. [Validation with SHACL and ShEx](validation-and-shapes.md) | Closed-world contracts, SHACL shapes, ShEx schemas, and write-time guards. |
-| 7. [Applied use cases](use-cases/README.md) | Five complete architectures tying Chapters 1 through 6 together. |
+| 1. [Graphs, IRIs, and triples](rdf-graphs.md) | Global IRIs, triples as sets, typed literals, existential blank nodes, Turtle, and named graphs. |
+| 2. [RDF 1.2, provenance, and time](statements-and-provenance.md) | Edge metadata limits, classic reification, RDF 1.2 triple terms, reifiers, PROV-O, and bitemporal modeling. |
+| 3. [Querying and updating with SPARQL](sparql.md) | Graph homomorphisms, joins, three-valued filters, optional and minus semantics, paths, aggregates, and updates. |
+| 4. [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) | Ontologies versus schemas, open-world semantics, TBox and ABox, RDFS limits, SKOS, and OWL 2 logic. |
+| 5. [Inference, profiles, and proofs](reasoning-and-proofs.md) | Classification, satisfiability, DL complexity, worked RDFS, EL, QL, RL, and DL profiles, and proofs. |
+| 6. [Validation with SHACL and ShEx](validation-and-shapes.md) | Closed-world contracts, composing inference with validation, SHACL shapes, ShEx grammars, and guards. |
+| 7. [Applied use cases](use-cases/README.md) | Five end-to-end architectures combining Chapters 1 through 6 across distinct engineering domains. |

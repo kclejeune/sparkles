@@ -1,21 +1,34 @@
 ---
-description: Learn RDF triples, global IRIs, schema-free graph merging, Turtle syntax, typed literals, blank nodes, named graphs, and standard vocabularies.
+description: Learn RDF from first principles, covering global IRIs, triples as directed labeled graphs, literals, existential blank nodes, Turtle syntax, named graphs, and shared vocabularies.
 ---
 
 # 1. Graphs, IRIs, and triples
 
-A service catalog records which team owns each service. A telemetry pipeline records which services depend on sensitive databases. When both publishers use the same global identifier for a service, the Resource Description Framework (RDF) merges their records automatically without join keys or migration scripts.
+Software systems accumulate facts about the same real-world entities in separate places. A service catalog records which team owns each service, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in relational tables or JSON documents forces engineers to reconcile local numeric keys (`service_id = 42` in one database means something unrelated in another) and migrate schemas whenever a new attribute arrives.
 
-## Triples and global identity
+The **Resource Description Framework (RDF)** is the W3C data model designed to merge facts across organizational boundaries without a shared central schema or key registry. By the end of this chapter, those separate service, database, and telemetry records combine into one connected graph where `ops:checkout`, `ops:billing-api`, and `ops:ledger-db` join directly through shared global identifiers while keeping live telemetry isolated in its own named graph.
 
-An RDF graph is a mathematical set of directed, labeled edges called **triples**. Every triple has three positions in fixed order: subject, predicate, and object.
+## Global identity and IRIs
+
+Local primary keys fail across system boundaries because two independent databases assign the same integer or short string to different entities. Calling a service `"billing"` in a catalog and `"billing-api"` in telemetry leaves no mechanical way to tell whether two records describe one system or two.
+
+RDF replaces local keys with **IRIs** (Internationalized Resource Identifiers), a Unicode generalization of URLs defined by RFC 3987. Because DNS domains and URN namespaces are already delegated globally, two teams minting identifiers under their own domains avoid accidental collisions with zero central coordination.
+
+- **Opaque names:** an RDF processor treats `<https://ops.example/billing-api>` as an identifier string for equality comparison. Loading or querying RDF never performs an HTTP request to dereference an IRI.
+- **First-class edge labels:** relationships carry IRIs in the same way entities do. Because `<https://ops.example/dependsOn>` is an IRI, another graph can attach human labels, documentation, or logical rules directly to the relationship itself.
+
+## Triples and directed labeled graphs
+
+Every atomic fact in RDF is a **triple** `(subject, predicate, object)` representing one directed, labeled edge from a source node to a target node or value.
 
 ```mermaid
 flowchart LR
-    subj["Subject (Node)"] -->|"Predicate (Relationship IRI)"| obj["Object (Node or Literal)"]
+    subj["Subject (Source Node)"] -->|"Predicate (Edge Label IRI)"| obj["Object (Target Node or Value)"]
 ```
 
-Written in full without shorthand, three facts about an operations platform take three period-ended lines:
+An **RDF graph** is a mathematical **set** of triples. Being a set carries two immediate consequences: triples have no intrinsic row order, and asserting the same triple twice produces the exact same graph with no duplicate edges.
+
+Written without any syntactic shorthand (a line-oriented format called **N-Triples**), three facts about an operations catalog take three period-terminated lines:
 
 ```turtle
 <https://ops.example/checkout> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ops.example/Service> .
@@ -23,13 +36,78 @@ Written in full without shorthand, three facts about an operations platform take
 <https://ops.example/billing-api> <https://ops.example/dependsOn> <https://ops.example/ledger-db> .
 ```
 
-Every angle-bracketed token is an **IRI** (Internationalized Resource Identifier), a Unicode generalization of a URL. Sparkles compares IRIs as opaque global names and never fetches them over the network. Because `<https://ops.example/billing-api>` appears verbatim as an object in line 2 and a subject in line 3, the two edges connect into one graph path.
+The object of the second triple and the subject of the third triple are the exact same IRI, `<https://ops.example/billing-api>`. That shared identifier joins the two independent lines into a single two-hop path with zero foreign keys or join tables.
 
-Combining two RDF graphs is plain set union. If a second team publishes a file naming `<https://ops.example/billing-api>` with an owner or an incident, loading both files merges all edges onto the same node with zero schema coordination.
+Because graphs are sets of globally named edges, merging two RDF graphs whose publishers share IRIs is plain **set union** (up to blank-node renaming, defined below). If a security team publishes a separate file classifying `<https://ops.example/ledger-db>` as a PII store, taking the union of both files attaches the new classification directly to the existing node without altering any table definition.
 
-## Turtle syntax and prefixes
+## RDF 1.2 term kinds
 
-Full IRIs are verbose for humans. **Turtle** (Terse RDF Triple Language) binds short prefixes with `PREFIX` (or `@prefix`), abbreviates `rdf:type` as `a`, chains predicates on one subject with semicolons, and chains objects on one predicate with commas:
+RDF defines four disjoint kinds of terms that can occupy triple positions, with strict positional rules:
+
+- **Subject position:** only an IRI or a blank node. A scalar value like `"Checkout API"` cannot be the subject of an RDF triple.
+- **Predicate position:** only an IRI. Relationships always have global names.
+- **Object position:** any of the four term kinds: an IRI, a literal, a blank node, or (in RDF 1.2) a triple term.
+
+### IRIs
+
+An IRI names a persistent resource that other graphs, queries, or external systems reference. Entities (`ops:checkout`), classes (`ops:Service`), predicates (`ops:dependsOn`), and datatypes all use IRIs.
+
+### Typed and language-tagged literals
+
+A **literal** represents a scalar value such as text, a number, a boolean, or a calendar date. Every literal consists of a **lexical form** (a Unicode string) paired with a **datatype IRI** from XML Schema Datatypes (`xsd:`) or RDF core:
+
+- **Plain strings:** `"Sunday"` has datatype `xsd:string`.
+- **Language-tagged strings:** `"Checkout API"@en` carries a BCP 47 language tag with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
+- **Explicit typed literals:** `"2026-09-15"^^xsd:date` and `"2026-09-15T12:00:00Z"^^xsd:dateTime` bind a lexical string to a formal value space.
+
+Separating lexical form from value space explains a subtle property of RDF: `"1"^^xsd:integer` and `"01"^^xsd:integer` are distinct RDF terms (so a graph can hold both as separate objects), yet their **values** in the integer value space are equal when a query evaluates numeric comparisons.
+
+### Blank nodes as existential placeholders
+
+A **blank node** is an unnamed node local to a graph. Engineers arriving from SQL often mistake a blank node for an auto-increment primary key, which leads to broken data designs.
+
+In RDF's formal semantics, a blank node is an **existentially quantified variable** (`∃x`): writing a blank node asserts "there exists some entity with these properties" without assigning it a global name. Consider a recurring maintenance window attached to the checkout service:
+
+```turtle
+PREFIX ops: <https://ops.example/>
+
+ops:checkout ops:maintenanceWindow _:win1 .
+_:win1 ops:weekday "Sunday" .
+_:win1 ops:durationMinutes 30 .
+```
+
+The label `_:win1` is purely a serialization handle local to one file. Two consequences follow directly from existential semantics:
+
+- **No cross-file identity:** if two separate files both use the label `_:win1`, parsing and merging them standardizes the labels apart so they denote two distinct nodes. Re-loading the same file twice mints fresh blank nodes each time instead of updating the original node.
+- **No external references:** another system cannot point to a blank node from outside the dataset, because it has no global IRI.
+
+Blank nodes fit small, self-contained composite structures (such as an address record, a maintenance window, or an anonymous OWL class expression) that no outside graph needs to reference. Mint a stable IRI for any entity that another query, feed, or audit log will link to later.
+
+### Triple terms
+
+RDF 1.2 introduces a fourth term kind, the **triple term** `<<( s p o )>>`, which encapsulates an entire triple as an atomic value in object position. Triple terms allow a graph to attach provenance, citations, and timestamps to individual edges, which [Chapter 2](statements-and-provenance.md) develops in full.
+
+## Turtle syntax step by step
+
+Writing full angle-bracket IRIs on every line obscures the structure of a graph. **Turtle** (Terse RDF Triple Language) is the standard human-readable RDF syntax. Every Turtle shorthand expands mechanically into ordinary triples without changing the underlying graph.
+
+### Prefix declarations
+
+A `PREFIX` directive binds a short alias to a namespace IRI. When the parser reads `ops:checkout`, it joins the namespace `<https://ops.example/>` with the local name to produce `<https://ops.example/checkout>`.
+
+Older Turtle documents declare prefixes with `@prefix ops: <https://ops.example/> .`, which carries the exact same meaning.
+
+### Punctuation and inline blank nodes
+
+Five compact rules eliminate repeated subjects and predicates:
+
+- **Class membership shorthand (`a`):** `a` expands directly to `rdf:type` (`<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>`).
+- **Predicate lists (`;`):** a semicolon finishes one predicate-object pair and keeps the same subject for the next pair.
+- **Object lists (`,`):** a comma finishes one object and keeps both the subject and predicate for the next object.
+- **Scalar shortcuts:** unquoted numeric and boolean tokens expand to typed literals (`30` becomes an integer, `99.95` a decimal, and `true` a boolean under the `xsd:` namespace).
+- **Blank-node brackets (`[ ... ]`):** square brackets allocate an anonymous blank node and list its outgoing edges inline.
+
+Applying all five rules turns a dozen N-Triples lines into a concise Turtle block:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -37,6 +115,8 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
 ops:checkout a ops:Service ;
     rdfs:label "Checkout API"@en , "API de paiement"@fr ;
+    ops:sloTarget 99.95 ;
+    ops:maintenanceWindow [ ops:weekday "Sunday" ; ops:durationMinutes 30 ] ;
     ops:dependsOn ops:billing-api , ops:session-cache .
 
 ops:billing-api a ops:Service ;
@@ -45,42 +125,45 @@ ops:billing-api a ops:Service ;
 ops:ledger-db a ops:PiiStore .
 ```
 
-Because `ops:billing-api` is shared across both blocks, the parser builds one connected graph.
+The shared IRIs `ops:billing-api` and `ops:ledger-db` connect the three blocks into one directed graph (labels and maintenance window omitted):
 
-## Literals and blank nodes
-
-Subjects must be IRIs or blank nodes, and predicates must be IRIs. Objects may be IRIs, literals, blank nodes, or (in RDF 1.2) triple terms.
-
-### Typed and language-tagged literals
-
-A **literal** holds a scalar value paired with an XML Schema datatype (`xsd:`) or a BCP 47 language tag:
-
-- **Plain and language strings:** `"Sunday"` defaults to `xsd:string`; `"Checkout API"@en` carries a BCP 47 language tag (`en`).
-- **Numbers and booleans:** bare decimals like `99.95` parse as `xsd:decimal`, whole numbers as `xsd:integer`, and unquoted `true` or false tokens as booleans.
-- **Dates and timestamps:** `"2026-09-15"^^xsd:date` and `"2026-09-15T12:00:00Z"^^xsd:dateTime` preserve exact lexical spelling while supporting value comparisons in queries.
-
-Two literals with different lexical forms such as `"1"^^xsd:integer` and `"01"^^xsd:integer` compare equal numerically in SPARQL filters while remaining distinct RDF terms in storage.
-
-### Blank nodes
-
-A **blank node** represents an unnamed local resource that external graphs never reference by IRI. Inline square brackets `[ ... ]` create a compact anonymous structure for composite attributes such as a maintenance window:
-
-```turtle
-PREFIX ops: <https://ops.example/>
-
-ops:checkout ops:maintenanceWindow [
-    ops:weekday "Sunday" ;
-    ops:durationMinutes 30
-] .
+```mermaid
+flowchart TD
+    checkout["ops:checkout"] -->|"rdf:type"| service["ops:Service"]
+    checkout -->|"ops:dependsOn"| billing["ops:billing-api"]
+    checkout -->|"ops:dependsOn"| cache["ops:session-cache"]
+    billing -->|"rdf:type"| service
+    billing -->|"ops:dependsOn"| ledger["ops:ledger-db"]
+    ledger -->|"rdf:type"| pii["ops:PiiStore"]
 ```
 
-Explicit labels like `_:win1` are scoped to the file being parsed; loading the same file twice mints fresh internal blank-node identities each time. Give an entity a stable IRI whenever another graph or query will refer back to it.
+## Named graphs, quads, and datasets
 
-## Named graphs and the operations dataset
+A single flat set of triples breaks down as soon as a store ingests multiple sources with different trust levels or refresh cadences. If a curated service catalog and an automated telemetry feed land in the same set, dropping or replacing the telemetry feed requires tracking which individual triples came from telemetry, and queries cannot easily distinguish curated policy from observed runtime links.
 
-An RDF **dataset** contains one default graph and zero or more **named graphs**, each identified by an IRI (or blank node). Adding a graph name to a triple produces a **quad**. Named graphs separate sources of truth, isolate untrusted feeds, and carry access-control boundaries.
+RDF solves source isolation by grouping graphs into an **RDF dataset**:
 
-**TriG** extends Turtle with `GRAPH` blocks. The following operations dataset puts the curated platform catalog in the default graph and an external telemetry feed in `ops:telemetry-feed`. Save it as `ops-catalog.trig` to run the examples across Chapters 1 through 6:
+- **Default graph:** one unnamed graph present in every dataset.
+- **Named graphs:** zero or more pairs `(name, graph)`, where the graph name is an IRI (or blank node) identifying a source, ingestion batch, or security boundary.
+
+Recording which graph holds a triple extends `(subject, predicate, object)` into a four-tuple `(graph, subject, predicate, object)` called a **quad**. Within a single dataset, two named graphs can assert facts about the same IRI without collapsing into one source, and replacing an upstream feed means replacing one named graph cleanly.
+
+```mermaid
+flowchart LR
+    subgraph defaultGraph["Default graph (curated catalog)"]
+        rw["ops:refund-worker"] -->|"ops:dependsOn"| pg["ops:payments-gateway"]
+        co["ops:checkout"] -->|"ops:dependsOn"| ba["ops:billing-api"]
+        ba -->|"ops:dependsOn"| ld["ops:ledger-db"]
+    end
+    subgraph telemetryGraph["Named graph: ops:telemetry-feed"]
+        pg2["ops:payments-gateway"] -->|"owl:sameAs"| ba2["ops:billing-api"]
+        inc["ops:inc-408"] -->|"ops:affects"| ba2
+    end
+```
+
+**TriG** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
+
+The following operations dataset serves as the shared running example across Chapters 1 through 6. In the default graph, `ops:refund-worker` depends on `ops:payments-gateway` and omits a runbook; inside `ops:telemetry-feed`, telemetry identifies that gateway as the same service as `ops:billing-api`:
 
 ```trig
 PREFIX ops:  <https://ops.example/>
@@ -130,26 +213,58 @@ GRAPH ops:telemetry-feed {
 }
 ```
 
-In the default graph, `ops:refund-worker` depends on `ops:payments-gateway` and has no runbook. The alias identifying that gateway as `ops:billing-api` lives strictly inside `ops:telemetry-feed`.
+Save this file as `ops-catalog.trig` to follow along with the examples in subsequent chapters.
 
-Load the dataset into a local Sparkles directory to verify it:
+## Standard vocabularies
+
+Global IRIs prevent accidental collisions, while shared **vocabularies** create intentional convergence. When independent publishers reuse standard predicates for labels, types, dates, and sources, generic browsers, search engines, and reasoners interpret new datasets without custom field mappings.
+
+| Prefix | Standard | Role in RDF datasets |
+|---|---|---|
+| `rdf:` | RDF core | Type membership, triple reification, and language-string datatypes. |
+| `rdfs:` | RDF Schema | Human labels, comments, class hierarchies, and predicate domains and ranges. |
+| `xsd:` | XML Schema Datatypes | Numeric, boolean, string, date, and timestamp value spaces. |
+| `skos:` | SKOS | Editorial taxonomies, preferred terms, synonyms, and concept schemes. |
+| `dcterms:` | Dublin Core Terms | Document titles, creators, creation dates, and source references. |
+| `prov:` | PROV-O | Provenance links between claims, source documents, activities, and agents. |
+
+## Relational tables, property graphs, and RDF
+
+Each data model makes different structural tradeoffs:
+
+- **Global identity:** relational tables and labeled property graphs rely on database-local keys, whereas RDF assigns global IRIs so separate stores merge by set union without key translation.
+- **Schema evolution:** adding a new edge kind in SQL requires DDL migrations and join tables, whereas RDF adds triples with a new predicate IRI immediately.
+- **Edge metadata:** relational schemas isolate edge attributes in bridge tables and property graphs attach flat key-value maps to edges, whereas RDF 1.2 attaches arbitrary nested graphs to statements through reifiers.
+- **Co-located definitions:** RDF represents vocabularies, ontology axioms, and validation shapes in the exact same triple model as instance data, so queries inspect schemas and data together.
+
+Relational tables fit uniform transactional records governed by a single application schema, and property graphs fit single-database traversals with no cross-organization merging. RDF fits domains where knowledge crosses team or vendor boundaries, accumulates provenance, or depends on shared formal definitions.
+
+Together, the primitives above complete the base operations dataset (`ops-catalog.trig`): global IRIs link services to databases without join keys, typed literals preserve dates and SLO numbers, a blank node groups the maintenance window, and `ops:telemetry-feed` isolates runtime aliases and incidents from the curated catalog.
+
+## Optional intuition check
+
+Pause on two common traps before moving on.
+
+### Blank-node identity across files
+
+Suppose two separate Turtle files both define a maintenance window using the label `_:win1` and are loaded into the same dataset. Do their triples merge onto one node?
+
+No. Blank nodes are existential placeholders scoped to a single document. Parsing and merging two files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
+
+### Lexical versus value equality
+
+Can a single RDF graph contain both `"1"^^xsd:integer` and `"01"^^xsd:integer` as objects of the same predicate on one subject?
+
+Yes. An RDF graph is a set of *RDF terms*, and those two literals have distinct lexical strings, so both edges coexist in the graph even though query filters compare them as equal integers in the numeric value space.
+
+## In Sparkles
+
+Sparkles stores RDF 1.2 quads in compact sorted index trees and parses Turtle, TriG, N-Triples, N-Quads, RDF/XML, and JSON-LD directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 6:
 
 ```sh
 sparkles load --create --loc ./ops-book ops-catalog.trig
 ```
 
-## Standard vocabularies
+For bulk loading, tabular mappings from CSV, JSON, and Parquet, and serialization formats, see [Storage, loading, and mappings](../features/storage-and-loading.md).
 
-Reusing well-known vocabularies lets tools, reasoners, and external datasets interoperate without custom adapters.
-
-| Prefix | Standard | Common terms |
-|---|---|---|
-| `rdf:` | RDF core | `rdf:type` (`a`), `rdf:reifies`, `rdf:langString` |
-| `rdfs:` | RDF Schema | `rdfs:label`, `rdfs:comment`, `rdfs:subClassOf`, `rdfs:domain`, `rdfs:range` |
-| `xsd:` | XML Schema Datatypes | `xsd:string`, `xsd:integer`, `xsd:decimal`, `xsd:date`, `xsd:dateTime` |
-| `skos:` | Simple Knowledge Organization System | `skos:prefLabel`, `skos:altLabel`, `skos:broader`, `skos:ConceptScheme` |
-| `dcterms:` | Dublin Core Terms | `dcterms:title`, `dcterms:creator`, `dcterms:created`, `dcterms:source` |
-
-For bulk loading, tabular mappings, and serialization formats, see [Storage, loading, and mappings](../features/storage-and-loading.md).
-
-Continue to [Chapter 2: RDF 1.2, provenance, and time](statements-and-provenance.md) to attach sources, quotes, and validity windows directly to graph edges.
+Continue to [Chapter 2: RDF 1.2, provenance, and time](statements-and-provenance.md) to attach sources, audit reviews, and validity intervals directly to individual triples.
