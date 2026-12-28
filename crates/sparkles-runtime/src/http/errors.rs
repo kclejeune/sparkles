@@ -689,6 +689,14 @@ pub fn unavailable_error(name: &str, u: &crate::state::Unavailable) -> ApiError 
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {
+    blocking_live(crate::reload::pin(f)).await
+}
+
+/// Settings mutations take their own locks on the worker and must validate
+/// against the latest declarations, including locks installed after admission.
+pub(crate) async fn blocking_live<T: Send + 'static>(
+    f: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
     let span = tracing::Span::current();
     let held = crate::ratelimit::hold();
     #[cfg(any(test, feature = "failpoints"))]

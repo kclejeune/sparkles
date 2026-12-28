@@ -1067,6 +1067,10 @@ impl Settings {
     }
 
     pub fn declared(&self) -> Arc<Declared> {
+        crate::reload::request_declarations(self).unwrap_or_else(|| self.live_declared())
+    }
+
+    pub(crate) fn live_declared(&self) -> Arc<Declared> {
         self.declared.load_full()
     }
 
@@ -1224,7 +1228,7 @@ impl Settings {
             })
         };
         let mut out = file(&self.file, &self.status.lock());
-        let generation = st.generation.load();
+        let generation = crate::reload::request_generation(st);
         out["pendingRestartFields"] = json!(generation.pending_restart_fields);
         out["declared"] = d.dataset_names().cloned().collect::<Vec<_>>().into();
         out["unmatched"] = unmatched.into();

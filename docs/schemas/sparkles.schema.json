@@ -1419,6 +1419,12 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "not": {
+    "required": [
+      "locked",
+      "pinned"
+    ]
+  },
   "properties": {
     "$schema": {
       "type": "string"
@@ -1616,6 +1622,15 @@
       },
       "type": "array"
     },
+    "locked": {
+      "default": [],
+      "deprecated": true,
+      "items": {
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
     "models": {
       "oneOf": [
         {
@@ -1684,7 +1699,6 @@
               ]
             },
             "trustedProxies": {
-              "default": [],
               "description": "proxies whose forwarding header names the client (CIDR, address, or `unix` for\nthe Unix socket)",
               "items": {
                 "type": "string"
@@ -1881,6 +1895,32 @@
               "maximum": 4,
               "minimum": 1,
               "type": "integer"
+            },
+            "registries": {
+              "additionalProperties": {
+                "description": "A named registry provides metadata for a harvest. Declaration itself\nperforms no network I/O and installs no catalog entries.",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "endpoint": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "obo-foundry",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "endpoint"
+                    ],
+                    "type": "object"
+                  }
+                ],
+                "title": "Registry"
+              },
+              "type": "object"
             },
             "resources": {
               "default": [],

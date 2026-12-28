@@ -32,7 +32,7 @@ pub mod usage;
 use license::Class;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -333,6 +333,10 @@ impl Resource {
 pub struct CatalogFile {
     #[serde(default)]
     pub resources: Vec<Resource>,
+    /// Registry declarations belong to root configuration only. Neither the
+    /// on-disk catalog nor its public export contains service endpoints.
+    #[serde(skip)]
+    pub registries: BTreeMap<String, harvest::Registry>,
 }
 
 /// Why a catalog operation failed.
@@ -904,10 +908,22 @@ impl Resources {
         self.declared.store(catalog);
     }
 
+    pub(crate) fn live_catalog(&self) -> Option<Arc<CatalogFile>> {
+        self.declared.load_full()
+    }
+
+    fn configured_catalog(&self) -> Option<Arc<CatalogFile>> {
+        crate::reload::request_catalog(self).unwrap_or_else(|| self.live_catalog())
+    }
+
     fn load(&self, mem: &CatalogFile) -> Result<CatalogFile> {
-        if let Some(c) = self.declared.load_full() {
-            return Ok((*c).clone());
+        match self.configured_catalog() {
+            Some(c) => Ok((*c).clone()),
+            None => self.load_runtime(mem),
         }
+    }
+
+    fn load_runtime(&self, mem: &CatalogFile) -> Result<CatalogFile> {
         let Some(path) = &self.path else {
             return Ok(mem.clone());
         };
@@ -942,7 +958,7 @@ impl Resources {
     }
 
     /// Apply the catalog's format gates and invariants to a declaration.
-    pub fn configured(raw: serde_json::Value) -> anyhow::Result<Arc<CatalogFile>> {
+    pub fn configured(mut raw: serde_json::Value) -> anyhow::Result<Arc<CatalogFile>> {
         use anyhow::ensure;
         let known = |v: &serde_json::Value, fields: &[&str], extra: &[&str]| {
             v.as_object().is_some_and(|m| {
@@ -951,13 +967,24 @@ impl Resources {
             })
         };
         ensure!(
-            known(&raw, &["format", "resources"], &[]),
+            known(&raw, &["format", "resources", "registries"], &[]),
             "invalid sources document"
         );
         ensure!(
             serde_json::to_vec(&raw)?.len() <= MAX_FILE_BYTES,
             "oversized sources document"
         );
+        let registries: BTreeMap<String, harvest::Registry> = raw
+            .as_object_mut()
+            .and_then(|m| m.remove("registries"))
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("invalid source registry declaration"))?
+            .unwrap_or_default();
+        for (name, registry) in &registries {
+            ensure!(valid_id(name), "invalid registry name");
+            registry.validate()?;
+        }
         for record in raw["resources"].as_array().into_iter().flatten() {
             ensure!(
                 known(
@@ -972,11 +999,21 @@ impl Resources {
                     known(version, http::VERSION_MEMBERS, &["added", "retired"]),
                     "unknown resource version field"
                 );
+                // Validate before decoding the catalog. Parser errors and
+                // effective output must never echo credentials from a URL.
+                for distribution in version["distributions"].as_array().into_iter().flatten() {
+                    let url = distribution["url"].as_str().unwrap_or_default();
+                    ensure!(
+                        load::Location::parse(url).is_ok() && !url.contains('?'),
+                        "invalid configured distribution URL"
+                    );
+                }
             }
         }
-        Self::decode(Path::new(FILE), raw)
-            .map(Arc::new)
-            .map_err(|e| anyhow::anyhow!("{}", message(&e)))
+        let mut catalog =
+            Self::decode(Path::new(FILE), raw).map_err(|e| anyhow::anyhow!("{}", message(&e)))?;
+        catalog.registries = registries;
+        Ok(Arc::new(catalog))
     }
 
     fn decode(path: &Path, mut raw: serde_json::Value) -> Result<CatalogFile> {
@@ -1029,7 +1066,7 @@ impl Resources {
 
     #[doc(hidden)]
     pub fn read_for_export(&self) -> Result<Arc<CatalogFile>> {
-        if let Some(c) = self.declared.load_full() {
+        if let Some(c) = self.configured_catalog() {
             return Ok(c);
         }
         static EMPTY: LazyLock<Arc<CatalogFile>> = LazyLock::new(Arc::default);
@@ -1073,13 +1110,13 @@ impl Resources {
         prepare: impl FnOnce() -> Result<()>,
     ) -> Result<T> {
         let mut mem = self.mem.lock();
-        if self.declared.load().is_some() {
+        if self.declared.load().is_some() || self.configured_catalog().is_some() {
             return Err(Error::Conflict(
                 "locked-by-config",
                 "sources are declared in the server configuration".into(),
             ));
         }
-        let mut c = self.load(&mem)?;
+        let mut c = self.load_runtime(&mem)?;
         let out = f(&mut c)?;
         c.resources.sort_by(|a, b| a.id.cmp(&b.id));
         check(&c)?;

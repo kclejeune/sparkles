@@ -23,6 +23,7 @@ use super::{
     server_kind, store_runtime,
 };
 use crate::auth::Principal;
+use crate::http::errors::blocking_live;
 use crate::http::{AdminBody, ApiResult, blocking, dataset, err, err_body, err_code};
 use crate::state::{AppState, Dataset};
 use axum::Extension;
@@ -336,7 +337,7 @@ pub async fn write(
     let owner_dataset = (super::index::is(kind) && ds.store.is_branch())
         .then(|| crate::http::main_dataset(&st, &ds.name))
         .transpose()?;
-    blocking(move || {
+    blocking_live(move || {
         apply(
             &st,
             &ds,
@@ -547,7 +548,7 @@ async fn write_kind(
         let if_match = if_match(headers);
         let op = op_of(w, kind)?;
         let author = principal.id();
-        return blocking(move || {
+        return blocking_live(move || {
             let state = super::evidence::write_c19(&st, &ds, op, if_match.as_deref(), &author)?;
             evidence_response(state, &ds.name)
         })

@@ -6,6 +6,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
+/// A named registry provides metadata for a harvest. Declaration itself
+/// performs no network I/O and installs no catalog entries.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Registry {
+    OboFoundry { endpoint: String },
+}
+
+impl Registry {
+    pub(super) fn validate(&self) -> anyhow::Result<()> {
+        let Self::OboFoundry { endpoint } = self;
+        use super::load::Location;
+        anyhow::ensure!(
+            matches!(Location::parse(endpoint), Ok(Location::Http)) && !endpoint.contains('?'),
+            "invalid OBO Foundry registry endpoint"
+        );
+        Ok(())
+    }
+
+    pub fn preview(&self, document: String) -> Result<Preview> {
+        let kind = match self {
+            Self::OboFoundry { .. } => Kind::OboFoundry,
+        };
+        preview(Request { kind, document })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -347,4 +374,32 @@ pub fn preview(request: Request) -> Result<Preview> {
         item.distributions.dedup();
     }
     Ok(Preview { candidates, inputs })
+}
+
+#[test]
+fn configured_obo_registry_uses_the_foundry_harvester() {
+    use super::Resources;
+    use serde_json::json;
+    let config = |endpoint: &str| {
+        Resources::configured(json!({
+            "format":1, "registries":{"obo":{"kind":"obo-foundry","endpoint":endpoint}}
+        }))
+    };
+    let catalog = config("https://obofoundry.org/registry/ontologies.json").unwrap();
+    let preview = catalog.registries["obo"]
+        .preview(
+            json!({"ontologies":[{"id":"go","ontology_purl":"https://example.org/go.owl"}]})
+                .to_string(),
+        )
+        .unwrap();
+    assert_eq!(preview.candidates[0].id, "go");
+    assert!(
+        serde_json::to_value(catalog.as_ref())
+            .unwrap()
+            .get("registries")
+            .is_none()
+    );
+    for url in ["file:///etc/registry", "https://user:pass@example.org/"] {
+        assert!(config(url).is_err());
+    }
 }

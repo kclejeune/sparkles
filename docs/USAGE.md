@@ -706,7 +706,7 @@ configuration. Each `--config PATH` adds a document. Without the flag,
 `SPARKLES_CONFIG` supplies one path. The older `--deployment` spelling still works.
 
 ```sh
-sparkles config check --config server.jsonc --config policies.yaml
+sparkles config check --preflight --config server.jsonc --config policies.yaml
 sparkles config check --no-preflight --config server.jsonc
 sparkles config show --effective --config server.jsonc --port 3031
 sparkles config schema
@@ -722,9 +722,12 @@ Each file needs `version: 1`. An `include` array names files relative to the
 including document. Other paths use the working directory. Except for
 `version`, `include` and `$schema`, a section belongs to one file across all
 roots and includes. Duplicate keys, missing includes and cycles fail validation.
-The check normally validates local references. With `--no-preflight` it reads
-only the configuration documents and their includes, so data directories,
+The default `--preflight` check validates local references and requires each
+`--source-file-root` to be an existing canonical directory separate from the
+data and dataset directories. With `--no-preflight` the check reads only the
+configuration documents and their includes, so data directories, source roots,
 external policies and credentials need not exist in a build sandbox.
+The two flags are mutually exclusive.
 
 The `settings`, `models`, `rateLimits`, `connections` and `sources` sections take
 an object or a path string. The `auth`, `backup` and `replication` sections take
@@ -739,7 +742,10 @@ connections:
   connections:
     orders: {kind: sqlite, path: /data/orders.db}
     archive: {kind: s3, bucket: example, auth: {secret: archive}}
-sources: /etc/sparkles/resources.json
+sources:
+  registries:
+    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.json}
+  resources: []
 rateLimits:
   classes:
     query: {rate: 60/min}
@@ -752,11 +758,17 @@ accounts and containers, or HTTP endpoints. Optional `auth.secret` names a
 secret. Declaring metadata does not install a transfer client. Source loads
 still use the existing HTTP, file and S3 access rules. The sources section
 uses the versioned `resources.json` catalog. A declared catalog serves reads
-and refuses edits while leaving the runtime file intact.
+and refuses edits while leaving the runtime file intact. Configured distribution
+URLs must use HTTP, HTTPS, file or S3 and omit credentials, query strings and
+fragments. The optional `sources.registries` map names OBO Foundry endpoints
+for metadata previews. Declaring a registry does not fetch it or import entries.
 
 The plan prints server values, their `provenance`, domain `owners` and the
 computed memory budgets. Sources identify the default, file, environment
-variable or flag. The watcher follows roots, includes and live references.
+variable or flag. The effective `rateLimits` policy includes class overrides from
+`--rate-limit`, trusted proxy flags and the default preauth limit when authentication
+is enabled. Each field identifies its winning source in `provenance`.
+The watcher follows roots, includes and live references.
 A failed reload keeps the previous generation and watch set. Settings, models,
 rate limits, connections and sources reload together. Listener and dataset
 changes and changes to the paths of auth, backup and replication files need
@@ -783,7 +795,9 @@ The names follow the flags in camel case. Durations are in seconds and memory
 and disk sizes are in MiB. Zero has the same meaning as on the command line.
 An explicit flag takes precedence over an environment value, then the deployment
 value, then the default. A pinned field needs a declared value and rejects a
-conflicting override. An unknown field or unsupported version stops startup.
+conflicting override. Version 1 also accepts the legacy top-level `locked`
+spelling. A configuration cannot combine it with `pinned`, even across files.
+The plan always emits `pinned`. An unknown field or unsupported version stops startup.
 The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 
 #### Listening and browser access

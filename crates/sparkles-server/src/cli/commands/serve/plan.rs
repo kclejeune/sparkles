@@ -29,7 +29,7 @@ struct Deployment {
     server: Server,
     #[serde(default)]
     datasets: Vec<Dataset>,
-    #[serde(default)]
+    #[serde(default, alias = "locked")]
     pinned: BTreeSet<String>,
 }
 
@@ -167,6 +167,9 @@ enum Input {
 pub(crate) fn schema() -> Value {
     let mut schema = json!(schemars::schema_for!(Deployment));
     schema["title"] = json!("Sparkles configuration");
+    schema["properties"]["locked"] = schema["properties"]["pinned"].clone();
+    schema["properties"]["locked"]["deprecated"] = json!(true);
+    schema["not"] = json!({"required":["locked","pinned"]});
     // The three settings parsers use dynamic maps. Keep their section
     // boundaries closed and derive the typed policy and connection forms.
     let object = json!({"type":"object"});
@@ -177,6 +180,9 @@ pub(crate) fn schema() -> Value {
     let mut sources = json!(schemars::schema_for!(resources::CatalogFile));
     sources["properties"]["format"] = json!({"type":"integer","minimum":1,"maximum":4});
     sources["additionalProperties"] = json!(false);
+    let mut registry = json!(schemars::schema_for!(resources::harvest::Registry));
+    registry.as_object_mut().unwrap().remove("$schema");
+    sources["properties"]["registries"] = json!({"type":"object","additionalProperties":registry});
     for record in ["Resource", "Version"] {
         sources["$defs"][record]["additionalProperties"] = json!(false);
     }
@@ -396,6 +402,14 @@ fn datasets(
 }
 
 fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
+    let attached = a
+        .loc
+        .iter()
+        .filter_map(|l| l.split_once('='))
+        .map(|(_, path)| std::path::Path::new(path));
+    a.source_store
+        .check_roots(std::iter::once(a.data.as_path()).chain(attached))
+        .map_err(anyhow::Error::msg)?;
     let mut files = Vec::new();
     let mut check = |file: &Option<PathBuf>,
                      name: &str,
@@ -430,16 +444,6 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
     check(&a.segment_tier_config, "segment tier", &|p| {
         sparkles::backup::segments::SegmentTierConfig::load(p).map(drop)
     })?;
-    let limits = ratelimit::Sources {
-        file: a.rate_limit_config.clone(),
-        flags: a.rate_limit.clone(),
-        trusted_proxies: a.rate_limit_trusted_proxy.clone(),
-        trusted_proxy_header: a.rate_limit_trusted_proxy_header.clone(),
-        auth: a.auth_config.is_some(),
-    };
-    limits
-        .load_with(a.inline.rate_limits.as_ref())
-        .map_err(|_| anyhow::anyhow!("invalid rate limit configuration"))?;
     let replication = replication::config::ReplicationCliArgs {
         replica_of: a.replica_of.clone(),
         replicate: a.replicate.clone(),
@@ -509,6 +513,13 @@ pub(crate) fn compile(
         a.config.push(path.into());
     }
     let docs = Documents::read(&a.config)?;
+    if let (Some(old), Some(new)) = (docs.origins.get("locked"), docs.origins.get("pinned")) {
+        bail!(
+            "conflicting locked in {} and pinned in {}",
+            old.display(),
+            new.display()
+        );
+    }
     for key in [
         "settings",
         "models",
@@ -1070,18 +1081,22 @@ pub(crate) fn compile(
             true,
         )
         .map_err(|_| anyhow::anyhow!("invalid inline settings or models"))?;
-        ratelimit::Sources {
-            flags: a.rate_limit.clone(),
-            trusted_proxies: a.rate_limit_trusted_proxy.clone(),
-            trusted_proxy_header: a.rate_limit_trusted_proxy_header.clone(),
-            auth: a.auth_config.is_some(),
-            file: None,
-        }
-        .load_with(a.inline.rate_limits.as_ref())?;
         Vec::new()
     } else {
         validate_files(a, generated_auth)?
     };
+    let mut rate_sources = BTreeMap::new();
+    let rate_policy = ratelimit::Sources {
+        flags: a.rate_limit.clone(),
+        trusted_proxies: a.rate_limit_trusted_proxy.clone(),
+        trusted_proxy_header: a.rate_limit_trusted_proxy_header.clone(),
+        auth: a.auth_config.is_some(),
+        file: a.rate_limit_config.clone().filter(|_| !no_preflight),
+    }
+    .resolve_with(a.inline.rate_limits.as_ref(), |path, source| {
+        rate_sources.insert(format!("rateLimits.{path}"), source);
+    })
+    .map_err(|_| anyhow::anyhow!("invalid rate limit configuration"))?;
     files.extend(a.config_files.iter().cloned());
     let watch = watch_config_enabled(a.watch_config, !a.reloadable_files().is_empty());
     let available = if no_preflight {
@@ -1170,7 +1185,7 @@ pub(crate) fn compile(
         },
         "datasets": datasets, "datasetSources": dataset_sources, "files": files, "references": references,
         "secretReferences": vec!["<redacted>"; secrets],
-        "settings": a.inline.settings, "models":a.inline.models, "rateLimits":a.inline.rate_limits,
+        "settings": a.inline.settings, "models":a.inline.models, "rateLimits":rate_policy,
         "provenance": provenance, "pinned": deployment.pinned,
         "memory": {
             "overrides": overrides,
@@ -1186,7 +1201,6 @@ pub(crate) fn compile(
     for (name, key) in [
         ("settings", "settings"),
         ("models", "modelConfig"),
-        ("rateLimits", "rateLimitConfig"),
         ("auth", "authConfig"),
         ("backup", "backupConfig"),
         ("replication", "replicationConfig"),
@@ -1198,11 +1212,27 @@ pub(crate) fn compile(
             plan["provenance"][name] = src;
         }
     }
+    // Keep the reference in references.rateLimitConfig, and report the
+    // actual policy, including automatic preauth and class replacements.
+    plan["provenance"]["rateLimits"] = json!(
+        a.rate_limit_config
+            .clone()
+            .map(Provenance::Config)
+            .unwrap_or_else(|| provenance["rateLimitConfig"].clone())
+    );
+    for (key, src) in rate_sources {
+        plan["provenance"][key] = json!(src);
+    }
     for (name, value) in extra {
         plan[name] = value;
     }
     for name in ["connections", "sources", "datasets", "pinned"] {
-        provenance.insert(name, origin(name).unwrap_or(Provenance::Default));
+        let src = if name == "pinned" {
+            origin(name).or_else(|| origin("locked"))
+        } else {
+            origin(name)
+        };
+        provenance.insert(name, src.unwrap_or(Provenance::Default));
         plan["provenance"][name] = json!(provenance[name]);
     }
     for (key, id) in [
@@ -1216,9 +1246,17 @@ pub(crate) fn compile(
     }
     let mut registry = Registry::default();
     for (name, domain) in Domain::SECTIONS {
-        if docs.origins.contains_key(name)
-            || (domain != Domain::Server && domain != Domain::Datasets && !plan[name].is_null())
-        {
+        let declared = match domain {
+            Domain::Server | Domain::Datasets => false,
+            Domain::RateLimits => {
+                a.rate_limit_config.is_some()
+                    || !a.rate_limit.is_empty()
+                    || !a.rate_limit_trusted_proxy.is_empty()
+                    || a.rate_limit_trusted_proxy_header.is_some()
+            }
+            _ => !plan[name].is_null(),
+        };
+        if docs.origins.contains_key(name) || declared {
             registry.declare(domain);
         }
     }
@@ -1230,6 +1268,8 @@ pub(crate) fn compile(
 /// individual members of compound declarations in the inspection command.
 pub(crate) fn effective(mut plan: Value) -> Value {
     fn leaves(path: &str, value: &Value, source: &Value, out: &mut Value) {
+        let local = out.get(path).cloned();
+        let source = local.as_ref().unwrap_or(source);
         match value {
             Value::Object(fields) if !fields.is_empty() => {
                 for (key, v) in fields {

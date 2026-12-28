@@ -18,6 +18,7 @@
 
 use super::http::who;
 use crate::auth::Principal;
+use crate::http::errors::blocking_live;
 use crate::http::{AdminBody, ApiResult, blocking, err_body, err_code};
 use crate::state::AppState;
 use axum::extract::{Path, State};
@@ -1202,7 +1203,7 @@ async fn put_secret(
         .map_err(|e| err_code(StatusCode::BAD_REQUEST, "bad-secret", e))?;
     drop(body);
     let principal = who(p);
-    blocking(move || {
+    blocking_live(move || {
         let lock = st.settings.write_lock("", &super::MODELS);
         let _g = lock.lock();
         let d = st.settings.declared();
@@ -1250,7 +1251,7 @@ async fn delete_secret(
     super::http::refuse_read_only(&st)?;
     name_of(&name)?;
     let principal = who(p);
-    blocking(move || {
+    blocking_live(move || {
         let lock = st.settings.write_lock("", &super::MODELS);
         let _g = lock.lock();
         let Some(dir) = st.settings.server.secrets_dir() else {

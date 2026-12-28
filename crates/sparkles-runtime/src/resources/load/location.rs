@@ -60,6 +60,14 @@ impl SourceConfig {
         if self.source_file_root.is_empty() {
             return Ok(());
         }
+        for path in &self.source_file_root {
+            if !path.is_dir() || !path.canonicalize().is_ok_and(|p| p == *path) {
+                return Err(format!(
+                    "--source-file-root {} must be an existing canonical directory",
+                    path.display()
+                ));
+            }
+        }
         for location in locations {
             let location = resolve(location);
             if let Some(root) = self
@@ -107,8 +115,9 @@ fn root(value: &str) -> std::result::Result<PathBuf, String> {
     if cfg!(unix)
         && path.is_absolute()
         && path.parent().is_some()
-        && path.is_dir()
-        && path.canonicalize().is_ok_and(|p| p == path)
+        && !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
     {
         Ok(path.to_owned())
     } else {

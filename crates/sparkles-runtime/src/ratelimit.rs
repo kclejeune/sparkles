@@ -38,6 +38,7 @@
 //! information and are dropped by [`RateLimiter::sweep`]. A reload keeps the state of
 //! policies whose name did not change (buckets and requests in flight).
 
+use crate::config::Provenance;
 use crate::obs::{Outcome, RequestReport};
 use arc_swap::ArcSwap;
 use axum::body::{Body, Bytes, HttpBody};
@@ -45,7 +46,7 @@ use axum::extract::{ConnectInfo, MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -327,6 +328,19 @@ impl Rate {
     }
 }
 
+impl Serialize for Rate {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let unit = match self.period {
+            d if d == Duration::from_secs(1) => "s",
+            d if d == Duration::from_secs(60) => "min",
+            d if d == Duration::from_secs(3600) => "h",
+            d if d == Duration::from_secs(86400) => "d",
+            _ => return Err(serde::ser::Error::custom("unsupported rate period")),
+        };
+        serializer.collect_str(&format_args!("{}/{unit}", self.count))
+    }
+}
+
 impl<'de> Deserialize<'de> for Rate {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Rate, D::Error> {
         Rate::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
@@ -334,20 +348,25 @@ impl<'de> Deserialize<'de> for Rate {
 }
 
 /// The limits of one class (or one class on one dataset). Everything unset: unlimited.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limit {
     /// sustained request rate per client
     #[schemars(with = "Option<String>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<Rate>,
     /// requests a client may send at once after being idle (default: the rate's count)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub burst: Option<u32>,
     /// requests in flight, server-wide
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<u32>,
     /// requests in flight per client
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_concurrency: Option<u32>,
     /// what a response with status 401 or 403 costs, in requests (default 1): repeated
     /// failed logins exhaust the budget faster
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_cost: Option<u32>,
 }
 
@@ -403,22 +422,24 @@ impl Limit {
 
 /// Rate-limit configuration: the file of `--rate-limit-config` (JSON), then the
 /// `--rate-limit` flags on top.
-#[derive(Clone, Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     /// per class: `auth`, `query`, `update`, `admin`, `preauth`
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub classes: BTreeMap<String, Limit>,
     /// per dataset and class; replaces the class limit on that dataset
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub datasets: BTreeMap<String, BTreeMap<String, Limit>>,
     /// proxies whose forwarding header names the client (CIDR, address, or `unix` for
     /// the Unix socket)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_proxies: Vec<String>,
     /// the header they name it in: `x-forwarded-for` (default) or `forwarded`
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxy_header: Option<String>,
     /// clients tracked at most (default 100000)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_keys: Option<usize>,
     /// limits charged by code under a name ([`RateLimiter::acquire`]), not by route
     /// (with what they count, for their error message: `tokens minted`)
@@ -431,6 +452,10 @@ const CLASSES: &str = "auth, query, update, admin or preauth";
 impl Config {
     /// Apply one `--rate-limit CLASS[@DATASET]=LIMIT` flag.
     pub fn apply_flag(&mut self, spec: &str) -> Result<(), String> {
+        self.apply_target(spec).map(drop)
+    }
+
+    fn apply_target<'a>(&mut self, spec: &'a str) -> Result<(&'a str, Option<&'a str>), String> {
         let (target, limit) = spec
             .split_once('=')
             .ok_or_else(|| format!("--rate-limit '{spec}': expected CLASS[@DATASET]=LIMIT"))?;
@@ -466,7 +491,7 @@ impl Config {
                 self.classes.insert(class.to_string(), limit);
             }
         }
-        Ok(())
+        Ok((class, ds))
     }
 
     /// Read a JSON configuration file.
@@ -1555,6 +1580,15 @@ impl Sources {
     }
 
     pub fn load_with(&self, inline: Option<&serde_json::Value>) -> anyhow::Result<Option<Config>> {
+        self.resolve_with(inline, |_, _| {})
+    }
+
+    /// Merge once, reporting the subtrees that replace the input's provenance.
+    pub fn resolve_with(
+        &self,
+        inline: Option<&serde_json::Value>,
+        mut record: impl FnMut(String, Provenance),
+    ) -> anyhow::Result<Option<Config>> {
         let mut cfg = match (&self.file, inline) {
             (None, Some(value)) => serde_json::from_value(value.clone())?,
             (Some(f), None) => Config::read(f)?,
@@ -1562,16 +1596,31 @@ impl Sources {
             _ => anyhow::bail!("conflicting rate limit declarations"),
         };
         for f in &self.flags {
-            cfg.apply_flag(f).map_err(anyhow::Error::msg)?;
+            let (class, dataset) = cfg.apply_target(f).map_err(anyhow::Error::msg)?;
+            let target = match dataset {
+                Some(ds) => format!("datasets.{ds}.{class}"),
+                None => format!("classes.{class}"),
+            };
+            record(target, Provenance::Cli("--rate-limit".into()));
         }
-        cfg.trusted_proxies
-            .extend(self.trusted_proxies.iter().cloned());
+        for proxy in &self.trusted_proxies {
+            record(
+                format!("trustedProxies[{}]", cfg.trusted_proxies.len()),
+                Provenance::Cli("--rate-limit-trusted-proxy".into()),
+            );
+            cfg.trusted_proxies.push(proxy.clone());
+        }
         if let Some(h) = &self.trusted_proxy_header {
+            record(
+                "trustedProxyHeader".into(),
+                Provenance::Cli("--rate-limit-trusted-proxy-header".into()),
+            );
             cfg.trusted_proxy_header = Some(h.clone());
         }
         let preauth = Class::PreAuth.as_str();
         if self.auth && !cfg.classes.contains_key(preauth) {
             let l = Limit::parse(DEFAULT_PREAUTH).map_err(anyhow::Error::msg)?;
+            record(format!("classes.{preauth}"), Provenance::Default);
             cfg.classes.insert(preauth.to_string(), l);
         }
         cfg.validate()?;

@@ -61,6 +61,9 @@ enum ConfigCmd {
         inputs: Vec<PathBuf>,
         #[command(flatten)]
         input: Input,
+        /// Validate local files and source directories (the default).
+        #[arg(long, conflicts_with_all = ["source", "no_preflight"])]
+        preflight: bool,
         /// Skip filesystem checks outside the configuration documents.
         #[arg(long, conflicts_with = "source")]
         no_preflight: bool,

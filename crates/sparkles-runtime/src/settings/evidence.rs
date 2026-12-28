@@ -347,7 +347,7 @@ impl DriftFence {
     /// Re-check immediately before publication or returning a typed read, with the
     /// declaration read guard held. A registry revision also pins the runtime layer.
     pub fn check(&self, st: &AppState) -> sparkles::Result<()> {
-        let now = st.settings.declared();
+        let now = st.settings.live_declared();
         if !has_declared(&now, &self.dataset) {
             return Ok(());
         }
@@ -382,7 +382,7 @@ impl DriftFence {
 pub fn check_detach_locks(st: &AppState, ds: &Dataset, graph: &str) -> ApiResult<()> {
     let main = main_of(ds);
     let ds = main.as_deref().unwrap_or(ds);
-    let declared = st.settings.declared();
+    let declared = st.settings.live_declared();
     let locked = declared.locked(&EVIDENCE, &ds.name);
     if locked.is_empty() {
         return Ok(());
@@ -506,7 +506,7 @@ pub fn write_c19(
     let lock = st.settings.write_lock(&ds.name, &EVIDENCE);
     let _g = lock.lock();
     let _declared = st.settings.hold_evidence_declarations();
-    let declared = st.settings.declared();
+    let declared = st.settings.live_declared();
     let (rt, revision) = runtime_at(ds, &declared)?;
     let cur = resolve(&EVIDENCE, &declared, &ds.name, rt, Providers::Unchecked);
     let owner = format!("/{}", ds.name);

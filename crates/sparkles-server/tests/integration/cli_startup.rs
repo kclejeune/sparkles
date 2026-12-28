@@ -720,3 +720,38 @@ fn unsafe_source_roots_stop_the_server() {
         assert!(error.contains("source-file-root"), "{root:?}: {error}");
     }
 }
+
+#[test]
+fn deployment_legacy_locks_are_pins_and_cannot_mix_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("legacy.json");
+    let legacy = r#"{"version":1,"server":{"maxRows":12},"locked":["maxRows"]}"#;
+    std::fs::write(&file, legacy).unwrap();
+    let check = |args: &[&str]| {
+        common::serve()
+            .arg("--dry-run")
+            .arg("--deployment")
+            .arg(&file)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = check(&[]);
+    assert!(result.status.success(), "{}", common::stderr(&result));
+    let plan: J = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(plan.get("locked").is_none());
+    assert_eq!(plan["pinned"], serde_json::json!(["maxRows"]));
+    assert_eq!(
+        plan["provenance"]["pinned"],
+        format!("config:{}", file.display())
+    );
+    assert!(!check(&["--max-rows", "4"]).status.success());
+    let pins = dir.path().join("pins.json");
+    std::fs::write(&pins, r#"{"version":1,"pinned":[]}"#).unwrap();
+    let mixed = check(&["--config", pins.to_str().unwrap()]);
+    assert!(!mixed.status.success());
+    let error = common::stderr(&mixed);
+    assert!(error.contains("legacy.json") && error.contains("pins.json"));
+    std::fs::write(&file, r#"{"version":1,"locked":[],"pinned":[]}"#).unwrap();
+    assert!(!check(&[]).status.success());
+}

@@ -3,7 +3,7 @@
 use crate::{
     models, ratelimit,
     replication::config::{PeerRoster, ReplicationCliArgs, ReplicationConfig},
-    settings,
+    resources, settings,
     state::AppState,
 };
 use anyhow::Result;
@@ -28,20 +28,26 @@ pub(crate) struct Generation {
 struct Policies {
     models: Option<Arc<models::Models>>,
     limits: Option<Arc<ratelimit::Inner>>,
+    declarations: Arc<settings::Declared>,
+    model_layer: Option<Arc<serde_json::Value>>,
+    catalog: Option<Arc<resources::CatalogFile>>,
 }
 
 impl Policies {
     fn read(st: &AppState) -> Self {
         Self {
+            declarations: st.settings.live_declared(),
+            model_layer: st.settings.server.live_declared(),
+            catalog: st.resources.live_catalog(),
             models: st.models.load_full(),
             limits: st.rate_limit.as_ref().map(|rl| rl.inner.load_full()),
         }
     }
 }
 
+#[derive(Clone)]
 struct Snapshot {
     owner: std::sync::Weak<AppState>,
-    #[cfg(feature = "auth")]
     generation: Arc<Generation>,
     policies: Policies,
 }
@@ -51,18 +57,75 @@ tokio::task_local! {
 }
 
 pub async fn generation(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    REQUEST.scope(snapshot(&st), next.run(req)).await
+}
+
+fn snapshot(st: &Arc<AppState>) -> Snapshot {
     let generation = st.generation.load_full();
     // Read live pointers *before* checking retirement. If publication raced
-    // either load, the frozen pair wins, even across multiple reloads.
-    let live = Policies::read(&st);
+    // any load, the frozen set wins, even across multiple reloads.
+    let live = Policies::read(st);
     let policies = generation.retired.get().cloned().unwrap_or(live);
-    let snapshot = Snapshot {
-        owner: Arc::downgrade(&st),
-        #[cfg(feature = "auth")]
+    Snapshot {
+        owner: Arc::downgrade(st),
         generation,
         policies,
-    };
-    REQUEST.scope(snapshot, next.run(req)).await
+    }
+}
+
+/// Tokio task locals do not cross spawn_blocking. Preserve the admitted
+/// policies for the duration of the handler's blocking work.
+pub(crate) fn pin<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let snapshot = REQUEST.try_with(Clone::clone).ok();
+    move || match snapshot {
+        Some(snapshot) => REQUEST.sync_scope(snapshot, f),
+        None => f(),
+    }
+}
+
+pub(crate) fn request_generation(st: &AppState) -> Arc<Generation> {
+    REQUEST
+        .try_with(|s| std::ptr::eq(s.owner.as_ptr(), st).then(|| s.generation.clone()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| st.generation.load_full())
+}
+
+pub(crate) fn request_declarations(
+    settings: &settings::Settings,
+) -> Option<Arc<settings::Declared>> {
+    REQUEST
+        .try_with(|s| {
+            let owner = s.owner.upgrade()?;
+            std::ptr::eq(&owner.settings, settings).then(|| s.policies.declarations.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn request_model_layer(
+    server: &settings::server::ServerLayers,
+) -> Option<Option<Arc<serde_json::Value>>> {
+    REQUEST
+        .try_with(|s| {
+            let owner = s.owner.upgrade()?;
+            std::ptr::eq(&owner.settings.server, server).then(|| s.policies.model_layer.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+// A pinned absence still selects runtime storage if a later reload declares a catalog.
+pub(crate) fn request_catalog(
+    store: &resources::Resources,
+) -> Option<Option<Arc<resources::CatalogFile>>> {
+    REQUEST
+        .try_with(|s| {
+            let owner = s.owner.upgrade()?;
+            std::ptr::eq(&owner.resources, store).then(|| s.policies.catalog.clone())
+        })
+        .ok()
+        .flatten()
 }
 
 #[cfg(feature = "auth")]
@@ -670,6 +733,110 @@ mod tests {
         assert_eq!(new.diverged_reason().as_deref(), Some("diverged"));
         assert_eq!(new.spec.read().primary, "http://127.0.0.1:8");
         st.stop_tasks();
+    }
+
+    #[tokio::test]
+    async fn request_keeps_models_declarations_and_catalog_across_reload() {
+        use crate::config::{Candidate, Inline};
+        use serde_json::json;
+        fn policy(name: &str) -> Inline {
+            let stamp = json!({"by":"admin","at":"2025-01-01T00:00:00Z"});
+            let catalog = json!({"format":1,"resources":[{"id":name,"kind":"source","title":name,"created":stamp,"modified":stamp}]});
+            Inline {
+                settings: Some(json!({"datasets":{(name):{}}})),
+                models: Some(json!({
+                    "providers":{"p":{"kind":"openai","endpoint":"http://127.0.0.1:9/v1"}},
+                    "roles":{"draft":[{"provider":"p","model":name}]}
+                })),
+                sources: Some(resources::Resources::configured(catalog).unwrap()),
+                ..Default::default()
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut st =
+            AppState::new(root.path(), Default::default(), Duration::from_secs(1)).unwrap();
+        st.rate_limit = Some(Arc::new(
+            ratelimit::RateLimiter::new(&Default::default()).unwrap(),
+        ));
+        settings::server::start_with(&mut st, None, &Default::default(), &policy("before"))
+            .unwrap();
+        let st = Arc::new(st);
+        let sources = Arc::new(Sources {
+            root: Some(Arc::new(|| {
+                Ok(Candidate {
+                    inline: policy("after"),
+                    pending_restart_fields: vec!["server.port".into()],
+                    ..Default::default()
+                })
+            })),
+            ..Default::default()
+        });
+        let check = |name: &str| {
+            assert_eq!(st.models().unwrap().pairs(Role::Draft)[0].model, name);
+            assert_eq!(st.settings.status_json(&st)["declared"], json!([name]));
+            assert_eq!(st.resources.read().unwrap().resources[0].id, name);
+            assert_eq!(
+                st.resources.read_for_export().unwrap().resources[0].id,
+                name
+            );
+        };
+        // Keep the first request suspended while the publisher commits and
+        // a second request observes the new generation.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let reader = REQUEST.scope(snapshot(&st), async {
+            check("before");
+            rx.await.unwrap();
+            check("before");
+            let worker = st.clone();
+            assert!(
+                crate::http::blocking(move || {
+                    let models = settings::server::resolved_kind(&worker, &settings::MODELS);
+                    assert_eq!(models.effective["roles"]["draft"][0]["model"], "before");
+                    assert_eq!(
+                        worker.models().unwrap().pairs(Role::Draft)[0].model,
+                        "before"
+                    );
+                    assert_eq!(
+                        worker.settings.status_json(&worker)["declared"],
+                        json!(["before"])
+                    );
+                    assert_eq!(worker.resources.read().unwrap().resources[0].id, "before");
+                    Ok(())
+                })
+                .await
+                .is_ok()
+            );
+            let writer = st.clone();
+            assert!(
+                crate::http::errors::blocking_live(move || {
+                    assert_eq!(
+                        writer.settings.status_json(&writer)["declared"],
+                        json!(["after"])
+                    );
+                    Ok(())
+                })
+                .await
+                .is_ok()
+            );
+            assert_eq!(
+                st.settings.status_json(&st)["pendingRestartFields"],
+                json!([])
+            );
+        });
+        let publisher = async {
+            assert_eq!(sources.reload(st.clone()).await.unwrap(), 1);
+            REQUEST
+                .scope(snapshot(&st), async {
+                    check("after");
+                    assert_eq!(
+                        st.settings.status_json(&st)["pendingRestartFields"],
+                        json!(["server.port"])
+                    );
+                })
+                .await;
+            tx.send(()).unwrap();
+        };
+        tokio::join!(biased; reader, publisher);
     }
 
     #[tokio::test]

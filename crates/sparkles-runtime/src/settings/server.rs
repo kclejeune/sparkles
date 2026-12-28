@@ -15,7 +15,7 @@
 use super::http::{Op, Write, if_match, op_of, plan};
 use super::merge::path_string;
 use super::{Declared, Kind, Providers, Resolved, Scope, read_file, resolve_layers};
-use crate::http::{ApiResult, blocking, err};
+use crate::http::{ApiResult, err, errors::blocking_live};
 use crate::models::{ModelArgs, Models, ModelsConfig, PROVIDER_MEMBERS, Role, TLS_MEMBERS};
 use crate::state::AppState;
 use axum::http::{HeaderMap, StatusCode};
@@ -170,7 +170,7 @@ pub struct ServerLayers {
     /// File edits can change effective secret sources without changing either JSON layer.
     secret_revision: std::sync::atomic::AtomicU64,
     /// the configuration of `--model-config` in its bare form (`None` without one)
-    declared: Mutex<Option<Value>>,
+    declared: arc_swap::ArcSwapOption<Value>,
     /// the sources of `--model-secret`
     sources: Mutex<BTreeMap<String, SecretSource>>,
     /// the runtime layer, as kept in `<dataDir>/models.json`
@@ -196,8 +196,8 @@ impl ServerLayers {
         self.dir = (!dir.as_os_str().is_empty()).then(|| dir.to_path_buf());
     }
 
-    fn declared(&self) -> Option<Value> {
-        self.declared.lock().clone()
+    pub(crate) fn live_declared(&self) -> Option<Arc<Value>> {
+        self.declared.load_full()
     }
 
     /// The sources of `--model-secret`.
@@ -241,7 +241,7 @@ impl ServerLayers {
             (None, None) => None,
             _ => anyhow::bail!("conflicting models declarations"),
         };
-        *self.declared.lock() = declared;
+        self.declared.store(declared.map(Arc::new));
         *self.sources.lock() = sources;
         Ok(())
     }
@@ -338,14 +338,15 @@ impl ServerLayers {
 
     /// Whether anything configures models: `--model-config` or a runtime layer.
     fn configured(&self, runtime: &Value) -> bool {
-        self.declared.lock().is_some() || runtime.as_object().is_some_and(|m| !m.is_empty())
+        self.declared.load().is_some() || runtime.as_object().is_some_and(|m| !m.is_empty())
     }
 }
 
 /// The layers of `models` with the locks of `d`.
 fn resolve_models(server: &ServerLayers, d: &Declared, runtime: Value) -> Resolved {
-    let declared = server.declared();
-    let layers: Vec<&Value> = declared.iter().collect();
+    let declared =
+        crate::reload::request_model_layer(server).unwrap_or_else(|| server.live_declared());
+    let layers: Vec<&Value> = declared.as_deref().into_iter().collect();
     resolve_layers(
         &MODELS,
         &layers,
@@ -672,7 +673,7 @@ pub(crate) fn prepare<'a>(
             .map_err(|e| rejected("model manifest verification failed", e))?;
     }
     Ok(move |declarations: Option<&super::DeclarationUpdate<'_>>| {
-        *settings.server.declared.lock() = layers.declared.into_inner();
+        settings.server.declared.store(layers.declared.into_inner());
         *settings.server.sources.lock() = layers.sources.into_inner();
         *settings.server.runtime.lock() = layers.runtime.into_inner();
         *settings.server.others.lock() = layers.others.into_inner();
@@ -741,7 +742,7 @@ pub async fn write(
         Op::Patch(_) => "patch",
         Op::Delete(_) => "delete",
     };
-    blocking(move || {
+    blocking_live(move || {
         let lock = st.settings.write_lock("", kind);
         let _g = lock.lock();
         let d = st.settings.declared();

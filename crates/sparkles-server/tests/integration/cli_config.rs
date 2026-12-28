@@ -459,3 +459,221 @@ fn unified_config_references_obey_the_same_strict_parsers() {
     .unwrap();
     assert!(!check().status.success());
 }
+
+#[test]
+fn preflight_is_the_default_and_can_be_explicit() {
+    let d = tempfile::tempdir().unwrap();
+    let check = |args: &[&str]| run(d.path(), &[&["config", "check"][..], args].concat());
+    assert!(check(&["--preflight"]).status.success());
+    assert!(check(&["--no-preflight"]).status.success());
+    assert_eq!(
+        check(&["--preflight", "--no-preflight"]).status.code(),
+        Some(2)
+    );
+    std::fs::write(
+        d.path().join("root.yml"),
+        "version: 1\nsettings: absent.json",
+    )
+    .unwrap();
+    for args in [
+        &["--config", "root.yml"][..],
+        &["--config", "root.yml", "--preflight"],
+    ] {
+        assert!(!check(args).status.success());
+    }
+    assert!(
+        check(&["--config", "root.yml", "--no-preflight"])
+            .status
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn source_roots_are_checked_only_during_preflight() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().canonicalize().unwrap();
+    let data = dir.join("data");
+    let imports = dir.join("imports");
+    let missing = dir.join("missing");
+    let link = dir.join("link");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&imports).unwrap();
+    std::os::unix::fs::symlink(&imports, &link).unwrap();
+    for root in [&data, &dir, &missing, &link, &imports] {
+        let attached = format!("test={}", imports.join("db").display());
+        let args = [
+            "config",
+            "check",
+            "--data",
+            data.to_str().unwrap(),
+            "--source-file-root",
+            root.to_str().unwrap(),
+            "--loc",
+            &attached,
+        ];
+        let check = |flag: &str| run(&dir, &[&args[..], &[flag]].concat());
+        let skip = check("--no-preflight");
+        assert!(skip.status.success(), "{}", err(&skip));
+        let full = check("--preflight");
+        assert!(
+            !full.status.success() && err(&full).contains("source-file-root"),
+            "{root:?} {}",
+            err(&full)
+        );
+    }
+}
+
+#[test]
+fn configured_distributions_never_echo_credentials() {
+    use serde_json::json;
+    let d = tempfile::tempdir().unwrap();
+    let stamp = json!({"by":"admin","at":"2025-01-01T00:00:00Z"});
+    for (url, ok) in [
+        ("https://example.org/data.ttl", true),
+        ("https://user:do-not-echo@example.org/data.ttl", false),
+        ("s3://user:do-not-echo@example/data.ttl", false),
+        ("https://example.org/data.ttl?token=do-not-echo", false),
+    ] {
+        let catalog = json!({"format":1,"resources":[{
+            "id":"demo","title":"Demo","kind":"source","created":stamp,"modified":stamp,
+            "versions":[{"version":"v1","added":stamp,"distributions":[{"url":url}]}]
+        }]});
+        std::fs::write(
+            d.path().join("root.json"),
+            json!({"version":1,"sources":catalog}).to_string(),
+        )
+        .unwrap();
+        for verb in [["show", "--effective"], ["check", "--no-preflight"]] {
+            let result = run(
+                d.path(),
+                &["config", verb[0], verb[1], "--config", "root.json"],
+            );
+            assert!(!out(&result).contains("do-not-echo") && !err(&result).contains("do-not-echo"));
+            assert_eq!(result.status.success(), ok, "{}", err(&result));
+            if !ok {
+                assert!(out(&result).is_empty());
+                assert!(
+                    err(&result).contains("distribution URL"),
+                    "{}",
+                    err(&result)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn effective_rate_policy_tracks_winning_fields() {
+    use serde_json::json;
+    let d = tempfile::tempdir().unwrap();
+    let limits = json!({"classes":{"query":{"rate":"60/min","burst":5},"update":{"rate":"10/min"}},"trustedProxies":["127.0.0.1"]});
+    std::fs::write(d.path().join("rate.json"), limits.to_string()).unwrap();
+    for (input, origin) in [
+        (limits, "config:root.json"),
+        (json!("rate.json"), "config:rate.json"),
+    ] {
+        std::fs::write(
+            d.path().join("root.json"),
+            json!({"version":1,"rateLimits":input}).to_string(),
+        )
+        .unwrap();
+        let result = run(
+            d.path(),
+            &[
+                "config",
+                "show",
+                "--effective",
+                "--config",
+                "root.json",
+                "--rate-limit",
+                "query=2/s",
+                "--rate-limit",
+                "update@demo=3/s,burst=4",
+                "--rate-limit-trusted-proxy",
+                "10.0.0.1",
+                "--rate-limit-trusted-proxy-header",
+                "forwarded",
+            ],
+        );
+        assert!(result.status.success(), "{}", err(&result));
+        let plan: serde_json::Value = serde_json::from_str(&out(&result)).unwrap();
+        let prov = &plan["provenance"];
+        assert_eq!(
+            plan["rateLimits"]["classes"]["query"],
+            json!({"rate":"2/s"})
+        );
+        assert_eq!(prov["rateLimits.classes.query.rate"], "cli:--rate-limit");
+        assert_eq!(prov["rateLimits.classes.update.rate"], origin);
+        assert_eq!(
+            prov["rateLimits.datasets.demo.update.burst"],
+            "cli:--rate-limit"
+        );
+        assert_eq!(prov["rateLimits.trustedProxies[0]"], origin);
+        assert_eq!(
+            prov["rateLimits.trustedProxies[1]"],
+            "cli:--rate-limit-trusted-proxy"
+        );
+        assert_eq!(
+            prov["rateLimits.trustedProxyHeader"],
+            "cli:--rate-limit-trusted-proxy-header"
+        );
+    }
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn effective_auth_preauth_default_and_explicit_override() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("auth.toml"), "version = 1\nrealm = 'local'").unwrap();
+    let show = |extra: &[&str]| {
+        let args = [
+            "config",
+            "show",
+            "--effective",
+            "--auth-config",
+            "auth.toml",
+        ];
+        let result = run(d.path(), &[&args[..], extra].concat());
+        assert!(result.status.success(), "{}", err(&result));
+        serde_json::from_str::<serde_json::Value>(&out(&result)).unwrap()
+    };
+    let plan = show(&[]);
+    assert_eq!(plan["rateLimits"]["classes"]["preauth"]["rate"], "30/min");
+    assert_eq!(plan["rateLimits"]["classes"]["preauth"]["burst"], 60);
+    assert_eq!(
+        plan["provenance"]["rateLimits.classes.preauth.rate"],
+        "default"
+    );
+    let plan = show(&["--rate-limit", "preauth=1/s"]);
+    assert_eq!(plan["rateLimits"]["classes"]["preauth"]["rate"], "1/s");
+    assert_eq!(
+        plan["provenance"]["rateLimits.classes.preauth.rate"],
+        "cli:--rate-limit"
+    );
+}
+
+#[test]
+fn obo_registry_is_a_declared_source_in_the_schema_and_plan() {
+    let d = tempfile::tempdir().unwrap();
+    let schema = run(d.path(), &["config", "schema"]);
+    let schema: serde_json::Value = serde_json::from_str(&out(&schema)).unwrap();
+    let registry = &schema["properties"]["sources"]["oneOf"][1]["properties"]["registries"]["additionalProperties"];
+    assert_eq!(
+        registry["oneOf"][0]["properties"]["kind"]["const"],
+        "obo-foundry"
+    );
+    std::fs::write(d.path().join("root.yml"),
+        "version: 1\nsources:\n  registries:\n    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.json}\n").unwrap();
+    let result = run(
+        d.path(),
+        &["config", "show", "--effective", "--config", "root.yml"],
+    );
+    assert!(result.status.success(), "{}", err(&result));
+    let plan: serde_json::Value = serde_json::from_str(&out(&result)).unwrap();
+    assert_eq!(plan["sources"]["registries"]["obo"]["kind"], "obo-foundry");
+    assert_eq!(
+        plan["provenance"]["sources.registries.obo.endpoint"],
+        "config:root.yml"
+    );
+}
