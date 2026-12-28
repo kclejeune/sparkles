@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -59,11 +59,15 @@ function resolveToolbeltDir() {
   return toolbeltEntry.replace(/\/dist\/.*$/, '');
 }
 
-function withTempPkg(files: Record<string, string | Buffer>, fn: (dir: string) => void) {
+function withTempPkg(entries: Record<string, string | Buffer | null>, fn: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'sparkles-licenses-'));
   try {
-    for (const [name, content] of Object.entries(files)) {
-      writeFileSync(join(dir, name), content);
+    for (const [name, content] of Object.entries(entries)) {
+      if (content === null) {
+        mkdirSync(join(dir, name));
+      } else {
+        writeFileSync(join(dir, name), content);
+      }
     }
     fn(dir);
   } finally {
@@ -75,12 +79,20 @@ describe('inferLicenseFromFiles', () => {
   const toolbeltDir = resolveToolbeltDir();
   const toolbeltLicense = readFileSync(join(toolbeltDir, 'LICENSE'));
   const toolbeltPkgJson = JSON.stringify({ name: 'svelte-toolbelt', version: '0.10.7' });
+  const baseToolbeltEntries = (): Record<string, string | Buffer | null> => ({
+    'package.json': toolbeltPkgJson,
+    LICENSE: toolbeltLicense,
+    'README.md': '# svelte-toolbelt\n',
+    dist: null,
+  });
 
-  it('accepts an exact SHA-256 match for an audited package omitting license', () => {
-    expect(AUDITED_MISSING_LICENSES['svelte-toolbelt@0.10.7']?.license).toBe('MIT');
+  it('accepts an exact root listing and SHA-256 match for an audited package omitting license', () => {
+    const audited = AUDITED_MISSING_LICENSES['svelte-toolbelt@0.10.7'];
+    expect(audited?.license).toBe('MIT');
+    expect(audited?.rootEntries).toEqual(['LICENSE', 'README.md', 'dist', 'package.json']);
     expect(inferLicenseFromFiles(toolbeltDir)).toBe('MIT');
 
-    withTempPkg({ 'package.json': toolbeltPkgJson, LICENSE: toolbeltLicense }, (dir) => {
+    withTempPkg(baseToolbeltEntries(), (dir) => {
       expect(inferLicenseFromFiles(dir)).toBe('MIT');
     });
   });
@@ -102,18 +114,25 @@ describe('inferLicenseFromFiles', () => {
       ['same-line copyright restriction', sameLineRestriction],
       ['appended restriction', appendedRestriction],
     ] as const) {
-      withTempPkg({ 'package.json': toolbeltPkgJson, LICENSE: content }, (dir) => {
+      withTempPkg({ ...baseToolbeltEntries(), LICENSE: content }, (dir) => {
         expect(inferLicenseFromFiles(dir), label).toBe('');
       });
     }
   });
 
-  it('rejects extra unpinned license or notice files alongside LICENSE', () => {
-    for (const extraName of ['LICENSE-EXTRA', 'LICENSE.md', 'NOTICE', 'COPYING']) {
+  it('rejects any unexpected or missing root entry alongside LICENSE', () => {
+    for (const extraName of [
+      'LICENSES.md',
+      'THIRD-PARTY-LICENSES.txt',
+      'LICENSE-EXTRA',
+      'LICENSE.md',
+      'NOTICE',
+      'COPYING',
+      'EXTRA.txt',
+    ]) {
       withTempPkg(
         {
-          'package.json': toolbeltPkgJson,
-          LICENSE: toolbeltLicense,
+          ...baseToolbeltEntries(),
           [extraName]: 'Additional terms apply.\n',
         },
         (dir) => {
@@ -122,8 +141,28 @@ describe('inferLicenseFromFiles', () => {
       );
     }
 
-    withTempPkg({ 'package.json': toolbeltPkgJson, 'LICENSE.md': toolbeltLicense }, (dir) => {
-      expect(inferLicenseFromFiles(dir)).toBe('');
+    withTempPkg({ ...baseToolbeltEntries(), 'extra-dir': null }, (dir) => {
+      expect(inferLicenseFromFiles(dir), 'unexpected directory').toBe('');
+    });
+
+    withTempPkg({ 'package.json': toolbeltPkgJson, LICENSE: toolbeltLicense }, (dir) => {
+      expect(inferLicenseFromFiles(dir), 'missing pinned root entries').toBe('');
+    });
+
+    withTempPkg(
+      {
+        'package.json': toolbeltPkgJson,
+        'LICENSE.md': toolbeltLicense,
+        'README.md': '# svelte-toolbelt\n',
+        dist: null,
+      },
+      (dir) => {
+        expect(inferLicenseFromFiles(dir), 'renamed LICENSE').toBe('');
+      },
+    );
+
+    withTempPkg({ ...baseToolbeltEntries(), LICENSE: null }, (dir) => {
+      expect(inferLicenseFromFiles(dir), 'LICENSE is a directory').toBe('');
     });
   });
 
@@ -136,7 +175,7 @@ describe('inferLicenseFromFiles', () => {
     ];
 
     for (const [label, pkg] of cases) {
-      withTempPkg({ 'package.json': JSON.stringify(pkg), LICENSE: toolbeltLicense }, (dir) => {
+      withTempPkg({ ...baseToolbeltEntries(), 'package.json': JSON.stringify(pkg) }, (dir) => {
         expect(inferLicenseFromFiles(dir), label).toBe('');
       });
     }

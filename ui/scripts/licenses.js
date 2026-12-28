@@ -170,23 +170,25 @@ SOFTWARE.`;
 
 /**
  * Audited packages whose `package.json` omits `license` and `licenses`, pinned by exact
- * `name@version` and the raw SHA-256 digest of their `LICENSE` file. Any unknown package,
- * version bump, extra license file, or 1-byte change to `LICENSE` fails the build until
- * a human audits the file and updates this table.
- * @type {Readonly<Record<string, Readonly<{ license: string, sha256: string }>>>}
+ * `name@version`, exact sorted root directory listing, and the raw SHA-256 digest of
+ * their `LICENSE` file. Any unknown package, version bump, unexpected or missing root
+ * entry, or 1-byte change to `LICENSE` fails the build until a human audits the package
+ * and updates this table.
+ * @type {Readonly<Record<string, Readonly<{ license: string, sha256: string, rootEntries: readonly string[] }>>>}
  */
 export const AUDITED_MISSING_LICENSES = Object.freeze({
   'svelte-toolbelt@0.10.7': Object.freeze({
     license: 'MIT',
     sha256: '8914f144af4333312a07b30438dc6b75dd8da7a665c3ae9fa751f229eb615e8b',
+    rootEntries: Object.freeze(['LICENSE', 'README.md', 'dist', 'package.json']),
   }),
 });
 
 /**
  * Resolve a permissive SPDX identifier for a package whose `package.json` omits `license`
  * and `licenses` using `AUDITED_MISSING_LICENSES`. Matches only when `name@version` is
- * pinned, no extra unpinned license or notice files exist at the package root, and the
- * raw `LICENSE` bytes match the pinned SHA-256 digest.
+ * pinned, the package root's sorted directory listing matches `rootEntries` exactly, and
+ * the raw `LICENSE` bytes match the pinned SHA-256 digest.
  * @param {string} dir
  * @param {{ name?: unknown, version?: unknown, license?: unknown, licenses?: unknown }} [pkg]
  * @returns {string}
@@ -205,13 +207,16 @@ export function inferLicenseFromFiles(dir, pkg) {
   if (!Object.hasOwn(AUDITED_MISSING_LICENSES, id)) return '';
   const audited = AUDITED_MISSING_LICENSES[id];
 
-  const candidates = readdirSync(dir)
-    .filter((f) => LICENSE_FILE.test(f) && !SCRIPT.test(f))
-    .sort();
-  if (candidates.length !== 1 || candidates[0] !== 'LICENSE') return '';
+  const entries = readdirSync(dir).sort();
+  if (
+    entries.length !== audited.rootEntries.length ||
+    entries.some((entry, i) => entry !== audited.rootEntries[i])
+  ) {
+    return '';
+  }
 
-  const licensePath = join(dir, candidates[0]);
-  if (!statSync(licensePath).isFile()) return '';
+  const licensePath = join(dir, 'LICENSE');
+  if (!existsSync(licensePath) || !statSync(licensePath).isFile()) return '';
 
   const sha256 = createHash('sha256').update(readFileSync(licensePath)).digest('hex');
   return sha256 === audited.sha256 ? audited.license : '';
