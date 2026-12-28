@@ -10,41 +10,41 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 
 ### Core SPARQL suites
 
-| Workload | Scope | Methodology | Results |
-|---|---|---|---|
-| Synthetic suite | 28 HTTP SPARQL queries over generated people, organisations and documents at 1.05M and 10.5M triples. | [Methodology](synthetic/README.md) | [Results](synthetic/RESULTS.md) |
-| WatDiv | Waterloo SPARQL Diversity Test: 20 e-commerce templates (88 instances) covering linear, star, snowflake and complex joins at 10.97M triples. | [Methodology](watdiv/README.md) | [Results](watdiv/RESULTS.md) |
-| SP²Bench | DBLP-style bibliographic queries stressing OPTIONAL, FILTER, UNION and large joins at 10M triples. | [Methodology](sp2bench/README.md) | [Results](sp2bench/RESULTS.md) |
-| DBpedia | Real-world Wikipedia-derived RDF across a 50M slice and the full 1.24B-line English release. | [Methodology](dbpedia/README.md) | [Results](dbpedia/RESULTS.md) |
-| BSBM | Berlin SPARQL Benchmark: e-commerce product discovery (Explore) and analytical aggregation (BI) under single and concurrent clients at 10M triples. | [Methodology](bsbm/README.md) | [Results](bsbm/RESULTS.md) |
+| Workload | Scope |
+|---|---|
+| [Synthetic suite](synthetic/README.md) | 28 HTTP queries over generated people, organisations, and documents at 1.05M and 10.5M triples. |
+| [WatDiv](watdiv/README.md) | 20 e-commerce templates (88 queries) covering linear, star, snowflake, and complex joins at 10.97M triples. |
+| [SP²Bench](sp2bench/README.md) | DBLP-style bibliographic queries stressing OPTIONAL, FILTER, UNION, and large joins at 10M triples. |
+| [DBpedia](dbpedia/README.md) | Wikipedia-derived RDF across a 50M slice and the 1.24B-line English release. |
+| [BSBM](bsbm/README.md) | E-commerce Explore and BI queries under single and concurrent clients at 10M triples. |
 
 ### Reasoning and ontologies
 
-| Workload | Scope | Methodology | Results |
-|---|---|---|---|
-| OWL 2 EL classification | Computes class hierarchies on biomedical ontologies (Gene Ontology, ChEBI lite) and 298 ORE 2015 EL ontologies against ELK, Konclude, Whelk, HermiT and ROBOT. | [Methodology](el-classification/README.md) | [OWL 2 EL](owl-el.md) · [Full log](el-classification/RESULTS.md) |
-| OWL 2 DL classification | Classifies all 591 standard ORE 2015 DL ontologies against Konclude and HermiT, plus incremental edits and restart reload. | [Methodology](el-classification/README.md) | [OWL 2 DL](owl-dl.md) · [Full log](el-classification/RESULTS.md) |
-| OWL 2 RL and QL | Tests forward-chaining OWL 2 RL closure against Nemo and OWL 2 QL query rewriting against Ontop on university (LUBM, OWL2Bench) and oil-and-gas (NPD) suites. | [Methodology](reasoning/README.md) | [OWL 2 RL and QL](owl-rl-ql.md) · [Full log](reasoning/RESULTS.md) |
+| Workload | Scope |
+|---|---|
+| [OWL 2 EL classification](owl-el.md) | GO, ChEBI lite, and 298 ORE EL ontologies against ELK, Konclude, Whelk, HermiT, and ROBOT. |
+| [OWL 2 DL classification](owl-dl.md) | 591 ORE 2015 DL ontologies against Konclude and HermiT, plus incremental edits and reload. |
+| [OWL 2 RL and QL](owl-rl-ql.md) | RL closure against Nemo and QL rewriting against Ontop on LUBM, OWL2Bench, and NPD. |
 
 ### Search, spatial and graph
 
-| Workload | Scope | Methodology | Results |
-|---|---|---|---|
-| Full-text search | BM25 `text:query` comparisons against Fuseki jena-text and QLever. | [Methodology](full-text/README.md) | [Results](full-text/RESULTS.md) |
-| Ontology entity search | Typeahead prefix and typo-tolerant search over GO and ChEBI lite. | [Methodology](entity-search/README.md) | [Results](entity-search/RESULTS.md) |
-| Vector search | Exact and HNSW approximate recall and latency. | [Methodology](vector/README.md) | [Results](vector/RESULTS.md) |
-| Spatial queries | Indexed GeoSPARQL queries and GeoSPARQL compliance coverage. | [Methodology](spatial/README.md) | [Results](spatial/RESULTS.md) |
-| Paths and graph algorithms | Shortest-path, weighted-pair, and graph algorithm timings. | [Methodology](graph/README.md) | [Results](graph/RESULTS.md) |
+| Workload | Scope |
+|---|---|
+| [Full-text search](full-text/README.md) | BM25 `text:query` comparisons against Fuseki jena-text and QLever. |
+| [Ontology entity search](entity-search/README.md) | Typeahead prefix and typo-tolerant search over GO and ChEBI lite. |
+| [Vector search](vector/README.md) | Exact and HNSW approximate recall and latency. |
+| [Spatial queries](spatial/README.md) | Indexed GeoSPARQL queries and compliance coverage. |
+| [Paths and graph algorithms](graph/README.md) | Shortest-path, weighted-pair, and graph algorithm timings. |
 
 ### Storage, writes and applications
 
-| Workload | Scope | Methodology | Results |
-|---|---|---|---|
-| Loading and index builds | Bulk loads across suites, compressed inputs, and compaction. | [Methodology](loading/README.md) | [Results](loading/RESULTS.md) |
-| Writes and updates | Durable commits, group commit, mixed read/write load, and incremental views. | [Methodology](writes/README.md) | [Results](writes/RESULTS.md) |
-| Language bindings | Embedded JVM (Jena), Python, and Node.js API comparisons. | [Methodology](bindings/README.md) | [Results](bindings/RESULTS.md) |
-| Natural-language questions | Offline and model-assisted SPARQL generation accuracy and latency. | [Methodology](natural-language/README.md) | [Results](natural-language/RESULTS.md) |
-| Memory and disk | Server RSS, index sizes, block-cache tradeoffs, and spill records. | [Methodology](memory/README.md) | [Results](memory/RESULTS.md) |
+| Workload | Scope |
+|---|---|
+| [Loading and index builds](loading/README.md) | Bulk loads across suites, compressed inputs, and compaction. |
+| [Writes and updates](writes/README.md) | Durable commits, group commit, mixed load, and incremental views. |
+| [Language bindings](bindings/README.md) | Embedded JVM (Jena), Python, and Node.js API comparisons. |
+| [Natural-language questions](natural-language/README.md) | Offline and model-assisted SPARQL generation accuracy and latency. |
+| [Memory and disk](memory/README.md) | Server RSS, index sizes, block-cache tradeoffs, and spill records. |
 
 [Recovery and startup checks](recovery/README.md) cover an installed catalog,
 the application replays, embedded and HTTP startup and ontology previews.
