@@ -1,3 +1,4 @@
+mod catalog;
 mod commit_visibility;
 mod cursors;
 mod ontology;

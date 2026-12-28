@@ -823,9 +823,86 @@ op!(
     JSON_BODY
 );
 
+op!(
+    LIST_RESOURCES,
+    "listResources",
+    GET,
+    "/api/v1/server/catalog/resources",
+    &["q", "registry", "license", "limit", "offset"]
+);
+op!(
+    GET_RESOURCE,
+    "getResource",
+    GET,
+    "/api/v1/server/catalog/resources/{id}"
+);
+op!(
+    LIST_SOURCES,
+    "listCatalogSources",
+    GET,
+    "/api/v1/server/catalog/sources",
+    &["registries"]
+);
+op!(
+    HARVEST_SOURCES,
+    "harvestCatalogSources",
+    POST,
+    "/api/v1/server/catalog/sources/harvest",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    PLAN_LOAD,
+    "planCatalogLoad",
+    POST,
+    "/api/v1/server/catalog/sources/plan",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    GET_RECIPE,
+    "getCatalogRecipe",
+    GET,
+    "/api/v1/server/catalog/resources/{id}/versions/{version}/recipe"
+);
+op!(
+    FETCH_VERSION,
+    "fetchResourceVersion",
+    POST,
+    "/api/v1/server/catalog/resources/{id}/versions/{version}/fetch",
+    &["async"]
+);
+op!(
+    LOAD_SOURCE,
+    "loadCatalogSources",
+    POST,
+    "/api/v1/datasets/{ds}/catalog/load",
+    &["async"],
+    &[],
+    JSON_BODY
+);
+op!(
+    INSTALL_BUNDLE,
+    "installVocabularyBundle",
+    POST,
+    "/api/v1/datasets/{ds}/catalog/resources/{id}/versions/{version}/bundle",
+    &["async"]
+);
+
 /// Every operation above, for the contract test.
 #[cfg(test)]
 pub const ALL: &[&Op] = &[
+    &LIST_RESOURCES,
+    &GET_RESOURCE,
+    &LIST_SOURCES,
+    &HARVEST_SOURCES,
+    &PLAN_LOAD,
+    &GET_RECIPE,
+    &FETCH_VERSION,
+    &LOAD_SOURCE,
+    &INSTALL_BUNDLE,
     &EXPLAIN,
     &SPARQL_GET,
     &SPARQL_POST,

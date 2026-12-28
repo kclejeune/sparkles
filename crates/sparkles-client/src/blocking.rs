@@ -26,7 +26,6 @@ use crate::admin_types::{
     VectorIndexStatus, VectorStatus,
 };
 use crate::error::{Error, Result};
-use crate::ontology;
 use crate::{
     AdminOptions, At, BranchDeleteOptions, ChangesOptions, CommitList, CommitsOptions, DatasetInfo,
     DatasetType, DiffOptions, Graph, HistoryOptions, MergePreviewOptions, PickPreviewOptions,
@@ -34,6 +33,7 @@ use crate::{
     SettingsOptions, ShaclReport, ShexRequest, Task, TextSearchOptions, UpdateOptions,
     UploadOptions, UploadPart, ValidationOptions, Whoami, WriteOptions,
 };
+use crate::{catalog, ontology};
 use oxrdf::{Quad, Triple, Variable};
 use serde_json::Value;
 use std::ops::Deref;
@@ -57,6 +57,98 @@ fn runtime() -> Result<Arc<Runtime>> {
 pub struct Client {
     inner: crate::Client,
     rt: Arc<Runtime>,
+}
+
+/// Blocking catalog operations on the client's private runtime.
+pub struct Catalog<'a>(&'a Client);
+
+impl Catalog<'_> {
+    pub fn list_resources(&self) -> Result<catalog::ResourceList> {
+        self.0.wait(self.0.inner.catalog().list_resources())
+    }
+    pub fn search_resources(&self, filter: &catalog::Search) -> Result<catalog::ResourceList> {
+        self.0.wait(self.0.inner.catalog().search_resources(filter))
+    }
+    pub fn get_resource(&self, id: &str) -> Result<catalog::Resource> {
+        self.0.wait(self.0.inner.catalog().get_resource(id))
+    }
+    pub fn list_sources(&self) -> Result<catalog::ResourceList> {
+        self.0.wait(self.0.inner.catalog().list_sources())
+    }
+    pub fn harvest_sources(&self, request: &catalog::HarvestRequest) -> Result<catalog::Preview> {
+        self.0.wait(self.0.inner.catalog().harvest_sources(request))
+    }
+    pub fn plan_load(&self, recipe: &catalog::Recipe) -> Result<catalog::Plan> {
+        self.0.wait(self.0.inner.catalog().plan_load(recipe))
+    }
+    pub fn get_recipe(&self, id: &str, version: &str) -> Result<catalog::Recipe> {
+        self.0.wait(self.0.inner.catalog().get_recipe(id, version))
+    }
+    pub fn fetch_version(&self, id: &str, version: &str) -> Result<catalog::FetchResult> {
+        self.0
+            .wait(self.0.inner.catalog().fetch_version(id, version))
+    }
+    pub fn fetch_version_with_progress(
+        &self,
+        id: &str,
+        version: &str,
+        progress: impl FnMut(&Task),
+    ) -> Result<catalog::FetchResult> {
+        self.0.wait(
+            self.0
+                .inner
+                .catalog()
+                .fetch_version_with_progress(id, version, progress),
+        )
+    }
+    pub fn load_source(
+        &self,
+        dataset: &str,
+        recipe: &catalog::Recipe,
+    ) -> Result<catalog::LoadResult> {
+        self.0
+            .wait(self.0.inner.catalog().load_source(dataset, recipe))
+    }
+    pub fn load_source_with_progress(
+        &self,
+        dataset: &str,
+        recipe: &catalog::Recipe,
+        progress: impl FnMut(&Task),
+    ) -> Result<catalog::LoadResult> {
+        self.0.wait(
+            self.0
+                .inner
+                .catalog()
+                .load_source_with_progress(dataset, recipe, progress),
+        )
+    }
+    pub fn install_resource(
+        &self,
+        dataset: &str,
+        id: &str,
+        version: &str,
+    ) -> Result<catalog::LoadResult> {
+        self.0.wait(
+            self.0
+                .inner
+                .catalog()
+                .install_resource(dataset, id, version),
+        )
+    }
+    pub fn install_resource_with_progress(
+        &self,
+        dataset: &str,
+        id: &str,
+        version: &str,
+        progress: impl FnMut(&Task),
+    ) -> Result<catalog::LoadResult> {
+        self.0.wait(
+            self.0
+                .inner
+                .catalog()
+                .install_resource_with_progress(dataset, id, version, progress),
+        )
+    }
 }
 
 impl Client {
@@ -85,6 +177,10 @@ impl Client {
 
     fn wait<T>(&self, f: impl Future<Output = T>) -> T {
         self.rt.block_on(f)
+    }
+
+    pub fn catalog(&self) -> Catalog<'_> {
+        Catalog(self)
     }
 
     /// Read-only ontology operations on the client's private runtime.

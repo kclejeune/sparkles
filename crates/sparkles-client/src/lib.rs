@@ -107,6 +107,7 @@ pub use cursor::{BoundedCursor, CursorError, CursorLimits, CursorStep, Detached}
 pub mod credentials;
 #[doc(hidden)]
 pub use sparkles_tls::{self as tls, ClientTls, fallback_roots};
+pub mod catalog;
 mod dataset;
 mod endpoint;
 mod error;
@@ -129,6 +130,8 @@ mod validation;
 
 #[cfg(feature = "blocking")]
 pub mod blocking;
+#[cfg(feature = "blocking")]
+pub use blocking::Client as BlockingClient;
 
 /// Generated request and response models for typed administration calls.
 /// Open objects use JSON maps and string enums remain extensible strings.
