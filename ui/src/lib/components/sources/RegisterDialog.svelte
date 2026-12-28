@@ -5,8 +5,10 @@
   import { errorMessage } from '$lib/api';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import {
+    BUILTIN_REGISTRY,
     emptyVersion,
     mayCreate,
+    registryOptions,
     RESOURCE_ID,
     resourceCreate,
     resourceDraft,
@@ -30,8 +32,14 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
 
+  let harvestSource = $state<'document' | 'registry'>('document');
   let harvestKind = $state<api.HarvestKind>('dcat');
   let document = $state('');
+  let configuredRegistries = $state.raw<string[]>([]);
+  let registriesLoaded = $state(false);
+  const registryChoices = $derived(registryOptions(configuredRegistries));
+  let harvestRegistry = $state(BUILTIN_REGISTRY);
+  let harvestQuery = $state('');
   let candidates = $state.raw<api.HarvestPreview['candidates'] | null>(null);
   let previewing = $state(false);
   let previewError = $state<string | null>(null);
@@ -45,6 +53,21 @@
     return null;
   });
 
+  async function ensureRegistries() {
+    if (registriesLoaded) return;
+    try {
+      const res = await api.listCatalogSources({ registries: true });
+      configuredRegistries = res.registries ?? [];
+      registriesLoaded = true;
+      const choices = registryOptions(configuredRegistries);
+      if (!choices.some((c) => c.name === harvestRegistry)) {
+        harvestRegistry = choices[0]?.name ?? BUILTIN_REGISTRY;
+      }
+    } catch {
+      // Fallback to built-in obo-foundry if listing registries fails.
+    }
+  }
+
   async function preview() {
     if (previewing) return;
     const access = lease(() => scopes.length > 0);
@@ -53,7 +76,18 @@
     previewError = null;
     candidates = null;
     try {
-      const result = await api.harvest(harvestKind, document, access.beforeSend);
+      const result =
+        harvestSource === 'registry'
+          ? await api.harvestCatalogRegistry(
+              {
+                registry: harvestRegistry,
+                query: harvestQuery.trim() || undefined,
+                limit: 50,
+                offset: 0,
+              },
+              access.beforeSend,
+            )
+          : await api.harvest(harvestKind, document, access.beforeSend);
       if (access.stands()) candidates = result.candidates;
     } catch (e) {
       previewError = sourceError(e);
@@ -110,34 +144,84 @@
   <details>
     <summary>Fill in from registry metadata</summary>
     <div class="stack">
-      <label class="field"
-        >Document format
-        <select class="select" bind:value={harvestKind}>
-          <option value="dcat">DCAT</option>
-          <option value="obo-foundry">OBO Foundry registry</option>
-          <option value="bioregistry">Bioregistry</option>
-          <option value="lov">Linked Open Vocabularies</option>
-          <option value="ckan">CKAN</option>
-          <option value="databus">Databus</option>
-        </select></label
-      >
-      <label class="field"
-        >Document <textarea class="textarea mono" rows="4" bind:value={document}></textarea></label
-      >
       <div class="row">
-        <label class="btn sm file-btn"
-          >Choose a file<input
-            type="file"
-            onchange={(e) => void readFile(e.currentTarget)}
-          /></label
-        >
-        <button
-          type="button"
-          class="btn sm"
-          disabled={!document.trim() || previewing}
-          onclick={preview}>{previewing ? 'Reading…' : 'Preview metadata'}</button
-        >
+        <label class="form-row">
+          Source
+          <select
+            class="select"
+            bind:value={harvestSource}
+            onchange={() => {
+              candidates = null;
+              previewError = null;
+              if (harvestSource === 'registry') void ensureRegistries();
+            }}
+          >
+            <option value="document">Paste or upload document</option>
+            <option value="registry">External registry</option>
+          </select>
+        </label>
       </div>
+      {#if harvestSource === 'registry'}
+        <div class="two">
+          <label class="field"
+            >Registry
+            <select class="select" bind:value={harvestRegistry}>
+              {#each registryChoices as opt (opt.name)}
+                <option value={opt.name}>
+                  {opt.name}{opt.configured ? '' : ' (built-in)'}
+                </option>
+              {/each}
+            </select></label
+          >
+          <label class="field"
+            >Search query
+            <input
+              class="input"
+              type="search"
+              bind:value={harvestQuery}
+              placeholder="Optional keywords"
+            /></label
+          >
+        </div>
+        <div class="row">
+          <button
+            type="button"
+            class="btn sm"
+            disabled={!harvestRegistry || previewing}
+            onclick={preview}>{previewing ? 'Reading…' : 'Preview registry'}</button
+          >
+        </div>
+      {:else}
+        <label class="field"
+          >Document format
+          <select class="select" bind:value={harvestKind}>
+            <option value="dcat">DCAT</option>
+            <option value="obo-foundry">OBO Foundry registry</option>
+            <option value="bioregistry">Bioregistry</option>
+            <option value="lov">Linked Open Vocabularies</option>
+            <option value="ckan">CKAN</option>
+            <option value="databus">Databus</option>
+          </select></label
+        >
+        <label class="field"
+          >Document <textarea class="textarea mono" rows="4" bind:value={document}
+          ></textarea></label
+        >
+        <div class="row">
+          <label class="btn sm file-btn"
+            >Choose a file<input
+              type="file"
+              onchange={(e) => void readFile(e.currentTarget)}
+            /></label
+          >
+          <button
+            type="button"
+            class="btn sm"
+            disabled={!document.trim() || previewing}
+            onclick={preview}>{previewing ? 'Reading…' : 'Preview metadata'}</button
+          >
+        </div>
+      {/if}
       {#if previewError}<div class="error-box" role="alert">{previewError}</div>{/if}
       {#if candidates}
         <ul aria-label="Sources in the document">
@@ -149,7 +233,11 @@
               >
             </li>
           {:else}
-            <li class="faint">The document names no source.</li>
+            <li class="faint">
+              {harvestSource === 'registry'
+                ? 'No matching entries found in the registry.'
+                : 'The document names no source.'}
+            </li>
           {/each}
         </ul>
         {#if candidates.length > 50}
